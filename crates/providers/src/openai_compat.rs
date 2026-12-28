@@ -446,6 +446,7 @@ impl OpenAiCompatProvider {
 
     async fn classify_http_error(
         &self,
+        endpoint: &str,
         response: reqwest::Response,
         private: Option<PrivateHistory>,
         media: Media,
@@ -486,6 +487,14 @@ impl OpenAiCompatProvider {
             .read_error(Self::read_error_prefix(response, &mut complete))
             .await;
         let parsed = media == Media::Document && response_error::parsed_document(&body);
+        if status == 429
+            && !parsed
+            && self.provider_id == "google"
+            && matches!(endpoint, google::ENDPOINT | interactions::ENDPOINT)
+        {
+            let (error, stop) = google::quota::classify(&body, complete, retry_after);
+            return (error, veto || stop);
+        }
         let repair_allowed = !veto && !parsed && retry_after.is_none_or(|d| d.is_zero());
         let excerpt = if parsed {
             if let Some(limit) = response_error::input_limit(status, &body) {
@@ -893,7 +902,7 @@ impl OpenAiCompatProvider {
                 }
                 Ok(Ok(response)) => {
                     let (error, veto) = self
-                        .classify_http_error(response, private, media, may_parse_pdf)
+                        .classify_http_error(&url, response, private, media, may_parse_pdf)
                         .await;
                     if veto {
                         return Err(crate::timeout::veto_repair(error));

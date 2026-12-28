@@ -8213,6 +8213,59 @@ fn reply_label(state: &AppState, expected: super::tabs::Destination, area: Rect)
     (Span::raw(&label).width() <= usize::from(width)).then_some(label)
 }
 
+// Keep a recognizable fragment of the reply next to the selected
+// destination. Only a fully painted and validated paragraph qualifies.
+// The separate target row always shows the exact short id for review.
+fn linked_reply_context(
+    state: &AppState,
+    link: &super::tabs::Link,
+    area: Rect,
+    width: u16,
+    theme: &Theme,
+) -> Option<Line<'static>> {
+    let stamp = link.visible_reply?;
+    if state.transcript_epoch != link.epoch
+        || state.completed_reply != Some((link.message, link.created))
+        || state.stream_assistant.is_some()
+        || state.partial_prompts.contains(&link.index)
+        || state.directory_blurred
+    {
+        return None;
+    }
+    reply_label(state, link.destination, area)?;
+    let id = link.destination.target.id;
+    let title = &state.tabs.find(id)?.title;
+    let ("assistant", raw) = super::export::VisibleText::new(state).part(link.index)? else {
+        return None;
+    };
+    if raw.len() > 4096 || blake3::hash(raw.as_bytes()) != stamp {
+        return None;
+    }
+    let targets = super::tabs::reply_targets(raw, state.view.markdown_source)?;
+    let span = &targets.iter().find(|target| target.id == id)?.visible;
+    let text = zeroize::Zeroizing::new(raw.replace('`', ""));
+    let before = text.get(..span.start)?.rsplit("\n\n").next()?;
+    let after = text.get(span.end..)?.split("\n\n").next()?;
+    let paragraph = (span.start - before.len())..(span.end + after.len());
+    if (before.is_empty() && after.is_empty())
+        || targets
+            .iter()
+            .any(|target| target.id != id && paragraph.contains(&target.visible.start))
+    {
+        return None;
+    }
+    let line = Line::from(vec![
+        Span::styled("Reply · ", theme.muted_style()),
+        Span::raw(before.to_owned()),
+        Span::styled(
+            format!("@{title}"),
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(after.to_owned()),
+    ]);
+    (line.width() <= usize::from(width)).then_some(line)
+}
+
 fn render_tab_picker(
     frame: &mut Frame,
     area: Rect,
@@ -8257,7 +8310,9 @@ fn render_tab_picker(
         }
         let rows = usize::from(inner.height.saturating_sub(2));
         let start = visible_window(*selected, links.choices.len(), rows);
-        let mut lines = vec![Line::styled("In reply order", theme.muted_style())];
+        let context = linked_reply_context(state, links, area, inner.width, theme)
+            .unwrap_or_else(|| Line::styled("In reply order", theme.muted_style()));
+        let mut lines = vec![context];
         for (index, &choice) in links.choices.iter().enumerate().skip(start).take(rows) {
             let (prefix, style) = if index == *selected {
                 ("› ", Style::new().fg(theme.text).bg(theme.selection_bg))

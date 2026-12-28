@@ -99,7 +99,7 @@ jobs:
             host: aarch64-pc-windows-msvc
             arch: arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.os == 'windows-11-arm' && 120 || 90 }}
     env:
       VERSION: ${{ needs.checks.outputs.version }}
       SIGNED: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
@@ -142,6 +142,13 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
+        if: matrix.os != 'windows-11-arm'
+      # Several concurrent Git reviews can exhaust their real ten-second
+      # deadlines on ARM Windows. Limit parallel tests on that runner only.
+      - run: cargo test --workspace --locked --no-fail-fast
+        if: matrix.os == 'windows-11-arm'
+        env:
+          RUST_TEST_THREADS: '2'
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings

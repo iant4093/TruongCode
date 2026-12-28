@@ -38,6 +38,14 @@ pub struct InteractiveArgs {
     /// separately, such as a hand and its skin tone. Applies to this launch.
     #[arg(long)]
     pub wide_emoji: bool,
+    /// Compare each chat's tracked cost with a local USD target in the sidebar
+    /// and /usage. Advisory only. Supports up to six decimal places.
+    #[arg(long, value_name = "USD")]
+    pub cost_target: Option<super::stats::CostTarget>,
+    /// Compare tracked tokens with a positive advisory target per chat.
+    /// Mini shows usage in the displayed history only. Neither target stops a turn.
+    #[arg(long, value_name="TOKENS", value_parser=clap::value_parser!(u64).range(1..=9_007_199_254_740_991))]
+    pub token_target: Option<u64>,
     /// Override saved terminal colors. Auto follows NO_COLOR. Bare --color forces Copper Tide.
     #[arg(long, value_enum, num_args=0..=1, require_equals=true, default_missing_value="always", value_name="WHEN")]
     pub color: Option<tui::theme::ColorMode>,
@@ -290,6 +298,8 @@ async fn launch_with_layout(
         options.mini_splash = layout.scrollback && layout.splash;
     }
     options.wide_emoji = args.wide_emoji;
+    options.targets.cost = args.cost_target;
+    options.targets.tokens = args.token_target;
     options.kitty_graphics =
         args.kitty_graphics && !options.mini_scrollback && tui::terminal::graphics::supported();
     options.resume_hint = args.resume_hint

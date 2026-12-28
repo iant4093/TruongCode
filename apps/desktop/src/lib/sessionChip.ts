@@ -65,6 +65,22 @@ export function sessionChipToken(button: HTMLButtonElement) {
 type Press = { revision: symbol; pointer?: { id: number; x: number; y: number; released: boolean } };
 const presses = new WeakMap<HTMLButtonElement, Press>();
 
+// A replacement label may inherit keyboard focus, never a press (including
+// Space, whose native click happens on keyup) or an unverified title.
+export function focusedSessionChip(button: HTMLButtonElement, token: ChipToken) {
+  return button.matches(':focus-visible') && !presses.has(button) &&
+    !!sessionChipText(button) && sessionChipToken(button) === token;
+}
+
+export function refocusSessionChip(button: HTMLButtonElement, token: ChipToken, label: string, title: string) {
+  // Run before the replacement is bound. Focus itself shouldn't open a
+  // preview, perform a history lookup, or replay a previous activation.
+  if (bindings.has(button) || button.disabled || button.dataset.sessionId !== token.id ||
+      button.dataset.sessionRaw !== token.raw || button.title !== title ||
+      button.textContent !== label || !renderedTitle(button, token.id, label)) return;
+  button.focus({ preventScroll: true });
+}
+
 function modified(event: MouseEvent | KeyboardEvent) {
   return event.ctrlKey || event.metaKey || event.altKey || event.shiftKey;
 }

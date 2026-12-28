@@ -230,6 +230,76 @@ it('keeps prompt, bare, case-varied, explicit and code labels current through a 
   expect(calls('closed_chat_owners')).toEqual([]);
 });
 
+it('keeps keyboard focus on the same occurrence of a renamed chat without reopening its preview or following it', async () => {
+  await render([current, next], [], next.id, true);
+  const viewport = previewSurface();
+  viewport.scrollTop = 253;
+  const rect = vi.spyOn(HTMLButtonElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 60, 90, 20));
+  try {
+    const original = chips()[4];
+    act(() => original.focus());
+    expect(document.activeElement).toBe(original);
+    await tick();
+    expect(card()).not.toBeNull();
+    // Simulate WebKit clamping to zero as the old nodes are removed.
+    const body = original.closest('.md-body')!;
+    const html = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML')!;
+    let clamped = false;
+    Object.defineProperty(body, 'innerHTML', {
+      configurable: true, get: html.get, set(value) {
+        html.set!.call(body, value);
+        viewport.scrollTop = 0;
+        clamped = true;
+      },
+    });
+    await act(async () => events.receive!({ payload: {
+      type: 'session_updated', session_id: next.id, title: 'Renamed', updated_at: NOW + 5,
+    } }));
+    expect(clamped).toBe(true);
+    expect(chips()[4].textContent).toBe('Renamed');
+    expect(document.activeElement).toBe(chips()[4]);
+    expect(viewport.scrollTop).toBe(253);
+    await tick();
+    expect(card()).toBeNull();
+    expect(calls('closed_chat_owners')).toEqual([]);
+    expect(calls('open_session_anywhere')).toEqual([]);
+  } finally {
+    rect.mockRestore();
+  }
+});
+
+it.each(['held Space', 'selection', 'editor', 'changed address', 'clipped', 'unsafe title'])(
+  'never transfers focus or a pending action on rename with %s', async reason => {
+    await render([current, next], [], next.id, true);
+    previewSurface();
+    const top = reason === 'clipped' ? 400 : 60;
+    const rect = vi.spyOn(HTMLButtonElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, top, 90, 20));
+    try {
+      const original = chips()[3];
+      act(() => original.focus());
+      expect(document.activeElement).toBe(original);
+      if (reason === 'held Space') act(() => {
+        original.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+      });
+      if (reason === 'selection') document.getSelection()!.selectAllChildren(original);
+      if (reason === 'editor') act(() => prompt().focus());
+      if (reason === 'changed address') original.dataset.sessionId = current.id;
+      await act(async () => events.receive!({ payload: {
+        type: 'session_updated', session_id: next.id, title: reason === 'unsafe title' ? 'Bad\u202e' : 'Renamed',
+        updated_at: NOW + 5,
+      } }));
+      expect(original.isConnected).toBe(false);
+      expect(document.activeElement?.matches('.session-link')).toBe(false);
+      if (reason === 'editor') expect(document.activeElement).toBe(prompt());
+      expect(calls('closed_chat_owners')).toEqual([]);
+      expect(calls('open_session_anywhere')).toEqual([]);
+    } finally {
+      document.getSelection()?.removeAllRanges();
+      rect.mockRestore();
+    }
+  },
+);
+
 it.each([100, 350])('drops a preview on a native rename after %i ms even if its visible prefix stays identical', async delay => {
   const prefix = 'An extended description '.repeat(3);
   await render([current, { ...next, title: prefix + 'First' }]);
@@ -585,6 +655,37 @@ it('refuses an ambiguous saved state and a late exclusion during an explicit loo
   expect(calls('open_session_anywhere')).toEqual([]);
   expect(chips()).toHaveLength(2);
   expect(prompt().disabled).toBe(false);
+});
+
+it('preserves the current approval while opening a reference and never follows it twice', async () => {
+  let finish!: (value: unknown) => void;
+  opened.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  saveDrafts({ [draftStorageKey(next.id)]: 'Saved target' });
+  await render();
+  const original = invoke.getMockImplementation()!;
+  const open = snapshot({ workspace_path: here, session: next, sessions: [next, current] });
+  invoke.mockImplementation(async (name, args) => name === 'bootstrap' ? open : original(name, args));
+  await type('Source draft');
+  await act(async () => chips()[1].click());
+  const request = { id: 'approval', action: 'edit' as const, session_id: current.id, target: 'main.rs' };
+  await act(async () => events.receive!({ payload: { type: 'permission_requested', request } }));
+  const modal = host.querySelector('.permission-dialog');
+  expect(modal).not.toBeNull();
+  await act(async () => finish(open));
+  expect(host.querySelector('.permission-dialog')).toBe(modal);
+  expect(prompt().value).toBe('Source draft');
+  expect(prompt().readOnly).toBe(true);
+  await act(async () => chips()[1].click());
+  expect(calls('bootstrap')).toHaveLength(1);
+  await act(async () => events.receive!({ payload: {
+    type: 'permission_resolved', request_id: request.id, decision: 'deny',
+  } }));
+  expect(calls('bootstrap')).toHaveLength(2);
+  expect(calls('open_session_anywhere')).toHaveLength(1);
+  expect(calls('reply_permission')).toEqual([]);
+  expect(prompt().value).toBe('Saved target');
+  expect(prompt().readOnly).toBe(false);
+  expect(draftForSessionId(loadDrafts(), current.id)).toBe('Source draft');
 });
 
 it('keeps each draft with its owner if an archive arrives after the native display switch', async () => {

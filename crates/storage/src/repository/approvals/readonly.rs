@@ -390,7 +390,7 @@ fn pin_file(path: &Path, directory: bool) -> Result<Option<File>, StorageError> 
 }
 
 #[cfg(unix)]
-fn id(file: &File) -> io::Result<Id> {
+pub(in crate::repository) fn id(file: &File) -> io::Result<Id> {
     unix_id(&file.metadata()?)
 }
 
@@ -404,7 +404,7 @@ fn unix_id(meta: &fs::Metadata) -> io::Result<Id> {
 }
 
 #[cfg(windows)]
-fn id(file: &File) -> io::Result<Id> {
+pub(in crate::repository) fn id(file: &File) -> io::Result<Id> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -424,6 +424,6 @@ fn id(file: &File) -> io::Result<Id> {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn id(_: &File) -> io::Result<Id> {
+pub(in crate::repository) fn id(_: &File) -> io::Result<Id> {
     Err(io::ErrorKind::Unsupported.into())
 }

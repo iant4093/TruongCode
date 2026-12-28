@@ -429,6 +429,239 @@ fn wizard_wraps_only_selectable_lists_and_scrolls_by_the_visible_page_size() {
 }
 
 #[test]
+fn wizard_preflight_points_to_incompatible_launch_and_listing_options_before_confirmation() {
+    let root = root();
+    let cases: &[(&[&str], &str, &str)] = &[
+        (
+            &["session", "list", "--project", "all"],
+            "project",
+            "requires --format",
+        ),
+        (
+            &[
+                "session",
+                "list",
+                "--format",
+                "opencode",
+                "--project",
+                "private-value",
+            ],
+            "project",
+            "full projectId",
+        ),
+        (
+            &[
+                "session",
+                "list",
+                "--format",
+                "opencode",
+                "--search",
+                "private-value",
+            ],
+            "search",
+            "cannot be used with --search",
+        ),
+        (&["--agent", "plan", "--mode", "build"], "mode", "read-only"),
+        (
+            &["tui", "--mode", "build", "--agent", "plan"],
+            "mode",
+            "read-only",
+        ),
+        (
+            &["mini", "--mode", "build", "--agent", "plan"],
+            "mode",
+            "read-only",
+        ),
+        (
+            &["session", "new", "--agent", "plan", "--mode", "build"],
+            "mode",
+            "read-only",
+        ),
+        (
+            &["run", "--agent", "plan", "--mode", "build", "test"],
+            "mode",
+            "read-only",
+        ),
+        (
+            &["run", "--worktree", "--agent", "plan", "test"],
+            "worktree",
+            "new Build",
+        ),
+        (
+            &["run", "--worktree=name", "--mode", "plan", "test"],
+            "worktree",
+            "new Build",
+        ),
+        (
+            &[
+                "run",
+                "--on-denial",
+                "continue",
+                "--output-last-message",
+                "private-value",
+                "test",
+            ],
+            "on_denial",
+            "cannot be used",
+        ),
+        (
+            &[
+                "run",
+                "--on-denial",
+                "continue",
+                "--output-schema",
+                "private-value",
+                "test",
+            ],
+            "on_denial",
+            "cannot be used",
+        ),
+        (
+            &[
+                "run",
+                "--format",
+                "transcript",
+                "--output-schema",
+                "private-value",
+                "test",
+            ],
+            "format",
+            "structured answers",
+        ),
+        (
+            &["run", "--continue", "--title", "private-value", "test"],
+            "title",
+            "only applies",
+        ),
+        (
+            &[
+                "run",
+                "--session",
+                "00000000-0000-0000-0000-000000000001",
+                "--archived",
+                "test",
+            ],
+            "archived",
+            "only applies",
+        ),
+        (&["run", "--stdin"], "stdin", "requires a pipe"),
+        (
+            &["run", "--stdin", "existing prompt"],
+            "stdin",
+            "requires a pipe",
+        ),
+        (&["run", "  "], "prompt", "prompt or attachment"),
+        (
+            &["run", "--ephemeral", "   "],
+            "prompt",
+            "prompt or attachment",
+        ),
+    ];
+    for &(args, field, hint) in cases {
+        let mut wizard = Wizard::new(&root, &words(args)).unwrap();
+        let original = wizard
+            .fields
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|f| f.values.clone())
+            .collect::<Vec<_>>();
+        key(&mut wizard, KeyCode::End);
+        assert!(matches!(key(&mut wizard, KeyCode::F(10)), Step::Stay));
+        assert!(
+            wizard.approved.is_none() && wizard.answer.is_none(),
+            "{args:?}"
+        );
+        let error = wizard.error.as_deref().unwrap();
+        assert!(
+            error.contains(hint) && !error.contains("private-value"),
+            "{args:?} {error}"
+        );
+        let fields = wizard.fields.as_ref().unwrap();
+        assert_eq!(
+            fields[wizard.selected].arg.get_id().as_str(),
+            field,
+            "{args:?}"
+        );
+        assert_eq!(
+            fields.iter().map(|f| f.values.clone()).collect::<Vec<_>>(),
+            original
+        );
+        let screen = screen::paint(&mut wizard, 42, 12);
+        assert!(
+            screen.contains("F10 Review") && !screen.contains("Y Run"),
+            "{args:?} {screen}"
+        );
+    }
+}
+
+#[test]
+fn wizard_preflight_preserves_valid_overrides_compatibility_and_attachment_only_runs() {
+    let root = root();
+    let cases: &[&[&str]] = &[
+        &[
+            "session",
+            "list",
+            "--format",
+            "opencode",
+            "--project",
+            "current",
+        ],
+        &["session", "list", "--format", "json", "--search", "query"],
+        &["session", "new", "--agent", "build", "--mode", "plan"],
+        &["--agent", "plan"],
+        &["mini", "--agent", "plan", "--mode", "plan"],
+        &["tui", "--mode", "build", "--agent", "custom"],
+        &["run", "--archived", "--title", "new", "hello"],
+        &[
+            "run",
+            "--format",
+            "opencode",
+            "--continue",
+            "--title",
+            "ignored",
+            "--archived",
+            "hello",
+        ],
+        &[
+            "run",
+            "--continue",
+            "--fork",
+            "--title",
+            "copy",
+            "--archived",
+            "hello",
+        ],
+        &["run", "--worktree", "--agent", "custom", "hello"],
+        &["run", "--agent", "plan", "--mode", "plan", "hello"],
+        &[
+            "run",
+            "--format",
+            "transcript",
+            "--on-denial",
+            "continue",
+            "hello",
+        ],
+        &[
+            "run",
+            "--output-schema",
+            "absent.schema",
+            "--file",
+            "absent.txt",
+        ],
+        &["run", "--file", "absent.png"],
+        &["run", "--context-file", "absent-context.txt"],
+        &["run", "--reference", "unloaded"],
+    ];
+    for args in cases {
+        let mut wizard = Wizard::new(&root, &words(args)).unwrap();
+        let expected =
+            Cli::try_parse_from(std::iter::once("tc").chain(args.iter().copied())).unwrap();
+        assert_eq!(confirm(&mut wizard), expected, "{args:?}");
+    }
+}
+
+#[test]
 fn wizard_rejects_mixed_stats_ranges_and_global_session_lookups_before_review() {
     let root = root();
     for (args, reason) in [
@@ -1284,6 +1517,48 @@ fn wizard_batch_count_validates_before_collecting_and_saves_only_complete_append
         ])
         .unwrap()
     );
+}
+
+#[test]
+fn wizard_queued_input_preserves_refusals_but_cannot_arm_or_approve_a_choice() {
+    let root = root();
+    let mut wizard = Wizard::new(&root, &words(&["debug", "paths", "home"])).unwrap();
+    let paint = |wizard: &mut Wizard<'_>| screen::paint(wizard, 50, 14);
+    let event = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    key(&mut wizard, KeyCode::F(10));
+    for input in [
+        event(KeyCode::Char('y')),
+        event(KeyCode::Enter),
+        event(KeyCode::Right),
+        Event::FocusLost,
+        Event::Resize(52, 14),
+        Event::Paste("y\r".into()),
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('Y'),
+            KeyModifiers::SHIFT,
+            KeyEventKind::Repeat,
+        )),
+    ] {
+        paint(&mut wizard);
+        key(&mut wizard, KeyCode::Right);
+        assert!(paint(&mut wizard).contains("[No]"));
+        key(&mut wizard, KeyCode::Left);
+        assert!(matches!(wizard.queued_review_event(input), Step::Stay));
+        assert!(paint(&mut wizard).contains("Early input ignored"));
+        assert!(matches!(key(&mut wizard, KeyCode::Enter), Step::Stay));
+    }
+    for decline in [
+        event(KeyCode::Char('n')),
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+    ] {
+        assert!(matches!(wizard.queued_review_event(decline), Step::Cancel));
+    }
+    assert!(matches!(
+        wizard.queued_review_event(event(KeyCode::Esc)),
+        Step::Stay
+    ));
+    assert!(wizard.approved.is_none());
 }
 
 #[test]

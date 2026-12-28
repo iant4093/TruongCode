@@ -22,6 +22,26 @@ pub fn read_regular_prefix(root: &Path, path: &Path, limit: usize) -> Option<Vec
     }
 }
 
+/// Pin a SQLite write-ahead log for admission. The caller checks the
+/// admitted identities and reads two full headers on the same handle.
+/// Ordinary reads above still require an unchanged file, including length.
+pub(super) fn open_wal(root: &Path, name: &std::ffi::OsStr) -> Option<(File, File)> {
+    let leaf = Path::new(name);
+    if leaf.file_name() != Some(name)
+        || !name.as_encoded_bytes().ends_with(b"-wal")
+        || !root.is_absolute()
+        || fs::canonicalize(root).ok()? != root
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    if name.to_str()?.contains(':') {
+        return None;
+    }
+    let pair = platform::open_wal(root, name)?;
+    (fs::canonicalize(root).ok()? == root).then_some(pair)
+}
+
 /// Hold a local drive and every ancestor of a new file without delete sharing.
 /// Supply a canonical drive root and a previously validated relative filename
 /// (including Windows device and stream checks). Never opens the leaf. Keep
@@ -104,6 +124,25 @@ mod platform {
         }
         // SAFETY: a successful openat gives us a uniquely owned descriptor.
         Some(unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub(super) fn open_wal(root: &Path, name: &OsStr) -> Option<(File, File)> {
+        let dir = File::options()
+            .read(true)
+            .custom_flags(FLAGS | libc::O_DIRECTORY)
+            .open(root)
+            .ok()?;
+        let before = fs::symlink_metadata(root.join(name)).ok()?;
+        if !before.is_file() || before.nlink() != 1 {
+            return None;
+        }
+        let file = open(&dir, name, 0)?;
+        let meta = file.metadata().ok()?;
+        (meta.is_file()
+            && meta.nlink() == 1
+            && before.dev() == meta.dev()
+            && before.ino() == meta.ino())
+        .then_some((dir, file))
     }
 
     fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
@@ -199,6 +238,13 @@ mod platform {
         Some(file)
     }
 
+    pub(super) fn open_wal(root: &Path, name: &std::ffi::OsStr) -> Option<(File, File)> {
+        let dir = open(root, true)?;
+        let file = open(&root.join(name), false)?;
+        stamp(&file)?;
+        Some((dir, file))
+    }
+
     fn stamp(file: &File) -> Option<(u64, u64, u64)> {
         let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
         // SAFETY: the borrowed file owns a live handle and info is writable.
@@ -250,6 +296,10 @@ mod platform {
 #[cfg(not(any(unix, windows)))]
 mod platform {
     use super::*;
+    pub(super) fn open_wal(_root: &Path, _name: &std::ffi::OsStr) -> Option<(File, File)> {
+        None
+    }
+
     pub(super) fn read(
         _root: &Path,
         _path: &Path,

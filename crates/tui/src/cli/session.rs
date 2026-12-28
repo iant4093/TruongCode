@@ -14,7 +14,7 @@ mod create;
 
 use super::{
     export_command, import_command, runtime, sessions_command, write_mutation_receipt, CliError,
-    ExportArgs, ImportArgs, SessionInventory, SessionsArgs, EXIT_SUCCESS,
+    ExportArgs, FlagError, ImportArgs, SessionInventory, SessionsArgs, EXIT_SUCCESS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -70,20 +70,30 @@ pub struct SessionArgs {
 }
 
 impl SessionArgs {
-    pub(super) fn validate_list(&self) -> Result<(), &'static str> {
+    pub(super) fn validate_review(&self) -> Result<(), FlagError> {
+        if let Operation::New(args) = &self.operation {
+            args.requested_mode()?;
+        }
+        self.validate_list()
+    }
+
+    pub(super) fn validate_list(&self) -> Result<(), FlagError> {
         let Operation::List(args) = &self.operation else {
             return Ok(());
         };
         if args.format == Some(ListFormat::OpenCode) && args.options.search.is_some() {
-            return Err("--format opencode cannot be used with --search. Use --format json for search results.");
+            return Err(FlagError::new("search", "--format opencode cannot be used with --search. Use --format json for search results."));
         }
         if let Some(value) = args.project.as_deref() {
             if args.format != Some(ListFormat::OpenCode) {
-                return Err("--project requires --format opencode.");
+                return Err(FlagError::new(
+                    "project",
+                    "--project requires --format opencode.",
+                ));
             }
             let id = value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
             if !matches!(value, "current" | "all") && !id {
-                return Err("Choose --project current, all, or the full projectId from session list --format opencode --project all.");
+                return Err(FlagError::new("project", "Choose --project current, all, or the full projectId from session list --format opencode --project all."));
             }
         }
         Ok(())

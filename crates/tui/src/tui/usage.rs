@@ -20,6 +20,8 @@ use super::state::{format_tokens, AppState};
 
 pub(super) mod history;
 mod rate;
+mod targets;
+pub(crate) use targets::Targets;
 #[cfg(test)]
 mod turn_tests;
 pub(super) mod turns;
@@ -126,6 +128,8 @@ pub(super) struct Usage {
     extra_prompt: u64,
     ambiguous: bool,
     invalid_cost: bool,
+    missing_receipt: bool,
+    missing_tokens: bool,
     unpriced: usize,
     partial: bool,
 }
@@ -385,6 +389,7 @@ impl AppState {
             (cost.is_finite() && cost >= 0.0 && (self.tokens.cost_usd + cost).is_finite())
                 .then_some(cost);
         self.usage.invalid_cost |= valid_cost.is_none();
+        self.usage.missing_tokens |= usage == TokenUsage::default();
         // Count once per accepted step so repainting a sidebar never
         // scans the session history. Zero alone cannot establish free use.
         if valid_cost == Some(0.0) {
@@ -497,6 +502,7 @@ impl AppState {
                 return;
             }
         }
+        self.usage.missing_receipt = true;
         self.usage.latest = Latest::Missing;
     }
 
@@ -683,6 +689,7 @@ impl AppState {
             totals.output_tokens,
             self.total_cost(5)
         ));
+        self.describe_targets(&mut lines);
         let unpriced = self.usage.unpriced;
         if unpriced != 0 {
             let steps = if unpriced == 1 { "step" } else { "steps" };

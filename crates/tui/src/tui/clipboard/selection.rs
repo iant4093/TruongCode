@@ -477,6 +477,7 @@ pub(in crate::tui) struct ReplyReferences {
     pub message: Uuid,
     pub created: i64,
     pub targets: Vec<Uuid>,
+    pub visible_reply: Option<blake3::Hash>,
 }
 
 impl Selection {
@@ -542,6 +543,13 @@ impl Selection {
             message,
             created,
             targets,
+            // Empty paragraph separators have no cells. Any other difference
+            // (e.g. clipped prose at either edge) keeps only the target list.
+            visible_reply: shown
+                .chars()
+                .filter(|c| *c != '\n')
+                .eq(painted.chars())
+                .then(|| blake3::hash(text.as_bytes())),
         })
     }
 

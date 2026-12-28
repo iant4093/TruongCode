@@ -955,6 +955,7 @@ impl Host {
         state.file_menu.guarded = true;
         state.mini_replay = options.mini_replay;
         state.wide_emoji = options.wide_emoji;
+        state.targets = options.targets;
         state.mini_quiet = options.mini_quiet && options.mini_replay.is_some();
         state.colors = options.colors;
         state.auto_approve = runtime.permission_engine.mode()

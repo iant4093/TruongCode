@@ -1060,10 +1060,20 @@ async fn distinct_chat_references_hover_and_select_only_the_clicked_visible_open
         assert!(focused_session(&host, a));
         let links = paint(&mut host, 126);
         assert!(at(&links, "@First chat").1 < at(&links, "@Second chat").1);
+        if mini {
+            assert!(link_text(&links).contains("東京 @First chat."));
+        } else {
+            // Two targets in a sentence stay distinct and in reading order.
+            at(&links, "In reply order");
+        }
         host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)))
             .await;
         assert!(focused_session(&host, b));
-        paint(&mut host, 126);
+        let second_review = paint(&mut host, 126);
+        if mini {
+            at(&second_review, "Open @Second chat instead.");
+            assert!(!link_text(&second_review).contains("東京 @First chat."));
+        }
         host.handle_terminal_event(Event::Paste("First chat".into()))
             .await;
         assert!(focused_session(&host, b));
@@ -2230,5 +2240,71 @@ async fn keyboard_links_need_a_live_owner_and_cannot_open_unpainted_or_clipped_r
     assert_eq!(host.session_id, source);
     assert!(host.state.overlay.is_none());
     assert_eq!(host.state.composer.text(), "unsent reply draft");
+    provider.shutdown();
+}
+
+fn link_text(frame: &Buffer) -> String {
+    let mut text = String::new();
+    for y in 0..frame.area.height {
+        let mut x = 0;
+        while x < frame.area.width {
+            let symbol = frame[(x, y)].symbol();
+            text.push_str(symbol);
+            x += ratatui::text::Span::raw(symbol).width().max(1) as u16;
+        }
+        text.push('\n');
+    }
+    text
+}
+
+#[tokio::test]
+async fn private_reply_context_uses_the_displayed_paragraph_and_fresh_name_only() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_f, mut host, target, _) = linked_reply_fixture(&provider, mini, |id| {
+            if mini {
+                format!("This continues `{id}`, please review.")
+            } else {
+                format!("This continues @session:{id}, please review.")
+            }
+        })
+        .await;
+        host.restore_open_tabs();
+        let source = host.session_id;
+        let history = host.runtime.repository.load_messages(source).unwrap();
+        for title in ["Mention target", "New 名"] {
+            let first = paint(&mut host, 118);
+            assert!(!link_text(&first).contains(&format!("This continues @{title}")));
+            host.handle_terminal_event(linked_chats_key()).await;
+            assert!(focused_session(&host, target));
+            let frame = paint(&mut host, 118);
+            assert!(
+                link_text(&frame).contains(&format!("This continues @{title}, please review.")),
+                "{}",
+                link_text(&frame)
+            );
+            assert!(link_text(&frame).contains(&format!("@{title} · {}", &target.to_string()[..8])));
+            assert!(locate(&frame, "UNOPENED_BODY").is_none());
+            let compact = paint(&mut host, 43);
+            at(&compact, "In reply order");
+            assert!(locate(&compact, "Reply · This continues").is_none());
+            let old = host.state.transcript_epoch;
+            host.state.transcript_epoch = old.saturating_add(1);
+            let stale = paint(&mut host, 118);
+            assert!(!link_text(&stale).contains(&format!("This continues @{title}")));
+            host.state.transcript_epoch = old;
+            host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+                .await;
+            assert_eq!(host.session_id, source);
+            assert_eq!(host.state.composer.text(), "unsent reply draft");
+            if title == "Mention target" {
+                host.rename_session(target, "New 名".into());
+            }
+        }
+        assert_eq!(
+            host.runtime.repository.load_messages(source).unwrap(),
+            history
+        );
+    }
     provider.shutdown();
 }

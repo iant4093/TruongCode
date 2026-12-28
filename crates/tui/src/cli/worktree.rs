@@ -1,24 +1,31 @@
 //! Keep the process cwd and explicit attachment paths at the invoking location.
 //! Only the new session and the tools it owns run inside the new checkout.
 
-use super::{display, runtime, CliError, CliMode, RunArgs};
+use super::{display, runtime, CliError, CliMode, FlagError, RunArgs};
 use crate::worktrees;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+pub(super) fn validate_scope(args: &RunArgs, mode: Option<CliMode>) -> Result<(), FlagError> {
+    if args.worktree.is_some()
+        && (mode == Some(CliMode::Plan)
+            || args.session.is_some()
+            || args.continue_session
+            || args.fork)
+    {
+        return Err(FlagError::new(
+            "worktree",
+            "--worktree requires a new Build session.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn resolve(source: PathBuf, args: &RunArgs) -> Result<PathBuf, CliError> {
+    validate_scope(args, args.mode)?;
     let Some(requested) = &args.worktree else {
         return Ok(source);
     };
-    if args.mode == Some(CliMode::Plan)
-        || args.session.is_some()
-        || args.continue_session
-        || args.fork
-    {
-        return Err(CliError::Message(
-            "--worktree requires a new Build session.".into(),
-        ));
-    }
     let name = if requested.is_empty() {
         format!("run-{}", Uuid::new_v4().simple())
     } else {

@@ -17,8 +17,8 @@
 // fallback. T112: `mermaid="closed"` is the transcript mode — only fully
 // closed fences become diagrams, so a partial/unfinished streaming block
 // stays an ordinary code block instead of rendering or erroring early.
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { FC, MouseEvent } from 'react';
+import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { FC, MouseEvent, ReactElement, RefObject } from 'react';
 import { enableUiPreviews } from '../lib/uiPreview';
 import { observeCodeBlocks } from '../lib/codeBlocks';
 import { copyToClipboard } from '../lib/clipboard';
@@ -37,7 +37,9 @@ import { bindInlineFiles, guardPreviewCode } from '../lib/inlineFile';
 import { replyImagePlan } from '../lib/replyImage';
 import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
-import { activatedSessionChip, bindSessionChip, sessionChipHint, type ChipToken } from '../lib/sessionChip';
+import {
+  activatedSessionChip, bindSessionChip, focusedSessionChip, refocusSessionChip, sessionChipHint, type ChipToken,
+} from '../lib/sessionChip';
 import {
   MAX_SESSION_MENTIONS_PER_TEXT,
   sessionLinkLabel,
@@ -50,6 +52,70 @@ import { MermaidDiagram } from './MermaidDiagram';
 import { MarkdownImages } from './MarkdownImage';
 import { markdownImagePlan, type ImageDocument } from '../lib/markdownImage';
 import { clipPlan } from '../lib/replyMedia';
+
+interface ReplyLinks {
+  children: ReactElement;
+  root: RefObject<HTMLDivElement | null>;
+  text: string;
+  message?: string;
+  session: string;
+  workspace: string;
+  chips: ChipToken[];
+  source: SiblingSource;
+  links: SessionLinkLookup;
+}
+
+type LinkFocus = {
+  index: number;
+  button: HTMLButtonElement;
+  root: HTMLDivElement;
+  viewport: HTMLElement;
+  top: number;
+};
+
+// React replaces the sanitized HTML on a rename. A layout effect cleanup
+// would already see focus on the body. Capture only during a real commit
+// with the same source and ordered token sequence, including repeated IDs.
+class ReplyLinkFocus extends Component<ReplyLinks, object, LinkFocus | null> {
+  getSnapshotBeforeUpdate(previous: ReplyLinks) {
+    const { root, text, message, session, workspace, chips, source } = this.props;
+    const button = document.activeElement;
+    if (previous.chips === chips || !(button instanceof HTMLButtonElement) ||
+        !root.current?.contains(button) || previous.text !== text || previous.message !== message ||
+        previous.session !== session || previous.workspace !== workspace ||
+        document.getSelection()?.isCollapsed === false || previous.chips.length !== chips.length ||
+        chips.some((token, i) => token.id !== previous.chips[i].id || token.raw !== previous.chips[i].raw)) return null;
+    const before = root.current.querySelectorAll<HTMLButtonElement>('button.md-session-link');
+    const index = Array.from(before).indexOf(button);
+    if (before.length !== chips.length || index < 0 || !focusedSessionChip(button, previous.chips[index])) return null;
+    const id = chips[index].id;
+    const created = previous.source.owner(id);
+    if (created === undefined || created !== source.owner(id) || !previous.source.current(button)) return null;
+    const viewport = button.closest<HTMLElement>('.workbench-scroll');
+    return viewport ? { index, button, root: root.current, viewport, top: viewport.scrollTop } : null;
+  }
+
+  componentDidUpdate(_previous: ReplyLinks, _state: object, saved?: LinkFocus | null) {
+    const { root, chips, source, links } = this.props;
+    if (!saved || saved.button.isConnected || saved.root !== root.current ||
+        document.activeElement !== document.body || document.getSelection()?.isCollapsed === false) return;
+    const after = saved.root.querySelectorAll<HTMLButtonElement>('button.md-session-link');
+    const button = after[saved.index];
+    if (after.length !== chips.length || !saved.viewport.contains(button)) return;
+    // WebKit can clamp the scroll position while the HTML is briefly empty.
+    // Check visibility at the original position, before focus and before paint.
+    const top = saved.viewport.scrollTop;
+    if (top !== saved.top) saved.viewport.scrollTop = saved.top;
+    const token = chips[saved.index];
+    const target = links.get(token.id);
+    if (source.current(button)) {
+      refocusSessionChip(button, token, sessionLinkLabel(token.id, target?.title), sessionLinkTitle(token.id, target));
+    }
+    if (top !== saved.top && !button.matches(':focus')) saved.viewport.scrollTop = top;
+  }
+
+  render() { return this.props.children; }
+}
 
 const MarkdownViewImpl: FC<{
   text: string;
@@ -428,8 +494,14 @@ const MarkdownViewImpl: FC<{
       dangerouslySetInnerHTML={{ __html: rendered.html }}
     />
   );
-  if (!imageDocument || !pictures?.entries.length) return body;
-  return <>{body}<MarkdownImages region={root} owner={imageDocument} pictures={pictures.entries} /></>;
+  const content = chips.length && siblingSource && links && navigation?.sessionId && navigation.workspace ? (
+    <ReplyLinkFocus root={root} text={text} message={findMessageId} session={navigation.sessionId}
+      workspace={navigation.workspace} chips={chips} source={siblingSource} links={links}>
+      {body}
+    </ReplyLinkFocus>
+  ) : body;
+  if (!imageDocument || !pictures?.entries.length) return content;
+  return <>{content}<MarkdownImages region={root} owner={imageDocument} pictures={pictures.entries} /></>;
 };
 
 export const MarkdownView = memo(MarkdownViewImpl);

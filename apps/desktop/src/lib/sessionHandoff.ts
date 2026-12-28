@@ -28,6 +28,56 @@ export function verifiedHistoryDisplay(snapshot: WorkspaceSnapshot, id: string, 
   });
 }
 
+/** A native resolution can retire the visible form before its reply IPC
+ * settles. Keep the display stable through both, without holding answers. */
+export class DisplayReviews {
+  private readonly sending = new Set<'permission' | 'question' | 'secret'>();
+  private readonly waiting = new Set<() => void>();
+
+  observe<T>(kind: 'permission' | 'question' | 'secret', report: (progress: T | null) => void) {
+    return (progress: T | null) => {
+      if (progress) this.sending.add(kind);
+      else this.sending.delete(kind);
+      report(progress);
+      this.check();
+    };
+  }
+
+  get delivering() { return this.sending.size > 0; }
+
+  wait(blocked: () => boolean) {
+    return new Promise<void>(resolve => {
+      const ready = () => {
+        if (blocked()) return;
+        this.waiting.delete(ready);
+        resolve();
+      };
+      this.waiting.add(ready);
+      ready();
+    });
+  }
+
+  check() {
+    for (const ready of this.waiting) ready();
+  }
+}
+
+/** A refresh after a decision is a read of the host display, not permission
+ * to adopt a different chat or a recycled ID. Include workers opened from Home. */
+export function sameHandoffTarget(receipt: WorkspaceSnapshot, current: WorkspaceSnapshot, id: string) {
+  const chat = receipt.session;
+  if (!chat || chat.id !== id || !canonicalId(id) || !Number.isSafeInteger(chat.created_at) ||
+      chat.created_at <= 0 || !validAccessWorkspace(receipt.workspace_path) ||
+      current.workspace_path !== receipt.workspace_path ||
+      (chat.parent_id !== null && (!canonicalId(chat.parent_id) || chat.parent_id === id))) return false;
+  return [receipt, current].every(view => {
+    const rows = view.sessions.filter(row => row.id === id);
+    return rows.length === 1 && view.session?.id === id &&
+      [view.session, rows[0]].every(row => row.created_at === chat.created_at && row.parent_id === chat.parent_id) &&
+      view.messages.every(message => message.session_id === id);
+  });
+}
+
 /** This event has no authority to create a chat, change workspace, infer a
  * parent or authorize a navigation. The visible workbench owns the roster. */
 export function validExternalPrompt(board: WorkbenchState, event: ExternalPrompt): boolean {

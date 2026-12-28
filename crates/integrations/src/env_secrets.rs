@@ -599,15 +599,7 @@ impl EnvSecretStore {
         file: SecretsFile,
     ) -> Result<Vec<String>, EnvSecretError> {
         let workspace_key = canonical_workspace_key(workspace)?;
-        let mut values: Vec<String> = file
-            .global
-            .values()
-            .map(|record| record.value.clone())
-            .collect();
-        if let Some(entries) = file.projects.get(&workspace_key) {
-            values.extend(entries.values().map(|record| record.value.clone()));
-        }
-        Ok(values)
+        Ok(file.redactions_for(&workspace_key, cfg!(windows)))
     }
 
     /// Read and validate the store document. A missing file is an empty store.
@@ -749,6 +741,37 @@ fn store_lock() -> std::sync::MutexGuard<'static, ()> {
     STORE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl SecretsFile {
+    fn redactions_for(&self, key: &str, windows: bool) -> Vec<String> {
+        let mut values: Vec<_> = self.global.values().map(|row| row.value.clone()).collect();
+        let mut include = |scope: &str| {
+            if let Some(entries) = self.projects.get(scope) {
+                values.extend(entries.values().map(|row| row.value.clone()));
+            }
+        };
+        include(key);
+        // Windows canonicalization normally returns a verbatim path. CLI
+        // workspaces and older local data can use its ordinary spelling.
+        // Hide both sets of values, including overrides of the same name.
+        // Never use an alternate key for resolving, editing or listing.
+        if windows {
+            if let Some(path) = key.strip_prefix("//?/") {
+                if let Some(unc) = path.strip_prefix("UNC/") {
+                    if unc.split_once('/').is_some_and(|(host, share)| {
+                        !host.is_empty() && !share.is_empty() && !share.starts_with('/')
+                    }) {
+                        include(&format!("//{unc}"));
+                    }
+                } else if matches!(path.as_bytes(), [letter, b':', b'/', ..] if letter.is_ascii_alphabetic())
+                {
+                    include(path);
+                }
+            }
+        }
+        values
+    }
 }
 
 /// Canonical, normalized project-scope key for `workspace`.
@@ -1033,6 +1056,80 @@ mod tests {
             resolved.get("GLOBAL_API_KEY").map(String::as_str),
             Some("global-123456")
         );
+    }
+
+    #[test]
+    fn windows_project_redaction_includes_ordinary_and_verbatim_keys_without_merging_other_workspaces(
+    ) {
+        let scope = |value: &str| {
+            BTreeMap::from([(
+                "LOCAL_DEPLOY".to_owned(),
+                SecretRecord {
+                    value: value.to_owned(),
+                    updated_at: 1,
+                },
+            )])
+        };
+        for (canonical, ordinary) in [
+            ("//?/C:/Users/Lab/test", "C:/Users/Lab/test"),
+            ("//?/D:/", "D:/"),
+            ("//?/UNC/files/share/猫", "//files/share/猫"),
+        ] {
+            let mut file = SecretsFile::empty();
+            file.global = scope("global");
+            file.projects.insert(canonical.into(), scope("exact"));
+            file.projects.insert(ordinary.into(), scope("display"));
+            file.projects
+                .insert(format!("{ordinary}-other"), scope("unrelated"));
+            assert_eq!(
+                file.redactions_for(canonical, true),
+                ["global", "exact", "display"]
+            );
+            assert_eq!(file.redactions_for(canonical, false), ["global", "exact"]);
+            file.projects.remove(canonical);
+            assert_eq!(file.redactions_for(canonical, true), ["global", "display"]);
+            assert_eq!(file.redactions_for(ordinary, true), ["global", "display"]);
+        }
+        for (canonical, unrelated) in [
+            ("//?/Volume{test}/file", "Volume{test}/file"),
+            ("//?/GLOBALROOT/Device/Foo", "GLOBALROOT/Device/Foo"),
+            ("//?/UNC//share", "///share"),
+            ("//?/C:relative", "C:relative"),
+            ("//./C:/lab", "C:/lab"),
+        ] {
+            let mut file = SecretsFile::empty();
+            file.projects.insert(unrelated.into(), scope("other"));
+            assert!(file.redactions_for(canonical, true).is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_project_spelling_is_redaction_only_and_cannot_supply_a_child_environment() {
+        let (_temp, workspace, store) = setup();
+        let canonical = canonical_workspace_key(&workspace).unwrap();
+        let display = canonical.strip_prefix("//?/").unwrap();
+        let contents = serde_json::json!({
+            "version":1,
+            "projects":{(display): {"OTHER_LABEL":{"value":"display-fixture","updated_at":1}}}
+        })
+        .to_string();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), &contents).unwrap();
+        assert_eq!(
+            store.inspection_values(&workspace, &contents).unwrap(),
+            ["display-fixture"]
+        );
+        assert_eq!(
+            store.redaction_values(&workspace).unwrap(),
+            ["display-fixture"]
+        );
+        assert!(store.resolve(&workspace).unwrap().is_empty());
+        assert!(store.list_project(&workspace).unwrap().is_empty());
+        assert!(!store
+            .remove(&workspace, "OTHER_LABEL", EnvSecretScope::Project)
+            .unwrap());
+        assert_eq!(std::fs::read_to_string(store.path()).unwrap(), contents);
     }
 
     #[test]

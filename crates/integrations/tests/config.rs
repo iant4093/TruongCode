@@ -3091,6 +3091,44 @@ fn a_replacement_endpoint_can_keep_serving_a_retired_catalog_model() {
 }
 
 #[test]
+fn gateway_output_and_effort_updates_do_not_override_local_models_or_move_defaults() {
+    use opencode_integrations::config::merge_model_catalogs;
+    let bundled = load_model_catalog(None).unwrap();
+    let mut custom = opencode_core::ModelCatalog::default();
+    let mut router = bundled.provider("openrouter").unwrap().clone();
+    router.base_url = "https://example.invalid/v1".into();
+    custom.providers.push(router);
+    let mut free = bundled.model("openrouter/free").unwrap().clone();
+    assert_eq!(free.max_output, 8_000);
+    free.max_output = 4_096;
+    free.reasoning_efforts = Some(vec![ReasoningEffort::Medium]);
+    custom.models.push(free.clone());
+    let merged = merge_model_catalogs(&bundled, &custom);
+    assert_eq!(merged.model(&free.id), Some(&free));
+    let glm = "z-ai/glm-5.3:free";
+    assert_eq!(bundled.model(glm).unwrap().max_output, 131_072);
+    assert!(merged.model(glm).unwrap().reasoning_efforts().is_empty());
+    assert_eq!(
+        merged
+            .model("deepseek/deepseek-v4.1-flash-1214")
+            .unwrap()
+            .reasoning_efforts,
+        None
+    );
+    assert!(merged
+        .models
+        .iter()
+        .map(|row| &row.id)
+        .eq(bundled.models.iter().map(|row| &row.id)));
+    let inkling = "accounts/fireworks/models/inkling-2-small";
+    assert_eq!(merged.model(inkling), bundled.model(inkling));
+    assert_eq!(
+        merged.model(inkling).unwrap().reasoning_efforts().first(),
+        Some(&ReasoningEffort::Minimal)
+    );
+}
+
+#[test]
 fn custom_provider_routes_do_not_inherit_endpoint_specific_effort_controls() {
     use opencode_integrations::config::merge_model_catalogs;
     let bundled = load_model_catalog(None).unwrap();

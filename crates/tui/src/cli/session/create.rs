@@ -1,7 +1,7 @@
 //! Reserve a real UUID before a script has a prompt to send. Never accept
 //! a caller-supplied identity or reuse a deleted conversation's sidecars.
 
-use super::super::{model, runtime, CliError, CliMode, EXIT_SUCCESS};
+use super::super::{model, runtime, CliError, CliMode, FlagError, EXIT_SUCCESS};
 use crate::{tui::sessions::validate_session_title, worktrees::WorkspaceDirectory};
 use clap::Args;
 use opencode_core::{normalize_path, AgentMode};
@@ -36,6 +36,12 @@ pub(super) struct NewArgs {
     /// Print a JSON object containing session_id instead of the bare UUID.
     #[arg(long)]
     json: bool,
+}
+
+impl NewArgs {
+    pub(super) fn requested_mode(&self) -> Result<Option<CliMode>, FlagError> {
+        CliMode::requested(self.mode, self.agent.as_deref())
+    }
 }
 
 fn error(message: &str) -> CliError {
@@ -135,7 +141,7 @@ fn primary<'a>(
 
 pub(super) fn command(args: NewArgs) -> Result<i32, CliError> {
     let title = title(args.title.as_deref().unwrap_or("New session"))?;
-    let mode = CliMode::requested(args.mode, args.agent.as_deref())?;
+    let mode = args.requested_mode()?;
     let root = runtime::current_workspace_root()?;
     let changed = || error("Cannot confirm the current workspace. Retry from its directory.");
     let workspace = WorkspaceDirectory::open(&root).map_err(|_| changed())?;

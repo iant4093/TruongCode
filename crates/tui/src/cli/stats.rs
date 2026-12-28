@@ -14,6 +14,7 @@ mod calendar;
 pub(super) mod layout;
 mod local;
 mod targets;
+pub use targets::Cost as CostTarget;
 
 /// Milliseconds in a UTC calendar day.
 pub const DAY: i64 = 86_400_000;

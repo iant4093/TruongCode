@@ -4,7 +4,7 @@
 mod form;
 pub(super) mod screen;
 
-use super::{Cli, BIN_NAME};
+use super::{Cli, CliMode, FlagError, BIN_NAME};
 use clap::{Command, CommandFactory, FromArgMatches, Parser};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use form::{children, Field};
@@ -232,6 +232,38 @@ struct ReviewAnswer {
     shown: Option<(u16, u16)>,
 }
 
+// Only check what the parsed arguments establish. Files, configuration,
+// sessions and providers remain unopened until the reviewed command runs.
+fn validate_review(cli: &Cli) -> Result<(), FlagError> {
+    use super::Command as Action;
+
+    let interactive = match &cli.command {
+        Some(Action::Session(args)) => return args.validate_review(),
+        Some(Action::Run(args)) => {
+            args.validate_denial_output()?;
+            let mode = args.validate_launch()?;
+            if args.stdin {
+                // The wizard requires terminal input for its entire lifetime.
+                super::stdin::validate_source(true)?;
+            }
+            let attachments = !args.files.is_empty()
+                || !args.context_files.is_empty()
+                || !args.references.is_empty();
+            args.validate_prompt(
+                attachments,
+                args.output_last_message.is_some() || args.output_schema.is_some(),
+            )?;
+            return super::worktree::validate_scope(args, mode);
+        }
+        Some(Action::Mini(args)) => &args.interactive,
+        Some(Action::Tui(args)) => args,
+        None => &cli.interactive,
+        _ => return Ok(()),
+    };
+    CliMode::requested(interactive.mode, interactive.agent.as_deref())?;
+    Ok(())
+}
+
 struct Wizard<'a> {
     root: &'a Command,
     path: Vec<&'a Command>,
@@ -407,6 +439,16 @@ impl<'a> Wizard<'a> {
                 }
             }
             Ok(cli) => {
+                if let Err(issue) = validate_review(&cli) {
+                    if let Some(index) = fields
+                        .iter()
+                        .position(|field| field.arg.get_id().as_str() == issue.field)
+                    {
+                        self.selected = index;
+                    }
+                    self.error = Some(issue.message.into());
+                    return;
+                }
                 self.approved = Some(Box::new(cli));
                 self.answer = None;
                 self.scroll = 0;
@@ -595,6 +637,29 @@ impl<'a> Wizard<'a> {
             "Input rejected. Use plain text up to 16 KiB per value."
         };
         self.error = Some(message.into());
+    }
+
+    // An event already waiting before the review is painted cannot
+    // authorize that review. Keep refusals and discard the rest, including
+    // any queued arrow choice that could otherwise arm a later Enter.
+    fn queued_review_event(&mut self, event: Event) -> Step {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Release => return Step::Stay,
+            Event::Key(key)
+                if key.code == KeyCode::Esc
+                    || printable(key) && matches!(key.code, KeyCode::Char('n' | 'N'))
+                    || key.modifiers == KeyModifiers::CONTROL
+                        && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D')) =>
+            {
+                return self.handle(Event::Key(key));
+            }
+            Event::Paste(text) => drop(zeroize::Zeroizing::new(text)),
+            Event::FocusGained => return Step::Stay,
+            _ => {}
+        }
+        self.answer = None;
+        self.error = Some("Early input ignored. Review before confirming.".into());
+        Step::Stay
     }
 
     fn handle(&mut self, event: Event) -> Step {

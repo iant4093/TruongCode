@@ -841,6 +841,9 @@ export function adoptSentSession(
 export interface SnapshotOptions {
   /** Drop session-scoped extras (used when switching workspace/session). */
   fresh?: boolean;
+  /** A rename can arrive while a committed display waits for user input.
+   * Only its titles may cross to an otherwise fresh board. */
+  titleSource?: Pick<WorkbenchState, 'workspacePath' | 'sessions'>;
   /** Rewinds replace the conversation even when the chat ID stays the same. */
   resetTodos?: boolean;
   /** A background finish may race the displayed prompt's first save. */
@@ -1159,8 +1162,9 @@ export function stateFromSnapshot(
   // promote a worker to a root if either record identifies a parent. This
   // also protects one-turn Fast consent and command-specific attachment checks.
   const displayed = snapshot.session;
-  const previousRows = !fresh && previous.workspacePath === snapshot.workspace_path
-    ? uniqueRows(previous.sessions) : null;
+  const titles = fresh ? options.titleSource : previous;
+  const previousRows = titles?.workspacePath === snapshot.workspace_path
+    ? uniqueRows(titles.sessions) : null;
   const sessions = sortSessionsNewestFirst(snapshot.sessions.map((item) => {
     const listed = latestTitle(latestTitle(item, displayed), previousRows?.get(item.id));
     if (!displayed || displayed.id !== listed.id) return listed;

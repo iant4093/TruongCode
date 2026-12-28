@@ -13,13 +13,18 @@ const bridge = vi.hoisted(() => ({
   invoke: async (_name: string, _args?: unknown): Promise<unknown> => undefined,
   open: vi.fn(),
   agent: null as ((event: { payload: unknown }) => void) | null,
+  events: new Map<string, (event: { payload: unknown }) => void>(),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (name: string, args?: unknown) => bridge.invoke(name, args) }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, receive: typeof bridge.agent) => {
     if (name === 'agent-event') bridge.agent = receive;
-    return () => { if (bridge.agent === receive) bridge.agent = null; };
+    if (receive) bridge.events.set(name, receive);
+    return () => {
+      if (bridge.agent === receive) bridge.agent = null;
+      if (bridge.events.get(name) === receive) bridge.events.delete(name);
+    };
   },
 }));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
@@ -596,6 +601,272 @@ it('preserves a permission request when a delayed restore resolves, and blocks r
   expect(loadClosedTabs()).toHaveLength(1);
   expect(opens).toHaveLength(1);
   expect(requests).not.toContain('reply_permission');
+});
+
+const signal = (name: string, payload: unknown) => act(async () => { bridge.events.get(name)!({ payload }); });
+const permission = { id: 'approval', action: 'edit', session_id: main.id, target: 'main.rs' };
+const askPermission = () => signal('agent-event', { type: 'permission_requested', request: permission });
+const withdrawPermission = () => signal('agent-event', {
+  type: 'permission_resolved', request_id: permission.id, decision: 'deny',
+});
+const question = { id: 'question', session_id: main.id, call_id: 'query', created_at: NOW,
+  questions: [{ question: 'Check the result?', options: [{ label: 'Review' }], multiple: false, custom: true }] };
+const secret = { id: 'secret', session_id: main.id, call_id: 'configuration', created_at: NOW,
+  name: 'EXAMPLE_LOCAL', scope: 'project' };
+const withdrawQuestion = () => signal('question-resolved', { id: question.id, status: 'cancelled' });
+const withdrawSecret = () => signal('secret-resolved', { ...secret, status: 'cancelled' });
+const composer = () => get('.composer-input') as HTMLTextAreaElement;
+const locked = () => composer().readOnly || composer().disabled;
+
+async function interruptedRestore() {
+  const { restart, opens } = await closeForRestart();
+  await restart();
+  let finish!: (snapshot: ReturnType<typeof displayed>) => void;
+  bridge.open.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const call = bridge.invoke;
+  const refresh = vi.fn(async () => displayed(local.id));
+  bridge.invoke = (name, args) => name === 'bootstrap' ? refresh() : call(name, args);
+  await reopen();
+  expect(locked()).toBe(true);
+  return { refresh, opens, finish: () => act(async () => finish(displayed(local.id))) };
+}
+
+it.each([
+  ['.permission-dialog', askPermission, withdrawPermission],
+  ['.question-dock', () => signal('question-asked', question), withdrawQuestion],
+  ['.secret-prompt-dialog', () => signal('secret-requested', secret), withdrawSecret],
+] as const)('holds a restored tab through %s and reconciles once after withdrawal', async (selector, ask, withdraw) => {
+  const { finish, refresh, opens } = await interruptedRestore();
+  await ask();
+  const prompt = get(selector);
+  expect(prompt).not.toBeNull();
+  await finish();
+  expect(get(selector)).toBe(prompt);
+  expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
+  expect(composer().value).toBe('Private draft');
+  expect(locked()).toBe(true);
+  await reopen();
+  expect(loadClosedTabs()).toHaveLength(1);
+  expect(refresh).not.toHaveBeenCalled();
+  await withdraw();
+  expect(get(selector)).toBeNull();
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(opens).toHaveLength(1);
+  expect(tab(localTab).getAttribute('aria-selected')).toBe('true');
+  expect(composer().value).toBe('');
+  expect(locked()).toBe(false);
+  expect(loadDrafts()[draftStorageKey(main.id)]).toBe('Private draft');
+  expect(loadClosedTabs()).toHaveLength(0);
+  expect(requests.filter(name => /reply_permission|answer_question|skip_question|skip_secret/.test(name))).toEqual([]);
+});
+
+it('waits for the deliberate denial receipt even if the host removes the dialog first', async () => {
+  const { refresh, finish, opens } = await interruptedRestore();
+  const call = bridge.invoke;
+  let ack!: (ok: boolean) => void;
+  const reply = vi.fn((_args: unknown) => new Promise<boolean>(resolve => { ack = resolve; }));
+  bridge.invoke = (name, args) => name === 'reply_permission' ? reply(args) : call(name, args);
+  await askPermission();
+  await finish();
+  await click(get('[data-decision="deny"]'));
+  expect(reply).toHaveBeenCalledExactlyOnceWith({ requestId: permission.id, decision: 'deny' });
+  await withdrawPermission();
+  expect(get('.permission-dialog')).toBeNull();
+  expect(refresh).not.toHaveBeenCalled();
+  expect(locked()).toBe(true);
+  await act(async () => ack(true));
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(opens).toHaveLength(1);
+  expect(tab(localTab).getAttribute('aria-selected')).toBe('true');
+  expect(locked()).toBe(false);
+});
+
+it('keeps a declined delivery open for a deliberate retry and waits for the next question', async () => {
+  const { refresh, finish } = await interruptedRestore();
+  const call = bridge.invoke;
+  const deny = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const skip = vi.fn().mockResolvedValue({ id: question.id, status: 'skipped' });
+  bridge.invoke = async (name, args) => {
+    if (name === 'reply_permission') return deny(args);
+    if (name === 'check_permission_pending') return true;
+    if (name === 'skip_question') return skip(args);
+    return call(name, args);
+  };
+  await askPermission();
+  await signal('question-asked', question);
+  await finish();
+  await click(get('[data-decision="deny"]'));
+  expect(deny).toHaveBeenCalledTimes(1);
+  expect(get('.permission-dialog')).not.toBeNull();
+  expect(locked()).toBe(true);
+  await click(get('[data-decision="deny"]'));
+  expect(deny).toHaveBeenCalledTimes(2);
+  expect(get('.permission-dialog')).toBeNull();
+  expect(refresh).not.toHaveBeenCalled();
+  expect(locked()).toBe(true);
+  await click(get('.question-skip'));
+  expect(skip).toHaveBeenCalledExactlyOnceWith({ questionId: question.id });
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(tab(localTab).getAttribute('aria-selected')).toBe('true');
+  expect(locked()).toBe(false);
+});
+
+it('retires delayed worker refreshes with the workbench that scheduled them', async () => {
+  await mount();
+  const call = bridge.invoke;
+  const refresh = vi.fn(async () => displayed(main.id));
+  bridge.invoke = (name, args) => name === 'bootstrap' ? refresh() : call(name, args);
+  const finish = () => signal('agent-event', {
+    type: 'turn_finished', session_id: worker.id, reason: 'completed', steps: 1,
+  });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await finish();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    expect(refresh).toHaveBeenCalledTimes(2);
+    await finish();
+    expect(refresh).toHaveBeenCalledTimes(3);
+    act(() => root.unmount());
+    root = createRoot(container);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(refresh).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['before', 'after'])('holds an approval when a completion refresh starts %s the switch receipt', async timing => {
+  const { finish, opens, refresh } = await interruptedRestore();
+  await askPermission();
+  const dialog = get('.permission-dialog');
+  let resolve!: (value: ReturnType<typeof displayed>) => void;
+  if (timing === 'after') await finish();
+  else refresh.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  await signal('agent-event', { type: 'turn_finished', session_id: worker.id, reason: 'completed', steps: 1 });
+  if (timing === 'before') {
+    await finish();
+    await act(async () => resolve(displayed(local.id)));
+  } else expect(refresh).not.toHaveBeenCalled();
+  expect(locked()).toBe(true);
+  expect(get('.permission-dialog')).toBe(dialog);
+  expect(composer().value).toBe('Private draft');
+  expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
+  await withdrawPermission();
+  expect(locked()).toBe(false);
+  expect(opens).toHaveLength(1);
+  expect(tab(localTab).getAttribute('aria-selected')).toBe('true');
+});
+
+it('falls back to the verified committed chat after a stalled read and ignores its late response', async () => {
+  const { refresh, finish, opens } = await interruptedRestore();
+  let resolve!: (value: ReturnType<typeof displayed>) => void;
+  refresh.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  await askPermission();
+  await finish();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await withdrawPermission();
+    expect(locked()).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5001); });
+    expect(tab(localTab).getAttribute('aria-selected')).toBe('true');
+    expect(locked()).toBe(false);
+    await type(composer(), 'Destination draft');
+    await act(async () => resolve(displayed(other.id)));
+    expect(opens).toHaveLength(1);
+    expect(tab(localTab).getAttribute('aria-selected')).toBe('true');
+    expect(composer().value).toBe('Destination draft');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('keeps the exact destination’s newer title when the interrupted host refresh lags a rename', async () => {
+  const { refresh, finish } = await interruptedRestore();
+  let resolve!: (value: ReturnType<typeof displayed>) => void;
+  refresh.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  await askPermission();
+  await finish();
+  await withdrawPermission();
+  await signal('agent-event', {
+    type: 'session_updated', session_id: local.id, title: 'Rename during restore', updated_at: NOW + 50,
+  });
+  expect(container.textContent).toContain('Rename during restore');
+  await act(async () => resolve(displayed(local.id)));
+  expect(tab(localTab).getAttribute('aria-selected')).toBe('true');
+  expect(tab(localTab).textContent).toContain('Rename during restore');
+});
+
+it('keeps a second request arriving during reconciliation and uses only the later display', async () => {
+  const { refresh, finish, opens } = await interruptedRestore();
+  let resolve!: (value: ReturnType<typeof displayed>) => void;
+  refresh.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  const fresh = displayed(local.id);
+  refresh.mockResolvedValueOnce({ ...fresh, messages: [{ ...userMessage(MESSAGE_ID, 'Updated while deciding'), session_id: local.id }] });
+  await askPermission();
+  await finish();
+  await withdrawPermission();
+  expect(refresh).toHaveBeenCalledTimes(1);
+  await signal('secret-requested', secret);
+  const modal = get('.secret-prompt-dialog');
+  expect(modal).not.toBeNull();
+  await act(async () => resolve(displayed(local.id)));
+  expect(get('.secret-prompt-dialog')).toBe(modal);
+  expect(composer().value).toBe('Private draft');
+  expect(locked()).toBe(true);
+  await withdrawSecret();
+  expect(refresh).toHaveBeenCalledTimes(2);
+  expect(opens).toHaveLength(1);
+  expect(container.textContent).toContain('Updated while deciding');
+  expect(locked()).toBe(false);
+});
+
+it.each([true, false])('keeps an approval during a return to an archived tab’s origin (returned %s)', async returned => {
+  const { refresh, finish, opens } = await interruptedRestore();
+  await act(async () => changeVisibility('archived', local.id));
+  let settle!: (value: unknown) => void;
+  bridge.open.mockReturnValueOnce(new Promise(done => { settle = done; }));
+  await finish();
+  expect(opens).toHaveLength(2);
+  await askPermission();
+  const modal = get('.permission-dialog');
+  await act(async () => settle(returned ? displayed(main.id) : null));
+  expect(get('.permission-dialog')).toBe(modal);
+  expect(locked()).toBe(true);
+  expect(composer().value).toBe('Private draft');
+  expect(refresh).not.toHaveBeenCalled();
+  await withdrawPermission();
+  expect(locked()).toBe(false);
+  expect(refresh).toHaveBeenCalledTimes(returned ? 0 : 1);
+  expect(opens).toHaveLength(2);
+  expect(composer().value).toBe(returned ? 'Private draft' : '');
+  expect(loadDrafts()[draftStorageKey(main.id)]).toBe('Private draft');
+  expect(JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!).archived).toContain(local.id);
+  expect(requests).not.toContain('reply_permission');
+});
+
+it.each(['stale', 'foreign', 'duplicate', 'worker', 'failed'] as const)('keeps exact draft ownership after a %s reconciliation', async reason => {
+  const { refresh, finish, opens } = await interruptedRestore();
+  const target = displayed(local.id);
+  if (reason === 'failed') refresh.mockRejectedValueOnce(new Error('Private bridge diagnostic'));
+  else refresh.mockResolvedValueOnce({
+    ...target,
+    session: { ...local, created_at: reason === 'stale' ? local.created_at + 1 : local.created_at,
+      parent_id: reason === 'worker' ? main.id : null },
+    sessions: reason === 'duplicate' ? [...target.sessions, local] : target.sessions,
+    workspace_path: reason === 'foreign' ? remote : workspace,
+    messages: [{ ...userMessage(MESSAGE_ID, 'Unverified transcript'), session_id: local.id }],
+  });
+  await askPermission();
+  await finish();
+  await withdrawPermission();
+  expect(locked()).toBe(false);
+  expect(opens).toHaveLength(1);
+  expect(tab(reason === 'failed' ? localTab : liveTab).getAttribute('aria-selected')).toBe('true');
+  expect(loadClosedTabs()).toHaveLength(reason === 'failed' ? 0 : 1);
+  expect(composer().value).toBe(reason === 'failed' ? '' : 'Private draft');
+  expect(loadDrafts()[draftStorageKey(main.id)]).toBe('Private draft');
+  expect(container.textContent).not.toMatch(/Unverified transcript|Private bridge diagnostic/);
 });
 
 const olderOwner = { id: other.id, workspace_path: remote, created_at: other.created_at };

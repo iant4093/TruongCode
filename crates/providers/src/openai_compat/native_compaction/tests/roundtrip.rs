@@ -43,7 +43,7 @@ impl Provider for Local {
         if !response.status().is_success() {
             return Err(self
                 .adapter
-                .classify_http_error(response, private, Media::None, false)
+                .classify_http_error(&url, response, private, Media::None, false)
                 .await
                 .0);
         }

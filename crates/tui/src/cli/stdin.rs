@@ -2,7 +2,7 @@
 
 use std::io::{self, IsTerminal, Read};
 
-use super::CliError;
+use super::{CliError, FlagError};
 
 pub(super) const MAX_BYTES: usize = 1024 * 1024;
 
@@ -12,13 +12,19 @@ pub(super) fn is_blank(text: &str) -> bool {
     text.chars().all(|c| c.is_whitespace() || c == '\u{feff}')
 }
 
-pub(super) fn read_prompt(prefix: Option<String>) -> Result<String, CliError> {
-    let stdin = io::stdin();
-    if stdin.is_terminal() {
-        return Err(CliError::Message(
-            "--stdin requires a pipe or a redirected file.".into(),
+pub(super) fn validate_source(terminal: bool) -> Result<(), FlagError> {
+    if terminal {
+        return Err(FlagError::new(
+            "stdin",
+            "--stdin requires a pipe or a redirected file.",
         ));
     }
+    Ok(())
+}
+
+pub(super) fn read_prompt(prefix: Option<String>) -> Result<String, CliError> {
+    let stdin = io::stdin();
+    validate_source(stdin.is_terminal())?;
     let mut bytes = Vec::new();
     stdin
         .lock()

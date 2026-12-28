@@ -1010,3 +1010,55 @@ async fn prompt_parts_keep_the_original_mentions_and_real_media_beside_a_complet
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn sidebar_targets_follow_visible_receipts_and_reset_on_new_chat_without_sending() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.sidebar = true;
+    host.state.targets.cost = Some("0.12".parse().unwrap());
+    host.state.targets.tokens = Some(500);
+    let old = host.session_id;
+    let draw = |host: &mut Host| fork_picker::draw(host, 142, 33);
+    let empty = draw(&mut host);
+    assert_eq!(empty.matches("No receipts").count(), 2, "{empty}");
+    let event = step(old, Uuid::new_v4(), "test-model", [100, 50, 20, 30], 0.08);
+    host.handle_agent_event(event.clone());
+    host.handle_agent_event(event);
+    let first = draw(&mut host);
+    assert!(
+        first.contains("Cost target      $0.04 left")
+            && first.contains("Token target     300 left"),
+        "{first}"
+    );
+    host.handle_agent_event(step(
+        old,
+        Uuid::new_v4(),
+        "test-model",
+        [100, 100, 0, 100],
+        0.04,
+    ));
+    let exact = draw(&mut host);
+    assert_eq!(exact.matches("Reached").count(), 2, "{exact}");
+    host.new_session();
+    let new = host.session_id;
+    assert_ne!(new, old);
+    host.handle_agent_event(step(
+        old,
+        Uuid::new_v4(),
+        "test-model",
+        [500, 0, 0, 0],
+        0.12,
+    ));
+    let reset = draw(&mut host);
+    assert_eq!(reset.matches("No receipts").count(), 2, "{reset}");
+    host.state
+        .restore_usage(&Message::text(new, Role::Assistant, "no price", 0));
+    host.handle_agent_event(step(new, Uuid::new_v4(), "test-model", [10, 0, 0, 0], 0.02));
+    let partial = draw(&mut host);
+    assert_eq!(partial.matches("Incomplete").count(), 2, "{partial}");
+    assert!(!partial.contains("no price") && !partial.contains("$0.1 left"));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

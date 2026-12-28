@@ -102,7 +102,12 @@ async fn check_reply_set(inline: bool, distinct: bool) {
             term.send(b"\x1bl");
             screen.check(
                 &mut term,
-                &["Linked chats", "@private_title", "Enter open"],
+                &[
+                    "Linked chats",
+                    "@private_title",
+                    "Review @private_title, please.",
+                    "Enter open",
+                ],
                 &["RECENT_REPLY"],
             );
             term.send(b"\x1b");

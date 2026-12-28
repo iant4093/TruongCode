@@ -782,6 +782,100 @@ Good = "synthetic-valid"
 }
 
 #[test]
+fn switch_receipt_rechecks_saved_labels_after_the_picker_without_reverting_other_edits() {
+    for case in [
+        "stable",
+        "unrelated",
+        "was_private",
+        "profile",
+        "provider",
+        "combined",
+        "inactive",
+        "variable",
+        "unavailable",
+        "target",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let store = paths.auth_store();
+        store
+            .save_profile("openai", "Work", "synthetic-work")
+            .unwrap();
+        store.save_profile("openai", "Home", KEY).unwrap();
+        if case == "was_private" {
+            store.save_profile("later", "Other", "openai").unwrap();
+        }
+        let catalog = root.path().join("catalog.toml");
+        fs::write(&catalog, CATALOG).unwrap();
+        let mut cmd = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &["auth", "switch", "openai"],
+        );
+        cmd.env("OPENCODE_RS_MODELS", &catalog);
+        let overridden = matches!(case, "variable" | "unavailable");
+        if overridden {
+            cmd.env("TEST_CATALOG_KEY", "synthetic-env");
+        }
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(
+            &mut term,
+            &["Switch Profile", "2. Work", "Choose a profile number"],
+        );
+        let oversized;
+        let value = match case {
+            "target" => {
+                store
+                    .save_profile("openai", "Home", "synthetic-changed")
+                    .unwrap();
+                None
+            }
+            "unrelated" | "was_private" => Some("synthetic-other"),
+            "profile" => Some("Work"),
+            "provider" => Some("openai"),
+            "combined" => Some("Work for openai"),
+            "inactive" => {
+                store.save_profile("later", "Old", "Work").unwrap();
+                Some("synthetic-new")
+            }
+            "variable" => Some("TEST_CATALOG_KEY"),
+            "unavailable" => {
+                oversized = "X".repeat(opencode_integrations::config::AuthStore::BACKUP_MAX_BYTES);
+                Some(oversized.as_str())
+            }
+            _ => None,
+        };
+        if let Some(value) = value {
+            store.save_profile("later", "Other", value).unwrap();
+        }
+        let edited = store.load().unwrap();
+        assert_eq!(store.inspect().is_none(), case == "unavailable");
+        term.send(b"2\r");
+        wait_for_export_exit(&mut term, i32::from(case == "target"));
+        let primary = Pty::primary(&term.bytes);
+        let after = store.load().unwrap();
+        assert_eq!(after.providers.get("later"), edited.providers.get("later"));
+        if case == "target" {
+            assert_eq!(after, edited);
+            assert!(primary.contains("changed. Review it again."));
+            assert!(!primary.contains("Selected"));
+        } else {
+            assert_eq!(after.providers["openai"].active_profile(), "Work");
+            assert!(after.providers["openai"].api_key == "synthetic-work");
+            if matches!(case, "stable" | "unrelated") {
+                assert!(primary.contains("Selected Work for openai."), "{case}");
+            } else {
+                assert!(primary.contains("Selected a saved profile."), "{case}");
+                assert!(!primary.contains("Work") && !primary.contains("openai"));
+            }
+            assert_eq!(primary.contains("still takes precedence."), overridden);
+        }
+        private_output(&term);
+    }
+}
+
+#[test]
 fn switch_provider_picker_keeps_original_numbers_and_recovers_from_bad_current_keys() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());

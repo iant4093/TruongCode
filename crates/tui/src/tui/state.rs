@@ -2975,6 +2975,7 @@ pub struct AppState {
     /// Summed token usage and cost for the active session.
     pub tokens: TokenTotals,
     pub(super) usage: super::usage::Usage,
+    pub(super) targets: super::usage::Targets,
     pub(super) debug: Box<super::debug::Monitor>,
     /// Whether a turn (or explicit compaction) is running.
     pub busy: bool,
@@ -3364,6 +3365,7 @@ impl AppState {
             status_folder: None,
             tokens: TokenTotals::default(),
             usage: Default::default(),
+            targets: Default::default(),
             busy: false,
             retrying: None,
             retry_owner: None,

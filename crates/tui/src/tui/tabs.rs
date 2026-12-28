@@ -293,6 +293,9 @@ pub(super) struct Link<Revision = Uuid> {
     pub destination: Destination,
     // Only a keyboard review can cycle between multiple visible links.
     pub choices: Box<[Destination]>,
+    // Only a keyboard review made with the entire reply visible can
+    // quote its context. Never snapshot the text or the target's title.
+    pub visible_reply: Option<blake3::Hash>,
     pub index: usize,
     pub message: Uuid,
     pub created: i64,

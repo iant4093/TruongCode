@@ -527,3 +527,74 @@ fn stats_token_display_reflows_on_a_real_terminal_and_never_enters_scrollback() 
         }
     }
 }
+
+#[test]
+fn launch_targets_show_the_active_chat_and_never_persist_in_the_transcript() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let args = [
+            if mini { "mini" } else { "tui" },
+            "--cost-target",
+            "0.50",
+            "--token-target",
+            "16",
+        ];
+        let (mut command, _) = Pty::session_fixture(
+            root.path(),
+            "http://127.0.0.1:1",
+            &args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            canonicalize_workspace(&root.path().join("project")).unwrap(),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db
+            .create_session(&NewSession::new(
+                normalize_path(&paths.workspace_root),
+                "fixture",
+            ))
+            .unwrap()
+            .id;
+        command.args(["-s", &id.to_string()]);
+        db.append_message(&Message::new(
+            id,
+            Role::Assistant,
+            vec![
+                MessagePart::text("RECORDED_USAGE"),
+                MessagePart::step_meta("fixture", 12, 4, 0, 0, 0.125),
+            ],
+            opencode_core::now_millis(),
+        ))
+        .unwrap();
+        let mut term = Pty::attach_with_size(command, false, geometry(40, 112));
+        term.wait_for_draft_frame("RECORDED_USAGE");
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(40.try_into().unwrap(), 112.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        term.send(b"/usage\r");
+        let expected = if mini {
+            "Cost target $0.5 · Displayed only"
+        } else {
+            "Cost target $0.5 · $0.375 left"
+        };
+        screen.check(
+            &mut term,
+            &[
+                "Local targets · advisory only",
+                expected,
+                "Token target 16 · Reached",
+            ],
+            &["PRIVATE_"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap().len(), 1);
+        assert!(!Pty::primary(&term.bytes).contains("Local targets"));
+    }
+}

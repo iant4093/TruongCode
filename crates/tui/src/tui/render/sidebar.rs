@@ -164,6 +164,14 @@ fn rows(
     } else {
         rows.push(Line::styled("Tracked cost     —", muted));
     }
+    for target in state.usage_targets() {
+        let ink = if target.reached {
+            style.fg(theme.warning)
+        } else {
+            muted
+        };
+        rows.push(Line::styled(target.sidebar(), ink));
+    }
     rows.push(Line::default());
     // Losing focus or opening the palette retires buttons without
     // expanding a section. The transient drawer always uses open folds.

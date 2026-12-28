@@ -358,8 +358,14 @@ impl SqliteRepository {
         {
             return Err(invalid_history());
         }
-        if wal.as_ref().is_some_and(|(_, metadata)| metadata.len() > 0) {
-            validate_wal_header(&path)?;
+        if let Some((id, meta)) = wal.filter(|(_, f)| f.len() > 0) {
+            validate_pinned_wal(
+                &path,
+                directory.ok_or_else(invalid_history)?,
+                id,
+                meta.len(),
+                || {},
+            )?;
         }
         let verify = || {
             if parent_id(parent).map_err(|_| invalid_history())? != directory
@@ -2078,11 +2084,56 @@ fn existing_database_path(input: &Path) -> Result<std::path::PathBuf, StorageErr
 // the file signature before opening the database. Leave frame checks and
 // recovery to SQLite. Never open the main DB or shared lock file by hand.
 fn validate_wal_header(path: &Path) -> Result<(), StorageError> {
+    use approvals::readonly::{entry, parent_id};
+    let parent = path.parent().ok_or_else(invalid_history)?.canonicalize()?;
+    let directory = parent_id(&parent)?.ok_or_else(invalid_history)?;
+    let mut name = path.file_name().ok_or_else(invalid_history)?.to_owned();
+    name.push("-wal");
+    let (id, meta) = entry(&parent.join(name), false)?.ok_or_else(invalid_history)?;
+    validate_pinned_wal(path, directory, id, meta.len(), || {})
+}
+
+fn validate_pinned_wal(
+    path: &Path,
+    directory: (u64, u64),
+    expected: (u64, u64),
+    minimum: u64,
+    between_reads: impl FnOnce(),
+) -> Result<(), StorageError> {
+    use approvals::readonly::{entry, id, parent_id};
+    use std::io::{Read, Seek};
     let parent = path.parent().ok_or_else(invalid_history)?.canonicalize()?;
     let mut name = path.file_name().ok_or_else(invalid_history)?.to_owned();
     name.push("-wal");
-    let header = crate::guarded_file::read_regular_prefix(&parent, Path::new(&name), 12)
-        .ok_or_else(invalid_history)?;
+    let (dir, mut wal) =
+        crate::guarded_file::open_wal(&parent, &name).ok_or_else(invalid_history)?;
+    let verify = |file: &std::fs::File, minimum: u64| {
+        let size = file.metadata()?.len();
+        if id(&dir)? != directory || id(file)? != expected || size < minimum.max(32) {
+            return Err(invalid_history());
+        }
+        Ok(size)
+    };
+    // A live writer may append frames at any point. Requiring the entire
+    // file's length and timestamp to stay fixed rejects healthy histories.
+    // Instead require the same complete header (including both salts),
+    // monotonically increasing length and the original pinned identities.
+    let before = verify(&wal, minimum)?;
+    let mut header = [0u8; 32];
+    wal.read_exact(&mut header).map_err(|_| invalid_history())?;
+    between_reads();
+    let observed = verify(&wal, before)?;
+    wal.rewind().map_err(|_| invalid_history())?;
+    let mut second = [0u8; 32];
+    wal.read_exact(&mut second).map_err(|_| invalid_history())?;
+    let after = verify(&wal, observed)?;
+    if second != header
+        || parent_id(&parent)? != Some(directory)
+        || !entry(&parent.join(name), false)?
+            .is_some_and(|(key, meta)| key == expected && meta.len() >= after)
+    {
+        return Err(invalid_history());
+    }
     let mut fields = header
         .chunks_exact(4)
         .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
@@ -2478,6 +2529,89 @@ mod tests {
         std::fs::remove_file(&db).unwrap();
         assert!(SqliteRepository::open_existing(&db).unwrap().is_none());
         assert!(!db.exists());
+    }
+
+    #[test]
+    fn live_wal_admission_accepts_appended_frames_and_keeps_the_original_database() {
+        use approvals::readonly::{entry, parent_id};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("live.db");
+        let wal = temp.path().join("live.db-wal");
+        let owner = SqliteRepository::open(&path).unwrap();
+        owner
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        let session = owner
+            .create_session(&NewSession::new("/scope", "local"))
+            .unwrap();
+        let dir = parent_id(&temp.path().canonicalize().unwrap())
+            .unwrap()
+            .unwrap();
+        let (id, original) = entry(&wal, false).unwrap().unwrap();
+        let length = original.len();
+        assert!(length > 32);
+        validate_pinned_wal(&path, dir, id, length, || {
+            owner
+                .update_session_title(session.id, "during admission")
+                .unwrap();
+        })
+        .unwrap();
+        assert!(wal.metadata().unwrap().len() > length);
+        let second = SqliteRepository::open_existing(&path).unwrap().unwrap();
+        assert_eq!(
+            second.get_session(session.id).unwrap().unwrap().title,
+            "during admission"
+        );
+        assert_eq!(
+            owner.list_sessions().unwrap(),
+            second.list_sessions().unwrap()
+        );
+    }
+
+    #[test]
+    fn wal_admission_rejects_replaced_logs_truncation_and_new_checkpoint_salts() {
+        use approvals::readonly::{entry, parent_id};
+        use std::io::{Seek, SeekFrom, Write};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.db");
+        let wal = temp.path().join("state.db-wal");
+        let dir = parent_id(&temp.path().canonicalize().unwrap())
+            .unwrap()
+            .unwrap();
+        let mut header = [0u8; 48];
+        for (index, word) in [0x377f0682u32, 3_007_000, 4096].iter().enumerate() {
+            header[4 * index..4 * index + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        std::fs::write(&wal, header).unwrap();
+        let (id, _) = entry(&wal, false).unwrap().unwrap();
+        let verify = |change: fn(&Path)| validate_pinned_wal(&path, dir, id, 48, || change(&wal));
+        verify(|_| {}).unwrap();
+        assert!(verify(|file| {
+            let mut write = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+            write.seek(SeekFrom::Start(20)).unwrap();
+            write.write_all(&[1, 2, 3, 4]).unwrap();
+            write.set_len(96).unwrap();
+        })
+        .is_err());
+        std::fs::write(&wal, header).unwrap();
+        assert!(verify(|file| std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_len(32)
+            .unwrap())
+        .is_err());
+        std::fs::rename(&wal, temp.path().join("previous")).unwrap();
+        std::fs::write(&wal, header).unwrap();
+        assert!(verify(|_| {}).is_err());
+        let fresh = entry(&wal, false).unwrap().unwrap().0;
+        assert!(validate_pinned_wal(&path, (0, 0), fresh, 48, || {}).is_err());
+        std::fs::write(&wal, [0; 48]).unwrap();
+        assert!(validate_pinned_wal(&path, dir, fresh, 48, || {}).is_err());
+        std::fs::hard_link(&wal, temp.path().join("alias")).unwrap();
+        assert!(validate_pinned_wal(&path, dir, fresh, 48, || {}).is_err());
     }
 
     #[test]

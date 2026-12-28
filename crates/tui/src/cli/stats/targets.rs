@@ -10,7 +10,32 @@ const INVALID: &str = "use a positive USD amount up to 1000000000 with at most s
 /// Parse decimal USD directly into millionths. Neither an exponent nor
 /// rounding an out-of-range fraction should change an advisory threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Cost(u64);
+pub struct Cost(u64);
+
+impl Cost {
+    /// Return whole millionths left, rounding a fractional charge up.
+    /// None indicates that recorded usage has reached the target.
+    pub(crate) fn remaining(self, usd: f64) -> Option<u64> {
+        let rounded = near_millionth(usd);
+        let amount = rounded.unwrap_or(usd);
+        if amount >= self.usd() {
+            return None;
+        }
+        let micros = amount * MICROS as f64;
+        let charged = if rounded.is_some() {
+            micros.round()
+        } else {
+            micros.ceil()
+        };
+        Some(self.0.saturating_sub(charged as u64))
+    }
+    pub(crate) fn micros(self) -> u64 {
+        self.0
+    }
+    fn usd(self) -> f64 {
+        self.0 as f64 / MICROS as f64
+    }
+}
 
 impl FromStr for Cost {
     type Err = &'static str;
@@ -131,7 +156,7 @@ impl Targets {
     pub(super) fn new(args: &StatsArgs, stats: &Stats, checks: UsageChecks) -> Self {
         let missing = checks.missing_steps > 0;
         let cost_usd = args.cost_target.map(|cost| {
-            let target = cost.0 as f64 / MICROS as f64;
+            let target = cost.usd();
             let usd = stats.usage.cost_usd;
             let recorded =
                 (usd.is_finite() && usd > 0.0).then(|| near_millionth(usd).unwrap_or(usd));

@@ -1018,7 +1018,7 @@ async fn tool_pdfs_use_function_results_on_responses_and_interactions_only() {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let response = client.send_attempt(&http, &sink, &body).await.unwrap();
         let (error, _) = client
-            .classify_http_error(response, private, media, false)
+            .classify_http_error(&url, response, private, media, false)
             .await;
         test::check_redaction(&error);
         let posted = capture.await.unwrap();
@@ -1249,7 +1249,7 @@ async fn paired_tool_recordings_route_to_stateless_function_results_only() {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let response = client.send_attempt(&http, &sink, &body).await.unwrap();
         let (error, _) = client
-            .classify_http_error(response, private, media, false)
+            .classify_http_error(&url, response, private, media, false)
             .await;
         test::check_redaction(&error);
         let posted = capture.await.unwrap();

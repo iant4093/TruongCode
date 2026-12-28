@@ -198,6 +198,56 @@ fn family_filtering_preserves_siblings_providers_and_unversioned_entries_before_
 }
 
 #[test]
+fn gateway_variants_match_explicit_chat_selection_and_keep_default_separate() {
+    use crate::runtime::model_choice::{resolve, Variant};
+
+    let catalog = load_model_catalog(None).unwrap();
+    let sparse = &["low", "high", "max"][..];
+    let full = &["minimal", "low", "medium", "high", "xhigh", "max"][..];
+    for (provider, id, cap, levels) in [
+        ("openrouter", "openrouter/free", 8_000, &[][..]),
+        ("openrouter", "z-ai/glm-5.3:free", 131_072, sparse),
+        (
+            "openrouter",
+            "deepseek/deepseek-v4.1-flash-1214",
+            393_216,
+            sparse,
+        ),
+        (
+            "fireworks",
+            "accounts/fireworks/models/inkling-2-small",
+            262_144,
+            full,
+        ),
+    ] {
+        let reference = format!("{provider}/{id}");
+        let page = in_catalog(json!({"provider":provider, "query":id}), &catalog);
+        assert_eq!(page["total"], 1, "{reference}");
+        let row = &page["providers"][0]["models"][0];
+        assert_eq!(row["id"], reference);
+        assert_eq!(row["max_output"], cap);
+        assert_eq!(row["variants"], json!(levels));
+        assert!(matches!(resolve(&catalog, id), Ok((name, None)) if name == id));
+        assert!(matches!(resolve(&catalog, &format!("{reference}#default")),
+            Ok((name, Some(Variant(None)))) if name == id));
+        for level in full.iter().copied().chain(["persistent"]) {
+            let choice = format!("{reference}#{level}");
+            let selected = resolve(&catalog, &choice);
+            if levels.contains(&level) {
+                assert!(
+                    matches!(selected,
+                        Ok((name, Some(Variant(Some(value))))) if name == id && value.as_str() == level
+                    ),
+                    "{choice}"
+                );
+            } else {
+                assert!(selected.is_err(), "{choice}");
+            }
+        }
+    }
+}
+
+#[test]
 fn known_free_pricing_and_tool_support_are_not_inferred_for_an_alias() {
     let mut catalog = load_model_catalog(None).unwrap();
     let index = catalog

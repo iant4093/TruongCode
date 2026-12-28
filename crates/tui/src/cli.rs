@@ -1141,13 +1141,14 @@ impl CliMode {
     // Resolve the mode before checking worktrees, choosing a model or
     // preparing tools. Even a project-supplied plan.md cannot turn a
     // request to plan into a writable launch.
-    fn requested(mode: Option<Self>, agent: Option<&str>) -> Result<Option<Self>, CliError> {
+    fn requested(mode: Option<Self>, agent: Option<&str>) -> Result<Option<Self>, FlagError> {
         if agent.map(str::trim) != Some("plan") {
             return Ok(mode);
         }
         if mode == Some(Self::Build) {
-            return Err(CliError::Message(
-                "--agent plan is read-only and cannot be used with --mode build.".into(),
+            return Err(FlagError::new(
+                "mode",
+                "--agent plan is read-only and cannot be used with --mode build.",
             ));
         }
         Ok(Some(Self::Plan))
@@ -1159,6 +1160,27 @@ impl CliMode {
             CliMode::Build => AgentMode::Build,
             CliMode::Plan => AgentMode::Plan,
         }
+    }
+}
+
+// The wizard may display these messages before any workspace or account
+// is opened. Keep both the Clap field and the explanation independent of
+// potentially sensitive argument values.
+#[derive(Debug)]
+struct FlagError {
+    field: &'static str,
+    message: &'static str,
+}
+
+impl FlagError {
+    fn new(field: &'static str, message: &'static str) -> Self {
+        Self { field, message }
+    }
+}
+
+impl From<FlagError> for CliError {
+    fn from(issue: FlagError) -> Self {
+        Self::Message(issue.message.into())
     }
 }
 
@@ -1253,18 +1275,14 @@ pub async fn run(cli: Cli) -> i32 {
     if let Command::Run(args) = &mut command {
         // In OpenCode these are creation options. Ignore them before
         // --title="" can defer logging or derive a title from input.
-        if args.format == Some(RunFormat::OpenCode)
-            && !args.ephemeral
-            && !args.fork
-            && (args.continue_session || args.session.is_some())
-        {
+        if args.ignores_creation_options() {
             args.title = None;
             args.archived = false;
         }
     }
     if let Command::Session(args) = &command {
-        if let Err(message) = args.validate_list() {
-            eprintln!("error: {message}");
+        if let Err(issue) = args.validate_list() {
+            eprintln!("error: {}", issue.message);
             return EXIT_ERROR;
         }
     }
@@ -1459,6 +1477,61 @@ struct RunSetup<'a> {
 const DENIAL_OUTPUT_CONFLICT: &str =
     "--on-denial continue cannot be used with --output-last-message or --output-schema.";
 
+impl RunArgs {
+    fn resumes_parent(&self) -> bool {
+        !self.fork && (self.continue_session || self.session.is_some())
+    }
+
+    fn ignores_creation_options(&self) -> bool {
+        self.format == Some(RunFormat::OpenCode) && !self.ephemeral && self.resumes_parent()
+    }
+
+    fn validate_denial_output(&self) -> Result<(), FlagError> {
+        if self.on_denial == OnDenial::Continue
+            && (self.output_last_message.is_some() || self.output_schema.is_some())
+        {
+            return Err(FlagError::new("on_denial", DENIAL_OUTPUT_CONFLICT));
+        }
+        Ok(())
+    }
+
+    fn validate_launch(&self) -> Result<Option<CliMode>, FlagError> {
+        if self.format == Some(RunFormat::Transcript) && (self.output_schema.is_some() || self.json)
+        {
+            return Err(FlagError::new("format", "Use --format text or json for structured answers. A transcript includes tool activity."));
+        }
+        let mode = CliMode::requested(self.mode, self.agent.as_deref())?;
+        if self.resumes_parent() && !self.ignores_creation_options() {
+            if self.archived {
+                return Err(FlagError::new("archived", "--archived only applies to new sessions and forks. Use session archive <UUID> for an existing session."));
+            }
+            if self.title.is_some() {
+                return Err(FlagError::new(
+                    "title",
+                    "--title only applies to new sessions. Use --fork to name a copy.",
+                ));
+            }
+        }
+        Ok(mode)
+    }
+
+    fn validate_prompt(&self, attached: bool, output_requested: bool) -> Result<(), FlagError> {
+        if attached || self.prompt.iter().any(|text| !stdin::is_blank(text)) {
+            return Ok(());
+        }
+        let message = if self.ephemeral {
+            "--ephemeral requires a prompt or attachment."
+        } else if self.fast {
+            "Fast mode requires a prompt or attachment."
+        } else if output_requested {
+            "Saving or validating a final answer requires a prompt or attachment."
+        } else {
+            "A run requires a prompt or attachment."
+        };
+        Err(FlagError::new("prompt", message))
+    }
+}
+
 async fn run_command(
     mut args: RunArgs,
     stage: &mut RunStage,
@@ -1478,28 +1551,13 @@ async fn run_command(
             "--ephemeral requires a new chat without --continue, --session, --fork, --archived, --title or --worktree.".into(),
         ));
     }
-    if args.on_denial == OnDenial::Continue
-        && (args.output_last_message.is_some() || args.output_schema.is_some())
-    {
+    if let Err(issue) = args.validate_denial_output() {
         *stage = RunStage::DenialOutputConflict;
-        return Err(CliError::Message(DENIAL_OUTPUT_CONFLICT.into()));
+        return Err(issue.into());
     }
-    if args.format == Some(RunFormat::Transcript) && (args.output_schema.is_some() || args.json) {
-        return Err(CliError::Message("Use --format text or json for structured answers. A transcript includes tool activity.".into()));
-    }
-    args.mode = CliMode::requested(args.mode, args.agent.as_deref())?;
-    if args.archived && !args.fork && (args.continue_session || args.session.is_some()) {
-        return Err(CliError::Message(
-            "--archived only applies to new sessions and forks. Use session archive <UUID> for an existing session.".into(),
-        ));
-    }
+    args.mode = args.validate_launch()?;
     let mut title_prompt = None;
     if let Some(title) = args.title.as_deref() {
-        if !args.fork && (args.continue_session || args.session.is_some()) {
-            return Err(CliError::Message(
-                "--title only applies to new sessions. Use --fork to name a copy.".into(),
-            ));
-        }
         if title.chars().any(char::is_control) {
             return Err(CliError::Message(
                 "--title must be a single line without control characters.".into(),
@@ -1555,18 +1613,9 @@ async fn run_command(
         context_bytes,
         compatible.then_some(&mut *stage),
     )?;
-    if attachments.is_empty() && args.prompt.iter().all(|text| stdin::is_blank(text)) {
+    if let Err(issue) = args.validate_prompt(!attachments.is_empty(), output.requested()) {
         *stage = RunStage::Input;
-        let message = if args.ephemeral {
-            "--ephemeral requires a prompt or attachment."
-        } else if args.fast {
-            "Fast mode requires a prompt or attachment."
-        } else if output.requested() {
-            "Saving or validating a final answer requires a prompt or attachment."
-        } else {
-            "A run requires a prompt or attachment."
-        };
-        return Err(CliError::Message(message.into()));
+        return Err(issue.into());
     }
     *stage = RunStage::Workspace;
     let source = runtime::current_workspace_root()?;

@@ -1149,7 +1149,7 @@ import {
 } from './lib/workbench';
 import { mergeHandoffTurns } from './lib/sessionControl';
 import { SettledSessions } from './lib/settledSession';
-import { keepAdmittedTurns, verifiedHistoryDisplay } from './lib/sessionHandoff';
+import { DisplayReviews, keepAdmittedTurns, sameHandoffTarget, verifiedHistoryDisplay } from './lib/sessionHandoff';
 import {
   backgroundTurnNotice,
   isTransientSwitchError,
@@ -1522,7 +1522,7 @@ interface AppState {
   appVersion: string | null;
   pendingSessionId: string | null;
   /** Locks the outgoing editor until a checked chat switch settles. */
-  openingChat?: { id: string };
+  openingChat?: { id: string; awaitingReview?: boolean };
   /** One in-flight model or primary agent choice, including draft restoration. */
   selection: ModelSelection | null;
   /** Invalidate rendered callbacks even on a switch away and back to the same chat. */
@@ -2055,7 +2055,10 @@ function queueControlsLocked(s: AppState): boolean {
 }
 
 function questionObscured(cur: AppState): boolean {
-  return displayTransitionLocked(cur) || cur.view !== 'workbench' || !!cur.secretEditor ||
+  // A committed switch waiting on this form must not disable its answers.
+  const held = cur.openingChat?.awaitingReview && cur.openingChat.id === cur.pendingSessionId;
+  const surface = held ? { ...cur, pendingSessionId: null } : cur;
+  return displayTransitionLocked(surface, held) || cur.view !== 'workbench' || !!cur.secretEditor ||
     !!cur.secretRequests.pending.length || cur.fast?.status === 'confirming' || !!cur.diagnostics ||
     !!cur.usageSession || !!cur.artifactLibrary || cur.paletteOpen || cur.modelPickerOpen ||
     cur.quickOpenOpen || cur.mcpPickerOpen || !!cur.messageNavSession || cur.renameOpen ||
@@ -2601,17 +2604,21 @@ export function App() {
   useLayoutEffect(() => () => pendingReviewComment.current?.finish(), []);
   const [permissionProgress, setPermissionProgress] = useState<ReplyProgress<PermissionRequest> | null>(null);
   const [questionProgress, setQuestionProgress] = useState<ReplyProgress<PendingQuestion> | null>(null);
-  const [permissionReplies] = useState(() => new PendingReply<PermissionRequest>(15_000, setPermissionProgress));
+  const [displayReviews] = useState(() => new DisplayReviews());
+  const [permissionReplies] = useState(() => new PendingReply<PermissionRequest>(
+    15_000, displayReviews.observe('permission', setPermissionProgress)));
   const [questionDrafts] = useState(() => new QuestionDrafts());
   const [secretProgress, setSecretProgress] = useState<ReplyProgress<PendingSecretRequest> | null>(null);
-  const [secretReplies] = useState(() => new PendingReply<PendingSecretRequest>(30_000, setSecretProgress));
+  const [secretReplies] = useState(() => new PendingReply<PendingSecretRequest>(
+    30_000, displayReviews.observe('secret', setSecretProgress)));
   const [secretConflicts] = useState(() => new WeakSet<PendingSecretRequest>());
   const secretClaim = useRef<{ request: PendingSecretRequest; choice: SecretChoice } | null>(null);
   const secretLoad = useRef(0);
   const secretRevision = useRef(0);
   const [checkingSecret, setCheckingSecret] = useState<SecretReview | null>(null);
   const secretProbe = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [questionReplies] = useState(() => new PendingReply<PendingQuestion>(30_000, setQuestionProgress));
+  const [questionReplies] = useState(() => new PendingReply<PendingQuestion>(
+    30_000, displayReviews.observe('question', setQuestionProgress)));
   const automaticReplies = useRef(new Map<string, {
     root: string; sessionId: string; sender: PendingReply<PermissionRequest>;
   }>());
@@ -2630,6 +2637,7 @@ export function App() {
   const questionLoad = useRef(0);
   useEffect(() => () => {
     replyMount.current += 1;
+    displayReviews.check();
     const importing = ref.current.importing;
     if (!importing?.committing) discardSessionImport(importing?.review?.ticket);
     questionLoad.current += 1;
@@ -2644,7 +2652,7 @@ export function App() {
     questionDrafts.clear();
     for (const reply of automaticReplies.current.values()) reply.sender.clear();
     automaticReplies.current.clear();
-  }, [permissionReplies, questionReplies, questionDrafts, secretReplies]);
+  }, [displayReviews, permissionReplies, questionReplies, questionDrafts, secretReplies]);
   const pinRevision = useRef(0);
   const homeReadRevision = useRef(0);
   // Only an automatic mark this window just added may be cleared on
@@ -3704,6 +3712,7 @@ export function App() {
     }
     ref.current = next;
     setState(next);
+    displayReviews.check();
     if (restore) {
       const pending = restore;
       queueMicrotask(() => {
@@ -4504,6 +4513,7 @@ export function App() {
   /** T56: bounded retry when a background-finish resync races the turn task. */
   const backgroundResyncTimerRef = useRef<number | null>(null);
   const displayedResyncTimerRef = useRef<number | null>(null);
+  const childResyncTimers = useRef(new Set<number>());
 
   // Handlers registered once on mount read the latest closures through this
   // ref (same pattern as the template apps' store actions).
@@ -4668,7 +4678,10 @@ export function App() {
   async function syncWorkspace(
     preserveDisplay: boolean | 'background', source: 'refresh' | 'reload' | 'focus', safeFailure?: string,
   ): Promise<boolean> {
-    if (ref.current.phase !== 'ready') return false;
+    // The interrupted switch owns the post-decision read. A delayed worker
+    // completion must not replace the form with the committed host display.
+    if (!queueClient.current.mounted || ref.current.phase !== 'ready' ||
+        ref.current.openingChat?.awaitingReview) return false;
     const reload = source === 'reload';
     // Apply any buffered streaming deltas before bootstrap replaces the board.
     flushPendingDeltas();
@@ -4702,7 +4715,10 @@ export function App() {
             beforeRefresh.composerOwner !== s.composerOwner ||
             beforeRefresh.preferences.activeTabId !== s.preferences.activeTabId ||
             !sameComposerOrigin(origin, s.board))) return { ...s, resyncing: false };
-        if (preserveDisplay && (!sameComposerOrigin(origin, s.board) ||
+        const switching = beforeRefresh.pendingSessionId !== null || s.pendingSessionId !== null;
+        if (switching && (beforeRefresh.composerOwner !== s.composerOwner ||
+            origin.activeSession?.created_at !== snapshot.session?.created_at)) return { ...s, resyncing: false };
+        if ((preserveDisplay || switching) && (!sameComposerOrigin(origin, s.board) ||
             origin.workspacePath !== snapshot.workspace_path || origin.activeSessionId !== nextSessionId)) {
           return { ...s, resyncing: false };
         }
@@ -4807,8 +4823,10 @@ export function App() {
     // busy. Keep this exact failure through it, never a later admission.
     const failure = ref.current.tabFailures.find((item) => item.sessionId === sessionId);
     if (failure) settlingFailures.current.add(failure);
+    const mount = replyMount.current;
     try { await resync('background'); }
     finally { if (failure) settlingFailures.current.delete(failure); }
+    if (replyMount.current !== mount) return;
     const cur = ref.current;
     if (cur.phase !== 'ready' || !runningSessionIdsOf(cur.board).includes(sessionId)) return;
     if (backgroundResyncTimerRef.current !== null) {
@@ -10028,7 +10046,9 @@ export function App() {
               s.board.activeSession?.created_at === cur.board.activeSession?.created_at)) &&
             !s.board.streamingTurnId && !s.sendingTurnId && !pendingDrainRef.current &&
             !s.pendingSessionId && !s.workspaceBusy && !s.navigating && !s.resyncing;
+          const mount = replyMount.current;
           void settled.then(() => {
+            if (replyMount.current !== mount) return;
             const after = ref.current;
             if (!waiting(after)) return;
             if (displayedResyncTimerRef.current !== null) window.clearTimeout(displayedResyncTimerRef.current);
@@ -10048,9 +10068,13 @@ export function App() {
       if (event.session_id !== cur.board.activeSessionId) {
         const known = cur.board.sessions.find((session) => session.id === event.session_id);
         if (known === undefined || known.parent_id !== null) {
-          window.setTimeout(() => {
+          // A different chat window can own the host by the time this
+          // fires. Retire each pending refresh with its original mount.
+          const timer = window.setTimeout(() => {
+            childResyncTimers.current.delete(timer);
             if (ref.current.phase === 'ready') void resync();
           }, 350);
+          childResyncTimers.current.add(timer);
         }
       }
     }
@@ -13838,7 +13862,7 @@ export function App() {
   ) {
     const fromMention = options.fromMention === true;
     const link = options.link;
-    const openingChat = link || options.fromHistory ? { id: sessionId } : undefined;
+    let openingChat: AppState['openingChat'] = link || options.fromHistory ? { id: sessionId } : undefined;
     const mount = replyMount.current;
     const source = document.activeElement;
     const openingState = ref.current;
@@ -13855,7 +13879,7 @@ export function App() {
     const currentOpening = () => {
       if (!openingChat) return true;
       if (!ownsOpening()) return false;
-      if (!options.fromHistory || sameOrigin(ref.current)) return true;
+      if ((!options.fromHistory && !openingChat.awaitingReview) || sameOrigin(ref.current)) return true;
       // The originating tab changed while the host was responding. Release
       // only our lock without activating or focusing another tab.
       update(s => ({ ...s, pendingSessionId: null }));
@@ -13971,6 +13995,44 @@ export function App() {
       worktreeMenuAnchor: null,
     }));
     const entryFocus = sessionEntryFocus(source);
+    const deciding = () => {
+      const s = ref.current;
+      if (displayReviews.delivering || s.board.permissions.length || s.secretRequests.pending.length ||
+          s.secretRequests.busyId || s.questions.busyId) return true;
+      const prompt = s.displayedQuestion;
+      // An MCP notice for another chat can't be answered here. It stays in
+      // the queue, including when the user has asked to return to its owner.
+      return !!prompt && (!prompt.mcp || !!mcpFormOwner(s.board, prompt, permissionScope(s.board, prompt.session_id)));
+    };
+    const waitForReview = async () => {
+      if (!ownsOpening()) return false;
+      if (!openingChat?.awaitingReview) {
+        openingChat = { id: sessionId, awaitingReview: true };
+        update(s => ({ ...s, openingChat }));
+      }
+      do {
+        await displayReviews.wait(() => ownsOpening() && sameOrigin(ref.current) && deciding());
+        if (!currentOpening()) return false;
+      } while (deciding());
+      return true;
+    };
+    const reconcile = async (committed: WorkspaceSnapshot) => {
+      if (!await waitForReview()) return;
+      // A run may have settled while we were answering. Re-read the host
+      // display once, without issuing a second navigation or a decision.
+      // A stalled read cannot hold a reviewed, committed chat indefinitely.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const fresh = await Promise.race([
+        bootstrap().catch(() => null),
+        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000); }),
+      ]).finally(() => clearTimeout(timer));
+      if (!currentOpening()) return;
+      const display = fresh ?? committed;
+      if (!sameHandoffTarget(committed, display, sessionId)) {
+        throw new Error('The displayed chat changed. Choose a chat again.');
+      }
+      return display;
+    };
     try {
       if (link && !expected) {
         // An older cross-project link can be outside the bounded Home list.
@@ -13979,7 +14041,7 @@ export function App() {
         if (replyMount.current !== mount) return;
         if (!expected || !linkCurrent(ref.current, sessionId)) throw new Error('Session unavailable.');
       }
-      const snapshot = await openSessionAnywhere(sessionId, expected && {
+      let snapshot = await openSessionAnywhere(sessionId, expected && {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
       });
       // The native call commits the display before returning. A concurrent
@@ -13994,6 +14056,13 @@ export function App() {
       }
       if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
       if (!currentOpening()) return;
+      // No await on the ordinary path. Recheck after every interrupted read
+      // in case a second question or approval arrived before it returned.
+      while (deciding()) {
+        const display = await reconcile(snapshot);
+        if (!display || !currentOpening()) return;
+        snapshot = display;
+      }
       const latest = ref.current;
       const saved = options.fromHistory ? readSessionState() : null;
       const excluded = options.fromHistory && historyExcluded(latest, sessionId, saved);
@@ -14012,9 +14081,15 @@ export function App() {
           }).catch(() => null);
           if (!currentOpening()) return;
           if (returned && verifiedHistoryDisplay(returned, back.id, back)) {
+            if (deciding() && !await waitForReview()) return;
             update(s => ({ ...s, pendingSessionId: null }));
             pushToast('info', 'The chat is no longer available in history.');
             return;
+          }
+          while (deciding()) {
+            const display = await reconcile(snapshot);
+            if (!display || !currentOpening()) return;
+            snapshot = display;
           }
         }
       }
@@ -14042,7 +14117,9 @@ export function App() {
         ? ref.current.draft
         : draftForSession(snapshot.session?.id ?? null);
       const nextBoard = mergeHiddenRunningView(
-        stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        stateFromSnapshot(snapshot, undefined, {
+          fresh: true, titleSource: openingChat?.awaitingReview ? ref.current.board : undefined,
+        }),
         snapshot.messages,
         snapshot.session?.id ?? null,
         snapshot.busy,
@@ -24734,6 +24811,8 @@ export function App() {
         window.clearTimeout(timer);
       }
       toastTimersRef.current.clear();
+      for (const timer of childResyncTimers.current) window.clearTimeout(timer);
+      childResyncTimers.current.clear();
       if (backgroundResyncTimerRef.current !== null) {
         window.clearTimeout(backgroundResyncTimerRef.current);
         backgroundResyncTimerRef.current = null;

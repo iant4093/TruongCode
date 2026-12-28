@@ -99,6 +99,77 @@ fn shipped_effort_controls_are_distinct_and_model_specific() {
     assert!(efforts("gpt-4.1").is_empty());
 }
 
+#[tokio::test]
+async fn bundled_gateway_requests_respect_output_caps_and_preserve_provider_defaults() {
+    use opencode_core::agent::{AgentRunner, AgentRunnerConfig, InMemoryMessageStore};
+    use opencode_core::provider::{
+        CompletionRequest, Provider, ProviderError, ProviderStream, StreamChunk,
+    };
+    use opencode_core::ReasoningEffort::{High, Max, Minimal};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<CompletionRequest>>);
+    #[async_trait::async_trait]
+    impl Provider for Capture {
+        fn name(&self) -> &str {
+            "openai_compat"
+        }
+
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<ProviderStream, ProviderError> {
+            self.0.lock().unwrap().push(request);
+            Ok(Box::pin(futures::stream::iter([
+                Ok(StreamChunk::TextDelta("ok".into())),
+                Ok(StreamChunk::Done {
+                    stop_reason: "stop".into(),
+                }),
+            ])))
+        }
+    }
+
+    let catalog: ModelCatalog =
+        toml::from_str(include_str!("../../../config/models.toml")).unwrap();
+    for (id, cap, effort) in [
+        ("openrouter/free", 8_000, None),
+        ("z-ai/glm-5.3:free", 131_072, None),
+        ("z-ai/glm-5.3:free", 131_072, Some(High)),
+        ("deepseek/deepseek-v4.1-flash-1214", 256_000, Some(Max)),
+        (
+            "accounts/fireworks/models/inkling-2-small",
+            256_000,
+            Some(Minimal),
+        ),
+    ] {
+        let model = catalog.model(id).unwrap();
+        assert!(effort.is_none_or(|level| model.reasoning_efforts().contains(&level)));
+        let provider = Arc::new(Capture::default());
+        let runner = AgentRunner::new(
+            AgentRunnerConfig::new(
+                uuid::Uuid::from_u128(42),
+                provider.clone(),
+                model.clone(),
+                "Test",
+                Arc::new(InMemoryMessageStore::new()),
+            )
+            .with_temperature(Some(0.5))
+            .with_reasoning_effort(effort),
+        );
+        runner.run_turn("Reply briefly.").await.unwrap();
+        let requests = provider.0.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].model_id, id);
+        assert_eq!(requests[0].max_tokens, cap, "{id}");
+        assert_eq!(requests[0].reasoning_effort, effort);
+        assert_eq!(
+            requests[0].temperature,
+            (!model.supports_thinking).then_some(0.5)
+        );
+    }
+}
+
 #[test]
 fn catalog_effort_lists_preserve_explicit_defaults_and_custom_models() {
     use opencode_core::provider::ReasoningEffort::*;

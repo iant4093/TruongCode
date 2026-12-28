@@ -18,11 +18,42 @@ use ratatui::{
 use std::{io, ops::ControlFlow};
 
 pub(super) fn run(wizard: &mut Wizard<'_>) -> io::Result<Option<Cli>> {
-    interact(wizard, draw, |wizard, event| match wizard.handle(event) {
-        Step::Stay => ControlFlow::Continue(()),
-        Step::Cancel => ControlFlow::Break(None),
-        Step::Execute => ControlFlow::Break(wizard.approved.take().map(|cli| *cli)),
+    interact_with_prompt(wizard, draw, |wizard, event, input| {
+        let step = wizard.handle(event);
+        Ok(match step {
+            Step::Stay => {
+                // The initial review has no measured extent yet. Once
+                // measured, only its last page can accept confirmation.
+                if wizard.approved.is_some()
+                    && (wizard.last_scroll == usize::MAX || wizard.scroll == wizard.last_scroll)
+                    && matches!(before_review(input, wizard)?, Step::Cancel)
+                {
+                    return Ok(ControlFlow::Break(None));
+                }
+                ControlFlow::Continue(())
+            }
+            Step::Cancel => ControlFlow::Break(None),
+            Step::Execute => ControlFlow::Break(wizard.approved.take().map(|cli| *cli)),
+        })
     })
+}
+
+fn before_review(input: &Prompt, wizard: &mut Wizard<'_>) -> io::Result<Step> {
+    // Drain before painting, never after displaying the choice. A genuine
+    // answer to the new screen needs no delay or additional keypress.
+    for _ in 0..256 {
+        if !event::poll(std::time::Duration::from_millis(1))? {
+            return Ok(Step::Stay);
+        }
+        let step = wizard.queued_review_event(input.read()?);
+        if matches!(step, Step::Cancel) || wizard.approved.is_none() {
+            return Ok(step);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Too much queued input before command review.",
+    ))
 }
 
 // A caller can pipe stdout to another process without a controlling tty.
@@ -53,6 +84,14 @@ pub(in crate::cli) fn interact<S, T>(
     state: &mut S,
     draw: impl Fn(&mut Frame<'_>, &mut S, bool),
     handle: impl Fn(&mut S, event::Event) -> ControlFlow<T>,
+) -> io::Result<T> {
+    interact_with_prompt(state, draw, |state, event, _| Ok(handle(state, event)))
+}
+
+fn interact_with_prompt<S, T>(
+    state: &mut S,
+    draw: impl Fn(&mut Frame<'_>, &mut S, bool),
+    handle: impl Fn(&mut S, event::Event, &Prompt) -> io::Result<ControlFlow<T>>,
 ) -> io::Result<T> {
     Prompt::run(
         || {
@@ -100,7 +139,7 @@ pub(in crate::cli) fn interact<S, T>(
                     };
                     event = cancel;
                 }
-                if let ControlFlow::Break(result) = handle(state, event) {
+                if let ControlFlow::Break(result) = handle(state, event, input)? {
                     return Ok(result);
                 }
             }

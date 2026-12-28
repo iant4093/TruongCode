@@ -24,7 +24,7 @@ impl Home {
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
         Self::project(&project);
-        let data = root.join("data/opencode-rs");
+        let data = root.join("data").join("opencode-rs");
         Self {
             _dir: dir,
             root,
@@ -87,13 +87,18 @@ fn debug_paths_selects_only_a_managed_local_history_and_keeps_observation_read_o
     let env = Home::new();
     let ordinary = env.json("", &["debug", "paths", "--json"]);
     assert_eq!(ordinary["db"], json!(env.data.join("opencode.db")));
-    let db = env.data.join("history/review.db");
+    let db = env.data.join("history").join("review.db");
     let selected = env.json("review", &["debug", "paths", "--json"]);
     let mut expected = ordinary;
     expected["db"] = json!(db);
     assert_eq!(selected, expected);
     let cli = ["debug", "paths", "db", "--json"];
-    for value in [OsStr::new("./history/./review.db"), db.as_os_str()] {
+    let mixed = env.data.join("history/review.db");
+    for value in [
+        OsStr::new("./history/./review.db"),
+        mixed.as_os_str(),
+        db.as_os_str(),
+    ] {
         let output = env.command(Some(value), &cli).output().unwrap();
         assert_eq!(json_output(output), json!({"db":db}));
     }
@@ -122,7 +127,7 @@ fn offline_session_commands_doctor_stats_and_export_all_read_the_same_named_hist
     let env = Home::new();
     let first = env.json("alpha", &["session", "new", "--title", "Alpha", "--json"]);
     let id = first["session_id"].as_str().unwrap();
-    let db = env.data.join("history/alpha.db");
+    let db = env.data.join("history").join("alpha.db");
     let repo = SqliteRepository::open_existing(&db).unwrap().unwrap();
     let identity = Uuid::parse_str(id).unwrap();
     repo.append_message(&Message::text(
@@ -148,7 +153,7 @@ fn offline_session_commands_doctor_stats_and_export_all_read_the_same_named_hist
             assert!(!String::from_utf8_lossy(&output.stderr).contains("alpha-private-message"));
         }
     }
-    assert!(!env.data.join("history/beta.db").exists());
+    assert!(!env.data.join("history").join("beta.db").exists());
     assert!(!env.data.join("opencode.db").exists());
     let report = env.json("alpha", &["doctor", "--json"]);
     assert_eq!(report["counts"]["sessions"], 1);
@@ -211,7 +216,7 @@ fn importing_a_copy_requires_consent_in_each_history_and_skips_only_its_own_dupl
         &["session", "new", "--title", "Shared explicitly", "--json"],
     );
     let id = original["session_id"].as_str().unwrap();
-    let db = env.data.join("history/alpha.db");
+    let db = env.data.join("history").join("alpha.db");
     let seed = SqliteRepository::open_history(&db).unwrap();
     seed.append_message(&Message::text(
         Uuid::parse_str(id).unwrap(),
@@ -267,7 +272,7 @@ async fn real_cli_undo_and_redo_cannot_follow_another_history_into_the_same_work
         &["session", "new", "--title", "Private", "--json"],
     );
     let id = created["session_id"].as_str().unwrap();
-    let db = env.data.join("history/review.db");
+    let db = env.data.join("history").join("review.db");
     let manager = GitSnapshotManager::new(env.project.clone(), env.root.join("state"), db).unwrap();
     let private_git = manager.git_dir().to_owned();
     let capture = manager

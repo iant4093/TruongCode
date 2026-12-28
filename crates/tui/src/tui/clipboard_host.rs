@@ -482,6 +482,7 @@ impl Host {
             self.state.suppress_repeat = true;
             return Some(Box::new(Link {
                 choices: Box::default(),
+                visible_reply: None,
                 destination,
                 index: source.index,
                 message: id,
@@ -711,6 +712,7 @@ impl Host {
         }
         let link = ReplyHover {
             choices: Box::default(),
+            visible_reply: None,
             destination,
             index,
             message,
@@ -806,6 +808,7 @@ impl Host {
                     if let Some(revision) = self.timeline_revision() {
                         self.inspect_link(Box::new(Link {
                             choices: Box::default(),
+                            visible_reply: None,
                             destination,
                             index,
                             message,

@@ -41,6 +41,7 @@ impl Host {
                 epoch,
                 screen: None,
                 choices: Box::default(),
+                visible_reply: None,
             };
             if self.link_source_current(&source) && self.reply_title_allowed(id) {
                 choices.push(destination);
@@ -60,6 +61,7 @@ impl Host {
             epoch,
             screen: None,
             choices: choices.into_boxed_slice(),
+            visible_reply: refs.visible_reply,
         }))
     }
 

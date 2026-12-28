@@ -603,6 +603,7 @@ supports_thinking = true
 supports_caching = false
 input_cost_per_mtok = 0.15
 output_cost_per_mtok = 0.6
+reasoning_efforts = ["low", "high", "max"]
 
 [[models]]
 id = "qwen/qwen4-35b-a3b"
@@ -681,7 +682,7 @@ release = { name = "Free Models Router", released = "2026-02-01" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 200000
-max_output = 32768
+max_output = 8000
 supports_thinking = false
 supports_caching = false
 input_cost_per_mtok = 0
@@ -783,11 +784,12 @@ release = { name = "GLM 5.3 (free)", released = "2026-08-14", family = "glm" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
-max_output = 943718
+max_output = 131072
 supports_thinking = false
 supports_caching = false
 input_cost_per_mtok = 0
 output_cost_per_mtok = 0
+reasoning_efforts = ["low", "high", "max"]
 
 [[models]]
 id = "nvidia/nemotron-3.5-lightning:free"
@@ -1423,7 +1425,7 @@ supports_thinking = true
 supports_caching = false
 input_cost_per_mtok = 0.3
 output_cost_per_mtok = 1
-reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
+reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
 [[models]]
 id = "accounts/fireworks/models/hy4-flash"

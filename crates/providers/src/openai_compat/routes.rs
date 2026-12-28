@@ -1266,6 +1266,55 @@ mod tests {
     }
 
     #[test]
+    fn gateway_output_caps_and_efforts_use_the_selected_chat_protocol() {
+        use ReasoningEffort::{High, Max, Minimal};
+        let fireworks = "https://api.fireworks.ai/inference/v1";
+        for (id, endpoint, model, cap, effort) in [
+            ("openrouter", ROUTER, "openrouter/free", 8_000, None),
+            (
+                "openrouter",
+                ROUTER,
+                "z-ai/glm-5.3:free",
+                131_072,
+                Some(High),
+            ),
+            (
+                "openrouter",
+                ROUTER,
+                "deepseek/deepseek-v4.1-flash-1214",
+                256_000,
+                Some(Max),
+            ),
+            (
+                "fireworks",
+                fireworks,
+                "accounts/fireworks/models/inkling-2-small",
+                256_000,
+                Some(Minimal),
+            ),
+        ] {
+            let mut req = request(model);
+            req.reasoning_effort = effort;
+            req.max_tokens = cap;
+            let (url, _, body) = client(id, endpoint, KEY).prepare(&req, false).unwrap();
+            assert_eq!(url, format!("{endpoint}/chat/completions"));
+            assert_eq!(body["model"], model);
+            assert_eq!(body["max_tokens"], cap);
+            assert!(body.get("max_completion_tokens").is_none());
+            if id == "openrouter" {
+                assert_eq!(
+                    body.get("reasoning").cloned(),
+                    effort.map(|e| json!({"effort":e}))
+                );
+                assert!(body.get("reasoning_effort").is_none());
+            } else {
+                assert_eq!(body["reasoning_effort"], "minimal");
+                assert!(body.get("reasoning").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn openrouter_uses_nested_effort_only_for_direct_chat() {
         for endpoint in [ROUTER.to_owned(), format!("{ROUTER}/chat/completions/")] {
             let provider = client("openrouter", &endpoint, KEY);

@@ -225,6 +225,58 @@ impl<'a> Environment<'a> {
         })
     }
 
+    // The writer compares just the selected provider. An independent edit
+    // can make a formerly public label private while a picker is open.
+    fn switch_receipt(
+        &self,
+        before: &AuthFile,
+        store: &AuthStore,
+        provider: &str,
+        profile: &str,
+        variable: Option<&str>,
+    ) -> String {
+        let detail = store.inspect().and_then(|current| {
+            let selected = current.providers.get(provider)?;
+            if selected.active_profile() != profile
+                || !selected.has_usable_profile_key(profile)
+                || profile_choices(selected).is_err()
+                || unique(current.providers.keys().map(String::as_str), provider).is_err()
+            {
+                return None;
+            }
+            let snapshots = [before, &current];
+            if !snapshots.iter().all(|auth| {
+                self.public(auth, provider)
+                    && self.public_profile(auth, store, provider, profile)
+                    && variable.is_none_or(|name| self.public_variable(auth, name))
+            }) {
+                return None;
+            }
+            let mut text = format!(
+                "Selected {} for {}.",
+                super::display::label(profile),
+                super::display::label(provider)
+            );
+            if let Some(name) = variable {
+                text.push_str(&format!(
+                    "\nEnvironment variable {name} still takes precedence."
+                ));
+            }
+            // A stored value can span the join between otherwise safe names.
+            snapshots
+                .iter()
+                .all(|auth| !self.private(auth, &text))
+                .then_some(text)
+        });
+        detail.unwrap_or_else(|| {
+            if variable.is_some() {
+                "Selected a saved profile.\nAn environment key still takes precedence.".into()
+            } else {
+                "Selected a saved profile.".into()
+            }
+        })
+    }
+
     pub(super) fn label<'b>(&self, auth: &AuthFile, text: &'b str) -> Cow<'b, str> {
         if self.public(auth, text) {
             super::display::label(text)
@@ -933,16 +985,10 @@ pub(super) fn switch_command(
     store
         .switch_profile_if_current(provider, profile, &revision)
         .map_err(profile_error)?;
-    let mut receipt = format!(
-        "Selected {} for {}.",
-        environment.label(&auth, profile),
-        environment.label(&auth, provider)
-    );
-    if let Some(name) = environment.source_label(&auth, &catalog, provider) {
-        receipt.push_str(&format!(
-            "\nEnvironment variable {name} still takes precedence."
-        ));
-    }
+    let variable = catalog
+        .provider(provider)
+        .and_then(|spec| environment.source(spec));
+    let receipt = environment.switch_receipt(&auth, &store, provider, profile, variable);
     super::write_mutation_receipt(
         io::stdout().lock(),
         receipt,

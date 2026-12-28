@@ -1,6 +1,266 @@
 use super::*;
 
 #[test]
+fn wizard_rechecks_the_repaired_project_field_before_an_empty_session_listing() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &[
+            "session",
+            "list",
+            "--json",
+            "--project",
+            "current",
+            "--wizard",
+        ],
+    );
+    let mut term = Pty::attach_with_size(command, true, geometry(12, 42));
+    let mut screen = WorkbenchScreen {
+        parser: vt100::Parser::new(12.try_into().unwrap(), 42.try_into().unwrap(), 0),
+        parsed: 0,
+    };
+    screen.wait(&mut term, &["F10 Review"]);
+    term.send(b"\x1b[21~");
+    screen.check(
+        &mut term,
+        &["› --project", "requires --format opencode", "F10 Review"],
+        &["Run this command", "Y Run"],
+    );
+    assert!(!database_path(&paths).exists());
+    term.send(b"\x7f");
+    screen.check(
+        &mut term,
+        &["› --project", "F10 Review"],
+        &["requires --format", "\"current\""],
+    );
+    term.send(b"\x12");
+    screen.check(
+        &mut term,
+        &["Run this command", "Y Run", "--json"],
+        &["--project", "F10 Review"],
+    );
+    term.send(b"y");
+    let output = finish_export(&mut term, 0);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+        serde_json::json!([])
+    );
+    assert!(!database_path(&paths).exists());
+    assert!(!root.path().join("state").exists());
+}
+
+#[test]
+fn wizard_invalid_launch_options_can_be_corrected_or_cancelled_without_starting() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let cases: &[(&[&str], &str, &str)] = &[
+        (
+            &["mini", "--agent", "plan", "--mode", "build", "--wizard"],
+            "mode",
+            "--agent plan is read-only",
+        ),
+        (
+            &[
+                "session", "new", "--agent", "plan", "--mode", "build", "--wizard",
+            ],
+            "mode",
+            "--agent plan is read-only",
+        ),
+        (
+            &["run", "hello", "--stdin", "--wizard"],
+            "stdin",
+            "--stdin requires a pipe",
+        ),
+        (
+            &[
+                "run",
+                "hello",
+                "--on-denial",
+                "continue",
+                "--output-last-message",
+                "result.txt",
+                "--wizard",
+            ],
+            "on-denial",
+            "--on-denial continue cannot be used",
+        ),
+        (
+            &["run", "hello", "--agent", "plan", "--worktree", "--wizard"],
+            "worktree",
+            "--worktree requires a new Build session",
+        ),
+    ];
+    for &(args, option, reason) in cases {
+        let mut term = Pty::attach(
+            export_command(root.path(), &paths.workspace_root, args),
+            true,
+        );
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["Command wizard", "F10 Review"]);
+        term.send(b"\x12");
+        let focused = format!("› --{option}");
+        screen.check(
+            &mut term,
+            &[&focused, reason, "F10 Review"],
+            &["Run this command", "Y Run"],
+        );
+        term.send(b"\x7f");
+        screen.check(&mut term, &[&focused, "F10 Review"], &[reason, "Y Run"]);
+        term.send(b"\x1b[21~");
+        screen.check(
+            &mut term,
+            &["Run this command", "Y Run"],
+            &[&focused, "F10 Review"],
+        );
+        term.send(b"n");
+        assert!(finish_export(&mut term, 0).is_empty());
+        assert!(!database_path(&paths).exists());
+        assert!(!paths.global_config.exists() && !paths.project_config.exists());
+        assert!(!paths.workspace_root.join("result.txt").exists());
+        assert!(!root.path().join("state").exists());
+    }
+}
+
+#[test]
+fn wizard_review_discards_early_confirmations_and_accepts_a_fresh_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    for (before, burst) in [
+        (0, b"\x1b[21~y".as_slice()),
+        (0, b"\x12y"),
+        (0, b"\x12\x1b[200~y\r\x1b[201~"),
+        (1, b"\x1b[C\x1b[C\r"),
+        (2, b"\x1b[C\r"),
+    ] {
+        let mut term = Pty::attach(
+            export_command(
+                root.path(),
+                &paths.workspace_root,
+                &["debug", "paths", "home", "--wizard"],
+            ),
+            true,
+        );
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["Command wizard", "F10 Review"]);
+        if before >= 1 {
+            term.send(b"\x1b[21~");
+            screen.wait(&mut term, &["Run this command", "Y Run"]);
+        }
+        if before == 2 {
+            term.send(b"\x1b[C");
+            screen.wait(&mut term, &["[No]"]);
+        }
+        term.send(burst);
+        screen.check(
+            &mut term,
+            &["Early input ignored", "Y Run", "\"home\""],
+            &["[Yes]", "[No]"],
+        );
+        // A queued choice never arms a later Enter. Return to editing
+        // before confirming the same harmless command deliberately.
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["Run this command", "Y Run"],
+            &["Early input ignored", "[Yes]"],
+        );
+        term.send(b"\x1b");
+        // The shorter options panel can appear before the old review's
+        // lower rows have been cleared. Wait for that full transition.
+        screen.check(
+            &mut term,
+            &["Options", "F10 Review"],
+            &["Run this command", "Y Run", "Enter Confirm"],
+        );
+        term.send(b"\x12");
+        screen.check(
+            &mut term,
+            &["Run this command", "Y Run", "Enter Confirm"],
+            &["F10 Review", "Early input ignored"],
+        );
+        term.send(b"y");
+        assert_eq!(
+            finish_export(&mut term, 0),
+            format!("{}\n", root.path().display()).as_bytes()
+        );
+        assert!(!paths.global_config.exists() && !paths.project_config.exists());
+        assert!(!database_path(&paths).exists());
+    }
+}
+
+#[test]
+fn wizard_excessive_review_typeahead_exits_without_running_the_command() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let mut term = Pty::attach(
+        export_command(
+            root.path(),
+            &paths.workspace_root,
+            &["debug", "paths", "home", "--wizard"],
+        ),
+        true,
+    );
+    WorkbenchScreen::new().wait(&mut term, &["F10 Review"]);
+    let mut burst = vec![0x12];
+    burst.extend([b'y'; 300]);
+    term.send(&burst);
+    assert!(finish_export(&mut term, 2).is_empty());
+    assert!(Pty::primary(&term.bytes).contains("No command was run."));
+    assert!(!database_path(&paths).exists());
+}
+
+#[test]
+fn wizard_last_review_page_needs_a_separate_answer_and_queued_decline_still_cancels() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    for cancel in [false, true] {
+        let command = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &[
+                "session",
+                "list",
+                "--json",
+                "--full",
+                "--archived",
+                "--no-pager",
+                "--max-count",
+                "1",
+                "--wizard",
+            ],
+        );
+        let mut term = Pty::attach_with_size(command, true, geometry(12, 42));
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(12.try_into().unwrap(), 42.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        screen.wait(&mut term, &["F10 Review"]);
+        term.send(b"\x1b[21~");
+        screen.wait(&mut term, &["PgDn or End"]);
+        if cancel {
+            term.send(b"\x1b[Fyn");
+            assert!(finish_export(&mut term, 0).is_empty());
+        } else {
+            term.send(b"\x1b[Fy");
+            screen.check(
+                &mut term,
+                &["Early input ignored", "Y Run"],
+                &["PgDn or End"],
+            );
+            term.send(b"y");
+            let stdout = finish_export(&mut term, 0);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&stdout).unwrap(),
+                serde_json::json!([])
+            );
+        }
+        assert!(!database_path(&paths).exists());
+    }
+}
+
+#[test]
 fn wizard_cancels_inside_the_import_filename_without_dispatching_or_retaining_the_draft() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());
