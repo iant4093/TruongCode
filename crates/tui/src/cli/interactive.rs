@@ -151,7 +151,7 @@ pub(super) async fn launch(
     auto: bool,
     log_level: Option<LogLevel>,
 ) -> Result<i32, CliError> {
-    Box::pin(launch_with_layout(args, None, auto, 0, log_level)).await
+    Box::pin(launch_with_layout(args, None, auto, log_level)).await
 }
 
 #[derive(Clone, Copy)]
@@ -203,26 +203,14 @@ impl MiniArgs {
 }
 
 pub(super) async fn launch_mini(
-    mut args: MiniArgs,
+    args: MiniArgs,
     log_level: Option<LogLevel>,
 ) -> Result<i32, CliError> {
     let layout = MiniLayout::from(&args);
-    // Do this before config, event readers, a signal handler or a session
-    // exists. Keep the input guard until the terminal has been restored.
-    let mut piped_bytes = 0;
-    let _keys = if io::stdout().is_terminal() && !io::stdin().is_terminal() {
-        let (keys, prompt, bytes) = piped::take(args.interactive.prompt.take())?;
-        args.interactive.prompt = prompt;
-        piped_bytes = bytes;
-        Some(keys)
-    } else {
-        None
-    };
     Box::pin(launch_with_layout(
         args.interactive,
         Some(layout),
         false,
-        piped_bytes,
         log_level,
     ))
     .await
@@ -232,10 +220,19 @@ async fn launch_with_layout(
     mut args: InteractiveArgs,
     mini: Option<MiniLayout>,
     auto: bool,
-    piped_bytes: usize,
     log_level: Option<LogLevel>,
 ) -> Result<i32, CliError> {
     args.mode = CliMode::requested(args.mode, args.agent.as_deref())?;
+    // Reject conflicting flags before waiting for or consuming Mini input.
+    // Read before setup and keep the keyboard guard through terminal restore.
+    let (_keys, piped_bytes) =
+        if mini.is_some() && io::stdout().is_terminal() && !io::stdin().is_terminal() {
+            let (keys, prompt, bytes) = piped::take(args.prompt.take())?;
+            args.prompt = prompt;
+            (Some(keys), bytes)
+        } else {
+            (None, 0)
+        };
     let deferred_log = args.defer_logging(log_level);
     let root = match args.directory {
         Some(dir) => dir,

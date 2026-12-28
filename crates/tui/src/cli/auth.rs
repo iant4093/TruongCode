@@ -38,6 +38,19 @@ use crate::cli::{mcp_add, mcp_auth, CliError, ListArgs};
 use crate::runtime;
 use opencode_integrations::mcp::OAuthTokenStore;
 
+const ENV_ONLY:&str="This provider uses environment credentials only. Saved profiles cannot be selected or updated.";
+
+fn provider_hint(saved: bool, active: bool, env_only: bool) -> &'static str {
+    match (saved, active, env_only) {
+        (_, true, true) => " (env only, active)",
+        (_, false, true) => " (env only, missing)",
+        (true, true, false) => " (saved + env)",
+        (false, true, false) => " (env active)",
+        (true, false, false) => " (saved)",
+        (false, false, false) => "",
+    }
+}
+
 /// One provider row of `auth list` (`--json` and the human table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthProviderRow {
@@ -52,6 +65,10 @@ pub struct AuthProviderRow {
     pub stored: bool,
     /// The canonical environment variable or an alias is set non-empty.
     pub env_set: bool,
+    /// The catalog disables saved credentials for this provider. Older
+    /// profiles are shown for cleanup only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub env_only: bool,
     /// A key can be resolved from the environment or `auth.toml` (env first).
     pub usable: bool,
     /// `"env"`, `"auth.toml"` or `null` — the source resolution would pick.
@@ -327,7 +344,11 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
         let available = spec.is_some();
         let variable = spec.and_then(|provider| environment.source(provider));
         let mut connections = Vec::new();
-        if let Some(account) = auth.providers.get(id) {
+        if let Some(account) = auth
+            .providers
+            .get(id)
+            .filter(|_| !spec.is_some_and(|route| route.env_only))
+        {
             for name in profile_choices(account)? {
                 if !account.has_usable_profile_key(name) {
                     continue;
@@ -530,10 +551,12 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
         let account = auth.providers.get(&spec.id);
         let stored = account.is_some_and(|entry| entry.has_profile_key(entry.active_profile()));
         let usable = env_set
-            || account.is_some_and(|entry| entry.has_usable_profile_key(entry.active_profile()));
+            || (!spec.env_only
+                && account
+                    .is_some_and(|entry| entry.has_usable_profile_key(entry.active_profile())));
         let source = if env_set {
             Some("env")
-        } else if stored {
+        } else if stored && !spec.env_only {
             Some("auth.toml")
         } else {
             None
@@ -545,6 +568,7 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
             env_aliases: aliases,
             stored,
             env_set,
+            env_only: spec.env_only,
             usable,
             source: source.map(str::to_owned),
         });
@@ -563,6 +587,7 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
             env_aliases: Vec::new(),
             stored,
             env_set: false,
+            env_only: false,
             usable: entry.has_usable_profile_key(entry.active_profile()),
             source: stored.then(|| "auth.toml".to_owned()),
         });
@@ -603,6 +628,9 @@ fn write_auth_table(
             if !row.env_aliases.is_empty() {
                 env_label.push_str(&format!(" (or {})", row.env_aliases.join(", ")));
             }
+            if row.env_only {
+                env_label.push_str(" (env only)");
+            }
             vec![
                 row.provider.clone(),
                 env_label,
@@ -629,8 +657,13 @@ fn write_auth_table(
             width,
             "",
             &format!(
-                "{} saved profiles (selected first)  {}",
+                "{} saved profiles ({})  {}",
                 super::display::label(&row.provider),
+                if row.env_only {
+                    "unused, environment only"
+                } else {
+                    "selected first"
+                },
                 labels.join(", ")
             ),
         )?;
@@ -698,6 +731,7 @@ fn filter_switch_providers(
     auth: &AuthFile,
     store: &AuthStore,
     environment: &Environment<'_>,
+    catalog: &ModelCatalog,
 ) -> Result<(), CliError> {
     if choices.len() > super::auth_picker::MAX_CHOICES {
         return Ok(()); // The picker rejects the entire oversized list.
@@ -709,9 +743,19 @@ fn filter_switch_providers(
         .filter(|id| id.trim() != id.as_str())
         .map(|id| id.trim())
         .collect();
+    let env_only: BTreeSet<_> = catalog
+        .providers
+        .iter()
+        .filter(|spec| spec.env_only)
+        .map(|spec| spec.id.as_str())
+        .collect();
     let mut any_usable = false;
     for choice in choices {
         let provider = choice.name;
+        if env_only.contains(provider) {
+            choice.private = true;
+            continue;
+        }
         if provider != provider.trim() || padded.contains(provider) {
             choice.private = true;
             continue;
@@ -731,6 +775,14 @@ fn filter_switch_providers(
             || !usable.any(|name| environment.public_profile(auth, store, provider, name));
     }
     if !any_usable {
+        if !auth.providers.is_empty()
+            && auth
+                .providers
+                .keys()
+                .all(|id| env_only.contains(id.as_str()))
+        {
+            return Err(CliError::Message("Saved profiles are unused for environment-only providers. Set their key variables or use auth remove for cleanup.".into()));
+        }
         return Err(no_usable_profiles());
     }
     Ok(())
@@ -777,18 +829,26 @@ pub(super) fn provider_id(
                         .is_some_and(|(environment, catalog)| environment.active(catalog, name));
                 Choice {
                     name,
-                    hint: match (saved, active) {
-                        (true, true) => " (saved + env)",
-                        (false, true) => " (env active)",
-                        (true, false) => " (saved)",
-                        (false, false) => "",
-                    },
+                    hint: provider_hint(
+                        saved,
+                        active,
+                        login
+                            && catalog
+                                .and_then(|c| c.provider(name))
+                                .is_some_and(|spec| spec.env_only),
+                    ),
                     private: preview.is_none_or(|environment| !environment.public(auth, name)),
                 }
             })
             .collect();
         if let Target::Switch(store) = target {
-            filter_switch_providers(&mut choices, auth, store, preview.ok_or_else(unavailable)?)?;
+            filter_switch_providers(
+                &mut choices,
+                auth,
+                store,
+                preview.ok_or_else(unavailable)?,
+                catalog.ok_or_else(unavailable)?,
+            )?;
         }
         let labels = Labels {
             title: if login {
@@ -963,6 +1023,13 @@ pub(super) fn switch_command(
     let target = Target::Switch(&store);
     let provider = provider_id(requested, &auth, Some(&catalog), target, Some(&environment))?;
     let provider = provider.as_str();
+    if catalog
+        .providers
+        .iter()
+        .any(|spec| spec.env_only && spec.id == provider)
+    {
+        return Err(CliError::Message(ENV_ONLY.into()));
+    }
     let entry = auth
         .providers
         .get(provider)

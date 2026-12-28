@@ -633,3 +633,51 @@ async fn profile_list_hides_credential_labels_and_disables_environment_overrides
     assert_local(&host, &provider);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn environment_only_connection_refuses_profile_and_key_entry_even_with_old_accounts() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut content = std::fs::read_to_string(catalog).unwrap();
+    content.push_str("\n[[providers]]\nid='no-local'\nkind='openai_compat'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env='TRUONGCODE_NO_LOCAL_TEST'\nenv_only=true\n");
+    std::fs::write(catalog, content).unwrap();
+    let store = fixture.paths.auth_store();
+    store.save_api_key("no-local", KEY).unwrap();
+    store
+        .save_profile("no-local", "former-account", "former-fixture")
+        .unwrap();
+    let before = store.load().unwrap();
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/connect").await;
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Down).await;
+    for key in [KeyCode::Enter, KeyCode::Char('p'), KeyCode::Char('P')] {
+        let picker = draw(&mut host);
+        assert!(
+            picker.contains("Environment only")
+                && !picker.contains("replace key")
+                && !picker.contains("former-account"),
+            "{picker}"
+        );
+        host_key_plain(&mut host, key).await;
+        assert!(!form(&host).entering_value);
+        assert!(form(&host).page.is_none());
+    }
+    host.handle_terminal_event(Event::Paste(KEY.to_owned()))
+        .await;
+    assert!(form(&host).mask().is_empty());
+    let Overlay::Credentials(stale) = &mut host.state.overlay else {
+        panic!("provider picker")
+    };
+    stale.entering_value = true;
+    stale.edit(KEY);
+    stale.visible = true;
+    assert!(stale.validated_value().is_err());
+    let id = Uuid::new_v4();
+    stale.ticket = Some(id);
+    host.execute_effect(Effect::SaveCredentials(id)).await;
+    assert_eq!(store.load().unwrap(), before);
+    assert_local(&host, &provider);
+    provider.shutdown();
+}

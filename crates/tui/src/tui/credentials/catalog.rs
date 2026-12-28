@@ -180,7 +180,9 @@ pub(in crate::tui) fn provider_rows(
         .providers
         .iter()
         .filter_map(|spec| {
-            let stored = auth.providers.get(&spec.id);
+            // A previously saved profile may remain for explicit CLI removal.
+            // It is neither a key source nor a destination in this form.
+            let stored = auth.providers.get(&spec.id).filter(|_| !spec.env_only);
             let profile = stored.map_or("default", |entry| entry.active_profile());
             if !valid_id(&spec.id)
                 || !valid_id(profile)
@@ -217,6 +219,7 @@ pub(in crate::tui) fn provider_rows(
                 origin,
                 id: spec.id.clone(),
                 stored: stored.is_some_and(|entry| !entry.api_key.trim().is_empty()),
+                env_only: spec.env_only,
                 profile: profile.to_owned(),
                 environment: env_set(provider_auth_env_aliases(spec), &spec.api_key_env, |name| {
                     std::env::var(name)

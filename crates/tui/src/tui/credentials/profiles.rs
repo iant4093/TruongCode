@@ -56,6 +56,7 @@ impl Form {
         (self.visible
             && !self.entering_value
             && provider.stored
+            && !provider.env_only
             && !provider.environment
             && provider.profile != *target)
             .then_some(target)
@@ -74,6 +75,9 @@ impl AppState {
             return None;
         }
         let provider = rows.get(*selected)?;
+        if provider.env_only {
+            return None;
+        }
         let plain = key.modifiers.is_empty();
         let press = key.kind == KeyEventKind::Press;
         let letter = press && (plain || key.modifiers == KeyModifiers::SHIFT);

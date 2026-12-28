@@ -59,7 +59,8 @@ pub(crate) fn inspect(loaded: &LoadedConfig) -> Option<Profiles> {
         let Some(account) = auth.providers.get(id) else {
             continue;
         };
-        if !active.contains(id.as_str())
+        if provider.env_only
+            || !active.contains(id.as_str())
             || blocked.contains(&id.to_ascii_lowercase())
             || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
             || store.validate_profile(id, id).is_err()

@@ -107,7 +107,9 @@ use opencode_integrations::config::{
 };
 use opencode_integrations::mcp::{McpServerOutcome, OAuthError};
 use opencode_storage::git_review::GitReviewOptions;
-use opencode_storage::repository::{RunSelection, SessionRecord, SqliteRepository, StorageError};
+use opencode_storage::repository::{
+    RunContinuation as Continuation, RunSelection, SessionRecord, SqliteRepository, StorageError,
+};
 use opencode_storage::review::{ReviewFileStatus, ReviewSource, SessionReview};
 use opencode_storage::snapshots::GitSnapshotManager;
 
@@ -893,7 +895,8 @@ pub struct LoginArgs {
     )]
     pub answer: Vec<String>,
     /// Use key (also "API key"), api or api-key to save a key.
-    /// An environment key takes precedence.
+    /// An environment key takes precedence. Login for an environment-only
+    /// provider checks the variable without prompting or changing saved accounts.
     ///
     /// Use env with an exact provider ID to check for a nonblank environment
     /// key offline. This never prompts, saves a key or verifies it with the
@@ -1457,6 +1460,9 @@ fn chat_storage_error(error: CliError) -> CliError {
 // ---------------------------------------------------------------------------
 
 fn print_missing_key_hint(missing: &MissingApiKey) {
+    if missing.env_only {
+        return; // The typed message already names the only supported source.
+    }
     eprintln!(
         "hint: export {}=<key> or run `opencode-rs auth set {}`",
         missing.env_var, missing.provider_id
@@ -1784,14 +1790,6 @@ async fn run_command(
     result
 }
 
-/// Emptiness is distinct from a failed lookup. Only the interactive
-/// non-forking launch may turn either empty state into an unsent draft.
-enum Continuation {
-    Found(SessionRecord),
-    Archived,
-    Empty,
-}
-
 // A fresh explicit agent must validate before accessing the profile.
 // Otherwise check existing history now, but leave creation to a valid
 // terminal launch with a resolved model and completed setup.
@@ -1813,16 +1811,9 @@ fn latest_continuation(
     let Some(repository) = repository else {
         return Ok(Continuation::Empty);
     };
-    let sessions = repository.list_sessions_for_workspace(workspace_key, None)?;
-    let archives = repository.session_archives()?;
-    let mut missing = Continuation::Empty;
-    for session in sessions.into_iter().filter(|row| row.parent_id.is_none()) {
-        if archives.get(&session.id) != Some(&true) {
-            return Ok(Continuation::Found(session));
-        }
-        missing = Continuation::Archived;
-    }
-    Ok(missing)
+    // Only interactive, non-forking launches may turn an empty result
+    // into an unsent draft. A failed selection must still stop the launch.
+    Ok(repository.latest_run_continuation(workspace_key)?)
 }
 
 /// Resolve `--session` / `--continue` against the workspace's persisted
@@ -3280,6 +3271,17 @@ async fn sessions_command(
     args: SessionsArgs,
     inventory: SessionInventory,
 ) -> Result<i32, CliError> {
+    // Decoding a stored row can include its value in the error. Keep both
+    // list entry points private without masking flag or output errors.
+    list_sessions(args, inventory).map_err(|error| match error {
+        CliError::Storage(_) => CliError::Message(
+            "Could not list saved conversations. Check local session history and try again.".into(),
+        ),
+        other => other,
+    })
+}
+
+fn list_sessions(args: SessionsArgs, inventory: SessionInventory) -> Result<i32, CliError> {
     use opencode_storage::recall::RecallRange;
 
     if args.sort == Some(SessionSort::Relevance) && args.search.is_none() {
@@ -4677,7 +4679,9 @@ async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
     {
         SignIn::Browse { explicit: false }
     } else {
-        SignIn::Login
+        SignIn::Login {
+            explicit: args.method.is_some(),
+        }
     };
     let form = auth::login::Form::parse(&args)?;
     if form.is_some() && args.profile.is_some() {
@@ -4733,7 +4737,7 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
 
 enum SignIn {
     Set,
-    Login,
+    Login { explicit: bool },
     Browse { explicit: bool },
 }
 
@@ -4755,6 +4759,19 @@ async fn auth_set(
     let workspace_root = runtime::current_workspace_root()?;
     let paths: ConfigPaths = runtime::config_paths(&workspace_root)?;
     let catalog = catalog_for(&paths)?;
+    let can_check = matches!(
+        method,
+        SignIn::Login { explicit: false } | SignIn::Browse { .. }
+    ) && profile.is_none()
+        && form.is_none();
+    // Check exact IDs before opening the local account store or reading
+    // stdin. An environment-only route remains usable if that file is absent
+    // or unreadable. Folded IDs still require the disambiguation below.
+    if let Some(id) = requested {
+        if let Some(spec) = auth::login::environment_provider(&catalog, id, can_check)? {
+            return auth::login::report_environment(spec);
+        }
+    }
     let auth_store = paths.auth_store();
     let auth = auth_store.load()?;
     let preview = auth::Environment::capture(&catalog)?;
@@ -4776,6 +4793,10 @@ async fn auth_set(
         Some(&preview),
     )?;
     let provider = provider.as_str();
+    if let Some(spec) = auth::login::environment_provider(&catalog, provider, can_check)? {
+        auth::reviewed_catalog(&paths, &catalog, requested, provider, auth::Target::Login)?;
+        return auth::login::report_environment(spec);
+    }
     let login_label = |id: &str| preview.label(&auth, id).into_owned();
     if catalog.provider(provider).is_none() || !login && Some(provider) != requested {
         if form.is_some() {

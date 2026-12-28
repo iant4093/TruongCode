@@ -64,6 +64,84 @@ afterEach(() => {
   host.remove();
 });
 
+it.each(['missing', 'stored'] as const)('keeps a %s environment-only route out of the key editor and workspace', async (key_source) => {
+  Object.assign(provider, {
+    env_only: true, key_source, custom: true, key_url: 'https://example.test', env_var: 'unsafe PRIVATE',
+  });
+  await connect();
+  expect(host.textContent).toContain('Set the configured environment variable and restart TruongCode');
+  expect(host.textContent).not.toMatch(/PRIVATE|Paste|saved key|Change key|Get an API key/i);
+  expect(host.querySelector('#onboarding-api-key')).toBeNull();
+  expect(next().disabled).toBe(true);
+  fill('remote');
+  press('Enter');
+  act(() => { search().form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+  expect(summary()).toBeUndefined();
+  expect(saves()).toEqual([]);
+});
+
+it('resolves an environment key after restarting without submitting credentials', async () => {
+  Object.assign(provider, { env_only: true, key_source: 'missing' });
+  await connect('/first');
+  expect(next().disabled).toBe(true);
+  provider = { ...provider, key_source: 'environment' };
+  await connect('/next');
+  expect(host.textContent).toContain('Using TEST_KEY');
+  expect(host.querySelector('#onboarding-api-key')).toBeNull();
+  act(() => next().click());
+  expect(host.querySelector('.onboarding-summary-key')?.textContent).toContain('Using TEST_KEY');
+  await act(async () => next().click());
+  expect(saves()).toEqual([expect.objectContaining({ provider: 'vendor', workspace: '/next', apiKey: null })]);
+});
+
+it.each(['missing', 'renamed', 'changed policy'] as const)('rechecks a %s binding before final setup', async (state) => {
+  const ordinary = state === 'changed policy';
+  provider = { ...provider, env_only: !ordinary, key_source: ordinary ? 'missing' : 'environment' };
+  await connect();
+  if (ordinary) fill('synthetic', host.querySelector<HTMLInputElement>('#onboarding-api-key')!);
+  act(() => next().click());
+  provider = { ...provider, env_only: true, key_source: state === 'renamed' ? 'environment' : 'missing',
+    env_var: state === 'renamed' ? 'NEW_KEY' : provider.env_var };
+  await act(async () => next().click());
+  expect(saves()).toEqual([]);
+  expect(host.textContent).toContain('Could not verify the selected provider');
+  expect(host.textContent).not.toContain('synthetic');
+  expect(host.querySelector('#onboarding-api-key')).toBeNull();
+});
+
+it('discards an in-flight environment policy check after a different setup takes ownership', async () => {
+  provider = { ...provider, key_source: 'environment', env_only: true };
+  await connect('/before');
+  act(() => next().click());
+  let release!: () => void;
+  invoke.mockReturnValueOnce(new Promise((resolve) => {
+    release = () => resolve({
+      workspace_path: '/work', configured_model: null, preferred_provider: null, providers: [provider],
+    });
+  }));
+  act(() => next().click());
+  expect(next().disabled).toBe(true);
+  await connect('/after');
+  expect(host.querySelector('.onboarding-key-banner')?.textContent).toContain('Using TEST_KEY');
+  await act(async () => release());
+  expect(saves()).toEqual([]);
+  expect(next().disabled).toBe(false);
+});
+
+it('hides key echoes from complete_setup after a successful key-policy preflight', async () => {
+  provider.key_source = 'missing';
+  await connect();
+  fill('synthetic-input', host.querySelector<HTMLInputElement>('#onboarding-api-key')!);
+  act(() => next().click());
+  invoke.mockResolvedValueOnce({
+    workspace_path: '/work', configured_model: null, preferred_provider: null, providers: [provider],
+  }).mockRejectedValueOnce(Error('Backend failure near synthetic-input private-body'));
+  await act(async () => next().click());
+  expect(saves()).toEqual([expect.objectContaining({ apiKey: 'synthetic-input' })]);
+  expect(host.textContent).toContain('Setup failed.');
+  expect(host.textContent).not.toMatch(/synthetic-input|private-body/);
+});
+
 it('never submits a hidden default from an empty search and clears back to the unchanged choice', async () => {
   await connect();
   fill('no match');

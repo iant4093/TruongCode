@@ -252,3 +252,19 @@ fn environment_aliases_override_only_the_catalog_binding_and_shadowed_values_sta
         assert!(review(&f).is_some());
     }
 }
+
+#[test]
+fn environment_only_routes_do_not_offer_inert_profiles() {
+    let fixture = pair();
+    assert!(review(&fixture).is_some());
+    let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+    let source = fs::read_to_string(catalog).unwrap();
+    fs::write(
+        catalog,
+        source.replace("api_key_env =", "env_only = true\napi_key_env ="),
+    )
+    .unwrap();
+    assert!(review(&fixture).is_none());
+    fs::write(catalog, source).unwrap();
+    assert!(review(&fixture).is_some());
+}

@@ -574,6 +574,7 @@ input_media={recordings="audio_video"}
                 kind: ProviderKind::OpenAiCompat,
                 base_url: endpoint.into(),
                 api_key_env: "TEST_ONLY".into(),
+                env_only: false,
                 model_aliases: Default::default(),
             };
             let mut model: ModelSpec = serde_json::from_value(serde_json::json!({

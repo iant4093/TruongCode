@@ -47,6 +47,7 @@ fn provider(id: &str, env_var: &str) -> ProviderSpec {
         kind: ProviderKind::Anthropic,
         base_url: "https://example.invalid".to_owned(),
         api_key_env: env_var.to_owned(),
+        env_only: false,
         model_aliases: Default::default(),
     }
 }
@@ -546,4 +547,76 @@ fn no_bundled_provider_gets_a_fallback_key_without_config() {
             .resolve_provider_key_with_env(&catalog, id, no_env);
         assert!(result.is_err(), "{id} must require a real configured key");
     }
+}
+
+#[test]
+fn environment_only_providers_skip_saved_keys_and_malformed_stores() {
+    let fixture = Fixture::new();
+    let mut route = anthropic();
+    route.env_only = true;
+    fixture
+        .store
+        .save_api_key("anthropic", "fixture-fallback")
+        .unwrap();
+    for contents in [None, Some("broken [ provider")] {
+        if let Some(contents) = contents {
+            fs::write(&fixture.auth_path, contents).unwrap();
+        }
+        let before = fs::read(&fixture.auth_path).unwrap();
+        for value in [None, Some("  ")] {
+            let env = |name: &str| {
+                assert_eq!(name, "ANTHROPIC_API_KEY");
+                value.map(str::to_owned)
+            };
+            let error = fixture
+                .store
+                .resolve_api_key_with_env(&route, env)
+                .unwrap_err();
+            let text = error.to_string();
+            assert!(matches!(error,ConfigError::MissingApiKey(missing) if missing.env_only));
+            assert!(text.contains("ANTHROPIC_API_KEY") && text.contains("environment only"));
+            for hidden in ["fixture-fallback", "broken", "auth set", "auth.toml"] {
+                assert!(!text.contains(hidden));
+            }
+            assert!(!fixture.store.has_api_key_with_env(&route, env).unwrap());
+        }
+        assert_eq!(
+            fixture
+                .store
+                .resolve_api_key_with_env(&route, |_| Some("  fixture-env  ".into()))
+                .unwrap(),
+            "fixture-env"
+        );
+        assert_eq!(fs::read(&fixture.auth_path).unwrap(), before);
+    }
+    assert!(fixture
+        .store
+        .resolve_api_key_with_env(&anthropic(), no_env)
+        .is_err());
+}
+
+#[test]
+fn environment_only_providers_honor_declared_aliases_without_falling_back() {
+    let fixture = Fixture::new();
+    let mut route = provider("google", "GEMINI_API_KEY");
+    route.kind = ProviderKind::OpenAiCompat;
+    route.env_only = true;
+    let alias = |name: &str| (name == "GOOGLE_API_KEY").then(|| "fixture-alias".to_owned());
+    assert_eq!(
+        fixture
+            .store
+            .resolve_api_key_with_env(&route, alias)
+            .unwrap(),
+        "fixture-alias"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .resolve_api_key_with_env(&route, |name| Some(name.to_owned()))
+            .unwrap(),
+        "GEMINI_API_KEY"
+    );
+    route.api_key_env = "TEAM_PROXY_KEY".to_owned();
+    assert!(!fixture.store.has_api_key_with_env(&route, alias).unwrap());
+    assert!(!fixture.auth_path.exists());
 }

@@ -3437,3 +3437,156 @@ async fn connected_inventory_rejects_private_or_duplicate_mcp_identity_before_ou
     let ordinary = env.run_cli(&["auth", "list", "--json"], None, &[]).await;
     assert_exit(&ordinary, 0, "provider catalog does not require MCP");
 }
+
+fn environment_only_catalog(env: &TestEnv) {
+    env.write_models();
+    let catalog = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace(
+            "api_key_env = \"OPENAI_API_KEY\"",
+            "api_key_env = \"OPENAI_API_KEY\"\nenv_only = true",
+        )
+        .replace(
+            "api_key_env = \"META_API_KEY\"",
+            "api_key_env = \"META_API_KEY\"\nenv_only = true",
+        );
+    std::fs::write(&env.models_path, catalog).unwrap();
+}
+
+#[tokio::test]
+async fn environment_only_login_and_shortcut_never_read_the_key_pipe_or_malformed_store() {
+    let env = TestEnv::new();
+    environment_only_catalog(&env);
+    let store = AuthStore::new(env.auth_path());
+    store.save_api_key("openai", LEGACY_SECRET).unwrap();
+    for corrupt in [false, true] {
+        if corrupt {
+            std::fs::write(env.auth_path(), "HIDDEN broken [").unwrap();
+        }
+        let before = std::fs::read(env.auth_path()).unwrap();
+        for prefix in [&["auth", "login"][..], &["login"][..]] {
+            let args = [prefix, &["openai"]].concat();
+            offline_login(&mut env.command(&args),"error: This provider uses environment credentials only. Set its key variable and retry.").await;
+            offline_login(
+                env.command(&args).env("OPENAI_API_KEY", ENV_OPENAI_SECRET),
+                ENV_PRESENT,
+            )
+            .await;
+            offline_login(
+                env.command(&[prefix, &["meta"]].concat())
+                    .env("META_MODEL_API_KEY", ENV_META_ALIAS_SECRET),
+                ENV_PRESENT,
+            )
+            .await;
+            for extra in [
+                &["--profile", "work"][..],
+                &["--method", "api"],
+                &["--answer", "action=current"],
+            ] {
+                offline_login(&mut env.command(&[args.as_slice(),extra].concat()),"error: This provider uses environment credentials only. Saved profiles cannot be selected or updated.").await;
+            }
+        }
+        offline_login(&mut env.command(&["auth","set","openai"]),"error: This provider uses environment credentials only. Saved profiles cannot be selected or updated.").await;
+        assert_eq!(std::fs::read(env.auth_path()).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn environment_only_inventory_keeps_unused_profiles_removable_but_never_active() {
+    let env = TestEnv::new();
+    environment_only_catalog(&env);
+    let store = AuthStore::new(env.auth_path());
+    store
+        .save_profile("openai", "Personal", LEGACY_SECRET)
+        .unwrap();
+    store.save_profile("openai", "Work", OPENAI_SECRET).unwrap();
+    let before = std::fs::read(env.auth_path()).unwrap();
+    let private = [LEGACY_SECRET, OPENAI_SECRET, ENV_OPENAI_SECRET];
+    for present in [false, true] {
+        let vars = if present {
+            vec![("OPENAI_API_KEY", ENV_OPENAI_SECRET)]
+        } else {
+            vec![]
+        };
+        for args in [
+            &["auth", "switch", "openai", "Personal"][..],
+            &["auth", "switch", "OpenAI", "Work"],
+            &["auth", "login", "OpenAI", "--profile", "Team"],
+        ] {
+            let out = env.run_cli(args, None, &vars).await;
+            assert_exit(&out, 1, "unused profiles");
+            assert!(stderr_of(&out).contains("environment credentials only"));
+            assert_no_secret(&out, &private, "unused profiles");
+        }
+        let list = env.run_cli(&["auth", "list", "--json"], None, &vars).await;
+        assert_exit(&list, 0, "inventory");
+        assert_no_secret(&list, &private, "inventory");
+        let payload: Value = serde_json::from_slice(&list.stdout).unwrap();
+        let row = auth_row(&payload, "openai");
+        assert_eq!(row["env_only"], true);
+        assert_eq!(row["stored"], true);
+        assert_eq!(row["usable"], present);
+        assert_eq!(row["source"].as_str(), present.then_some("env"));
+        assert_eq!(row["profiles"], serde_json::json!(["Work", "Personal"]));
+        assert!(auth_row(&payload, "anthropic").get("env_only").is_none());
+        let connected = env
+            .run_cli(&["auth", "list", "--connected", "--json"], None, &vars)
+            .await;
+        assert_exit(&connected, 0, "connections");
+        assert_no_secret(&connected, &private, "connections");
+        let rows: Value = serde_json::from_slice(&connected.stdout).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), usize::from(present));
+        if present {
+            assert_eq!(
+                rows[0]["connections"],
+                serde_json::json!([{"type":"env","name":"OPENAI_API_KEY","active":true}])
+            );
+        }
+        let human = env.run_cli(&["auth", "list"], None, &vars).await;
+        assert_exit(&human, 0, "readable status");
+        assert_no_secret(&human, &private, "readable status");
+        assert!(stdout_of(&human).contains("unused, environment only"));
+        assert_eq!(std::fs::read(env.auth_path()).unwrap(), before);
+    }
+    let remove = env.run_cli(&["auth", "remove", "openai"], None, &[]).await;
+    assert_exit(&remove, 0, "explicit profile cleanup");
+    assert_no_secret(&remove, &private, "explicit cleanup");
+    assert!(store.load().unwrap().providers.is_empty());
+}
+
+#[tokio::test]
+async fn switching_by_a_listed_connection_id_activates_the_exact_account_once() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store
+        .save_profile("openai", "personal", OPENAI_SECRET)
+        .unwrap();
+    store.save_profile("openai", "work", LEGACY_SECRET).unwrap();
+    let names = ["auth", "list", "--connected", "--json"];
+    let before = env.run_cli(&names, None, &[]).await;
+    assert_exit(&before, 0, "accounts");
+    assert_no_secret(&before, &[OPENAI_SECRET, LEGACY_SECRET], "before");
+    let accounts: Value = serde_json::from_slice(&before.stdout).unwrap();
+    let provider = &accounts[0];
+    let id = provider["connections"][1]["id"].as_str().unwrap();
+    assert_eq!(id, "personal");
+    let name = provider["name"].as_str().unwrap();
+    let result = env.run_cli(&["auth", "switch", name, id], None, &[]).await;
+    assert_exit(&result, 0, "switch");
+    assert_no_secret(&result, &[OPENAI_SECRET, LEGACY_SECRET], "switch");
+    let after = env.run_cli(&names, None, &[]).await;
+    assert_exit(&after, 0, "accounts after switch");
+    assert_no_secret(&after, &[OPENAI_SECRET, LEGACY_SECRET], "after");
+    let accounts: Value = serde_json::from_slice(&after.stdout).unwrap();
+    let connections = accounts[0]["connections"].as_array().unwrap();
+    assert_eq!(connections.len(), 2);
+    let active: Vec<_> = connections
+        .iter()
+        .filter(|row| row["active"] == true)
+        .collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["id"], id);
+    assert_eq!(active[0]["selected"], true);
+    assert!(store.stored_api_key(name).unwrap().as_deref() == Some(OPENAI_SECRET));
+}

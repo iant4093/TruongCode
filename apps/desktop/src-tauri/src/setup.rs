@@ -121,6 +121,9 @@ pub struct SetupProvider {
     pub description: String,
     /// Environment variable consulted before the auth file.
     pub env_var: String,
+    /// True if the trusted catalog rules out saved keys for this provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub env_only: bool,
     /// Where the existing key was detected.
     pub key_source: KeySource,
     /// Console URL for creating a key, when known.
@@ -131,10 +134,8 @@ pub struct SetupProvider {
     pub recommended_model: String,
     /// Every catalog model belonging to this provider, in catalog order.
     pub models: Vec<SetupModel>,
-    /// False for key-optional providers: custom OpenAI-compatible endpoints
-    /// (local servers); bundled providers including `opencode` require a key.
-    /// public `"public"` key is used when no OPENCODE_API_KEY/stored key exists.
-    /// Other bundled hosted providers require a key.
+    /// Required for hosted providers and custom providers that mandate
+    /// an environment binding. Local servers can still omit the key.
     pub key_required: bool,
     /// True for user-defined custom providers from `<config dir>/models.toml`.
     pub custom: bool,
@@ -427,6 +428,18 @@ fn capitalize(token: &str) -> String {
     }
 }
 
+// Never interpolate control characters or arbitrary catalog text into
+// recovery messages. Only display plain variable names.
+fn environment_label(name: &str) -> Option<&str> {
+    (name.len() <= 128
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    .then_some(name)
+}
+
 /// Detect where a provider's API key currently comes from. The injected
 /// `env` receives the provider's catalog `api_key_env` name so tests stay
 /// parallel-safe without touching the process environment.
@@ -448,6 +461,9 @@ where
         })
     {
         return Ok(KeySource::Environment);
+    }
+    if provider.env_only {
+        return Ok(KeySource::Missing);
     }
     match auth.stored_api_key(&provider.id) {
         Ok(Some(_)) => Ok(KeySource::Stored),
@@ -509,11 +525,22 @@ where
         }
     }
     let mut provider_ids = HashSet::new();
+    let mut bindings = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for provider in &catalog.providers {
+        let id = provider.id.as_str();
+        if bindings
+            .insert(id, provider.env_only)
+            .is_some_and(|env| env != provider.env_only)
+        {
+            ambiguous.insert(id);
+        }
+    }
     let mut providers = Vec::with_capacity(catalog.providers.len());
     let mut keyed_provider: Option<String> = None;
     let mut first_provider: Option<String> = None;
     for provider in &catalog.providers {
-        if !provider_ids.insert(provider.id.as_str()) {
+        if ambiguous.contains(provider.id.as_str()) || !provider_ids.insert(provider.id.as_str()) {
             continue;
         }
         if first_provider.is_none() {
@@ -564,15 +591,30 @@ where
             id: provider.id.clone(),
             label: presentation.label,
             description: presentation.description,
-            env_var: provider.api_key_env.clone(),
+            env_var: if provider.env_only {
+                environment_label(&provider.api_key_env)
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                provider.api_key_env.clone()
+            },
+            env_only: provider.env_only,
             key_source,
-            key_url: presentation.key_url,
-            key_placeholder: presentation.key_placeholder,
+            key_url: if provider.env_only {
+                None
+            } else {
+                presentation.key_url
+            },
+            key_placeholder: if provider.env_only {
+                String::new()
+            } else {
+                presentation.key_placeholder
+            },
             recommended_model,
             models,
             // Every bundled hosted provider (including OpenCode) requires a
             // real API key; only custom OpenAI-compatible endpoints may omit it.
-            key_required: !custom,
+            key_required: provider.env_only || !custom,
             custom,
         });
     }
@@ -581,7 +623,7 @@ where
         .as_deref()
         .and_then(|model_id| catalog.model(model_id))
         .map(|model| model.provider.clone())
-        .filter(|provider_id| catalog.provider(provider_id).is_some())
+        .filter(|provider_id| providers.iter().any(|p| p.id == *provider_id))
         .or(keyed_provider)
         .or(first_provider);
 
@@ -627,6 +669,16 @@ pub fn validate_provider_model<'a>(
     let provider = catalog.provider(provider_id).ok_or_else(|| {
         format!("Unknown provider `{provider_id}`. Refresh setup and choose a provider again.")
     })?;
+    if catalog
+        .providers
+        .iter()
+        .any(|p| p.id == provider_id && p.env_only != provider.env_only)
+    {
+        return Err(
+            "This provider has conflicting credential settings. Choose a different provider."
+                .to_owned(),
+        );
+    }
     if model_id.is_empty() {
         return Err("Choose a model to continue.".to_owned());
     }
@@ -658,11 +710,21 @@ pub fn validate_api_key(
     key_required: bool,
 ) -> Result<Option<String>, String> {
     if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        if provider.env_only {
+            return Err("This provider only accepts an environment key. Choose another provider to save a key.".into());
+        }
         return Ok(Some(key.to_owned()));
     }
     let short = provider_short_label(&provider_presentation(&provider.id).label);
     match auth.has_api_key_with_env(provider, |name| std::env::var(name).ok()) {
         Ok(true) => Ok(None),
+        Ok(false) if provider.env_only => {
+            let name = environment_label(&provider.api_key_env)
+                .unwrap_or("the configured environment variable");
+            Err(format!(
+                "Set {name} and restart TruongCode, or choose a different provider."
+            ))
+        }
         Ok(false) if !key_required => Ok(None),
         Ok(false) => Err(format!("Paste your {short} API key to continue.")),
         Err(error) => Err(format!("Could not read your saved API key: {error}")),
@@ -1014,10 +1076,23 @@ pub fn prepare_custom_provider(
             ))
         }
     };
+    // The setup form creates a route with local credentials. Rebuilding an
+    // environment-only route here would silently re-enable saved profiles.
+    if user
+        .providers
+        .iter()
+        .any(|p| p.id.eq_ignore_ascii_case(&id) && p.env_only)
+    {
+        return Err(
+            "This provider uses environment credentials only. Choose a different provider ID."
+                .to_owned(),
+        );
+    }
     let (model_aliases, catalog_ids) =
         gateway::resolve_ids(bundled, &user, &id, &api_key_env, &model_ids)?;
     let spec = ProviderSpec {
         model_aliases,
+        env_only: false,
         id: id.clone(),
         kind: ProviderKind::OpenAiCompat,
         base_url: base_url.clone(),
@@ -1750,6 +1825,65 @@ shell = "deny"
     }
 
     #[test]
+    fn environment_only_setup_keeps_bindings_private_and_handles_conflicting_rules() {
+        let (root, workspace, mut paths) = workspace_fixture();
+        let path = root.path().join("test-routes.toml");
+        paths.model_catalog = Some(path.clone());
+        let route = r#"
+[[providers]]
+id = "local"
+kind = "openai_compat"
+base_url = "http://127.0.0.1:9"
+api_key_env = "Env_Fixture9"
+env_only = true
+"#;
+        let model = r#"
+[[models]]
+id = "local-model"
+provider = "local"
+context_window = 16384
+max_output = 2048
+"#;
+        fs::write(&path, format!("{route}{model}")).unwrap();
+        fs::create_dir_all(paths.auth_file.parent().unwrap()).unwrap();
+        fs::write(&paths.auth_file, "invalid-credential-data = [").unwrap();
+        let info = build_setup_info(&paths, &workspace, |_| None).unwrap();
+        assert_eq!(info.providers[0].key_source, KeySource::Missing);
+        assert_eq!(info.providers[0].env_var, "Env_Fixture9");
+        let present = build_setup_info(&paths, &workspace, |name| {
+            (name == "Env_Fixture9").then(|| " private ".to_owned())
+        })
+        .unwrap();
+        assert_eq!(present.providers[0].key_source, KeySource::Environment);
+        assert!(!serde_json::to_string(&present)
+            .unwrap()
+            .contains(" private "));
+        let unsafe_route = route.replace("Env_Fixture9", "hidden\\nvalue");
+        fs::write(&path, format!("{unsafe_route}{model}")).unwrap();
+        let info = build_setup_info(&paths, &workspace, |_| None).unwrap();
+        assert!(info.providers[0].env_var.is_empty());
+        let catalog = catalog_for(&paths).unwrap();
+        let error =
+            validate_api_key(&paths.auth_store(), &catalog.providers[0], None, false).unwrap_err();
+        assert!(error.contains("configured environment variable") && !error.contains("hidden"));
+        assert_eq!(environment_label("_alpha9"), Some("_alpha9"));
+        assert!(environment_label("9X").is_none());
+        assert!(environment_label(&"x".repeat(129)).is_none());
+        let ordinary = route.replace("env_only = true", "env_only = false");
+        for declarations in [format!("{ordinary}{route}"), format!("{route}{ordinary}")] {
+            fs::write(&path, format!("{declarations}{model}")).unwrap();
+            let setup = build_setup_info(&paths, &workspace, |_| None).unwrap();
+            assert!(setup.providers.is_empty());
+            let catalog = catalog_for(&paths).unwrap();
+            assert!(validate_provider_model(&catalog, "local", "local-model").is_err());
+        }
+        assert_eq!(
+            fs::read_to_string(&paths.auth_file).unwrap(),
+            "invalid-credential-data = ["
+        );
+    }
+
+    #[test]
     fn validate_api_key_prefers_a_pasted_key_and_requires_one_only_when_absent() {
         let (_root, _workspace, paths) = workspace_fixture();
         let catalog = catalog_for(&paths).expect("catalog");
@@ -2382,6 +2516,38 @@ shell = "deny"
             "legacy"
         );
         assert!(!resaved.serialized.contains("model_aliases"));
+    }
+
+    #[test]
+    fn environment_only_gateway_cannot_be_replaced_by_a_local_key_form() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let path = paths.user_model_catalog();
+        let source = r#"
+[[providers]]
+id="secure-team"
+kind="openai_compat"
+base_url="https://example.invalid/v1"
+api_key_env="SECURE_TEAM_API_KEY"
+env_only=true
+[[models]]
+id="team-model"
+provider="secure-team"
+context_window=8192
+max_output=2048
+"#;
+        fs::write(&path, source).unwrap();
+        let edit = custom_input("secure-team", "https://example.invalid/v1", &["team-model"]);
+        assert!(
+            matches!(prepare_custom_provider(&paths,&bundled,&edit),Err(reason) if reason.contains("environment credentials only"))
+        );
+        let another = custom_input("local-team", "http://127.0.0.1:11434/v1", &["local-model"]);
+        let result = prepare_custom_provider(&paths, &bundled, &another).unwrap();
+        let catalog: ModelCatalog = toml::from_str(&result.serialized).unwrap();
+        assert!(catalog.provider("secure-team").unwrap().env_only);
+        assert!(!catalog.provider("local-team").unwrap().env_only);
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
     }
 
     #[test]

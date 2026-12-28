@@ -27,6 +27,7 @@ import type {
 } from '../contract';
 import { modelDisplayLabel, providerLabel } from './view';
 import { providerBrowser, setupWorkspaceKey } from './onboarding';
+import { environmentHelp, environmentName, environmentOnly, missingEnvironment, validKeyPolicy } from './setupValidation';
 import { firstModelChoices, matchModels } from './modelSearch';
 import { modelCost, type ModelCost } from './modelPicker';
 import { validateAgentName } from './agents';
@@ -122,7 +123,8 @@ export function providerProfileGroups(
     seen.set(key, group.provider_id);
     const provider = providers.get(key);
     if (!provider || provider.id !== group.provider_id || !usableProfiles(group)) continue;
-    if (provider.key_source !== (group.environment_override ? 'environment' : 'stored')) continue;
+    if (environmentOnly(provider) ||
+        provider.key_source !== (group.environment_override ? 'environment' : 'stored')) continue;
     rows.set(group.provider_id, group);
   }
   return rows;
@@ -293,7 +295,7 @@ export function providerModelLinks(
     }
     seen.add(id);
     const ids = routes.get(id);
-    if (!id || !ids?.length || (source !== 'stored' && source !== 'environment') ||
+    if (!id || !ids?.length || !validKeyPolicy(provider) || (source !== 'stored' && source !== 'environment') ||
         ids.length !== provider.models.length) continue;
     const declared = new Set(provider.models.map((model) => model.id));
     if (ids.every((route) => route && declared.has(route))) links.set(id, ids);
@@ -306,7 +308,7 @@ export function splitProvidersByConnection(providers: readonly SetupProvider[]):
   const connected: SetupProvider[] = [];
   const available: SetupProvider[] = [];
   for (const provider of providers) {
-    (provider.key_source === 'missing' ? available : connected).push(provider);
+    (provider.key_source === 'missing' || !validKeyPolicy(provider) ? available : connected).push(provider);
   }
   return { connected, available };
 }
@@ -332,6 +334,8 @@ export function setupProviderResults(providers: readonly SetupProvider[], query:
 
 /** Human explanation of where a provider's key comes from (Providers page). */
 export function providerKeySourceLabel(provider: SetupProvider): string {
+  if (missingEnvironment(provider)) return environmentHelp(provider.env_var);
+  if (environmentOnly(provider)) return `Using ${environmentName(provider.env_var)}`;
   if (provider.custom && !provider.key_required) {
     if (provider.key_source === 'environment') {
       return `Key from ${provider.env_var} (environment)`;

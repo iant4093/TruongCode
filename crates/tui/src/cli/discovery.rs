@@ -72,6 +72,11 @@ pub(super) async fn preview(
         match paths.auth_store().resolve_api_key(provider) {
             Ok(key) if key == "local-no-key" => None,
             Ok(key) => Some(key),
+            Err(ConfigError::MissingApiKey(missing)) if missing.env_only => {
+                return Err(CliError::Message(
+                    "This provider requires an environment key. Set it before discovery or use --anonymous for a public list.".into()
+                ));
+            }
             Err(ConfigError::MissingApiKey(_)) => {
                 return Err(CliError::Message(
                     "No API key is configured. Connect this provider or use --anonymous for a public list.".into()
@@ -198,6 +203,7 @@ mod tests {
                 kind: ProviderKind::OpenAiCompat,
                 base_url: "http://127.0.0.1:1".into(),
                 api_key_env: "UNUSED_API_KEY".into(),
+                env_only: false,
                 model_aliases: Default::default(),
             };
             assert!(preview_id(&ModelCatalog::default(), &provider, "model").is_none());

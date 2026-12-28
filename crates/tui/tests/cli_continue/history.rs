@@ -261,6 +261,126 @@ async fn fixture() -> (TestEnv, MockCassetteServer, SqliteRepository, String) {
 }
 
 #[tokio::test]
+async fn implicit_continuation_runs_only_the_healthy_workspace_parent_among_damaged_rows() {
+    let (env, server, db, id) = fixture().await;
+    let spec = NewSession::new(normalize_path(&env.workspace), TEST_MODEL);
+    let older = db.create_session(&spec).unwrap();
+    let archived = db.create_session(&spec).unwrap();
+    db.set_session_archived(archived.id, true).unwrap();
+    db.create_session(&spec.with_parent_id(Uuid::parse_str(&id).unwrap()))
+        .unwrap();
+    db.create_session(&NewSession::new("/foreign", TEST_MODEL))
+        .unwrap();
+    let sql = rusqlite::Connection::open(env.db_path()).unwrap();
+    assert_eq!(
+        sql.execute(
+            "UPDATE sessions SET updated_at=CASE WHEN id=?1 THEN 1 ELSE 9223372036854775807 END,
+         mode='PRIVATE_UNRELATED' WHERE id<>?2",
+            [older.id.to_string(), id.clone()],
+        )
+        .unwrap(),
+        4
+    );
+    let out = env
+        .run_cli(
+            &["run", "--continue", "next question", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "ignore unrelated damaged rows");
+    assert_eq!(
+        first_session_id(&parse_events(&stdout_of(&out))).to_string(),
+        id
+    );
+    assert!(!stderr_of(&out).contains("PRIVATE_UNRELATED"));
+    assert!(!stdout_of(&out).contains("PRIVATE_UNRELATED"));
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].json()["messages"].to_string();
+    assert!(body.contains("PRIVATE_BODY") && body.contains("next question"));
+    assert!(!body.contains("PRIVATE_UNRELATED"));
+    assert_eq!(
+        sql.query_row(
+            "SELECT count(*) FROM sessions WHERE mode='PRIVATE_UNRELATED'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        4
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn implicit_continuation_never_falls_back_from_a_damaged_newest_parent() {
+    let (env, server, db, id) = fixture().await;
+    let older = db
+        .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+        .unwrap();
+    let sql = rusqlite::Connection::open(env.db_path()).unwrap();
+    sql.execute(
+        "UPDATE sessions SET updated_at=1 WHERE id=?1",
+        [older.id.to_string()],
+    )
+    .unwrap();
+    let untouched = db.get_session(older.id).unwrap().unwrap();
+    for (mode, flag) in [("PRIVATE_MODE", 0), ("build", 123456789)] {
+        sql.execute("UPDATE sessions SET mode=?1 WHERE id=?2", [mode, &id])
+            .unwrap();
+        sql.execute_batch("PRAGMA ignore_check_constraints=ON;")
+            .unwrap();
+        sql.execute(
+            "INSERT OR REPLACE INTO session_archives(session_id,archived) VALUES (?1,?2)",
+            rusqlite::params![&id, flag],
+        )
+        .unwrap();
+        for options in [
+            &["-c"][..],
+            &["-c", "--json"],
+            &["-c", "--fork", "--format=opencode"],
+        ] {
+            let args = [&["run", "PRIVATE_UNSENT"][..], options].concat();
+            let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+            assert_exit(&out, 1, "invalid newest session");
+            if options.contains(&"--format=opencode") {
+                assert!(out.stderr.is_empty());
+                let event: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(event["type"], "error");
+                assert_eq!(event["sessionID"], "");
+                assert_eq!(
+                    event["error"]["message"],
+                    "The local session database is unavailable."
+                );
+                let text = stdout_of(&out);
+                assert!(
+                    !text.contains("PRIVATE") && !text.contains(&id) && !text.contains("123456789")
+                );
+            } else {
+                assert!(out.stdout.is_empty());
+                assert_eq!(stderr_of(&out).trim(), format!("error: {RECOVERY}"));
+            }
+            assert_eq!(server.request_count(), 0);
+            assert!(!env.state_home.join("opencode-rs").exists());
+        }
+        assert_eq!(db.get_session(older.id).unwrap().unwrap(), untouched);
+        assert_eq!(
+            sql.query_row("SELECT count(*) FROM sessions", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            sql.query_row("SELECT count(*) FROM messages", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn unreadable_continuation_keeps_stored_selection_out_of_cli_diagnostics() {
     let (env, server, db, id) = fixture().await;
     let before = db.list_sessions().unwrap();

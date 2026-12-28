@@ -5688,6 +5688,11 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   color: var(--text-primary);
 }
 
+.provider-environment {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .onboarding-key-banner {
   display: flex;
   align-items: center;
@@ -10727,6 +10732,8 @@ body:has(.modal-backdrop > :is(.mcp-dialog, .mcp-import-dialog)) .toast-stack {
 .provider-row-hint {
   display: inline-flex;
   align-items: center;
+  overflow-wrap: anywhere;
+  max-width: 100%;
   gap: 4px;
   margin-top: 2px;
   color: var(--text-secondary);

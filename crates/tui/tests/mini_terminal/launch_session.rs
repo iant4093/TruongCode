@@ -1024,3 +1024,65 @@ fn terminal_missing_model_never_redirects_startup_input_or_unsupported_variants(
         }
     }
 }
+
+#[test]
+fn terminal_environment_only_launch_checks_both_private_layouts_without_falling_back() {
+    for mode in ["tui", "mini"] {
+        for present in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (mut cmd, db, old) = saved(root, mode);
+            let before = db.load_messages(old).unwrap();
+            let catalog = root.join("models.toml");
+            let source = fs::read_to_string(&catalog)
+                .unwrap()
+                .replace("[[providers]]", "[[providers]]\nenv_only=true");
+            fs::write(catalog, source).unwrap();
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("data"),
+                root.join("project"),
+            );
+            paths
+                .auth_store()
+                .save_api_key("anthropic", "former-credential")
+                .unwrap();
+            let original = fs::read(&paths.auth_file).unwrap();
+            cmd.args(["--model", "fixture"]);
+            if !present {
+                cmd.env_remove("PTY_TEST_KEY");
+            }
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            if present {
+                screen.check(
+                    &mut term,
+                    &["● ready", "fixture"],
+                    &["Environment only", "RECENT_REPLY"],
+                );
+                term.shutdown();
+            } else {
+                screen.check(
+                    &mut term,
+                    &["Environment only", "env only · missing"],
+                    &["Enter Continue", "RECENT_REPLY"],
+                );
+                term.send(b"\r\x1b[200~synthetic-ignored\x1b[201~\r");
+                term.send(b"\x1b");
+                wait_for_export_exit(&mut term, 130);
+                assert_eq!(db.list_sessions().unwrap().len(), 1);
+            }
+            for private in [
+                KEY,
+                "former-credential",
+                "synthetic-ignored",
+                "Enter Save and start",
+            ] {
+                assert!(!String::from_utf8_lossy(&term.bytes).contains(private));
+            }
+            assert_eq!(db.load_messages(old).unwrap(), before);
+            assert_eq!(fs::read(&paths.auth_file).unwrap(), original);
+            assert!(!Pty::primary(&term.bytes).contains("Environment only"));
+        }
+    }
+}

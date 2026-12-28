@@ -104,10 +104,11 @@ impl AuthStore {
             if provider.is_some_and(|selected| selected != id) {
                 continue;
             }
-            let route = catalog
-                .provider(&id)
-                .ok_or_else(|| self.invalid(ROUTE))?
-                .clone();
+            let route = catalog.provider(&id).ok_or_else(|| self.invalid(ROUTE))?;
+            if route.env_only {
+                return Err(self.invalid("An environment-only provider cannot transfer saved credentials. Select another provider to export."));
+            }
+            let route = route.clone();
             self.check_profiles(&id, &profiles)?;
             backup.insert(id, Accounts { route, profiles });
         }
@@ -286,7 +287,7 @@ impl AuthStore {
             return Err(self.invalid(INVALID));
         }
         for (id, accounts) in &backup {
-            if catalog.provider(id) != Some(&accounts.route) {
+            if accounts.route.env_only || catalog.provider(id) != Some(&accounts.route) {
                 return Err(self.invalid(ROUTE));
             }
             self.check_profiles(id, &accounts.profiles)?;
@@ -356,6 +357,7 @@ mod tests {
                     kind: ProviderKind::OpenAiCompat,
                     base_url: format!("https://{id}.invalid/v1"),
                     api_key_env: "TEST_PROVIDER_API_KEY".to_owned(),
+                    env_only: false,
                     model_aliases: Default::default(),
                 })
                 .collect(),
@@ -681,6 +683,42 @@ mod tests {
             dest.switch_profile("one", profile).unwrap();
             assert_eq!(dest.stored_api_key("one").unwrap().as_deref(), Some(key));
         }
+    }
+
+    #[test]
+    fn environment_only_routes_refuse_saved_transfers_before_write_but_allow_explicit_cleanup() {
+        let root = tempdir().unwrap();
+        let source = AuthStore::new(root.path().join("source.toml"));
+        let dest = AuthStore::new(root.path().join("destination.toml"));
+        let mut catalog = catalog();
+        source.save_api_key("one", "one-test").unwrap();
+        source.save_api_key("two", "two-test").unwrap();
+        let before = fs::read(source.path()).unwrap();
+        let bytes = source.encrypted_backup(&catalog, None, PASS).unwrap();
+        catalog.providers[1].env_only = true;
+        for scope in [None, Some("two")] {
+            let error = source.encrypted_backup(&catalog, scope, PASS).unwrap_err();
+            assert!(error.to_string().contains("environment-only"));
+        }
+        assert!(dest
+            .preview_backup_if_current(&catalog, &bytes, PASS, &BTreeMap::new())
+            .is_err());
+        assert!(dest.restore_backup(&catalog, &bytes, PASS).is_err());
+        assert!(!dest.path().exists());
+        assert_eq!(fs::read(source.path()).unwrap(), before);
+        let permitted = source
+            .encrypted_backup(&catalog, Some("one"), PASS)
+            .unwrap();
+        assert_eq!(
+            dest.restore_backup(&catalog, &permitted, PASS).unwrap(),
+            (1, 0)
+        );
+        source.remove_api_key("two").unwrap();
+        assert_eq!(source.stored_api_key("two").unwrap(), None);
+        assert_eq!(
+            source.stored_api_key("one").unwrap().as_deref(),
+            Some("one-test")
+        );
     }
 
     #[test]

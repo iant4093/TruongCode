@@ -84,6 +84,192 @@ fn seed(repo: &SqliteRepository, workspace: &str, parent: Option<Uuid>) -> Uuid 
     id
 }
 
+fn lineage_pair(lab: &Lab) -> (Uuid, Uuid) {
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let source = repo
+        .create_session(&NewSession::new(
+            normalize_path(&lab.paths.workspace_root),
+            "private model",
+        ))
+        .unwrap();
+    repo.append_message(&Message::text(source.id, Role::User, "private body", 1))
+        .unwrap();
+    let parent = repo.get_session(source.id).unwrap().unwrap();
+    let copy = repo
+        .fork_session_copy(&parent, "private title", None, false)
+        .unwrap();
+    (parent.id, copy.session.id)
+}
+
+#[test]
+fn lineage_keeps_empty_and_healthy_profiles_quiet_unless_logging_is_explicit() {
+    let lab = Lab::new();
+    let state = lab.root.path().join("state");
+    let missing = Uuid::new_v4().to_string();
+    for flags in [&[][..], &["--json"]] {
+        let result = lab.offline(&[&["session", "lineage", &missing][..], flags].concat());
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Choose a top-level session"));
+    }
+    let invalid = lab.offline(&["session", "lineage", "bad-id"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid value"));
+    assert!(!state.exists() && !lab.paths.data_dir.exists());
+
+    let (parent, copy) = lineage_pair(&lab);
+    let path = database_path(&lab.paths);
+    let before = std::fs::read(&path).unwrap();
+    for (id, related) in [(parent, copy), (copy, parent)] {
+        let id = id.to_string();
+        for args in [
+            &["session", "lineage", &id][..],
+            &["session", "lineage", &id, "--json"],
+        ] {
+            let result = lab.offline(args);
+            assert!(result.status.success() && result.stderr.is_empty());
+            let text = String::from_utf8(result.stdout).unwrap();
+            assert!(text.contains(&id) && text.contains(&related.to_string()));
+            assert!(!text.contains("private"));
+        }
+    }
+    assert!(!state.exists());
+    let result = lab.offline(&[
+        "--log-level",
+        "debug",
+        "session",
+        "lineage",
+        &copy.to_string(),
+        "--json",
+    ]);
+    assert!(result.status.success() && result.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["origin"]["session_id"],
+        json!(parent)
+    );
+    let log = std::fs::read_to_string(state.join("opencode-rs/debug.log")).unwrap();
+    assert!(log.contains("Local CLI diagnostics enabled") && !log.contains("private body"));
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn damaged_lineage_keeps_fork_keys_and_message_ids_out_of_both_views() {
+    for (field, inspect_parent) in [
+        ("session_id", true),
+        ("source_session_id", false),
+        ("message_id", true),
+        ("message_id", false),
+    ] {
+        let lab = Lab::new();
+        let (parent, copy) = lineage_pair(&lab);
+        let path = database_path(&lab.paths);
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        // Keep the join and foreign keys intact so decoding sees the damaged key.
+        if field != "message_id" {
+            sql.execute(
+                "INSERT INTO sessions(id,workspace_path,model_id,created_at,updated_at)
+                 SELECT 'PRIVATE_LINK_SYNTHETIC',workspace_path,model_id,created_at,updated_at
+                 FROM sessions WHERE id=?1",
+                [copy.to_string()],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            sql.execute(
+                &format!("UPDATE session_fork_origins SET {field}='PRIVATE_LINK_SYNTHETIC'"),
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        drop(sql);
+        let before = std::fs::read(&path).unwrap();
+        let id = if inspect_parent { parent } else { copy }.to_string();
+        for args in [
+            &["session", "lineage", &id][..],
+            &["session", "lineage", &id, "--json"],
+        ] {
+            let result = lab.offline(args);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(result.stderr).unwrap().trim(),
+                "error: Cannot open local session history. Check the database and its SQLite files."
+            );
+        }
+        assert!(!lab.root.path().join("state").exists());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+}
+
+#[test]
+fn malformed_history_never_leaks_rows_or_partial_results_from_session_lists() {
+    for hidden in ["off-page", "archived", "child"] {
+        let lab = Lab::new();
+        let path = database_path(&lab.paths);
+        let repo = SqliteRepository::open(&path).unwrap();
+        let workspace = normalize_path(&lab.paths.workspace_root);
+        let parent = (hidden == "child").then(|| seed(&repo, &workspace, None));
+        let damaged = seed(&repo, &workspace, parent);
+        if hidden == "archived" {
+            repo.set_session_archived(damaged, true).unwrap();
+        }
+        let healthy = seed(&repo, &workspace, None);
+        drop(repo);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE sessions SET mode='PRIVATE_MODE_SYNTHETIC', updated_at=1 WHERE id=?1",
+                [damaged.to_string()],
+            )
+            .unwrap(),
+            1
+        );
+        drop(db);
+
+        for args in [
+            &["session", "list", "-n", "1"][..],
+            &["session", "list", "--ids", "-n", "1"],
+            &["session", "list", "--json"],
+            &["session", "list", "--format", "opencode"],
+            &["session", "list", "--search", "title", "--ids"],
+            &[
+                "sessions",
+                "--search",
+                "title",
+                "--json",
+                "--since",
+                "2020-01-01",
+            ],
+            &["sessions", "--ids"],
+            &["sessions", "--json"],
+        ] {
+            let result = lab.offline(args);
+            assert_eq!(result.status.code(), Some(1), "{hidden} {args:?}");
+            assert!(result.stdout.is_empty(), "{hidden} {args:?}");
+            assert_eq!(
+                String::from_utf8(result.stderr).unwrap().trim(),
+                "error: Could not list saved conversations. Check local session history and try again.",
+                "{hidden} {args:?}"
+            );
+        }
+        let bad = lab.offline(&["sessions", "--sort", "relevance"]);
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("--sort relevance requires --search"));
+        assert!(!lab.root.path().join("state").exists());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mode = |id: Uuid| {
+            db.query_row(
+                "SELECT mode FROM sessions WHERE id=?1",
+                [id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(mode(damaged), "PRIVATE_MODE_SYNTHETIC");
+        assert_eq!(mode(healthy), "build");
+    }
+}
+
 #[test]
 fn file_exports_accept_only_new_private_files_and_leave_profiles_untouched() {
     use std::fs;

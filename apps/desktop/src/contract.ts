@@ -1221,6 +1221,8 @@ export interface SetupProvider {
   description: string;
   /** Provider env var consulted before the auth file, e.g. `ANTHROPIC_API_KEY`. */
   env_var: string;
+  /** When set, this route cannot use keys saved on this device. */
+  env_only?: boolean;
   key_source: KeySource;
   /** Console page for creating a key, when known. */
   key_url: string | null;
@@ -4150,6 +4152,7 @@ export interface ModelSetupReview {
   model_id: string;
   provider: string;
   origin: string;
+  env_only?: boolean;
   key_source: KeySource;
   key_required: boolean;
 }

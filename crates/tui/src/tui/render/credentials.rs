@@ -191,7 +191,12 @@ fn content(
                     return vec![];
                 };
                 add(&format!("Provider · {} · {}", row.id, row.origin), normal);
-                if row.stored || row.environment {
+                if row.env_only && !row.environment {
+                    add(
+                        "Set the environment key and restart, or choose another provider.",
+                        quiet,
+                    );
+                } else if row.stored || row.environment {
                     add("A key is configured. No new key is needed.", quiet);
                 } else {
                     add(
@@ -212,7 +217,13 @@ fn content(
                 .min(rows.len().saturating_sub(count));
             for (i, row) in rows.iter().enumerate().skip(start).take(count) {
                 let current = i == *selected;
-                let status = if row.environment {
+                let status = if row.env_only {
+                    if row.environment {
+                        "env only · ready"
+                    } else {
+                        "env only · missing"
+                    }
+                } else if row.environment {
                     "environment"
                 } else if row.stored {
                     "saved"
@@ -225,6 +236,7 @@ fn content(
                     if current { accent } else { normal },
                 );
             }
+            let env_only = rows.get(*selected).is_some_and(|row| row.env_only);
             if let Some(launch) = startup {
                 if rows.len() > 1 || launch.switch_model {
                     let providers = if rows.len() > 1 {
@@ -249,8 +261,20 @@ fn content(
                         } else {
                             "Enter Start chat    Esc Cancel"
                         }
+                    } else if env_only {
+                        "Environment only    Esc Cancel"
                     } else {
                         "Enter Continue    Esc Cancel"
+                    },
+                    quiet,
+                );
+            } else if env_only {
+                add("Environment only. Saved profiles are unused.", quiet);
+                add(
+                    if form.return_to_models.is_some() {
+                        "↑ ↓ Select    Esc Models"
+                    } else {
+                        "↑ ↓ Select    Esc Cancel"
                     },
                     quiet,
                 );

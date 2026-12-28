@@ -125,21 +125,29 @@ impl ConfigError {
 
 /// Typed "no API key available" error.
 ///
-/// Returned (wrapped in [`ConfigError::MissingApiKey`]) after the provider's
-/// environment variable, the auth file and any explicitly enabled keychain
-/// lookup all miss. The `Display` message tells the user exactly which
-/// environment variable to set or which command to run:
-/// `opencode-rs auth set <provider>`.
+/// Returned as [`ConfigError::MissingApiKey`] when all permitted sources miss.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error(
-    "no API key found for provider `{provider_id}`: set the `{env_var}` environment variable or run `opencode-rs auth set {provider_id}` (credentials file: {})",
-    auth_path.display()
-)]
+#[error("no API key found for provider `{provider_id}`: set the `{env_var}` environment variable{}", self.fallback())]
 pub struct MissingApiKey {
     /// Provider id whose key is missing (for example `anthropic`).
     pub provider_id: String,
     /// Environment variable named by the provider's `api_key_env` catalog field.
     pub env_var: String,
-    /// Auth file path that would satisfy the lookup.
+    /// Whether the provider explicitly disables saved credentials.
+    pub env_only: bool,
+    /// Local auth file path. Unused when `env_only` is true.
     pub auth_path: PathBuf,
+}
+
+impl MissingApiKey {
+    fn fallback(&self) -> String {
+        if self.env_only {
+            return " (environment only)".to_owned();
+        }
+        format!(
+            " or run `opencode-rs auth set {}` (credentials file: {})",
+            self.provider_id,
+            self.auth_path.display()
+        )
+    }
 }

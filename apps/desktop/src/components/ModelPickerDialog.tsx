@@ -335,6 +335,13 @@ export function ModelPickerDialog({
 
   function selectRow(row: ModelPickerRow | undefined) {
     if (!row) return;
+    const route = checked?.routes.get(row.id);
+    if (setup && route?.environment && route.source === 'missing') {
+      if (!setup.current() || setup.busy || route.provider !== row.provider || hiddenModelIds.includes(row.id)) return;
+      focusRow(rows.indexOf(row));
+      setReviewing(route);
+      return;
+    }
     if (setup) onSelect(row.id, searchFor(row));
     else onSelect(row.id);
   }
@@ -947,6 +954,7 @@ export function ModelPickerDialog({
                         const optionId = optionDomId(index);
                         const route = checked?.routes.get(row.id);
                         const hint = checked && keyHint(route);
+                        const help = route?.environment && route.source === 'missing';
                         const conflict = staged ? mediaConflict(row.input_media, staged) : null;
                         const media = mediaLabel(row.input_media);
                         // Keep the route in the option description and distinguish
@@ -1022,10 +1030,10 @@ export function ModelPickerDialog({
                                   <ChevronRight size={14} aria-hidden="true" />
                                 </button>
                               )}
-                              {setup && route && (!row.current || setup.target.agent !== 'build') && (
+                              {setup && route && (help || !row.current || setup.target.agent !== 'build') && (
                                 <button type="button" className="button button-quiet model-picker-setup"
-                                  aria-label={'Set up this model · ' + row.id + ' · ' + row.provider}
-                                  title={setup.busy ? 'Wait for active work to finish' : 'Set up this model'}
+                                  aria-label={(help ? 'Environment help' : 'Set up this model') + ' · ' + row.id + ' · ' + row.provider}
+                                  title={setup.busy ? 'Wait for active work to finish' : help ? 'Environment help' : 'Set up this model'}
                                   data-setup-for={row.id} tabIndex={inTabOrder ? 0 : -1} disabled={setup.busy}
                                   onClick={(event) => {
                                     event.stopPropagation();
@@ -1033,7 +1041,7 @@ export function ModelPickerDialog({
                                     focusRow(index);
                                     setReviewing(route);
                                   }}>
-                                  Set up
+                                  {help ? 'Help' : 'Set up'}
                                 </button>
                               )}
                               <button

@@ -265,6 +265,11 @@ impl Setup {
             return Err(CHANGED);
         }
         let provider = self.provider().ok_or(CHANGED)?;
+        if provider.env_only
+            && (!provider.environment || self.form.entering_value || self.form.ticket.is_some())
+        {
+            return Err(CHANGED);
+        }
         let model = self
             .choices()
             .and_then(|list| list.get(self.model_index))

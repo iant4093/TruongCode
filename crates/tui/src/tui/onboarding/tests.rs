@@ -441,3 +441,44 @@ fn monochrome_startup_retains_provider_focus_and_masked_entry() {
     assert!(shown.contains("Enter Save and start"));
     assert!(!shown.contains(KEY));
 }
+
+#[test]
+fn environment_only_setup_never_accepts_a_key_and_keeps_other_providers_available() {
+    let mut lab = Lab::new();
+    let source = fs::read_to_string(lab.catalog())
+        .unwrap()
+        .replace("id='first'\nkind=", "id='first'\nenv_only=true\nkind=");
+    fs::write(lab.catalog(), source).unwrap();
+    lab.loaded = ConfigLoader::new(lab.loaded.paths.clone()).load().unwrap();
+    let paths = &lab.loaded.paths;
+    paths
+        .auth_store()
+        .save_profile("first", "former", SAVED)
+        .unwrap();
+    let before = fs::read(&paths.auth_file).unwrap();
+    let mut setup = lab.setup(true);
+    for width in [68, 104] {
+        let frame = draw_size(&mut setup, width, 29);
+        assert!(
+            frame.contains("Environment only") && !frame.contains("Enter Continue"),
+            "{frame}"
+        );
+        assert_eq!(key(&mut setup, KeyCode::Enter), Step::Redraw);
+        setup.input(Event::Paste(KEY.into()));
+        assert!(!setup.form.entering_value && setup.form.ticket.is_none());
+        assert!(setup.form.mask().is_empty());
+    }
+    assert_eq!(key(&mut setup, KeyCode::Down), Step::Redraw);
+    assert!(draw(&mut setup).contains("Enter Continue"));
+    assert_eq!(key(&mut setup, KeyCode::Enter), Step::Redraw);
+    assert!(setup.form.entering_value);
+    assert_eq!(key(&mut setup, KeyCode::Esc), Step::Cancel);
+    // Even an obsolete ready ticket cannot turn this into a local login.
+    let mut stale = lab.setup(false);
+    stale.form.entering_value = true;
+    stale.form.edit(KEY);
+    stale.form.visible = true;
+    stale.form.ticket = Some(uuid::Uuid::new_v4());
+    assert!(stale.finish(&lab.loaded, paths).is_err());
+    assert_eq!(fs::read(&paths.auth_file).unwrap(), before);
+}

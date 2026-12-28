@@ -4,6 +4,7 @@ import { mediaHints } from './inputMedia';
 import type { WorkbenchState } from './workbench';
 import { validAccessWorkspace } from './workspaceAccess';
 import { setupWorkspaceKey } from './onboarding';
+import { validKeyPolicy } from './setupValidation';
 
 export type ProviderReport = { status: 'changed' | 'unavailable' } | {
   status: 'ready';
@@ -38,7 +39,7 @@ function matchesMedia(loaded?: InputMedia, current?: InputMedia) {
  * Display names, recommendations and provider labels never establish identity. */
 export function matchesSetupDeclaration(model: ModelDto, provider: SetupProvider, row: SetupModel) {
   const key = provider.key_source;
-  return model.provider === provider.id && model.id === row.id &&
+  return validKeyPolicy(provider) && model.provider === provider.id && model.id === row.id &&
     (key === 'environment' || key === 'stored' || key === 'missing') &&
     typeof provider.key_required === 'boolean' && typeof provider.custom === 'boolean' &&
     typeof model.supports_thinking === 'boolean' && typeof model.supports_caching === 'boolean' &&

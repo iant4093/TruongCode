@@ -9,6 +9,7 @@ import { ProjectIcon } from './ProjectIcon';
 import { ProviderProfiles } from './ProviderProfiles';
 import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { PROVIDER_SEARCH_LIMIT, providerBlurb, type ProviderAction } from '../lib/onboarding';
+import { environmentOnly, missingEnvironment } from '../lib/setupValidation';
 import type { ProjectNames } from '../lib/projectNames';
 import { ChevronLeft, ChevronRight, ExternalLink, Folder, KeyRound, MoreHorizontal, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import type {
@@ -2499,7 +2500,7 @@ export function ProvidersPanel({
   const allSections = splitProvidersByConnection(providers);
   const filtering = query.trim().length > 0;
   const openProvider = (provider: SetupProvider) => {
-    if (search.current?.value === query && canChangeSetup && !loading && !error) {
+    if (search.current?.value === query && canChangeSetup && !loading && !error && !missingEnvironment(provider)) {
       onOpenSetup(provider, filtering ? query : undefined);
     }
   };
@@ -2670,7 +2671,8 @@ export function ProvidersPanel({
                           onClick={() => openProvider(provider)}
                           disabled={!canChangeSetup || loading || !!error}
                           aria-label={`Manage ${provider.label} (${provider.id})`}
-                          title={`Manage ${provider.label} in guided setup (rotate key / change model)`}
+                          title={environmentOnly(provider) ? 'Choose a model in guided setup' :
+                            `Manage ${provider.label} in guided setup (rotate key / change model)`}
                         >
                           Manage
                         </button>
@@ -2688,7 +2690,7 @@ export function ProvidersPanel({
                           </button>
                         )}
                       </div>
-                      {profiles?.groups.has(provider.id) && (
+                      {!environmentOnly(provider) && profiles?.groups.has(provider.id) && (
                         <ProviderProfiles control={profiles} provider={provider} name={name(provider)}
                           visible={() => search.current?.value === query}
                           onRefresh={() => {
@@ -2724,13 +2726,13 @@ export function ProvidersPanel({
                           {providerBlurb(provider)} · {providerModelCount(provider)}
                         </div>
                         {modelHint(provider)}
-                        {!provider.key_required && (
+                        {(!provider.key_required || missingEnvironment(provider)) && (
                           <div className="muted settings-provider-desc">
                             {providerKeySourceLabel(provider)}
                           </div>
                         )}
                       </div>
-                      <button
+                      {!missingEnvironment(provider) && <button
                         type="button"
                         className="button"
                         onClick={() => openProvider(provider)}
@@ -2740,7 +2742,7 @@ export function ProvidersPanel({
                       >
                         <Plus size={13} aria-hidden="true" />
                         Connect
-                      </button>
+                      </button>}
                     </div>
                   ))}
                 </div>

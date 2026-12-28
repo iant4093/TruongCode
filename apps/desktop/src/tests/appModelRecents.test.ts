@@ -484,6 +484,50 @@ describe('desktop picker setup', () => {
     expect(native.invoke.mock.calls.some(([cmd]) => cmd === 'complete_setup' || cmd === 'send_prompt')).toBe(false);
   });
 
+  it('offers help from either picker action without requesting a ticket, then confirms a fresh environment', async () => {
+    Object.assign(info.providers[1], { env_only: true, env_var: 'SAMPLE_API_KEY' });
+    await startReview();
+    expect(get('.model-setup').textContent).toContain('Set SAMPLE_API_KEY and restart TruongCode');
+    expect(get(confirm)).toBeNull();
+    expect(password()).toBeNull();
+    await click('.model-setup button');
+    expect(document.activeElement).toBe(search());
+    expect(search().value).toBe('6.3 sol');
+    key('Enter');
+    expect(get('.model-setup').textContent).toContain('choose another provider');
+    expect(native.change).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+    await click('.model-setup button');
+    info.providers[1].key_source = 'environment';
+    prepare.mockResolvedValueOnce({ ...review, key_source: 'environment', env_only: true });
+    await click(check);
+    await click(setupRow);
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(get('.model-setup').textContent).toContain('Using SAMPLE_API_KEY');
+    expect(get('.model-setup').textContent).not.toMatch(/Settings|saved|PRIVATE/);
+    expect(password()).toBeNull();
+    await click(confirm);
+    expect(complete).toHaveBeenCalledExactlyOnceWith({ reviewId: review.review_id });
+    expect(loadRecentModels()).toEqual([selection]);
+  });
+
+  it.each(['binding', 'policy', 'ticket'] as const)('refuses changed environment %s before entering or submitting keys', async (change) => {
+    Object.assign(info.providers[1], { env_only: true, env_var: 'OLD_KEY', key_source: 'environment' });
+    await filtered();
+    await click(check);
+    if (change === 'binding') info.providers[1].env_var = 'NEW_KEY';
+    if (change === 'policy') info.providers[1].env_only = false;
+    prepare.mockResolvedValueOnce({ ...review, key_source: 'environment' });
+    await click(setupRow);
+    expect(get('.model-setup [role=alert]').textContent).toContain('changed');
+    expect(get(confirm)).toBeNull();
+    expect(password()).toBeNull();
+    expect(prepare).toHaveBeenCalledTimes(change === 'ticket' ? 1 : 0);
+    expect(cancel).toHaveBeenCalledTimes(change === 'ticket' ? 1 : 0);
+    expect(complete).not.toHaveBeenCalled();
+  });
+
   it.each(['environment', 'stored', 'optional'] as const)('does not replace a %s credential', async (kind) => {
     const source = kind === 'optional' ? 'stored' : kind;
     info.providers[1].key_source = source;

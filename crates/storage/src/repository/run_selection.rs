@@ -1,9 +1,21 @@
 //! Bind launch settings to the original chat across service startup.
-use super::{select_session, SessionRecord, SqliteRepository, StorageError};
+use super::{raw_session, select_session, SessionRecord, SqliteRepository, StorageError};
 use opencode_core::{now_millis, AgentMode};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::sync::{Arc, Mutex, Weak};
 use uuid::Uuid;
+
+/// Initial lookup for an implicit continuation. The caller must still review
+/// the selected row with [SqliteRepository::review_run_selection].
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunContinuation {
+    /// Most recently updated active primary for this exact workspace.
+    Found(SessionRecord),
+    /// The workspace has primary sessions, all archived.
+    Archived,
+    /// No primary session belongs to this workspace.
+    Empty,
+}
 
 /// A reviewed primary, including the saved choice that an override replaces.
 /// Kept on the connection that supplied the selection. No transcript is read.
@@ -15,11 +27,25 @@ pub struct RunSelection {
 }
 
 fn archived(db: &Connection, id: Uuid) -> Result<bool, StorageError> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
-        [id.to_string()],
-        |row| row.get(0),
-    )?)
+    let flag: Option<i64> = db
+        .query_row(
+            "SELECT archived FROM session_archives WHERE session_id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match flag {
+        Some(0) | None => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(invalid_archive()),
+    }
+}
+
+fn invalid_archive() -> StorageError {
+    StorageError::InvalidData {
+        column: "session_archives.archived",
+        value: "invalid archive flag".into(),
+    }
 }
 
 impl RunSelection {
@@ -38,6 +64,58 @@ impl RunSelection {
 }
 
 impl SqliteRepository {
+    /// Resolve only the newest eligible local parent. As with
+    /// [Self::list_sessions_for_workspace], insertion order breaks timestamp ties.
+    /// Never skip a corrupt winner in favor of a different conversation.
+    pub fn latest_run_continuation(
+        &self,
+        workspace: &str,
+    ) -> Result<RunContinuation, StorageError> {
+        if workspace.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        let active = crate::archive::unarchived_filter(&tx)?;
+        let row = tx.query_row(
+            &format!(
+                "SELECT s.id,s.parent_id,s.title,s.workspace_path,s.mode,s.model_id,s.created_at,s.updated_at
+                 FROM sessions s WHERE s.workspace_path=?1 AND s.parent_id IS NULL {active}
+                 ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 1"
+            ),
+            [workspace],
+            raw_session,
+        ).optional()?;
+        let result = if let Some(row) = row {
+            // Rechecks address the canonical UUID. A distinct SQLite key
+            // that normalizes to it could select another row's transcript.
+            let key = row.id.clone();
+            let session = row.into_record()?;
+            if session.id.is_nil() || session.id.to_string() != key {
+                return Err(StorageError::InvalidData {
+                    column: "sessions.id",
+                    value: "invalid session identifier".into(),
+                });
+            }
+            // The SQL filter excludes 1. Reject damaged flags too, including
+            // during the subsequent launch and commit rechecks.
+            if !active.is_empty() && archived(&tx, session.id)? {
+                return Err(invalid_archive());
+            }
+            RunContinuation::Found(session)
+        } else if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE workspace_path=?1 AND parent_id IS NULL)",
+            [workspace],
+            |row| row.get::<_, bool>(0),
+        )? {
+            RunContinuation::Archived
+        } else {
+            RunContinuation::Empty
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// Recheck a workspace-scoped primary and collect its current agent. Only
     /// an explicit UUID is allowed to open an already archived conversation.
     pub fn review_run_selection(

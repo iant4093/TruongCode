@@ -123,6 +123,35 @@ it('accepts only the exact checked target, key policy and current review', () =>
   ]) expect(matchesModelReview(route, { ...review, ...changed })).toBe(false);
 });
 
+it('binds a checked environment route to the safe variable, source and explicit ticket policy', () => {
+  const { workspace, models, info, provider, route: row } = catalog();
+  Object.assign(provider, { env_only: true, env_var: 'TRUSTED_KEY' });
+  const current = () => checkModelProviders(workspace, models, info)!;
+  const checked = current().routes.get(row.id)!;
+  expect(checked.environment).toBe('TRUSTED_KEY');
+  expect(keyHint(checked)).toBe('Environment missing');
+  expect(current().detectedOrOptional.has(row.id)).toBe(false);
+  const ticket = { ...review, provider: row.provider, model_id: row.id, env_only: true };
+  expect(matchesModelReview(checked, ticket)).toBe(true);
+  expect(matchesModelReview(checked, { ...ticket, env_only: false })).toBe(false);
+  expect(matchesModelReview(route, { ...review, env_only: true })).toBe(false);
+  for (const value of ['', 'A=B', 'A\n', ' PRIVATE', 'a'.repeat(129), 'variable\u2066', '1KEY', 'a.b']) {
+    provider.env_var = value;
+    const fresh = current().routes.get(row.id)!;
+    expect(fresh.environment).toBe('the configured environment variable');
+    expect(sameCheckedModel(checked, fresh)).toBe(false);
+  }
+  provider.env_var = '_' + 'x'.repeat(127);
+  provider.key_source = 'environment';
+  expect(current().routes.get(row.id)?.environment).toBe(provider.env_var);
+  expect(current().detectedOrOptional.has(row.id)).toBe(true);
+  for (const patch of [{ key_source: 'stored' }, { key_required: false }, { env_only: 'yes' }, { env_only: null }]) {
+    Object.assign(provider, { env_only: true, key_required: true, key_source: 'environment' }, patch);
+    expect(current().routes.has(row.id)).toBe(false);
+    expect(current().detectedOrOptional.has(row.id)).toBe(false);
+  }
+});
+
 it.each([
   'https://example.test/api', ' https://example.test', 'https://user:pass@example.test',
   'https://example.test#token', 'https://example.test?query', 'http://example.test:0',

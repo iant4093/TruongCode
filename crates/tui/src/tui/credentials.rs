@@ -77,6 +77,7 @@ pub(super) struct Provider {
     pub location: std::sync::Arc<catalog::Location>,
     pub stored: bool,
     pub environment: bool,
+    pub env_only: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -149,7 +150,10 @@ impl Form {
                 validate_env_secret_value(name, value).map_err(|_| "Enter a nonblank secret.")?;
                 Ok(value)
             }
-            Target::Providers { .. } => {
+            Target::Providers { rows, selected } => {
+                if rows.get(*selected).is_none_or(|row| row.env_only) {
+                    return Err("This provider cannot store a key.");
+                }
                 let key = value.trim();
                 if key.is_empty() || key.chars().any(char::is_whitespace) {
                     return Err("Enter one API key without spaces.");
@@ -194,7 +198,10 @@ impl Form {
         let plain = key.modifiers.is_empty();
         match key.code {
             KeyCode::Enter if plain && key.kind == KeyEventKind::Press && self.visible => {
-                if self.error.is_some() {
+                if self.error.is_some()
+                    || matches!(&self.target, Target::Providers{rows,selected}
+                    if rows.get(*selected).is_none_or(|row|row.env_only))
+                {
                     return vec![];
                 }
                 if self.entering_value {

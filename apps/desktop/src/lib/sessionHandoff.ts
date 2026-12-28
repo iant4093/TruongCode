@@ -64,11 +64,14 @@ export class DisplayReviews {
 
 /** A refresh after a decision is a read of the host display, not permission
  * to adopt a different chat or a recycled ID. Include workers opened from Home. */
-export function sameHandoffTarget(receipt: WorkspaceSnapshot, current: WorkspaceSnapshot, id: string) {
+export function sameHandoffTarget(receipt: WorkspaceSnapshot, current: WorkspaceSnapshot, id: string | null) {
+  if (!validAccessWorkspace(receipt.workspace_path) || current.workspace_path !== receipt.workspace_path) return false;
+  // A new thread has no persisted owner yet. Neither its creation response
+  // nor a later display read may bring in a transcript from another chat.
+  if (id === null) return [receipt, current].every(view => view.session === null && view.messages.length === 0);
   const chat = receipt.session;
   if (!chat || chat.id !== id || !canonicalId(id) || !Number.isSafeInteger(chat.created_at) ||
-      chat.created_at <= 0 || !validAccessWorkspace(receipt.workspace_path) ||
-      current.workspace_path !== receipt.workspace_path ||
+      chat.created_at <= 0 ||
       (chat.parent_id !== null && (!canonicalId(chat.parent_id) || chat.parent_id === id))) return false;
   return [receipt, current].every(view => {
     const rows = view.sessions.filter(row => row.id === id);

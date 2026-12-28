@@ -80,7 +80,7 @@ pub use goals::SessionGoal;
 pub use move_session::SessionMoveReview;
 pub use recording_export::SessionExportHistory;
 pub use request_draft::ReviewedRequest;
-pub use run_selection::RunSelection;
+pub use run_selection::{RunContinuation, RunSelection};
 pub use runner_store::is_runner_recovery_hint;
 pub use runner_store::ChangeGuard;
 pub use search_projection::{

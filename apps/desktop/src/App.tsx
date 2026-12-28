@@ -428,6 +428,7 @@ import {
 import { leavePromptFocus, loadedLabel, loadedPromptLabel, moveFindFocus, moveTranscriptFocus, prepareLatestJump, promptFocus, transcriptShortcuts } from './lib/transcript';
 import { HomeView, type HomeProject } from './components/HomeView';
 import type { PickerSearch } from './lib/modelSetup';
+import { environmentOnly, missingEnvironment } from './lib/setupValidation';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
 import {
   changePreset,
@@ -4513,7 +4514,7 @@ export function App() {
   /** T56: bounded retry when a background-finish resync races the turn task. */
   const backgroundResyncTimerRef = useRef<number | null>(null);
   const displayedResyncTimerRef = useRef<number | null>(null);
-  const childResyncTimers = useRef(new Set<number>());
+  const childResyncTimerRef = useRef<number | null>(null);
 
   // Handlers registered once on mount read the latest closures through this
   // ref (same pattern as the template apps' store actions).
@@ -10068,13 +10069,19 @@ export function App() {
       if (event.session_id !== cur.board.activeSessionId) {
         const known = cur.board.sessions.find((session) => session.id === event.session_id);
         if (known === undefined || known.parent_id !== null) {
-          // A different chat window can own the host by the time this
-          // fires. Retire each pending refresh with its original mount.
+          // One follow-up read covers nearby child completions. Never send
+          // the old display's retry to a different chat or a retired window.
+          if (childResyncTimerRef.current !== null) window.clearTimeout(childResyncTimerRef.current);
+          const owner = cur.composerOwner;
+          const created = cur.board.activeSession?.created_at;
           const timer = window.setTimeout(() => {
-            childResyncTimers.current.delete(timer);
-            if (ref.current.phase === 'ready') void resync();
+            if (childResyncTimerRef.current !== timer) return;
+            childResyncTimerRef.current = null;
+            const latest = ref.current;
+            if (latest.phase === 'ready' && latest.composerOwner === owner &&
+                latest.board.activeSession?.created_at === created) void resync();
           }, 350);
-          childResyncTimers.current.add(timer);
+          childResyncTimerRef.current = timer;
         }
       }
     }
@@ -11018,6 +11025,47 @@ export function App() {
     void handleSelectReasoningEffort(next.id === 'default' ? null : next.id);
   }
 
+  function displayNeedsReview() {
+    const s = ref.current;
+    if (displayReviews.delivering || s.board.permissions.length || s.secretRequests.pending.length ||
+        s.secretRequests.busyId || s.questions.busyId) return true;
+    const prompt = s.displayedQuestion;
+    // An MCP notice for another chat can't be answered here. It stays in
+    // the queue, including when the user has asked to return to its owner.
+    return !!prompt && (!prompt.mcp || !!mcpFormOwner(s.board, prompt, permissionScope(s.board, prompt.session_id)));
+  }
+
+  function holdDisplayReview(id: string) {
+    const openingChat = { id, awaitingReview: true };
+    update(s => ({ ...s, openingChat }));
+    return openingChat;
+  }
+
+  async function waitForDisplayReview(owned: () => boolean) {
+    do {
+      await displayReviews.wait(() => owned() && displayNeedsReview());
+      if (!owned()) return false;
+    } while (displayNeedsReview());
+    return true;
+  }
+
+  /** A run may have settled during the decision. Re-read the committed
+   * display without navigating or answering anything. A stalled read cannot
+   * hold the original verified receipt indefinitely. */
+  async function reviewedDisplay(committed: WorkspaceSnapshot, id: string | null, current: () => boolean) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const fresh = await Promise.race([
+      bootstrap().catch(() => null),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000); }),
+    ]).finally(() => clearTimeout(timer));
+    if (!current()) return;
+    const display = fresh ?? committed;
+    if (!sameHandoffTarget(committed, display, id)) {
+      throw new Error('The displayed chat changed. Choose a chat again.');
+    }
+    return display;
+  }
+
   /**
    * T71: enter the ephemeral new-thread workbench (`activeSessionId === null`).
    *
@@ -11048,19 +11096,27 @@ export function App() {
       return;
     }
     captureHiddenRunningView();
-    update((s) => ({ ...s, pendingSessionId: '__new__' }));
+    const mount = replyMount.current;
+    let opening: NonNullable<AppState['openingChat']> = { id: '__new__' };
+    update(s => ({ ...s, pendingSessionId: opening.id, openingChat: opening }));
+    const owns = () => mount === replyMount.current && ref.current.openingChat === opening &&
+      ref.current.pendingSessionId === opening.id;
+    const current = () => owns() && ref.current.composerOwner === cur.composerOwner &&
+      ref.current.preferences.activeTabId === cur.preferences.activeTabId && sameSetupDraft(cur, ref.current.board);
     try {
-      const snapshot = await beginNewThread();
-      const current = ref.current;
-      if (current.pendingSessionId !== '__new__') return;
-      if (snapshot.session !== null || snapshot.workspace_path !== cur.board.workspacePath ||
-          !sameComposerOrigin(current.board, cur.board)) {
-        update((s) => ({ ...s, pendingSessionId: null }));
-        return;
+      let snapshot = await beginNewThread();
+      if (!current() || snapshot.workspace_path !== cur.board.workspacePath ||
+          !sameHandoffTarget(snapshot, snapshot, null)) return;
+      while (displayNeedsReview()) {
+        if (!opening.awaitingReview) opening = holdDisplayReview(opening.id);
+        if (!await waitForDisplayReview(current)) return;
+        const display = await reviewedDisplay(snapshot, null, current);
+        if (!display || !current()) return;
+        snapshot = display;
       }
       update((s) => ({
         ...s,
-        board: stateFromSnapshot(snapshot, s.board, { fresh: true }),
+        board: stateFromSnapshot(snapshot, s.board, { fresh: true, titleSource: opening.awaitingReview ? s.board : undefined }),
         draft: draftForSession(null),
         historyCursor: null,
         historyDraft: '',
@@ -11075,11 +11131,13 @@ export function App() {
       void refreshProjects(true);
       void refreshHomeOverview(true);
     } catch (reason) {
-      update((s) => ({
+      if (current()) update((s) => ({
         ...s,
         board: commandFailed(s.board, `Could not start a new thread: ${describeError(reason)}`),
         pendingSessionId: null,
       }));
+    } finally {
+      if (owns()) update(s => ({ ...s, pendingSessionId: null }));
     }
   }
 
@@ -12277,10 +12335,25 @@ export function App() {
           !forkPromptBlocked({ ...now, pendingSessionId: null, forkRequest: null }, true)));
     }
     try {
-      const snapshot = reviewed ? await confirmSessionFork(reviewed.review.ticket)
+      let snapshot = reviewed ? await confirmSessionFork(reviewed.review.ticket)
         : messageId !== undefined ? await forkSessionFromMessage(sessionId, messageId) : await forkSession(sessionId);
       if (!current()) return;
       const id = snapshot.session?.id;
+      if (!reviewed && displayNeedsReview()) {
+        if (!id || id === sessionId || snapshot.workspace_path !== origin.board.workspacePath ||
+            snapshot.session?.parent_id !== null || origin.board.sessions.some(row => row.id === id) ||
+            !sameHandoffTarget(snapshot, snapshot, id)) {
+          throw new Error('Could not verify the new chat.');
+        }
+        const held = holdDisplayReview(sessionId);
+        const owned = () => current() && ref.current.openingChat === held;
+        while (displayNeedsReview()) {
+          if (!await waitForDisplayReview(owned)) return;
+          const display = await reviewedDisplay(snapshot, id, owned);
+          if (!display || !owned()) return;
+          snapshot = display;
+        }
+      }
       if (reviewed && (!id || !matchesFork(reviewed.menu, reviewed.review, snapshot, origin.board.mode) ||
           snapshot.model_id !== origin.board.modelId || snapshot.agent !== origin.board.agent ||
           origin.board.sessions.some(row => row.id === id) || draftForSession(id) || draftForSessionId(loadDrafts(), id) ||
@@ -12288,7 +12361,9 @@ export function App() {
         pushToast('error', 'Could not verify the new chat. The draft was not restored.');
         return;
       }
-      const board = stateFromSnapshot(snapshot, undefined, { fresh: true });
+      const board = stateFromSnapshot(snapshot, undefined, {
+        fresh: true, titleSource: ref.current.openingChat?.awaitingReview ? ref.current.board : undefined,
+      });
       if (board.activeSessionId) {
         transcriptPlaces.forget(board.workspacePath, [board.activeSessionId]);
         promptFolds.forget(board.workspacePath, [board.activeSessionId]);
@@ -13995,43 +14070,15 @@ export function App() {
       worktreeMenuAnchor: null,
     }));
     const entryFocus = sessionEntryFocus(source);
-    const deciding = () => {
-      const s = ref.current;
-      if (displayReviews.delivering || s.board.permissions.length || s.secretRequests.pending.length ||
-          s.secretRequests.busyId || s.questions.busyId) return true;
-      const prompt = s.displayedQuestion;
-      // An MCP notice for another chat can't be answered here. It stays in
-      // the queue, including when the user has asked to return to its owner.
-      return !!prompt && (!prompt.mcp || !!mcpFormOwner(s.board, prompt, permissionScope(s.board, prompt.session_id)));
-    };
     const waitForReview = async () => {
       if (!ownsOpening()) return false;
-      if (!openingChat?.awaitingReview) {
-        openingChat = { id: sessionId, awaitingReview: true };
-        update(s => ({ ...s, openingChat }));
-      }
-      do {
-        await displayReviews.wait(() => ownsOpening() && sameOrigin(ref.current) && deciding());
-        if (!currentOpening()) return false;
-      } while (deciding());
-      return true;
+      if (!openingChat?.awaitingReview) openingChat = holdDisplayReview(sessionId);
+      await waitForDisplayReview(() => ownsOpening() && sameOrigin(ref.current));
+      return currentOpening();
     };
     const reconcile = async (committed: WorkspaceSnapshot) => {
       if (!await waitForReview()) return;
-      // A run may have settled while we were answering. Re-read the host
-      // display once, without issuing a second navigation or a decision.
-      // A stalled read cannot hold a reviewed, committed chat indefinitely.
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const fresh = await Promise.race([
-        bootstrap().catch(() => null),
-        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000); }),
-      ]).finally(() => clearTimeout(timer));
-      if (!currentOpening()) return;
-      const display = fresh ?? committed;
-      if (!sameHandoffTarget(committed, display, sessionId)) {
-        throw new Error('The displayed chat changed. Choose a chat again.');
-      }
-      return display;
+      return reviewedDisplay(committed, sessionId, currentOpening);
     };
     try {
       if (link && !expected) {
@@ -14058,7 +14105,7 @@ export function App() {
       if (!currentOpening()) return;
       // No await on the ordinary path. Recheck after every interrupted read
       // in case a second question or approval arrived before it returned.
-      while (deciding()) {
+      while (displayNeedsReview()) {
         const display = await reconcile(snapshot);
         if (!display || !currentOpening()) return;
         snapshot = display;
@@ -14081,12 +14128,12 @@ export function App() {
           }).catch(() => null);
           if (!currentOpening()) return;
           if (returned && verifiedHistoryDisplay(returned, back.id, back)) {
-            if (deciding() && !await waitForReview()) return;
+            if (displayNeedsReview() && !await waitForReview()) return;
             update(s => ({ ...s, pendingSessionId: null }));
             pushToast('info', 'The chat is no longer available in history.');
             return;
           }
-          while (deciding()) {
+          while (displayNeedsReview()) {
             const display = await reconcile(snapshot);
             if (!display || !currentOpening()) return;
             snapshot = display;
@@ -17320,6 +17367,7 @@ export function App() {
     const cur = ref.current;
     const { model_id: model, provider } = review;
     if (!currentModelSetup() || providerSetupBusy(cur) || cur.preferences.hiddenModels.includes(model) ||
+        missingEnvironment(review) || (environmentOnly(review) && apiKey !== undefined) ||
         model !== search.cursor.id || provider !== search.cursor.provider ||
         cur.board.models.filter((row) => row.id === model).length !== 1 ||
         cur.board.models.find((row) => row.id === model)?.provider !== provider) return false;
@@ -24811,8 +24859,6 @@ export function App() {
         window.clearTimeout(timer);
       }
       toastTimersRef.current.clear();
-      for (const timer of childResyncTimers.current) window.clearTimeout(timer);
-      childResyncTimers.current.clear();
       if (backgroundResyncTimerRef.current !== null) {
         window.clearTimeout(backgroundResyncTimerRef.current);
         backgroundResyncTimerRef.current = null;
@@ -24820,6 +24866,10 @@ export function App() {
       if (displayedResyncTimerRef.current !== null) {
         window.clearTimeout(displayedResyncTimerRef.current);
         displayedResyncTimerRef.current = null;
+      }
+      if (childResyncTimerRef.current !== null) {
+        window.clearTimeout(childResyncTimerRef.current);
+        childResyncTimerRef.current = null;
       }
     };
   }, [update]);

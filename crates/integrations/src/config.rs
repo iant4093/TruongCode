@@ -113,10 +113,11 @@
 //!    [`AuthStore::with_keychain`] (a read-only fallback, disabled by default so
 //!    tests and headless runs never prompt or hang).
 //!
-//! A miss returns the typed [`MissingApiKey`] error (as
-//! [`ConfigError::MissingApiKey`]) with `provider_id`, `env_var` and
-//! `auth_path`; its `Display` message names the environment variable and the
-//! `opencode-rs auth set <provider>` command. [`AuthStore::save_api_key`] (and
+//! [`ProviderSpec::env_only`](opencode_core::ProviderSpec::env_only) limits
+//! resolution to step 1, including permitted aliases. A miss returns the typed
+//! [`ConfigError::MissingApiKey`] with guidance for that provider.
+//!
+//! [`AuthStore::save_api_key`] (and
 //! the free [`save_api_key`]) writes `auth.toml` atomically, creates parent
 //! directories, preserves other provider entries and sets mode `0600` on Unix.
 //! Key material is never logged and is redacted from `Debug` output.

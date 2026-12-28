@@ -2057,3 +2057,52 @@ fn hidden_settings_accept_the_exact_byte_limit_and_drain_excess_without_replacin
         assert!(store.resolve(&paths.workspace_root).unwrap()[name] == exact);
     }
 }
+
+#[test]
+fn environment_only_providers_explain_readiness_before_selection_and_never_open_a_key_prompt() {
+    for present in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let catalog = root.path().join("catalog.toml");
+        fs::write(
+            &catalog,
+            CATALOG.replace(
+                "api_key_env = \"TEST_CATALOG_KEY\"",
+                "api_key_env = \"TEST_CATALOG_KEY\"\nenv_only = true",
+            ),
+        )
+        .unwrap();
+        let store = paths.auth_store();
+        store.save_api_key("openai", KEY).unwrap();
+        let before = fs::read(&paths.auth_file).unwrap();
+        let mut command = export_command(root.path(), &paths.workspace_root, &["auth", "login"]);
+        command
+            .env("OPENCODE_RS_MODELS", &catalog)
+            .env(
+                "TEST_CATALOG_KEY",
+                if present { "synthetic-effective" } else { "  " },
+            )
+            .env_remove("TEST_OTHER_KEY");
+        let mut pty = Pty::attach(command, false);
+        pty.wait(if present {
+            "openai (env only, active)"
+        } else {
+            "openai (env only, missing)"
+        });
+        pty.wait("Provider number or ID");
+        pty.send(b"openai\r");
+        wait_for_export_exit(&mut pty, if present { 0 } else { 1 });
+        let text = String::from_utf8_lossy(&pty.bytes);
+        assert!(
+            text.contains(if present {
+                "An environment key is set."
+            } else {
+                "environment credentials only"
+            }),
+            "{text}"
+        );
+        assert!(!text.contains("API key for provider"));
+        private_output(&pty);
+        assert_eq!(fs::read(&paths.auth_file).unwrap(), before);
+    }
+}

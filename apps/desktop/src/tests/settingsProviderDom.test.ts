@@ -653,6 +653,57 @@ async function savedAccounts(data: ProviderProfiles = profiles, initial = snapsh
   return { saved, agent, latest };
 }
 
+it('keeps environment-only providers away from saved profiles and key setup even on a stale account list', async () => {
+  const alpha = { ...info.providers[0], env_only: true, env_var: 'TEAM_KEY' };
+  const gamma = { ...info.providers[2], env_only: true, env_var: 'unsafe=hidden' };
+  bridge.setup.mockResolvedValue({ ...info, providers: [alpha, selected, gamma] });
+  const { saved } = await savedAccounts(profiles, snapshot({ models: catalog() }));
+  await open();
+  expect(profileRow('alpha')).toBeNull();
+  expect(action('alpha').title).toContain('Choose a model');
+  expect(action('alpha').closest('.settings-provider-row')?.textContent).toContain('Using TEAM_KEY');
+  expect(countLink('alpha')).toBeTruthy();
+  expect(action('gamma')).toBeNull();
+  expect(node('[data-provider="gamma"]').textContent).toContain('Set the configured environment variable and restart');
+  expect(host.textContent).not.toContain('unsafe=hidden');
+  expect(profileRow()).toBeTruthy();
+  await click(action('alpha'));
+  expect(node('.onboarding-key-banner').textContent).toContain('Using TEAM_KEY');
+  expect(field('#onboarding-api-key')).toBeNull();
+  expect(saved).not.toHaveBeenCalled();
+  expect(bridge.save).not.toHaveBeenCalled();
+});
+
+it('blocks an environment-only ID in the gateway editor and drops any previous typed key', async () => {
+  const locked = { ...selected, env_only: true, key_source: 'environment' as const, custom: true, id: 'Team-Key' };
+  bridge.setup.mockResolvedValue({ ...info, providers: [locked] });
+  await mount();
+  await open();
+  await click(custom);
+  const id = field('#onboarding-custom-id');
+  await type(id, 'different');
+  await type(field('#onboarding-custom-url'), 'https://gateway.test/v1');
+  await type(field('#onboarding-custom-key'), 'synthetic');
+  await type(field('#onboarding-custom-models'), 'my-model');
+  await type(id, ' Team KEY ');
+  expect(id.getAttribute('aria-invalid')).toBe('true');
+  expect(node('#onboarding-custom-id-hint').textContent).toContain('Choose a different ID');
+  expect(field('#onboarding-custom-key')).toBeNull();
+  expect(node('#gateway-hint')).toBeNull();
+  expect(node('.onboarding-start').hasAttribute('disabled')).toBe(true);
+  await act(async () => { id.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+  expect(node('.onboarding-summary')).toBeNull();
+  await type(id, 'different');
+  expect(field('#onboarding-custom-key').value).toBe('');
+  await click('.onboarding-start');
+  expect(node('.onboarding-summary')).toBeTruthy();
+  bridge.setup.mockResolvedValue({ ...info, providers: [locked, { ...locked, id: 'different' }] });
+  await click('.onboarding-start');
+  expect(node('.onboarding-fallback-error').textContent).toContain('Could not verify');
+  expect(bridge.save).not.toHaveBeenCalled();
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('discover_custom_models');
+});
+
 it('switches only the reviewed provider account, preserving Plan, the draft and attachments', async () => {
   const current = session({ mode: 'plan' });
   const { saved, latest } = await savedAccounts(profiles, snapshot({

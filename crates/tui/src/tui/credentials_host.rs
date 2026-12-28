@@ -129,7 +129,7 @@ impl Host {
         match &form.target {
             Target::Providers { rows, selected } => {
                 let provider = rows.get(*selected).ok_or(CHANGED)?;
-                if self.provider_rows()?.get(*selected) != Some(provider) {
+                if provider.env_only || self.provider_rows()?.get(*selected) != Some(provider) {
                     return Err(CHANGED);
                 }
                 let store = self.runtime.loaded.paths.auth_store();
@@ -196,6 +196,7 @@ impl Host {
             .into_iter()
             .find(|row| row.id == previous.id)?;
         if current.origin != previous.origin
+            || current.env_only
             || current.environment != previous.environment
             || current.location != previous.location
             || current.profile != saved.reviewed_profile().unwrap_or(&previous.profile)

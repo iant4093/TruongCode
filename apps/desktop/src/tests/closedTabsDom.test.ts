@@ -618,6 +618,118 @@ const withdrawSecret = () => signal('secret-resolved', { ...secret, status: 'can
 const composer = () => get('.composer-input') as HTMLTextAreaElement;
 const locked = () => composer().readOnly || composer().disabled;
 
+async function interruptedCreation(kind: 'new' | 'fork') {
+  const origin = {
+    ...displayed(main.id), running_session_ids: [local.id], running_session_id: local.id,
+    messages: [userMessage(MESSAGE_ID, 'Original message')],
+  };
+  const copy = session({ id: '20000000-1000-4000-8000-100000000001', title: 'New fork' });
+  const committed = kind === 'new' ? { ...origin, session: null, messages: [] } : {
+    ...origin, session: copy, sessions: [copy, ...origin.sessions],
+    messages: [userMessage(MESSAGE_ID, 'Copied message', NOW, copy.id)],
+  };
+  let finish!: (value: ReturnType<typeof snapshot>) => void;
+  let fail!: (error: Error) => void;
+  const creation = vi.fn(() => new Promise<ReturnType<typeof snapshot>>((resolve, reject) => {
+    finish = resolve;
+    fail = reject;
+  }));
+  const refresh = vi.fn(async (): Promise<ReturnType<typeof snapshot>> => committed);
+  const call = bridge.invoke;
+  bridge.invoke = (name, args) => {
+    if (name === 'bootstrap') return creation.mock.calls.length ? refresh() : Promise.resolve(origin);
+    if (name === (kind === 'new' ? 'begin_new_thread' : 'fork_session')) return creation();
+    return call(name, args);
+  };
+  await mount();
+  await type(composer(), 'Private draft');
+  composer().focus();
+  if (kind === 'new') {
+    await key('n', composer(), { ctrlKey: true, code: 'KeyN' });
+  } else {
+    await key('k', composer(), { ctrlKey: true, shiftKey: true, code: 'KeyK' });
+    await type(query(), 'Fork session');
+    await click(get('.palette-row[aria-label="Fork session"]'));
+  }
+  expect(creation).toHaveBeenCalledOnce();
+  expect(locked()).toBe(true);
+  const ask = () => signal('agent-event', { type: 'permission_requested', request: {
+    ...permission, session_id: local.id,
+  } });
+  return {
+    creation, refresh, committed, ask,
+    finish: () => act(async () => finish(committed)),
+    fail: () => act(async () => fail(new Error('Not available'))),
+  };
+}
+
+for (const route of ['new', 'fork'] as const) {
+  it(`keeps the same sibling approval through ${route} creation and waits for an explicit reply receipt`, async () => {
+    const { ask, finish, creation, refresh } = await interruptedCreation(route);
+    const call = bridge.invoke;
+    let ack!: (ok: boolean) => void;
+    const reply = vi.fn((_args: unknown) => new Promise<boolean>(resolve => { ack = resolve; }));
+    bridge.invoke = (name, args) => name === 'reply_permission' ? reply(args) : call(name, args);
+    await ask();
+    const prompt = get('.permission-dialog');
+    expect(prompt).not.toBeNull();
+    await finish();
+    expect(get('.permission-dialog')).toBe(prompt);
+    expect(locked()).toBe(true);
+    expect(reply).not.toHaveBeenCalled();
+    await click(get('[data-decision="deny"]'));
+    expect(reply).toHaveBeenCalledExactlyOnceWith({ requestId: permission.id, decision: 'deny' });
+    await withdrawPermission();
+    expect(get('.permission-dialog')).toBeNull();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(locked()).toBe(true);
+    expect(composer().value).toBe('Private draft');
+    await act(async () => ack(true));
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(creation).toHaveBeenCalledOnce();
+    expect(locked()).toBe(false);
+    expect(composer().value).toBe('');
+    expect(loadDrafts()[draftStorageKey(main.id)]).toBe('Private draft');
+    expect(container.textContent?.includes('Copied message')).toBe(route === 'fork');
+  });
+
+  it(`keeps the original chat and a live approval after failed ${route} creation`, async () => {
+    const { ask, fail, refresh } = await interruptedCreation(route);
+    await ask();
+    const dialog = get('.permission-dialog');
+    await fail();
+    expect(get('.permission-dialog')).toBe(dialog);
+    await withdrawPermission();
+    expect(locked()).toBe(false);
+    expect(composer().value).toBe('Private draft');
+    expect(container.textContent).toContain('Original message');
+    expect(refresh).not.toHaveBeenCalled();
+    expect(requests).not.toContain('reply_permission');
+  });
+
+  it(`rejects a stale ${route} destination after another question during a worker completion`, async () => {
+    const { ask, finish, refresh, committed } = await interruptedCreation(route);
+    await ask();
+    await finish();
+    await signal('question-asked', { ...question, session_id: local.id });
+    await signal('agent-event', { type: 'turn_finished', session_id: worker.id, reason: 'completed', steps: 1 });
+    await withdrawPermission();
+    expect(get('.question-dock')).not.toBeNull();
+    expect(get('.question-skip:disabled')).toBeNull();
+    expect(locked()).toBe(true);
+    expect(refresh).not.toHaveBeenCalled();
+    const replacement = committed.session ? { ...committed.session, created_at: NOW + 1 } : main;
+    refresh.mockResolvedValueOnce({ ...committed, session: replacement,
+      sessions: [replacement], messages: [userMessage(MESSAGE_ID, 'Different owner', NOW, replacement.id)] });
+    await withdrawQuestion();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(container.textContent).not.toContain('Different owner');
+    expect(composer().value).toBe('Private draft');
+    expect(locked()).toBe(false);
+    expect(requests.filter(name => /reply_permission|answer_question|skip_question/.test(name))).toEqual([]);
+  });
+}
+
 async function interruptedRestore() {
   const { restart, opens } = await closeForRestart();
   await restart();
@@ -630,6 +742,53 @@ async function interruptedRestore() {
   expect(locked()).toBe(true);
   return { refresh, opens, finish: () => act(async () => finish(displayed(local.id))) };
 }
+
+it('still refreshes the same parent display once after nearby worker events', async () => {
+  await mount();
+  const schedule = vi.spyOn(window, 'setTimeout');
+  try {
+    for (let i = 0; i < 2; i++) {
+      await signal('agent-event', { type: 'turn_finished', session_id: worker.id, reason: 'completed', steps: 1 });
+    }
+    const reads = () => requests.filter(name => name === 'bootstrap').length;
+    const before = reads();
+    const callbacks = schedule.mock.calls.flatMap(([fn, ms]) => ms === 350 && typeof fn === 'function' ? [fn] : []);
+    await act(async () => { for (const callback of callbacks) callback(); });
+    expect(reads()).toBe(before + 1);
+  } finally {
+    schedule.mockRestore();
+  }
+});
+
+it.each(['same', 'changed', 'remounted'] as const)('limits a worker follow-up read to the original display (%s)', async mode => {
+  const { finish, refresh, ask } = await interruptedCreation('new');
+  await ask();
+  await finish();
+  const schedule = vi.spyOn(window, 'setTimeout');
+  try {
+    for (let i = 0; i < 2; i++) {
+      await signal('agent-event', { type: 'turn_finished', session_id: worker.id, reason: 'completed', steps: 1 });
+    }
+    const callbacks = schedule.mock.calls.flatMap(([fn, ms]) => ms === 350 && typeof fn === 'function' ? [fn] : []);
+    expect(callbacks.length).toBeGreaterThan(0);
+    if (mode === 'remounted') {
+      act(() => root.unmount());
+      root = createRoot(container);
+      await mount();
+    }
+    if (mode === 'changed') await withdrawPermission();
+    const before = refresh.mock.calls.length;
+    await act(async () => { for (const callback of callbacks) callback(); });
+    expect(refresh).toHaveBeenCalledTimes(before);
+    if (mode === 'same') {
+      expect(get('.permission-dialog')).not.toBeNull();
+      await withdrawPermission();
+      expect(refresh).toHaveBeenCalledOnce();
+    }
+  } finally {
+    schedule.mockRestore();
+  }
+});
 
 it.each([
   ['.permission-dialog', askPermission, withdrawPermission],

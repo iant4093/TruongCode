@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import type { AgentEvent } from '../contract';
 import { mergeHandoffTurns } from '../lib/sessionControl';
+import { sameHandoffTarget } from '../lib/sessionHandoff';
 import { mergeLiveTurns } from '../lib/backgroundSessions';
 import {
   adoptSentSession, applyAgentEvent, beginOptimisticTurn, hiddenHandoffBoard,
@@ -26,6 +27,19 @@ const earlier = [
   userMessage('first', request, 1, receiver.id),
   assistantMessage('initial', [textPart('Earlier')], 2, receiver.id),
 ];
+
+it('accepts only a still-empty native draft in the same workspace after a review', () => {
+  const creation = snapshot({ session: null, messages: [] });
+  expect(sameHandoffTarget(creation, { ...creation, sessions: [source], running_session_ids: [source.id] }, null)).toBe(true);
+  for (const stale of [
+    { ...creation, session: source },
+    { ...creation, messages: earlier },
+    { ...creation, workspace_path: '/other' },
+  ]) {
+    expect(sameHandoffTarget(creation, stale, null)).toBe(false);
+    expect(sameHandoffTarget(stale, creation, null)).toBe(false);
+  }
+});
 
 it('lists blank receivers and keeps a first send, its cancellation and a concurrent chat independent', () => {
   const draft = stateFromSnapshot(snapshot({ session: null, running_session_id: source.id, running_session_ids: [source.id] }));

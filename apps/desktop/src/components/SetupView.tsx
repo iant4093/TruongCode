@@ -12,6 +12,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { GatewayModels } from './GatewayModels';
+import { environmentOnly, missingEnvironment } from '../lib/setupValidation';
 import { CustomModelReview, CustomModelSummary } from './CustomModelReview';
 import { editGatewayReview, gatewayRows, type GatewayReview } from '../lib/gatewayDiscovery';
 import { mediaLabel } from '../lib/inputMedia';
@@ -83,6 +84,8 @@ import {
   providerBrowser,
   providerById,
   resolveSetupDestination,
+  reservedGateway,
+  sameSetupRoute,
   setupProviderMatch,
   setupWorkspaceKey,
   type SetupDestination,
@@ -211,7 +214,7 @@ function ProviderRow({
       onClick={onChoose}
       aria-label={`${title}${recommended ? ' — recommended' : ''}${
         keyDetected ? ' — key detected' : ''
-      }. ${provider.description}.${hint ? ' Matches ' + hint + '.' : ''} Continue`}
+      }. ${environmentOnly(provider) ? 'Environment only' : provider.description}.${hint ? ' Matches ' + hint + '.' : ''} Continue`}
       data-provider={provider.id}
     >
       <ProviderMark providerId={provider.id} custom={provider.custom} />
@@ -238,16 +241,11 @@ function ProviderRow({
               <Check size={12} aria-hidden="true" />
               Key ready
             </>
-          ) : !provider.key_required ? (
+          ) : (
             <>
               <KeyRound size={12} aria-hidden="true" />
               {providerAccessHint(provider)} · {provider.models.length} model
               {provider.models.length === 1 ? '' : 's'}
-            </>
-          ) : (
-            <>
-              <KeyRound size={12} aria-hidden="true" />
-              {provider.env_var} · {provider.models.length} model{provider.models.length === 1 ? '' : 's'}
             </>
           )}
         </span>
@@ -445,6 +443,7 @@ export function SetupView({
   }, [attempt, fromProject, reconfigure, destination]);
 
   const provider = info === null ? null : providerById(info, providerId);
+  const reserved = !!info && reservedGateway(info, customDraft.id);
   const hasProviders = info !== null && info.providers.length > 0;
   const providerForStep = customActive ? null : provider;
 
@@ -488,7 +487,8 @@ export function SetupView({
       const next = await getSetupInfo();
       if (owner.current !== ticket) return;
       const updated = providerById(next, provider.id);
-      if (updated?.models.some((model) => model.id === modelId) &&
+      if (updated?.models.some((model) => model.id === modelId) && !missingEnvironment(updated) &&
+          environmentOnly(updated) === environmentOnly(provider) &&
           (!destination || (setupWorkspaceKey(info) === destination.workspace &&
             resolveSetupDestination(next, { action: provider, workspace: destination.workspace })))) {
         setInfo(next);
@@ -597,7 +597,7 @@ export function SetupView({
   }
 
   function continueFromConnect(choice: SetupModel | undefined) {
-    if (busy || provider === null || step !== 'connect' || composingModel.current ||
+    if (busy || provider === null || missingEnvironment(provider) || step !== 'connect' || composingModel.current ||
         modelSearchRef.current?.value !== modelQuery) return;
     if (!choice || !filterModels(provider, modelQuery).includes(choice) ||
         provider.models.filter((model) => model.id === choice.id).length !== 1) {
@@ -620,7 +620,7 @@ export function SetupView({
   }
 
   function continueFromCustom() {
-    if (busy || info === null) return;
+    if (busy || info === null || reserved) return;
     const bundledIds = info.providers.filter((entry) => !entry.custom).map((entry) => entry.id);
     const result = validateCustomProvider(customDraft, bundledIds);
     setCustomErrors(result.errors);
@@ -651,8 +651,9 @@ export function SetupView({
 
   function patchCustom(field: keyof CustomProviderDraft, value: string) {
     // Do not silently forward a previously typed key to an edited endpoint.
-    const clearKey = field === 'baseUrl' && customDraft.apiKey !== '' &&
-      customDraft.baseUrl.trim() !== value.trim();
+    const blocked = field === 'id' && info && reservedGateway(info, value);
+    const clearKey = customDraft.apiKey !== '' &&
+      (blocked || (field === 'baseUrl' && customDraft.baseUrl.trim() !== value.trim()));
     if (clearKey) {
       setShowKey(false);
       setCustomKeyCleared(true);
@@ -660,7 +661,7 @@ export function SetupView({
       setCustomKeyCleared(false);
     }
     setCustomInput(null);
-    setReview((current) => editGatewayReview(current, field, value));
+    setReview((current) => blocked ? null : editGatewayReview(current, field, value));
     setCustomDraft((draft) => ({ ...draft, ...(clearKey ? { apiKey: '' } : {}), [field]: value }));
     const errorField: keyof CustomProviderErrors | null =
       field === 'id'
@@ -680,7 +681,7 @@ export function SetupView({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || !info || step !== 'workspace' || !owner.current || (customActive && reserved)) return;
     const nextWorkspaceError = validateWorkspacePath(workspace);
     setWorkspaceError(nextWorkspaceError);
     setSubmitError(null);
@@ -696,7 +697,7 @@ export function SetupView({
       }
       request = buildCustomSetupRequest(customInput, workspace);
     } else {
-      if (provider === null) return;
+      if (provider === null || missingEnvironment(provider)) return;
       request = buildCompleteSetupRequest({
         provider,
         model: modelId,
@@ -707,9 +708,29 @@ export function SetupView({
     }
     const ticket = owner.current;
     setBusy(true);
+    if (customActive || request.apiKey || (provider && environmentOnly(provider))) {
+      const fresh = await getSetupInfo().catch(() => null);
+      if (owner.current !== ticket) return;
+      if (!fresh) {
+        setSubmitError('Setup failed. Could not verify the provider. Check the provider details and try again.');
+        setBusy(false);
+        return;
+      }
+      if (!sameSetupRoute(info, fresh, request)) {
+        setInfo(null);
+        setApiKey('');
+        setCustomInput(null);
+        setCustomDraft(EMPTY_CUSTOM_PROVIDER_DRAFT);
+        setReview(null);
+        setShowKey(false);
+        setBusy(false);
+        setLoadError('Could not verify the selected provider and model. Review the provider again before saving.');
+        return;
+      }
+    }
     try {
       const snapshot = await completeSetup(request);
-      onReady(snapshot);
+      if (owner.current === ticket) onReady(snapshot);
     } catch (reason) {
       if (owner.current !== ticket) return;
       const message = describeError(reason);
@@ -1044,7 +1065,7 @@ export function SetupView({
                 autoCorrect="off"
                 spellCheck={false}
                 disabled={busy}
-                aria-invalid={customErrors.id ? 'true' : undefined}
+                aria-invalid={reserved || customErrors.id ? 'true' : undefined}
                 aria-describedby="onboarding-custom-id-hint"
               />
               <p id="onboarding-custom-id-hint" className="muted onboarding-hint">
@@ -1052,8 +1073,10 @@ export function SetupView({
                 {normalizedId && normalizedId !== customDraft.id.trim() && (
                   <> Saved as <code>{normalizedId}</code>.</>
                 )}{' '}
-                Reusing an ID replaces it. Use a new ID when switching a saved key to another gateway.
-                {existingCustom && (
+                {reserved ? (
+                  <strong role="alert">This provider only uses the environment. Choose a different ID.</strong>
+                ) : 'Reusing an ID replaces it. Use a new ID when switching a saved key to another gateway.'}
+                {!reserved && existingCustom && (
                   <> <strong>This updates your existing custom provider `{normalizedId}`.</strong></>
                 )}
               </p>
@@ -1064,6 +1087,7 @@ export function SetupView({
               )}
             </section>
 
+            {!reserved && <>
             <section className="onboarding-section">
               <label className="onboarding-label" htmlFor="onboarding-custom-url">
                 Base URL
@@ -1209,10 +1233,11 @@ export function SetupView({
               <CustomModelReview review={review} rows={reviewRows}
                 onChoose={(selected) => setReview({ ...review, selected })} />
             )}
+            </>}
 
             <div className="onboarding-actions">
               <span className="onboarding-actions-spacer" />
-              <button type="submit" className="button button-primary onboarding-start" disabled={busy}>
+              <button type="submit" className="button button-primary onboarding-start" disabled={busy || reserved}>
                 Continue to workspace
                 <ArrowRight size={14} aria-hidden="true" />
               </button>
@@ -1269,7 +1294,7 @@ export function SetupView({
             </h2>
           </div>
           <p className="onboarding-subtitle">
-            {needsKey ? connectSubtitleFor(selected) : 'Pick a model for this workspace.'}
+            {needsKey || missingEnvironment(selected) ? connectSubtitleFor(selected) : 'Pick a model for this workspace.'}
           </p>
         </header>
 
@@ -1309,11 +1334,17 @@ export function SetupView({
                 )}
               </div>
 
+              {keyStatus.kind === 'environment-missing' && (
+                <div className="error-banner onboarding-key-banner" role="status">
+                  <CircleAlert size={14} aria-hidden="true" />
+                  <span className="provider-environment">{keyStatus.message}</span>
+                </div>
+              )}
               {keyStatus.kind === 'environment' && (
                 <>
                   <div className="ok-banner onboarding-key-banner" role="status">
                     <Check size={14} aria-hidden="true" />
-                    <span>{keyStatus.message}</span>
+                    <span className="provider-environment">{keyStatus.message}</span>
                   </div>
                   {keyStatus.detail !== null && (
                     <p className="muted onboarding-hint">{keyStatus.detail}</p>
@@ -1543,7 +1574,7 @@ export function SetupView({
               <button
                 type="submit"
                 className="button button-primary onboarding-start"
-                disabled={busy || !visibleChoice}
+                disabled={busy || !visibleChoice || missingEnvironment(selected)}
               >
                 Continue to workspace
                 <ArrowRight size={14} aria-hidden="true" />

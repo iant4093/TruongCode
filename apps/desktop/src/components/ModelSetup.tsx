@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
+import { environmentHelp } from '../lib/setupValidation';
 import {
   cancelModelSetup, getSetupInfo, prepareModelSetup,
   type ModelDto, type ModelSetupReview,
@@ -53,6 +54,7 @@ export function ModelSetup({ models, route, owner, search, back }: Props) {
   const ticket = useRef<ModelSetupReview | null>(null);
   const backButton = useRef<HTMLButtonElement>(null);
   const stale = 'The model or provider changed. Go back and check providers again.';
+  const blocked = !!route.environment && route.source !== 'environment';
 
   useLayoutEffect(() => {
     let disposed = false;
@@ -61,7 +63,7 @@ export function ModelSetup({ models, route, owner, search, back }: Props) {
       return !disposed && opening.current() && !opening.busy;
     }
     async function prepare() {
-      if (disposed) return;
+      if (disposed || blocked) return;
       try {
         if (!active()) return setError(stale);
         const info = await getSetupInfo();
@@ -96,7 +98,7 @@ export function ModelSetup({ models, route, owner, search, back }: Props) {
       ticket.current = null;
       if (key.current) key.current.value = '';
     };
-  }, [opening, route, models]);
+  }, [opening, route, models, blocked]);
 
   useLayoutEffect(() => {
     if (error || !review) backButton.current?.focus();
@@ -108,7 +110,8 @@ export function ModelSetup({ models, route, owner, search, back }: Props) {
   const needsKey = route.required && missing;
 
   function confirm() {
-    if (!review || ticket.current !== review || (needsKey && insecure)) return;
+    if (blocked || !review || ticket.current !== review || !matchesModelReview(route, review) ||
+        (needsKey && insecure)) return;
     const input = key.current;
     const apiKey = missing && !insecure ? input?.value.trim() : undefined;
     if (input) {
@@ -135,8 +138,12 @@ export function ModelSetup({ models, route, owner, search, back }: Props) {
       <button type="button" className="button button-quiet" ref={backButton} onClick={back}>
         <ArrowLeft size={14} aria-hidden="true" /> Back to models
       </button>
-      <h2 id="model-setup-title">Set up this model</h2>
-      {error ? <p role="alert">{error}</p> : !review ? <p role="status">Checking this model…</p> : (
+      <h2 id="model-setup-title">{blocked ? 'Environment variable required' : 'Set up this model'}</h2>
+      {blocked ? (
+        <p className="provider-environment" role="status">
+          <bdi>{route.provider}</bdi> only uses the environment. {environmentHelp(route.environment)}
+        </p>
+      ) : error ? <p role="alert">{error}</p> : !review ? <p role="status">Checking this model…</p> : (
         <>
           <dl>
             <dt>Model</dt><dd><bdi>{route.id}</bdi></dd>
@@ -149,8 +156,12 @@ export function ModelSetup({ models, route, owner, search, back }: Props) {
               {missing && ' Use HTTPS to add an API key.'}
             </p>
           )}
-          <p>{keyHint(route)}.{!missing && route.required &&
-            ' This key will be reused. Manage provider credentials separately in Settings.'}</p>
+          {route.environment ? (
+            <p className="provider-environment">Using {route.environment}. This provider only uses the environment.</p>
+          ) : (
+            <p>{keyHint(route)}.{!missing && route.required &&
+              ' This key will be reused. Manage provider credentials separately in Settings.'}</p>
+          )}
           {missing && !insecure && (
             <label className="model-setup-key">
               {needsKey ? 'API key' : 'API key (optional)'}

@@ -20,6 +20,8 @@ pub struct Preview {
     pub origin: String,
     pub key_source: KeySource,
     pub key_required: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub env_only: bool,
 }
 
 #[derive(Default)]
@@ -81,6 +83,7 @@ struct Binding {
     profile: Option<AuthRevision>,
     source: KeySource,
     required: bool,
+    env_only: bool,
 }
 
 fn profile(runtime: &Runtime, provider: &str) -> Result<Option<AuthRevision>, String> {
@@ -109,10 +112,11 @@ impl Binding {
         let global = PreferenceRevision::read(&paths.global_config)?;
         let project = PreferenceRevision::read(&paths.project_config)?;
         load_config(paths).map_err(|_| CHANGED)?;
-        let required = load_model_catalog(None)
-            .map_err(|_| CHANGED)?
-            .provider(provider)
-            .is_some();
+        let required = spec.env_only
+            || load_model_catalog(None)
+                .map_err(|_| CHANGED)?
+                .provider(provider)
+                .is_some();
         let source = detect_key_source(&runtime.loaded.auth_store(), spec, &|name| {
             std::env::var(name).ok()
         })
@@ -120,9 +124,14 @@ impl Binding {
         Ok(Self {
             global,
             project,
-            profile: profile(runtime, provider)?,
+            profile: if spec.env_only {
+                None
+            } else {
+                profile(runtime, provider)?
+            },
             source,
             required,
+            env_only: spec.env_only,
         })
     }
 }
@@ -148,6 +157,13 @@ impl Approval<'_> {
         let binding = Binding::read(runtime, provider, &preview.model_id)?;
         if binding != self.review.binding {
             return Err(CHANGED.into());
+        }
+        if binding.env_only {
+            return if self.key.is_none() && binding.source == KeySource::Environment {
+                Ok(None)
+            } else {
+                Err(CHANGED.into())
+            };
         }
         let key = match (binding.source, self.key) {
             (KeySource::Missing, Some(value)) => {
@@ -208,6 +224,12 @@ impl Approval<'_> {
         let source = detect_key_source(&runtime.loaded.auth_store(), spec, &|name| {
             std::env::var(name).ok()
         });
+        if spec.env_only != binding.env_only {
+            return false;
+        }
+        if binding.env_only {
+            return key.is_none() && source == Ok(KeySource::Environment);
+        }
         match key {
             Some(receipt) => {
                 source == Ok(KeySource::Stored) && receipt.is_current().is_ok_and(|current| current)
@@ -265,6 +287,7 @@ impl AppRuntime {
             origin: endpoint(&runtime, provider)?.origin().ascii_serialization(),
             key_source: binding.source,
             key_required: binding.required,
+            env_only: binding.env_only,
         };
         let mut state = self.inner.lock().await;
         if state.transitioning {

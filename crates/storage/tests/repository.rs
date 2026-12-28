@@ -12,7 +12,7 @@ use opencode_core::{
     PermissionRule, PermissionScope, Role, SnapshotRecord,
 };
 use opencode_storage::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
-use opencode_storage::repository::{NewSession, SqliteRepository, StorageError};
+use opencode_storage::repository::{NewSession, RunContinuation, SqliteRepository, StorageError};
 use rusqlite::Connection;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -25,6 +25,129 @@ fn open_temp_repository() -> (TempDir, PathBuf, SqliteRepository) {
     let db_path = dir.path().join("state").join("opencode.db");
     let repository = SqliteRepository::open(&db_path).expect("open repository");
     (dir, db_path, repository)
+}
+
+#[test]
+fn latest_run_continuation_selects_only_the_winning_local_primary_and_preserves_ties() {
+    let (_dir, path, repo) = open_temp_repository();
+    let spec = NewSession::new("/local", "test");
+    let latest = || repo.latest_run_continuation("/local");
+    assert!(repo.latest_run_continuation(" ").is_err());
+    repo.create_session(&NewSession::new("/local/other", "test"))
+        .unwrap();
+    assert_eq!(latest().unwrap(), RunContinuation::Empty);
+    let first = repo.create_session(&spec).unwrap();
+    let second = repo.create_session(&spec).unwrap();
+    let hidden = repo.create_session(&spec).unwrap();
+    repo.set_session_archived(hidden.id, true).unwrap();
+    repo.set_session_archived(second.id, false).unwrap();
+    repo.create_session(&spec.with_parent_id(second.id))
+        .unwrap();
+
+    let sql = Connection::open(path).unwrap();
+    let ids = [first.id.to_string(), second.id.to_string()];
+    sql.execute("UPDATE sessions SET updated_at=20", [])
+        .unwrap();
+    sql.execute("UPDATE sessions SET updated_at=10 WHERE id IN (?1,?2)", ids)
+        .unwrap();
+    assert_eq!(
+        repo.list_sessions_for_workspace("/local", None)
+            .unwrap()
+            .last()
+            .unwrap()
+            .id,
+        first.id
+    );
+    let winner = repo.get_session(second.id).unwrap().unwrap();
+    assert_eq!(latest().unwrap(), RunContinuation::Found(winner.clone()));
+    // Failed decoding of any other record must not block the selected one.
+    sql.execute(
+        "UPDATE sessions SET title=X'FF' WHERE id<>?1",
+        [second.id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(latest().unwrap(), RunContinuation::Found(winner.clone()));
+    let review = repo
+        .review_run_selection(&winner, "/local", false)
+        .unwrap()
+        .unwrap();
+    repo.set_session_archived(second.id, true).unwrap();
+    assert!(repo
+        .apply_run_selection(&review, AgentMode::Plan, "unused", None)
+        .unwrap()
+        .is_none());
+    assert!(latest().is_err(), "the corrupted first row is now selected");
+    sql.execute(
+        "INSERT INTO session_archives VALUES (?1,1)",
+        [first.id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(latest().unwrap(), RunContinuation::Archived);
+    assert_eq!(repo.get_session(second.id).unwrap().unwrap(), winner);
+}
+
+#[test]
+fn latest_run_continuation_rejects_a_noncanonical_winner_even_if_metadata_matches() {
+    let (_dir, path, repo) = open_temp_repository();
+    let db = Connection::open(path).unwrap();
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    db.execute(
+        "INSERT INTO sessions(id,workspace_path,model_id,created_at,updated_at)
+         VALUES (?1,'here','test',1,2)",
+        [id],
+    )
+    .unwrap();
+    let known = repo
+        .get_session(Uuid::parse_str(id).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        repo.latest_run_continuation("here").unwrap(),
+        RunContinuation::Found(known.clone())
+    );
+    for other in [
+        id.to_ascii_uppercase(),
+        id.replace('-', ""),
+        Uuid::nil().to_string(),
+    ] {
+        db.execute(
+            "INSERT INTO sessions SELECT ?1,parent_id,title,workspace_path,mode,model_id,created_at,updated_at
+             FROM sessions WHERE id=?2",
+            [other.as_str(), id],
+        ).unwrap();
+        let error = repo.latest_run_continuation("here").unwrap_err();
+        assert!(!error.to_string().contains(&other));
+        assert_eq!(repo.get_session(known.id).unwrap().unwrap(), known);
+        db.execute("DELETE FROM sessions WHERE id=?1", [other])
+            .unwrap();
+    }
+}
+
+#[test]
+fn latest_run_continuation_rejects_damaged_archive_flags_at_lookup_review_and_apply() {
+    let (_dir, path, repo) = open_temp_repository();
+    let row = repo
+        .create_session(&NewSession::new("/local", "test"))
+        .unwrap();
+    repo.set_session_archived(row.id, false).unwrap();
+    let review = repo
+        .review_run_selection(&row, "/local", false)
+        .unwrap()
+        .unwrap();
+    // Simulate a damaged file on this isolated fixture connection.
+    Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA ignore_check_constraints=ON;
+         UPDATE session_archives SET archived=2;",
+        )
+        .unwrap();
+    assert!(repo.latest_run_continuation("/local").is_err());
+    assert!(repo.review_run_selection(&row, "/local", false).is_err());
+    assert!(repo
+        .apply_run_selection(&review, AgentMode::Plan, "unused", None)
+        .is_err());
+    assert_eq!(repo.get_session(row.id).unwrap().unwrap(), row);
 }
 
 fn table_names(connection: &Connection) -> Vec<String> {

@@ -3827,3 +3827,55 @@ fn default_agent_is_optional_global_only_and_tolerates_other_value_shapes() {
         Some((AgentMode::Plan, "build"))
     );
 }
+
+#[test]
+fn environment_only_overlays_protect_all_routed_modes_and_preserve_saved_accounts() {
+    let fixture = Fixture::new();
+    let path = fixture.paths.user_model_catalog();
+    let overlay = r#"
+[[providers]]
+id="team"
+kind="openai_compat"
+base_url="https://gateway.example.test/v1"
+api_key_env="TEAM_PROXY_KEY"
+env_only=true
+
+[[models]]
+id="team/first"
+provider="team"
+context_window=8192
+max_output=2048
+"#;
+    write_file(&path, overlay);
+    fixture.write_global("default_model='team/first'\n[agents.explore]\nmodel='team/first'\n[agents.plan]\nmodel='team/first'\n");
+    let loaded = fixture.load();
+    let store = loaded.auth_store();
+    store.save_api_key("team", "local-test-key").unwrap();
+    let before = fs::read(store.path()).unwrap();
+    for mode in [AgentMode::Build, AgentMode::Plan, AgentMode::Explore] {
+        assert!(loaded.resolve_mode_model(mode).unwrap().provider.env_only);
+        assert!(
+            matches!(loaded.resolve_api_key_for_mode_with_env(mode,|_|None),Err(ConfigError::MissingApiKey(m)) if m.env_only)
+        );
+        assert_eq!(
+            loaded
+                .resolve_api_key_for_mode_with_env(mode, |name| (name == "TEAM_PROXY_KEY")
+                    .then(|| "session-fixture".into()))
+                .unwrap(),
+            "session-fixture"
+        );
+    }
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    write_file(&path, &overlay.replace("env_only=true", "env_only=false"));
+    let refreshed = fixture.load();
+    assert_ne!(
+        refreshed.catalog.provider("team"),
+        loaded.catalog.provider("team")
+    );
+    assert_eq!(
+        refreshed
+            .resolve_api_key_for_provider_with_env("team", |_| None)
+            .unwrap(),
+        "local-test-key"
+    );
+}

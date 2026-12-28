@@ -26,6 +26,10 @@ pub struct ProviderSpec {
     pub kind: ProviderKind,
     pub base_url: String,
     pub api_key_env: String,
+    /// Only use this route's environment binding and its known aliases.
+    /// Never fall back to saved profiles or the keychain when absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub env_only: bool,
     /// Explicit local catalog ID to wire model ID for compatible gateways.
     /// Session history keeps the local ID, even when a different provider
     /// serves the very same upstream name. An empty map preserves legacy IDs.

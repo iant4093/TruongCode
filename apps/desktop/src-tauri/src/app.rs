@@ -9187,6 +9187,18 @@ impl AppRuntime {
             let mut catalog_written = false;
             let mut global_written = false;
             let write_result: Result<(), String> = async {
+                // Recheck the provider after acquiring the transition. An
+                // edit while waiting may have changed this route's key policy.
+                let changed = "The provider or model changed. Refresh setup and try again.";
+                if prepared_custom.is_none() {
+                    let current = catalog_for(&paths).map_err(|_| changed)?;
+                    let (provider, model) =
+                        validate_provider_model(&current, &provider_id, &model_id)
+                            .map_err(|_| changed)?;
+                    if provider != provider_spec || model != model_spec {
+                        return Err(changed.to_owned());
+                    }
+                }
                 let auth = paths.auth_store();
                 let key = if let Some(value) = pasted_key.as_deref() {
                     Some(value)
@@ -9203,6 +9215,9 @@ impl AppRuntime {
                     None
                 };
                 if let Some(key) = key {
+                    if provider_spec.env_only {
+                        return Err(changed.to_owned());
+                    }
                     key_receipt = Some(
                         auth.save_setup_key(&provider_id, key, reviewed_profile.as_ref())
                             .map_err(|_| {
@@ -9235,6 +9250,12 @@ impl AppRuntime {
                 )
                 .await
                 .map_err(|error| startup_error_message(&workspace_path, &error))?;
+                let (provider, model) =
+                    validate_provider_model(&runtime.loaded.catalog, &provider_id, &model_id)
+                        .map_err(|_| changed)?;
+                if provider != provider_spec || model != model_spec {
+                    return Err(changed.to_owned());
+                }
                 self.install_runtime(runtime).await
             }
             .await;

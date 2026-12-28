@@ -398,14 +398,22 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
                         .api_key_env
                         .clone()
                         .unwrap_or_else(|| "<provider env>".to_owned());
+                    let help = if catalog
+                        .provider(&spec.provider)
+                        .is_some_and(|provider| provider.env_only)
+                    {
+                        format!("set {env} (environment only)")
+                    } else {
+                        format!(
+                            "export {env} or run `opencode-rs auth set {}`",
+                            spec.provider
+                        )
+                    };
                     check(
                         &mut report,
                         "model",
                         CheckLevel::Warning,
-                        format!(
-                            "default `{model_id}` · {provider_description} · API key missing; export {env} or run `opencode-rs auth set {}`",
-                            spec.provider
-                        ),
+                        format!("default `{model_id}` · {provider_description} · API key missing; {help}"),
                     );
                 }
             }

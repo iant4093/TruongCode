@@ -8,6 +8,7 @@
 
 import type { CustomProviderInput, SetupInfo, SetupModel, SetupProvider } from '../contract';
 import { mediaSearchTerms } from './inputMedia';
+import { environmentHelp, environmentName, environmentOnly, missingEnvironment, validKeyPolicy } from './setupValidation';
 import { validAccessWorkspace } from './workspaceAccess';
 
 /** The onboarding flow: provider browser → connect/model → workspace (or custom provider). */
@@ -53,6 +54,7 @@ export function resolveSetupDestination(info: SetupInfo, target: SetupDestinatio
   const matches = info.providers.filter((item) => item.id === action.id);
   const provider = matches[0];
   if (matches.length !== 1 || provider.custom !== action.custom ||
+      !validKeyPolicy(provider) || !validKeyPolicy(action) || environmentOnly(provider) !== environmentOnly(action) ||
       provider.label !== action.label || provider.key_required !== action.key_required ||
       provider.key_source !== action.key_source || provider.env_var !== action.env_var) return null;
   if (target.search) {
@@ -117,7 +119,7 @@ export function providerChoices(info: { providers: readonly SetupProvider[] }): 
   return info.providers.map((provider, index) => ({
     provider,
     recommended: index === 0,
-    keyDetected: provider.key_source !== 'missing',
+    keyDetected: keyDetectedLabel(provider) !== null,
   }));
 }
 
@@ -292,12 +294,12 @@ export function initialModelFor(provider: SetupProvider, configuredModel: string
 
 /** Quiet badge text on a provider row; null when no key is detected. */
 export function keyDetectedLabel(provider: SetupProvider): string | null {
-  return provider.key_source === 'missing' ? null : KEY_DETECTED_LABEL;
+  return provider.key_source === 'missing' || !validKeyPolicy(provider) ? null : KEY_DETECTED_LABEL;
 }
 
 /** Key area copy for the connect step. */
 export interface KeyStatusCopy {
-  kind: 'environment' | 'stored' | 'input';
+  kind: 'environment' | 'environment-missing' | 'stored' | 'input';
   /** Banner/row message for a detected key; empty when input is shown. */
   message: string;
   /** Secondary explanation for a detected key; null when not applicable. */
@@ -309,11 +311,14 @@ export interface KeyStatusCopy {
  * saved-key row (with a Change key action), or the password input.
  */
 export function keyStatusFor(provider: SetupProvider, changing: boolean): KeyStatusCopy {
+  if (missingEnvironment(provider)) {
+    return { kind: 'environment-missing', message: environmentHelp(provider.env_var), detail: null };
+  }
   if (provider.key_source === 'environment') {
     return {
       kind: 'environment',
-      message: `Using ${provider.env_var}`,
-      detail: 'Overrides saved keys.',
+      message: `Using ${environmentName(provider.env_var)}`,
+      detail: environmentOnly(provider) ? 'This provider only uses the environment.' : 'Overrides saved keys.',
     };
   }
   if (provider.key_source === 'stored' && !changing) {
@@ -332,6 +337,7 @@ export function keyStatusFor(provider: SetupProvider, changing: boolean): KeySta
  * detected, so a local server can be used without one.
  */
 export function keyInputNeeded(provider: SetupProvider, changing: boolean): boolean {
+  if (environmentOnly(provider)) return false;
   if (!provider.key_required) {
     if (provider.key_source === 'environment') {
       return false;
@@ -346,12 +352,12 @@ export function keyInputNeeded(provider: SetupProvider, changing: boolean): bool
 
 /** True when the saved-key row should offer "Change key". */
 export function canChangeStoredKey(provider: SetupProvider, changing: boolean): boolean {
-  return provider.key_source === 'stored' && !changing;
+  return !environmentOnly(provider) && provider.key_source === 'stored' && !changing;
 }
 
 /** True when the input opened by "Change key" can be dismissed with "Use saved key". */
 export function canKeepStoredKey(provider: SetupProvider, changing: boolean): boolean {
-  return provider.key_source === 'stored' && changing;
+  return !environmentOnly(provider) && provider.key_source === 'stored' && changing;
 }
 
 /** Inline API-key validation; only required when the input is actually shown. */
@@ -384,6 +390,7 @@ export function validateWorkspacePath(value: string): string | null {
  * kept for search/accessibility, but visible rows stay minimal.
  */
 export function providerBlurb(provider: SetupProvider): string {
+  if (environmentOnly(provider)) return 'Environment only';
   const blurbs: Record<string, string> = {
     anthropic: 'Claude models',
     opencode: 'Requires an OpenCode key',
@@ -405,6 +412,7 @@ export function providerBlurb(provider: SetupProvider): string {
 
 /** Provider-row access hint: env var for keyed providers, free/optional copy otherwise. */
 export function providerAccessHint(provider: SetupProvider): string {
+  if (environmentOnly(provider)) return environmentName(provider.env_var);
   if (!provider.key_required) {
     return 'API key optional';
   }
@@ -413,6 +421,7 @@ export function providerAccessHint(provider: SetupProvider): string {
 
 /** Subtitle for the connect step: bundled providers need a key; custom local ones may not. */
 export function connectSubtitleFor(provider: SetupProvider): string {
+  if (environmentOnly(provider)) return 'This provider requires an environment variable.';
   if (provider.key_required !== false) {
     return 'Paste your API key and pick a model.';
   }
@@ -424,8 +433,9 @@ export function keySummaryFor(
   apiKey: string,
   changing: boolean,
 ): string {
+  if (environmentOnly(provider)) return keyStatusFor(provider, changing).message;
   if (provider.key_source === 'environment' && !(changing && apiKey.trim().length > 0)) {
-    return `Using ${provider.env_var}`;
+    return `Using ${environmentName(provider.env_var)}`;
   }
   if (provider.key_source === 'stored' && !changing) {
     return 'Key saved on this device';
@@ -526,6 +536,31 @@ export function slugifyProviderId(raw: string): string {
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^[-_]+|[-_]+$/g, '');
+}
+
+/** Compare the actual ID that the custom form would submit. */
+export function reservedGateway(info: SetupInfo, raw: string): boolean {
+  const id = slugifyProviderId(raw);
+  return !!id && info.providers.some((row) => row.id.toLowerCase() === id && environmentOnly(row));
+}
+
+/** A final local read protects a staged key, custom replacement or
+ * environment-only selection if the catalog changed during setup. */
+export function sameSetupRoute(before: SetupInfo, fresh: SetupInfo, request: CompleteSetupRequest): boolean {
+  const workspace = setupWorkspaceKey(before);
+  if (!workspace || setupWorkspaceKey(fresh) !== workspace || !Array.isArray(fresh.providers)) return false;
+  const { provider, customProvider } = request;
+  const matches = (row: SetupProvider) => customProvider
+    ? row.id.toLowerCase() === provider : row.id === provider;
+  const prior = before.providers.filter(matches);
+  const next = fresh.providers.filter(matches);
+  if (customProvider && !prior.length) return !next.length;
+  if (prior.length !== 1 || next.length !== 1 ||
+      !resolveSetupDestination(fresh, { action: prior[0], workspace })) return false;
+  const current = next[0];
+  if (customProvider) return current.custom && !environmentOnly(current);
+  return !missingEnvironment(current) && !(environmentOnly(current) && request.apiKey !== null) &&
+    current.models.filter((model) => model.id === request.model).length === 1;
 }
 
 const utf8 = new TextEncoder();

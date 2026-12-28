@@ -35,13 +35,48 @@ pub(in crate::cli) fn check_environment(args: &crate::cli::LoginArgs) -> Result<
     if matches.next().is_some() {
         return Err(exact());
     }
+    report_environment(provider)
+}
+
+pub(in crate::cli) fn environment_provider<'a>(
+    catalog: &'a opencode_core::ModelCatalog,
+    id: &str,
+    can_check: bool,
+) -> Result<Option<&'a opencode_core::ProviderSpec>, CliError> {
+    let mut matches = catalog.providers.iter().filter(|spec| spec.id == id);
+    let Some(spec) = matches.next() else {
+        return Ok(None);
+    };
+    if !spec.env_only && !matches.clone().any(|other| other.env_only) {
+        return Ok(None);
+    }
+    if matches.next().is_some()
+        || id.is_empty()
+        || id.trim() != id
+        || id.chars().any(crate::reference::lines::unsafe_character)
+    {
+        return Err(error("Choose a unique catalog provider ID."));
+    }
+    if !can_check {
+        return Err(error(super::ENV_ONLY));
+    }
+    Ok(Some(spec))
+}
+
+pub(in crate::cli) fn report_environment(
+    provider: &opencode_core::ProviderSpec,
+) -> Result<i32, CliError> {
     if !super::variables(provider).all(valid_binding) {
-        return Err(unavailable());
+        return Err(error(
+            "The local model catalog or key variable is invalid or unavailable.",
+        ));
     }
     if !super::variables(provider).any(super::env_present) {
-        return Err(error(
-            "No nonblank environment key is set for this provider.",
-        ));
+        return Err(error(if provider.env_only {
+            "This provider uses environment credentials only. Set its key variable and retry."
+        } else {
+            "No nonblank environment key is set for this provider."
+        }));
     }
     crate::cli::print_listing(|out| {
         writeln!(

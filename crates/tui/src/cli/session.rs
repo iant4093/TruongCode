@@ -103,6 +103,7 @@ impl SessionArgs {
         matches!(
             self.operation,
             Operation::List(_)
+                | Operation::Lineage { .. }
                 | Operation::Export(_)
                 | Operation::Import(_)
                 | Operation::Rename { .. }
@@ -447,7 +448,8 @@ fn lineage_command(id: Uuid, json: bool) -> Result<i32, CliError> {
 
     let workspace = runtime::current_workspace_root()?;
     let path = runtime::database_path(&runtime::config_paths(&workspace)?);
-    let links = read_session_lineage(&path, id, &normalize_path(&workspace))?
+    let links = read_session_lineage(&path, id, &normalize_path(&workspace))
+        .map_err(|_| history_unavailable())?
         .ok_or_else(|| unavailable(id))?;
     if json {
         return super::print_json_listing(&links);

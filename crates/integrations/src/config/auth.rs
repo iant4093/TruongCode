@@ -9,10 +9,9 @@
 //!    [`AuthStore::with_keychain`] (read-only fallback; disabled by default so
 //!    tests and headless runs never block on a platform keychain).
 //!
-//! If all three miss, resolution returns a typed [`MissingApiKey`] error (as
-//! [`ConfigError::MissingApiKey`]) whose `Display` message names the expected
-//! environment variable, the auth file path and the
-//! `opencode-rs auth set <provider>` command.
+//! With [`ProviderSpec::env_only`], resolution stops after step 1 including any
+//! configured aliases. A typed [`ConfigError::MissingApiKey`] names only the
+//! applicable ways to supply a key.
 //!
 //! [`AuthStore::save_api_key`] creates missing parent directories, writes a
 //! temporary file in the same directory and renames it over `auth.toml`
@@ -476,12 +475,14 @@ impl AuthStore {
                 return Ok(key);
             }
         }
-        if let Some(key) = self.stored_api_key(&provider.id)? {
-            return Ok(key);
-        }
-        if self.keychain {
-            if let Some(key) = keychain_lookup(&provider.id) {
+        if !provider.env_only {
+            if let Some(key) = self.stored_api_key(&provider.id)? {
                 return Ok(key);
+            }
+            if self.keychain {
+                if let Some(key) = keychain_lookup(&provider.id) {
+                    return Ok(key);
+                }
             }
         }
         // Every bundled hosted provider (including OpenCode) requires a real
@@ -490,6 +491,7 @@ impl AuthStore {
         Err(MissingApiKey {
             provider_id: provider.id.clone(),
             env_var: provider.api_key_env.clone(),
+            env_only: provider.env_only,
             auth_path: self.path.clone(),
         }
         .into())

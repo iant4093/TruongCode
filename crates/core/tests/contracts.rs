@@ -832,3 +832,22 @@ fn optional_process_status_keeps_legacy_tool_results_and_windows_codes_intact() 
         .get("exit_code")
         .is_none());
 }
+
+#[test]
+fn environment_only_providers_round_trip_without_changing_existing_catalog_entries() {
+    use opencode_core::ProviderSpec;
+    let original = json!({"id":"fixture", "kind":"openai_compat", "api_key_env":"TEST_KEY", "base_url":"https://example.invalid"});
+    let mut parsed: ProviderSpec = serde_json::from_value(original.clone()).unwrap();
+    assert!(!parsed.env_only);
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), original);
+    parsed.env_only = true;
+    let encoded = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(encoded["env_only"], true);
+    assert_eq!(
+        serde_json::from_value::<ProviderSpec>(encoded).unwrap(),
+        parsed
+    );
+    let mut bad = original;
+    bad["env_only"] = json!("false");
+    assert!(serde_json::from_value::<ProviderSpec>(bad).is_err());
+}

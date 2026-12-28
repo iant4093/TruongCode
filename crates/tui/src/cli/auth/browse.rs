@@ -166,12 +166,7 @@ pub(in crate::cli) async fn pick(
         } else {
             "Services"
         };
-        let hint = match (saved, preview.source(spec).is_some()) {
-            (true, true) => " (saved + env)",
-            (false, true) => " (env active)",
-            (true, false) => " (saved)",
-            (false, false) => "",
-        };
+        let hint = super::provider_hint(saved, preview.source(spec).is_some(), spec.env_only);
         services.push((
             priority.unwrap_or(usize::MAX),
             Entry {

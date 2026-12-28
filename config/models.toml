@@ -6,6 +6,9 @@
 #
 # `api_key_env` names the environment variable checked first at runtime; the
 # fallback is ~/.local/share/opencode-rs/auth.toml (0600) or the OS keychain.
+# In a trusted user catalog, add env_only = true to a provider to disable
+# saved-key and keychain fallback for that provider. Existing profiles remain
+# available for removal. The environment binding and its aliases still apply.
 # `reasoning_efforts` lists distinct user-selectable levels in addition to the
 # implicit provider default. [] means no adjustable levels. Omit on routes
 # without a verified list to use the legacy thinking-model presets.

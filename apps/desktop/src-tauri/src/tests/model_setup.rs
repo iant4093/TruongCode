@@ -381,3 +381,148 @@ fn model_setup_receipt_cannot_undo_another_instances_key() {
         Some("replacement")
     );
 }
+
+fn environment_only_route(fixture: &SetupFixture, provider: &str) {
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let source = std::fs::read_to_string(path)
+        .unwrap()
+        .replace("\"openai\"", &format!("\"{provider}\""))
+        .replace(
+            &format!("api_key_env = \"{SETUP_OPENAI_ENV}\""),
+            &format!("api_key_env = \"{SETUP_OPENAI_ENV}\"\nenv_only = true"),
+        );
+    std::fs::write(path, source).unwrap();
+}
+
+#[tokio::test]
+async fn environment_only_missing_refuses_paste_placeholder_and_saved_accounts() {
+    for provider in ["openai", "local"] {
+        let fixture = SetupFixture::new("http://127.0.0.1:9");
+        environment_only_route(&fixture, provider);
+        fixture
+            .auth()
+            .save_api_key(provider, "ignored-old-account")
+            .unwrap();
+        let app = start(&fixture).await;
+        let auth = std::fs::read(&fixture.paths.auth_file).unwrap();
+        let config = fixture.global_config();
+        let setup = app.setup_info().await.unwrap();
+        let row = &setup.providers[1];
+        assert!(row.env_only && row.key_required);
+        assert_eq!(row.key_source, KeySource::Missing);
+        assert_eq!(row.env_var, SETUP_OPENAI_ENV);
+        assert!(row.key_url.is_none() && row.key_placeholder.is_empty());
+        assert_eq!(serde_json::to_value(row).unwrap()["env_only"], true);
+        assert!(serde_json::to_value(&setup.providers[0])
+            .unwrap()
+            .get("env_only")
+            .is_none());
+        for key in [None, Some("  "), Some("unreviewed-paste")] {
+            let reason = app
+                .complete_setup(provider, SETUP_OPENAI_MODEL, key, &fixture.workspace_arg())
+                .await
+                .unwrap_err();
+            assert!(
+                !reason.contains("unreviewed-paste") && !reason.contains("ignored-old-account")
+            );
+            assert!(reason.contains(SETUP_OPENAI_ENV) || reason.contains("environment key"));
+            let review = app
+                .prepare_model_setup(provider, SETUP_OPENAI_MODEL, target(&app).await)
+                .await
+                .unwrap();
+            assert!(review.env_only && review.key_required);
+            assert_eq!(review.key_source, KeySource::Missing);
+            assert_eq!(serde_json::to_value(&review).unwrap()["env_only"], true);
+            assert!(app
+                .complete_model_setup(review.review_id, key)
+                .await
+                .is_err());
+            assert_eq!(app.snapshot().await.unwrap().model_id, TEST_MODEL);
+            assert_eq!(std::fs::read(&fixture.paths.auth_file).unwrap(), auth);
+            assert_eq!(fixture.global_config(), config);
+        }
+        app.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn environment_only_change_expires_existing_credential_reviews() {
+    let fixture = SetupFixture::new("http://127.0.0.1:9");
+    let app = start(&fixture).await;
+    let review = prepare(&app).await;
+    assert!(!review.env_only);
+    let config = fixture.global_config();
+    environment_only_route(&fixture, "openai");
+    assert!(app
+        .complete_model_setup(review.review_id, Some("stale-account"))
+        .await
+        .is_err());
+    assert!(app
+        .prepare_model_setup("openai", SETUP_OPENAI_MODEL, target(&app).await)
+        .await
+        .is_err());
+    assert_eq!(fixture.global_config(), config);
+    assert!(fixture.auth().stored_api_key("openai").unwrap().is_none());
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn environment_only_present_uses_only_the_binding_in_both_setup_flows() {
+    const CHILD: &str = "TRUONGCODE_ENVIRONMENT_SETUP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::model_setup::environment_only_present_uses_only_the_binding_in_both_setup_flows"])
+            .env(CHILD, "1")
+            .env(SETUP_OPENAI_ENV, "private-only-fixture")
+            .env_remove(SETUP_ANTHROPIC_ENV)
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    let fixture = SetupFixture::new("http://127.0.0.1:9");
+    environment_only_route(&fixture, "openai");
+    let app = start(&fixture).await;
+    let before = std::fs::read(&fixture.paths.auth_file).unwrap();
+    let info = app.setup_info().await.unwrap();
+    assert_eq!(info.providers[1].key_source, KeySource::Environment);
+    assert!(!serde_json::to_string(&info)
+        .unwrap()
+        .contains("private-only-fixture"));
+    let rejected = prepare(&app).await;
+    assert!(app
+        .complete_model_setup(rejected.review_id, Some("replacement"))
+        .await
+        .is_err());
+    let review = prepare(&app).await;
+    assert!(review.env_only && review.key_required);
+    assert_eq!(review.key_source, KeySource::Environment);
+    assert_eq!(
+        app.complete_model_setup(review.review_id, None)
+            .await
+            .unwrap()
+            .model_id,
+        SETUP_OPENAI_MODEL
+    );
+    assert!(app
+        .complete_setup(
+            "openai",
+            SETUP_OPENAI_MODEL,
+            Some("replacement"),
+            &fixture.workspace_arg()
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        app.complete_setup("openai", SETUP_OPENAI_MODEL, None, &fixture.workspace_arg())
+            .await
+            .unwrap()
+            .model_id,
+        SETUP_OPENAI_MODEL
+    );
+    assert_eq!(before, std::fs::read(&fixture.paths.auth_file).unwrap());
+    app.shutdown().await;
+}
