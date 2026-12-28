@@ -229,6 +229,84 @@ fn compact_login_does_not_enable_account_actions_on_a_narrow_screen() {
 }
 
 #[test]
+fn unicode_account_filter_requires_explicit_choice_and_preserves_provider_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let catalog = root.path().join("catalog.toml");
+    fs::write(
+        &catalog,
+        CATALOG
+            .replace("id = \"openai\"", "id = \"Équipe\"")
+            .replace("id = \"anthropic\"", "id = \"Équateur\""),
+    )
+    .unwrap();
+    let mut cmd = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["login", "--method=key"],
+    );
+    cmd.env("OPENCODE_RS_MODELS", catalog)
+        .env("TEST_CATALOG_KEY", "")
+        .env("TEST_OTHER_KEY", "");
+    let mut term = Pty::attach(cmd, false);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(&mut term, &["Équipe", "Équateur", "Provider number or ID"]);
+    term.send("øøø".as_bytes());
+    screen.check(
+        &mut term,
+        &["No providers found"],
+        &["øøø", "Équipe", "Équateur"],
+    );
+    term.send(b"\r");
+    screen.wait(&mut term, &["Try another search"]);
+    term.send("\x15équ".as_bytes());
+    screen.wait(&mut term, &["Ambiguous", "Équipe", "Équateur"]);
+    term.send(b"\riPE");
+    screen.check(
+        &mut term,
+        &["Équipe", "1 / 1"],
+        &["Équateur", "API key for provider"],
+    );
+    term.send(b"\r");
+    term.wait("API key for provider `Équipe`");
+    term.send(b"\x1b");
+    wait_for_export_exit(&mut term, 1);
+    assert!(!paths.auth_file.exists());
+    private_output(&term);
+}
+
+#[test]
+fn account_visibility_masks_private_provider_and_keeps_the_effective_source() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let catalog = root.path().join("catalog.toml");
+    let hidden = "invisiblehill";
+    fs::write(
+        &catalog,
+        CATALOG.replace("id = \"anthropic\"", &format!("id = \"{hidden}\"")),
+    )
+    .unwrap();
+    let mut cmd = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["login", "--method=key"],
+    );
+    cmd.env("OPENCODE_RS_MODELS", catalog)
+        .env("OPENAI_API_KEY", "  invisiblehill  ")
+        .env("TEST_CATALOG_KEY", "")
+        .env("TEST_OTHER_KEY", "");
+    let mut term = Pty::attach(cmd, false);
+    term.wait("openai");
+    term.wait("Provider number or ID");
+    term.send(b"\x1b");
+    wait_for_export_exit(&mut term, 1);
+    let output = String::from_utf8_lossy(&term.bytes);
+    assert!(!output.contains(hidden) && !output.contains("env active"));
+    assert!(!paths.auth_file.exists());
+    private_output(&term);
+}
+
+#[test]
 fn login_picker_search_accepts_only_the_selected_provider_and_retries_blank_secret_privately() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());

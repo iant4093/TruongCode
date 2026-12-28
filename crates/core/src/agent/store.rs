@@ -110,6 +110,43 @@ pub struct SessionInfo {
     pub updated_at: i64,
 }
 
+/// Local display metadata for an unanswered, already saved user prompt.
+/// A category carries no provider text, account information or retry authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptFailure {
+    /// The provider did not authorize the request.
+    AccessDenied,
+    /// The final request was rate limited.
+    RateLimited,
+    /// The provider rejected the request or response format.
+    Rejected,
+    /// The provider could not be reached.
+    Connection,
+    /// A provider failure with no more specific safe classification.
+    Failed,
+}
+
+impl PromptFailure {
+    pub(super) fn from_provider(error: &crate::ProviderError) -> Option<Self> {
+        use crate::ProviderError::*;
+        Some(match error {
+            Cancelled => return None,
+            Auth { .. }
+            | Http {
+                status: 401 | 403, ..
+            } => Self::AccessDenied,
+            RateLimited { .. } | Http { status: 429, .. } => Self::RateLimited,
+            Unsupported { .. }
+            | SchemaEnforcementFailed
+            | Http {
+                status: 400..=499, ..
+            } => Self::Rejected,
+            Transport { .. } => Self::Connection,
+            Http { .. } | Stream { .. } | Decode { .. } | Other(_) => Self::Failed,
+        })
+    }
+}
+
 /// Read/write access to a session's ordered conversation history.
 ///
 /// Both methods are synchronous to match the natural implementations: the
@@ -138,6 +175,12 @@ pub trait MessageStore: Send + Sync {
     ///
     /// Rewriting an existing message preserves its position in the history.
     fn save_message(&self, message: &Message) -> Result<(), AgentError>;
+
+    /// Optionally annotate an existing, still-current user message after a
+    /// terminal provider error with no saved reply. Implementations must check
+    /// ownership and exact message identity, keep this out of message history
+    /// and tolerate unavailable metadata without changing the turn result.
+    fn record_prompt_failure(&self, _prompt: &Message, _failure: PromptFailure) {}
 
     /// Save one result message and, when supported, its local file previews.
     /// The first item in each pair indexes a part of `result`. Previews are

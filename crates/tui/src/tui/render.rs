@@ -121,7 +121,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     } else if matches!(state.overlay, Overlay::PendingSteers(_)) && state.prompt_available() {
         steers::draw(frame, state);
     } else if let Some((review, prompt)) = state.displayed_queue_steer() {
-        draw_queue_steer(frame, review, prompt);
+        draw_queue_steer(frame, state, review, prompt);
     } else if let Some(review) = state.visible_timeline_review() {
         timeline::draw(frame, review);
     } else if let Some(menu) = state.displayed_directory_copy() {
@@ -343,7 +343,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
         return false;
     }
     if let Some((review, prompt)) = state.displayed_queue_steer() {
-        let page = draw_queue_steer(frame, review, prompt);
+        let page = draw_queue_steer(frame, state, review, prompt);
         if let Overlay::Queue(menu) = &mut state.overlay {
             if let Some(review) = &mut menu.review {
                 review.visible = page.is_some();
@@ -1512,7 +1512,7 @@ fn render_status(
     // the default and stays implicit.
     if let Some(agent) = &state.active_agent {
         left.push(Span::styled(
-            format!("agent: {agent}"),
+            format!("agent: {}", state.agent_labels.name(agent)),
             Style::new()
                 .fg(theme.warning)
                 .bg(theme.surface)
@@ -1520,12 +1520,14 @@ fn render_status(
         ));
         left.push(Span::styled("  ", surface));
     }
-    let effective = state.displayed_model();
+    let same_route = state.displayed_model() == state.model_id;
+    let effective = state.agent_labels.detail(state.displayed_model());
+    let base = state.agent_labels.detail(&state.model_id);
     left.push(Span::styled(
-        if effective == state.model_id {
-            state.model_id.clone()
+        if same_route {
+            base.to_owned()
         } else {
-            format!("{effective}{dot}base {}", state.model_id)
+            format!("{effective}{dot}base {base}")
         },
         Style::new()
             .fg(theme.accent_soft)
@@ -1761,14 +1763,14 @@ fn render_status(
     }
     // Only the private Mini rail can display catalog labels. Keep the
     // effective route, base, meter and the full folder target first.
-    if state.mini_replay.is_some() && hovered.is_none() {
+    if state.mini_replay.is_some() && hovered.is_none() && effective == state.displayed_model() {
         let occupied = left[..=workspace_at].iter().map(Span::width).sum::<usize>();
         let spare = usize::from(left_width).saturating_sub(occupied);
         if let Some(identity) = models::status_identity(state, dot, spare) {
-            left[meter_at - 1].content = if effective == state.model_id {
+            left[meter_at - 1].content = if same_route {
                 format!("{effective}{identity}")
             } else {
-                format!("{effective}{identity}{dot}base {}", state.model_id)
+                format!("{effective}{identity}{dot}base {base}")
             }
             .into();
         }
@@ -3517,6 +3519,17 @@ fn render_tool_card(
             spans.push(cue);
         }
     }
+    if !worker {
+        if let Some(request) = card
+            .requested_patch(state, entry)
+            .filter(|label| !ascii || label.is_ascii())
+        {
+            let cue = Span::styled(format!("{separator}{request}"), theme.muted_style());
+            if spans.iter().map(Span::width).sum::<usize>() + cue.width() <= width {
+                spans.push(cue);
+            }
+        }
+    }
     // A split pane can briefly be narrower than the six-cell gutter.
     // Keep the disclosure marker at its usual column during a resize.
     if width < prefix {
@@ -4332,7 +4345,7 @@ fn footer_with_hint(
         add_key_hint(&mut spans, "Ctrl+C", "cancel", theme);
         return Line::from(spans);
     }
-    if let Some(modal) = &state.pending_question {
+    if let Some(modal) = state.focused_question() {
         if state.reviewing_questions() {
             add_key_hint(&mut spans, "Tab / Shift+Tab", "revise", theme);
             add_key_hint(&mut spans, "PgUp / PgDn", "read", theme);
@@ -6326,7 +6339,7 @@ fn render_modal_overlays(
         background_hint: None,
         goal_hint: None,
         permission: permission
-            .filter(|_| state.pending_secret.is_none() && state.pending_question.is_none()),
+            .filter(|_| state.pending_secret.is_none() && state.focused_question().is_none()),
         help,
     }
 }
@@ -7034,7 +7047,11 @@ fn render_agent_picker(
     };
     let rows = &menu.rows;
     let count = rows.len().max(1);
-    let only_build = state.agents.iter().filter(|row| row.primary).count() <= 1 && area.height >= 8;
+    let only_build = area.height >= 8
+        && !state
+            .agents
+            .iter()
+            .any(|row| row.id != "build" && state.agent_labels.selectable(row));
     let extra_hint = usize::from(only_build);
     let selected_width = rows
         .get(selected)
@@ -7052,7 +7069,10 @@ fn render_agent_picker(
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
     let block = modal_block(
-        format!("agent · current {}", state.active_agent_label()),
+        format!(
+            "agent · current {}",
+            state.agent_labels.name(state.active_agent_label())
+        ),
         theme.accent,
         theme,
     );
@@ -7105,7 +7125,7 @@ fn render_agent_picker(
     let mut new_chat = false;
     for (position, &agent_index) in rows.iter().enumerate().skip(window).take(visible_rows) {
         let agent = state.agents.get(agent_index)?;
-        let [id, description, model, tools] = agent.picker_fields()?;
+        let [id, description, model, tools] = agent.picker_fields(&state.agent_labels)?;
         let is_selected = position == selected;
         let is_current = id == current_id;
         let marker = if is_selected {
@@ -7838,17 +7858,23 @@ fn queue_geometry(area: Rect, matches: usize) -> (Rect, usize, usize) {
 
 fn draw_queue_steer(
     frame: &mut Frame,
+    state: &AppState,
     review: &super::queue::Review,
     prompt: &str,
 ) -> Option<super::find::timeline::Page> {
     let theme = Theme::default();
     let area = frame.area();
     frame.render_widget(Clear, area);
+    let resume = review.plan == super::queue::QueuePlan::Resume;
     let small = |frame: &mut Frame| {
         frame.render_widget(
-            Paragraph::new("Enlarge to review steering · Esc Back")
-                .wrap(ratatui::widgets::Wrap { trim: true })
-                .style(theme.muted_style()),
+            Paragraph::new(if resume {
+                "Enlarge to review queue · Esc Back"
+            } else {
+                "Enlarge to review steering · Esc Back"
+            })
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .style(theme.muted_style()),
             area,
         );
         None
@@ -7873,20 +7899,42 @@ fn draw_queue_steer(
         body.extend(render_text_block(&line, width, theme.muted_style(), &[]));
     }
     body.extend(render_text_block(
-        "Steering may add model costs and move running shell commands to the background. Other prompts stay paused.",
+        if resume {
+            "Send these prompts in order as separate turns after success. Each may add model costs. An interruption pauses the queue."
+        } else {
+            "Steering may add model costs and move running shell commands to the background. Other prompts stay paused."
+        },
         width,Style::new().fg(theme.warning),&[]));
     let size = usize::from(area.height).saturating_sub(body.len() + 5);
     if size == 0 || body.iter().any(|line| line.width() > width) {
         return small(frame);
     }
-    let Some((rows, page)) = timeline::prompt_page(prompt, width, size, &review.page, &theme)
-    else {
+    // Draw from the current, revision-locked queue. Never store a second
+    // copy of the drafts with the confirmation ticket.
+    let mut sequence = zeroize::Zeroizing::new(String::new());
+    let text = if resume {
+        use std::fmt::Write;
+        for (index, item) in state.queued()?.iter().enumerate() {
+            if index > 0 {
+                sequence.push('\n');
+            }
+            write!(sequence, "{}. {item}", index + 1).ok()?;
+        }
+        sequence.as_str()
+    } else {
+        prompt
+    };
+    let Some((rows, page)) = timeline::prompt_page(text, width, size, &review.page, &theme) else {
         return small(frame);
     };
     let end = (page.top + size).min(page.total);
     let range = format!("Rows {}–{} of {}", page.top + 1, end, page.total);
     let hint = if page.complete() {
-        "Ctrl+Y Steer · PgUp/Dn Read · Esc Back"
+        if resume {
+            "Ctrl+Y Resume · PgUp/Dn Read · Esc Back"
+        } else {
+            "Ctrl+Y Steer · PgUp/Dn Read · Esc Back"
+        }
     } else {
         "PgDn to review more · Esc Back"
     };
@@ -7894,7 +7942,11 @@ fn draw_queue_steer(
         return small(frame);
     }
     let block = modal_block(
-        format!("Steer with queued prompt {}?", review.source.index + 1),
+        if resume {
+            "Resume queued prompts?".to_owned()
+        } else {
+            format!("Steer with queued prompt {}?", review.source.index + 1)
+        },
         theme.accent,
         &theme,
     );
@@ -7904,7 +7956,14 @@ fn draw_queue_steer(
     let bottom = body.len() + size;
     body.extend(rows.into_iter().skip(page.top).take(size));
     body.resize(bottom, Line::default());
-    body.push(Line::styled("⇥ Tab · ↵ Line break", theme.muted_style()));
+    body.push(Line::styled(
+        if resume {
+            "One numbered item per turn"
+        } else {
+            "⇥ Tab · ↵ Line break"
+        },
+        theme.muted_style(),
+    ));
     body.push(Line::styled(hint, Style::new().fg(theme.accent)));
     frame.render_widget(Paragraph::new(body), inner);
     Some(page)
@@ -7920,7 +7979,14 @@ fn render_queue(
     let Some(queue) = state.queued() else { return };
     let (rect, rows, preview) = queue_geometry(area, menu.matches.len());
     let block = modal_block(
-        format!("Queued prompts · {} paused", state.waiting_count()),
+        if rect.width >= 48 && state.may_resume_queue() {
+            format!(
+                "Queued prompts · {} paused · Ctrl+R Resume",
+                state.waiting_count()
+            )
+        } else {
+            format!("Queued prompts · {} paused", state.waiting_count())
+        },
         theme.accent,
         theme,
     );
@@ -9132,7 +9198,7 @@ fn render_permission_modal(
     state: &AppState,
     theme: &Theme,
 ) -> Option<PermissionViewport> {
-    if state.pending_question.is_some() || state.pending_secret.is_some() {
+    if state.focused_question().is_some() || state.pending_secret.is_some() {
         return None;
     }
     let jobs = matches!(state.overlay, Overlay::Jobs(_));
@@ -9204,6 +9270,9 @@ fn render_permission_modal(
             allow_always && !requires_one_time_consent(modal.request.action, &modal.request.target),
         )
     };
+    if state.reviewing_child_access() && modal.answered.is_none() && rect.width >= 55 {
+        title.push_str(" · Ctrl+G back");
+    }
     waiting_hint(state, &mut title, usize::from(rect.width.saturating_sub(2)));
     let mut block = chrome.block(title, theme.warning, theme);
     let inner = block.inner(rect);
@@ -10116,6 +10185,14 @@ fn render_question_modal(
         (false, false) => {}
     }
 
+    page.child_permission = None;
+    if let Some(request) = state.offered_child_access() {
+        let hint = " · Ctrl+G permission";
+        if Span::raw(title.as_str()).width() + Span::raw(hint).width() + 2 <= inner_width {
+            title.push_str(hint);
+            page.child_permission = Some(request);
+        }
+    }
     waiting_hint(state, &mut title, inner_width);
     let fits = inner_width >= 22
         && visible_height >= 3

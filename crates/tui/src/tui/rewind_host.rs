@@ -315,9 +315,10 @@ impl Host {
             .runner_for_agent(session, self.active_agent.as_deref());
         self.runner_mcp_generation = self.runtime.mcp.tool_generation();
         self.state.scroll_back = 0;
-        self.state.begin_retained_replay(session, replay, || {
-            super::excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
-        });
+        self.state
+            .begin_retained_replay(session, replay, &self.runtime.repository, || {
+                super::excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
+            });
         self.state.set_model(&self.runtime.model.id);
         self.state.set_active_agent(self.active_agent.clone());
         self.refresh_agent_choices();

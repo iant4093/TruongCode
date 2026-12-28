@@ -299,6 +299,30 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     });
   }
 
+  it('keeps the built-in route reachable while protecting a missing saved name against accidental activation', async () => {
+    const { onAgent } = render({ agents: [], agent: 'private-route', value: 'Draft' });
+    const control = trigger()!;
+    expect(control.getAttribute('aria-label')).toBe('Agent: Unavailable');
+    expect(control.hasAttribute('data-agent')).toBe(false);
+    act(() => { control.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); });
+    await flush();
+    expect(options().map(button => button.dataset.agentOption)).toEqual(['build']);
+    expect(container.innerHTML).not.toContain('private-route');
+    expect(options()[0].getAttribute('aria-checked')).toBe('false');
+    expect(document.activeElement).toBe(options()[0]);
+    for (const flags of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...flags });
+      act(() => { options()[0].dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+      expect(onAgent).not.toHaveBeenCalled();
+    }
+    act(() => {
+      options()[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(onAgent.mock.calls).toEqual([['build']]);
+    expect(menu()).toBeNull();
+  });
+
   it('hides the picker entirely when no custom primary agents are loaded', () => {
     render({ agents: [] });
     expect(trigger()).toBeNull();

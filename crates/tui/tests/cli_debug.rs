@@ -532,6 +532,74 @@ fn agents_project_the_effective_inventory_without_prompts_or_notices() {
 }
 
 #[test]
+fn agent_diagnostics_reject_matching_names_and_unreadable_or_ambiguous_credentials() {
+    let lab = Lab::new();
+    std::fs::create_dir_all(&lab.paths.project_agents_dir).unwrap();
+    let role = |name: &str| {
+        let path = lab.paths.project_agents_dir.join(format!("{name}.md"));
+        std::fs::write(&path, "---\nmode: primary\n---\nprivate-body\n").unwrap();
+        path
+    };
+    let refused = || {
+        for args in [&["agents"][..], &["agents", "--json"]] {
+            let output = lab.invoke(args);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains("Cannot safely display agent labels"));
+            assert!(
+                !error.contains("private-") && !error.contains(&*lab.root.path().to_string_lossy())
+            );
+        }
+    };
+    for name in ["private-api-value", "private-unparseable-credential"] {
+        let entry = role(name);
+        refused();
+        std::fs::remove_file(entry).unwrap();
+    }
+    role("reviewer");
+    let auth = &lab.paths.auth_file;
+    for text in [
+        "api_key = 'private-broken",
+        "invalid: private-broken [",
+        "private-reviewer [",
+        "view [",
+    ] {
+        std::fs::write(auth, text).unwrap();
+        refused();
+        assert_eq!(std::fs::read_to_string(auth).unwrap(), text);
+    }
+    std::fs::write(auth, "x".repeat(1024 * 1024 + 1)).unwrap();
+    refused();
+    std::fs::remove_file(auth).unwrap();
+    std::fs::create_dir(auth).unwrap();
+    refused();
+    std::fs::remove_dir(auth).unwrap();
+    let other = lab.root.path().join("private-other");
+    std::fs::write(&other, "").unwrap();
+    std::fs::hard_link(&other, auth).unwrap();
+    refused();
+    std::fs::remove_file(auth).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&other, auth).unwrap();
+        refused();
+        std::fs::remove_file(auth).unwrap();
+    }
+    let secrets = lab.paths.secrets_file();
+    std::fs::write(&secrets, "private-broken [").unwrap();
+    refused();
+    assert_eq!(
+        std::fs::read_to_string(&secrets).unwrap(),
+        "private-broken ["
+    );
+    std::fs::remove_file(&secrets).unwrap();
+    assert!(lab.run(&["agents"]).contains("reviewer"));
+    assert!(!database_path(&lab.paths).exists());
+    assert!(!lab.root.path().join("state").exists());
+}
+
+#[test]
 fn parse_failures_identify_only_the_layer_without_echoing_private_input() {
     let lab = Lab::new();
     std::fs::write(

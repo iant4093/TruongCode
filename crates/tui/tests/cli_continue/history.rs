@@ -5,6 +5,247 @@ const RECOVERY: &str =
     "Cannot open local session history. Check the database and its SQLite files.";
 const DECODE: &str = "Cannot read local chat history. Check the database and its SQLite files.";
 
+#[tokio::test]
+async fn resumed_private_names_and_skipped_service_failures_never_reach_the_terminal() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let service = "cli-hidden-service";
+    let paths = opencode_integrations::config::ConfigPaths::from_roots(
+        env.config_home.clone(),
+        env.data_home.clone(),
+        env.workspace.clone(),
+    );
+    paths
+        .auth_store()
+        .save_api_key("inactive", service)
+        .unwrap();
+    std::fs::write(&paths.global_config, format!(
+        "[mcp.servers.{service}]\ntransport='stdio'\ncommand='truongcode-does-not-exist-private-path'\n"
+    )).unwrap();
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "labels",
+        &[
+            text_turn("reply"),
+            text_turn("reply"),
+            text_turn("reply"),
+            text_turn("reply"),
+        ],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    for (format, recorded) in [
+        ("json", "PRIVATE_LINE\nMISSING\u{2028}NEXT"),
+        ("text", "PRIVATE_LABEL\u{202e}SUFFIX"),
+        ("opencode", TEST_API_KEY),
+        ("default", "https://example.invalid/PRIVATE_ROUTE"),
+    ] {
+        let source = db
+            .create_session(
+                &NewSession::new(normalize_path(&env.workspace), recorded).with_title("Safe title"),
+            )
+            .unwrap();
+        db.set_session_agent(source.id, Some(TEST_API_KEY)).unwrap();
+        db.append_message(&Message::text(source.id, Role::User, "before", 1))
+            .unwrap();
+        db.append_message(&Message::text(source.id, Role::Assistant, "prior", 2))
+            .unwrap();
+        let id = source.id.to_string();
+        let out = env
+            .run_cli(
+                &["run", "-s", &id, "--format", format, "again"],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 0, "resume with a private fallback");
+        let stderr = stderr_of(&out);
+        let stdout = stdout_of(&out);
+        for private in [
+            TEST_API_KEY,
+            service,
+            "PRIVATE_",
+            "truongcode-does-not-exist-private-path",
+            "\u{2028}",
+            "\u{202e}",
+        ] {
+            assert!(!stderr.contains(private) && !stdout.contains(private));
+        }
+        assert!(stderr.contains("was recorded with model `[hidden]`"));
+        assert!(stderr.contains("was using agent `[hidden]`"));
+        assert!(stderr.contains("MCP server `[hidden]` was skipped"));
+        assert!(stderr.contains(&format!(
+            "Continuing session {id} (build, {TEST_MODEL}, agent build)"
+        )));
+        if format == "json" {
+            assert_eq!(first_session_id(&parse_events(&stdout)), source.id);
+        } else if format == "opencode" {
+            let rows: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert!(rows.iter().all(|row| row["sessionID"] == id));
+            assert!(rows
+                .iter()
+                .any(|row| row["type"] == "text" && row["part"]["text"] == "reply"));
+        } else {
+            assert!(stdout.contains("reply"));
+        }
+        assert!(db.get_session_agent(source.id).unwrap().is_none());
+        let after = session_record(&env, source.id);
+        assert_eq!(after.model_id, TEST_MODEL);
+        assert_eq!(after.title, source.title);
+        assert_eq!(db.load_messages(source.id).unwrap().len(), 4);
+    }
+    assert_eq!(db.list_sessions().unwrap().len(), 4);
+    assert_eq!(server.request_count(), 4);
+    for request in server.recorded_requests() {
+        let body = request.json();
+        assert_eq!(body["model"], TEST_MODEL);
+        assert_eq!(body["messages"][0]["content"][0]["text"], "before");
+        assert_eq!(body["messages"][2]["content"][0]["text"], "again");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn protected_aliases_stay_private_in_continuation_and_override_notices_without_rerouting() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "agent", "done")).await;
+    env.write_models(server.base_url());
+    let private_model = format!("model-{TEST_API_KEY}");
+    let private_agent = format!("coach-{TEST_API_KEY}");
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    std::fs::write(&env.models_path,format!("{catalog}\n[[models]]\nid='{private_model}'\nprovider='anthropic'\ncontext_window=100000\nmax_output=8192\n")).unwrap();
+    env.write_project_agent(&private_agent, &format!("---\nmode: primary\nmodel: {CHEAP_MODEL}\ntools: read\n---\nCOACH_PRIVATE_INSTRUCTIONS"));
+    let db = env.repository();
+    let source = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), &private_model).with_title("Existing"),
+        )
+        .unwrap();
+    db.set_session_agent(source.id, Some(&private_agent))
+        .unwrap();
+    let out = env
+        .run_cli(
+            &["run", "-c", "--model", &private_model, "again"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "private live labels");
+    let stderr = stderr_of(&out);
+    assert!(!stderr.contains(TEST_API_KEY) && !stdout_of(&out).contains(TEST_API_KEY));
+    assert!(stderr.contains(&format!("agent `[hidden]` defines model `{CHEAP_MODEL}`, which takes precedence over --model `[hidden]`")));
+    assert!(stderr.contains("(build, [hidden], agent [hidden])"));
+    assert_eq!(
+        db.get_session_agent(source.id).unwrap().as_ref(),
+        Some(&private_agent)
+    );
+    assert_eq!(session_record(&env, source.id).model_id, private_model);
+    assert_eq!(server.request_count(), 1);
+    let body = server.recorded_requests()[0].json();
+    assert_eq!(body["model"], CHEAP_MODEL);
+    assert!(system_text(&body).contains("COACH_PRIVATE_INSTRUCTIONS"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_agent_suggestions_hide_credentials_without_changing_exact_selection() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "agent", "done")).await;
+    env.write_models(server.base_url());
+    let paths = opencode_integrations::config::ConfigPaths::from_roots(
+        env.config_home.clone(),
+        env.data_home.clone(),
+        env.workspace.clone(),
+    );
+    let inactive = "inactive-sample-608";
+    paths
+        .auth_store()
+        .save_api_key("inactive", inactive)
+        .unwrap();
+    let active = format!("coach-{TEST_API_KEY}");
+    let worker = format!("helper-{TEST_API_KEY}");
+    env.write_project_agent(&active, "---\nmode: primary\n---\nEXACT_PRIVATE_COACH");
+    env.write_global_agent(
+        &format!("old-{inactive}"),
+        "---\nmode: primary\n---\nOLD_BODY",
+    );
+    env.write_project_agent(&worker, "---\nmode: subagent\n---\nWORKER_ONLY");
+    env.write_project_agent("guide", "---\nmode: primary\n---\nGUIDE_ONLY");
+    for (name, format, reason) in [
+        ("missing", "default", "unknown agent `missing`"),
+        (inactive, "json", "unknown agent `[hidden]`"),
+        (&worker, "text", "agent `[hidden]` is a subagent"),
+        (
+            "line\u{2028}PRIVATE_LINE",
+            "text",
+            "unknown agent `[hidden]`",
+        ),
+        (&worker, "opencode", "requested primary agent"),
+    ] {
+        let out = env
+            .run_cli(
+                &["run", "--format", format, "--agent", name, "hello"],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 1, "private agent selection");
+        for private in [
+            TEST_API_KEY,
+            inactive,
+            "PRIVATE_LINE",
+            "EXACT_PRIVATE_COACH",
+            "WORKER_ONLY",
+        ] {
+            assert!(!stdout_of(&out).contains(private));
+            assert!(!stderr_of(&out).contains(private));
+        }
+        if format == "opencode" {
+            assert!(out.stderr.is_empty());
+            let event: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(event["type"], "error");
+            assert_eq!(event["sessionID"], "");
+            assert!(event["error"]["message"].as_str().unwrap().contains(reason));
+        } else {
+            assert!(out.stdout.is_empty());
+            let stderr = stderr_of(&out);
+            assert!(stderr.contains(reason), "{stderr}");
+            assert!(
+                stderr.contains("(available primary agents: build, guide)"),
+                "{stderr}"
+            );
+        }
+        assert!(!env.db_path().exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+        assert_eq!(server.request_count(), 0);
+    }
+    let out = env
+        .run_cli(
+            &["run", "--agent", &active, "hello"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "matching private primary");
+    assert!(!stdout_of(&out).contains(TEST_API_KEY));
+    assert!(!stderr_of(&out).contains(TEST_API_KEY));
+    assert_eq!(server.request_count(), 1);
+    let body = server.recorded_requests()[0].json();
+    assert!(system_text(&body).contains("EXACT_PRIVATE_COACH"));
+    assert!(!system_text(&body).contains("GUIDE_ONLY"));
+    let db = env.repository();
+    let sessions = db.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(db.get_session_agent(sessions[0].id).unwrap(), Some(active));
+    server.shutdown().await;
+}
+
 async fn fixture() -> (TestEnv, MockCassetteServer, SqliteRepository, String) {
     let env = TestEnv::new();
     env.write_project_config("ask");

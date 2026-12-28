@@ -43,7 +43,8 @@ use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::cli::{
     AuthArgs, AuthCommand, AuthListArgs, Cli, CliMode, Command as CliCommand, McpArgs, McpAuthArgs,
-    McpCommand, McpListArgs, McpLogoutArgs, ModelsArgs, RunArgs, RunFormat, SessionsArgs, UndoArgs,
+    McpCommand, McpListArgs, McpLogoutArgs, ModelsArgs, OnDenial, RunArgs, RunFormat, SessionsArgs,
+    UndoArgs,
 };
 use opencode_tui::model_prompt::{optimize_system_prompt, META_ADDENDUM, MUSE_EMBER_ADDENDUM};
 use opencode_tui::runtime::{
@@ -548,6 +549,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             worktree: None,
             stdin: false,
             context_files: Vec::new(),
+            binary_files: false,
             references: Vec::new(),
             continue_session: false,
             fork: false,
@@ -560,6 +562,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             max_steps: None,
             wait_for_jobs: None,
             yes: true,
+            on_denial: OnDenial::Fail,
             format: None,
             thinking: false,
             fast: false,
@@ -580,6 +583,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             worktree: None,
             stdin: false,
             context_files: Vec::new(),
+            binary_files: false,
             references:Vec::new(),
             continue_session: false,
             fork: false,
@@ -592,6 +596,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             max_steps: None,
             wait_for_jobs: None,
             yes: false,
+            on_denial: OnDenial::Fail,
             format: None,
             thinking: false,
             fast: false,
@@ -621,6 +626,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             worktree: None,
             stdin: false,
             context_files: Vec::new(),
+            binary_files: false,
             references: Vec::new(),
             continue_session: true,
             fork: false,
@@ -633,6 +639,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             max_steps: None,
             wait_for_jobs: None,
             yes: false,
+            on_denial: OnDenial::Fail,
             format: None,
             thinking: false,
             fast: false,
@@ -652,6 +659,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             worktree: None,
             stdin: false,
             context_files: Vec::new(),
+            binary_files: false,
             references: Vec::new(),
             continue_session: true,
             fork: false,
@@ -664,6 +672,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             max_steps: None,
             wait_for_jobs: None,
             yes: false,
+            on_denial: OnDenial::Fail,
             format: None,
             thinking: false,
             fast: false,
@@ -693,6 +702,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             worktree: None,
             stdin: false,
             context_files: Vec::new(),
+            binary_files: false,
             references: Vec::new(),
             continue_session: false,
             fork: false,
@@ -705,6 +715,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             max_steps: None,
             wait_for_jobs: None,
             yes: false,
+            on_denial: OnDenial::Fail,
             format: None,
             thinking: false,
             fast: false,
@@ -5163,6 +5174,27 @@ async fn run_json_headless_never_registers_the_request_secret_tool() {
     assert!(!second.contains("User declined to provide the secret"));
     assert_eq!(server.remaining_turns(), 0);
     server.shutdown().await;
+}
+
+#[test]
+fn run_denial_policy_never_enables_approval() {
+    for (name, expected) in [("fail", OnDenial::Fail), ("continue", OnDenial::Continue)] {
+        let cli =
+            Cli::try_parse_from(["opencode-rs", "run", "--on-denial", name, "hello"]).unwrap();
+        let Some(CliCommand::Run(args)) = cli.command else {
+            panic!("expected run")
+        };
+        assert_eq!(args.on_denial, expected);
+        assert!(!args.yes);
+    }
+    let invalid =
+        Cli::try_parse_from(["opencode-rs", "run", "--on-denial", "allow", "hello"]).unwrap_err();
+    assert_eq!(invalid.kind(), ErrorKind::InvalidValue);
+    let help = Cli::try_parse_from(["opencode-rs", "run", "--help"])
+        .unwrap_err()
+        .to_string();
+    assert!(help.contains("--on-denial"));
+    assert!(help.contains("The action stays blocked."));
 }
 
 #[test]

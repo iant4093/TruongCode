@@ -14,12 +14,12 @@ import { PromptFolds } from '../lib/promptFold';
 import * as workers from '../lib/workerTranscript';
 import { setFieldValue } from '../lib/fieldEdit';
 import { buildInboxModel } from '../lib/inbox';
-import { defaultPreferences, savePreferences } from '../lib/preferences';
+import { defaultPreferences, loadPreferences, savePreferences } from '../lib/preferences';
 import { saveWorkspaceDrafts } from '../lib/workspaceDrafts';
 import { CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
 const host = vi.hoisted(() => ({
-  invoke: vi.fn(), sidebar: vi.fn(), indicator: vi.fn(),
+  invoke: vi.fn(), sidebar: vi.fn(), indicator: vi.fn(), turn: vi.fn(),
   receive: null as ((event: { payload: AgentEvent }) => void) | null,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: host.invoke }));
@@ -56,6 +56,18 @@ vi.mock('../components/TodoIndicator', async (original) => {
       host.indicator();
       return react.createElement(actual.TodoIndicator, props);
     },
+  };
+});
+
+vi.mock('../components/TurnCard', async (original) => {
+  const actual = await original<typeof import('../components/TurnCard')>();
+  const react = await import('react');
+  return {
+    ...actual,
+    TurnCard: react.memo((props: ComponentProps<typeof actual.TurnCard>) => {
+      host.turn(props);
+      return react.createElement(actual.TurnCard, props);
+    }),
   };
 });
 
@@ -103,11 +115,12 @@ afterEach(() => {
   expect(host.invoke.mock.calls.filter(([name]) => ['send_prompt', 'new_session', 'cancel_turn'].includes(name))).toEqual([]);
 });
 
-async function mount(layout: 'side' | 'inbox' = 'side', newChat = false, changes: Partial<WorkspaceSnapshot> = {}) {
+async function mount(layout: 'side' | 'inbox' = 'side', newChat = false, changes: Partial<WorkspaceSnapshot> = {},
+  openTabs: { id: string; sessionId: string }[] = []) {
   const primary = session({ title: 'Visible chat' });
   const other = session({ id: SESSION_ID_2, title: 'Background chat' });
   const third = session({ id: CHILD_SESSION_ID, title: 'Third chat', parent_id: null });
-  savePreferences({ ...defaultPreferences(), interfaceLayout: layout });
+  savePreferences({ ...defaultPreferences(), interfaceLayout: layout, openTabs, activeTabId: openTabs[0]?.id ?? null });
   host.invoke.mockReset().mockImplementation(async (name) => {
     switch (name) {
       case 'bootstrap': return snapshot({
@@ -130,6 +143,143 @@ async function mount(layout: 'side' | 'inbox' = 'side', newChat = false, changes
   host.sidebar.mockClear();
   vi.mocked(buildInboxModel).mockClear();
 }
+
+it('renders a successful sidebar selection once per card with the confirmed active tab', async () => {
+  await mount('side', false, { busy: false, running_session_id: null, running_session_ids: [] });
+  await edit('Keep my changes');
+  field().setSelectionRange(2, 8, 'backward');
+  const primary = session({ title: 'Visible chat' });
+  const other = session({ id: SESSION_ID_2, title: 'Background chat' });
+  const invoke = host.invoke.getMockImplementation()!;
+  const history = Array.from({ length: 7 }, (_, i) => userMessage('request-' + i, 'Restored ' + i, NOW + i, other.id));
+  host.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'load_session') {
+      const target = args.sessionId === primary.id ? primary : other;
+      return snapshot({ session: target, sessions: [primary, other],
+        messages: target === primary ? [userMessage(MESSAGE_ID, 'Original text')] : history });
+    }
+    return invoke(cmd, args);
+  });
+  const select = async (id: string) => {
+    host.turn.mockClear();
+    await act(async () => one('.session-row[data-session-id="' + id + '"]').click());
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    const prefs = loadPreferences();
+    expect(prefs.openTabs.find(tab => tab.id === prefs.activeTabId)?.sessionId).toBe(id);
+    return host.turn.mock.calls.map(([props]) => props.turn.request.id);
+  };
+  expect(await select(other.id)).toEqual(history.map(row => row.id));
+  expect(await select(primary.id)).toEqual([MESSAGE_ID]);
+  expect(field().value).toBe('Keep my changes');
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([2, 8, 'backward']);
+  expect(await select(other.id)).toEqual(history.map(row => row.id));
+  expect(loadPreferences().openTabs).toHaveLength(2);
+  expect(host.invoke.mock.calls.filter(([name]) => name === 'load_session')).toHaveLength(3);
+});
+
+it.each(['click', 'sidebar', 'failed', 'superseded'])('keeps outgoing actions inert without repainting pending tabs (%s)', async scenario => {
+  const sessions = [SESSION_ID, SESSION_ID_2, CHILD_SESSION_ID].map((id, i) => session({ id, title: 'Chat ' + i }));
+  const tabs = sessions.map(({ id }, i) => ({ id: 'tab-' + i, sessionId: id }));
+  await mount('side', false, { sessions, busy: false, running_session_id: null, running_session_ids: [] }, tabs);
+  const invoke = host.invoke.getMockImplementation()!;
+  const pending: { id: string; finish: (fail: boolean) => void }[] = [];
+  host.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd !== 'load_session') return invoke(cmd, args);
+    const target = sessions.find(row => row.id === args.sessionId)!;
+    return new Promise((resolve, reject) => pending.push({ id: target.id, finish(fail) {
+      if (fail) reject(Error('Cannot load chat'));
+      // Identical message IDs across chats must not reauthorize an old action.
+      else resolve(snapshot({ session: target, sessions, messages: [
+        userMessage(MESSAGE_ID, target.title!, NOW, target.id),
+      ] }));
+    } }));
+  });
+  const outgoing = host.turn.mock.lastCall![0];
+  const anchor = one('.workbench-scroll');
+  const actions = () => host.invoke.mock.calls.filter(([name]) =>
+    ['fork_session_from_message', 'prepare_session_rewind', 'read_workspace_file', 'open_session_anywhere'].includes(name));
+  const attempt = async () => {
+    await act(async () => {
+      outgoing.onForkHere(MESSAGE_ID);
+      outgoing.onUndoHere(MESSAGE_ID);
+      outgoing.onRewindHere(MESSAGE_ID);
+      outgoing.navigation.open({ kind: 'file', path: 'example.txt' }, anchor);
+      outgoing.onOpenSessionLink(CHILD_SESSION_ID);
+    });
+    expect(actions()).toEqual([]);
+  };
+  const next = () => act(async () => {
+    field().focus();
+    field().dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', ctrlKey: true, bubbles: true, cancelable: true }));
+  });
+  host.turn.mockClear();
+  if (scenario === 'superseded') {
+    await next();
+    await next();
+  } else if (scenario === 'sidebar') {
+    // No optimistic preference change. The pending guard itself must hold.
+    await act(async () => one('.session-row[data-session-id="' + SESSION_ID_2 + '"]').click());
+  } else await act(async () => one('[role="tab"][data-tab-id="tab-1"]').click());
+  expect(pending.map(p => p.id)).toEqual([SESSION_ID_2]);
+  expect(host.turn).not.toHaveBeenCalled();
+  await attempt();
+  await act(async () => pending.shift()!.finish(scenario === 'failed'));
+  if (scenario === 'failed') {
+    expect(loadPreferences().activeTabId).toBe('tab-0');
+    expect(one('.turns').textContent).toContain('Original text');
+    await act(async () => outgoing.onForkHere(MESSAGE_ID));
+    expect(actions()).toEqual([['fork_session_from_message', { sessionId: SESSION_ID, messageId: MESSAGE_ID }]]);
+    return;
+  }
+  if (scenario === 'superseded') {
+    expect(pending.map(p => p.id)).toEqual([CHILD_SESSION_ID]);
+    await attempt();
+    await act(async () => pending.shift()!.finish(false));
+  } else expect(host.turn).toHaveBeenCalledTimes(1);
+  expect(loadPreferences().activeTabId).toBe(scenario === 'superseded' ? 'tab-2' : 'tab-1');
+  await attempt();
+});
+
+it('touches active-tab recency without invalidating card presentation or opening another chat', async () => {
+  await mount('side', false, { busy: false, running_session_id: null, running_session_ids: [] });
+  const tab = one('[role="tab"][aria-selected="true"]');
+  const prior = loadPreferences();
+  const card = one('.turn');
+  host.turn.mockClear();
+  await act(async () => tab.click());
+  expect(host.turn).not.toHaveBeenCalled();
+  expect(one('.turn')).toBe(card);
+  const current = loadPreferences();
+  expect(current.activeTabId).toBe(prior.activeTabId);
+  expect(current.openTabs[0].lastUsedAt).toBeGreaterThan(prior.openTabs[0].lastUsedAt!);
+  expect(host.invoke.mock.calls.some(([name]) => name === 'load_session')).toBe(false);
+});
+
+it('does not open a tab for a failed sidebar load or overwrite a newer tab list', async () => {
+  await mount('side', false, { busy: false, running_session_id: null, running_session_ids: [] });
+  await edit('Unsaved');
+  const before = loadPreferences();
+  const invoke = host.invoke.getMockImplementation()!;
+  const row = () => one('.session-row[data-session-id="' + SESSION_ID_2 + '"]');
+  let fail = true;
+  host.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd !== 'load_session') return invoke(cmd, args);
+    if (fail) throw Error('Cannot load chat');
+    const target = session({ id: SESSION_ID_2 });
+    savePreferences({ ...before, openTabs: [...before.openTabs, { id: 'kept', sessionId: CHILD_SESSION_ID }] });
+    return snapshot({ session: target, messages: [userMessage('id', 'Loaded chat', NOW, target.id)] });
+  });
+  await act(async () => row().click());
+  expect(field().value).toBe('Unsaved');
+  expect(one('.turns').textContent).toContain('Original text');
+  expect(loadPreferences().openTabs).toEqual(before.openTabs);
+  expect(loadPreferences().activeTabId).toBe(before.activeTabId);
+  fail = false;
+  await act(async () => row().click());
+  expect(one('.turns').textContent).toContain('Loaded chat');
+  expect(loadPreferences().openTabs.map(tab => tab.id)).toEqual([before.activeTabId, 'kept']);
+  expect(container.textContent?.match(/Preferences changed in another window/g)).toHaveLength(1);
+});
 
 it('keeps the working plan control stable through streaming tokens and draft edits', async () => {
   await mount();

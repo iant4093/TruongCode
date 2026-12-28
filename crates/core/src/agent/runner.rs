@@ -1958,6 +1958,7 @@ impl AgentRunner {
         // `prompt = None` is the T90 background-resume turn: no user prompt is
         // persisted (the only user-role messages it may add are the synthetic
         // shell completion notices claimed at the first step boundary).
+        let mut submitted = None;
         if let Some(prompt) = prompt {
             let mut parts = Vec::with_capacity(1 + attachments.len());
             // A text-only prompt keeps its single `Text` part exactly as before
@@ -1991,8 +1992,23 @@ impl AgentRunner {
                 return Err(self.abort_turn(0, error));
             }
             self.observe_saved(&user_message);
+            submitted = Some(user_message.id);
             history.push(user_message);
         }
+
+        // Only a final provider refusal of this precise prompt can mark it.
+        // A retry, background wake, steer or subsequent tool step must never
+        // attach a failure to an older question.
+        let rejected = |history: &[Message], error: &crate::ProviderError| {
+            if let (Some(request), Some(kind)) = (
+                history
+                    .last()
+                    .filter(|m| Some(m.id) == submitted && m.role == Role::User),
+                super::PromptFailure::from_provider(error),
+            ) {
+                config.store.record_prompt_failure(request, kind);
+            }
+        };
 
         // First user prompt of the session, used for the title fallback.
         let first_user_prompt = first_user_prompt(&history);
@@ -2378,6 +2394,7 @@ impl AgentRunner {
                             compaction_failed = true;
                         }
                         if steps >= max_steps {
+                            rejected(&history, &error);
                             return Err(self.abort_turn(steps, AgentError::Provider(error)));
                         }
                         rejected_replay.extend(
@@ -2446,6 +2463,7 @@ impl AgentRunner {
                             CompactionAttempt::NothingToCompact => {}
                         }
                     }
+                    rejected(&history, &error);
                     self.emit(AgentEvent::Error {
                         session_id: Some(session_id),
                         message: error.to_string(),
@@ -2567,6 +2585,9 @@ impl AgentRunner {
                         Interruption::ProviderFailure(&synthetic),
                         billed,
                     );
+                    if matches!(&saved, Ok(None)) {
+                        rejected(&history, &error);
+                    }
                     self.emit(AgentEvent::TurnFinished {
                         session_id,
                         steps,

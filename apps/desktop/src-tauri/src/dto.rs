@@ -273,6 +273,9 @@ pub struct MessageDto {
     // payload. An empty array explicitly withholds all earlier live diffs.
     #[serde(skip)]
     tool_changes: Option<Vec<ToolChangeDto>>,
+    // A closed, local display hint. Never trust one from a transferred row.
+    #[serde(skip)]
+    prompt_failure: Option<opencode_core::agent::PromptFailure>,
 }
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -299,6 +302,7 @@ impl From<&Message> for MessageDto {
             parts: message.public_parts().cloned().collect(),
             created_at: message.created_at,
             tool_changes: None,
+            prompt_failure: None,
             previews: None,
         }
     }
@@ -349,6 +353,12 @@ impl RecordingPreview {
 }
 
 impl MessageDto {
+    pub(crate) fn display_failure(&mut self, failure: opencode_core::agent::PromptFailure) {
+        if self.role == Role::User {
+            self.prompt_failure = Some(failure);
+        }
+    }
+
     pub(crate) fn display_changes(
         &mut self,
         changes: Vec<opencode_storage::repository::SavedToolChange>,
@@ -412,6 +422,7 @@ impl MessageDto {
             parts: message.parts,
             created_at: message.created_at,
             tool_changes: None,
+            prompt_failure: None,
             previews: (!previews.is_empty()).then_some(previews),
         }
     }
@@ -439,8 +450,22 @@ impl Serialize for MessageDto {
                 parts.end()
             }
         }
-        let mut row = serializer
-            .serialize_struct("MessageDto", 5 + usize::from(self.tool_changes.is_some()))?;
+        let mut row = serializer.serialize_struct(
+            "MessageDto",
+            5 + usize::from(self.tool_changes.is_some())
+                + usize::from(self.prompt_failure.is_some()),
+        )?;
+        if let Some(failure) = self.prompt_failure {
+            use opencode_core::agent::PromptFailure;
+            let category = match failure {
+                PromptFailure::AccessDenied => "access_denied",
+                PromptFailure::RateLimited => "rate_limited",
+                PromptFailure::Rejected => "rejected",
+                PromptFailure::Connection => "connection",
+                PromptFailure::Failed => "failed",
+            };
+            row.serialize_field("prompt_failure", category)?;
+        }
         if let Some(changes) = &self.tool_changes {
             row.serialize_field("tool_changes", changes)?;
         }
@@ -457,10 +482,11 @@ fn serialize_transfer<S: serde::Serializer>(
     messages: &[MessageDto],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    if messages
-        .iter()
-        .any(|message| message.previews.is_some() || message.tool_changes.is_some())
-    {
+    if messages.iter().any(|message| {
+        message.previews.is_some()
+            || message.tool_changes.is_some()
+            || message.prompt_failure.is_some()
+    }) {
         return Err(serde::ser::Error::custom(
             "A display preview cannot be exported as a session.",
         ));
@@ -1108,7 +1134,7 @@ pub fn default_auto_resume() -> bool {
 pub struct CustomAgentSettingDto {
     /// Agent name (filename stem): `[a-z0-9][a-z0-9_-]{0,31}`.
     pub name: String,
-    /// One-line description (frontmatter `description` or first body line).
+    /// A safe, explicitly supplied description or a generic label. Never prompt text.
     pub description: String,
     /// `global` or `project`.
     pub scope: String,

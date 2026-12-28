@@ -2423,6 +2423,56 @@ fn background_shell_tool_results_render_as_tool_cards_in_the_transcript() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn private_agent_labels_leave_explicit_selection_and_unsent_drafts_intact() {
+    let now = Instant::now();
+    let mut state = agent_dashboard_state();
+    let private = "sk-private-agent";
+    state.agents.push(agent_row(
+        private,
+        "Confidential",
+        "sk-private-model",
+        "read",
+        true,
+    ));
+    state.agents.push(agent_row(
+        "task-guide",
+        "General helper",
+        "test-model",
+        "read",
+        true,
+    ));
+    assert_eq!(state.primary_agent_indices(), vec![0, 1, 4]);
+    type_text(&mut state, "/agent nope", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert_eq!(state.composer.text(), "/agent nope");
+    let text = buffer_text(&render_at(&state, 138, 26));
+    assert!(text.contains("available primary agents: build, coach, task-guide"));
+    assert!(!text.contains(private));
+    state.composer.clear();
+    assert_eq!(
+        state.switch_agent(private),
+        vec![Effect::SetAgent(Some(private.to_owned()))]
+    );
+    assert_eq!(state.active_agent_label(), private);
+    assert!(state.switch_agent(private).is_empty());
+    let text = buffer_text(&render_at(&state, 138, 26));
+    assert_contains(
+        &text,
+        &["Already using agent `(hidden)`", "agent: (hidden)"],
+        "protected active identity",
+    );
+    assert!(!text.contains("sk-private"));
+    state.open_agents();
+    let menu = buffer_text(&render_at(&state, 138, 26));
+    assert_contains(
+        &menu,
+        &["agent · current (hidden)", "coach", "task-guide"],
+        "protected picker",
+    );
+    assert!(!menu.contains("sk-private") && !menu.contains("Confidential"));
+}
+
+#[test]
 fn agent_picker_typed_selection_status_rail_and_errors() {
     let now = Instant::now();
     let mut state = agent_dashboard_state();

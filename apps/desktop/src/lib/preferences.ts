@@ -124,6 +124,8 @@ export interface UiPreferences extends TimelineDetail {
   autoAcceptPermissions: boolean;
   /** T55: what Enter does while a turn runs — steer the running turn (default) or queue a follow-up. */
   followUpBehavior: FollowUpBehavior;
+  /** Empty Enter can open a review. It never submits an item itself. */
+  reviewQueuedOnEnter: boolean;
   /** T69: key that submits the agent question dock — Enter (default) or Mod+Enter. */
   questionSubmitKey: QuestionSubmitKey;
   /** Local reading options for the transcript and its composer. */
@@ -231,6 +233,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   spellcheck: true,
   autoAcceptPermissions: false,
   followUpBehavior: 'steer',
+  reviewQueuedOnEnter: false,
   questionSubmitKey: 'enter',
   ...COMPACT,
   timelineWidth: 'comfortable',
@@ -481,6 +484,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     followUpBehavior: followUpOk
       ? (raw.followUpBehavior as FollowUpBehavior)
       : DEFAULT_PREFERENCES.followUpBehavior,
+    reviewQueuedOnEnter: raw.reviewQueuedOnEnter === true,
     // T69: missing/corrupt values fall back to the OpenCode default (Enter).
     questionSubmitKey: submitKeyOk
       ? (raw.questionSubmitKey as QuestionSubmitKey)

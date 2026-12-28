@@ -139,7 +139,10 @@ impl AppState {
             }
             return;
         }
-        if text.is_empty() || self.pending_secret.is_some() && self.pending_question.is_some() {
+        if text.is_empty()
+            || self.reviewing_child_access()
+            || self.pending_secret.is_some() && self.pending_question.is_some()
+        {
             return;
         }
         if let Some(secret) = self.pending_secret.as_mut() {

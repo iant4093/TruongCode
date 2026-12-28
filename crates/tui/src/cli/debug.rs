@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use opencode_core::agent::AutoCompaction;
 use opencode_core::permission::{
-    engine::validate_permission_glob, PermissionEffect, PermissionScope,
+    engine::validate_permission_glob, PermissionEffect, PermissionRule, PermissionScope,
 };
 use opencode_integrations::config::{
-    load_config, ConfigError, ConfigLoader, ConfigPaths, LoadedConfig, SystemPromptSource, APP_DIR,
+    load_config, load_config_documents, ConfigError, ConfigLoader, ConfigPaths, LoadedConfig,
+    SystemPromptSource, APP_DIR,
 };
 use serde_json::{json, Value};
 
@@ -21,6 +22,16 @@ use super::{display, inventory, print_json_listing, print_listing, runtime, CliE
 const PATH_NAMES: [&str; 10] = [
     "home", "data", "config", "cache", "state", "tmp", "bin", "log", "repos", "db",
 ];
+
+/// Public fields and row layout for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum DebugFormat {
+    /// A native summary of effective settings or agent identities.
+    Summary,
+    /// An ordered array of redacted configuration documents or public agent details.
+    #[value(name = "opencode")]
+    OpenCode,
+}
 
 /// Offline diagnostics that do not start a provider, agent, or integration.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -35,8 +46,13 @@ pub enum DebugCommand {
         json: bool,
     },
     /// List agent identities, scopes and how --agent plan resolves.
-    /// Prompts, descriptions and model IDs are omitted.
+    /// Default output omits descriptions and model IDs. Use --format opencode
+    /// to include the public descriptions, model overrides and tool summaries
+    /// shown by agents list. Prompts and private settings are always omitted.
     Agents {
+        /// Select the summary or an array of agent records ordered by ID.
+        #[arg(long, value_enum, default_value = "summary")]
+        format: DebugFormat,
         /// Print compact JSON instead of pretty-printed JSON.
         #[arg(long)]
         json: bool,
@@ -48,6 +64,15 @@ pub enum DebugCommand {
     /// positive whole number of milliseconds. Stream activity resets the idle
     /// timer. These settings do not limit the total length of a response.
     Config {
+        /// Use opencode for a redacted array of project, global and default settings.
+        /// File names are relative to each scope. Only present documents are included.
+        #[arg(
+            long,
+            value_enum,
+            default_value = "summary",
+            conflicts_with = "permissions"
+        )]
+        format: DebugFormat,
         /// Show only configured permission rules in evaluation order. Resource filters stay hidden.
         /// Excludes saved approvals and agent policies. Target-specific restrictions still apply.
         #[arg(long)]
@@ -66,14 +91,28 @@ pub(super) async fn command(args: DebugCommand) -> Result<i32, CliError> {
     })?;
     let (report, compact) = match args {
         DebugCommand::Paths { name, json } => return show_paths(&paths, name.as_deref(), json),
-        DebugCommand::Agents { json } => (agent_report(&paths)?, json),
+        DebugCommand::Agents {
+            format: DebugFormat::Summary,
+            json,
+        } => (agent_report(&paths)?, json),
+        DebugCommand::Agents {
+            format: DebugFormat::OpenCode,
+            json,
+        } => return agent_array(&paths, json),
+        DebugCommand::Config {
+            format: DebugFormat::OpenCode,
+            json,
+            ..
+        } => (document_report(&paths)?, json),
         DebugCommand::Config {
             permissions: true,
             json,
+            ..
         } => (permission_report(&paths)?, json),
         DebugCommand::Config {
             permissions: false,
             json,
+            ..
         } => {
             let loaded = ConfigLoader::new(paths.clone())
                 .load()
@@ -81,10 +120,14 @@ pub(super) async fn command(args: DebugCommand) -> Result<i32, CliError> {
             (config_report(&loaded), json)
         }
     };
+    print_report(&report, compact)
+}
+
+fn print_report(report: &impl serde::Serialize, compact: bool) -> Result<i32, CliError> {
     if compact {
-        print_json_listing(&report)
+        print_json_listing(report)
     } else {
-        let pretty = serde_json::to_string_pretty(&report)?;
+        let pretty = serde_json::to_string_pretty(report)?;
         print_listing(|out| writeln!(out, "{pretty}"))
     }
 }
@@ -178,9 +221,43 @@ pub(super) fn config_error(paths: &ConfigPaths, error: &ConfigError) -> CliError
     ))
 }
 
+fn agent_array(paths: &ConfigPaths, compact: bool) -> Result<i32, CliError> {
+    // Keep the wire order stable and limit this to fields validated by
+    // agents list, even if the loader adds new private settings later.
+    #[derive(serde::Serialize)]
+    struct Entry<'a> {
+        id: &'a str,
+        name: &'a str,
+        mode: &'a str,
+        description: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<&'a str>,
+        scope: &'a str,
+        built_in: bool,
+        tool_summary: &'a str,
+    }
+    let (mut list, _) = inventory::agent_inventory(paths, inventory::AgentProjection::Full)?;
+    list.agents.sort_by(|a, b| a.name.cmp(&b.name));
+    let entries: Vec<_> = list
+        .agents
+        .iter()
+        .map(|row| Entry {
+            id: &row.name,
+            name: &row.name,
+            mode: &row.mode,
+            description: &row.description,
+            model: row.model.as_deref(),
+            scope: &row.scope,
+            built_in: row.built_in,
+            tool_summary: &row.tools,
+        })
+        .collect();
+    print_report(&entries, compact)
+}
+
 fn agent_report(paths: &ConfigPaths) -> Result<Value, CliError> {
     let (mut list, plan) =
-        inventory::agent_inventory(paths).map_err(|err| config_error(paths, &err))?;
+        inventory::agent_inventory(paths, inventory::AgentProjection::DiagnosticNames)?;
     list.agents.sort_by(|a, b| a.name.cmp(&b.name));
     let agents: Vec<_> = list
         .agents
@@ -198,12 +275,11 @@ fn agent_report(paths: &ConfigPaths) -> Result<Value, CliError> {
     Ok(json!({"agents": agents, "notice_count":list.notices.len(), "plan_selection": plan}))
 }
 
-fn permission_report(paths: &ConfigPaths) -> Result<Value, CliError> {
-    // Use the same resolved layers as the runtime. Their order already accounts
-    // for specificity, equal-priority declarations and discarded project grants.
-    let config = load_config(paths).map_err(|err| config_error(paths, &err))?;
-    let mut rules = Vec::with_capacity(config.permission_rules().len());
-    for rule in config.permission_rules() {
+fn checked_rules<'a>(
+    entries: impl IntoIterator<Item = &'a PermissionRule>,
+) -> Result<Vec<Value>, CliError> {
+    let mut rules = Vec::new();
+    for rule in entries {
         // The engine compiles these after loading settings, and its raw error
         // includes the pattern. Never print a partial or unusable policy.
         validate_permission_glob(&rule.pattern).map_err(|_| {
@@ -227,6 +303,70 @@ fn permission_report(paths: &ConfigPaths) -> Result<Value, CliError> {
             "resource": resource,
         }));
     }
+    Ok(rules)
+}
+
+fn document_report(paths: &ConfigPaths) -> Result<Value, CliError> {
+    // Inspect only known scalar fields. Even server names, header keys and
+    // resource filters may contain private data, as can the parent paths.
+    let (config, documents) =
+        load_config_documents(paths).map_err(|err| config_error(paths, &err))?;
+    let mut rows = Vec::with_capacity(documents.len() + 1);
+    for doc in documents {
+        let path = match doc.scope {
+            PermissionScope::Project => "opencode.toml",
+            PermissionScope::Global => "config.toml",
+        };
+        let rules = checked_rules(
+            config
+                .permission_rules()
+                .iter()
+                .filter(|rule| rule.scope == doc.scope),
+        )?;
+        let mut info = serde_json::Map::new();
+        if !rules.is_empty() {
+            info.insert("permissions".into(), Value::Array(rules));
+        }
+        for (name, value) in [
+            ("max_steps_per_turn", json!(doc.max_steps_per_turn)),
+            ("auto_compaction", json!(doc.auto_compaction)),
+            ("background_compaction", json!(doc.background_compaction)),
+            ("compaction_threshold", json!(doc.compaction_threshold)),
+        ] {
+            if !value.is_null() {
+                info.insert(name.into(), value);
+            }
+        }
+        if doc.mcp_server_count > 0 {
+            info.insert("mcp_server_count".into(), json!(doc.mcp_server_count));
+        }
+        let limits = doc.provider_timeouts;
+        let mut timeout = serde_json::Map::new();
+        for (name, value) in [
+            ("headers_ms", limits.headers_ms),
+            ("stream_idle_ms", limits.stream_idle_ms),
+            ("error_body_ms", limits.error_body_ms),
+        ] {
+            if let Some(value) = value {
+                timeout.insert(name.into(), json!(value));
+            }
+        }
+        if !timeout.is_empty() {
+            info.insert("provider_timeouts".into(), Value::Object(timeout));
+        }
+        rows.push(
+            json!({"type":"document","scope":doc.scope,"path":path,"redacted":true,"info":info}),
+        );
+    }
+    rows.push(json!({"type":"default","info":{}}));
+    Ok(Value::Array(rows))
+}
+
+fn permission_report(paths: &ConfigPaths) -> Result<Value, CliError> {
+    // Use the same resolved layers as the runtime. Their order already accounts
+    // for specificity, equal-priority declarations and discarded project grants.
+    let config = load_config(paths).map_err(|err| config_error(paths, &err))?;
+    let rules = checked_rules(config.permission_rules())?;
     Ok(json!({
         "redacted": true,
         "scope": "configuration_only",

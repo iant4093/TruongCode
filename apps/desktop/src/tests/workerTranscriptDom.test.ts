@@ -874,6 +874,29 @@ describe('Owner-checked desktop slash actions', () => {
     expectNoSubmissions();
   });
 
+  it.each(['changed creation', 'older revision', 'invalid revision', 'newer unchanged title'])(
+    'retains the inline rename draft after a response with %s', async reason => {
+      await mount(false, false, 'build');
+      const draft = await typeDraft('/rename Unverified');
+      let finish!: (value: WorkspaceSnapshot) => void;
+      bridge.invoke.mockImplementationOnce(() => new Promise((done) => { finish = done; }));
+      await enterDraft();
+      if (reason === 'newer unchanged title') {
+        await act(async () => bridge.agentEvent?.({ payload: {
+          type: 'session_updated', session_id: owner.id, title: owner.title, updated_at: 10,
+        } }));
+      }
+      const row = { ...owner, title: 'Unverified', updated_at: 3 };
+      if (reason === 'changed creation') row.created_at += 1;
+      if (reason === 'older revision') row.updated_at = 1;
+      if (reason === 'invalid revision') row.updated_at = NaN;
+      await act(async () => finish(snapshot(row, false)));
+      expect(draft.value).toBe('/rename Unverified');
+      expect(requests('rename_session')).toHaveLength(1);
+      expect(container.textContent).toContain(owner.title);
+      expectNoSubmissions();
+    });
+
   it('ignores a delayed inline response after another rename and preserves a later edit', async () => {
     await mount(false, false, 'build');
     const draft = await typeDraft('/rename First request');
@@ -2381,6 +2404,47 @@ describe('automatic delivery during inline queue edits', () => {
     expect(allRows().map(row => row.text)).toEqual(['Second']);
   });
 
+  it.each([false, true])('reopens current history after a hidden finish and rejected delivery (replaced %s)', async replaced => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'parent-tab', sessionId: owner.id }, { id: 'worker-tab', sessionId: worker.id }],
+      activeTabId: 'parent-tab',
+    }));
+    await setup(true);
+    const host = bridge.invoke.getMockImplementation()!;
+    const fresh = snapshot(owner, false);
+    fresh.messages.push({
+      id: replaced ? 'replacement' : 'response', session_id: owner.id, role: 'assistant', created_at: 10,
+      parts: [{ type: 'text', text: 'Saved response' }],
+    });
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'load_session') return args.sessionId === owner.id ? fresh :
+        { ...snapshot(worker, false), running_session_ids: [owner.id], running_session_id: owner.id };
+      if (name === 'bootstrap') return snapshot(worker, false);
+      if (name === 'send_prompt_to_session') throw new Error('queue declined');
+      return host(name, args);
+    });
+    const row = '[role="tab"][data-tab-id="parent-tab"]';
+    await typeDraft('Unsent revision');
+    await click('[role="tab"][data-tab-id="worker-tab"]');
+    await act(async () => {
+      bridge.agentEvent?.({ payload: {
+        type: 'text_delta', message_id: 'response', session_id: owner.id, delta: 'Private live response',
+      } });
+      bridge.agentEvent?.({ payload: {
+        type: 'turn_finished', session_id: owner.id, steps: 1, reason: 'max_steps',
+      } });
+    });
+    expect(sends()).toHaveLength(1);
+    expect(saved()).toEqual(['Original', 'Second']);
+    await click(row);
+    expect(container.querySelector('.turns')?.textContent).toContain('Saved response');
+    expect(container.textContent).not.toContain('Private live response');
+    expect(container.querySelector('.turns')?.textContent?.includes('step limit')).toBe(!replaced);
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('Unsent revision');
+    expect(container.querySelector('.followup-queue-count')?.textContent).toContain('Paused');
+    expect(sends()).toHaveLength(1);
+  });
+
   it('persists a hidden reservation before sending and releases only the exact acknowledgement', async () => {
     localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
       openTabs: [{ id: 'parent-tab', sessionId: owner.id }, { id: 'worker-tab', sessionId: worker.id }],
@@ -2405,6 +2469,34 @@ describe('automatic delivery during inline queue edits', () => {
     expect(sends()).toHaveLength(1);
     await accept();
     expect(allRows().map(row => row.text)).toEqual(['Second']);
+  });
+
+  it('consumes a late finish after the host already listed the chat as idle without draining its queue', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'parent-tab', sessionId: owner.id }, { id: 'worker-tab', sessionId: worker.id }],
+      activeTabId: 'parent-tab',
+    }));
+    await setup(true);
+    const host = bridge.invoke.getMockImplementation()!;
+    let shown = snapshot(worker, false);
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'load_session') return shown = snapshot(args.sessionId === owner.id ? owner : worker, false);
+      if (name === 'bootstrap') return shown;
+      return host(name, args);
+    });
+    const tab = (id: string) => click('[role="tab"][data-tab-id="' + id + '-tab"]');
+    await tab('worker');
+    await act(async () => bridge.agentEvent?.({ payload: {
+      type: 'turn_finished', session_id: owner.id, reason: 'max_steps', steps: 5,
+    } }));
+    expect(sends()).toHaveLength(0);
+    expect(saved()).toEqual(['Original', 'Second']);
+    await tab('parent');
+    expect(container.querySelector('.turns')?.textContent).toContain('step limit after 5 steps');
+    await tab('worker');
+    await tab('parent');
+    expect(container.querySelector('.turns')?.textContent).not.toContain('step limit');
+    expect(sends()).toHaveLength(0);
   });
 
   it.each(['before', 'during', 'denied', 'wrong session'])('keeps delivery conservative with a conflict %s', async when => {

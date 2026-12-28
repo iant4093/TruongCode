@@ -122,15 +122,38 @@ fn capture(runtime: &Runtime, id: Uuid, created_at: i64) -> Result<Vec<u8>, &'st
     Ok(body.0)
 }
 
-struct Owner {
-    runtime: Arc<Runtime>,
+pub(super) struct Owner {
+    pub(super) runtime: Arc<Runtime>,
     directory: WorkspaceDirectory,
     document: u64,
 }
 
 impl Owner {
-    async fn check(&self, state: &AppRuntime) -> Result<(), &'static str> {
+    pub(super) async fn open(state: &AppRuntime, workspace: &str) -> Result<Self, &'static str> {
+        let document = state.review_window.load(Ordering::Acquire);
+        let runtime = state.require_runtime().await.map_err(|_| STALE)?;
+        if runtime.workspace_key != workspace {
+            return Err(STALE);
+        }
+        let owner = Owner {
+            directory: WorkspaceDirectory::open(&runtime.workspace_root).map_err(|_| STALE)?,
+            runtime,
+            document,
+        };
+        owner.check(state).await?;
+        Ok(owner)
+    }
+
+    pub(super) async fn check(&self, state: &AppRuntime) -> Result<(), &'static str> {
         let current = state.inner.lock().await;
+        self.check_current(state, &current)
+    }
+
+    pub(super) fn check_current(
+        &self,
+        state: &AppRuntime,
+        current: &super::Inner,
+    ) -> Result<(), &'static str> {
         if current.retired
             || current.transitioning
             || current.display_switching
@@ -155,20 +178,11 @@ pub(crate) async fn save(
     choose: impl FnOnce() -> Result<Option<PathBuf>, String> + Send + 'static,
 ) -> Result<Option<String>, String> {
     let _guard = state
-        .recording_save
+        .session_save
         .try_lock()
-        .map_err(|_| "A recording export is already open.")?;
-    let document = state.review_window.load(Ordering::Acquire);
-    let runtime = state.require_runtime().await.map_err(|_| STALE)?;
-    if runtime.workspace_key != workspace {
-        return Err(STALE.into());
-    }
-    let owner = Owner {
-        directory: WorkspaceDirectory::open(&runtime.workspace_root).map_err(|_| STALE)?,
-        runtime: runtime.clone(),
-        document,
-    };
-    owner.check(state).await?;
+        .map_err(|_| "A session export is already open.")?;
+    let owner = Owner::open(state, &workspace).await?;
+    let runtime = Arc::clone(&owner.runtime);
     // Nothing from the transcript remains in the pending native dialog.
     // The authoritative second read must match every public export byte.
     let digest = tokio::task::spawn_blocking(move || {

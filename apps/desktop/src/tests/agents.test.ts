@@ -6,6 +6,8 @@ import {
   BUILD_AGENT_ID,
   BUILD_AGENT_LABEL,
   agentDisplayName,
+  agentAvailable,
+  offeredAgents,
   agentModelBadge,
   agentPickerIds,
   nextAgentId,
@@ -41,6 +43,20 @@ const AGENTS: AgentOption[] = [
 ];
 
 describe('agent helpers (T65)', () => {
+  it('never displays a saved key as proof of a current selectable primary agent', () => {
+    for (const agents of [
+      [], [AGENTS[1]], [AGENTS[0], AGENTS[0]], [{ ...AGENTS[0], mode: 'subagent' }],
+      [{ ...AGENTS[0], name: 'COACH' }], [{ ...AGENTS[0], mode: 'unknown' }],
+    ]) {
+      expect(agentAvailable('coach', agents)).toBe(false);
+      expect(agentDisplayName('coach', agents)).toBe('Unavailable');
+      expect(agentAvailable('build', agents)).toBe(true);
+      expect(agentDisplayName('build', agents)).toBe('Build');
+    }
+    expect(agentDisplayName('reviewer', AGENTS)).toBe('reviewer');
+    expect(offeredAgents([...AGENTS, AGENTS[0], { ...AGENTS[1], name: 'build' }])).toEqual([AGENTS[1]]);
+  });
+
   it('labels Build and custom agents and orders Build first for picker + cycle', () => {
     expect(BUILD_AGENT_ID).toBe('build');
     expect(BUILD_AGENT_LABEL).toBe('Build');

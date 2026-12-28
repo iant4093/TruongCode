@@ -9,8 +9,8 @@
 //    unread decision (`backgroundTurnNotice`, `runningElsewhereNotice`);
 //  * reconcile the hidden running session's live in-memory TurnViews with the
 //    persisted transcript returned by `load_session`/`open_session_anywhere`
-//    when the user returns mid-turn or after a background finish
-//    (`mergeLiveTurns`), never duplicating persisted messages.
+//    when the user returns mid-turn (`mergeLiveTurns`). Completed chats
+//    restore only the fresh messages with bounded terminal metadata.
 //
 // They are pure (no React, no Tauri) so Vitest can lock the behavior down.
 
@@ -21,10 +21,11 @@ import type {
   TurnStopReason,
 } from '../contract';
 import { toolKey, type NoticeKind, type NoticeView, type ToolStepView, type TurnView } from './ledger';
-import type { WorkbenchState } from './workbench';
+import { applySessionUpdated, type WorkbenchState } from './workbench';
 import { displaySummary, reconcileTodos } from './todos';
 import { isPendingLocalRequest, matchesPendingContext } from './localContextHistory';
 import { sameProjectPath } from './projects';
+import { settledReceipt, restoreSettlement } from './settledSession';
 
 /** Why a background turn ended, as shown by the background-finish toast. */
 export interface BackgroundTurnNotice {
@@ -482,9 +483,8 @@ function mergeTurn(
  * Reconcile the persisted transcript of a session with the live view cached
  * while its turn ran hidden.
  *
- * Used when returning to the running session (mid-turn or after the turn
- * finished while the user was elsewhere). The persisted messages are the
- * source of truth (so nothing is duplicated and every message carries its real
+ * Used when returning to a session whose turn is still running. The persisted
+ * messages are the source of truth (so nothing is duplicated and each has its real
  * id); the live view contributes the in-flight assistant blocks/tools that are
  * not persisted yet plus status, stop notices, diffs and durations.
  *
@@ -555,6 +555,7 @@ function sameCachedOwner(board: WorkbenchState, live: LiveRunningView): boolean 
   const id = board.activeSessionId;
   return !!id && board.activeSession?.id === id && live.activeSessionId === id &&
     live.activeSession?.id === id && board.activeSession.created_at === live.activeSession.created_at &&
+    board.activeSession.parent_id === live.activeSession.parent_id &&
     board.workspacePath === live.workspacePath;
 }
 
@@ -568,6 +569,12 @@ export function overlayLiveSessionExtras(
   live: LiveRunningView,
 ): WorkbenchState {
   if (!sameCachedOwner(board, live)) return board;
+  const cached = live.activeSession;
+  if (cached && board.activeSession && cached.updated_at > board.activeSession.updated_at) {
+    board = applySessionUpdated(board, {
+      type: 'session_updated', session_id: cached.id, title: cached.title, updated_at: cached.updated_at,
+    });
+  }
   return {
     ...board,
     ...reconcileTodos(board, board, live),
@@ -579,17 +586,16 @@ export function overlayLiveSessionExtras(
   };
 }
 
-/** Restore the live transcript and notices as one unit. If a finish event
- * was missed while the chat was hidden, an idle native snapshot wins over
- * a cache that still claims to be streaming. A settled cache can still
- * contribute its final timings, stop notices and verified changes. */
+/** Only a live run may have content that hasn't yet reached history. A
+ * settled run can contribute display metadata, never messages or changes. */
 export function restoreCachedSession(
   board: WorkbenchState,
   messages: readonly MessageDto[],
   live: LiveRunningView,
 ): WorkbenchState {
-  if (!board.busy && (live.busy || live.streamingTurnId !== null)) return board;
   if (!sameCachedOwner(board, live)) return board;
+  if (!board.busy) return restoreSettlement(board, settledReceipt(live));
+  if (!live.busy && live.streamingTurnId === null) return board;
   const merged = mergeLiveTurns(messages, board.turns, live);
   return { ...overlayLiveSessionExtras(board, live), ...merged };
 }

@@ -223,3 +223,182 @@ async fn withdrawn_alerts_cannot_resurface_after_the_current_editor_closes() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+fn child_access(child: Uuid) -> PermissionRequest {
+    PermissionRequest {
+        session_id: child,
+        id: Uuid::new_v4(),
+        action: PermissionAction::Read,
+        target: "private-child-request.rs".into(),
+        description: None,
+    }
+}
+
+async fn switch_access(host: &mut Host) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('g'),
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+}
+
+#[tokio::test]
+async fn child_permission_review_returns_to_the_same_form_text_and_caret_without_submitting() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(30);
+        prepare_queue_job(&mut host);
+        let owner = host.session_id;
+        let child = Uuid::new_v4();
+        host.turn_children.insert(child);
+        host.state.composer.set_text("unrelated draft");
+        let form = ask_form(&mut host, owner, question_args_one());
+        for key in [
+            KeyCode::Up,
+            KeyCode::Enter,
+            KeyCode::Char('A'),
+            KeyCode::Char('B'),
+            KeyCode::Left,
+        ] {
+            terminal_key(&mut host, key).await;
+        }
+        assert!(!paint(&mut host).contains("Ctrl+G permission"));
+        let request = child_access(child);
+        let engine = host.runtime.permission_engine.clone();
+        let wait = super::super::permission_pointer::pending(&mut host, request.clone()).await;
+        // The child was not listed on the previous frame.
+        switch_access(&mut host).await;
+        let screen = paint(&mut host);
+        assert!(
+            screen.contains("Which area")
+                && screen.contains("Ctrl+G permission")
+                && !screen.contains(&request.target),
+            "{screen}"
+        );
+        switch_access(&mut host).await;
+        assert!(host.state.reviewing_child_access());
+        terminal_key(&mut host, KeyCode::Char('y')).await;
+        assert!(engine.is_prompt_pending(request.id));
+        let screen = paint(&mut host);
+        assert!(
+            screen.contains(&request.target)
+                && screen.contains("Ctrl+G back")
+                && !screen.contains("Which area"),
+            "{screen}"
+        );
+        host.handle_terminal_event(Event::Paste("ignored".into()))
+            .await;
+        host.handle_terminal_event(Event::Resize(105, 31)).await;
+        terminal_key(&mut host, KeyCode::Char('y')).await;
+        assert!(engine.is_prompt_pending(request.id));
+        assert!(paint(&mut host).contains("allow once"));
+        switch_access(&mut host).await;
+        assert!(paint(&mut host).contains("Which area"));
+        assert!(engine.is_prompt_pending(request.id));
+        switch_access(&mut host).await;
+        assert!(!host.can_grant_tool());
+        assert!(paint(&mut host).contains(&request.target));
+        terminal_key(&mut host, KeyCode::Char('y')).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(4), wait)
+                .await
+                .unwrap()
+                .unwrap(),
+            PermissionDecision::Allow
+        );
+        while let Ok(event) = host.events.try_recv() {
+            host.handle_agent_event(event);
+        }
+        assert!(host.state.pending_permission.is_none());
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.questions.pending().len(), 1);
+        let screen = paint(&mut host);
+        assert!(
+            screen.contains("Which area") && !screen.contains(&request.target),
+            "{screen}"
+        );
+        let draft = host
+            .state
+            .pending_question
+            .as_ref()
+            .unwrap()
+            .draft()
+            .unwrap();
+        assert_eq!(draft.custom_text(), "AB");
+        assert_eq!(draft.cursor, 1);
+        terminal_key(&mut host, KeyCode::Char('X')).await;
+        paint(&mut host);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(answers(form)[0].custom.as_deref(), Some("AXB"));
+        assert_eq!(host.state.composer.text(), "unrelated draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn child_permission_review_rechecks_ownership_and_never_routes_through_a_secret() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    prepare_queue_job(&mut host);
+    let owner = host.session_id;
+    let child = Uuid::new_v4();
+    host.turn_children.insert(child);
+    let form = ask_form(&mut host, owner, question_args_one());
+    let request = child_access(child);
+    let engine = host.runtime.permission_engine.clone();
+    let wait = super::super::permission_pointer::pending(&mut host, request.clone()).await;
+    assert!(paint(&mut host).contains("Ctrl+G permission"));
+    host.handle_terminal_event(Event::Resize(95, 30)).await;
+    switch_access(&mut host).await;
+    assert!(!host.state.reviewing_child_access());
+    paint(&mut host);
+    host.turn_children.remove(&child);
+    switch_access(&mut host).await;
+    assert!(!host.state.reviewing_child_access());
+    host.turn_children.insert(child);
+    paint(&mut host);
+    switch_access(&mut host).await;
+    assert!(paint(&mut host).contains(&request.target));
+    host.turn_children.remove(&child);
+    terminal_key(&mut host, KeyCode::Char('y')).await;
+    assert!(engine.is_prompt_pending(request.id));
+    host.turn_children.insert(child);
+    let credential = secret(&mut host);
+    let shown = paint(&mut host);
+    assert!(
+        shown.contains("Which area")
+            && !shown.contains("Ctrl+G permission")
+            && !shown.contains(NAME),
+        "{shown}"
+    );
+    switch_access(&mut host).await;
+    assert!(!host.state.reviewing_child_access());
+    assert!(engine.is_prompt_pending(request.id));
+    assert!(host.secrets.abandon(credential.id()));
+    pump_secret_events(&mut host);
+    assert!(paint(&mut host).contains("Ctrl+G permission"));
+    switch_access(&mut host).await;
+    assert!(paint(&mut host).contains(&request.target));
+    assert!(host.questions.abandon(form.id()));
+    terminal_key(&mut host, KeyCode::Char('y')).await;
+    assert!(engine.is_prompt_pending(request.id));
+    pump_question_events(&mut host);
+    assert!(!host.state.reviewing_child_access());
+    terminal_key(&mut host, KeyCode::Char('y')).await;
+    assert!(engine.is_prompt_pending(request.id));
+    assert!(paint(&mut host).contains(&request.target));
+    terminal_key(&mut host, KeyCode::Esc).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), wait)
+            .await
+            .unwrap()
+            .unwrap(),
+        PermissionDecision::Deny
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

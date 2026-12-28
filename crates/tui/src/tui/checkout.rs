@@ -54,7 +54,7 @@ impl Form {
         self.disarm();
         if let Some(removal) = self.removal.as_mut() {
             removal.review = None;
-            removal.examples.clear();
+            removal.changes = None;
             self.error = Some("Paste cancelled removal. Press Esc to return.");
             return;
         }

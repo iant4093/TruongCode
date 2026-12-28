@@ -3,14 +3,43 @@
 // basename. The native save dialog + Rust atomic write are covered by QA and
 // the desktop host tests.
 import { describe, expect, it } from 'vitest';
+import { session } from './fixtures';
 import {
   SESSION_EXPORT_NAME_MAX_CHARS,
   defaultSessionExportPath,
   exportPathBasename,
+  openCodeExportTarget,
   sessionExportFilename,
   sessionExportSavedToast,
   withSessionExport,
 } from '../lib/sessionExport';
+
+it('binds OpenCode export to the visible chat, including exact creation, workspace and unique root', () => {
+  const active = session();
+  const workspacePath = '/work/demo';
+  const board = { activeSession: active, activeSessionId: active.id, workspacePath, sessions: [active], turns: [] };
+  const origin = { sessionId: active.id, createdAt: active.created_at, workspacePath };
+  const state = { board, sessionUi: { hidden: [], archived: [] }, pendingDelete: null, overview: null };
+  const recent = { ...active, workspace_path: workspacePath };
+  expect(openCodeExportTarget(state, origin)).toEqual({
+    sessionId: active.id, createdAt: active.created_at, workspace: workspacePath,
+  });
+  expect(openCodeExportTarget(state, null)).toBeNull();
+  for (const update of [
+    { workspacePath: '/work/other' }, { sessions: [] }, { sessions: [active, active] }, { activeSession: null },
+    { activeSession: session({ created_at: active.created_at + 1 }) }, { activeSessionId: null },
+    { sessions: [session({ parent_id: active.id })] }, { activeSession: session({ parent_id: active.id }) },
+  ]) {
+    expect(openCodeExportTarget({ ...state, board: { ...board, ...update } }, origin)).toBeNull();
+  }
+  for (const change of [
+    { sessionUi: { archived: [active.id], hidden: [] } }, { sessionUi: { hidden: [active.id], archived: [] } },
+    { pendingDelete: { hiddenIds: [active.id] } }, { overview: { sessions: [recent, recent] } },
+    { overview: { sessions: [{ ...recent, workspace_path: '/work/other' }] } },
+  ]) {
+    expect(openCodeExportTarget({ ...state, ...change }, origin)).toBeNull();
+  }
+});
 
 describe('sessionExportFilename', () => {
   it('derives a deterministic "<title>.json" default filename', () => {

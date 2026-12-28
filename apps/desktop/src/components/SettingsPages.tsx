@@ -990,6 +990,11 @@ export function PreferencesPanel({
             }
           />
         </Row>
+        <Row title="Review queued prompt with Enter"
+          description="While a turn runs, press Enter in an empty composer to review the first queued prompt if it can steer this turn. Sending requires confirmation.">
+          <ToggleSwitch label="Review queued prompt with Enter" checked={preferences.reviewQueuedOnEnter}
+            disabled={locked} onChange={(reviewQueuedOnEnter) => onChangePreferences({ reviewQueuedOnEnter })} />
+        </Row>
         <Row
           title="Submit question answers with"
           description={questionSubmitKeyNote(preferences.questionSubmitKey, isMac)}

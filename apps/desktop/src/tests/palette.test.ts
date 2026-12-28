@@ -87,6 +87,33 @@ const BASE: PaletteCommandInput = {
 };
 const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
 
+it('keeps OpenCode export distinct from the existing JSON actions and scoped to the current desktop chat', () => {
+  const match = (args: Partial<PaletteCommandInput> = {}) =>
+    filterPaletteCommands(paletteCommands(commandInput(args)), 'Save OpenCode JSON');
+  expect(match()).toEqual([]);
+  expect(match({ openCodeExport: {} })).toMatchObject([{
+    id: 'save-session-opencode', disabled: false, label: 'Save OpenCode JSON…',
+  }]);
+  for (const args of [{ worker: true }, { busy: true }, { hasSession: false }]) {
+    expect(match({ ...args, openCodeExport: {} })).toMatchObject([{ disabled: true }]);
+  }
+  expect(match({ openCodeExport: { blocked: 'Check the chat' } })).toMatchObject([
+    { disabled: true, disabledReason: 'Check the chat' },
+  ]);
+});
+
+it('offers local queue search during a run and never reuses it for another chat', () => {
+  const options = (input: Partial<PaletteCommandInput>) =>
+    filterPaletteCommands(paletteCommands(commandInput(input)), 'Search queued prompts');
+  expect(options({ busy: true, queue: {} })).toMatchObject([{ id: 'search-queue', disabled: false }]);
+  expect(options({ worker: true, queue: {} })).toMatchObject([{ disabled: true }]);
+  expect(options({ hasSession: false, queue: {} })).toMatchObject([{ disabled: true }]);
+  expect(options({ queue: { blocked: 'Queue changed' } })).toMatchObject([
+    { id: 'search-queue', disabled: true, disabledReason: 'Queue changed' },
+  ]);
+  expect(options({})).toEqual([]);
+});
+
 it('finds the explicit workspace reload by action id, label or slash command, including in an idle draft', () => {
   const reload = (input: Partial<PaletteCommandInput> = {}) =>
     paletteCommands(commandInput({ reloadWorkspace: {}, ...input }));

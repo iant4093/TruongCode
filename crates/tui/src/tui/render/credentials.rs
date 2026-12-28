@@ -13,6 +13,7 @@ use super::{centered_rect, modal_block, render_text_block, truncate_display, Fra
 pub(in crate::tui) struct Startup<'a> {
     pub model: &'a str,
     pub switch_model: bool,
+    pub review_model: bool,
     pub automatic: bool,
     pub prompt: bool,
     pub default: Option<(&'a std::path::Path, bool)>,
@@ -31,6 +32,12 @@ fn content(
     let mut lines = Vec::new();
     let mut add = |text: &str, style| lines.extend(render_text_block(text, width, style, &[]));
     if let Some(launch) = startup {
+        if launch.review_model {
+            add(
+                "Requested model unavailable. Choose a model for this chat.",
+                Style::new().fg(theme.warning),
+            );
+        }
         add(
             &format!(
                 "Workspace · {}",
@@ -376,7 +383,12 @@ pub(in crate::tui) fn draw_startup(frame: &mut Frame, form: &mut Form, startup: 
     let area = frame.area();
     let lines = content(area, form, &theme, Some(&startup));
     form.visible = visible(area, &lines);
-    draw_dialog(frame, area, "Set up TruongCode", lines, &theme);
+    let title = if startup.review_model {
+        "Choose a model"
+    } else {
+        "Set up TruongCode"
+    };
+    draw_dialog(frame, area, title, lines, &theme);
 }
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, form: &Form, theme: &Theme) {

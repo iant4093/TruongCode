@@ -15,17 +15,17 @@ pub(super) fn apply_launch_variant(
     agent: Option<&str>,
     requested: Option<&str>,
     variant: Option<Variant>,
-    report: impl FnOnce(super::LaunchNotice),
+    display: &mut super::LaunchDisplay<impl FnMut(super::LaunchNotice)>,
 ) -> Option<(Option<ReasoningEffort>, Option<ReasoningEffort>)> {
     let custom = agent
         .and_then(|name| runtime.custom_primary_agent(name))
         .filter(|custom| custom.model.id != runtime.model.id);
     if let (Some(requested), Some(custom)) = (requested, custom) {
-        report(super::LaunchNotice::Warning(format!(
+        display.report(super::LaunchNotice::Warning(format!(
             "agent `{}` defines model `{}`, which takes precedence over --model `{}` for this turn",
-            super::display::label(&custom.definition.name),
-            super::display::label(&custom.model.id),
-            super::display::label(requested),
+            display.name(&custom.definition.name),
+            display.name(&custom.model.id),
+            display.name(requested),
         )));
         return None;
     }

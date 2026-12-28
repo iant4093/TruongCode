@@ -145,7 +145,74 @@ pub struct AgentsList {
 
 /// Load built-in and custom agents for `paths` without touching providers.
 pub fn agents_list(paths: &ConfigPaths) -> Result<AgentsList, ConfigError> {
-    agent_inventory(paths).map(|(list, _)| list)
+    let (list, _) = load_agent_inventory(paths)?;
+    if !list.safe_to_display(paths, AgentProjection::Full) {
+        return Err(ConfigError::Invalid {
+            path: "<agent inventory>".into(),
+            message: PRIVATE_INVENTORY.into(),
+        });
+    }
+    Ok(list)
+}
+
+const PRIVATE_INVENTORY: &str =
+    "Cannot safely display agent labels. Check your local agent definitions and credential stores.";
+
+pub(super) enum AgentProjection {
+    Full,
+    DiagnosticNames,
+}
+
+impl AgentsList {
+    fn safe_to_display(&self, paths: &ConfigPaths, projection: AgentProjection) -> bool {
+        let names_only = matches!(projection, AgentProjection::DiagnosticNames);
+        let mut labels = Vec::new();
+        if !names_only {
+            for row in &self.agents {
+                labels.extend([
+                    row.description.as_str(),
+                    row.mode.as_str(),
+                    row.scope.as_str(),
+                    row.tools.as_str(),
+                ]);
+                labels.extend(row.model.as_deref());
+            }
+            labels.extend(self.notices.iter().map(String::as_str));
+            if !labels
+                .iter()
+                .all(|value| super::auth_picker::public_name(value))
+            {
+                return false;
+            }
+        }
+        // Unlike free-form metadata the loader has already restricted IDs
+        // to lowercase ASCII, digits, hyphens and underscores. Check key
+        // prefixes at the start so roles such as "task-guide" remain usable.
+        for row in &self.agents {
+            if ["sk-", "ghp_", "github_pat_"]
+                .iter()
+                .any(|p| row.name.starts_with(p))
+            {
+                return false;
+            }
+            labels.push(row.name.as_str());
+        }
+        crate::runtime::agent_labels_safe(paths, &labels, names_only)
+    }
+}
+
+// Refuse the whole projection before emitting anything. Dropping a row or
+// replacing its ID could imply a different agent is selectable.
+pub(super) fn agent_inventory(
+    paths: &ConfigPaths,
+    projection: AgentProjection,
+) -> Result<(AgentsList, PlanSelection), super::CliError> {
+    let (list, plan) =
+        load_agent_inventory(paths).map_err(|error| super::debug::config_error(paths, &error))?;
+    if !list.safe_to_display(paths, projection) {
+        return Err(super::CliError::Message(PRIVATE_INVENTORY.into()));
+    }
+    Ok((list, plan))
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -168,9 +235,7 @@ impl PlanSelection {
 
 // A plan.md entry reserves this spelling even if its definition was skipped.
 // Resolve it from the same scan as the rows without adding a fourth built-in.
-pub(super) fn agent_inventory(
-    paths: &ConfigPaths,
-) -> Result<(AgentsList, PlanSelection), ConfigError> {
+fn load_agent_inventory(paths: &ConfigPaths) -> Result<(AgentsList, PlanSelection), ConfigError> {
     let config = load_config(paths)?;
     let loaded: LoadedCustomAgents = load_custom_agents(paths)?;
     let plan = if !loaded.plan_file_present {
@@ -221,7 +286,10 @@ pub(super) fn agent_inventory(
     for definition in loaded.agents.values() {
         agents.push(AgentRow {
             name: definition.name.clone(),
-            description: definition.description.clone(),
+            description: definition
+                .display_description()
+                .unwrap_or("Custom agent")
+                .to_owned(),
             mode: custom_agent_mode_label(definition.mode).to_owned(),
             scope: scope_label(definition.scope).to_owned(),
             built_in: false,

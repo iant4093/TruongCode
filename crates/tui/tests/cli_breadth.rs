@@ -525,6 +525,7 @@ fn help_and_parse_cover_every_new_subcommand() {
         Some(CliCommand::Export(ExportArgs {
             pick: false,
             sanitize: false,
+            to_opencode: false,
             include_recordings: false,
             session_flag: None,
             session: Some(session_id),
@@ -815,6 +816,415 @@ async fn models_json_lists_catalog_costs_caps_default_and_providers() {
 // ---------------------------------------------------------------------------
 // 3. `agents list` + `commands list`
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn debug_opencode_config_lists_checked_local_documents_by_priority_without_private_fields() {
+    let env = CliEnv::new();
+    env.set_global_config(
+        r#"
+max_steps_per_turn = 60
+default_model = "PRIVATE_MODEL"
+auto_compaction = false
+[provider_timeouts]
+stream_idle_ms = 1200
+[permissions]
+bash = { "*" = "ask", "git PRIVATE_STATUS" = "allow" }
+[mcp.servers.PRIVATE_SERVER]
+transport = "streamable_http"
+url = "https://example.invalid/PRIVATE_PATH"
+headers = { Authorization = "Bearer PRIVATE_KEY", PRIVATE_HEADER = "opaque" }
+"#,
+    );
+    env.write_workspace_file(
+        "opencode.toml",
+        r#"
+max_steps_per_turn = 4
+background_compaction = false
+[permissions]
+edit = { "PRIVATE_GLOB" = "deny" }
+read = "allow"
+[mcp.servers.PRIVATE_PROJECT]
+command = "PRIVATE_COMMAND"
+[provider_timeouts]
+error_body_ms = 77
+"#,
+    );
+    let pretty = env
+        .run(&["debug", "config", "--format", "opencode"], &[])
+        .await;
+    let line = env
+        .run(&["debug", "config", "--format=opencode", "--json"], &[])
+        .await;
+    for out in [&pretty, &line] {
+        assert_success(out, "config array");
+        assert!(out.stderr.is_empty());
+        assert!(!stdout_of(out).contains("PRIVATE"));
+    }
+    assert!(stdout_of(&pretty).starts_with("[\n"));
+    assert_eq!(stdout_of(&line).lines().count(), 1);
+    let expected = serde_json::json!([
+        {"type":"document","path":"opencode.toml","scope":"project","redacted":true,"info":{
+            "max_steps_per_turn":4,"background_compaction":false,
+            "permissions":[{"action":"edit","effect":"deny","scope":"project","resource":"filtered"}]
+        }},
+        {"type":"document","path":"config.toml","scope":"global","redacted":true,"info":{
+            "max_steps_per_turn":60,"auto_compaction":false,
+            "permissions":[
+                {"action":"shell","effect":"ask","scope":"global","resource":"catch_all"},
+                {"action":"shell","effect":"allow","scope":"global","resource":"filtered"}
+            ],
+            "mcp_server_count":1,"provider_timeouts":{"stream_idle_ms":1200}
+        }},
+        {"type":"default","info":{}}
+    ]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&line.stdout).unwrap(),
+        expected
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&pretty.stdout).unwrap(),
+        expected
+    );
+    assert!(!env.db_path().exists());
+    assert!(!env.state_home.join("opencode-rs/debug.log").exists());
+}
+
+#[tokio::test]
+async fn debug_opencode_config_distinguishes_absent_and_empty_layers_and_validates_before_output() {
+    let env = CliEnv::new();
+    std::fs::remove_file(env.global_config_path()).unwrap();
+    let args = ["debug", "config", "--format", "opencode"];
+    let absent = env.run(&args, &[]).await;
+    assert_success(&absent, "missing settings");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&absent.stdout).unwrap(),
+        serde_json::json!([{"type":"default","info":{}}])
+    );
+    env.write_workspace_file("opencode.toml", "");
+    let empty = env.run(&args, &[]).await;
+    assert_success(&empty, "empty document");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty.stdout).unwrap(),
+        serde_json::json!([
+            {"type":"document","path":"opencode.toml","scope":"project","redacted":true,"info":{}},
+            {"type":"default","info":{}}
+        ])
+    );
+    let mut conflict = args.to_vec();
+    conflict.push("--permissions");
+    let usage = env.run(&conflict, &[]).await;
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(usage.stdout.is_empty());
+    for (text, details) in [
+        (
+            "[permissions]\nread = { 'PRIVATE_[' = 'deny' }\n",
+            "global permission filter for read",
+        ),
+        (
+            "[mcp.servers.PRIVATE]\ntransport='invalid'\n",
+            "global config.toml",
+        ),
+    ] {
+        env.set_global_config(text);
+        let failure = env.run(&args, &[]).await;
+        assert_eq!(failure.status.code(), Some(1));
+        assert!(failure.stdout.is_empty());
+        assert!(
+            stderr_of(&failure).contains(details),
+            "{}",
+            stderr_of(&failure)
+        );
+        assert!(!stderr_of(&failure).contains("PRIVATE"));
+    }
+    assert!(!env
+        .global_config_path()
+        .with_file_name("auth.json")
+        .exists());
+    assert!(!env.db_path().exists());
+    assert!(!env.state_home.join("opencode-rs/debug.log").exists());
+}
+
+#[tokio::test]
+async fn debug_opencode_agents_orders_effective_entries_and_never_serializes_prompts_or_notices() {
+    let env = CliEnv::new();
+    let global = env.config_home.join("opencode-rs/agents");
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(
+        global.join("alpha.md"),
+        "---\nmode: subagent\ndescription: OLD_DESCRIPTION\n---\nPRIVATE_GLOBAL\n",
+    )
+    .unwrap();
+    env.write_workspace_file(".opencode/agents/alpha.md",
+        "---\nmode: all\ndescription: Diagnose changes · 東京\nmodel: vendor/analysis\ntools: read, glob\n---\nPRIVATE_BODY\n");
+    env.write_workspace_file(
+        ".opencode/agents/zz.md",
+        "---\nmode: primary\n---\nPRIVATE_IMPLICIT_LABEL\n",
+    );
+    env.write_workspace_file(".opencode/agents/invalid key.md", "PRIVATE_NOTICE\n");
+    let pretty = env
+        .run(&["debug", "agents", "--format", "opencode"], &[])
+        .await;
+    assert_success(&pretty, "agent array");
+    let text = stdout_of(&pretty);
+    assert!(text.starts_with("[\n  {\n    \"id\": \"alpha\","), "{text}");
+    assert!(pretty.stderr.is_empty());
+    let compact = env
+        .run(&["debug", "agents", "--format=opencode", "--json"], &[])
+        .await;
+    assert_success(&compact, "compact agent array");
+    assert!(compact.stderr.is_empty());
+    assert_eq!(stdout_of(&compact).lines().count(), 1);
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        value,
+        serde_json::from_slice::<Value>(&compact.stdout).unwrap()
+    );
+    let rows = value.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["alpha", "build", "explore", "general", "zz"]
+    );
+    assert_eq!(rows[0]["name"], "alpha");
+    assert_eq!(rows[0]["mode"], "all");
+    assert_eq!(rows[0]["scope"], "project");
+    assert_eq!(rows[0]["description"], "Diagnose changes · 東京");
+    assert_eq!(rows[0]["model"], "vendor/analysis");
+    assert!(rows[0]["tool_summary"].as_str().unwrap().contains("read"));
+    assert_eq!(rows[1]["built_in"], true);
+    assert!(rows[1].get("model").is_none());
+    assert_eq!(rows[4]["description"], "Custom agent");
+    for hidden in [
+        "OLD_DESCRIPTION",
+        "PRIVATE_",
+        "invalid key",
+        "notices",
+        "prompt",
+        env.workspace.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+    let summary = env.run_json(&["debug", "agents", "--json"], &[]).await;
+    assert_eq!(
+        summary,
+        env.run_json(&["debug", "agents", "--format=summary"], &[])
+            .await
+    );
+    assert!(
+        summary["agents"][0].get("description").is_none()
+            && !summary.to_string().contains("vendor/analysis")
+    );
+    assert!(!env.db_path().exists() && !env.state_home.join("opencode-rs").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_inventory_never_uses_a_prompt_line_as_a_public_description() {
+    let env = CliEnv::new();
+    for (name, metadata, line) in [
+        ("short", "", "PRIVATE_SHORT".to_owned()),
+        ("long", "", format!("PRIVATE_LONG{}", "東京".repeat(150))),
+        (
+            "same",
+            "description: PRIVATE_SAME\n",
+            "PRIVATE_SAME".to_owned(),
+        ),
+        (
+            "public",
+            "description: Review changes · 東京\n",
+            "PRIVATE_BODY".to_owned(),
+        ),
+    ] {
+        env.write_workspace_file(
+            &format!(".opencode/agents/{name}.md"),
+            &format!("---\nmode: primary\n{metadata}---\n\n##\n   ### {line}  \nPRIVATE_SECOND\n"),
+        );
+    }
+    let value = env.run_json(&["agents", "list", "--json"], &[]).await;
+    let rows = value["agents"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    for role in ["short", "long", "same", "public"] {
+        let row = rows.iter().find(|row| row["name"] == role).unwrap();
+        assert_eq!(
+            row["description"],
+            if role == "public" {
+                "Review changes · 東京"
+            } else {
+                "Custom agent"
+            }
+        );
+    }
+    assert!(!value.to_string().contains("PRIVATE_"));
+    let output = env.run(&["agents", "list"], &[]).await;
+    assert_success(&output, "agent descriptions");
+    assert!(output.stderr.is_empty());
+    let table = stdout_of(&output);
+    assert!(table.contains("Review changes · 東京") && !table.contains("PRIVATE_"));
+    assert_eq!(table.matches("Custom agent").count(), 3);
+    assert!(!env.db_path().exists() && !env.state_home.join("opencode-rs").exists());
+}
+
+#[tokio::test]
+async fn agent_inventory_recognizes_prefixes_without_hiding_safe_role_ids() {
+    let env = CliEnv::new();
+    let add = |name: &str| {
+        env.write_workspace_file(
+            &format!(".opencode/agents/{name}.md"),
+            "---\nmode: primary\n---\nPRIVATE_BODY\n",
+        );
+    };
+    add("task-guide");
+    add("tokenizer");
+    let commands: &[&[&str]] = &[
+        &["agents", "list"],
+        &["agents", "list", "--json"],
+        &["debug", "agents"],
+        &["debug", "agents", "--json"],
+    ];
+    for &args in commands {
+        let safe = env.run(args, &[]).await;
+        assert_success(&safe, "safe role names");
+        assert!(stdout_of(&safe).contains("task-guide") && stdout_of(&safe).contains("tokenizer"));
+    }
+    add("sk-synthetic-hidden");
+    for &args in commands {
+        let output = env.run(args, &[]).await;
+        assert_clean_failure(
+            &output,
+            "credential prefix",
+            "Cannot safely display agent labels",
+        );
+        assert!(output.stdout.is_empty() && !stderr_of(&output).contains("synthetic-hidden"));
+    }
+}
+
+#[tokio::test]
+async fn agent_inventory_checks_every_visible_field_before_printing_any_rows() {
+    let value = "demo-private-41";
+    for field in ["name", "model", "description", "tools", "builtin", "notice"] {
+        let env = CliEnv::new();
+        env.write_workspace_file(
+            ".opencode/agents/a.md",
+            "---\ndescription: Safe role\n---\nBODY",
+        );
+        let name = match field {
+            "name" => format!("guide-{value}"),
+            "notice" => format!("Invalid {value}"),
+            _ => "guide".to_owned(),
+        };
+        let mut metadata = "mode: primary\n".to_owned();
+        match field {
+            "builtin" => {
+                env.set_global_config(&format!("[agents.explore]\nmodel = 'vendor/{value}'\n"))
+            }
+            "model" => metadata.push_str(&format!("model: vendor/{value}\n")),
+            "tools" => metadata.push_str(&format!("tools: read, mcp-{value}\n")),
+            "description" => metadata.push_str(&format!("description: Review {value}\n")),
+            _ => {}
+        }
+        env.write_workspace_file(
+            &format!(".opencode/agents/{name}.md"),
+            &format!("---\n{metadata}---\nPRIVATE_INSTRUCTIONS\n"),
+        );
+        for args in [
+            &["agents", "list"][..],
+            &["agents", "list", "--json"],
+            &["debug", "agents", "--format=opencode"],
+            &["debug", "agents", "--format", "opencode", "--json"],
+        ] {
+            let output = env.run(args, &[("TEST_API_KEY", value)]).await;
+            assert_clean_failure(&output, field, "Cannot safely display agent labels");
+            assert!(output.stdout.is_empty());
+            let error = stderr_of(&output);
+            assert!(!error.contains(value) && !error.contains("PRIVATE_"));
+            assert!(!error.contains(&*env.workspace.to_string_lossy()));
+        }
+        assert!(!env.db_path().exists() && !env.state_home.join("opencode-rs").exists());
+    }
+}
+
+#[tokio::test]
+async fn agent_inventory_keeps_provider_and_local_store_labels_private_without_repairs() {
+    let env = CliEnv::new();
+    let data = env.data_home.join("opencode-rs");
+    std::fs::create_dir_all(&data).unwrap();
+    let auth = data.join("auth.toml");
+    let secrets = data.join("secrets.json");
+    let profiles = "[providers.test]\napi_key='active-41'\n[providers.test.inactive_profiles]\nwork='other-42'\n";
+    let stored = json!({
+        "version": 1,
+        "global": {"PICKER_LAB": {"value":"global-43","updated_at":1}},
+        "projects":{ (normalize_path(&env.workspace.canonicalize().unwrap())): {"PICKER_LAB":{"value":"project-44","updated_at":2}} }
+    }).to_string();
+    let configured = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace("TEST_API_KEY", "AGENT_TEST_BINDING");
+    std::fs::write(&env.models_path, configured).unwrap();
+    let extra = [
+        ("AGENT_TEST_BINDING", "custom-45"),
+        ("OTHER_LAB_API_KEY", "extra-46"),
+    ];
+    let config = std::fs::read(env.global_config_path()).unwrap();
+    for (auth_text, secret_text, healthy) in [
+        (profiles, stored.as_str(), true),
+        ("not-an-auth-file [", stored.as_str(), false),
+        (profiles, "invalid-json", false),
+    ] {
+        for (path, text) in [(&auth, auth_text), (&secrets, secret_text)] {
+            std::fs::write(path, text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            }
+        }
+        let modes = [&auth, &secrets].map(|p| p.metadata().unwrap().permissions());
+        let ordinary = env.run(&["agents", "list"], &extra).await;
+        if healthy {
+            assert_success(&ordinary, "ordinary labels");
+            for value in [
+                "active-41",
+                "other-42",
+                "global-43",
+                "project-44",
+                "custom-45",
+                "extra-46",
+            ] {
+                let relative = format!(".opencode/agents/coach-{value}.md");
+                env.write_workspace_file(&relative, "---\nmode: primary\n---\nPRIVATE_BODY\n");
+                for args in [
+                    &["agents", "list"][..],
+                    &["agents", "list", "--json"],
+                    &["debug", "agents"],
+                    &["debug", "agents", "--json"],
+                ] {
+                    let output = env.run(args, &extra).await;
+                    assert_clean_failure(
+                        &output,
+                        "private labels",
+                        "Cannot safely display agent labels",
+                    );
+                    assert!(output.stdout.is_empty() && !stderr_of(&output).contains(value));
+                }
+                std::fs::remove_file(env.workspace.join(relative)).unwrap();
+            }
+        } else {
+            assert_clean_failure(
+                &ordinary,
+                "unreadable data",
+                "Cannot safely display agent labels",
+            );
+        }
+        assert_eq!(
+            modes,
+            [&auth, &secrets].map(|p| p.metadata().unwrap().permissions())
+        );
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), auth_text);
+        assert_eq!(std::fs::read_to_string(&secrets).unwrap(), secret_text);
+        assert_eq!(std::fs::read(env.global_config_path()).unwrap(), config);
+    }
+    assert!(!env.db_path().exists() && !env.state_home.join("opencode-rs").exists());
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_inspection_explains_plan_from_the_effective_scan_without_an_extra_role() {
@@ -3728,6 +4138,99 @@ async fn registered_mcp_stdio_reports_phase_overrides_and_inherited_defaults() {
         "{human}"
     );
     assert!(!human.contains("10s startup timeout each"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_list_hides_cross_registration_credentials_and_refuses_ambiguous_json() {
+    let env = CliEnv::new();
+    let source = r#"
+[mcp.servers.blueMarble44]
+transport="stdio"
+command="never-launched"
+enabled=false
+
+[mcp.servers.paperBoat11]
+transport="stdio"
+command="never-launched"
+enabled=false
+
+[mcp.servers.violetField99]
+transport="stdio"
+command="never-launched"
+enabled=false
+
+[mcp.servers.oakTree55]
+transport="stdio"
+command="never-launched"
+enabled=false
+
+[mcp.servers."orchid\nstone"]
+transport="stdio"
+command="never-launched"
+enabled=false
+
+[mcp.servers.papers]
+transport="stdio"
+command="never-launched"
+enabled=false
+[mcp.servers.papers.env]
+API_TOKEN="blueMarble44"
+OTHER_VALUE="orchid stone"
+"#;
+    env.set_global_config(source);
+    let models = std::fs::read_to_string(&env.models_path).unwrap();
+    std::fs::write(
+        &env.models_path,
+        models.replace("TEST_API_KEY", "SYNTHETIC_CUSTOM_ALIAS"),
+    )
+    .unwrap();
+    let keys = [
+        ("TEST_API_KEY", "paperBoat11"),
+        ("UNLISTED_API_KEY", "violetField99"),
+        ("SYNTHETIC_CUSTOM_ALIAS", "oakTree55"),
+    ];
+    for args in [
+        &["mcp", "list"][..],
+        &["mcp", "list", "--short"],
+        &["mcp", "list", "--progress"],
+        &["mcp", "list", "--json"],
+    ] {
+        let output = env.run(args, &keys).await;
+        let text = stdout_of(&output);
+        for value in [
+            "blueMarble44",
+            "paperBoat11",
+            "violetField99",
+            "oakTree55",
+            "orchid",
+            "never-launched",
+        ] {
+            assert!(
+                !text.contains(value) && !stderr_of(&output).contains(value),
+                "{args:?}"
+            );
+        }
+        if args.contains(&"--json") {
+            assert_clean_failure(&output, "private MCP identities", "cannot be shown safely");
+            assert!(output.stdout.is_empty());
+        } else {
+            assert_success(&output, "private MCP identities");
+            assert!(text.contains("papers") && text.contains("disabled"));
+            assert!(text.matches("[hidden]").count() >= 5);
+        }
+    }
+    // A registration error may quote the rejected key before any rows exist.
+    env.set_global_config("[mcp.servers.blueMarble44]\nenabled=false\n");
+    for args in [&["mcp", "list"][..], &["mcp", "list", "--json"]] {
+        let output = env.run(args, &keys).await;
+        assert_clean_failure(
+            &output,
+            "malformed global MCP settings",
+            "Check config.toml",
+        );
+        assert!(output.stdout.is_empty());
+        assert!(!stderr_of(&output).contains("blueMarble44"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -19,9 +19,34 @@ import { modelDisplayLabel } from './view';
 export const BUILD_AGENT_ID = 'build';
 /** Display label for the built-in Build agent. */
 export const BUILD_AGENT_LABEL = 'Build';
+export const UNAVAILABLE_AGENT = 'Agent unavailable. Choose Build or another available agent before sending.';
 
-/** Human label for an agent id: `Build` or the custom agent's own name. */
-export function agentDisplayName(agentId: string): string {
+function offered(row: AgentOption) {
+  return typeof row.name === 'string' && !!row.name && row.name.trim() === row.name &&
+    row.name !== BUILD_AGENT_ID && (row.mode === 'primary' || row.mode === 'all');
+}
+
+/** Only a unique, explicitly offered primary can be named or selected.
+ * A saved route is still its real identity when its label is withheld. */
+export function agentAvailable(id: string, agents: readonly AgentOption[]) {
+  if (id === BUILD_AGENT_ID) return true;
+  const matching = agents.filter(row => row.name === id);
+  return matching.length === 1 && offered(matching[0]);
+}
+
+export function offeredAgents(agents: readonly AgentOption[]) {
+  const seen = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const row of agents) {
+    if (seen.has(row.name)) ambiguous.add(row.name);
+    seen.add(row.name);
+  }
+  return agents.filter(row => offered(row) && !ambiguous.has(row.name));
+}
+
+/** A stored ID requires a current inventory before display. */
+export function agentDisplayName(agentId: string, agents?: readonly AgentOption[]): string {
+  if (agents && !agentAvailable(agentId, agents)) return 'Unavailable';
   return agentId === BUILD_AGENT_ID ? BUILD_AGENT_LABEL : agentId;
 }
 

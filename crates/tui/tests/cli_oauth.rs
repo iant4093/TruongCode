@@ -483,6 +483,8 @@ struct McpRequestRecord {
 
 struct MockState {
     base: String,
+    requests: usize,
+    sent_label: bool,
     next: u64,
     clients: HashMap<String, Vec<String>>,
     codes: HashMap<String, CodeRecord>,
@@ -506,6 +508,8 @@ impl MockState {
     fn new(base: &str) -> Self {
         Self {
             base: base.to_owned(),
+            requests: 0,
+            sent_label: false,
             next: 1,
             clients: HashMap::new(),
             codes: HashMap::new(),
@@ -746,6 +750,13 @@ fn route(state: &Arc<Mutex<MockState>>, request: &MockRequest) -> MockReply {
     };
     let method = request.method.as_str();
     let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.requests += 1;
+    guard.sent_label |= request.target.contains(LOCAL_LABEL)
+        || request
+            .headers
+            .values()
+            .any(|value| value.contains(LOCAL_LABEL))
+        || find_subslice(&request.body, LOCAL_LABEL.as_bytes()).is_some();
 
     // --- discovery ---------------------------------------------------------
     if method == "GET" && path == "/.well-known/oauth-protected-resource" {
@@ -1140,6 +1151,29 @@ async fn login_with_browser(env: &TestEnv, timeout_secs: u64) -> (ExitStatus, St
         "the authorization URL requests PKCE S256"
     );
     running.finish(Duration::from_secs(20)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_exact_auth_rejects_padded_names_before_discovery_or_callback() {
+    let env = TestEnv::new();
+    let mock = MockServer::start().await;
+    env.write_oauth_config(&mock.base);
+    let path = env.config_home.join("opencode-rs/config.toml");
+    let registered = std::fs::read_to_string(&path).unwrap();
+    let padded = registered.replace("[mcp.servers.protected]", "[mcp.servers.' protected']");
+    std::fs::write(&path, format!("{registered}\n{padded}")).unwrap();
+    for name in [" protected", "protected ", "protected\u{3000}"] {
+        let out = env
+            .run_cli(&["mcp", "auth", name, "--no-browser", "--timeout", "1"])
+            .await;
+        mock.with(|state| assert_eq!(state.requests, 0));
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("exact MCP server name"));
+        assert!(!error.contains("protected") && !error.contains(&mock.base));
+        assert!(!env.auth_store_path().exists());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1566,6 +1600,263 @@ async fn mcp_auth_no_browser_runs_pkce_dcr_stores_0600_connects_and_logout_revok
 // ---------------------------------------------------------------------------
 // 2. `mcp logout` still signs out locally when revocation fails
 // ---------------------------------------------------------------------------
+
+const LOCAL_LABEL: &str = "SunriseFixture";
+
+#[tokio::test]
+async fn mcp_label_refuses_stale_private_or_ambiguous_text_and_never_echoes_inputs() {
+    use opencode_integrations::config::AuthStore;
+    use opencode_integrations::mcp::{OAuthTokenStore, StoredServerAuth, StoredTokens};
+
+    let env = TestEnv::new();
+    let endpoint = env.write_oauth_config("http://127.0.0.1:9");
+    let config = env.config_home.join("opencode-rs/config.toml");
+    let base = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config,format!("{base}\n[mcp.servers.other]\ntransport='streamable_http'\nurl='http://127.0.0.1:9/other'\nheaders={{Authorization='bearer HeaderOnly'}}\n")).unwrap();
+    let store = OAuthTokenStore::new(env.auth_store_path());
+    let mut auth = StoredServerAuth {
+        server_url: endpoint,
+        resource: None,
+        tokens: StoredTokens {
+            access_token: "PrivateAccess".into(),
+            ..Default::default()
+        },
+        client: None,
+        discovery: None,
+        updated_at: 1,
+    };
+    store.write_server(SERVER_NAME, &auth).unwrap();
+    let keys = AuthStore::new(env.data_home.join("opencode-rs/auth.toml"));
+    keys.save_api_key("anthropic", "PrivateProvider").unwrap();
+    let show = ["mcp", "label", SERVER_NAME];
+    let set = ["mcp", "label", SERVER_NAME, "--set", LOCAL_LABEL];
+    assert!(env.run_cli(&set).await.status.success());
+    let before = std::fs::read(store.path()).unwrap();
+    for bad in [
+        "PrivateAccess",
+        "My PrivateProvider",
+        "HeaderOnly",
+        "AuthEnv",
+        "Unexpected\nBreak",
+        "sk-example",
+        "--clear",
+        "Private\u{202e}Value",
+    ] {
+        let out = env
+            .command(&["mcp", "label", SERVER_NAME, "--set", bad])
+            .env("ANTHROPIC_API_KEY", "AuthEnv")
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert_no_tokens(
+            &String::from_utf8_lossy(&out.stderr),
+            &[bad, LOCAL_LABEL],
+            "label refusal",
+        );
+    }
+    let conflict = env
+        .run_cli(&[
+            "mcp",
+            "label",
+            SERVER_NAME,
+            "--set",
+            "PrivateAccess",
+            "--clear",
+        ])
+        .await;
+    assert!(!conflict.status.success());
+    assert_no_tokens(
+        &String::from_utf8_lossy(&conflict.stderr),
+        &["PrivateAccess", LOCAL_LABEL],
+        "conflict",
+    );
+    assert_eq!(std::fs::read(store.path()).unwrap(), before);
+    // Check again when displaying, including keys added since the write.
+    keys.save_api_key("openai", LOCAL_LABEL).unwrap();
+    let out = env.run_cli(&show).await;
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert_no_tokens(
+        &String::from_utf8_lossy(&out.stderr),
+        &[LOCAL_LABEL],
+        "protected label",
+    );
+    keys.remove_api_key("openai").unwrap();
+    assert!(env.run_cli(&show).await.status.success());
+    for global in [
+        format!("{base}enabled = false\n"),
+        base.replace("oauth = true", "oauth = false"),
+        base.replace("/mcp\"", "/changed\""),
+    ] {
+        std::fs::write(&config, global).unwrap();
+        std::fs::write(env.workspace.join("opencode.toml"), &base).unwrap();
+        for args in [&show[..], &set[..]] {
+            let out = env.run_cli(args).await;
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert_no_tokens(
+                &String::from_utf8_lossy(&out.stderr),
+                &[LOCAL_LABEL],
+                "inactive registration",
+            );
+        }
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+    }
+    std::fs::write(&config, base).unwrap();
+    auth.tokens.expires_at = Some(1);
+    store.write_server(SERVER_NAME, &auth).unwrap();
+    let expired = env.run_cli(&show).await;
+    assert!(!expired.status.success());
+    assert!(expired.stdout.is_empty());
+    assert_no_tokens(
+        &String::from_utf8_lossy(&expired.stderr),
+        &[LOCAL_LABEL],
+        "expired account",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_label_stays_offline_private_and_bound_through_no_tty_reauthentication() {
+    let env = TestEnv::new();
+    let mock = MockServer::start().await;
+    env.write_oauth_config(&mock.base);
+    let show = ["mcp", "label", SERVER_NAME];
+    let set = ["mcp", "label", SERVER_NAME, "--set", LOCAL_LABEL];
+    let clear = ["mcp", "label", SERVER_NAME, "--clear"];
+    let missing = env.run_cli(&set).await;
+    assert!(!missing.status.success());
+    assert!(!env.auth_store_path().exists());
+    assert_eq!(mock.with(|s| s.requests), 0);
+
+    assert!(login_with_browser(&env, 20).await.0.success());
+    let first = read_token_store(&env);
+    let observed = mock.with(|s| s.requests);
+    let shown = env.run_cli(&show).await;
+    assert!(shown.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout).trim(),
+        "No local label set."
+    );
+    let changed = env.run_cli(&set).await;
+    assert!(changed.status.success());
+    assert!(!String::from_utf8_lossy(&changed.stdout).contains(LOCAL_LABEL));
+    let labeled = read_token_store(&env);
+    assert_eq!(labeled["servers"], first["servers"]);
+    assert_regular_store(&env.auth_store_path());
+    assert_eq!(mock.with(|s| s.requests), observed);
+    let (status, stdout, stderr) = login_with_browser(&env, 20).await;
+    assert!(status.success());
+    assert!(!format!("{stdout}{stderr}").contains(LOCAL_LABEL));
+    let mut second = read_token_store(&env);
+    assert_ne!(
+        first["servers"][SERVER_NAME]["tokens"],
+        second["servers"][SERVER_NAME]["tokens"]
+    );
+    assert_regular_store(&env.auth_store_path());
+    let observed = mock.with(|s| s.requests);
+    let shown = env.run_cli(&show).await;
+    assert!(shown.status.success());
+    assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), LOCAL_LABEL);
+    assert_eq!(mock.with(|s| s.requests), observed);
+    for args in [
+        &["auth", "list", "--json"][..],
+        &["mcp", "list", "--json"][..],
+    ] {
+        let out = env.run_cli(args).await;
+        assert!(out.status.success());
+        assert_no_tokens(
+            &String::from_utf8_lossy(&out.stdout),
+            &[LOCAL_LABEL],
+            "unrelated listing",
+        );
+        assert_no_tokens(
+            &String::from_utf8_lossy(&out.stderr),
+            &[LOCAL_LABEL],
+            "listing diagnostics",
+        );
+    }
+    let observed = mock.with(|s| s.requests);
+    assert!(env.run_cli(&clear).await.status.success());
+    assert!(second.as_object_mut().unwrap().remove("labels").is_some());
+    assert_eq!(read_token_store(&env), second);
+    assert!(env.run_cli(&set).await.status.success());
+    assert_eq!(mock.with(|s| s.requests), observed);
+    // Force an ordinary silent refresh. An expired account cannot be
+    // labeled or displayed until a separate command rotates its grant.
+    let store = opencode_integrations::mcp::OAuthTokenStore::new(env.auth_store_path());
+    let mut expired = store.read_server(SERVER_NAME).unwrap().unwrap();
+    expired.tokens.expires_at = Some(1);
+    store.write_server(SERVER_NAME, &expired).unwrap();
+    assert!(!env.run_cli(&show).await.status.success());
+    assert_eq!(mock.with(|s| s.requests), observed);
+    let refreshed = env.run_cli(&["mcp", "list", "--json"]).await;
+    assert!(refreshed.status.success());
+    assert_no_tokens(
+        &String::from_utf8_lossy(&refreshed.stdout),
+        &[LOCAL_LABEL],
+        "refresh",
+    );
+    let account = store.read_server(SERVER_NAME).unwrap().unwrap();
+    assert_ne!(account.tokens.access_token, expired.tokens.access_token);
+    assert_eq!(
+        store
+            .server_label(SERVER_NAME, &account)
+            .unwrap()
+            .as_deref(),
+        Some(LOCAL_LABEL)
+    );
+    assert!(env
+        .run_cli(&["mcp", "logout", SERVER_NAME])
+        .await
+        .status
+        .success());
+    assert!(!env.auth_store_path().exists());
+    assert!(!env.run_cli(&show).await.status.success());
+    assert!(!mock.with(|s| s.sent_label));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_mcp_receipts_keep_selected_login_and_revocation_but_hide_credential_echoes() {
+    let env = TestEnv::new();
+    let mock = MockServer::start().await;
+    env.write_oauth_config(&mock.base);
+    let keys =
+        opencode_integrations::config::AuthStore::new(env.data_home.join("opencode-rs/auth.toml"));
+    keys.save_api_key("openai", "data-home").unwrap();
+    keys.save_api_key("anthropic", SERVER_NAME).unwrap();
+    for _ in 0..2 {
+        let (status, stdout, stderr) = login_with_browser(&env, 20).await;
+        assert!(status.success());
+        assert!(stdout.contains("Signed in to MCP server"));
+        assert_no_tokens(
+            &format!("{stdout}{stderr}"),
+            &[SERVER_NAME, "data-home"],
+            "protected sign-in",
+        );
+    }
+    assert_regular_store(&env.auth_store_path());
+    mock.with(|state| state.revoke_status = 500);
+    let out = env.run_cli(&["mcp", "logout", SERVER_NAME]).await;
+    assert!(out.status.success());
+    let receipt = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        receipt.contains("local tokens deleted") && receipt.contains("token revocation failed")
+    );
+    assert_no_tokens(&receipt, &[SERVER_NAME, "data-home"], "protected sign-out");
+    assert_no_tokens(
+        &String::from_utf8_lossy(&out.stderr),
+        &[SERVER_NAME, "data-home"],
+        "sign-out progress",
+    );
+    assert!(!env.auth_store_path().exists());
+    mock.with(|state| {
+        assert_eq!(state.authorize_queries.len(), 2);
+        assert_eq!(state.token_forms.len(), 2);
+        assert_eq!(state.revoke_forms.len(), 1);
+    });
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_auth_re_authentication_replaces_the_stored_tokens_and_keeps_0600() {

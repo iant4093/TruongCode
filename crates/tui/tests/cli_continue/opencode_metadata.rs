@@ -281,3 +281,148 @@ async fn opencode_metadata_exceptions_keep_other_conflicts_and_native_errors_str
     assert_eq!(server.request_count(), 0);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn opencode_pre_history_failure_identifies_the_parent_once_and_retries_without_the_unsaved_prompt(
+) {
+    for resume in [true, false] {
+        let env = TestEnv::new();
+        let server =
+            MockCassetteServer::start(one_text_cassette(&env, "recovery", "recovered")).await;
+        env.write_models(server.base_url());
+        env.write_project_config("ask");
+        let db = env.repository();
+        let project = normalize_path(&env.workspace);
+        let source = db
+            .create_session(&NewSession::new(&project, TEST_MODEL).with_title("Existing"))
+            .unwrap();
+        db.append_message(&Message::text(source.id, Role::User, "prior question", 1))
+            .unwrap();
+        db.append_message(&Message::text(
+            source.id,
+            Role::Assistant,
+            "prior answer",
+            2,
+        ))
+        .unwrap();
+        let before = db.load_messages(source.id).unwrap();
+        let conn = rusqlite::Connection::open(env.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_first_write BEFORE INSERT ON messages
+             WHEN NEW.role = 'user' BEGIN SELECT RAISE(ABORT, 'PRIVATE_STORAGE_DETAIL'); END;",
+        )
+        .unwrap();
+        let source_id = source.id.to_string();
+        let mut args = vec!["run", "--format=opencode", "-o", "unsaved-answer.txt"];
+        if resume {
+            args.extend(["--session", &source_id]);
+        }
+        args.push("unsaved prompt");
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 1, "message rejected before provider");
+        let rows: Vec<Value> = stdout_of(&out)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["type"], "error");
+        assert!(row["timestamp"].as_i64().is_some_and(|t| t > 0));
+        let parent: Uuid = row["sessionID"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap_or_else(|err| panic!("expected parent for resume={resume}, {err}: {row}"));
+        assert_eq!(parent == source.id, resume);
+        assert_eq!(
+            db.list_sessions().unwrap().len(),
+            if resume { 1 } else { 2 }
+        );
+        assert_eq!(db.load_messages(source.id).unwrap(), before);
+        if !resume {
+            assert!(db.load_messages(parent).unwrap().is_empty());
+        }
+        assert_eq!(server.request_count(), 0);
+        assert!(!env.workspace.join("unsaved-answer.txt").exists());
+        assert_eq!(
+            row["error"],
+            json!({"type":"unknown","message":"The local session history could not be read or saved."})
+        );
+        for stream in [stdout_of(&out), stderr_of(&out)] {
+            assert!(!stream.contains("PRIVATE_STORAGE_DETAIL"));
+            assert!(!stream.contains("unsaved prompt"));
+        }
+
+        conn.execute_batch("DROP TRIGGER refuse_first_write;")
+            .unwrap();
+        let retry = opencode_metadata_turn(
+            &env,
+            &["--session", &parent.to_string(), "retry now"],
+            None,
+            "recovered",
+        )
+        .await;
+        assert_eq!(retry, parent);
+        assert_eq!(server.request_count(), 1);
+        let request = server.recorded_requests()[0].json();
+        assert!(!request.to_string().contains("unsaved prompt"));
+        assert_eq!(request.to_string().contains("prior question"), resume);
+        let history = db.load_messages(parent).unwrap();
+        let first = if resume { before.len() } else { 0 };
+        assert_eq!(history.len(), first + 2);
+        assert_eq!(message_text(&history[first]), "retry now");
+        assert_eq!(message_text(&history[first + 1]), "recovered");
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn refused_user_message_is_private_on_the_native_bus_and_in_text_mode() {
+    let env = TestEnv::new();
+    let server = MockCassetteServer::start(one_text_cassette(&env, "refused", "unused")).await;
+    env.write_models(server.base_url());
+    env.write_project_config("ask");
+    let db = env.repository();
+    let parent = db
+        .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+        .unwrap();
+    let id = parent.id.to_string();
+    rusqlite::Connection::open(env.db_path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_user BEFORE INSERT ON messages
+         WHEN NEW.role='user' BEGIN SELECT RAISE(ABORT, 'PRIVATE_WRITE_REFUSAL'); END;",
+        )
+        .unwrap();
+    for format in ["json", "text"] {
+        let out = env
+            .run_cli(
+                &["run", "--session", &id, "--format", format, "refused"],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 1, format);
+        let stdout = stdout_of(&out);
+        let stderr = stderr_of(&out);
+        for value in ["PRIVATE_WRITE_REFUSAL", "sqlite error", TEST_API_KEY] {
+            assert!(!stdout.contains(value) && !stderr.contains(value));
+        }
+        let safe = "The local session history could not be read or saved.";
+        assert!(stderr.contains(safe), "{stderr}");
+        if format == "json" {
+            let events = parse_events(&stdout);
+            assert!(
+                matches!(events.as_slice(), [
+                AgentEvent::SessionCreated{..},
+                AgentEvent::Error{session_id:Some(owner),fatal:true,message},
+                AgentEvent::TurnFinished{session_id,steps:0,reason:TurnStopReason::Error}
+            ] if *owner==parent.id && *session_id==parent.id && message==&format!("message store error: {safe}")),
+                "{stdout}"
+            );
+        }
+        assert_eq!(server.request_count(), 0);
+        assert!(db.load_messages(parent.id).unwrap().is_empty());
+    }
+    server.shutdown().await;
+}

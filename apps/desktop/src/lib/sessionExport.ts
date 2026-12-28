@@ -3,7 +3,8 @@
 // workspace, and the saved-toast copy. No DOM/Tauri so they stay unit-testable;
 // the actual save dialog + atomic write live in `contract.ts`/Rust.
 
-import type { SessionExportTarget } from '../contract';
+import type { ChatWindowTarget, SessionExportTarget } from '../contract';
+import { chatWindowTarget, sameChatWindowTarget } from './chatWindow';
 import type { WorkbenchState } from './workbench';
 
 type ExportBoard = Pick<WorkbenchState, 'workspacePath' | 'sessions' | 'activeSession' | 'activeSessionId' | 'turns'>;
@@ -20,6 +21,19 @@ export function exportOwner(board: ExportBoard, target: SessionExportTarget) {
   const rows = board.sessions.filter((session) => session.id === target.sessionId);
   if (rows.length > 1 || (rows.length && rows[0].created_at !== target.createdAt)) return null;
   return rows[0] ?? active;
+}
+
+/** Like the detached transcript, this copy belongs only to the visible
+ * primary chat. Reject duplicate rows even when both look identical. */
+export function openCodeExportTarget(
+  state: Parameters<typeof chatWindowTarget>[0] & { board: ExportBoard },
+  origin: ChatWindowTarget | null,
+): SessionExportTarget | null {
+  if (!origin || !sameChatWindowTarget(origin, chatWindowTarget(state))) return null;
+  const { sessionId, workspacePath: workspace, createdAt } = origin;
+  if (state.overview && state.overview.sessions.filter(row => row.id === sessionId).length > 1) return null;
+  const target = { sessionId, workspace, createdAt };
+  return exportOwner(state.board, target) ? target : null;
 }
 
 /** Longest title stem kept in a default export filename (Unicode code points). */

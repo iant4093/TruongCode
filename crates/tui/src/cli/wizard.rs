@@ -105,6 +105,14 @@ fn requested(args: &mut Vec<OsString>) -> Result<bool, &'static str> {
     Ok(false)
 }
 
+// Keep the field's existing selection and values intact until the last
+// requested entry passes the same checks as an ordinary edit.
+const BATCH_LIMIT: usize = 32;
+struct Batch {
+    count: usize,
+    entries: Vec<String>,
+}
+
 struct Editor {
     field: usize,
     index: usize,
@@ -201,6 +209,13 @@ enum Step {
     Execute,
 }
 
+// Enter alone never authorizes a reviewed command. An arrow choice
+// only counts after the selected answer has actually been displayed.
+struct ReviewAnswer {
+    run: bool,
+    shown: Option<(u16, u16)>,
+}
+
 struct Wizard<'a> {
     root: &'a Command,
     path: Vec<&'a Command>,
@@ -209,9 +224,11 @@ struct Wizard<'a> {
     selected: usize,
     query: String,
     editor: Option<Editor>,
+    batch: Option<Batch>,
     // A draft index, independent of the typed editor and the field value.
     browsing: Option<usize>,
     approved: Option<Box<Cli>>,
+    answer: Option<ReviewAnswer>,
     error: Option<String>,
     scroll: usize,
     last_scroll: usize,
@@ -251,8 +268,10 @@ impl<'a> Wizard<'a> {
             selected: 0,
             query: String::new(),
             editor: None,
+            batch: None,
             browsing: None,
             approved: None,
+            answer: None,
             error: None,
             scroll: 0,
             last_scroll: 0,
@@ -304,6 +323,11 @@ impl<'a> Wizard<'a> {
     }
 
     fn back(&mut self) -> Step {
+        self.answer = None;
+        if self.batch.take().is_some() {
+            self.editor = None;
+            return Step::Stay;
+        }
         if self.browsing.take().is_some()
             || self.editor.take().is_some()
             || self.approved.take().is_some()
@@ -368,6 +392,7 @@ impl<'a> Wizard<'a> {
             }
             Ok(cli) => {
                 self.approved = Some(Box::new(cli));
+                self.answer = None;
                 self.scroll = 0;
                 // Confirmation is unavailable until the first preview draw.
                 self.last_scroll = usize::MAX;
@@ -411,6 +436,26 @@ impl<'a> Wizard<'a> {
             max_count: field.max_count(),
             value,
         });
+    }
+
+    fn count_key(&mut self, key: KeyEvent) {
+        let Some(batch) = self.batch.as_mut() else {
+            return;
+        };
+        if !key.modifiers.is_empty() {
+            return;
+        }
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => batch.count = batch.count.saturating_sub(1),
+            KeyCode::Up | KeyCode::Char('k') => batch.count = (batch.count + 1).min(BATCH_LIMIT),
+            KeyCode::Home => batch.count = 1,
+            KeyCode::End => batch.count = BATCH_LIMIT,
+            KeyCode::Enter if batch.count == 0 => {
+                self.error = Some("Count must be greater than or equal to 1.".into());
+            }
+            KeyCode::Enter => self.edit(true),
+            _ => {}
+        }
     }
 
     fn edit_key(&mut self, key: KeyEvent) {
@@ -457,7 +502,20 @@ impl<'a> Wizard<'a> {
                     self.error = Some("Use ↑ or ↓ to choose an available value.".into());
                     return;
                 }
-                field.set(edit.index, std::mem::take(&mut edit.value));
+                let value = std::mem::take(&mut edit.value);
+                if let Some(batch) = &mut self.batch {
+                    batch.entries.push(value);
+                    if batch.entries.len() < batch.count {
+                        edit.index += 1;
+                        edit.cursor = 0;
+                        return;
+                    }
+                    field.values.append(&mut batch.entries);
+                    field.selected = edit.index;
+                    self.batch = None;
+                } else {
+                    field.set(edit.index, value);
+                }
                 self.editor = None;
             }
             KeyCode::Tab | KeyCode::Down | KeyCode::Up | KeyCode::BackTab
@@ -525,6 +583,12 @@ impl<'a> Wizard<'a> {
     }
 
     fn handle(&mut self, event: Event) -> Step {
+        if matches!(
+            event,
+            Event::Paste(_) | Event::Resize(..) | Event::FocusLost | Event::Mouse(_)
+        ) {
+            self.answer = None;
+        }
         if let Event::Paste(text) = event {
             if self.too_small {
                 return Step::Stay;
@@ -559,12 +623,34 @@ impl<'a> Wizard<'a> {
             return Step::Stay;
         }
         if key.kind == KeyEventKind::Repeat && matches!(key.code, KeyCode::Enter | KeyCode::F(10)) {
+            self.answer = None;
             return Step::Stay;
         }
         // Resizes and release events must not dismiss validation feedback.
         self.error = None;
         if self.approved.is_some() {
+            let previous = self.answer.take();
+            let choose = key.kind == KeyEventKind::Press
+                && key.modifiers.is_empty()
+                && self.scroll == self.last_scroll;
             match key.code {
+                KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') if choose => {
+                    // An initial flip selects No. Only a deliberate second
+                    // flip can make Enter affirmative.
+                    self.answer = Some(ReviewAnswer {
+                        run: previous.is_some_and(|a| !a.run && a.shown.is_some()),
+                        shown: None,
+                    });
+                }
+                KeyCode::Enter if choose => {
+                    if let Some(answer) = previous.filter(|a| a.shown.is_some()) {
+                        return if answer.run {
+                            Step::Execute
+                        } else {
+                            Step::Cancel
+                        };
+                    }
+                }
                 KeyCode::Char('y' | 'Y') if printable(key) && key.kind == KeyEventKind::Press => {
                     if self.scroll < self.last_scroll {
                         self.error = Some("Review the remaining lines before running.".into());
@@ -577,6 +663,8 @@ impl<'a> Wizard<'a> {
             }
         } else if self.editor.is_some() {
             self.edit_key(key);
+        } else if self.batch.is_some() {
+            self.count_key(key);
         } else if let Some(fields) = &mut self.fields {
             let mut key = key;
             if key.modifiers.is_empty() {
@@ -603,6 +691,17 @@ impl<'a> Wizard<'a> {
                 return Step::Stay;
             }
             match key.code {
+                KeyCode::Char('n' | 'N')
+                    if ctrl
+                        && key.kind == KeyEventKind::Press
+                        && !self.choice_clipped
+                        && fields.get(self.selected).is_some_and(Field::repeatable) =>
+                {
+                    self.batch = Some(Batch {
+                        count: 1,
+                        entries: Vec::new(),
+                    });
+                }
                 KeyCode::F(10) => self.review(),
                 KeyCode::Char(' ')
                     if !self.choice_clipped

@@ -2,7 +2,7 @@
 //! exports keep provenance separate from bytes. Earlier exports use data
 //! URLs. Neither decoder can open a file or request remote content.
 use super::super::{ALLOWED_IMAGE_TYPES, PDF_MEDIA_TYPE};
-use super::{invalid, malformed, Deserialize, MessagePart, RawValue, TransferError};
+use super::{check_owner, invalid, malformed, Deserialize, MessagePart, RawValue, TransferError};
 use opencode_core::recording::{
     recording_kind, recording_mime_for_file, validate_recording_payload, RecordingError,
     MAX_ENCODED_RECORDING_LEN,
@@ -53,10 +53,6 @@ struct LegacyFile {
     filename: Option<String>,
     url: Option<String>,
     mime: Option<String>,
-    #[serde(rename = "messageID")]
-    message: Option<String>,
-    #[serde(rename = "sessionID")]
-    session: Option<String>,
 }
 
 fn supported(mime: Option<String>) -> Option<String> {
@@ -91,7 +87,11 @@ fn embedded(media_type: String, data: String, name: Option<String>) -> MessagePa
     }
 }
 
-pub(super) fn current(item: &RawValue) -> Result<Option<MessagePart>, TransferError> {
+pub(super) fn current(
+    item: &RawValue,
+    session: &str,
+    message: &str,
+) -> Result<Option<MessagePart>, TransferError> {
     let file: File = serde_json::from_str(item.get()).map_err(|_| malformed())?;
     if file.synthetic || file.ignored || file.hidden {
         return Ok(None);
@@ -110,6 +110,7 @@ pub(super) fn current(item: &RawValue) -> Result<Option<MessagePart>, TransferEr
     ) {
         return Err(invalid("invalid OpenCode attachment source"));
     }
+    check_owner(item, session, message)?;
     Ok(Some(embedded(mime, data, file.name)))
 }
 
@@ -125,10 +126,6 @@ pub(super) fn legacy(
     let Some(mut url) = file.url.filter(|url| url.starts_with("data:")) else {
         return Ok(None);
     };
-    if file.message.is_some_and(|id| id != message) || file.session.is_some_and(|id| id != session)
-    {
-        return Err(invalid("attachment belongs to another OpenCode message"));
-    }
     let prefix = format!("data:{mime};base64,");
     if !url.starts_with(&prefix) {
         return Err(invalid(
@@ -139,5 +136,6 @@ pub(super) fn legacy(
     if url.is_empty() {
         return Ok(None);
     }
+    check_owner(item, session, message)?;
     Ok(Some(embedded(mime, url, file.filename)))
 }

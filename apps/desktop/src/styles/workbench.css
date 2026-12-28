@@ -2149,8 +2149,8 @@ html[data-resolved-scheme='light'] .md-body th {
   background: radial-gradient(circle at 18.5px center, var(--surface-main) 5px, transparent 6px), var(--text-primary);
 }
 @container (min-width: 430px) {
-  .ui-sketch > .ui-row:not(:has(> :nth-child(5))),
-  .ui-sketch > :is(.ui-box, .ui-screen, .ui-col) > .ui-row:not(:has(> :nth-child(5))) {
+  .ui-sketch > .ui-row[data-short-row],
+  .ui-sketch > :is(.ui-box, .ui-screen, .ui-col) > .ui-row[data-short-row] {
     flex-direction: row;
     & > :not(.ui-arrow) { flex: 1 1 0; }
     & > .ui-arrow::before { content: '→'; }
@@ -4134,6 +4134,11 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   }
   .followup-steer-destination strong { grid-column: 1 / -1; }
   .followup-steer-destination span:first-of-type { max-width: none; }
+}
+
+@container workbench-shell (max-width: 370px) {
+  .followup-queue-head { gap: 4px; }
+  .followup-queue-head:has(.followup-queue-search) .followup-queue-clear span { display: none; }
 }
 
 /* The review temporarily replaces the compact disclosure. Keep its buttons
@@ -12905,6 +12910,7 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   max-width: 100%;
 }
 
+.confirm-dialog.session-export-dialog,
 .confirm-dialog.conversation-import {
   min-width: 0;
   max-height: calc(100% - 32px);
@@ -12937,8 +12943,17 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   font-variant-numeric: tabular-nums;
 }
 
+.session-export-dialog .confirm-actions,
 .conversation-import .confirm-actions {
   flex-wrap: wrap;
+}
+
+.session-export-dialog p { line-height: 1.45; }
+.session-export-dialog p strong { color: var(--text-primary); }
+.session-export-dialog [role="alert"] { color: var(--danger-text); }
+
+@media (max-width: 460px) {
+  .session-export-dialog .confirm-actions > button { flex: 1 1 100%; }
 }
 
 @media (max-height: 500px) {
@@ -27668,7 +27683,11 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
   min-height: 0;
 }
 
-.composer-stage .view-content:has(> .question-dock) > :not(.question-dock) {
+/* Match siblings of the mounted dock. Putting :has() on the parent
+   before an unrestricted child forces Blink to restyle the entire
+   transcript on edits, including when the question is absent. */
+.composer-stage .view-content > :not(.question-dock):has(~ .question-dock),
+.composer-stage .view-content > .question-dock ~ :not(.question-dock) {
   flex-shrink: 0;
 }
 
@@ -35810,7 +35829,7 @@ html[data-resolved-scheme='light'] .browser-dl-notice.is-error {
 
 /* Hide inactive controls and the ordinary store hint until a fresh status
    arrives. The disabled input is also cleared while delivery is uncertain. */
-.secret-prompt-form:has(.secret-prompt-recovery) > :not(.secret-prompt-recovery),
+.secret-prompt-form[data-recovering] > :not(.secret-prompt-recovery),
 .secret-prompt-dialog:has(.secret-owner-note) :is(.secret-prompt-value-field, .secret-prompt-scope-field, .secret-prompt-helper) {
   display: none;
 }
@@ -36377,6 +36396,27 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   max-height: min(460px, 72vh);
 }
 
+.palette-panel.queue-picker {
+  max-height: min(430px, calc(100% - 8px));
+}
+
+.queue-picker .palette-footer {
+  justify-content: space-between;
+  min-height: 41px;
+  font-size: 11.5px;
+}
+
+.queue-picker .palette-footer button {
+  min-height: 26px;
+  padding: 3px 7px;
+  font-size: inherit;
+}
+
+.queue-picker .palette-footer kbd { color: var(--text-muted); }
+.queue-picker .palette-row { cursor: pointer; }
+.queue-picker [role="option"] .message-excerpt > * { white-space: nowrap; }
+.queue-picker .palette-row .message-before bdi { white-space: nowrap; }
+
 .message-nav-modes {
   padding: 6px 12px 0;
 }
@@ -36637,8 +36677,8 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 .pin-folder-heading [data-pin-status="failed"] { color: var(--danger-text); }
 
 /* Keep the signal legible while its decision dialog disables navigation. */
-.pin-folder-heading .tab-section-toggle:disabled:has([data-pin-status]) { opacity: 1; }
-.pin-folder-heading .tab-section-toggle:disabled:has([data-pin-status]) > :not([data-pin-status]) { opacity: .5; }
+.pin-folder-heading .tab-section-toggle:disabled[data-pin-signal] { opacity: 1; }
+.pin-folder-heading .tab-section-toggle:disabled[data-pin-signal] > :not([data-pin-status]) { opacity: .5; }
 
 .tab-section-heading.is-tabs {
   flex: 0 0 auto;

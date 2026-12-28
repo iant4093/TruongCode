@@ -1,5 +1,7 @@
 //! Local filtering and selection for the primary-agent picker.
 use super::{AgentChoice, AppState, Effect, Overlay};
+use opencode_integrations::config::ConfigPaths;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -62,34 +64,119 @@ fn private_filter(text: &str) -> bool {
             || text.to_ascii_lowercase().contains("private key"))
 }
 
+/// Keep only approved strings, never the credentials used to inspect them.
+/// A host installs this snapshot alongside its loaded choices. Standalone
+/// reducers have no credential store and still apply the syntax checks.
+#[derive(Default)]
+pub(in crate::tui) struct AgentLabels {
+    paths: Option<Box<ConfigPaths>>,
+    visible: HashSet<String>,
+}
+
+impl std::fmt::Debug for AgentLabels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentLabels").finish_non_exhaustive()
+    }
+}
+
+fn safe(value: &str) -> bool {
+    value.len() <= 4096 && !value.chars().any(unsafe_agent_character)
+}
+
+/// Check an entire group of agent labels against one fresh snapshot of
+/// user-owned credentials. Drop the check after building the visible rows.
+/// A missing check never authorizes displaying a custom label.
+pub fn agent_label_check(paths: &ConfigPaths) -> Option<opencode_core::agent::TaskTextCheck> {
+    let allowed = crate::runtime::reference_text_check(paths)?;
+    Some(Box::new(move |text| {
+        safe(text) && !private_filter(text) && allowed(text)
+    }))
+}
+
+impl AgentLabels {
+    pub(super) fn install(&mut self, agents: &[AgentChoice], paths: &ConfigPaths) {
+        self.paths = Some(Box::new(paths.clone()));
+        self.refresh(agents);
+    }
+
+    pub(super) fn refresh(&mut self, agents: &[AgentChoice]) {
+        let Some(paths) = self.paths.as_deref() else {
+            return;
+        };
+        self.visible.clear();
+        if let Some(allowed) = agent_label_check(paths) {
+            for row in agents {
+                for value in [&row.id, &row.model, &row.description, &row.tools] {
+                    if allowed(value) {
+                        self.visible.insert(value.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn allows(&self, text: &str) -> bool {
+        self.paths.is_none() || self.visible.contains(text)
+    }
+
+    fn public_id(&self, id: &str) -> bool {
+        id == "build"
+            || (self.allows(id) && safe(id) && !id.trim().is_empty() && !private_filter(id))
+    }
+
+    pub(in crate::tui) fn selectable(&self, row: &AgentChoice) -> bool {
+        row.primary && self.public_id(&row.id)
+    }
+
+    pub(in crate::tui) fn name<'a>(&self, name: &'a str) -> &'a str {
+        if self.public_id(name) {
+            name
+        } else {
+            "(hidden)"
+        }
+    }
+
+    /// An unrecognized typed or stale name is outside the installed rows.
+    /// Only check it on submission, never while filtering or painting.
+    pub(in crate::tui) fn requested<'a>(&self, name: &'a str) -> &'a str {
+        if safe(name)
+            && !private_filter(name)
+            && self.paths.as_ref().is_none_or(|paths| {
+                crate::runtime::reference_text_check(paths).is_some_and(|allowed| allowed(name))
+            })
+        {
+            name
+        } else {
+            "(hidden)"
+        }
+    }
+
+    pub(in crate::tui) fn detail<'a>(&self, value: &'a str) -> &'a str {
+        if self.allows(value) && safe(value) && !crate::tui::editor::sensitive_line(value) {
+            value
+        } else {
+            "(hidden)"
+        }
+    }
+}
+
 impl AgentChoice {
     // Search only the same compact fields the user may inspect. Never
     // expand an agent file, system prompt, tool config or credential store.
-    pub(in crate::tui) fn picker_fields(&self) -> Option<[&str; 4]> {
-        fn safe(value: &str) -> bool {
-            value.len() <= 4096 && !value.chars().any(unsafe_agent_character)
-        }
-        fn display(value: &str) -> &str {
-            if safe(value) && !crate::tui::editor::sensitive_line(value) {
-                value
-            } else {
-                "(hidden)"
-            }
-        }
-        if !self.primary || !safe(&self.id) || private_filter(&self.id) || self.id.trim().is_empty()
-        {
+    pub(in crate::tui) fn picker_fields(&self, labels: &AgentLabels) -> Option<[&str; 4]> {
+        if !labels.selectable(self) {
             return None;
         }
         Some([
             &self.id,
-            display(&self.description),
-            display(&self.model),
-            display(&self.tools),
+            labels.detail(&self.description),
+            labels.detail(&self.model),
+            labels.detail(&self.tools),
         ])
     }
 
-    fn matches_picker(&self, query: &str) -> bool {
-        let Some(fields) = self.picker_fields() else {
+    fn matches_picker(&self, labels: &AgentLabels, query: &str) -> bool {
+        let Some(fields) = self.picker_fields(labels) else {
             return false;
         };
         if query.is_empty() {
@@ -108,14 +195,19 @@ impl AgentChoice {
 }
 
 impl AgentMenu {
-    fn position(&mut self, agents: &[AgentChoice], requested: usize) -> Overlay {
+    fn position(
+        &mut self,
+        agents: &[AgentChoice],
+        labels: &AgentLabels,
+        requested: usize,
+    ) -> Overlay {
         let selected = requested.min(self.rows.len().saturating_sub(1));
         self.painted = false;
         self.selected = self
             .rows
             .get(selected)
             .and_then(|&index| agents.get(index))
-            .and_then(AgentChoice::picker_fields)
+            .and_then(|row| row.picker_fields(labels))
             .map(|fields| fields.map(str::to_owned));
         Overlay::Agent { selected }
     }
@@ -125,7 +217,7 @@ impl AgentMenu {
             .agents
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| row.matches_picker("").then_some(index))
+            .filter_map(|(index, row)| row.matches_picker(&state.agent_labels, "").then_some(index))
             .collect();
         let selected = rows
             .iter()
@@ -137,7 +229,7 @@ impl AgentMenu {
             workspace: state.workspace_root.clone(),
             original: state.active_agent.clone(),
             query: Default::default(),
-            selected: Some(agent.picker_fields()?.map(str::to_owned)),
+            selected: Some(agent.picker_fields(&state.agent_labels)?.map(str::to_owned)),
             rows,
             invalid: false,
             painted: false,
@@ -166,7 +258,7 @@ impl AppState {
             .rows
             .get(selected)
             .and_then(|&index| self.agents.get(index))
-            .and_then(AgentChoice::picker_fields);
+            .and_then(|row| row.picker_fields(&self.agent_labels));
         let expected = menu
             .selected
             .as_ref()
@@ -214,7 +306,10 @@ impl AppState {
             .agents
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| row.matches_picker(&query).then_some(index))
+            .filter_map(|(index, row)| {
+                row.matches_picker(&self.agent_labels, &query)
+                    .then_some(index)
+            })
             .collect();
         // Keep the highlighted identity across edits, except when the
         // user has typed one complete agent ID or reset to the active ID.
@@ -233,7 +328,7 @@ impl AppState {
                     .position(|&index| self.agents[index].id == preferred)
             })
             .unwrap_or(0);
-        self.overlay = menu.position(&self.agents, selected);
+        self.overlay = menu.position(&self.agents, &self.agent_labels, selected);
     }
 
     pub(in crate::tui) fn position_agent(&mut self, position: usize) {
@@ -243,7 +338,7 @@ impl AppState {
         let Some(menu) = self.agent_menu.as_deref_mut() else {
             return;
         };
-        self.overlay = menu.position(&self.agents, position);
+        self.overlay = menu.position(&self.agents, &self.agent_labels, position);
     }
 
     fn selected_primary(&self) -> Option<&str> {

@@ -91,6 +91,7 @@ use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
 
+mod agent_labels;
 mod agent_model;
 #[cfg(test)]
 mod approval_tests;
@@ -109,6 +110,7 @@ pub(crate) mod goal;
 pub(crate) mod jobs;
 mod language_servers;
 pub(crate) mod markdown_export;
+pub(crate) mod opencode_export;
 pub(crate) mod opencode_settings;
 mod permission_feedback;
 pub(crate) mod permission_settings;
@@ -1568,7 +1570,7 @@ pub struct AppRuntime {
     review_window: std::sync::atomic::AtomicU64,
     copy_dialog: Arc<tokio::sync::Semaphore>,
     rewind_previews: tokio::sync::Semaphore,
-    recording_save: Mutex<()>,
+    session_save: Mutex<()>,
     pub(crate) searches: crate::session_search::SearchGate,
     pub(crate) file_searches: crate::session_search::SearchGate,
     pub(crate) outline_requests: crate::session_search::SearchGate,
@@ -1647,6 +1649,15 @@ struct WorkspaceWatchSlot {
 fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> SettingsOverview {
     let mut overview = build_settings_overview(&runtime.loaded.paths.global_config, raw);
     attach_custom_agents_live(runtime, &mut overview);
+    if !overview.custom_agents.is_empty() || !overview.custom_agent_notices.is_empty() {
+        let labels = agent_labels::Labels::read(runtime);
+        labels.filter(&mut overview.custom_agents);
+        for message in &mut overview.custom_agent_notices {
+            if !labels.allows(message) {
+                *message = "A custom agent notice contains private details.".to_owned();
+            }
+        }
+    }
     attach_custom_commands(runtime, &mut overview);
     attach_custom_skills(runtime, &mut overview);
     attach_mcp_capabilities(&runtime.mcp, &mut overview);
@@ -2069,13 +2080,18 @@ fn validate_command_references(
 /// T65: the custom **primary** agents offered by the composer picker / `@`
 /// menu / Settings, sorted by name. Build is implicit and never listed; an
 /// empty list means the picker and `⌘.` cycle are hidden/no-ops.
-fn primary_agent_options(runtime: &Runtime) -> Vec<CustomAgentSettingDto> {
-    let definitions: BTreeMap<String, CustomAgentDefinition> = runtime
+fn primary_agent_options(
+    runtime: &Runtime,
+    labels: &agent_labels::Labels,
+) -> Vec<CustomAgentSettingDto> {
+    let mut rows = runtime
         .primary_agents()
         .into_iter()
-        .map(|custom| (custom.definition.name.clone(), custom.definition.clone()))
-        .collect();
-    crate::settings::custom_agent_settings(&definitions)
+        .map(|custom| crate::settings::custom_agent_summary(&custom.definition))
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    labels.filter(&mut rows);
+    rows
 }
 
 /// T65: normalize a requested/stored agent id: Build or a loaded custom
@@ -2444,7 +2460,7 @@ fn build_turn_runner(
 
 /// T65: user-facing warnings for custom agent `model` overrides that could not
 /// be resolved and fell back to Automatic (the chat model) at runtime build.
-fn custom_agent_model_warnings(runtime: &Runtime) -> Vec<String> {
+fn custom_agent_model_warnings(runtime: &Runtime, labels: &agent_labels::Labels) -> Vec<String> {
     runtime
         .custom_agents
         .iter()
@@ -2452,6 +2468,13 @@ fn custom_agent_model_warnings(runtime: &Runtime) -> Vec<String> {
             let requested = custom.definition.model.as_deref()?;
             if custom.model.id == requested {
                 return None;
+            }
+            if !labels.public_choice(&custom.definition.name, Some(requested))
+                || !labels.allows(&custom.model.id)
+            {
+                return Some(
+                    "A custom agent model is unavailable. Its details are hidden.".to_owned(),
+                );
             }
             Some(format!(
                 "Custom agent `{}` model `{requested}` is unavailable; using Automatic (`{}`).",
@@ -2600,7 +2623,7 @@ impl AppRuntime {
             review_window: std::sync::atomic::AtomicU64::new(0),
             copy_dialog: Arc::new(tokio::sync::Semaphore::new(1)),
             rewind_previews: tokio::sync::Semaphore::new(2),
-            recording_save: Mutex::new(()),
+            session_save: Mutex::new(()),
             searches: crate::session_search::SearchGate::default(),
             file_searches: crate::session_search::SearchGate::default(),
             outline_requests: crate::session_search::SearchGate::default(),
@@ -8253,7 +8276,20 @@ impl AppRuntime {
                     .map_err(|_| AGENT_BUSY_ERROR.to_owned())?;
             }
             state.check_display_owner(&runtime)?;
-            // Validate before writing anything.
+            // Validate before writing anything. Recheck even a known row:
+            // credentials can change while the picker is open.
+            let labels =
+                (agent_id != DEFAULT_AGENT_ID).then(|| agent_labels::Labels::read(&runtime));
+            if let Some(labels) = &labels {
+                if !labels.public_choice(
+                    agent_id,
+                    runtime
+                        .custom_primary_agent(agent_id)
+                        .and_then(|row| row.definition.model.as_deref()),
+                ) {
+                    return Err("That agent is unavailable. Check your agent settings.".to_owned());
+                }
+            }
             if agent_id != DEFAULT_AGENT_ID && runtime.custom_primary_agent(agent_id).is_none() {
                 if runtime
                     .custom_agents
@@ -8265,12 +8301,13 @@ impl AppRuntime {
                     ));
                 }
                 let mut available = vec![DEFAULT_AGENT_ID.to_owned()];
-                available.extend(
-                    runtime
-                        .primary_agents()
-                        .iter()
-                        .map(|custom| custom.definition.name.clone()),
-                );
+                if let Some(labels) = &labels {
+                    available.extend(
+                        primary_agent_options(&runtime, labels)
+                            .into_iter()
+                            .map(|row| row.name),
+                    );
+                }
                 return Err(format!(
                     "Unknown agent `{agent_id}`. Available agents: {}.",
                     available.join(", ")
@@ -10011,7 +10048,13 @@ impl AppRuntime {
         if stale {
             warnings.push(DISPLAY_CHANGED.to_owned());
         }
-        warnings.extend(custom_agent_model_warnings(&runtime));
+        let agents = if runtime.custom_agents.is_empty() {
+            Vec::new()
+        } else {
+            let labels = agent_labels::Labels::read(&runtime);
+            warnings.extend(custom_agent_model_warnings(&runtime, &labels));
+            primary_agent_options(&runtime, &labels)
+        };
         if let Some(notice) = model.retirement_notice() {
             warnings.push(notice);
         } else if let Some(effort) = runtime
@@ -10041,7 +10084,7 @@ impl AppRuntime {
             model_id: model.id.clone(),
             mode,
             agent,
-            agents: primary_agent_options(&runtime),
+            agents,
             reasoning_effort,
             reasoning_variants: variants,
             busy,

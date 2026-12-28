@@ -191,6 +191,8 @@ impl AppState {
             Stats => return self.shortcut_picker(B::Stats),
             Media => return self.shortcut_picker(B::Media),
             Export => return self.shortcut_picker(B::Export),
+            ExportProject => return self.shortcut_export(crate::tui::export::Preset::Project),
+            ExportTemp => return self.shortcut_export(crate::tui::export::Preset::Temporary),
             Move => return self.shortcut_picker(B::Move),
             Open => return self.shortcut_picker(B::Open),
             Worktrees => return self.shortcut_picker(B::Worktrees),

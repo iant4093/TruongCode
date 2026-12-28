@@ -69,6 +69,63 @@ fn exact_spelling_beats_unique_fallback_but_collisions_are_never_guessed() {
 }
 
 #[test]
+fn unicode_account_matches_preserve_the_exact_identity_and_reject_collisions() {
+    let rows = [
+        choice("Équipe"),
+        choice("ÉQUIPE"),
+        choice("équipe Nord"),
+        Choice {
+            private: true,
+            ..choice("équipe")
+        },
+    ];
+    let mut menu = Menu::new(labels(), &rows);
+    for query in ["équi", "équipe"] {
+        menu.clear();
+        input(&mut menu, query);
+        assert_eq!(menu.matches, [0, 1, 2]);
+        assert!(paint(&mut menu, 45, 17).contains("Ambiguous"));
+        assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    }
+    menu.clear();
+    input(&mut menu, "Équipe");
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    paint(&mut menu, 45, 17);
+    assert!(matches!(
+        menu.handle(key(KeyCode::Enter)),
+        ControlFlow::Break(Ok(Some(0)))
+    ));
+    assert_eq!(unique(["Équipe"], "équipe").unwrap(), None);
+}
+
+#[test]
+fn unicode_account_filters_expand_lowercase_only_for_search_and_need_a_current_paint() {
+    let rows = [choice("MÉDIA: İD"), choice("MÉDIA: Облако")];
+    let mut menu = Menu::new(labels(), &rows);
+    input(&mut menu, "média:");
+    assert_eq!(menu.matches, [0, 1]);
+    input(&mut menu, " i\u{307}d");
+    assert_eq!(menu.matches, [0]);
+    assert!(paint(&mut menu, 45, 17).contains("MÉDIA: İD"));
+    assert!(menu.handle(Event::Resize(23, 8)).is_continue());
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    assert!(paint(&mut menu, 23, 8).contains("Enlarge"));
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    menu.clear();
+    input(&mut menu, "фильтр");
+    let empty = paint(&mut menu, 45, 17);
+    assert!(empty.contains("No profiles found") && !empty.contains("фильтр"));
+    menu.clear();
+    input(&mut menu, "ОБЛА");
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    assert!(paint(&mut menu, 45, 17).contains("MÉDIA: Облако"));
+    assert!(matches!(
+        menu.handle(key(KeyCode::Enter)),
+        ControlFlow::Break(Ok(Some(1)))
+    ));
+}
+
+#[test]
 fn search_never_echoes_unmatched_input_hidden_names_or_pasted_secrets() {
     let rows = [
         choice("real"),

@@ -129,6 +129,8 @@ actions! {
     Stats => ("stats.show","Activity and usage stats","none"),
     Media => ("session.media.view","Open session gallery","<leader>i"),
     Export => ("session.export","Review export options","<leader>x"),
+    ExportProject => ("session.export.project","Review export to project","none"),
+    ExportTemp => ("session.export.temp","Review temporary export","none"),
     Move => ("session.move","Review moving this chat","none"),
     Open => ("open.menu","Browse projects","<leader>p"),
     Worktrees => ("worktree.list","Browse worktrees","<leader>w"),

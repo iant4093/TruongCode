@@ -29,6 +29,145 @@ fn store(root: &Path) -> OAuthTokenStore {
     OAuthTokenStore::new(root.join("data").join(MCP_OAUTH_FILE_NAME))
 }
 
+#[test]
+fn local_labels_survive_same_resource_refresh_but_not_server_changes_or_logout() {
+    let root = tempfile::tempdir().unwrap();
+    let accounts = store(root.path());
+    let current = account("current");
+    let other = account("other");
+    accounts.write_server("one", &current).unwrap();
+    accounts.write_server("two", &other).unwrap();
+    accounts
+        .write_server_label_if_current("one", &current, None, Some("Nhóm 1"))
+        .unwrap();
+    accounts
+        .write_server_label_if_current("two", &other, None, Some("Nhóm 2"))
+        .unwrap();
+    let fresh = store(root.path());
+    assert_eq!(
+        fresh.server_label("one", &current).unwrap().as_deref(),
+        Some("Nhóm 1")
+    );
+    assert_eq!(fresh.read_server("one").unwrap().unwrap(), current);
+    assert!(!format!("{:?}", fresh.read_all_servers().unwrap()).contains("Nhóm"));
+    let mut refresh = account("refresh");
+    refresh.resource = Some("HTTP://127.0.0.1:9/mcp/".into());
+    fresh
+        .write_server_if_current("one", Some(&current), &refresh)
+        .unwrap();
+    assert_eq!(
+        accounts.server_label("one", &refresh).unwrap().as_deref(),
+        Some("Nhóm 1")
+    );
+    assert!(accounts.server_label("one", &current).is_err());
+    assert!(accounts
+        .write_server_label_if_current("one", &current, Some("Nhóm 1"), None)
+        .is_err());
+    assert!(accounts
+        .write_server_label_if_current("one", &refresh, None, Some("Race"))
+        .is_err());
+    assert_eq!(
+        accounts.server_label("one", &refresh).unwrap().as_deref(),
+        Some("Nhóm 1")
+    );
+
+    let mut changed = refresh.clone();
+    changed.resource = Some("http://127.0.0.1:9/other".into());
+    accounts
+        .write_server_if_current("one", Some(&refresh), &changed)
+        .unwrap();
+    assert_eq!(accounts.server_label("one", &changed).unwrap(), None);
+    accounts
+        .write_server_label_if_current("one", &changed, None, Some("Studio"))
+        .unwrap();
+    changed.server_url.push_str("?tenant=changed");
+    accounts.write_server("one", &changed).unwrap();
+    assert_eq!(accounts.server_label("one", &changed).unwrap(), None);
+    accounts
+        .write_server_label_if_current("one", &changed, None, Some("Studio"))
+        .unwrap();
+    accounts.remove_server_if_current("one", &changed).unwrap();
+    assert!(!fs::read_to_string(accounts.path())
+        .unwrap()
+        .contains("Studio"));
+    accounts.write_server("one", &changed).unwrap();
+    assert_eq!(accounts.server_label("one", &changed).unwrap(), None);
+    assert_eq!(
+        accounts.server_label("two", &other).unwrap().as_deref(),
+        Some("Nhóm 2")
+    );
+}
+
+#[test]
+fn local_labels_reject_stale_credential_material_and_malformed_state_without_echo() {
+    let root = tempfile::tempdir().unwrap();
+    let accounts = store(root.path());
+    let mut current = account("current");
+    let mut other = account("elsewhere");
+    other.tokens.refresh_token = Some("PrivateRenewal".into());
+    other.client = Some(super::StoredOAuthClient {
+        client_id: "fixture".into(),
+        client_secret: Some("PrivateClient".into()),
+        redirect_uris: vec![],
+        token_endpoint_auth_method: None,
+    });
+    accounts.write_server("one", &current).unwrap();
+    accounts.write_server("two", &other).unwrap();
+    let before = fs::read(accounts.path()).unwrap();
+    for bad in [
+        "",
+        "   ",
+        " padded",
+        "--clear",
+        "x\u{3164}y",
+        "x\u{202e}y",
+        "x\ny",
+        "a=b",
+        "../Private",
+        "synthetic-current",
+        "also synthetic-elsewhere",
+        "PrivateRenewal",
+        "My PrivateClient",
+        &"n".repeat(65),
+    ] {
+        let error = accounts
+            .write_server_label_if_current("one", &current, None, Some(bad))
+            .unwrap_err();
+        assert!(!error.message().contains("Private"));
+        assert_eq!(fs::read(accounts.path()).unwrap(), before);
+    }
+    accounts
+        .write_server_label_if_current("one", &current, None, Some("Studio"))
+        .unwrap();
+    current.tokens.expires_at = Some(1);
+    accounts.write_server("one", &current).unwrap();
+    assert!(accounts.server_label("one", &current).is_err());
+    assert!(accounts
+        .write_server_label_if_current("one", &current, Some("Studio"), None)
+        .is_err());
+    current.tokens.expires_at = None;
+    accounts.write_server("one", &current).unwrap();
+    assert_eq!(
+        accounts.server_label("one", &current).unwrap().as_deref(),
+        Some("Studio")
+    );
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(accounts.path()).unwrap()).unwrap();
+    saved["labels"]["two"] = saved["labels"]["one"].clone();
+    fs::write(accounts.path(), serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(accounts.server_label("two", &other).is_err());
+    saved["labels"]["one"]["name"] = serde_json::json!({"PrivateValue": 1});
+    let malformed = serde_json::to_vec(&saved).unwrap();
+    fs::write(accounts.path(), &malformed).unwrap();
+    let error = accounts.server_label("one", &current).unwrap_err();
+    assert_eq!(error.kind(), OAuthErrorKind::Storage);
+    assert!(!format!("{error:?}").contains("PrivateValue"));
+    assert!(accounts
+        .write_server_label_if_current("one", &current, Some("Studio"), None)
+        .is_err());
+    assert_eq!(fs::read(accounts.path()).unwrap(), malformed);
+}
+
 fn wait_until(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !ready() {

@@ -125,6 +125,8 @@ mod compact_prompt;
 mod decisions;
 mod ephemeral;
 mod history;
+#[cfg(test)]
+mod inspection;
 pub mod interactive_terminal;
 pub use interactive_terminal::TerminalAccess;
 pub(crate) mod interrupt;
@@ -287,6 +289,17 @@ impl StoreEnvSecretProvider {
             workspace_root: workspace.to_path_buf(),
         }
     }
+
+    fn append_provider_keys(&self, values: &mut Vec<String>) {
+        for name in &self.key_names {
+            if name.is_empty() || name.contains(['=', '\0']) {
+                continue;
+            }
+            if let Ok(value) = std::env::var(name) {
+                values.push(value.trim().to_owned());
+            }
+        }
+    }
 }
 
 impl EnvSecretProvider for StoreEnvSecretProvider {
@@ -305,14 +318,7 @@ impl EnvSecretProvider for StoreEnvSecretProvider {
             .load()
             .map_err(|_| "Cannot safely read saved credentials.".to_owned())?;
         let mut values = additional.to_vec();
-        for name in &self.key_names {
-            if name.is_empty() || name.contains(['=', '\0']) {
-                continue;
-            }
-            if let Ok(value) = std::env::var(name) {
-                values.push(value.trim().to_owned());
-            }
-        }
+        self.append_provider_keys(&mut values);
         Ok(saved.output_redactor(&values))
     }
     fn redaction_values(&self) -> Result<Vec<String>, String> {
@@ -327,6 +333,14 @@ impl EnvSecretProvider for StoreEnvSecretProvider {
 pub(crate) fn reference_text_check(
     paths: &ConfigPaths,
 ) -> Option<opencode_core::agent::TaskTextCheck> {
+    paths.reference_check(reference_keys(paths)?)
+}
+
+pub(crate) fn agent_labels_safe(paths: &ConfigPaths, labels: &[&str], names_only: bool) -> bool {
+    reference_keys(paths).is_some_and(|keys| paths.agent_labels_safe(labels, keys, names_only))
+}
+
+fn reference_keys(paths: &ConfigPaths) -> Option<Vec<String>> {
     let catalog = opencode_integrations::config::catalog_for(paths).ok()?;
     let mut provider =
         StoreEnvSecretProvider::new(paths, &paths.workspace_root, &catalog.providers);
@@ -341,7 +355,9 @@ pub(crate) fn reference_text_check(
         }));
     provider.key_names.sort();
     provider.key_names.dedup();
-    text_check(&provider, &provider.auth)
+    let mut keys = Vec::new();
+    provider.append_provider_keys(&mut keys);
+    Some(keys)
 }
 
 fn reviewed_resource_reader(manager: McpManager, repository: SqliteRepository) -> Arc<dyn Tool> {
@@ -2461,12 +2477,18 @@ impl Runtime {
         mcp_section: Option<&str>,
         mcp_tool_names: &BTreeSet<String>,
     ) -> Vec<CustomSubagentConfig> {
+        // The same list supplies the provider's schema and the tool's dispatch
+        // targets. Check all labels against one snapshot before constructing
+        // either. An unsafe identifier cannot be replaced with an alias.
+        let Some(allowed) = crate::tui::state::agent_label_check(&self.loaded.paths) else {
+            return Vec::new();
+        };
         self.custom_agents
             .iter()
             // T65: `mode: primary`-only definitions are main-chat agents and are
             // not advertised by / invokable through the `subagent` tool.
             // `subagent` and `all` remain subagent targets.
-            .filter(|custom| custom.is_subagent_selectable())
+            .filter(|custom| custom.is_subagent_selectable() && allowed(&custom.definition.name))
             .map(|custom| {
                 let tools = match &custom.definition.tools {
                     CustomAgentToolPolicy::Inherit => CustomSubagentTools::All,
@@ -2497,7 +2519,13 @@ impl Runtime {
                 };
                 let mut config = CustomSubagentConfig::new(
                     custom.definition.name.clone(),
-                    custom.definition.description.clone(),
+                    // The parent sees tool descriptions even for agents it
+                    // never invokes. Send instructions only to the child.
+                    custom
+                        .definition
+                        .display_description()
+                        .filter(|description| allowed(description))
+                        .unwrap_or("Custom agent"),
                     Arc::clone(&custom.provider),
                     custom.model.clone(),
                     system_prompt,

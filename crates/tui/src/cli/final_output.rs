@@ -11,6 +11,28 @@ pub(super) struct RunOutput {
     pub(super) schema: Option<OutputSchema>,
 }
 
+pub(super) fn completed_answer<'a>(
+    repository: &SqliteRepository,
+    outcome: &'a TurnOutcome,
+) -> Result<&'a str, CliError> {
+    let missing = || CliError::Message("The run did not produce a completed answer.".into());
+    let id = outcome
+        .final_message_id
+        .filter(|_| outcome.reason == TurnStopReason::Completed)
+        .ok_or_else(missing)?;
+    // The last persisted row is the tail after automatic output
+    // continuation. Only the runner can bind the preceding pieces
+    // to this answer and discard text preceding another tool call.
+    let last = repository
+        .assistant_answer(outcome.session_id, id)?
+        .ok_or_else(missing)?;
+    outcome
+        .final_text
+        .as_deref()
+        .filter(|text| text.ends_with(&last))
+        .ok_or_else(missing)
+}
+
 impl RunOutput {
     pub(super) fn load(args: &RunArgs) -> Result<Self, CliError> {
         let file = args
@@ -47,22 +69,7 @@ impl RunOutput {
         outcome: &TurnOutcome,
         json_events: bool,
     ) -> Result<(), CliError> {
-        let missing = || CliError::Message("The run did not produce a completed answer.".into());
-        let id = outcome
-            .final_message_id
-            .filter(|_| outcome.reason == TurnStopReason::Completed)
-            .ok_or_else(missing)?;
-        // The last persisted row is the tail after automatic output
-        // continuation. Only the runner can bind the preceding pieces
-        // to this answer and discard text preceding another tool call.
-        let last = repository
-            .assistant_answer(outcome.session_id, id)?
-            .ok_or_else(missing)?;
-        let body = outcome
-            .final_text
-            .as_deref()
-            .filter(|text| text.ends_with(&last))
-            .ok_or_else(missing)?;
+        let body = completed_answer(repository, outcome)?;
         if let Some(schema) = &self.schema {
             schema
                 .validate(body)

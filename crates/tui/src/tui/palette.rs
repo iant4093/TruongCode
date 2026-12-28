@@ -674,7 +674,7 @@ impl Row {
             Action::Terminal(Control::Hide) => "Hide the pane and leave the shell running.",
             Action::Terminal(Control::New) => "Review the shell and folder before opening a new terminal.",
             Action::Native(Builtin::Export) => {
-                "Choose a format and review the full path before saving."
+                "Review the full path before saving. Use /export project or /export temp to start there."
             }
             _ if self.prepare() => {
                 "Prepare a slash command. Review it in the composer before running."
@@ -1368,21 +1368,35 @@ impl AppState {
     /// reach this path. Share the palette's current command, worker and busy
     /// checks. No text is staged into the draft or interpreted as a command.
     pub(super) fn shortcut_picker(&mut self, command: Builtin) -> Vec<Effect> {
+        if !self.can_shortcut(command) {
+            return Vec::new();
+        }
+        self.run_native(command)
+    }
+
+    pub(super) fn shortcut_export(&mut self, preset: super::export::Preset) -> Vec<Effect> {
+        if !self.can_shortcut(Builtin::Export) {
+            return Vec::new();
+        }
+        self.open_export(super::export::Action::OpenAt(preset, None))
+    }
+
+    fn can_shortcut(&mut self, command: Builtin) -> bool {
         if self.session_id.is_none()
             || !(self.overlay.is_none()
                 || command == Builtin::Skills && self.skills_from_completion())
         {
-            return Vec::new();
+            return false;
         }
         let row = Row::native(command);
         if row.prepare() {
-            return Vec::new();
+            return false;
         }
         if let Some(reason) = row.blocked(self) {
             self.push_notice(super::state::NoticeKind::Warning, reason);
-            return Vec::new();
+            return false;
         }
-        self.run_native(command)
+        true
     }
 
     fn run_native(&mut self, native: Builtin) -> Vec<Effect> {

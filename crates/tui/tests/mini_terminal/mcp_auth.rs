@@ -782,6 +782,287 @@ fn reconnect_cancellation_and_signals_restore_the_terminal_before_any_oauth_star
 }
 
 #[test]
+fn interactive_logout_rechecks_the_visible_oauth_account_on_each_boundary() {
+    for case in [
+        "cancel",
+        "no",
+        "queued",
+        "removed",
+        "changed",
+        "rotated",
+        "became-private",
+        "local",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let config = format!(
+            "{}\n[mcp.servers.hidden_header]\ntransport='streamable_http'\nurl='{base}/hidden'\nheaders={{Authorization='Bearer hidden_header'}}\n",
+            registrations(&base),
+        );
+        let (paths, store) = setup(root.path(), &config);
+        let original = saved(&format!("{base}/mcp"), "private-oauth");
+        store.write_server("zulu", &original).unwrap();
+        store
+            .write_server_label_if_current("zulu", &original, None, Some("PrivateNickname"))
+            .unwrap();
+        for (name, url) in [
+            ("alpha", format!("{base}/moved")),
+            ("orphan", format!("{base}/old")),
+            ("hidden_header", format!("{base}/hidden")),
+            ("disabled", "http://127.0.0.1:9/mcp".into()),
+        ] {
+            store
+                .write_server(name, &saved(&url, "unrelated-credential"))
+                .unwrap();
+        }
+        let mut expected = store.read_all_servers().unwrap();
+        let mut term = Pty::attach(
+            export_command(root.path(), &paths.workspace_root, &["auth", "logout"]),
+            false,
+        );
+        term.wait("Select integration to sign out");
+        term.wait("1. MCP OAuth: zulu");
+        term.wait("Integration number or name");
+        match case {
+            "cancel" => term.send(b"\x1b"),
+            "queued" => term.send(b"1\ryes\r"),
+            "removed" => {
+                store.remove_server("zulu").unwrap();
+                expected.remove("zulu");
+                term.send(b"1\r");
+            }
+            _ => {
+                term.send(b"zul\r");
+                term.wait("Sign out of MCP server zulu and request token revocation? [y/N]");
+                term.wait("Enter confirm");
+                match case {
+                    "changed" => {
+                        fs::write(&paths.global_config, config.replace("/mcp", "/different"))
+                            .unwrap()
+                    }
+                    "rotated" => {
+                        let next = saved(&format!("{base}/mcp"), "rotated-credential");
+                        store.write_server("zulu", &next).unwrap();
+                        expected.insert("zulu".into(), next);
+                    }
+                    "became-private" => fs::write(
+                        &paths.global_config,
+                        config.replace("Bearer hidden_header", "Bearer zulu"),
+                    )
+                    .unwrap(),
+                    "local" => {
+                        expected.remove("zulu");
+                    }
+                    _ => {}
+                }
+                term.send(if case == "no" { b"\r" } else { b"yes\r" });
+            }
+        }
+        wait_for_export_exit(&mut term, i32::from(case != "local"));
+        let text = String::from_utf8_lossy(&term.bytes);
+        for hidden in [
+            "PrivateNickname",
+            "private-oauth",
+            "unrelated-credential",
+            "rotated-credential",
+            "hidden_header",
+            "alpha",
+            "disabled",
+            "orphan",
+            "project-only",
+            &base,
+        ] {
+            assert!(!text.contains(hidden), "{case}: {hidden}");
+        }
+        if case == "local" {
+            assert!(text.contains("local tokens deleted"));
+        }
+        assert_eq!(store.read_all_servers().unwrap(), expected);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_logout_routes_colliding_names_only_after_an_explicit_choice() {
+    use opencode_integrations::mcp::oauth::StoredDiscovery;
+
+    for mcp in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let config =
+            format!("[mcp.servers.openai]\ntransport='streamable_http'\nurl='{base}/mcp'\n");
+        let (paths, store) = setup(root.path(), &config);
+        let mut original = saved(&format!("{base}/mcp"), "synthetic-access");
+        original.discovery = Some(StoredDiscovery {
+            authorization_endpoint: format!("{base}/auth"),
+            token_endpoint: format!("{base}/token"),
+            registration_endpoint: None,
+            revocation_endpoint: Some(format!("{base}/revoke")),
+            issuer: None,
+            resource: None,
+        });
+        store.write_server("openai", &original).unwrap();
+        paths
+            .auth_store()
+            .save_profile("openai", "Work", "synthetic-key")
+            .unwrap();
+        let mut term = Pty::attach(
+            export_command(root.path(), &paths.workspace_root, &["auth", "logout"]),
+            false,
+        );
+        term.wait("1. Provider: openai");
+        term.wait("2. MCP OAuth: openai");
+        term.wait("Integration number or name");
+        term.send(b"openai\r");
+        WorkbenchScreen::new().check(
+            &mut term,
+            &[
+                "Ambiguous. Use arrows to choose",
+                "1. Provider: openai",
+                "2. MCP OAuth: openai",
+            ],
+            &[],
+        );
+        if mcp {
+            term.send(b"\x1b[B\r");
+            term.wait("Sign out of MCP server openai and request token revocation? [y/N]");
+        } else {
+            term.send(b"\x1b[B\x1b[A\r");
+            term.wait("Remove saved profile Work for openai? [y/N]");
+        }
+        term.wait("Enter confirm");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                .await
+                .is_err()
+        );
+        term.send(b"yes\r");
+        if mcp {
+            reply(&listener, "POST /revoke ", json!({})).await;
+        }
+        wait_for_export_exit(&mut term, 0);
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(!text.contains("synthetic-") && !text.contains(&base));
+        assert_eq!(text.contains("token revoked"), mcp);
+        assert_eq!(
+            store.read_server("openai").unwrap(),
+            (!mcp).then_some(original)
+        );
+        assert_eq!(
+            paths
+                .auth_store()
+                .load()
+                .unwrap()
+                .providers
+                .contains_key("openai"),
+            mcp
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn unicode_account_integration_filter_rechecks_the_whole_label_after_resize() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let config = registrations(&base).replace("servers.alpha", "servers.\"RÉSUMÉ\"");
+    let (paths, store) = setup(root.path(), &config);
+    let command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["auth", "login", "--method", "browse"],
+    );
+    let mut term = Pty::attach(command, false);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(
+        &mut term,
+        &["MCP: RÉSUMÉ", "MCP: zulu", "Integration number or name"],
+    );
+    term.send("mcp: résu".as_bytes());
+    screen.check(&mut term, &["MCP: RÉSUMÉ", "1 / 1"], &["MCP: zulu"]);
+    for width in [17, 120] {
+        term.set_geometry(30, width);
+        screen
+            .parser
+            .set_size(30.try_into().unwrap(), width.try_into().unwrap());
+        term.send(b"\r");
+        if width == 17 {
+            screen.check(&mut term, &["Enlarge"], &["MCP: RÉSUMÉ"]);
+        } else {
+            screen.check(&mut term, &["MCP: RÉSUMÉ", "1 / 1"], &["Open a browser"]);
+        }
+    }
+    term.send(b"\r");
+    term.wait("Open a browser to sign in to MCP server RÉSUMÉ? [y/N]");
+    term.wait("Enter confirm");
+    term.send(b"\r");
+    wait_for_export_exit(&mut term, 0);
+    assert!(!paths.auth_file.exists() && store.read_all_servers().unwrap().is_empty());
+    assert!(!String::from_utf8_lossy(&term.bytes).contains("Starting OAuth"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn account_visibility_excludes_unlisted_key_values_from_browse_without_connecting() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let config = registrations(&base).replace("servers.alpha", "servers.privatehill");
+    let (paths, store) = setup(root.path(), &config);
+    let catalog = root.path().join("catalog.toml");
+    let mut text = String::new();
+    for name in ["openai", "privatehill"] {
+        text.push_str(&format!("[[providers]]\nid='{name}'\nkind='openai_compat'\nbase_url='{base}/v1'\napi_key_env='{name}_KEY'\n"));
+    }
+    fs::write(&catalog, text).unwrap();
+    let mut command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["auth", "login", "--method", "browse"],
+    );
+    command
+        .env("OPENCODE_RS_MODELS", catalog)
+        .env("UNLISTED_API_KEY", "privatehill")
+        .env("openai_KEY", "synthetic-openai");
+    let mut term = Pty::attach(command, false);
+    term.wait("MCP: zulu");
+    term.wait("Popular: openai (env active)");
+    term.wait("Integration number or name");
+    term.send(b"\x1b");
+    wait_for_export_exit(&mut term, 1);
+    let output = String::from_utf8_lossy(&term.bytes);
+    for private in [
+        "privatehill",
+        "synthetic-openai",
+        "Starting OAuth",
+        "http://",
+    ] {
+        assert!(!output.contains(private));
+    }
+    assert!(!paths.auth_file.exists() && store.read_all_servers().unwrap().is_empty());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn browse_login_groups_providers_and_mcp_without_prompting_for_the_wrong_account() {
     for case in ["api", "decline", "changed", "rotated", "cancel"] {
         let root = tempfile::tempdir().unwrap();

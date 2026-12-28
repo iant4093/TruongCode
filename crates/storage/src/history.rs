@@ -88,6 +88,7 @@ pub struct ForkReview {
 
 enum ForkRequest<'a> {
     Through(Option<Uuid>),
+    Run(&'a crate::repository::RunSelection),
     Reviewed {
         review: &'a ForkReview,
         before: Option<Uuid>,
@@ -326,6 +327,28 @@ impl SqliteRepository {
         .map(|(fork, _)| fork)
     }
 
+    /// Fork the reviewed primary only if its saved agent and archive state
+    /// are unchanged, even when the fork has an explicit agent override.
+    pub fn fork_reviewed_run(
+        &self,
+        review: &crate::repository::RunSelection,
+        target: crate::repository::NewSession,
+        agent: Option<&str>,
+    ) -> Result<ForkedSession, HistoryError> {
+        if !review.belongs_to(self) {
+            return Err(HistoryError::StaleFork);
+        }
+        self.fork_session_checked(
+            &review.session,
+            target,
+            review.agent(),
+            agent,
+            ForkRequest::Run(review),
+            || true,
+        )
+        .map(|(fork, _)| fork)
+    }
+
     /// Deliberately copy a displayed transcript (including a child) into an
     /// independent top-level session. Preserve the source mode and model. The
     /// caller can omit a stale agent, but cannot select a different one.
@@ -506,6 +529,12 @@ impl SqliteRepository {
     ) -> Result<(ForkedSession, Vec<Message>), HistoryError> {
         let session_id = source.id;
         let (mut copied, before) = match boundary {
+            ForkRequest::Run(review) => {
+                if !review.archive_current(transaction)? {
+                    return Err(HistoryError::StaleFork);
+                }
+                (load_messages_on(transaction, session_id)?, None)
+            }
             ForkRequest::Through(through) => {
                 let mut messages = load_messages_on(transaction, session_id)?;
                 if let Some(message_id) = through {

@@ -790,3 +790,106 @@ async fn picker_removal_rechecks_dirty_policy_owner_and_paste_after_review() {
         provider.shutdown();
     }
 }
+
+#[tokio::test]
+async fn picker_rechecks_only_visible_dirty_reviews_and_never_converts_retry_into_consent() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, path) = removal_checkout(&f).await;
+    let original = path.join("notes.md");
+    let changed = path.join("new-notes.txt");
+    std::fs::write(&original, "unsaved contents").unwrap();
+    choose_removal(&mut host, &path).await;
+    host_key_plain(&mut host, KeyCode::Char('d')).await;
+    let view = fork_picker::draw(&mut host, 148, 40);
+    assert!(
+        view.contains("Local changes prevent")
+            && view.contains("notes.md")
+            && view.contains("D Recheck changes"),
+        "{view}"
+    );
+    assert!(!view.contains("unsaved contents") && !view.contains("again to confirm"));
+    std::fs::rename(&original, &changed).unwrap();
+    let mut repeated = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE);
+    repeated.kind = KeyEventKind::Repeat;
+    assert!(host.state.handle_key(repeated, Instant::now()).is_empty());
+    let small = fork_picker::draw(&mut host, 36, 12);
+    assert!(!small.contains("Recheck changes"));
+    host_key_plain(&mut host, KeyCode::Char('d')).await;
+    let enlarged = fork_picker::draw(&mut host, 148, 40);
+    assert!(
+        enlarged.contains("notes.md") && !enlarged.contains("new-notes.txt"),
+        "{enlarged}"
+    );
+    host_key_plain(&mut host, KeyCode::Char('d')).await;
+    let view = fork_picker::draw(&mut host, 148, 40);
+    assert!(
+        view.contains("still prevent removal")
+            && view.contains("new-notes.txt")
+            && !view.contains("notes.md"),
+        "{view}"
+    );
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert_eq!(
+        std::fs::read_to_string(&changed).unwrap(),
+        "unsaved contents"
+    );
+
+    // Simulate the user saving the file elsewhere. No additional key
+    // can remove a worktree until the new clean review has been drawn.
+    let saved = f._root.path().join("saved.txt");
+    std::fs::rename(&changed, &saved).unwrap();
+    host_key_plain(&mut host, KeyCode::Char('d')).await;
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(path.join(".git").is_file());
+    let clean = fork_picker::draw(&mut host, 148, 40);
+    assert!(
+        clean.contains("again to confirm")
+            && !clean.contains("Recheck changes")
+            && !clean.contains("new-notes.txt"),
+        "{clean}"
+    );
+    host_key_plain(&mut host, KeyCode::Char('d')).await;
+    assert!(path.join(".git").is_file());
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), "unsaved contents");
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn picker_dirty_retry_rejects_a_new_owner_paste_or_revoked_access() {
+    let provider = MockAnthropic::start().await;
+    for change in ["rename", "paste", "deny"] {
+        let f = TuiFixture::new(&provider.base_url);
+        let (mut host, path) = removal_checkout(&f).await;
+        let notes = path.join("notes.md");
+        std::fs::write(&notes, "not displayed").unwrap();
+        choose_removal(&mut host, &path).await;
+        let view = fork_picker::draw(&mut host, 148, 40);
+        assert!(view.contains("D Recheck changes"), "{view}");
+        match change {
+            "rename" => host.rename_session(host.session_id, "Changed title".to_owned()),
+            "paste" => host.state.handle_paste("d"),
+            _ => f.write_global_config("[permissions]\nedit='deny'\n"),
+        }
+        std::fs::rename(&notes, f._root.path().join("saved")).unwrap();
+        host_key_plain(&mut host, KeyCode::Char('d')).await;
+        let untrusted = fork_picker::draw(&mut host, 148, 40);
+        assert!(
+            !untrusted.contains("again to confirm"),
+            "{change}: {untrusted}"
+        );
+        host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+        assert!(path.join(".git").is_file(), "{change}");
+        assert_eq!(
+            std::fs::read_to_string(f._root.path().join("saved")).unwrap(),
+            "not displayed"
+        );
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

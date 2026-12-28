@@ -38,6 +38,14 @@ function get<T extends HTMLElement = HTMLElement>(selector: string) {
   return node;
 }
 
+it('counts the rendered children, including arrows and labels, for the four-item row boundary', () => {
+  const items = '  title One\n  arrow\n  title Two\n  button Three';
+  render(fence('row\n' + items + '\nrow Label\n' + items));
+  const rows = [...host.querySelectorAll('.ui-row')];
+  expect(rows.map(row => row.childElementCount)).toEqual([4, 5]);
+  expect(rows.map(row => row.hasAttribute('data-short-row'))).toEqual([true, false]);
+});
+
 it('draws an inert, selectable preview and copies the actual source, including blank lines', async () => {
   render('Header\n\n' + fence(sketch + '\n') + '\n\nAfter');
   expect(get('.md-code-lang').textContent).toBe('UI mockup');

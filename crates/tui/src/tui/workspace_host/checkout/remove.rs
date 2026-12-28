@@ -3,7 +3,7 @@
 use super::super::projects::Access;
 use super::*;
 use crate::{
-    tui::checkout::remove::Review as Removal,
+    tui::checkout::remove::{Changes, Review as Removal},
     worktrees::{
         checked_user_directory, review_worktree_remove, worktree_base_dir, WorktreeAccess,
         WorktreeError,
@@ -59,6 +59,16 @@ impl Host {
             return Err(REFUSED);
         }
         let mut access = Access::for_removal(self, target, name).ok_or(REFUSED)?;
+        let previous = prompt.changes.take();
+        if previous.as_ref().is_some_and(|last| {
+            !form.visible
+                || form.error.is_some()
+                || prompt.review.is_some()
+                || last.source != source
+                || last.epoch != self.state.transcript_epoch
+        }) {
+            return Err(STALE);
+        }
         if let Some(review) = prompt.review.take() {
             if !form.visible
                 || form.error.is_some()
@@ -146,13 +156,16 @@ impl Host {
                 epoch: self.state.transcript_epoch,
             }));
         } else {
-            form.error =
-                Some("Local changes prevent removal. Open the worktree to review or save them.");
-            prompt.examples = names
-                .into_iter()
-                .filter(|name| access.show_change(root, name))
-                .take(5)
-                .collect();
+            prompt.changes = Some(Box::new(Changes {
+                source,
+                epoch: self.state.transcript_epoch,
+                rechecked: previous.is_some(),
+                examples: names
+                    .into_iter()
+                    .filter(|name| access.show_change(root, name))
+                    .take(5)
+                    .collect(),
+            }));
         }
         Ok(false)
     }

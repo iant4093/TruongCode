@@ -22,6 +22,17 @@ const flat = (options: SessionMenuOptions = TOP_LEVEL) =>
   sessionMenuSections(options).flatMap((section) => section.items);
 
 describe('sessionMenuSections', () => {
+  it('only offers OpenCode JSON for an eligible active primary chat', () => {
+    const item = (data: Partial<SessionMenuOptions> = {}) =>
+      flat({ ...TOP_LEVEL, openCodeExport: {}, ...data }).find(entry => entry.id === 'save-opencode');
+    expect(item()).toMatchObject({ label: 'Save OpenCode JSON…', disabled: false });
+    expect(item({ running: true })).toMatchObject({ disabled: true, hint: 'Wait for the turn to finish' });
+    expect(item({ openCodeExport: { blocked: 'Hold' } })).toMatchObject({ disabled: true, hint: 'Hold' });
+    for (const blocked of ['crossProject', 'isChild', 'hidden', 'archived']) {
+      expect(item({ [blocked]: true })).toBeUndefined();
+    }
+  });
+
   it('lists the full top-level menu in fixed groups with real actions only', () => {
     const sections = sessionMenuSections(TOP_LEVEL);
     expect(sections.map((section) => section.id)).toEqual([

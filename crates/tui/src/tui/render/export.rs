@@ -2,7 +2,7 @@ use super::{
     centered_rect, modal_block, render_text_block, Clear, Frame, Line, Modifier, Paragraph, Rect,
     Style, Text, Theme,
 };
-use crate::tui::export::{Dialog, Location, Phase};
+use crate::tui::export::{Dialog, Format, Location, Phase, Row};
 
 fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>, bool) {
     let rect = centered_rect(
@@ -25,12 +25,25 @@ fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>
         Phase::Options => {
             let location = menu.destination.location.label();
             let format = menu.format.label();
-            if menu.location_row {
-                rows.push(Line::styled(format!("Format    {format}"), muted));
-                rows.push(Line::styled(format!("Location  ‹ {location} ›"), primary));
-            } else {
-                rows.push(Line::styled(format!("Format    ‹ {format} ›"), primary));
-                rows.push(Line::styled(format!("Location  {location}"), muted));
+            let mut choice = |row, title: &str, value: &str| {
+                if menu.row == row {
+                    rows.push(Line::styled(format!("{title:<10}‹ {value} ›"), primary));
+                } else {
+                    rows.push(Line::styled(format!("{title:<10}{value}"), muted));
+                }
+            };
+            choice(Row::Format, "Format", format);
+            choice(Row::Location, "Location", location);
+            if menu.format.json() {
+                choice(
+                    Row::Sanitize,
+                    "Sanitize",
+                    if menu.format == Format::Roles {
+                        "On"
+                    } else {
+                        "Off"
+                    },
+                );
             }
             rows.extend(render_text_block(
                 if menu.replace {
@@ -89,7 +102,11 @@ fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>
     rows.push(Line::default());
     if !matches!(menu.phase, Phase::Saved) {
         rows.extend(render_text_block(
-            "Only visible prompts and replies. Tools, thinking and attachments are excluded.\nThis file cannot restore a session.",
+            if menu.format == Format::Roles {
+                "Only the order of visible user and assistant roles. No text, IDs or attachments.\nThis file cannot restore a session."
+            } else {
+                "Only visible prompts and replies. Tools, thinking and attachments are excluded.\nThis file cannot restore a session."
+            },
             width,
             muted,
             &[],
@@ -112,10 +129,18 @@ fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>
                 rows.extend(render_text_block(error, width, alert, &[]));
             }
             rows.extend(render_text_block(
-                if menu.location_row {
-                    "↑ format   Space or ←/→ location   Enter review   Esc cancel"
-                } else {
-                    "←/→ format   ↓ location   Enter review   Esc cancel"
+                match menu.row {
+                    Row::Sanitize => {
+                        "↑ location   Space toggle Sanitize   Enter review   Esc cancel"
+                    }
+                    Row::Location if menu.format.json() => {
+                        "↑ format   ↓ sanitize   Space or ←/→ location   Enter review   Esc cancel"
+                    }
+                    Row::Location => "↑ format   Space or ←/→ location   Enter review   Esc cancel",
+                    Row::Format if menu.format.json() => {
+                        "←/→ format   ↓ location and sanitize   Enter review   Esc cancel"
+                    }
+                    Row::Format => "←/→ format   ↓ location   Enter review   Esc cancel",
                 },
                 width,
                 primary,
@@ -124,7 +149,11 @@ fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>
         }
         Phase::Review(_) => {
             rows.extend(render_text_block(
-                "Text can contain private details. Check the destination before saving.",
+                if menu.format == Format::Roles {
+                    "Sanitize is on. Check the filename and destination before saving."
+                } else {
+                    "Text can contain private details. Check the destination before saving."
+                },
                 width,
                 alert,
                 &[],

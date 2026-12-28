@@ -134,3 +134,61 @@ async fn terminal_waiting_count_omits_pending_slot_and_never_requeues_it_on_clic
         server.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_queue_resumes_only_after_a_separate_review_and_completed_foreground_turn() {
+    for mini in [false, true] {
+        let (_root, server, mut term, release) = held_queue_turn(mini, "resume-review.jsonl").await;
+        if mini {
+            term.send(F12);
+            term.wait(ENTER);
+            term.wait("\x1b[?25l");
+        }
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"CONFIRMED_WAITING\x11\x18q");
+        screen.wait(
+            &mut term,
+            &["Queued prompts", "Ctrl+R Resume", "CONFIRMED_WAITING"],
+        );
+        // Input already arriving while the review is opening cannot consent.
+        term.send(b"\x12\x19");
+        screen.wait(
+            &mut term,
+            &[
+                "Resume queued prompts?",
+                "1. CONFIRMED_WAITING",
+                "Ctrl+Y Resume",
+            ],
+        );
+        term.send(b"\x19");
+        screen.check(&mut term, &["1 queued"], &["Resume queued prompts?"]);
+        assert_eq!(server.request_count(), 1);
+        if mini {
+            term.send(F12);
+            term.wait(LEAVE);
+            term.wait("Working");
+        }
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while server.request_count() < 2 {
+            term.pump();
+            assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+        }
+        term.wait(if mini { "Ready" } else { "ready" });
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].body.contains("CONFIRMED_WAITING"));
+        assert_eq!(requests[1].body.matches("CONFIRMED_WAITING").count(), 1);
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "Queued prompts",
+            "Ctrl+R Resume",
+            "Resume queued prompts?",
+            "Ctrl+Y Resume",
+        ] {
+            assert!(!public.contains(private), "{public}");
+        }
+        server.shutdown().await;
+    }
+}

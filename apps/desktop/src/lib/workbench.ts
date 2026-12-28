@@ -947,6 +947,28 @@ function settleSavedTools(turns: TurnView[], messages: readonly MessageDto[], bu
     closeUnreportedTools(turn, index === turns.length - 1 ? owner : undefined));
 }
 
+function sameTitleOwner(a: SessionDto, b: SessionDto): boolean {
+  return a.id === b.id && a.created_at === b.created_at && a.parent_id === b.parent_id;
+}
+
+function validRevision(time: number): boolean {
+  return Number.isSafeInteger(time) && time >= 0;
+}
+
+// A snapshot may have been read just before a rename event arrived. Copy
+// only the later title and sort time, never the cached owner, model or mode.
+function latestTitle(row: SessionDto, known?: SessionDto | null): SessionDto {
+  if (!known || typeof known.title !== 'string' || !sameTitleOwner(row, known) || !validRevision(known.updated_at) ||
+      !(known.updated_at > row.updated_at)) return row;
+  return { ...row, title: known.title.trim() ? known.title : row.title, updated_at: known.updated_at };
+}
+
+function uniqueRows(rows: SessionDto[]): Map<string, SessionDto | null> {
+  const unique = new Map<string, SessionDto | null>();
+  for (const row of rows) unique.set(row.id, unique.has(row.id) ? null : row);
+  return unique;
+}
+
 /**
  * Hydrate from `bootstrap` / `set_model` / `open_workspace`.
  *
@@ -1060,20 +1082,23 @@ export function stateFromSnapshot(
     }
   }
 
-  // The rail can lag the displayed chat. Keep its title and ordering, but
-  // use the displayed mode and recorded model. Never promote a worker to a
-  // root if either record identifies a parent. This also protects one-turn
-  // Fast consent and command-specific attachment checks.
+  // The rail can lag the displayed chat. Use the latest known title for
+  // this exact owner and the displayed mode and recorded model. Never
+  // promote a worker to a root if either record identifies a parent. This
+  // also protects one-turn Fast consent and command-specific attachment checks.
   const displayed = snapshot.session;
-  const sessions = sortSessionsNewestFirst(snapshot.sessions.map((listed) => {
+  const previousRows = !fresh && previous.workspacePath === snapshot.workspace_path
+    ? uniqueRows(previous.sessions) : null;
+  const sessions = sortSessionsNewestFirst(snapshot.sessions.map((item) => {
+    const listed = latestTitle(latestTitle(item, displayed), previousRows?.get(item.id));
     if (!displayed || displayed.id !== listed.id) return listed;
     const parent_id = displayed.parent_id ?? listed.parent_id;
     if (listed.parent_id === parent_id && listed.mode === displayed.mode &&
         listed.model_id === displayed.model_id) return listed;
     return { ...listed, parent_id, mode: displayed.mode, model_id: displayed.model_id };
   }));
-  const activeSession = snapshot.session
-    ? (sessions.find((session) => session.id === snapshot.session?.id) ?? snapshot.session)
+  const activeSession = displayed
+    ? (sessions.find((session) => session.id === displayed.id) ?? latestTitle(displayed, previousRows?.get(displayed.id)))
     : null;
   const base = previous ?? initialState();
   const selected = sameSession ? resolveTool(turns, previous.selectedToolCallId, previous.selectedToolOwner) : null;
@@ -1154,7 +1179,8 @@ export function stateFromSessionDetail(
   state: WorkbenchState,
   detail: SessionDetail,
 ): WorkbenchState {
-  const session = detail.session;
+  const listed = state.sessions.filter(row => row.id === detail.session.id);
+  const session = latestTitle(detail.session, listed.length === 1 ? listed[0] : null);
   const busy = detail.busy === true;
   const listFromWire = detail.running_session_ids;
   const runningSessionIds = Array.isArray(listFromWire)
@@ -1242,8 +1268,8 @@ function applySessionCreated(
   // The host announces the new row separately from its full snapshot.
   // A late announcement has no origin, and may predate a later rename.
   const listed = state.sessions.find(row => row.id === event.session_id);
-  if (event.parent_id === null && listed?.parent_id === null && listed.fork_origin &&
-      listed.created_at === event.created_at) return state;
+  if (listed && listed.parent_id === event.parent_id && listed.created_at === event.created_at &&
+      (listed.fork_origin || listed.title.trim() || listed.updated_at > event.created_at)) return state;
   const session: SessionDto = {
     id: event.session_id,
     parent_id: event.parent_id,
@@ -1343,39 +1369,35 @@ export function hiddenHandoffBoard(
   return received === target ? null : received;
 }
 
-function applySessionUpdated(
+export function applySessionUpdated(
   state: WorkbenchState,
   event: Extract<AgentEvent, { type: 'session_updated' }>,
 ): WorkbenchState {
+  const { session_id: id, updated_at: time } = event;
+  if (!id || !validRevision(time) || (event.title != null && typeof event.title !== 'string')) return state;
+  const rows = state.sessions.filter(row => row.id === id);
+  const listed = rows[0];
+  const active = state.activeSession?.id === id ? state.activeSession : null;
+  if (rows.length > 1 || (!!active !== (state.activeSessionId === id)) ||
+      (active && listed && !sameTitleOwner(active, listed))) return state;
+  const row = active ?? listed;
+  if (!row) return state;
   const title = event.title?.trim();
-  let next = state;
-  const existing = state.sessions.find((session) => session.id === event.session_id);
-  if (existing) {
-    const updated: SessionDto = {
-      ...existing,
-      updated_at: event.updated_at,
-      ...(title ? { title } : {}),
-    };
-    next = {
-      ...next,
-      sessions: sortSessionsNewestFirst(
-        next.sessions.map((session) => (session.id === event.session_id ? updated : session)),
-      ),
-    };
-    if (next.activeSession?.id === event.session_id) {
-      next = { ...next, activeSession: updated };
-    }
-  } else if (state.activeSession?.id === event.session_id) {
-    next = {
-      ...next,
-      activeSession: {
-        ...state.activeSession,
-        updated_at: event.updated_at,
-        ...(title ? { title } : {}),
-      },
-    };
+  const current = Math.max(row.updated_at, listed?.updated_at ?? 0);
+  // A later non-title touch can arrive before the first generated name.
+  // Only fill an empty label in that case, without backdating the chat.
+  if (time < current && (!title || row.title.trim() || listed?.title.trim() || time < row.created_at)) {
+    return state;
   }
-  return next;
+  const updated_at = Math.max(time, current);
+  const update = (item: SessionDto) => item.updated_at === updated_at && (!title || title === item.title)
+    ? item : { ...item, updated_at, title: title || item.title };
+  const updated = listed && update(listed);
+  const activeSession = active ? (active === listed ? updated : update(active)) : state.activeSession;
+  if (activeSession === state.activeSession && updated === listed) return state;
+  const sessions = updated === listed ? state.sessions
+    : sortSessionsNewestFirst(state.sessions.map(item => item === listed ? updated : item));
+  return { ...state, sessions, activeSession };
 }
 
 function enqueuePermission(state: WorkbenchState, request: PermissionRequest): WorkbenchState {

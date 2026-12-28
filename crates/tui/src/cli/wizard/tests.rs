@@ -881,6 +881,39 @@ fn focus_option(wizard: &mut Wizard<'_>, label: &str) {
 }
 
 #[test]
+fn wizard_masks_pending_mcp_labels_without_changing_the_target_or_payload() {
+    let root = root();
+    let command = |value: &str| words(&["mcp", "label", "project_docs", "--set", value]);
+    let mut wizard = Wizard::new(&root, &command("NorthField")).unwrap();
+    focus_option(&mut wizard, "--set");
+    let form = screen::paint(&mut wizard, 96, 20);
+    assert!(form.contains("project_docs") && form.contains("••••••"));
+    assert!(!form.contains("NorthField"));
+    key(&mut wizard, KeyCode::Enter);
+    let editor = screen::paint(&mut wizard, 96, 20);
+    assert!(editor.contains("Masked value") && !editor.contains("NorthField"));
+    wizard.handle(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    type_text(&mut wizard, "South Ridge");
+    assert!(!screen::paint(&mut wizard, 96, 20).contains("South Ridge"));
+    key(&mut wizard, KeyCode::Enter);
+    key(&mut wizard, KeyCode::F(10));
+    let review = screen::paint(&mut wizard, 96, 20);
+    assert!(
+        review.contains("project_docs") && review.contains("--set") && review.contains("••••••")
+    );
+    assert!(!review.contains("NorthField") && !review.contains("South Ridge"));
+    let expected = Cli::try_parse_from(
+        std::iter::once(OsString::from(BIN_NAME)).chain(command("South Ridge")),
+    )
+    .unwrap();
+    assert_eq!(wizard.approved.as_deref(), Some(&expected));
+    assert!(matches!(key(&mut wizard, KeyCode::Char('n')), Step::Cancel));
+}
+
+#[test]
 fn wizard_space_browses_choice_hints_without_reinterpreting_json_or_changing_an_alias() {
     let root = root();
     let args = words(&["run", "--format", "opencode-json", "review"]);
@@ -1069,4 +1102,184 @@ fn wizard_validates_prefilled_numbers_and_restores_only_public_fixed_defaults() 
             .iter()
             .all(|f| f.number_default().is_none()));
     }
+}
+
+#[test]
+fn wizard_batch_count_validates_before_collecting_and_saves_only_complete_appends() {
+    let root = root();
+    let args = words(&[
+        "mcp",
+        "add",
+        "docs",
+        "--global",
+        "--env",
+        "FIRST=private-zero",
+        "--",
+        "private-command",
+    ]);
+    let mut wizard = Wizard::new(&root, &args).unwrap();
+    focus_option(&mut wizard, "--global");
+    ctrl(&mut wizard, 'n');
+    assert!(wizard.batch.is_none());
+    focus_option(&mut wizard, "--env");
+    let screen = screen::paint(&mut wizard, 40, 9);
+    assert!(
+        screen.contains("Ctrl+N Batch")
+            && screen.contains("←→ Item")
+            && screen.contains("Ctrl+C Cancel"),
+        "{screen}"
+    );
+    ctrl(&mut wizard, 'n');
+    assert!(screen::paint(&mut wizard, 40, 9).contains("Enlarge"));
+    key(&mut wizard, KeyCode::Enter);
+    assert!(wizard.editor.is_none());
+    let count = screen::paint(&mut wizard, 60, 15);
+    assert!(count.contains("Count   1"), "{count}");
+    assert!(matches!(key(&mut wizard, KeyCode::Esc), Step::Stay));
+    assert!(wizard.batch.is_none() && wizard.editor.is_none());
+    ctrl(&mut wizard, 'n');
+    key(&mut wizard, KeyCode::End);
+    key(&mut wizard, KeyCode::Up);
+    assert_eq!(wizard.batch.as_ref().unwrap().count, BATCH_LIMIT);
+    key(&mut wizard, KeyCode::Home);
+    type_text(&mut wizard, "jj");
+    key(&mut wizard, KeyCode::Enter);
+    assert!(wizard.editor.is_none());
+    assert!(wizard
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("greater than or equal to 1"));
+    for discard in [true, false] {
+        if discard {
+            type_text(&mut wizard, "kk");
+        } else {
+            ctrl(&mut wizard, 'n');
+            key(&mut wizard, KeyCode::Up);
+        }
+        assert!(wizard.error.is_none());
+        wizard.handle(Event::Paste("1\r".into()));
+        assert_eq!(wizard.batch.as_ref().unwrap().count, 2);
+        key(&mut wizard, KeyCode::F(10));
+        assert!(wizard.approved.is_none());
+        key(&mut wizard, KeyCode::Enter);
+        key(&mut wizard, KeyCode::Enter);
+        assert!(wizard.error.is_some() && wizard.editor.is_some());
+        type_text(&mut wizard, "A=private-one");
+        key(&mut wizard, KeyCode::Enter);
+        ctrl(&mut wizard, 'r');
+        key(&mut wizard, KeyCode::F(10));
+        assert!(wizard.approved.is_none());
+        let field = &wizard.fields.as_ref().unwrap()[wizard.selected];
+        assert_eq!(field.values, ["FIRST=private-zero"]);
+        assert_eq!(field.selected, 0);
+        wizard.handle(Event::Paste("B=private two".into()));
+        let masked = screen::paint(&mut wizard, 60, 15);
+        assert!(
+            !masked.contains("private") && masked.contains("2 of 2") && masked.contains("••••"),
+            "{masked}"
+        );
+        if discard {
+            key(&mut wizard, KeyCode::Esc);
+            assert!(wizard.batch.is_none() && wizard.editor.is_none());
+            let field = &wizard.fields.as_ref().unwrap()[wizard.selected];
+            assert_eq!(field.values, ["FIRST=private-zero"]);
+            assert_eq!(field.selected, 0);
+        } else {
+            key(&mut wizard, KeyCode::Enter);
+        }
+    }
+    let field = &wizard.fields.as_ref().unwrap()[wizard.selected];
+    assert_eq!(
+        field.values,
+        ["FIRST=private-zero", "A=private-one", "B=private two"]
+    );
+    assert_eq!(field.selected, 2);
+    assert!(wizard.batch.is_none() && wizard.editor.is_none());
+    assert_eq!(
+        confirm(&mut wizard),
+        Cli::try_parse_from([
+            BIN_NAME,
+            "mcp",
+            "add",
+            "docs",
+            "--global",
+            "--env",
+            "FIRST=private-zero",
+            "--env",
+            "A=private-one",
+            "--env",
+            "B=private two",
+            "--",
+            "private-command"
+        ])
+        .unwrap()
+    );
+}
+
+#[test]
+fn wizard_confirmation_keeps_enter_inert_until_a_fully_displayed_answer_and_disarms_changes() {
+    let root = root();
+    let mut wizard = Wizard::new(&root, &words(&["debug", "paths", "home"])).unwrap();
+    let paint = |wizard: &mut Wizard<'_>| screen::paint(wizard, 50, 14);
+    let yes = |wizard: &mut Wizard<'_>| {
+        key(wizard, KeyCode::Right);
+        assert!(paint(wizard).contains("[No]"));
+        key(wizard, KeyCode::Char('l'));
+        assert!(paint(wizard).contains("[Yes]"));
+    };
+    key(&mut wizard, KeyCode::F(10));
+    key(&mut wizard, KeyCode::Right);
+    assert!(wizard.answer.is_none());
+    assert!(paint(&mut wizard).contains("Enter Confirm"));
+    assert!(matches!(key(&mut wizard, KeyCode::Enter), Step::Stay));
+    key(&mut wizard, KeyCode::Left);
+    assert!(matches!(key(&mut wizard, KeyCode::Enter), Step::Stay));
+    for event in [
+        Event::FocusLost,
+        Event::Resize(50, 14),
+        Event::Paste("y\r".into()),
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        )),
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+        Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+    ] {
+        yes(&mut wizard);
+        assert!(matches!(wizard.handle(event), Step::Stay));
+        assert!(matches!(key(&mut wizard, KeyCode::Enter), Step::Stay));
+    }
+    for (width, height) in [(49, 14), (40, 9)] {
+        yes(&mut wizard);
+        screen::paint(&mut wizard, width, height);
+        let view = paint(&mut wizard);
+        assert!(!view.contains("[Yes]"), "{view}");
+        assert!(matches!(key(&mut wizard, KeyCode::Enter), Step::Stay));
+    }
+    yes(&mut wizard);
+    key(&mut wizard, KeyCode::Esc);
+    assert!(wizard.answer.is_none() && wizard.approved.is_none());
+    key(&mut wizard, KeyCode::F(10));
+    paint(&mut wizard);
+    assert!(matches!(key(&mut wizard, KeyCode::Enter), Step::Stay));
+    yes(&mut wizard);
+    assert!(matches!(key(&mut wizard, KeyCode::Enter), Step::Execute));
+
+    let mut long = Wizard::new(&root, &words(&["run", &"a".repeat(1200)])).unwrap();
+    key(&mut long, KeyCode::F(10));
+    assert!(paint(&mut long).contains("PgDn"));
+    key(&mut long, KeyCode::Right);
+    assert!(long.answer.is_none());
+    key(&mut long, KeyCode::End);
+    paint(&mut long);
+    yes(&mut long);
+    key(&mut long, KeyCode::Home);
+    key(&mut long, KeyCode::End);
+    paint(&mut long);
+    assert!(matches!(key(&mut long, KeyCode::Enter), Step::Stay));
+    key(&mut long, KeyCode::Char('h'));
+    assert!(paint(&mut long).contains("[No]"));
+    assert!(matches!(key(&mut long, KeyCode::Enter), Step::Cancel));
 }

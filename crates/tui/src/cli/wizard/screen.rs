@@ -140,7 +140,7 @@ fn row(area: Rect, y: u16, height: u16) -> Rect {
 
 fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
     let viewport = frame.area();
-    let listing = wizard.approved.is_none() && wizard.editor.is_none();
+    let listing = wizard.approved.is_none() && wizard.editor.is_none() && wizard.batch.is_none();
     let compact = listing && (viewport.width < 42 || viewport.height < 12);
     wizard.choice_clipped = false;
     wizard.too_small = if listing {
@@ -148,6 +148,16 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
     } else {
         viewport.width < 42 || viewport.height < 12
     };
+    let size = (viewport.width, viewport.height);
+    if wizard.too_small
+        || wizard
+            .answer
+            .as_ref()
+            .and_then(|answer| answer.shown)
+            .is_some_and(|old| old != size)
+    {
+        wizard.answer = None;
+    }
     if wizard.too_small {
         let notice = if listing {
             "Enlarge to 40 × 9 to choose. Ctrl+C cancels."
@@ -232,17 +242,31 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
             );
         }
         if wizard.scroll < wizard.last_scroll {
+            wizard.answer = None;
             details = "PgDn or End to review all options.".into();
+            hint = "Y Run   N Cancel   Esc Edit   ↑↓ Scroll";
         } else {
-            details = "Run this command with the selections above?".into();
+            details = if let Some(answer) = &mut wizard.answer {
+                answer.shown = Some(size);
+                if answer.run {
+                    "Run this command?   [Yes]   No"
+                } else {
+                    "Run this command?   Yes   [No]"
+                }
+            } else {
+                "Run this command with the selections above?"
+            }
+            .into();
+            hint = "Y Run   N Cancel   Esc Edit   ↑↓ Scroll\n←→ Choose   Enter Confirm";
         }
-        hint = "Y Run   N Cancel   Esc Edit   ↑↓ Scroll";
     } else if let (Some(fields), Some(edit)) = (&wizard.fields, &wizard.editor) {
         let field = &fields[edit.field];
         section = format!(
             "Edit {}{}",
             field.label,
-            if field.repeatable() {
+            if let Some(batch) = &wizard.batch {
+                format!(" · {} of {}", batch.entries.len() + 1, batch.count)
+            } else if field.repeatable() {
                 format!(" · {}", edit.index + 1)
             } else {
                 String::new()
@@ -288,6 +312,8 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
             details = "Masked value. Do not enter a provider key here.".into();
         } else if field.optional_value() {
             details = "Leave empty to use this option without a value.".into();
+        } else if wizard.batch.is_some() {
+            details = "Save all entries together or press Esc to discard this batch.".into();
         } else if field.repeatable() {
             details = "One entry at a time. Use + on this field to add another.".into();
         }
@@ -299,11 +325,28 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
                 row(body, 1, body.height - 1),
             );
         }
-        hint = if area.width >= 78 {
+        hint = if let Some(batch) = &wizard.batch {
+            if batch.entries.len() + 1 == batch.count {
+                "Enter Save all   Esc Discard all\nCtrl+U Clear   Ctrl+C Cancel"
+            } else {
+                "Enter Next   Esc Discard all\nCtrl+U Clear   Ctrl+C Cancel"
+            }
+        } else if area.width >= 78 {
             "Enter Save   Esc Back   Ctrl+U Clear   Ctrl+C Cancel\nCtrl+A/E Start/end   Ctrl+B/F Move   Ctrl+K Delete to end   Ctrl+W Delete word"
         } else {
             "Enter Save   Esc Back   Ctrl+U Clear   Ctrl+C Cancel"
         };
+    } else if let (Some(fields), Some(batch)) = (&wizard.fields, &wizard.batch) {
+        section = format!("Add {} entries", fields[wizard.selected].label);
+        frame.render_widget(
+            Paragraph::new(format!("Count   {}", batch.count)).style(accent),
+            row(body, 0, 1),
+        );
+        details = format!(
+            "Choose 1 to {} new entries. Existing entries stay in place.",
+            super::BATCH_LIMIT
+        );
+        hint = "↑↓ j/k Count   Enter Continue\nEsc Back   Ctrl+C Cancel";
     } else {
         let mut list = Vec::new();
         let selected = wizard.browsing.unwrap_or(wizard.selected);
@@ -397,7 +440,12 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
             } else if focused.is_some_and(|field| field.browsable() && !field.repeatable()) {
                 "↑↓ j/k Move  Enter Edit  Space Choose\nDel  F10 Review  Esc Back  Ctrl+C Cancel"
             } else if focused.is_some_and(|field| field.repeatable()) {
-                "↑↓ j/k Move  Enter Edit  ←→ Item  + Add\nDel  F10 Review  Esc Back  Ctrl+C Cancel"
+                if area.width >= 58 {
+                    "↑↓ j/k Move  Enter Edit  ←→ Item  + Add  Ctrl+N Batch\nDel Clear  F10 Review  Esc Back  Ctrl+C Cancel"
+                } else {
+                    details = format!("Ctrl+N Batch · {details}");
+                    "↑↓ j/k Move  Enter Edit  ←→ Item  + Add\nDel  F10 Review  Esc Back  Ctrl+C Cancel"
+                }
             } else if focused.is_some_and(|field| field.switch()) {
                 "↑↓ j/k Move  Enter Toggle  Del Clear\nF10 Review   Esc Back   Ctrl+C Cancel"
             } else {

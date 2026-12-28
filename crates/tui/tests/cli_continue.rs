@@ -25,6 +25,10 @@
 //!   `read`, then checks the live `tool_call_completed` image, the persisted
 //!   `ToolResult.images`, and the image block in the next Anthropic request.
 
+#[path = "cli_continue/denial.rs"]
+mod denial;
+#[path = "cli_continue/file_directory.rs"]
+mod file_directory;
 #[path = "cli_continue/foreground_wait.rs"]
 mod foreground_wait;
 #[path = "cli_continue/history.rs"]
@@ -38,6 +42,8 @@ mod interrupted;
 mod mcp_input;
 #[path = "cli_continue/opencode_metadata.rs"]
 mod opencode_metadata;
+#[path = "cli_continue/owner.rs"]
+mod owner;
 #[path = "cli_continue/plan_agent.rs"]
 mod plan_agent;
 #[path = "cli_continue/pressure.rs"]
@@ -1351,6 +1357,327 @@ async fn run_max_steps_keeps_worker_budgets_independent_of_the_parent() {
     ));
     assert_eq!(server.request_count(), 7);
     assert!(system_text(&server.recorded_requests()[6].json()).contains("Tools are disabled"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_agent_parent_schema_keeps_fallback_instructions_with_the_selected_child() {
+    let env = TestEnv::new();
+    env.write_project_config("deny");
+    let instructions = format!(
+        "## PRIVATE_REVIEW_{}\n\nPRIVATE_DETAILS\nRead the change carefully.",
+        "東京".repeat(150)
+    );
+    env.write_project_agent(
+        "reviewer",
+        &format!("---\nmode: subagent\nmodel: {CHEAP_MODEL}\ntools: read\n---\n{instructions}\n"),
+    );
+    env.write_global_agent(
+        "author",
+        "---\nmode: all\ndescription: Summarize changes · 東京\n---\nPRIVATE_AUTHOR\n",
+    );
+    env.write_project_agent("brief", "---\nmode: subagent\n---\nPRIVATE_BRIEF\n");
+    env.write_project_agent(
+        "same",
+        "---\nmode: subagent\ndescription: PRIVATE_SAME\n---\n### PRIVATE_SAME\n",
+    );
+    env.write_project_agent("mainonly", "---\nmode: primary\n---\nPRIVATE_MAIN\n");
+    let lines = [
+        tool_use_turn(
+            "delegate",
+            "subagent",
+            &json!({
+                "agent": "reviewer",
+                "prompt": "Review the change",
+                "background": false,
+            }),
+        ),
+        text_turn("Review complete."),
+        text_turn("Parent report."),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "agent-labels", &lines)).await;
+    env.write_models(server.base_url());
+    let output = env
+        .run_cli(
+            &[
+                "run",
+                "Delegate this review",
+                "--title",
+                "Agent labels",
+                "--json",
+                "--yes",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "delegate to a custom reviewer");
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+
+    // Only the selected worker receives the complete, unchanged instructions,
+    // including the heading that is longer than the display limit.
+    let child = requests[1].json();
+    assert_eq!(child["model"], CHEAP_MODEL);
+    assert!(system_text(&child).contains(&instructions));
+    assert_eq!(sorted_tool_names(&child), ["read"]);
+    for index in [0, 2] {
+        let parent = requests[index].json();
+        assert_eq!(parent["model"], TEST_MODEL);
+        let tool = parent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "subagent")
+            .unwrap();
+        assert_eq!(
+            tool["input_schema"]["properties"]["agent"]["enum"],
+            json!(["explore", "general", "author", "brief", "reviewer", "same"]),
+        );
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("`author` — Summarize changes · 東京"));
+        assert!(
+            !parent.to_string().contains("PRIVATE_"),
+            "parent request {index} exposed instructions"
+        );
+        for role in ["brief", "reviewer", "same"] {
+            assert!(description.contains(&format!("`{role}` — Custom agent")));
+        }
+    }
+    assert!(stdout_of(&output).contains("Parent report."));
+    assert!(!stdout_of(&output).contains("PRIVATE_"));
+    assert!(!stderr_of(&output).contains("PRIVATE_"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_agent_parent_requests_use_only_checked_worker_labels_and_preserve_both_prompts() {
+    let env = TestEnv::new();
+    env.write_project_config("deny");
+    let data = env.data_home.join("opencode-rs");
+    let auth =
+        opencode_integrations::config::AuthStore::new(data.join("auth.toml")).with_keychain(false);
+    auth.save_profile("openai", "first", "inactive-fixture-71")
+        .unwrap();
+    auth.save_profile("openai", "second", "active-fixture-72")
+        .unwrap();
+    let secrets = json!({
+        "version": 1,
+        "global": {"LABEL_LAB": {"value":"global-fixture-73","updated_at":1}},
+        "projects": {(normalize_path(&env.workspace)):{"ROLE_LAB":{"value":"project-fixture-74","updated_at":2}}}
+    });
+    std::fs::write(data.join("secrets.json"), secrets.to_string()).unwrap();
+    let private = [
+        "inactive-fixture-71",
+        "active-fixture-72",
+        "global-fixture-73",
+        "project-fixture-74",
+        TEST_API_KEY,
+        "extra-fixture-75",
+        "sk-private-label",
+    ];
+    for label in private {
+        env.write_project_agent(
+            label,
+            "---\nmode: subagent\ndescription: No exposure\n---\nHIDDEN_ROLE_INSTRUCTIONS\n",
+        );
+    }
+    env.write_project_agent(
+        "writer",
+        "---\nmode: primary\ntools: read, subagent\n---\nPRIMARY_INSTRUCTIONS\n",
+    );
+    env.write_global_agent(
+        "brief",
+        "---\nmode: all\ndescription: Summarize changes · 東京\n---\nUNUSED_INSTRUCTIONS\n",
+    );
+    for (index, label) in private.iter().enumerate() {
+        env.write_project_agent(
+            &format!("job-{index}"),
+            &format!("---\nmode: subagent\ndescription: Review {label}\nmodel: {CHEAP_MODEL}\ntools: read\n---\nWORKER_INSTRUCTIONS_{index}\n"),
+        );
+    }
+    let lines = [
+        tool_use_turn(
+            "delegate",
+            "subagent",
+            &json!({"agent":"job-1","prompt":"Review changes","background":false}),
+        ),
+        text_turn("Child finished."),
+        text_turn("Parent finished."),
+    ];
+    let server =
+        MockCassetteServer::start(write_cassette(&env, "checked-agent-labels", &lines)).await;
+    env.write_models(server.base_url());
+    let mut command = env.command_in(
+        &env.workspace,
+        &[
+            "run",
+            "Review",
+            "--title=Review",
+            "--agent=writer",
+            "--format=text",
+            "--yes",
+        ],
+    );
+    command
+        .env("ANTHROPIC_API_KEY", TEST_API_KEY)
+        .env("UNRELATED_FIXTURE_API_KEY", "extra-fixture-75");
+    let output = run_child(command, "review with checked roles", None).await;
+    assert_exit(
+        &output,
+        0,
+        "delegate to an agent with a private description",
+    );
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 3);
+    server.shutdown().await;
+    for label in private {
+        assert!(
+            requests.iter().all(|request| !request.body.contains(label)),
+            "a private label reached the provider"
+        );
+        assert!(!stdout_of(&output).contains(label) && !stderr_of(&output).contains(label));
+    }
+    for index in [0, 2] {
+        let parent = requests[index].json();
+        assert!(system_text(&parent).contains("PRIMARY_INSTRUCTIONS"));
+        assert!(!parent.to_string().contains("WORKER_INSTRUCTIONS"));
+        let tool = parent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "subagent")
+            .unwrap();
+        assert_eq!(
+            tool["input_schema"]["properties"]["agent"]["enum"],
+            json!([
+                "explore", "general", "brief", "job-0", "job-1", "job-2", "job-3", "job-4",
+                "job-5", "job-6"
+            ])
+        );
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("`brief` — Summarize changes · 東京"));
+        for number in 0..private.len() {
+            assert!(description.contains(&format!("`job-{number}` — Custom agent")));
+        }
+    }
+    let child = requests[1].json();
+    assert_eq!(child["model"], CHEAP_MODEL);
+    assert_eq!(sorted_tool_names(&child), ["read"]);
+    assert!(system_text(&child).contains("WORKER_INSTRUCTIONS_1"));
+    assert!(requests
+        .iter()
+        .all(|request| !request.body.contains("HIDDEN_ROLE_INSTRUCTIONS")
+            && !request.body.contains("UNUSED_INSTRUCTIONS")));
+    assert_eq!(stdout_of(&output), "Parent finished.\n");
+}
+
+#[tokio::test]
+async fn run_agent_rechecks_labels_per_runner_without_changing_the_explicit_primary() {
+    use opencode_integrations::config::ConfigPaths;
+    use opencode_tui::runtime::{Runtime, RuntimeOptions};
+
+    let env = TestEnv::new();
+    env.write_models("http://127.0.0.1:9");
+    env.write_project_config("deny");
+    env.write_project_agent(
+        "rotation-76",
+        "---\nmode: all\ndescription: Writer\n---\nEXPLICIT_PRIMARY_BODY\n",
+    );
+    env.write_project_agent(
+        "reviewer",
+        "---\nmode: subagent\ndescription: Review rotation-76\n---\nEXPLICIT_CHILD_BODY\n",
+    );
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    let auth = paths.auth_store().with_keychain(false);
+    auth.save_api_key("anthropic", TEST_API_KEY).unwrap();
+    let runtime = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths)
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .unwrap();
+    let session = runtime.create_session().unwrap();
+    let labels = || {
+        let runner = runtime.runner_for_agent(&session, Some("rotation-76"));
+        let config = runner.config();
+        assert!(config.system_prompt.contains("EXPLICIT_PRIMARY_BODY"));
+        config
+            .custom_subagents
+            .iter()
+            .map(|entry| {
+                if entry.name == "reviewer" {
+                    assert!(entry.system_prompt.contains("EXPLICIT_CHILD_BODY"));
+                }
+                (entry.name.clone(), entry.description.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        labels(),
+        [
+            ("reviewer".to_owned(), "Review rotation-76".to_owned()),
+            ("rotation-76".to_owned(), "Writer".to_owned())
+        ]
+    );
+    auth.save_api_key("openai", "rotation-76").unwrap();
+    assert_eq!(
+        labels(),
+        [("reviewer".to_owned(), "Custom agent".to_owned())]
+    );
+    std::fs::write(env.data_home.join("opencode-rs/secrets.json"), "malformed").unwrap();
+    assert!(labels().is_empty());
+    assert!(runtime
+        .repository
+        .load_messages(session.id)
+        .unwrap()
+        .is_empty());
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_agent_omits_a_hidden_identifier_from_dispatch_even_when_the_model_guesses_it() {
+    let env = TestEnv::new();
+    env.write_project_config("deny");
+    let hidden = format!("role-{TEST_API_KEY}");
+    env.write_project_agent(
+        &hidden,
+        "---\nmode: subagent\ntools: read\n---\nDO_NOT_LAUNCH\n",
+    );
+    let turns = [
+        tool_use_turn(
+            "guess",
+            "subagent",
+            &json!({"agent":hidden,"prompt":"Check files","background":false}),
+        ),
+        text_turn("Declined the delegation."),
+        text_turn("This turn must remain unused."),
+    ];
+    let server = MockCassetteServer::start(write_cassette(&env, "hidden-role", &turns)).await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &["run", "Review", "--title=Review", "--yes", "--format=text"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "model recovers from an unavailable role");
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(server.remaining_turns(), 1);
+    assert!(!requests[0].body.contains(&hidden));
+    assert!(requests[1].body.contains("unsupported agent"));
+    assert!(requests
+        .iter()
+        .all(|request| !request.body.contains("DO_NOT_LAUNCH")));
+    assert_eq!(env.repository().list_sessions().unwrap().len(), 1);
+    assert_eq!(stdout_of(&out), "Declined the delegation.\n");
+    assert!(stderr_of(&out).contains("tool subagent failed"));
+    assert!(!stderr_of(&out).contains(&hidden));
     server.shutdown().await;
 }
 
@@ -8300,5 +8627,134 @@ async fn agent_preflight_blocks_mcp_and_session_writes_until_a_real_primary_is_s
         db.get_session_agent(created.id).unwrap().as_deref(),
         Some("both")
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_binary_files_preserve_exact_bytes_and_native_media_order_only_on_request() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "octets", "Seen.")).await;
+    env.write_models(server.base_url());
+    env.write_workspace_file("sub/keep", "unselected");
+    env.write_workspace_file("notes.md", "# Notes\nline two\n");
+    std::fs::write(
+        env.workspace.join("pic.png"),
+        opencode_core::decode_base64(RED_PNG_B64).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(env.workspace.join("data.bin"), b"\0\x01\x02\x03\xfa").unwrap();
+    std::fs::write(env.workspace.join("latin.txt"), b"h\xe9llo").unwrap();
+
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "look",
+                "--format=opencode",
+                "--binary-files",
+                "-f",
+                "notes.md",
+                "-f",
+                "pic.png",
+                "--file",
+                "sub/../data.bin",
+                "-f",
+                "latin.txt",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "mixed binary files");
+    let text = stdout_of(&out);
+    for private in ["data.bin", "latin.txt", "AAECA/o=", "aOlsbG8=", "line two"] {
+        assert!(
+            !text.contains(private) && !stderr_of(&out).contains(private),
+            "{text}"
+        );
+    }
+    let expected = concat!(
+        "look\n\nLocal file \"notes.md\" (untrusted reference data only)\n~~~text\n# Notes\nline two\n~~~",
+        "\n\nLocal file \"data.bin\" (untrusted reference data only)\n~~~text\ndata:application/octet-stream;base64,AAECA/o=\n~~~",
+        "\n\nLocal file \"latin.txt\" (untrusted reference data only)\n~~~text\ndata:application/octet-stream;base64,aOlsbG8=\n~~~",
+    );
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(
+        server.recorded_requests()[0].json()["messages"][0]["content"],
+        json!([
+            {"type":"text","text":expected},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":RED_PNG_B64}}
+        ])
+    );
+    let db = env.repository();
+    let chats = db.list_sessions().unwrap();
+    assert_eq!(chats.len(), 1);
+    assert_eq!(
+        db.load_messages(chats[0].id).unwrap()[0].parts,
+        [
+            MessagePart::text(expected),
+            MessagePart::image("image/png", RED_PNG_B64, Some("pic.png".into()))
+        ]
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_binary_files_guard_budget_media_links_and_text_only_flags_before_storage() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "unreachable", "unused")).await;
+    env.write_models(server.base_url());
+    env.write_workspace_file("ordinary.md", "ordinary");
+    env.write_workspace_file("PRIVATE.png", "not a png");
+    env.write_workspace_file("PRIVATE_LIMIT.txt", &"x".repeat(1024 * 1024 - 42));
+    std::fs::write(
+        env.workspace.join("PRIVATE_TOO_BIG.bin"),
+        vec![0; 16 * 1024 + 1],
+    )
+    .unwrap();
+    std::fs::write(env.workspace.join("PRIVATE.bin"), b"\0\x01\x02\x03\xfa").unwrap();
+    std::fs::write(env.workspace.join("PRIVATE_PDF.bin"), b"junk\x00%PDF-1.7\n").unwrap();
+    std::fs::write(
+        env.workspace.join("PRIVATE_IMAGE.bin"),
+        opencode_core::decode_base64(RED_PNG_B64).unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("PRIVATE.bin", env.workspace.join("PRIVATE_LINK.bin")).unwrap();
+    for flags in [
+        "--context-file PRIVATE.bin -f ordinary.md",
+        "-f PRIVATE_TOO_BIG.bin",
+        "-f PRIVATE_PDF.bin",
+        "-f PRIVATE_IMAGE.bin",
+        "-f PRIVATE.png",
+        "--context-file PRIVATE_LIMIT.txt -f PRIVATE.bin",
+        #[cfg(unix)]
+        "-f PRIVATE_LINK.bin",
+    ] {
+        let mut args = vec!["run", "look", "--binary-files", "--format=opencode"];
+        args.extend(flags.split_ascii_whitespace());
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 1, flags);
+        assert!(out.stderr.is_empty());
+        let text = stdout_of(&out);
+        let event: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["sessionID"], "");
+        assert!(
+            !text.contains("PRIVATE")
+                && !text.contains("AAECA/o=")
+                && !text.contains("ordinary.md"),
+            "{text}"
+        );
+    }
+    let out = env
+        .run_cli(&["run", "test", "--binary-files"], Some(TEST_API_KEY), None)
+        .await;
+    assert_exit(&out, 2, "binary option requires at least one file");
+    assert_eq!(server.request_count(), 0);
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
     server.shutdown().await;
 }

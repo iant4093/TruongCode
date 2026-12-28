@@ -45,15 +45,18 @@ const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
 const command = Object.getOwnPropertyDescriptor(document, 'execCommand');
 const writeText = vi.fn();
 const exec = vi.fn();
-async function render(rows = [current, next], sessions = [recent], mention = next.id) {
+async function render(rows = [current, next], sessions = [recent], mention = next.id, mixed = false) {
   const token = '@session:' + mention;
+  const reply = mixed
+    ? [mention, mention.toUpperCase(), token, '`' + mention + '`', '`' + token + '`', '`cli ' + mention + '`'].join('\n\n')
+    : 'See **' + token + '**';
   invoke.mockImplementation(async (name: string) => {
     switch (name) {
       case 'bootstrap': return snapshot({
         workspace_path: here, session: current, sessions: rows,
         messages: [
           userMessage(MESSAGE_ID, 'Review ' + token),
-          assistantMessage(MESSAGE_ID_2, [{ type: 'text', text: 'See **' + token + '**' }]),
+          assistantMessage(MESSAGE_ID_2, [{ type: 'text', text: reply }]),
         ],
       });
       case 'get_home_overview': return { workspace_path: here, projects, sessions };
@@ -67,7 +70,7 @@ async function render(rows = [current, next], sessions = [recent], mention = nex
     }
   });
   await act(async () => root.render(createElement(App)));
-  expect(chips()).toHaveLength(2);
+  expect(chips()).toHaveLength(mixed ? 6 : 2);
   expect(calls('closed_chat_owners')).toEqual([]);
 }
 
@@ -196,6 +199,34 @@ it('dismisses keyboard previews on Escape without trapping focus or leaving a na
   expect(card()).toBeNull();
   expect(calls('open_session_anywhere')).toEqual([]);
   expect(writeText).not.toHaveBeenCalled();
+});
+
+it('keeps prompt, bare, case-varied, explicit and code labels current through a delayed older rename', async () => {
+  const row = { ...next, id: 'abcdabdd-abcd-4abc-9abc-a1b2c3d4e5f6' };
+  await render([current, row], [], row.id, true);
+  const rename = (title: string, at: number) => act(async () => events.receive!({ payload: {
+    type: 'session_updated', session_id: row.id, title, updated_at: NOW + at,
+  } }));
+  await rename('Fresh title', 5);
+  expect(chips().map(chip => chip.textContent)).toEqual(Array(6).fill('Fresh title'));
+  await rename('Earlier title', 3);
+  expect(chips().map(chip => chip.textContent)).toEqual(Array(6).fill('Fresh title'));
+  expect(host.textContent).toContain('cli ' + row.id);
+  previewSurface();
+  await openMenu(chips()[5]);
+  const refreshes = calls('get_home_overview').length;
+  await rename('Earlier than that', 1);
+  expect(calls('get_home_overview')).toHaveLength(refreshes);
+  await choose('copy-title');
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('Fresh title');
+  await openMenu(chips()[5], 'F10');
+  expect(actions()).toContain('session-chip-copy-title');
+  await rename('Changed again', 8);
+  expect(chipMenu()).toBeNull();
+  expect(writeText).toHaveBeenCalledTimes(1);
+  expect(document.activeElement).toBe(host.querySelector('.workbench-scroll'));
+  expect(calls('open_session_anywhere')).toEqual([]);
+  expect(calls('closed_chat_owners')).toEqual([]);
 });
 
 it.each([100, 350])('drops a preview on a native rename after %i ms even if its visible prefix stays identical', async delay => {

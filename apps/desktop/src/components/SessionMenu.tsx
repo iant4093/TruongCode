@@ -24,6 +24,7 @@ import {
   Eye,
   EyeOff,
   FileDown,
+  FileJson,
   FileText,
   FileUp,
   Folder,
@@ -82,6 +83,7 @@ const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   'copy-summary': ShieldCheck,
   'save-json': FileDown,
   'save-markdown': FileText,
+  'save-opencode': FileJson,
   'import-json': FileUp,
   delete: Trash2,
 };
@@ -118,6 +120,7 @@ export function SessionMenu({
   muted,
   hidden,
   chatWindow,
+  openCodeExport,
   backgroundTab,
   crossProject = false,
   running = false,
@@ -135,6 +138,7 @@ export function SessionMenu({
   pinFolder?: boolean;
   pinMove?: SessionMenuOptions['pinMove'];
   chatWindow?: { blocked?: string };
+  openCodeExport?: { blocked?: string };
   isActive: boolean;
   /** True when the session is currently pinned (label flips to Unpin from top). */
   pinned: boolean;
@@ -185,6 +189,7 @@ export function SessionMenu({
     pinFolder,
     pinMove,
     chatWindow: isActive ? chatWindow : undefined,
+    openCodeExport: isActive ? openCodeExport : undefined,
     pinned,
     archived,
     unread,
@@ -384,7 +389,7 @@ export function SessionMenu({
                 }`}
                 title={item.hint ?? item.description}
                 data-session-action={item.id}
-                onKeyDown={item.id === 'stop' ? guardStopKey : undefined}
+                onKeyDown={item.id === 'stop' || item.id === 'save-opencode' ? guardStopKey : undefined}
                 disabled={item.disabled === true}
                 aria-disabled={item.disabled === true ? 'true' : undefined}
                 tabIndex={-1}

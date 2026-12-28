@@ -277,6 +277,19 @@ describe('Settings → Preferences — T69 question submit key', () => {
     expect(changes).toEqual([{ showSources: true }, { showSources: false }]);
   });
 
+  it('toggles empty Enter review independently from the regular follow-up preference', () => {
+    render({ followUpBehavior: 'queue' });
+    const row = rowByTitle(container, 'Review queued prompt with Enter');
+    expect(row.textContent).toContain('Sending requires confirmation');
+    const toggle = switchButton(row);
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    click(toggle);
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    click(toggle);
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(changes).toEqual([{ reviewQueuedOnEnter: true }, { reviewQueuedOnEnter: false }]);
+  });
+
   it('renders the row after Follow-up behavior with Enter selected and ⌘Enter / Ctrl+Enter options', () => {
     render();
     const group = container.querySelector(
@@ -285,6 +298,7 @@ describe('Settings → Preferences — T69 question submit key', () => {
     if (!group) throw new Error('preferences group not found');
     expect(rowTitles(group)).toEqual([
       'Follow-up behavior',
+      'Review queued prompt with Enter',
       'Submit question answers with',
       'Spellcheck',
       'Format on edit',

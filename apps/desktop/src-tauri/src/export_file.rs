@@ -177,11 +177,26 @@ pub fn write_session_export_file(raw_path: &str, json: &str) -> Result<PathBuf, 
 /// The destination comes directly from the Save As dialog. Never use the
 /// webview-controlled legacy replacement writer for recording bytes.
 pub(crate) fn write_recorded_session(path: &Path, body: &[u8]) -> Result<String, String> {
+    write_new_json(
+        path,
+        body,
+        "Could not save the recorded session.",
+        || Ok(()),
+    )
+}
+
+/// Save a bounded native JSON payload. Repeat the caller's owner check after
+/// flushing the temp file, immediately before the no-clobber commit.
+pub(crate) fn write_new_json(
+    path: &Path,
+    body: &[u8],
+    failed: &'static str,
+    validate: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
     use crate::attachments::recording::check_spelling;
     const INVALID: &str = "Choose a new local .json file.";
-    const FAILED: &str = "Could not save the recorded session.";
     if body.is_empty() || body.len() > MAX_SESSION_EXPORT_BYTES {
-        return Err(FAILED.into());
+        return Err(failed.into());
     }
     // Reject directory syntax before adding a default extension.
     check_spelling(path).map_err(|_| INVALID)?;
@@ -200,7 +215,7 @@ pub(crate) fn write_recorded_session(path: &Path, body: &[u8]) -> Result<String,
         Some(ext) if ext.eq_ignore_ascii_case("json") => path.to_path_buf(),
         _ => return Err(INVALID.into()),
     };
-    write_new_local(&path, body, INVALID, FAILED, || Ok(()))?;
+    write_new_local(&path, body, INVALID, failed, validate)?;
     Ok(path.to_string_lossy().into_owned())
 }
 

@@ -4,8 +4,8 @@
 // "Send next" action for queues held after a manual Stop (or restored after a
 // reload). Auto-drain after a naturally finished turn is orchestrated by App;
 // this component is presentation + local edit state only.
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent, MouseEvent } from 'react';
+import { memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent, MouseEvent, Ref } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -13,6 +13,7 @@ import {
   ListOrdered,
   Pencil,
   Play,
+  Search,
   SendHorizontal,
   Trash2,
   Undo2,
@@ -32,6 +33,8 @@ import type { QueueSteer, Withdrawal } from '../lib/queueSteer';
 import { queueEditContent, type QueueEdit, type QueueEditor } from '../lib/queueEdits';
 import { useQueueDrag } from './QueueDrag';
 import { firstPromptVisible, useQueueFocus } from '../lib/queueFocus';
+import { canReviewFromField, type ReviewFirstQueued } from '../lib/queueEnter';
+import type { SelectQueued } from '../lib/queueSearch';
 import { WithdrawSteer } from './PendingSteers';
 
 const COMPACT_QUEUE = '(max-height: 560px)';
@@ -73,11 +76,14 @@ export interface QueuedFollowUpsProps {
   /** Composer is locked (workspace resync / update in flight). */
   locked: boolean;
   paused?: boolean;
+  reviewFirstQueued?: Ref<ReviewFirstQueued>;
+  search?: { select: Ref<SelectQueued | null>; open: (anchor: HTMLElement | null) => void };
   steer?: {
     target: ActiveSteer | null;
     review?: QueueSteer;
     withdrawal?: { state: Withdrawal; disabled: boolean; request: () => void };
     open: (item: QueuedPrompt) => void;
+    fromComposer?: (field: HTMLTextAreaElement) => boolean;
     cancel: () => void;
     confirm: () => void;
   };
@@ -135,6 +141,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   cancelling,
   locked,
   paused,
+  reviewFirstQueued,
+  search,
   steer,
   onRemove,
   onDraft,
@@ -153,6 +161,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const reviewing = !!review && !review.delivery;
   const preview = useRef<HTMLPreElement>(null);
   const restoreSteer = useRef<QueuedPrompt | null>(null);
+  const sourceField = useRef<HTMLTextAreaElement | null>(null);
   const restoreEdit = useRef<string | null>(null);
   const [compact, setCompact] = useState(() =>
     typeof window !== 'undefined' && !!window.matchMedia?.(COMPACT_QUEUE).matches);
@@ -202,7 +211,13 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
       return;
     }
     restoreSteer.current = null;
+    const field = sourceField.current;
+    sourceField.current = null;
     if (document.activeElement !== document.body || !items.includes(original)) return;
+    if (field) {
+      if (canReviewFromField(field)) field.focus({ preventScroll: true });
+      return;
+    }
     const buttons = rootRef.current?.querySelectorAll<HTMLButtonElement>('[data-queue-steer]');
     Array.from(buttons ?? []).find(button => button.dataset.queueSteer === original.id)?.focus();
   }, [review, reviewing, items]);
@@ -356,9 +371,10 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
       closeEdit(id);
       return;
     }
-    if (event.key === 'Enter' && !event.shiftKey) {
+    if (event.key === 'Enter' && (!event.shiftKey || event.repeat)) {
       event.preventDefault();
       event.stopPropagation();
+      if (event.repeat) return;
       saveEdit(id);
     }
   }
@@ -382,7 +398,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const focus = useQueueFocus(rootRef, items, drag.pointerDrag);
   // A release must still belong to the queue and operation that was pressed.
   useLayoutEffect(() => focus.invalidate, [
-    items, moveDisabled, editor, steer, onSendNext, onRemove, onMove, onClear, onDraft, onEdit,
+    items, moveDisabled, editor, steer, search, onSendNext, onRemove, onMove, onClear, onDraft, onEdit,
   ]);
   const browse = !editing && !locked;
   const canSendNext = !busy && !cancelling && !locked && !editing;
@@ -392,6 +408,28 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   }, [checkFirst, inspecting]);
   const sending = items.some(row => row.sending);
   const unconfirmed = items.some(row => row.delivery && !row.sending);
+  const searchable = !!search && browse && !review && !cancelling && !sending && !checkFirst;
+  useImperativeHandle<SelectQueued | null, SelectQueued | null>(search?.select, () => !searchable ? null : (choice, action) => {
+    const { item, position } = choice;
+    const root = rootRef.current;
+    if (items[position - 1] !== item || !root?.isConnected ||
+        root.closest('[inert],[hidden],[aria-hidden="true"]') || root.querySelector('[data-queue-lifted]')) return;
+    if (action === 'edit') beginEdit(item);
+    else if (busy && steer?.target && canSteerQueued(item, steer.target.turn)) {
+      restoreSteer.current = item;
+      steer.open(item);
+    }
+  });
+  useImperativeHandle(reviewFirstQueued, () => field => {
+    const first = items[0];
+    const root = rootRef.current;
+    if (!first || !busy || !browse || review || cancelling || sending || unconfirmed || !steer?.target ||
+        !root?.isConnected || root.closest('[hidden],[inert],[aria-hidden="true"]') ||
+        root.querySelector('[data-queue-lifted]') || !canSteerQueued(first, steer.target.turn) ||
+        !steer.fromComposer?.(field)) return;
+    restoreSteer.current = first;
+    sourceField.current = field;
+  });
   const sendNextTitle = busy
     ? unconfirmed ? 'Check delivery after this turn' : 'Sends after this turn'
     : cancelling
@@ -464,6 +502,13 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
           <span className="followup-queue-note">Sends after this turn</span>
         )}
         <div className="followup-queue-head-actions">
+          {search && (
+            <button type="button" className="followup-queue-action followup-queue-search" disabled={!searchable}
+              aria-label="Search queued prompts" title="Search queued prompts" aria-haspopup="dialog"
+              onClick={event => { if (!rootRef.current?.querySelector('[data-queue-lifted]')) search.open(event.currentTarget); }}>
+              <Search size={13} aria-hidden="true" />
+            </button>
+          )}
           {!busy && (
             <button
               type="button"
@@ -556,7 +601,9 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                 <pre ref={preview} tabIndex={0} className="followup-steer-preview" role="region"
                   aria-label={'Full queued prompt ' + position} aria-describedby={listId + '-destination'}>{item.text}</pre>
                 {reviewing ? (
-                  <div className="followup-queue-edit-actions">
+                  // The row persists through cancellation. Never reuse an
+                  // ordinary row control as the next confirmation button.
+                  <div key="steer-controls" className="followup-queue-edit-actions">
                     <button type="button" className="button button-quiet" onClick={steer.cancel}>Cancel</button>
                     <button type="button" className="button button-primary" disabled={locked || !busy || cancelling}
                       aria-describedby={listId + '-destination'} onClick={(event) => {

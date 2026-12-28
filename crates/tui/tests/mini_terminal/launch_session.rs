@@ -142,6 +142,42 @@ fn terminal_missing_saved_model_is_explained_privately_but_an_invalid_explicit_m
 }
 
 #[test]
+fn terminal_missing_saved_model_and_stale_agent_are_private_on_both_screens() {
+    for mode in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cmd, db, old) = saved(dir.path(), mode);
+        db.update_session_model(old, format!("missing-{KEY}"))
+            .unwrap();
+        db.set_session_agent(old, Some("STALE_LABEL\u{2028}SECOND_LINE"))
+            .unwrap();
+        let before = db.load_messages(old).unwrap();
+        cmd.args(["--session", &old.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.check(
+            &mut term,
+            &[
+                "RECENT_REPLY",
+                "fixture",
+                "The saved model [hidden]",
+                "no longer loaded",
+            ],
+            &[KEY, "STALE_LABEL", "SECOND_LINE"],
+        );
+        term.shutdown();
+        let all = String::from_utf8_lossy(&term.bytes);
+        for private in [KEY, "STALE_LABEL", "SECOND_LINE", "\u{2028}"] {
+            assert!(!all.contains(private));
+        }
+        assert!(!Pty::primary(&term.bytes).contains("The saved model"));
+        assert_eq!(db.get_session(old).unwrap().unwrap().model_id, "fixture");
+        assert!(db.get_session_agent(old).unwrap().is_none());
+        assert_eq!(db.load_messages(old).unwrap(), before);
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn terminal_ambiguous_provider_does_not_open_or_fork_saved_history() {
     for mode in ["tui", "mini"] {
         let dir = tempfile::tempdir().unwrap();
@@ -306,6 +342,144 @@ fn terminal_agent_launch_blocks_ambiguous_overrides_before_opening_copying_or_on
             assert_eq!(db.list_sessions().unwrap().len(), 1);
             assert_eq!(db.load_messages(id).unwrap(), before);
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_agent_labels_hide_live_and_saved_values_while_preserving_the_selection() {
+    for layout in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = completion_choices::Workbench::new(root.path(), layout).await;
+        let inactive = "inactive-sample-608";
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        paths
+            .auth_store()
+            .save_api_key("inactive", inactive)
+            .unwrap();
+        let active = format!("author-{KEY}");
+        for name in [&active, &format!("reader-{inactive}")] {
+            bench.write(
+                &format!(".opencode/agents/{name}.md"),
+                "---\nmode: primary\n---\nPRIVATE_BODY_HIDDEN",
+            );
+        }
+        bench.write(".opencode/agents/guide.md", &format!("---\nmode: primary\ndescription: Notes for {KEY}\ntools: read\n---\nPRIVATE_BODY_GUIDE"));
+        bench
+            .db
+            .set_session_agent(bench.session, Some(&active))
+            .unwrap();
+        let (mut term, mut screen) = bench.launch();
+        let hidden = [KEY, inactive, "author-", "reader-", "Notes for"];
+        screen.check(&mut term, &["agent: (hidden)"], &hidden);
+        term.send(b"/agent missing\r");
+        screen.check(
+            &mut term,
+            &["/agent missing", "available primary agents: build, guide"],
+            &hidden,
+        );
+        assert_eq!(
+            bench.db.get_session_agent(bench.session).unwrap().as_ref(),
+            Some(&active)
+        );
+        term.send(&[0x7f; b"/agent missing".len()]);
+        term.send(b"/agent\r");
+        screen.check(
+            &mut term,
+            &[
+                "agent · current (hidden)",
+                "Search agents",
+                "guide",
+                "(hidden)  ·  tools: Only: read",
+            ],
+            &hidden,
+        );
+        term.send(b"author");
+        screen.check(&mut term, &["No matching primary agents"], &hidden);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["agent: (hidden)"],
+            &["No matching primary agents"],
+        );
+        bench.idle();
+        term.send(b"\x1b[Z");
+        screen.check(&mut term, &["Switched to the default Build agent"], &hidden);
+        assert!(bench.db.get_session_agent(bench.session).unwrap().is_none());
+        term.send(b"\x1b[Z");
+        screen.check(
+            &mut term,
+            &["Agent switched to `guide`", "agent: guide"],
+            &hidden,
+        );
+        assert_eq!(
+            bench
+                .db
+                .get_session_agent(bench.session)
+                .unwrap()
+                .as_deref(),
+            Some("guide")
+        );
+        let frames = String::from_utf8_lossy(&term.bytes);
+        assert!(hidden.iter().all(|value| !frames.contains(value)));
+        term.send(b"VISIBLE_GUIDE");
+        screen.wait(&mut term, &["VISIBLE_GUIDE"]);
+        let body = bench.send(term, screen, "VISIBLE_GUIDE", &hidden).await;
+        assert!(body["system"].to_string().contains("PRIVATE_BODY_GUIDE"));
+        assert!(!body["system"].to_string().contains("PRIVATE_BODY_HIDDEN"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_named_agent_keeps_its_hidden_model_on_the_wire_only() {
+    for layout in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = completion_choices::Workbench::new(root.path(), layout).await;
+        let model = format!("model-{KEY}");
+        let path = root.path().join("models.toml");
+        let catalog = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{catalog}\n[[models]]\nid='{model}'\nprovider='anthropic'\ncontext_window=8192\nmax_output=1024\n")).unwrap();
+        bench.write(
+            ".opencode/agents/guide.md",
+            &format!("---\nmode: primary\nmodel: {model}\n---\nPRIVATE_BODY_ROUTE"),
+        );
+        bench.write(
+            ".opencode/agents/observer.md",
+            &format!(
+                "---\nmode: primary\n---\n###\n  ## PRIVATE_BODY_CLIPPED{}\nsecond line",
+                "界".repeat(250)
+            ),
+        );
+        let (mut term, mut screen) = bench.launch();
+        term.send(b"/agent guide\r");
+        screen.check(
+            &mut term,
+            &["Agent switched to `guide` (model (hidden))", "agent: guide"],
+            &[KEY],
+        );
+        term.send(b"/agent\r");
+        screen.check(
+            &mut term,
+            &[
+                "agent · current guide",
+                "model: (hidden)",
+                "observer",
+                "Custom agent",
+            ],
+            &[KEY, "PRIVATE_BODY_ROUTE", "PRIVATE_BODY_CLIPPED"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["agent: guide"], &["Search agents", KEY]);
+        bench.idle();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains(KEY));
+        term.send(b"KEEP_PROFILE");
+        screen.wait(&mut term, &["KEEP_PROFILE"]);
+        let body = bench.send(term, screen, "KEEP_PROFILE", &[KEY]).await;
+        assert_eq!(body["model"], model);
+        assert!(body["system"].to_string().contains("PRIVATE_BODY_ROUTE"));
     }
 }
 
@@ -507,6 +681,44 @@ args = ["-c", 'printf started > "$1"', "probe", {}]
 }
 
 #[test]
+fn terminal_invalid_agent_suggests_only_public_names_before_forking() {
+    for mode in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cmd, db, old) = saved(dir.path(), mode);
+        let before = db.load_messages(old).unwrap();
+        let agents = dir.path().join("project/.opencode/agents");
+        fs::create_dir_all(&agents).unwrap();
+        let worker = format!("helper-{KEY}");
+        for (name, kind) in [
+            (format!("coach-{KEY}"), "primary"),
+            ("guide".to_owned(), "primary"),
+            (worker.clone(), "subagent"),
+        ] {
+            fs::write(
+                agents.join(format!("{name}.md")),
+                format!("---\nmode: {kind}\n---\nPRIVATE_INSTRUCTIONS"),
+            )
+            .unwrap();
+        }
+        cmd.args(["--session", &old.to_string(), "--fork", "--agent", &worker]);
+        let mut term = Pty::attach(cmd, false);
+        wait_for_export_exit(&mut term, 1);
+        let text = String::from_utf8_lossy(&term.bytes);
+        for private in [KEY, "PRIVATE_INSTRUCTIONS", ENTER, "RECENT_REPLY"] {
+            assert!(!text.contains(private));
+        }
+        assert!(text.contains("agent `[hidden]` is a subagent"), "{text}");
+        assert!(
+            text.contains("(available primary agents: build, guide)"),
+            "{text}"
+        );
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert_eq!(db.load_messages(old).unwrap(), before);
+        assert!(db.get_session_agent(old).unwrap().is_none());
+    }
+}
+
+#[test]
 fn terminal_unreadable_assistant_content_is_private_during_open_and_fork() {
     for mode in ["tui", "mini"] {
         for fork in [false, true] {
@@ -590,5 +802,80 @@ fn terminal_plan_agent_reopens_in_read_only_mode_without_creating_another_chat()
         assert_eq!(db.list_sessions().unwrap().len(), 1);
         assert_eq!(db.load_messages(old).unwrap(), before);
         assert!(!Pty::primary(&term.bytes).contains("RECENT_REPLY"));
+    }
+}
+
+#[test]
+fn terminal_fresh_unknown_model_waits_for_a_private_choice_or_cancel_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        for start in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut cmd, db, old) = saved(temp.path(), mode);
+            let before = db.load_messages(old).unwrap();
+            let input = format!("unknown-{KEY}");
+            cmd.args(["--model", &input]);
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.check(
+                &mut term,
+                &[
+                    "Requested model unavailable",
+                    "Model · fixture",
+                    "Enter Start chat",
+                    "Esc Cancel",
+                ],
+                &[
+                    KEY,
+                    "private_title",
+                    "RECENT_REPLY",
+                    "Remember as global default",
+                ],
+            );
+            assert_eq!(db.list_sessions().unwrap().len(), 1);
+            if start {
+                term.send(b"\r");
+                screen.check(
+                    &mut term,
+                    &["● ready", "fixture"],
+                    &["Requested model unavailable", "RECENT_REPLY", KEY],
+                );
+                term.shutdown();
+            } else {
+                term.send(b"\x1b");
+                wait_for_export_exit(&mut term, 130);
+                assert_eq!(db.list_sessions().unwrap().len(), 1);
+            }
+            assert_eq!(db.load_messages(old).unwrap(), before);
+            assert!(!String::from_utf8_lossy(&term.bytes).contains(KEY));
+            assert!(!Pty::primary(&term.bytes).contains("Requested model unavailable"));
+            assert!(!term.bytes.windows(4).any(|bytes| bytes == b"\x1b[6n"));
+            assert!(!temp
+                .path()
+                .join("config/opencode-rs/opencode.toml")
+                .exists());
+        }
+    }
+}
+
+#[test]
+fn terminal_missing_model_never_redirects_startup_input_or_unsupported_variants() {
+    for mode in ["tui", "mini"] {
+        for flags in [
+            &["--model", "no-such-model", "--prompt", "never dispatch"][..],
+            &["--model", "fixture#missing-variant"],
+            &["--model", "absent#default"],
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut cmd, db, old) = saved(temp.path(), mode);
+            let before = db.load_messages(old).unwrap();
+            cmd.args(flags);
+            let mut term = Pty::attach(cmd, false);
+            wait_for_export_exit(&mut term, 1);
+            let text = String::from_utf8_lossy(&term.bytes);
+            assert!(text.contains("error:") && !text.contains(ENTER), "{text}");
+            assert!(!text.contains("never dispatch"));
+            assert_eq!(db.list_sessions().unwrap().len(), 1);
+            assert_eq!(db.load_messages(old).unwrap(), before);
+        }
     }
 }

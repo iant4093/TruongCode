@@ -56,9 +56,11 @@ fn write_line(out: &mut impl Write, data: &Value) -> io::Result<()> {
 /// config diagnostic into the machine-readable startup failure.
 pub(super) enum RunStage {
     Options,
+    DenialOutputConflict,
     Output,
     Input,
     Attachments,
+    File(usize),
     Workspace,
     Session,
     Model,
@@ -80,9 +82,16 @@ impl RunStage {
             }
             _ => match self {
                 Self::Options => "Check the run options and session title.",
+                Self::DenialOutputConflict => super::DENIAL_OUTPUT_CONFLICT,
                 Self::Output => "Check the requested output file or JSON schema.",
                 Self::Input => "Supply a nonempty prompt or attachment and valid UTF-8 input.",
                 Self::Attachments => "Check the attachment paths, formats and size limits.",
+                Self::File(position) => {
+                    return write_startup_failure(
+                        out,
+                        &format!("Cannot attach --file #{position}. Choose a regular file. Directories are unsupported in --format opencode. Check the attachment paths, formats and size limits."),
+                    );
+                }
                 Self::Workspace => "The selected workspace or worktree is unavailable.",
                 Self::Session => "Could not open the requested session in this workspace.",
                 Self::Model => "Check the selected model, provider and local configuration.",
@@ -95,6 +104,10 @@ impl RunStage {
 }
 
 pub(super) fn startup_failure(out: &mut impl Write, message: &'static str) -> io::Result<()> {
+    write_startup_failure(out, message)
+}
+
+fn write_startup_failure(out: &mut impl Write, message: &str) -> io::Result<()> {
     write_line(
         out,
         &json!({

@@ -445,13 +445,68 @@ pub(super) fn load_with_global(
     paths: &ConfigPaths,
     text: Option<String>,
 ) -> Result<Config, ConfigError> {
+    let (global, project) = read_layers(paths, text)?;
+    merge_layers(global, project, &paths.global_config)
+}
+
+fn read_layers(
+    paths: &ConfigPaths,
+    text: Option<String>,
+) -> Result<(ConfigLayer, ConfigLayer), ConfigError> {
     let global = load_layer(&paths.global_config, PermissionScope::Global, text)?;
     let project = load_layer(
         &paths.project_config,
         PermissionScope::Project,
         read_project_text(&paths.workspace_root, &paths.project_config)?,
     )?;
-    merge_layers(global, project, &paths.global_config)
+    Ok((global, project))
+}
+
+/// Typed, non-identifying fields declared in one local settings document.
+/// These are inputs to merging. For effective values use the accompanying
+/// config, especially for options either document can disable.
+pub struct ConfigDocument {
+    /// Source of the declarations.
+    pub scope: PermissionScope,
+    /// Limit on model steps in a turn.
+    pub max_steps_per_turn: Option<usize>,
+    /// Whether automatic compaction is enabled in this document.
+    pub auto_compaction: Option<bool>,
+    /// Whether compaction may run in the background.
+    pub background_compaction: Option<bool>,
+    /// Fractional legacy compaction threshold, if supplied.
+    pub compaction_threshold: Option<f64>,
+    /// Only trusted global timeout overrides are eligible.
+    pub provider_timeouts: ProviderTimeoutSettings,
+    /// Count of configured global servers, excluding untrusted declarations.
+    pub mcp_server_count: usize,
+}
+
+/// Load the checked config and present documents in descending priority
+/// from the same reads. The merged rules, including their scopes, are the
+/// authority for permission diagnostics. Never print a raw config or rule.
+pub fn load_config_documents(
+    paths: &ConfigPaths,
+) -> Result<(Config, Vec<ConfigDocument>), ConfigError> {
+    let (global, project) = read_layers(paths, read_optional_text(&paths.global_config)?)?;
+    let documents = [
+        (PermissionScope::Project, &project),
+        (PermissionScope::Global, &global),
+    ]
+    .into_iter()
+    .filter(|(_, layer)| layer.present)
+    .map(|(scope, layer)| ConfigDocument {
+        scope,
+        max_steps_per_turn: layer.max_steps_per_turn,
+        auto_compaction: layer.auto_compaction,
+        background_compaction: layer.background_compaction,
+        compaction_threshold: layer.compaction_threshold,
+        provider_timeouts: layer.provider_timeouts,
+        mcp_server_count: layer.mcp_servers.len(),
+    })
+    .collect();
+    let config = merge_layers(global, project, &paths.global_config)?;
+    Ok((config, documents))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -606,6 +661,7 @@ struct RawMcpServer {
 }
 
 struct ConfigLayer {
+    present: bool,
     provider_timeouts: ProviderTimeoutSettings,
     default_model: Option<String>,
     compaction_buffer: Option<CompactionBuffer>,
@@ -646,6 +702,7 @@ fn load_layer(
 ) -> Result<ConfigLayer, ConfigError> {
     let Some(source) = source else {
         return Ok(ConfigLayer {
+            present: false,
             provider_timeouts: ProviderTimeoutSettings::default(),
             default_model: None,
             compaction_threshold: None,
@@ -820,6 +877,7 @@ fn parse_layer(
     };
 
     Ok(ConfigLayer {
+        present: true,
         provider_timeouts: if scope == PermissionScope::Global {
             ProviderTimeoutSettings::from_global(raw.provider_timeouts, path)?
         } else {

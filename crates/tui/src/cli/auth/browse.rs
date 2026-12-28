@@ -30,15 +30,16 @@ const POPULAR: &[&str] = &[
     "google",
 ];
 
-enum Route<'a> {
+#[derive(Clone, Copy)]
+pub(super) enum Route<'a> {
     Provider(&'a str),
     Server(&'a McpServerConfig),
 }
 
-struct Entry<'a> {
-    route: Route<'a>,
-    label: String,
-    hint: &'static str,
+pub(super) struct Entry<'a> {
+    pub(super) route: Route<'a>,
+    pub(super) label: String,
+    pub(super) hint: &'static str,
 }
 
 /// Never echo settings that may contain credentials. Authorization scheme
@@ -62,7 +63,7 @@ fn private_setting(name: &str, server: &McpServerConfig) -> bool {
 
 /// Check across services too. In particular, the name of one provider's
 /// profile might contain the saved token of a removed MCP registration.
-pub(super) fn private(
+pub(in crate::cli) fn private(
     name: &str,
     servers: &BTreeMap<String, McpServerConfig>,
     saved: &BTreeMap<String, StoredServerAuth>,
@@ -182,23 +183,7 @@ pub(in crate::cli) async fn pick(
     }
     services.sort_by_key(|(rank, _)| *rank);
     entries.extend(services.into_iter().map(|(_, entry)| entry));
-    let rows: Vec<_> = entries
-        .iter()
-        .map(|entry| Choice {
-            name: &entry.label,
-            hint: entry.hint,
-            private: false,
-        })
-        .collect();
-    let labels = Labels {
-        title: "Connect an integration",
-        prompt: "Integration number or name",
-        empty: "No integrations found",
-        invalid_number: "Choose a listed integration number.",
-    };
-    let index = choose_account(AccountField::Integration, labels, &rows)?
-        .ok_or_else(|| CliError::Message("Cancelled.".into()))?;
-    match entries[index].route {
+    match choose(&entries, "Connect an integration")? {
         Route::Provider(id) => Ok(Pick::Provider(id.to_owned())),
         Route::Server(server) => {
             let original = previous.remove(&server.name);
@@ -208,4 +193,27 @@ pub(in crate::cli) async fn pick(
                 .map(Pick::Finished)
         }
     }
+}
+
+pub(super) fn choose<'a>(
+    entries: &[Entry<'a>],
+    title: &'static str,
+) -> Result<Route<'a>, CliError> {
+    let rows: Vec<_> = entries
+        .iter()
+        .map(|entry| Choice {
+            name: &entry.label,
+            hint: entry.hint,
+            private: false,
+        })
+        .collect();
+    let labels = Labels {
+        title,
+        prompt: "Integration number or name",
+        empty: "No integrations found",
+        invalid_number: "Choose a listed integration number.",
+    };
+    let index = choose_account(AccountField::Integration, labels, &rows)?
+        .ok_or_else(|| CliError::Message("Cancelled.".into()))?;
+    Ok(entries[index].route)
 }

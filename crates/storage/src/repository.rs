@@ -53,8 +53,10 @@ mod import;
 pub use import::CheckedImport;
 mod import_open;
 mod move_session;
+mod prompt_failure;
 mod recording_export;
 mod request_draft;
+mod run_selection;
 mod runner_store;
 mod search_projection;
 mod session_delete;
@@ -75,6 +77,8 @@ pub use goals::SessionGoal;
 pub use move_session::SessionMoveReview;
 pub use recording_export::SessionExportHistory;
 pub use request_draft::ReviewedRequest;
+pub use run_selection::RunSelection;
+pub use runner_store::is_runner_recovery_hint;
 pub use runner_store::ChangeGuard;
 pub use search_projection::{
     RecordingSearch, SavedText, SearchBudget, SearchField, SearchProjection,

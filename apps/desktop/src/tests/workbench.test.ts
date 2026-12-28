@@ -351,6 +351,78 @@ describe('session_created / session_updated events', () => {
     expect(state.activeSession?.title).toBe('Fix the failing test');
     expect(state.activeSession?.updated_at).toBe(NOW + 5);
   });
+
+  it('keeps the last confirmed title and order over delayed, malformed or duplicate revisions', () => {
+    const state = baseState();
+    const event = {
+      type: 'session_updated', session_id: SESSION_ID, title: 'Confirmed', updated_at: NOW,
+    } as const;
+    const renamed = apply(state, event);
+    const newer = session({ id: SESSION_ID_2, title: 'Other', updated_at: NOW + 1 });
+    const listed = { ...renamed, sessions: [newer, ...renamed.sessions] };
+    for (const updated_at of [NOW - 1, NaN, -1, 1.5 + NOW, Infinity, 2 ** 53, String(NOW + 10), null]) {
+      expect(apply(listed, { ...event, updated_at: updated_at as number, title: 'Late' })).toBe(listed);
+    }
+    expect(apply(listed, event)).toBe(listed);
+    expect(apply(listed, { ...event, title: 5 as unknown as string, updated_at: NOW + 5 })).toBe(listed);
+    const sameTime = apply(listed, { ...event, title: 'Compatible tie' });
+    expect(sameTime.activeSession?.title).toBe('Compatible tie');
+    const moved = apply(sameTime, { ...event, title: undefined, updated_at: NOW + 2 });
+    expect(moved.sessions[0]).toMatchObject({ id: SESSION_ID, title: 'Compatible tie', updated_at: NOW + 2 });
+    expect(apply(moved, { ...event, title: 'Earlier rename' })).toBe(moved);
+    const unlisted = { ...moved, sessions: [] };
+    expect(apply(unlisted, event)).toBe(unlisted);
+    expect(apply(unlisted, { ...event, updated_at: NOW + 3 }).activeSession?.title).toBe('Confirmed');
+  });
+
+  it('accepts a delayed generated first title without moving a chat backwards or crossing a new owner', () => {
+    const blank = session({ title: '', created_at: NOW - 30, updated_at: NOW + 1 });
+    const state = stateFromSnapshot(snapshot({ session: blank, sessions: [blank] }));
+    const event = {
+      type: 'session_updated', session_id: blank.id, title: 'Initial title', updated_at: NOW,
+    } as const;
+    expect(apply(state, { ...event, updated_at: blank.created_at - 1 })).toBe(state);
+    const named = apply(state, event);
+    expect(named.activeSession).toEqual({ ...blank, title: event.title });
+    expect(named.sessions).toEqual([named.activeSession]);
+    const created = {
+      type: 'session_created', session_id: blank.id, title: '', created_at: blank.created_at,
+      parent_id: null, mode: blank.mode, model_id: blank.model_id, workspace_path: state.workspacePath,
+    } as const;
+    expect(apply(named, created)).toBe(named);
+    const latest = { ...event, updated_at: NOW + 3 };
+    for (const other of [
+      { ...state, sessions: [blank, blank] },
+      { ...state, sessions: [{ ...blank, parent_id: SESSION_ID_2 }] },
+      { ...state, sessions: [{ ...blank, created_at: blank.created_at + 2 }] },
+      { ...state, activeSessionId: SESSION_ID_2 },
+    ]) expect(apply(other, latest)).toBe(other);
+    for (const current of [
+      { ...state, activeSession: { ...blank, title: 'Newer', updated_at: NOW + 5 } },
+      { ...state, sessions: [{ ...blank, title: 'Newer', updated_at: NOW + 5 }] },
+    ]) expect(apply(current, latest)).toBe(current);
+  });
+
+  it('retains only newer same-owner title metadata over a late refresh or open', () => {
+    const old = session({ title: 'Old', updated_at: NOW });
+    const latest = { ...old, title: 'Renamed', updated_at: NOW + 2 };
+    const other = session({ id: SESSION_ID_2, title: 'Current' });
+    const viewing = stateFromSnapshot(snapshot({ session: other, sessions: [latest, other] }));
+    const row = { ...old, mode: 'plan' as const, model_id: 'model-at-open' };
+    const detail = { session: row, messages: [], model_id: row.model_id, mode: row.mode, busy: false,
+      reasoning_effort: null, reasoning_variants: [], running_session_id: null };
+    const opened = stateFromSessionDetail(viewing, detail);
+    expect(opened.activeSession).toEqual({ ...row, title: latest.title, updated_at: latest.updated_at });
+    expect(opened.sessions[0]).toEqual(opened.activeSession);
+    const snap = snapshot({ session: row, sessions: [row, other] });
+    expect(stateFromSnapshot(snap, viewing).activeSession).toEqual(opened.activeSession);
+    expect(stateFromSnapshot(snap, viewing, { fresh: true }).activeSession).toEqual(row);
+    expect(stateFromSnapshot({ ...snap, workspace_path: '/work/elsewhere' }, viewing).activeSession).toEqual(row);
+    for (const changed of [
+      { ...row, created_at: old.created_at + 1 }, { ...row, parent_id: SESSION_ID_2 },
+      { ...row, updated_at: NOW + 4 }, { ...row, updated_at: latest.updated_at },
+    ]) expect(stateFromSessionDetail(viewing, { ...detail, session: changed }).activeSession).toEqual(changed);
+  });
 });
 
 describe('streaming text and reasoning', () => {

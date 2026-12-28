@@ -4,17 +4,68 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::{changed_sign_in, OAuthError, OAuthErrorKind, StoredServerAuth, MCP_OAUTH_FILE_NAME};
+use super::{
+    canonical_resource, canonical_resource_from_str, changed_sign_in, normalize_server_url,
+    OAuthError, OAuthErrorKind, StoredServerAuth, MCP_OAUTH_FILE_NAME,
+};
 use crate::config::{store_guard::StoreGuard, ConfigError, ConfigPaths};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct StoreFile {
     #[serde(default)]
     version: u32,
     #[serde(default)]
     servers: BTreeMap<String, StoredServerAuth>,
+    // Never part of StoredServerAuth, protocol requests, or account listings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    labels: BTreeMap<String, LocalLabel>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalLabel {
+    name: String,
+    binding: String,
+}
+
+// Match the refresh path's resource normalization. Store a local comparison
+// value so the optional annotation does not duplicate a URL with a query.
+fn binding(server: &str, auth: &StoredServerAuth) -> Option<String> {
+    let endpoint = normalize_server_url(&auth.server_url).ok()?;
+    if !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || auth.tokens.access_token.trim().is_empty()
+    {
+        return None;
+    }
+    let resource = auth
+        .resource
+        .as_deref()
+        .map(canonical_resource_from_str)
+        .transpose()
+        .ok()?
+        .unwrap_or_else(|| canonical_resource(&endpoint));
+    if let Some(discovered) = auth.discovery.as_ref().and_then(|d| d.resource.as_deref()) {
+        if canonical_resource_from_str(discovered).ok()? != resource {
+            return None;
+        }
+    }
+    let mut hash = Sha256::new();
+    for part in [server, endpoint.as_str(), &resource] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+fn invalid_label() -> OAuthError {
+    OAuthError::new(
+        OAuthErrorKind::Config,
+        "Choose a short, plain local label without credential material.",
+    )
 }
 
 /// `0600` JSON token store for MCP OAuth credentials.
@@ -83,10 +134,54 @@ impl OAuthTokenStore {
         Ok(self.read_all_servers()?.into_keys().collect())
     }
 
+    /// Read only the local nickname of a reviewed, current sign-in. The caller
+    /// must additionally verify the trusted server config and provider keys.
+    pub fn server_label(
+        &self,
+        server: &str,
+        reviewed: &StoredServerAuth,
+    ) -> Result<Option<String>, OAuthError> {
+        Ok(self
+            .load()?
+            .checked_label(server, reviewed)?
+            .map(str::to_owned))
+    }
+
+    /// Update or clear a nickname without changing the credential revision.
+    /// Check both snapshots after obtaining the same lease as token writers.
+    pub fn write_server_label_if_current(
+        &self,
+        server: &str,
+        reviewed: &StoredServerAuth,
+        previous: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<(), OAuthError> {
+        if !StoreGuard::has_parent(&self.path).map_err(storage)? {
+            return Err(changed_sign_in());
+        }
+        let (guard, mut file) = self.begin()?;
+        if file.checked_label(server, reviewed)? != previous {
+            return Err(changed_sign_in());
+        }
+        if let Some(name) = name {
+            file.validate_label(name)?;
+            file.labels.insert(
+                server.into(),
+                LocalLabel {
+                    name: name.into(),
+                    binding: binding(server, reviewed).ok_or_else(changed_sign_in)?,
+                },
+            );
+        } else {
+            file.labels.remove(server);
+        }
+        file.save(&guard)
+    }
+
     /// Insert/replace one server entry and persist atomically (`0600`).
     pub fn write_server(&self, server: &str, auth: &StoredServerAuth) -> Result<(), OAuthError> {
         let (guard, mut file) = self.begin()?;
-        file.servers.insert(server.to_owned(), auth.clone());
+        file.replace(server, auth);
         file.save(&guard)
     }
 
@@ -106,7 +201,7 @@ impl OAuthTokenStore {
         if previous != file.servers.get(server) {
             return Err(changed_sign_in());
         }
-        file.servers.insert(server.to_owned(), auth.clone());
+        file.replace(server, auth);
         file.save(&guard)
     }
 
@@ -145,6 +240,7 @@ impl OAuthTokenStore {
         if file.servers.remove(server).is_none() {
             return Ok(false);
         }
+        file.labels.remove(server);
         if file.servers.is_empty() {
             guard.remove().map_err(storage)?;
         } else {
@@ -171,6 +267,73 @@ fn storage(error: ConfigError) -> OAuthError {
 }
 
 impl StoreFile {
+    fn replace(&mut self, server: &str, auth: &StoredServerAuth) {
+        let old = self.servers.insert(server.to_owned(), auth.clone());
+        if let Some(label) = self.labels.get(server) {
+            let expected = Some(&label.binding);
+            if old
+                .as_ref()
+                .and_then(|entry| binding(server, entry))
+                .as_ref()
+                != expected
+                || binding(server, auth).as_ref() != expected
+                || self.validate_label(&label.name).is_err()
+            {
+                self.labels.remove(server);
+            }
+        }
+    }
+
+    fn checked_label(
+        &self,
+        server: &str,
+        reviewed: &StoredServerAuth,
+    ) -> Result<Option<&str>, OAuthError> {
+        if self.servers.get(server) != Some(reviewed)
+            || !reviewed.authorized_for(&reviewed.server_url)
+        {
+            return Err(changed_sign_in());
+        }
+        let scope = binding(server, reviewed).ok_or_else(changed_sign_in)?;
+        let Some(label) = self.labels.get(server) else {
+            return Ok(None);
+        };
+        if label.binding != scope {
+            return Err(changed_sign_in());
+        }
+        self.validate_label(&label.name)?;
+        Ok(Some(&label.name))
+    }
+
+    fn validate_label(&self, name: &str) -> Result<(), OAuthError> {
+        if name.len() > 64
+            || name.trim() != name
+            || name.starts_with('-')
+            || name.contains(['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}'])
+            || !name.chars().any(char::is_alphanumeric)
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'))
+            || self.servers.values().any(|entry| {
+                [
+                    Some(entry.tokens.access_token.as_str()),
+                    entry.tokens.refresh_token.as_deref(),
+                    entry
+                        .client
+                        .as_ref()
+                        .and_then(|client| client.client_secret.as_deref()),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .any(|value| !value.is_empty() && name.contains(value))
+            })
+        {
+            return Err(invalid_label());
+        }
+        Ok(())
+    }
+
     fn parse(text: Option<Zeroizing<String>>) -> Result<Self, OAuthError> {
         let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
             return Ok(Self::default());

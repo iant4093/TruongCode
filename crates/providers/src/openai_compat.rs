@@ -1777,9 +1777,9 @@ impl ResponseState {
                     self.buffer = line;
                 }
                 Ok(false) => self.finalize_on_eof(),
-                Err(ReadError::Limit) => self.fail(ProviderError::Decode {
-                    message: "Provider event exceeded the input limit.".into(),
-                }),
+                Err(ReadError::Limit) => {
+                    self.fail(self.invalid_frame("event exceeded the input limit"));
+                }
                 Err(ReadError::Transport(_)) if self.private_errors => {
                     self.fail_stream("Stream failed while reading the response body.".into());
                 }
@@ -1797,10 +1797,24 @@ impl ResponseState {
         }
     }
 
+    // A malformed frame cannot supply a trusted route or error message.
+    // Report the selected wire protocol, never an endpoint or payload.
+    fn invalid_frame(&self, detail: &'static str) -> ProviderError {
+        let protocol = if self.responses.is_some() {
+            "Responses"
+        } else if self.interactions.is_some() {
+            "Google Interactions"
+        } else {
+            "Chat Completions"
+        };
+        ProviderError::Decode {
+            message: format!("{protocol}: {detail}."),
+        }
+    }
+
     fn process_line(&mut self, raw: &[u8]) -> Result<(), ProviderError> {
-        let decoded = std::str::from_utf8(raw).map_err(|error| ProviderError::Decode {
-            message: format!("invalid UTF-8 in SSE stream: {error}"),
-        })?;
+        let decoded = std::str::from_utf8(raw)
+            .map_err(|_| self.invalid_frame("invalid UTF-8 in SSE stream"))?;
         let line = if self.first_line {
             self.first_line = false;
             decoded.strip_prefix('\u{feff}').unwrap_or(decoded)
@@ -1892,9 +1906,7 @@ impl ResponseState {
             });
         }
         if bytes > stream_limits::MAX_EVENT {
-            return Err(ProviderError::Decode {
-                message: "Provider event exceeded the input limit.".into(),
-            });
+            return Err(self.invalid_frame("event exceeded the input limit"));
         }
         Ok(())
     }
@@ -1997,20 +2009,9 @@ impl ResponseState {
             self.finalize_completion();
             return;
         }
-        let value: Value = match serde_json::from_str(trimmed) {
-            Ok(value) => value,
-            Err(error) => {
-                let message = if self.private_errors {
-                    "Malformed JSON in provider stream.".to_owned()
-                } else {
-                    redact_secret(
-                        &format!("malformed JSON in SSE data: {error}"),
-                        &self.api_key,
-                    )
-                };
-                self.fail(ProviderError::Decode { message });
-                return;
-            }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            self.fail(self.invalid_frame("malformed JSON in SSE data"));
+            return;
         };
         self.decoded_event(event_name, &value);
     }
@@ -2047,7 +2048,7 @@ impl ResponseState {
             // Corrupt data between tool fragments must invalidate the whole
             // step, even if concatenating the surviving parts gives valid JSON.
             if !value.is_null() && (self.direct_chat.is_some() || self.tools_requested) {
-                self.reject_chat("Chat provider sent an invalid stream frame.");
+                self.reject_chat("Chat Completions: invalid stream frame.");
             }
             return;
         };
@@ -2090,7 +2091,7 @@ impl ResponseState {
             _ => None,
         };
         let Some(choice) = choice else {
-            self.reject_chat("Chat provider did not return a single valid choice.");
+            self.reject_chat("Chat Completions: expected a single valid choice.");
             return;
         };
         // A late identity conflict can invalidate an entire frame after
@@ -2163,7 +2164,7 @@ impl ResponseState {
             .filter(|reason| !reason.is_null())
         {
             let Some(finish_reason) = reason.as_str() else {
-                self.reject_chat("Malformed provider finish reason.");
+                self.reject_chat("Chat Completions: malformed finish reason.");
                 return;
             };
             if !finish_reason.trim().is_empty() {

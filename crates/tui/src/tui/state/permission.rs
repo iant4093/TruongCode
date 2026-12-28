@@ -68,7 +68,7 @@ impl AppState {
 
     pub(in crate::tui) fn permission_ready(&self) -> bool {
         self.pending_secret.is_none()
-            && self.pending_question.is_none()
+            && self.focused_question().is_none()
             && self.permission_current()
             && self.permission_layout.as_ref().is_none_or(|layout| {
                 !layout.needs_frame

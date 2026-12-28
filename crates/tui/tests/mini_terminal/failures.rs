@@ -144,3 +144,109 @@ async fn mini_pre_step_failure_is_readable_once_in_private_review_and_does_not_r
     }
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_replays_pre_step_provider_failures_at_compact_width() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("failures.jsonl");
+    let first = serde_json::json!({"status":400,"sse_frames":[r#"{"type":"error","error":{"type":"invalid_request_error","message":"PRIVATE_REJECTION"}}"#]});
+    let second = serde_json::json!({"status":429,"headers":{"retry-after":"3600"},"sse_frames":[r#"{"type":"error","error":{"type":"rate_limit_error","message":"PRIVATE_REASON"}}"#]});
+    fs::write(&path, format!("{first}\n{second}\n")).unwrap();
+    let server = MockCassetteServer::start(path).await;
+    let (mut view, id) = Pty::session_fixture(
+        root,
+        server.base_url(),
+        &["mini", "--replay-limit", "2"],
+        Some("1"),
+        None,
+        None,
+        None,
+    );
+    let paths =
+        ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let session = id.to_string();
+    for (i, prompt) in [
+        "first question about a rather long topic",
+        "second question",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = Command::new(view.get_program())
+            .current_dir(view.get_current_dir().unwrap())
+            .env_clear()
+            .envs(view.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+            .args(["run", "--session", &session, "--format=opencode", prompt])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            server.request_count(),
+            i + 1,
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    let before = db.load_messages(id).unwrap();
+    assert_eq!(before.len(), 6);
+    view.args(["-s", &session]);
+    let mut term = Pty::attach_with_size(view, false, geometry(16, 60));
+    for (i, cols) in [60u16, 24, 72].into_iter().enumerate() {
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(16.try_into().unwrap(), cols.try_into().unwrap(), 0),
+            parsed: term.bytes.len(),
+        };
+        if i > 0 {
+            term.resize(16, cols);
+        }
+        screen.check(
+            &mut term,
+            &[
+                "first question",
+                "long topic",
+                "Request rejected",
+                "second question",
+                "Rate limited",
+            ],
+            &["PRIVATE_", "RECENT_REPLY"],
+        );
+        let text = screen.parser.screen().contents();
+        let order = [
+            "first question",
+            "long topic",
+            "Request rejected",
+            "second question",
+            "Rate limited",
+        ];
+        for (left, right) in order.iter().zip(order.iter().skip(1)) {
+            assert!(
+                text.find(left).unwrap() < text.find(right).unwrap(),
+                "{text}"
+            );
+        }
+        for marker in order {
+            assert_eq!(text.matches(marker).count(), 1, "{text}");
+        }
+        assert_eq!(
+            text.contains("first question about a rather long topic"),
+            cols > 24,
+            "{text}"
+        );
+    }
+    term.shutdown();
+    assert_eq!(server.request_count(), 2);
+    assert_eq!(db.load_messages(id).unwrap(), before);
+    assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_"));
+    let primary = Pty::primary(&term.bytes);
+    for private in ["question", "Request rejected", "Rate limited"] {
+        assert!(!primary.contains(private));
+    }
+    let sent = server.recorded_requests();
+    assert!(sent[1].body.contains("about a rather long topic"));
+    for private in ["PRIVATE_", "Request rejected", "Rate limited"] {
+        assert!(!sent[1].body.contains(private));
+    }
+    server.shutdown().await;
+}

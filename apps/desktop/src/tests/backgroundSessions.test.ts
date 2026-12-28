@@ -732,6 +732,22 @@ describe('mergeLiveTurns (T56 return-to-running reconciliation)', () => {
     expect(injectedMerged.streamingTurnId).toBe(`turn-${STEERED_MSG}`);
   });
 
+  it('keeps a later hidden title for the same owner without reusing another chat or its model', () => {
+    const board = stateFromSnapshot(snapshot({ session: session({ id: RUNNING }) }));
+    const later = session({ id: RUNNING, title: 'Changed while hidden', updated_at: NOW, mode: 'plan', model_id: 'older' });
+    const restored = overlayLiveSessionExtras(board, { ...board, activeSession: later });
+    expect(restored.activeSession).toEqual({ ...board.activeSession, title: later.title, updated_at: NOW });
+    expect(restored.sessions[0]).toEqual(restored.activeSession);
+    const changed = { ...board, activeSession: later };
+    for (const foreign of [
+      { ...changed, workspacePath: '/work/other' },
+      { ...changed, activeSessionId: VIEWED },
+      { ...board, activeSession: { ...later, parent_id: VIEWED } },
+      { ...board, activeSession: { ...later, created_at: later.created_at + 1 } },
+    ]) expect(overlayLiveSessionExtras(board, foreign)).toBe(board);
+    expect(overlayLiveSessionExtras(restored, board).activeSession).toBe(restored.activeSession);
+  });
+
   it('carries only live extras (todos, diagnostics, alerts, selection) through the overlay', () => {
     const board = stateFromSnapshot(snapshot({ session: session({ id: RUNNING }) }));
     const live: WorkbenchState = {

@@ -165,6 +165,7 @@ pub(super) fn choose(
         args.output.is_some(),
     );
     picker.recordings = args.include_recordings;
+    picker.portable = args.to_opencode;
     let Some(index) =
         wizard::screen::interact(&mut picker, draw, Picker::handle).map_err(|_| {
             CliError::Message("The export picker could not continue. Nothing exported.".into())
@@ -207,6 +208,7 @@ struct Picker<'a> {
     sanitize: bool,
     file: bool,
     recordings: bool,
+    portable: bool,
 }
 
 impl<'a> Picker<'a> {
@@ -227,6 +229,7 @@ impl<'a> Picker<'a> {
             sanitize,
             file,
             recordings: false,
+            portable: false,
         }
     }
 
@@ -371,6 +374,10 @@ fn draw(frame: &mut Frame, picker: &mut Picker<'_>, mono: bool) {
     let line = |y: u16| Rect::new(area.x, area.y + y, area.width, 1);
     let detail = if picker.recordings {
         "Full JSON including recording bytes"
+    } else if picker.portable && picker.sanitize {
+        "OpenCode redacted chat"
+    } else if picker.portable {
+        "OpenCode title and chat text"
     } else if picker.sanitize {
         "Summary without text"
     } else {

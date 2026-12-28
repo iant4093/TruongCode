@@ -215,6 +215,108 @@ impl AuthFile {
     }
 }
 
+/// Read a single private snapshot without creating a directory, following a
+/// link, taking a writer lease, or tightening an existing file's permissions.
+fn inspection_text(path: &Path, limit: u64) -> Result<Option<Zeroizing<String>>, ()> {
+    // macOS exposes its temporary roots through these two system aliases.
+    // Resolve just that first component, never any user-controlled directory.
+    #[cfg(target_os = "macos")]
+    let resolved = [Path::new("/var"), Path::new("/tmp")]
+        .into_iter()
+        .find_map(|base| path.strip_prefix(base).ok().map(|rest| (base, rest)))
+        .map(|(base, rest)| base.canonicalize().map(|root| root.join(rest)))
+        .transpose()
+        .map_err(|_| ())?;
+    #[cfg(target_os = "macos")]
+    let path = resolved.as_deref().unwrap_or(path);
+
+    if !Writer::has_parent(path).map_err(|_| ())? {
+        return Ok(None);
+    }
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if meta.is_file() && !super::fs_util::linked(&meta) => {}
+        _ => return Err(()),
+    }
+    super::fs_util::definition::read_trust_file(path, limit)
+        .map(|(_, text)| Some(Zeroizing::new(text)))
+        .map_err(|_| ())
+}
+
+// An offline names-only diagnostic may still be useful with an unrelated
+// fragment such as "unfinished [". Never accept assignment syntax, a large
+// document, or a name copied from or containing any of its candidate words.
+fn unrelated_fragment(text: &str, names: &[&str]) -> bool {
+    text.len() <= 4096
+        && text.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || ch.is_ascii_whitespace()
+                || matches!(ch, '-' | '_' | '[' | ']')
+        })
+        && names.iter().all(|name| !text.contains(name))
+        && text
+            .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '[' | ']'))
+            .filter(|word| !word.is_empty())
+            .all(|word| names.iter().all(|name| !name.contains(word)))
+}
+
+impl super::ConfigPaths {
+    /// Check one complete offline agent projection against active, inactive
+    /// and environment credentials. No store contents or errors escape.
+    /// Only a names-only diagnostic may tolerate unrelated, assignment-free
+    /// malformed text in an otherwise readable auth file.
+    pub fn agent_labels_safe(
+        &self,
+        labels: &[&str],
+        provider_keys: Vec<String>,
+        diagnostic_names_only: bool,
+    ) -> bool {
+        let diagnostic = diagnostic_names_only.then_some(labels);
+        self.inspection_check(provider_keys, diagnostic)
+            .is_some_and(|safe| labels.iter().all(|label| safe(label)))
+    }
+
+    /// Create a read-only display check for a single operation. This strict
+    /// path never accepts partial stores. Refresh it before each disclosure.
+    pub fn reference_check(
+        &self,
+        provider_keys: Vec<String>,
+    ) -> Option<opencode_core::agent::TaskTextCheck> {
+        self.inspection_check(provider_keys, None)
+    }
+
+    fn inspection_check(
+        &self,
+        provider_keys: Vec<String>,
+        diagnostic_names: Option<&[&str]>,
+    ) -> Option<opencode_core::agent::TaskTextCheck> {
+        let mut values = Zeroizing::new(provider_keys);
+        let source = inspection_text(&self.auth_file, AuthStore::BACKUP_MAX_BYTES as u64).ok()?;
+        let auth = match source.as_deref() {
+            None => AuthFile::default(),
+            Some(text) => match parse_auth_file(&self.auth_file, text) {
+                Ok(auth) => auth,
+                Err(_) if diagnostic_names.is_some_and(|names| unrelated_fragment(text, names)) => {
+                    AuthFile::default()
+                }
+                Err(_) => return None,
+            },
+        };
+        let store = crate::env_secrets::EnvSecretStore::from_paths(self);
+        if let Some(text) = inspection_text(store.path(), 8 * 1024 * 1024).ok()? {
+            values.extend(store.inspection_values(&self.workspace_root, &text).ok()?);
+        }
+        let redactor = auth.output_redactor(&values);
+        Some(Box::new(move |text| {
+            !auth.contains_saved_key(text)
+                && values
+                    .iter()
+                    .all(|value| value.is_empty() || !text.contains(value.as_str()))
+                && (!redactor.is_active() || redactor.redact(text) == text)
+        }))
+    }
+}
+
 /// Handle to an auth file plus its resolution policy.
 ///
 /// Build one with [`AuthStore::new`], [`ConfigPaths::auth_store`](super::ConfigPaths::auth_store)

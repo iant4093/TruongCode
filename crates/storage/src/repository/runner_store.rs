@@ -50,12 +50,24 @@ struct RunnerStore {
     owners: Mutex<HashMap<Uuid, Owner>>,
 }
 
-fn changed() -> AgentError {
-    AgentError::Storage("The chat changed. Open it again.".into())
+const CHAT_CHANGED: &str = "The chat changed. Open it again.";
+const HISTORY_UNREADABLE: &str =
+    "Cannot read local chat history. Check the database and its SQLite files.";
+
+/// Whether the message is one of the fixed recovery hints that may be
+/// exposed verbatim by a machine-readable client.
+pub fn is_runner_recovery_hint(message: &str) -> bool {
+    matches!(message, CHAT_CHANGED | HISTORY_UNREADABLE)
 }
 
-fn storage(error: impl std::fmt::Display) -> AgentError {
-    AgentError::Storage(error.to_string())
+fn changed() -> AgentError {
+    AgentError::Storage(CHAT_CHANGED.into())
+}
+
+fn storage<T>(_: T) -> AgentError {
+    // Errors from SQLite can include paths and text from the database.
+    // The runner publishes this value to every listener before returning.
+    AgentError::Storage("The local session history could not be read or saved.".into())
 }
 
 impl SqliteRepository {
@@ -210,12 +222,7 @@ impl MessageStore for RunnerStore {
         self.with_session(id, Access::History, |tx, _| {
             // The runner publishes this diagnostic verbatim on the event
             // bus. Keep malformed row values out of every renderer.
-            load_messages_on(tx, id).map_err(|_| {
-                AgentError::Storage(
-                    "Cannot read local chat history. Check the database and its SQLite files."
-                        .into(),
-                )
-            })
+            load_messages_on(tx, id).map_err(|_| AgentError::Storage(HISTORY_UNREADABLE.into()))
         })
     }
 
@@ -223,6 +230,21 @@ impl MessageStore for RunnerStore {
         self.with_session(message.session_id, Access::Write, |tx, _| {
             save_message_on(tx, message).map(|_| ()).map_err(storage)
         })
+    }
+
+    fn record_prompt_failure(
+        &self,
+        prompt: &Message,
+        failure: opencode_core::agent::PromptFailure,
+    ) {
+        if prompt.session_id != self.anchor {
+            return;
+        }
+        // Only this optional annotation can be lost. Neither table errors
+        // nor a concurrent change of owner replace the provider's result.
+        let _ = self.with_session(prompt.session_id, Access::Write, |tx, row| {
+            super::prompt_failure::record(tx, &row, prompt, failure).map_err(storage)
+        });
     }
 
     fn save_tool_message(

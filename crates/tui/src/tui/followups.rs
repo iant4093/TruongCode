@@ -167,6 +167,28 @@ impl Followups {
             .then_some(job)
     }
 
+    pub(super) fn can_resume(&self, session: Uuid, job: u64) -> bool {
+        self.steer_job(session) == Some(job)
+            && self.waiting(session)
+            && self
+                .direct
+                .iter()
+                .filter(|item| item.owner.id == session)
+                .all(|item| item.job == job && item.delivery == Delivery::Pending)
+    }
+
+    /// Restore only the normal post-success path. Never take an item,
+    /// steer the provider or re-enable the empty Enter shortcut here.
+    pub(super) fn resume(&mut self, session: Uuid, job: u64) -> bool {
+        if !self.can_resume(session, job) {
+            return false;
+        }
+        self.revision = Uuid::new_v4();
+        self.enter_front = None;
+        self.active = Some((session, job));
+        true
+    }
+
     /// The optional Enter gesture is only for an ordinary, still-running
     /// turn, with no earlier queued or unacknowledged user instructions.
     pub(super) fn active_steer_job(&self, session: Uuid) -> Option<u64> {
@@ -367,6 +389,9 @@ impl Followups {
             }
             true
         });
+        if (missing || uncertain) && self.active == Some((session, job)) {
+            self.pause();
+        }
         if uncertain {
             Some("Steer delivery unknown. Check this chat before restoring with Ctrl+S in an empty prompt.")
         } else if missing {

@@ -1071,6 +1071,10 @@ enum HttpMode {
     Json,
     /// The first test input returns a non-boolean tool outcome.
     MalformedToolStatus,
+    /// The mock has read the tool POST before it loses all or part of its reply.
+    LostToolReply,
+    /// A legacy tool response closes after the initial SSE event.
+    Resume,
     /// `text/event-stream` responses with a notification event, multi-line `data:` fields and a
     /// body split across two TCP writes.
     Sse,
@@ -1109,6 +1113,8 @@ enum HttpMode {
     LivePromptSignature,
     PromptResponseShape,
     ResourceResponseShape,
+    MethodNotFound404(&'static str),
+    Ambiguous404,
     /// T87: like `LiveSse`, but the three `list_changed` notifications are pushed on the
     /// standalone `GET` SSE stream the client opens when the server advertises `listChanged`.
     LiveGet,
@@ -1127,6 +1133,7 @@ fn http_extras_mode(mode: HttpMode) -> bool {
             | HttpMode::LivePromptSignature
             | HttpMode::PromptResponseShape
             | HttpMode::ResourceResponseShape
+            | HttpMode::MethodNotFound404(_)
             | HttpMode::LiveGet
     )
 }
@@ -1245,6 +1252,47 @@ fn http_tool_call_response(id: &Value, params: &Value) -> Value {
     }
 }
 
+async fn resume_reply(
+    stream: &mut TcpStream,
+    original: &Value,
+    gate: Option<&PromptGate>,
+) -> std::io::Result<()> {
+    let scenario = original["params"]["arguments"]["text"].as_str().unwrap();
+    if let Some(gate) = gate.filter(|_| scenario != "profile") {
+        gate.arrived.notify_one();
+        tokio::time::timeout(SMALL_TIMEOUT, gate.release.notified())
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)?;
+    }
+    let mut headers = vec![("Content-Type", "text/event-stream")];
+    let mut result = rpc_result(&original["id"], text_result("recovered"));
+    match scenario {
+        "refused" => return write_text(stream, 404, "Not Found", "PRIVATE_REFUSAL").await,
+        "auth" => return write_text(stream, 401, "Unauthorized", "PRIVATE_AUTH").await,
+        "redirect" => {
+            return write_http_response(stream, 307, "Redirect", &[("Location", "/private")], &[])
+                .await
+        }
+        "wrong id" => result["id"] = json!(90001),
+        "other session" => headers.push(("Mcp-Session-Id", "PRIVATE_SESSION")),
+        "other method" => result["method"] = json!("sampling/createMessage"),
+        "mixed" => result["error"] = json!({"code":-32000,"message":"PRIVATE_ERROR"}),
+        "wrong type" => headers[0].1 = "application/json",
+        _ => {}
+    }
+    let mut body = format!("id: second\ndata: {result}\n\n");
+    match scenario {
+        "callback" => body.insert_str(
+            0,
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+        ),
+        "duplicate" => body.push_str(&format!("data: {result}\n\n")),
+        "incomplete" => body.truncate(body.len() - 1),
+        _ => {}
+    }
+    write_split_http_response(stream, 200, "OK", &headers, body.as_bytes()).await
+}
+
 async fn handle_http_connection(
     mut stream: TcpStream,
     mode: HttpMode,
@@ -1289,6 +1337,18 @@ async fn handle_http_connection(
         return write_text(&mut stream, 401, "Unauthorized", "missing bearer token").await;
     }
     if http_method == "GET" {
+        if mode == HttpMode::Resume {
+            let original = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|r| r.rpc_method() == Some("tools/call"))
+                .unwrap()
+                .body
+                .clone();
+            return resume_reply(&mut stream, &original, prompt_gate).await;
+        }
         // T87: the optional standalone SSE stream. Only `LiveGet` answers it; every other mode
         // keeps the pre-T87 405 so the client's event-stream task ends quietly.
         if mode != HttpMode::LiveGet {
@@ -1351,7 +1411,10 @@ async fn handle_http_connection(
         // Notification (`notifications/initialized`): accept without a body.
         return write_empty(&mut stream, 202).await;
     };
-    if let Some(gate) = prompt_gate.filter(|_| rpc_method == "prompts/get") {
+    if let Some(gate) = prompt_gate.filter(|_| {
+        rpc_method == "prompts/get"
+            || (mode == HttpMode::LostToolReply && rpc_method == "tools/call")
+    }) {
         gate.arrived.notify_one();
         tokio::time::timeout(SMALL_TIMEOUT, gate.release.notified())
             .await
@@ -1359,6 +1422,155 @@ async fn handle_http_connection(
     }
     if matches!(mode, HttpMode::Delayed(method) if method == rpc_method) {
         tokio::time::sleep(Duration::from_millis(650)).await;
+    }
+    if mode == HttpMode::Resume
+        && rpc_method == "tools/call"
+        && rpc_params["arguments"]["text"] != "follow up"
+    {
+        let mut headers = vec![("Content-Type", "text/event-stream")];
+        let primer = match rpc_params["arguments"]["text"].as_str() {
+            Some("profile") => {
+                if let Some(gate) = prompt_gate {
+                    gate.arrived.notify_one();
+                    tokio::time::timeout(SMALL_TIMEOUT, gate.release.notified())
+                        .await
+                        .map_err(|_| std::io::ErrorKind::TimedOut)?;
+                }
+                "id: p1\ndata:\n\n"
+            }
+            Some("stale") => {
+                headers.push(("Mcp-Session-Id", "PRIVATE_CHANGED"));
+                "id: p1\ndata:\n\n"
+            }
+            Some("retry later") => "retry: 60000\nid: p1\ndata:\n\n",
+            Some("truncated") => "retry: 1\nid: p1\ndata:\n",
+            Some("repeated id") => "id: p1\nid: p2\ndata:\n\n",
+            Some("two primers") => "id: p1\ndata:\n\nid: p2\ndata:\n\n",
+            Some("nonempty") => "id: p1\ndata: {}\n\n",
+            Some("bad retry") => "retry: -1\nid: p1\ndata:\n\n",
+            Some("bad id") => "id: x\tPRIVATE\ndata:\n\n",
+            Some("crlf") => "event: message\r\nid: p1\r\ndata:\r\n\r\n",
+            _ => "retry: 10\nid: p1\ndata:\n\n",
+        };
+        return write_split_http_response(&mut stream, 200, "OK", &headers, primer.as_bytes())
+            .await;
+    }
+    if mode == HttpMode::LostToolReply && rpc_method == "tools/call" {
+        let input = rpc_params["arguments"]["text"].as_str();
+        match input {
+            Some("no headers") => return Ok(()),
+            Some("truncated JSON" | "truncated SSE") => {
+                let kind = if input == Some("truncated JSON") {
+                    "application/json"
+                } else {
+                    "text/event-stream"
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n\
+                     Content-Length: 500\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).await?;
+                stream.write_all(b"PRIVATE_TRUNCATED").await?;
+                return stream.flush().await;
+            }
+            Some("no response" | "unrelated reply" | "final frame") => {
+                let body = match input {
+                    Some("unrelated reply") => format!(
+                        "data: {}\n\n",
+                        rpc_error(&json!(90001), -32000, "PRIVATE_UNRELATED")
+                    ),
+                    Some("final frame") => {
+                        format!("data: {}", http_tool_call_response(&id, &rpc_params))
+                    }
+                    _ => ": accepted\n\n".into(),
+                };
+                return write_http_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &[("Content-Type", "text/event-stream")],
+                    body.as_bytes(),
+                )
+                .await;
+            }
+            Some("refused") => {
+                return write_text(&mut stream, 403, "Forbidden", "operation rejected").await
+            }
+            _ => {}
+        }
+    }
+    if mode == HttpMode::Ambiguous404
+        && rpc_method == "tools/call"
+        && initialize_count == 1
+        && rpc_params["arguments"]["text"] != "follow up"
+    {
+        let mut headers = vec![("Content-Type", "application/json")];
+        let mut error = rpc_error(&id, -32601, "PRIVATE_METHOD_ERROR");
+        let body = match rpc_params["arguments"]["text"].as_str().unwrap() {
+            "array" => json!(["2.0", id, error["error"]]).to_string(),
+            "nested" => {
+                json!({"jsonrpc":"2.0","id":id,"error":[-32601,"PRIVATE_METHOD_ERROR",null]})
+                    .to_string()
+            }
+            "wrong id" => rpc_error(&json!(90001), -32601, "PRIVATE_METHOD_ERROR").to_string(),
+            "mixed" => {
+                error["result"] = json!({});
+                error.to_string()
+            }
+            "trailing" => format!("{error}oops"),
+            "oversize" => format!("{error}{}", " ".repeat(16 * 1024)),
+            "duplicate" => r#"{"error":"bad","error":"session_expired"}"#.into(),
+            "unrelated" => r#"{"error":"other","error_description":"session expired"}"#.into(),
+            "echo" => r#"{"error":"session_expired","result":{}}"#.into(),
+            "non-json" => "session expired".into(),
+            "different session" => {
+                headers.push(("Mcp-Session-Id", "unrelated"));
+                r#"{"error":"session_expired"}"#.into()
+            }
+            "ambiguous content" => {
+                headers.push(("Content-Type", "text/plain"));
+                r#"{"error":"session_expired"}"#.into()
+            }
+            "veto" => {
+                headers.push(("X-Should-Retry", "false"));
+                r#"{"error":"session_expired"}"#.into()
+            }
+            "empty" => {
+                headers.clear();
+                String::new()
+            }
+            "expiry" => {
+                r#"{"error":"session_expired","error_description":"session expired"}"#.into()
+            }
+            _ => unreachable!(),
+        };
+        return write_http_response(&mut stream, 404, "Not Found", &headers, body.as_bytes()).await;
+    }
+    if matches!(mode, HttpMode::MethodNotFound404(method) if method == rpc_method)
+        && (rpc_method != "tools/call" || rpc_params["arguments"]["text"] != "still connected")
+        && (rpc_method != "tools/list" || initialize_count == 1)
+    {
+        if rpc_params["arguments"]["text"] == "expired first" && initialize_count == 1 {
+            return write_text(&mut stream, 404, "Not Found", "session expired").await;
+        }
+        let mut body = rpc_error(&id, -32601, "PRIVATE_METHOD_ERROR")
+            .to_string()
+            .into_bytes();
+        if rpc_method == "tools/list" {
+            // An apparently valid prefix is not evidence of a complete rejection.
+            body.resize(16 * 1024 + 1, b' ');
+        }
+        return write_http_response(
+            &mut stream,
+            404,
+            "Not Found",
+            &[
+                ("Content-Type", "application/json"),
+                ("Mcp-Session-Id", "wrong-session"),
+            ],
+            &body,
+        )
+        .await;
     }
     // 2025-06-18 session expiry: the first request after the initial handshake answers 404
     // while the original session id is still in use. A re-initialized session (second
@@ -3149,6 +3361,174 @@ async fn http_json_transport_connect_call_and_session_headers() {
 }
 
 #[tokio::test]
+async fn ambiguous_rpc_rejections_never_reinitialize_or_repeat_a_tool_post() {
+    for case in [
+        "wrong id",
+        "array",
+        "nested",
+        "mixed",
+        "trailing",
+        "oversize",
+        "duplicate",
+        "unrelated",
+        "echo",
+        "non-json",
+        "different session",
+        "ambiguous content",
+        "veto",
+        "empty",
+        "expiry",
+    ] {
+        let mock = HttpMock::start(HttpMode::Ambiguous404).await;
+        let (manager, _) = connected_manager(mock.config("demo"), SMALL_TIMEOUT).await;
+        let temp = TempDir::new().unwrap();
+        let (ctx, _) = allowing_context(&temp);
+        let echo = find_tool(&manager.tools(), "demo_echo");
+        let answer = echo.execute(json!({"text":case}), &ctx).await;
+        let attempts = if matches!(case, "empty" | "expiry") {
+            assert_eq!(answer.unwrap().content, format!("echo[http]: {case}"));
+            2
+        } else {
+            assert_eq!(
+                answer.unwrap_err(),
+                ToolError::Other(
+                    "MCP HTTP error: The tool reply was lost. The tool may already have run. \
+                 Check its effects before retrying."
+                        .into()
+                ),
+                "{case}"
+            );
+            1
+        };
+        let next = echo
+            .execute(json!({"text":"follow up"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(next.content, "echo[http]: follow up");
+        let requests = mock.recorded();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.rpc_method() == Some("initialize"))
+                .count(),
+            attempts,
+            "{case}"
+        );
+        let calls: Vec<_> = requests
+            .iter()
+            .filter(|r| r.rpc_method() == Some("tools/call"))
+            .collect();
+        assert_eq!(calls.len(), attempts + 1, "{case}");
+        assert!(calls[..attempts]
+            .iter()
+            .all(|r| r.body["params"]["arguments"]["text"] == case));
+        assert_eq!(
+            calls[attempts].body["params"]["arguments"]["text"],
+            "follow up"
+        );
+        manager.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_method_404_keeps_the_session_on_optional_discovery() {
+    let mock = HttpMock::start(HttpMode::MethodNotFound404("resources/templates/list")).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let info = manager.connect(&mock.config("demo")).await.unwrap();
+    assert_eq!(info.resource_count, 3);
+    assert_eq!(info.resource_template_count, 0);
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    let echo = find_tool(&manager.tools(), "demo_echo");
+    let reply = echo
+        .execute(json!({"text":"still connected"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(reply.content, "echo[http]: still connected");
+    let requests = mock.recorded();
+    let methods = requests
+        .iter()
+        .filter_map(RecordedHttpRequest::rpc_method)
+        .filter(|m| matches!(*m, "initialize" | "resources/templates/list" | "tools/call"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        methods,
+        ["initialize", "resources/templates/list", "tools/call"]
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_method_404_requires_the_whole_bounded_reply_before_keeping_a_session() {
+    let mock = HttpMock::start(HttpMode::MethodNotFound404("tools/list")).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let info = manager.connect(&mock.config("demo")).await.unwrap();
+    assert_eq!(info.tool_count, http_tools().len());
+    let requests = mock.recorded();
+    let methods = requests
+        .iter()
+        .filter_map(RecordedHttpRequest::rpc_method)
+        .filter(|m| matches!(*m, "initialize" | "tools/list"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        methods,
+        ["initialize", "tools/list", "initialize", "tools/list"]
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_method_404_never_replays_the_rejected_call_or_echoes_its_response() {
+    for (text, attempts) in [("unavailable", 1), ("expired first", 2)] {
+        let mock = HttpMock::start(HttpMode::MethodNotFound404("tools/call")).await;
+        let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+        manager.connect(&mock.config("demo")).await.unwrap();
+        let temp = TempDir::new().unwrap();
+        let (ctx, _) = allowing_context(&temp);
+        let echo = find_tool(&manager.tools(), "demo_echo");
+        let error = echo.execute(json!({"text":text}), &ctx).await.unwrap_err();
+        assert!(
+            matches!(error, ToolError::Other(ref message) if message == "MCP error response -32601: Method not found."),
+            "{error}"
+        );
+
+        let reply = echo
+            .execute(json!({"text":"still connected"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "echo[http]: still connected");
+        let requests = mock.recorded();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.rpc_method() == Some("initialize"))
+                .count(),
+            attempts
+        );
+        let calls = requests
+            .iter()
+            .filter(|r| r.rpc_method() == Some("tools/call"))
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), attempts + 1);
+        assert!(calls[..attempts]
+            .iter()
+            .all(|r| r.body["params"]["arguments"]["text"] == text));
+        assert_eq!(
+            calls[attempts].body["params"]["arguments"]["text"],
+            "still connected"
+        );
+        assert!(calls
+            .iter()
+            .all(|r| r.header("mcp-session-id") == Some("sess-test-123")));
+        manager.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn http_session_expiry_reinitializes_and_retries_once() {
     // Expiry during the startup tools/list: the transport re-initializes without the stale
     // session id and retries the list so the server still connects.
@@ -3296,6 +3676,382 @@ async fn http_session_expiry_reinitializes_and_retries_once() {
             .count(),
         2,
         "the call is retried exactly once"
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_resume_fetches_only_the_original_reply_with_one_scoped_get() {
+    for input in ["success", "crlf"] {
+        let mock = HttpMock::start(HttpMode::Resume).await;
+        let (manager, _) = connected_manager(mock.config("demo"), SMALL_TIMEOUT).await;
+        let temp = TempDir::new().unwrap();
+        let (ctx, _) = allowing_context(&temp);
+        let echo = find_tool(&manager.tools(), "demo_echo");
+        let start = tokio::time::Instant::now();
+        let answer = echo.execute(json!({"text": input}), &ctx).await.unwrap();
+        if input == "success" {
+            assert!(start.elapsed() >= Duration::from_millis(10));
+        }
+        assert_eq!(answer.content, "recovered");
+        let next = echo
+            .execute(json!({"text":"follow up"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(next.content, "echo[http]: follow up");
+        manager.shutdown().await;
+        let requests = mock.recorded();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.rpc_method() == Some("initialize"))
+                .count(),
+            1
+        );
+        let calls: Vec<_> = requests
+            .iter()
+            .filter(|r| r.rpc_method() == Some("tools/call"))
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].body["params"]["arguments"]["text"], input);
+        assert_eq!(calls[1].body["params"]["arguments"]["text"], "follow up");
+        let reads: Vec<_> = requests.iter().filter(|r| r.method == "GET").collect();
+        assert_eq!(reads.len(), 1);
+        let get = reads[0];
+        assert_eq!(get.path, calls[0].path);
+        assert!(get.body.is_null());
+        assert_eq!(get.header("accept"), Some("text/event-stream"));
+        assert_eq!(get.header("last-event-id"), Some("p1"));
+        for header in [
+            "authorization",
+            "mcp-session-id",
+            "mcp-protocol-version",
+            "x-mock-header",
+        ] {
+            assert!(get.header(header).is_some());
+            assert_eq!(get.header(header), calls[0].header(header));
+        }
+        assert!(requests
+            .iter()
+            .filter(|r| r.method != "GET")
+            .all(|r| r.header("last-event-id").is_none()));
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_resume_rejects_bad_primers_or_a_changed_owner_before_get() {
+    for input in [
+        "truncated",
+        "repeated id",
+        "two primers",
+        "nonempty",
+        "bad retry",
+        "bad id",
+        "stale",
+    ] {
+        check_failed_resume(input, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_resume_never_replays_for_refusal_misdirection_or_ambiguous_frames() {
+    for input in [
+        "refused",
+        "auth",
+        "redirect",
+        "wrong id",
+        "other session",
+        "other method",
+        "mixed",
+        "wrong type",
+        "callback",
+        "duplicate",
+        "incomplete",
+    ] {
+        check_failed_resume(input, 1).await;
+    }
+}
+
+async fn check_failed_resume(input: &str, gets: usize) {
+    let mock = HttpMock::start(HttpMode::Resume).await;
+    let (manager, _) = connected_manager(mock.config("demo"), SMALL_TIMEOUT).await;
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    let echo = find_tool(&manager.tools(), "demo_echo");
+    let error = echo.execute(json!({"text":input}), &ctx).await.unwrap_err();
+    assert_eq!(
+        error,
+        ToolError::Other(
+            "MCP HTTP error: The tool reply was lost. The tool may already have run. \
+         Check its effects before retrying."
+                .into()
+        ),
+        "{input}"
+    );
+    let requests = mock.recorded();
+    assert_eq!(
+        requests.iter().filter(|r| r.method == "GET").count(),
+        gets,
+        "{input}"
+    );
+    for method in ["initialize", "tools/list", "tools/call"] {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.rpc_method() == Some(method))
+                .count(),
+            1,
+            "{input}: {method}"
+        );
+    }
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_resume_never_takes_an_oauth_token_from_the_original_or_a_new_profile() {
+    use opencode_integrations::mcp::{OAuthTokenStore, StoredServerAuth, StoredTokens};
+    for signed_in in [true, false] {
+        let temp = TempDir::new().unwrap();
+        let store = OAuthTokenStore::new(temp.path().join("profiles"));
+        let manager = McpManager::with_timeout(SMALL_TIMEOUT).with_oauth_store(store.clone());
+        let gate = Arc::new(PromptGate::default());
+        let mock = HttpMock::start_with_gate(HttpMode::Resume, Some(gate.clone())).await;
+        let profile = |token: &str| StoredServerAuth {
+            server_url: mock.url(),
+            resource: None,
+            client: None,
+            discovery: None,
+            updated_at: 0,
+            tokens: StoredTokens {
+                access_token: token.into(),
+                ..Default::default()
+            },
+        };
+        let mut config = mock.config("demo");
+        if signed_in {
+            config.headers.remove("Authorization");
+            store.write_server("demo", &profile("test-token")).unwrap();
+        }
+        manager.connect(&config).await.unwrap();
+        let (ctx, _) = allowing_context(&temp);
+        let echo = find_tool(&manager.tools(), "demo_echo");
+        let call = echo.execute(json!({"text":"profile"}), &ctx);
+        tokio::pin!(call);
+        tokio::select! {
+            () = gate.arrived.notified()=>{},
+            early = &mut call=>panic!("POST not gated: {early:?}"),
+        }
+        store.write_server("demo", &profile("NEW_PROFILE")).unwrap();
+        gate.release.notify_one();
+        let answer = call.await;
+        if signed_in {
+            assert!(
+                matches!(answer,Err(ToolError::Other(reason)) if reason.contains("may already have run"))
+            );
+        } else {
+            assert_eq!(answer.unwrap().content, "recovered");
+        }
+        let requests = mock.recorded();
+        assert_eq!(
+            requests.iter().filter(|r| r.method == "GET").count(),
+            usize::from(!signed_in)
+        );
+        assert!(requests
+            .iter()
+            .all(|r| r.header("authorization") == Some("Bearer test-token")));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.rpc_method() == Some("tools/call"))
+                .count(),
+            1
+        );
+        manager.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_resume_honors_cancellation_and_never_shortens_a_retry_to_fit() {
+    for cancel in [true, false] {
+        let gate = Arc::new(PromptGate::default());
+        let mock = HttpMock::start_with_gate(HttpMode::Resume, Some(gate.clone())).await;
+        let mut config = mock.config("demo");
+        config.timeout.execution =
+            opencode_integrations::mcp::McpTimeout::from_millis(if cancel { 5000 } else { 300 });
+        let (manager, _) = connected_manager(config, SMALL_TIMEOUT).await;
+        let temp = TempDir::new().unwrap();
+        let (ctx, _) = allowing_context(&temp);
+        let echo = find_tool(&manager.tools(), "demo_echo");
+        let input = if cancel { "success" } else { "retry later" };
+        let request = echo.execute(json!({"text":input}), &ctx);
+        tokio::pin!(request);
+        if cancel {
+            tokio::select! {
+                ()=gate.arrived.notified()=>{},
+                early=&mut request=>panic!("GET was not gated: {early:?}"),
+            }
+            ctx.cancel.cancel();
+            assert_eq!(request.await.unwrap_err(), ToolError::Cancelled);
+            gate.release.notify_one();
+        } else {
+            assert!(matches!(request.await, Err(ToolError::Timeout(_))));
+        }
+        let requests = mock.recorded();
+        assert_eq!(
+            requests.iter().filter(|r| r.method == "GET").count(),
+            usize::from(cancel)
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.rpc_method() == Some("tools/call"))
+                .count(),
+            1
+        );
+        manager.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn http_uncertain_tool_outcome_when_the_sse_stream_ends_before_the_matching_reply() {
+    for message in ["no response", "unrelated reply"] {
+        check_lost_tool_reply(message).await;
+    }
+}
+
+#[tokio::test]
+async fn http_uncertain_tool_outcome_when_transport_fails_after_the_server_receives_the_post() {
+    for message in ["no headers", "truncated JSON", "truncated SSE"] {
+        check_lost_tool_reply(message).await;
+    }
+}
+
+async fn check_lost_tool_reply(message: &str) {
+    let mock = HttpMock::start(HttpMode::LostToolReply).await;
+    let mut config = mock.config("demo");
+    config.url = Some(format!("{}?route=PRIVATE_ENDPOINT", mock.url()));
+    let (manager, _) = connected_manager(config, SMALL_TIMEOUT).await;
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    let echo = find_tool(&manager.tools(), "demo_echo");
+    let issue = echo
+        .execute(json!({"text":message}), &ctx)
+        .await
+        .unwrap_err();
+
+    // A separate deliberate call can still use the same connection.
+    let next = echo
+        .execute(json!({"text":"still connected"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(next.content, "echo[http]: still connected");
+    let requests = mock.recorded();
+    assert!(requests.iter().all(|r| r.method == "POST"));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.rpc_method() == Some("initialize"))
+            .count(),
+        1
+    );
+    let calls = requests
+        .iter()
+        .filter(|r| r.rpc_method() == Some("tools/call"))
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].body["params"]["arguments"]["text"], message);
+    assert_eq!(
+        calls[1].body["params"]["arguments"]["text"],
+        "still connected"
+    );
+    assert!(calls
+        .iter()
+        .all(|r| r.header("mcp-session-id") == Some("sess-test-123")));
+    assert_eq!(
+        issue,
+        ToolError::Other(
+            "MCP HTTP error: The tool reply was lost. The tool may already have run. \
+             Check its effects before retrying."
+                .into()
+        )
+    );
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn http_uncertain_tool_outcome_respects_cancellation_and_the_execution_budget() {
+    for cancel in [true, false] {
+        let gate = Arc::new(PromptGate::default());
+        let mock = HttpMock::start_with_gate(HttpMode::LostToolReply, Some(gate.clone())).await;
+        let mut config = mock.config("demo");
+        config.timeout.execution = opencode_integrations::mcp::McpTimeout::from_millis(2_000);
+        let (manager, _) = connected_manager(config, SMALL_TIMEOUT).await;
+        let temp = TempDir::new().unwrap();
+        let (ctx, _) = allowing_context(&temp);
+        let echo = find_tool(&manager.tools(), "demo_echo");
+        let request = echo.execute(json!({"text":"no headers"}), &ctx);
+        tokio::pin!(request);
+        tokio::select! {
+            () = gate.arrived.notified() => {},
+            early = &mut request => panic!("tool was not gated: {early:?}"),
+        }
+        if cancel {
+            ctx.cancel.cancel();
+            assert_eq!(request.await.unwrap_err(), ToolError::Cancelled);
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(3)).await;
+            tokio::time::resume();
+            assert!(matches!(request.await, Err(ToolError::Timeout(_))));
+        }
+        gate.release.notify_one();
+        assert_eq!(
+            mock.recorded()
+                .iter()
+                .filter(|r| r.rpc_method() == Some("tools/call"))
+                .count(),
+            1
+        );
+        manager.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn http_uncertain_tool_outcome_preserves_known_errors_and_final_sse_frames() {
+    let mock = HttpMock::start(HttpMode::LostToolReply).await;
+    let (manager, _) = connected_manager(mock.config("demo"), SMALL_TIMEOUT).await;
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    let echo = find_tool(&manager.tools(), "demo_echo");
+    let refusal = echo
+        .execute(json!({"text":"refused"}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(refusal, ToolError::Other(reason)
+            if reason.contains("HTTP 403") && !reason.contains("may already have run")));
+    let rpc_error = find_tool(&manager.tools(), "demo_rpc_error");
+    assert_eq!(
+        rpc_error.execute(json!({}), &ctx).await.unwrap_err(),
+        ToolError::Other("MCP error response -32000: kaboom from http".into())
+    );
+    let reply = echo
+        .execute(json!({"text":"final frame"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(reply.content, "echo[http]: final frame");
+    assert_eq!(
+        mock.recorded()
+            .iter()
+            .filter(|r| r.rpc_method() == Some("tools/call"))
+            .count(),
+        3
     );
     manager.shutdown().await;
     mock.stop().await;

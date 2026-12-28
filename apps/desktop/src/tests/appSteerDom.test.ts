@@ -8,7 +8,7 @@ import { setFieldValue } from '../lib/fieldEdit';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import {
   allSessionPrompts, enqueuePrompt, FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS,
-  pauseForDraft, queueForSession, saveQueueStore,
+  pauseForDraft, queueForSession, queueStorageKey, saveQueueStore,
 } from '../lib/followups';
 import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, loadPromptHistory, saveDrafts } from '../lib/drafts';
 import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
@@ -270,6 +270,376 @@ function restoreQueue(...texts: string[]) {
   saveQueueStore(store);
   return queued();
 }
+
+const picker = () => get('.queue-picker input') as HTMLInputElement | null;
+const pickerKey = (key: string, init: KeyboardEventInit = {}) => act(async () => {
+  document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...init }));
+});
+const searchQueue = async (query = '') => {
+  const trigger = get('.followup-queue-search');
+  await act(async () => { trigger.focus(); trigger.click(); });
+  const input = picker();
+  expect(input).toBeTruthy();
+  expect(document.activeElement).toBe(input);
+  if (query) await act(async () => { setFieldValue(input!, query, query.length); });
+  return trigger;
+};
+
+it('opens the queue from Commands during live output, restores focus and drops a stale command', async () => {
+  await mount();
+  await take('First');
+  await take('Second');
+  await edit('Another draft');
+  const commands = async () => {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    const input = get('.palette-search-input') as HTMLInputElement;
+    const name = 'Search queued prompts';
+    await act(async () => { setFieldValue(input, name, name.length); });
+    expect(get('.palette-command-row[aria-label="Search queued prompts"]')).toBeTruthy();
+  };
+  await commands();
+  await emit({ type: 'text_delta', session_id: SESSION_ID, message_id: MESSAGE_ID_2, delta: 'Continuing' });
+  await pickerKey('Enter', { repeat: true });
+  expect(picker()).toBeNull();
+  await pickerKey('Enter');
+  expect(picker()).toBeTruthy();
+  await pickerKey('Escape');
+  expect(document.activeElement).toBe(field());
+  await commands();
+  await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: FOLLOWUPS_STORAGE_KEY })); });
+  await pickerKey('Enter');
+  expect(picker()).toBeNull();
+  expect(field().value).toBe('Another draft');
+  expect(sends()).toEqual([]);
+});
+
+it('rejects hidden activation and a changed stored row before steering', async () => {
+  await mount();
+  await take('First');
+  await take('Second');
+  await searchQueue();
+  const list = get('.queue-picker [role=listbox]');
+  const first = get('.queue-picker [role=option]');
+  first.getBoundingClientRect = () => new DOMRect(0, -28, 100, 28);
+  await act(async () => { list.dispatchEvent(new Event('scroll')); });
+  expect(picker()!.hasAttribute('aria-activedescendant')).toBe(false);
+  await pickerKey('Enter');
+  await act(async () => first.click());
+  expect(confirm()).toBeNull();
+  await pickerKey('ArrowDown');
+  expect(get('.queue-picker [aria-selected=true]').textContent).toContain('Second');
+  const store = loadQueueStore();
+  expect(saveQueueStore({ ...store, [queueStorageKey(SESSION_ID)]: [...queued()].reverse() })).toBe(true);
+  expect(queued().map(row => row.text)).toEqual(['Second', 'First']);
+  await pickerKey('Enter');
+  expect(confirm()).toBeNull();
+  expect(get('.followup-queue-edit-input')).toBeNull();
+  expect(queued().map(row => row.text)).toEqual(['Second', 'First']);
+  expect(sends()).toEqual([]);
+});
+
+it('reviews the matching live row beyond a clipped prefix and sends only on separate confirmation', async () => {
+  await mount();
+  const prefix = 'Repeated introduction. '.repeat(24);
+  await take(prefix + 'first');
+  const question = prefix + '今日 Selected change';
+  await take(question);
+  await take(prefix + 'last');
+  const queue = queued();
+  await edit('Working on another draft');
+  await searchQueue('selected');
+  expect(get('.queue-picker mark').textContent).toBe('Selected');
+  expect(get('.queue-picker [role=option]').textContent).toContain('#2');
+  for (const extra of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { ctrlKey: true }]) {
+    await pickerKey('Enter', extra);
+    expect(picker()).toBeTruthy();
+    expect(confirm()).toBeNull();
+  }
+  await pickerKey('Enter');
+  expect(picker()).toBeNull();
+  const preview = get('.followup-steer-preview');
+  expect(document.activeElement).toBe(preview);
+  expect(preview.textContent).toBe(question);
+  await pickerKey('Enter', { repeat: true });
+  expect(queued()).toEqual(queue);
+  expect(sends()).toEqual([]);
+  expect(field().value).toBe('Working on another draft');
+  await act(async () => confirm().click());
+  expect(sends()).toEqual([['steer_active_turn', { request: { ...owner, turn_id: run, prompt: question } }]]);
+});
+
+it('edits without sending, including held Enter and masked command or sensitive rows', async () => {
+  commands = [{ name: 'inspect', template: 'Expanded $ARGUMENTS', hint: null, description: 'Inspect', builtin: false }];
+  await mount();
+  await take('Top');
+  await take('token=sample');
+  await take('/inspect hidden');
+  await take('Bottom');
+  const before = queued();
+  const trigger = await searchQueue();
+  expect(get('.queue-picker').textContent).toContain('2 excluded from search');
+  expect(get('.queue-picker').textContent).not.toMatch(/token|sample|inspect|Expanded|hidden/i);
+  await pickerKey('Escape');
+  expect(document.activeElement).toBe(trigger);
+  await searchQueue();
+  await pickerKey('ArrowDown');
+  await pickerKey('Enter', { shiftKey: true });
+  const editor = get('.followup-queue-edit-input') as HTMLTextAreaElement;
+  expect(editor.value).toBe('Bottom');
+  expect(document.activeElement).toBe(editor);
+  await pickerKey('Enter', { repeat: true });
+  expect(document.activeElement).toBe(editor);
+  await pickerKey('Escape');
+  expect(queued()).toEqual(before);
+  expect(sends()).toEqual([]);
+});
+
+it('keeps a restored prompt paused and opens only its editor, including a zero-match query', async () => {
+  const before = restoreQueue('Plain restored', 'Inspect restored');
+  await mount(idle());
+  await searchQueue('not present');
+  expect(get('.queue-picker').textContent).toContain('No matching');
+  await pickerKey('Enter');
+  await act(async () => { setFieldValue(picker()!, 'inspect', 7); });
+  const result = get('.queue-picker [role=option]');
+  expect(result.textContent).toContain('Edit');
+  await act(async () => result.click());
+  expect((get('.followup-queue-edit-input') as HTMLTextAreaElement).value).toBe('Inspect restored');
+  await pickerKey('Escape');
+  expect(queued()).toEqual(before);
+  expect(sends()).toEqual([]);
+});
+
+it.each(['storage', 'cancel', 'approval'] as const)('retires an open queue search on %s', async reason => {
+  await mount();
+  await take('Original prompt');
+  await take('Second prompt');
+  const saved = queued();
+  await searchQueue('second');
+  const original = get('.queue-picker [role=option]');
+  if (reason === 'storage') {
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: FOLLOWUPS_STORAGE_KEY })); });
+  } else if (reason === 'cancel') {
+    displayed = idle();
+    await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'cancelled', steps: 1 });
+  } else {
+    await emit({ type: 'permission_requested', request: {
+      id: MESSAGE_ID_2, action: 'read', session_id: SESSION_ID, target: 'src/file.ts',
+    } });
+  }
+  expect(picker()).toBeNull();
+  await act(async () => original.click());
+  expect(sends()).toEqual([]);
+  expect(queued()).toEqual(saved);
+  expect(confirm()).toBeNull();
+  expect(get('.followup-queue-edit-input')).toBeNull();
+});
+
+it('reviews the first queued prompt from empty Enter only after opting in and needs a separate confirmation', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ reviewQueuedOnEnter: true }));
+  await mount();
+  const first = 'Review only\n' + 'long text '.repeat(48) + 'tail';
+  await take(first);
+  await take('Also queued');
+  const before = queued();
+  expect(document.activeElement).toBe(field());
+  expect(field().title).toContain('Enter reviews the first queued prompt');
+  await submit();
+  const prompt = get('[aria-label="Full queued prompt 1"]');
+  expect(prompt?.textContent).toBe(first);
+  expect(document.activeElement).toBe(prompt);
+  expect(queued()).toEqual(before);
+  expect(sends()).toEqual([]);
+  await act(async () => {
+    for (const repeat of [true, false]) prompt.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', code: 'Enter', repeat, bubbles: true, cancelable: true,
+    }));
+  });
+  expect(sends()).toEqual([]);
+  await act(async () => { const button = confirm(); button.click(); button.click(); });
+  expect(sends()).toEqual([['steer_active_turn', { request: { ...owner, turn_id: run, prompt: first } }]]);
+  expect(queued()).toEqual(before);
+  await inject(first);
+  expect(queued()).toEqual([before[1]]);
+});
+it('keeps the empty composer inert by default, with the ordinary queue control available', async () => {
+  await mount();
+  await take('Use the queue controls');
+  await submit();
+  expect(confirm()).toBeNull();
+  expect(document.activeElement).toBe(field());
+  expect(sends()).toEqual([]);
+  await showReview();
+  expect(get('.followup-steer-preview').textContent).toBe('Use the queue controls');
+});
+
+it('never borrows Enter from an unbound composer or another shortcut', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    reviewQueuedOnEnter: true, keymapOverrides: { composerSend: ['F2'] },
+  }));
+  await mount();
+  await take('Still waiting');
+  await submit();
+  await submit({ code: 'F2', key: 'F2' });
+  expect(confirm()).toBeNull();
+  expect(sends()).toEqual([]);
+});
+
+it('requires an empty visible editor with a fresh unmodified key and lets Escape return to it', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ reviewQueuedOnEnter: true }));
+  await mount();
+  await take('Still waiting');
+  for (const key of [
+    { repeat: true }, { isComposing: true }, { altKey: true }, { ctrlKey: true }, { metaKey: true },
+    { shiftKey: true }, { code: 'KeyY' }, { code: '' },
+  ]) {
+    await submit(key);
+    expect(confirm()).toBeNull();
+  }
+  await edit('  ');
+  await submit();
+  expect(confirm()).toBeNull();
+  await edit('');
+  field().value = 'DOM changed before edit reached React';
+  await submit();
+  expect(confirm()).toBeNull();
+  field().value = '';
+  field().setAttribute('inert', '');
+  await submit();
+  expect(confirm()).toBeNull();
+  field().removeAttribute('inert');
+  field().blur();
+  await submit();
+  expect(confirm()).toBeNull();
+  field().focus();
+  await submit();
+  expect(document.activeElement).toBe(get('.followup-steer-preview'));
+  await act(async () => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  expect(confirm()).toBeNull();
+  expect(document.activeElement).toBe(field());
+  expect(sends()).toEqual([]);
+  expect(queued().map(row => row.text)).toEqual(['Still waiting']);
+});
+
+it('never skips an ineligible first prompt for another queued item', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ reviewQueuedOnEnter: true }));
+  restoreQueue('Restored prompt');
+  await mount();
+  await take('Second, newly typed');
+  expect(choose(0)).toBeNull();
+  expect(choose(1)).not.toBeNull();
+  expect(field().title).not.toContain('Enter reviews');
+  await submit();
+  expect(confirm()).toBeNull();
+  expect(sends()).toEqual([]);
+  expect(queued().map(row => row.text)).toEqual(['Restored prompt', 'Second, newly typed']);
+});
+
+it('refuses a covered or hidden editor and keeps a held confirmation from reaching a new review', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ reviewQueuedOnEnter: true }));
+  await mount();
+  await take('Needs a fresh review');
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  await submit();
+  expect(confirm()).toBeNull();
+  hidden.mockRestore();
+  const cover = document.createElement('section');
+  cover.setAttribute('aria-modal', 'true');
+  host.append(cover);
+  await submit();
+  expect(confirm()).toBeNull();
+  cover.remove();
+  await submit();
+  const first = confirm();
+  const press = (button: HTMLButtonElement, repeat: boolean) => act(async () => {
+    button.focus();
+    const down = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', repeat, cancelable: true, bubbles: true });
+    if (button.dispatchEvent(down)) button.click();
+  });
+  await click(get('.is-reviewing .button-quiet'));
+  expect(confirm()).toBeNull();
+  expect(first.isConnected).toBe(false);
+  expect(document.activeElement).toBe(field());
+  await submit();
+  expect(confirm()).not.toBe(first);
+  await press(first, false);
+  await press(confirm(), true);
+  expect(sends()).toEqual([]);
+  await press(confirm(), false);
+  expect(sends().map(([name]) => name)).toEqual(['steer_active_turn']);
+});
+
+it.each(['open', 'confirm'])('revalidates the saved queue before %s for an empty Enter review', async (phase) => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ reviewQueuedOnEnter: true }));
+  await mount();
+  await take('Exact prompt');
+  if (phase === 'confirm') await submit();
+  const changed = localStorage.getItem(FOLLOWUPS_STORAGE_KEY)!.replace('Exact prompt', 'Different');
+  localStorage.setItem(FOLLOWUPS_STORAGE_KEY, changed);
+  if (phase === 'confirm') await click(confirm());
+  else await submit();
+  expect(sends()).toEqual([]);
+  expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY)).toBe(changed);
+  expect(confirm()).toBeNull();
+});
+
+it('keeps queue mode for text and stops an old empty-Enter review from acting in another chat', async () => {
+  const other = session({ id: SESSION_ID_2, title: 'Other chat' });
+  const sessions = [session(), other];
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    reviewQueuedOnEnter: true, followUpBehavior: 'queue',
+    openTabs: [{ id: 'First', sessionId: SESSION_ID }, { id: 'Second', sessionId: SESSION_ID_2 }],
+    activeTabId: 'First',
+  }));
+  await mount(busy({ sessions }));
+  await edit('Text uses regular queue mode');
+  await submit();
+  expect(field().value).toBe('');
+  expect(confirm()).toBeNull();
+  await submit();
+  const old = confirm();
+  expect(old).not.toBeNull();
+  displayed = busy({ sessions, session: other, messages: [], steer_turn_id: null });
+  await act(async () => get('[role=tab][data-tab-id="Second"]').click());
+  await edit('New draft');
+  await act(async () => old.click());
+  expect(sends()).toEqual([]);
+  expect(field().value).toBe('New draft');
+  expect(queued().map(row => row.text)).toEqual(['Text uses regular queue mode']);
+});
+
+it('does not reopen a queue review during active delivery or after the turn ends', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ reviewQueuedOnEnter: true }));
+  await mount();
+  await take('First');
+  await take('Second');
+  await submit();
+  let finish!: (result: typeof accepted) => void;
+  bridge.steer.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await click(confirm());
+  field().focus();
+  await submit();
+  expect(confirm()).toBeNull();
+  expect(field().title).not.toContain('Enter reviews');
+  await act(async () => finish(accepted));
+  await inject('First');
+  await submit();
+  const old = confirm();
+  expect(get('.followup-steer-preview').textContent).toBe('Second');
+  await finishRun();
+  await click(old);
+  await submit();
+  expect(confirm()).toBeNull();
+  expect(queued().map(row => row.text)).toEqual(['Second']);
+  expect(sends().map(([name]) => name)).toEqual(['steer_active_turn']);
+});
+
 const sendNext = () => click(get('[aria-label="Send next queued prompt"]'));
 
 it.each(['idle', 'other', 'inconsistent'])('does not let an %s display drain on an unowned finish', async state => {

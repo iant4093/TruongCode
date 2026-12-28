@@ -61,6 +61,8 @@ export function drawUiPart(parent: HTMLElement, part: UiPart): HTMLElement {
   if (kind === 'toggle') span(node, 'ui-switch ui-switch-' + tone, tone === 'on' ? 'On' : 'Off');
   if (kind === 'button' && tone && tone !== 'primary') span(node, 'ui-tag', tone);
   for (const child of part.children) drawUiPart(node, child);
+  // Labels and arrows also occupy a slot in the horizontal layout.
+  if (kind === 'row' && node.childElementCount <= 4) node.dataset.shortRow = '';
   return node;
 }
 

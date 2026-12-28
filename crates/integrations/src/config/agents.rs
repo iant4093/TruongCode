@@ -249,6 +249,23 @@ pub struct CustomAgentDefinition {
     pub scope: ConfigScope,
 }
 
+impl CustomAgentDefinition {
+    /// A description suitable for a read-only preview, before checking
+    /// credentials. The parser also accepts a prompt line as a default
+    /// description. Since its origin isn't recorded, hide identical labels.
+    pub fn display_description(&self) -> Option<&str> {
+        let label = self.description.trim();
+        if label.is_empty()
+            || first_body_line(&self.body).is_some_and(|line| {
+                label == line || label == truncate_chars(&line, CUSTOM_AGENT_DESCRIPTION_MAX_CHARS)
+            })
+        {
+            return None;
+        }
+        Some(label)
+    }
+}
+
 /// Result of loading custom agent definitions: the effective map (keyed by
 /// agent name, project overriding global) plus non-fatal notices for skipped
 /// or partially ignored definitions.

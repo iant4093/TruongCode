@@ -39,6 +39,45 @@ import {
 } from './fixtures';
 
 describe('buildTurnsFromMessages', () => {
+  it('shows each saved request failure once and keeps a later successful turn independent', () => {
+    const attempts = (['access_denied', 'rate_limited', 'rejected', 'connection', 'failed'] as const)
+      .map((prompt_failure, index) => ({ ...userMessage('u' + index, 'Retry'), prompt_failure }));
+    const turns = buildTurnsFromMessages([
+      ...attempts, userMessage('new', 'Retry'), assistantMessage('answer', [textPart('Recovered')]),
+    ], undefined, undefined, SESSION_ID);
+    expect(turns.map(turn => turn.status)).toEqual([...attempts.map(() => 'error'), 'completed']);
+    expect(turns.slice(0, -1).map(turn => turn.notices)).toEqual([
+      'The provider denied access to this request.',
+      'The provider rate-limited this request.',
+      'The provider rejected this request.',
+      'Could not connect to the provider.',
+      'The provider could not complete this request.',
+    ].map(text => [{ kind: 'error', id: 'prompt-failure', text }]));
+    expect(turns.map(turnCopyText)).toEqual(['', '', '', '', '', 'Recovered']);
+    expect(turns.at(-1)?.notices).toEqual([]);
+    expect(totalSteps(turns)).toBe(0);
+  });
+
+  it('ignores orphaned, answered, mixed-owner, repeated and unknown failure hints', () => {
+    const attempt = { ...userMessage('request', 'Test'), prompt_failure: 'rejected' as const };
+    for (const messages of [
+      [attempt, assistantMessage('answer', [textPart('Current answer')])],
+      [attempt, assistantMessage('answer', [])],
+      [attempt, userMessage('next', 'Other question', NOW, CHILD_SESSION_ID)],
+      [attempt, attempt],
+      [{ ...attempt, session_id: CHILD_SESSION_ID }],
+      [{ ...attempt, prompt_failure: 'PRIVATE_DETAIL' as 'failed' }],
+      [{ ...attempt, prompt_failure: '__proto__' as 'rejected' }],
+      [{ ...attempt, role: 'assistant' as const }],
+      [userMessage('ordinary', 'Ordinary prompt')],
+    ]) {
+      const turns = buildTurnsFromMessages(messages, undefined, undefined, SESSION_ID);
+      expect(turns.every(turn => turn.status === 'completed' && !turn.notices.length)).toBe(true);
+      expect(JSON.stringify(turns)).not.toContain('PRIVATE_DETAIL');
+    }
+    expect(buildTurnsFromMessages([attempt])[0].notices).toEqual([]);
+  });
+
   it('groups a multi-step turn, attaches tool results and sums step usage', () => {
     const messages = [
       userMessage('u1', 'Fix the failing test'),

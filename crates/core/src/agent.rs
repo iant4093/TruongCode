@@ -207,7 +207,7 @@ pub use runner::{
 pub use steer::{
     SteerError, SteerMessage, SteerReceipt, MAX_PENDING_STEERS, MAX_STEER_PROMPT_LENGTH,
 };
-pub use store::{InMemoryMessageStore, MessageStore, SessionInfo, SessionSpec};
+pub use store::{InMemoryMessageStore, MessageStore, PromptFailure, SessionInfo, SessionSpec};
 pub use stream::{MAX_TOOL_CALLS_PER_STEP, MAX_TOOL_IDENTITY_BYTES, MAX_TOOL_INPUT_BYTES};
 pub use subagent::{
     CustomSubagentConfig, CustomSubagentTools, SubagentConfig, DEFAULT_EXPLORE_SYSTEM_PROMPT,

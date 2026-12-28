@@ -370,7 +370,8 @@ export function SecretRequestModal({
           )}
         </div>
 
-        <form className="secret-prompt-form" onSubmit={handleSubmit} noValidate>
+        <form className="secret-prompt-form" data-recovering={recovering ? '' : undefined}
+          onSubmit={handleSubmit} noValidate>
           <div className="settings-field commands-field secret-prompt-value-field">
             <label className="commands-label-row" htmlFor={valueId}>
               <span>

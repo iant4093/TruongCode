@@ -55,7 +55,10 @@
 //! the export is ever written to disk.
 
 mod opencode;
+mod portable;
 pub use opencode::{parse_opencode_media, parse_opencode_text};
+pub(super) use portable::opencode_transfer;
+pub use portable::reviewed_opencode_transfer;
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -798,6 +801,7 @@ pub fn read_import_bytes(path: &Path) -> Option<Vec<u8>> {
 pub(super) struct ImportInput {
     parsed: ParsedSessionImport,
     supplied_times: Vec<bool>,
+    redacted_only: bool,
 }
 
 pub(super) fn parse_input(
@@ -960,6 +964,7 @@ fn parse_native(json: &str) -> Result<ImportInput, TransferError> {
             messages,
         },
         supplied_times,
+        redacted_only: false,
     })
 }
 
@@ -1385,12 +1390,15 @@ impl PreparedImport {
         let ImportInput {
             parsed,
             supplied_times,
+            redacted_only,
         } = input;
-        if !skip_existing {
+        // Two sanitized transfers can have identical public shapes even
+        // when the underlying conversations have no messages in common.
+        if !skip_existing || redacted_only {
             let result = persist_import(repository, &new, parsed)?;
             return Ok(ImportOutcome::Created {
                 result,
-                incomplete: false,
+                incomplete: skip_existing,
             });
         }
         let message_count = parsed.messages.len();

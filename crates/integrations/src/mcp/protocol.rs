@@ -70,6 +70,50 @@ pub(super) fn version_mismatch(body: &[u8], id: u64) -> bool {
     correlated_rejection(body, id, -32022)
 }
 
+/// A complete method rejection can share HTTP 404 with an expired session.
+pub(super) fn method_not_found(body: &[u8], id: u64) -> bool {
+    correlated_rejection(body, id, -32601)
+}
+
+// Serde's derived struct implementation accepts positional arrays. Decisions
+// to submit again require objects at both levels and the original duplicate
+// fields, which would be lost by first parsing through serde_json::Value.
+struct Object<T>(T);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        input.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
+/// Some legacy HTTP endpoints return an explicit, non-RPC error on expiry.
+pub(super) fn expired_session(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Expiry {
+        error: String,
+        #[serde(default, rename = "error_description")]
+        _description: String,
+    }
+    serde_json::from_slice::<Object<Expiry>>(body)
+        .is_ok_and(|Object(expiry)| expiry.error == "session_expired")
+}
+
 fn correlated_rejection(body: &[u8], id: u64, code: i64) -> bool {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -86,10 +130,11 @@ fn correlated_rejection(body: &[u8], id: u64, code: i64) -> bool {
     struct Response {
         jsonrpc: String,
         id: u64,
-        error: Rejection,
+        error: Object<Rejection>,
     }
-    serde_json::from_slice::<Response>(body)
-        .is_ok_and(|reply| reply.jsonrpc == "2.0" && reply.id == id && reply.error.code == code)
+    serde_json::from_slice::<Object<Response>>(body).is_ok_and(|Object(reply)| {
+        reply.jsonrpc == "2.0" && reply.id == id && reply.error.0.code == code
+    })
 }
 
 /// Convert one JSON-RPC response for `expected_id` into its result or a typed error.
@@ -981,7 +1026,47 @@ mod tests {
 
 #[cfg(test)]
 mod header_tests {
-    use super::{header_mismatch, version_mismatch};
+    use super::{header_mismatch, method_not_found, version_mismatch};
+
+    #[test]
+    fn ambiguous_rpc_rejections_cannot_use_positional_arrays_in_place_of_objects() {
+        for (code, check) in [
+            (-32020, header_mismatch as fn(&[u8], u64) -> bool),
+            (-32022, version_mismatch),
+            (-32601, method_not_found),
+        ] {
+            let error = serde_json::json!({"code":code,"message":"denied"});
+            let array = serde_json::json!([code, "denied", null]);
+            let valid = serde_json::json!({"jsonrpc":"2.0","id":7,"error":error});
+            assert!(check(valid.to_string().as_bytes(), 7));
+            for value in [
+                serde_json::json!(["2.0", 7, error]),
+                serde_json::json!({"jsonrpc":"2.0","id":7,"error":array}),
+                serde_json::json!(["2.0", 7, array]),
+            ] {
+                assert!(!check(value.to_string().as_bytes(), 7), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_method_404_requires_an_exact_typed_rejection() {
+        let valid = r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"unknown method","data":0}}"#;
+        assert!(method_not_found(valid.as_bytes(), 7));
+        assert!(!method_not_found(valid.as_bytes(), 8));
+        for invalid in [
+            valid.replace(r#""id":7"#, r#""id":"7""#),
+            valid.replace(r#""id":7"#, r#""id":7,"id":7"#),
+            valid.replace(r#""id":7"#, r#""id":7,"result":null"#),
+            valid.replace("2.0", "1.0"),
+            valid.replace("-32601", "-32000"),
+            valid.replace(r#""unknown method""#, "false"),
+            format!("{valid} trailing"),
+            format!("[{valid}]"),
+        ] {
+            assert!(!method_not_found(invalid.as_bytes(), 7));
+        }
+    }
 
     #[test]
     fn late_discovery_requires_an_unambiguous_version_error_envelope() {

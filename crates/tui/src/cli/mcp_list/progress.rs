@@ -13,6 +13,7 @@ use std::{
 };
 
 type Registrations = BTreeMap<String, McpServerConfig>;
+const MAX_PREVIEW: usize = 16;
 
 #[derive(Clone, Copy)]
 enum Settled {
@@ -83,7 +84,11 @@ fn preview(
     columns: Option<usize>,
 ) -> io::Result<()> {
     let mut frame = Vec::new();
-    render(&mut frame, registrations, done, columns)?;
+    let public =
+        (registrations.len() <= MAX_PREVIEW).then(|| super::visible_names(paths, registrations));
+    render(&mut frame, registrations, done, columns, |name| {
+        public.as_ref().is_some_and(|names| names.contains(name))
+    })?;
     if !frame.is_empty()
         && load_config(paths).is_ok_and(|current| &current.mcp_servers == registrations)
     {
@@ -97,6 +102,7 @@ fn render(
     registrations: &Registrations,
     done: &BTreeMap<String, Settled>,
     columns: Option<usize>,
+    visible: impl Fn(&str) -> bool,
 ) -> io::Result<()> {
     let pending = registrations
         .iter()
@@ -114,7 +120,7 @@ fn render(
     )?;
     // Keep slow-start diagnostics bounded independently from the full
     // inventory. Large installations get the count and one final list.
-    if registrations.len() > 16 {
+    if registrations.len() > MAX_PREVIEW {
         return Ok(());
     }
     let rows = registrations
@@ -126,7 +132,12 @@ fn render(
                 Some(Settled::Disabled)
             };
             let (icon, text) = status.map_or(("…", "pending"), Settled::status);
-            (icon, public_label(name), text)
+            let label = if visible(name) {
+                public_label(name)
+            } else {
+                super::HIDDEN
+            };
+            (icon, label, text)
         })
         .collect::<Vec<_>>();
     write_rows(out, &rows, width)
@@ -158,7 +169,7 @@ mod tests {
         }
         for width in [14, 20, 24, 60] {
             let mut bytes = Vec::new();
-            render(&mut bytes, &registrations, &done, Some(width)).unwrap();
+            render(&mut bytes, &registrations, &done, Some(width), |_| true).unwrap();
             let frame = String::from_utf8(bytes).unwrap();
             assert!(frame.lines().all(|row| cells(row) <= width), "{frame}");
             assert!(!frame.contains("private"));
@@ -167,15 +178,41 @@ mod tests {
         }
         done.insert("other".into(), Settled::Failed);
         let mut frame = Vec::new();
-        render(&mut frame, &registrations, &done, None).unwrap();
+        render(&mut frame, &registrations, &done, None, |_| true).unwrap();
         assert!(frame.is_empty());
         done.clear();
         for i in 0..12 {
             let name = format!("worker{i}");
             registrations.insert(name.clone(), McpServerConfig::stdio(name, "private"));
         }
-        render(&mut frame, &registrations, &done, None).unwrap();
+        render(&mut frame, &registrations, &done, None, |_| true).unwrap();
         assert_eq!(frame, b"Checking MCP servers (17 pending)\n");
+    }
+
+    #[test]
+    fn progress_preserves_pending_status_without_echoing_other_server_settings() {
+        let root = tempfile::TempDir::new().unwrap();
+        let paths = ConfigPaths::from_roots(root.path(), root.path(), root.path().join("project"));
+        std::fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let source = r#"
+[mcp.servers.indigo64]
+transport="stdio"
+command="not-started"
+[mcp.servers.notes]
+transport="stdio"
+command="not-started"
+[mcp.servers.notes.env]
+LOCAL_KEY="indigo64"
+"#;
+        std::fs::write(&paths.global_config, source).unwrap();
+        let registrations = load_config(&paths).unwrap().mcp_servers;
+        let mut frame = Vec::new();
+        preview(&mut frame, &paths, &registrations, &BTreeMap::new(), None).unwrap();
+        let frame = String::from_utf8(frame).unwrap();
+        assert!(!frame.contains("indigo64"));
+        assert!(
+            frame.contains("2 pending") && frame.contains("[hidden]") && frame.contains("notes")
+        );
     }
 
     #[test]

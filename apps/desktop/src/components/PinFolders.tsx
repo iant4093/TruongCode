@@ -69,6 +69,7 @@ export function PinFolderHeader({ controls, folder, count, active, running, unre
       controls.menu(folder, anchor, pointFromElement(anchor));
     }}>
     <button type="button" className="tab-section-toggle" aria-expanded={!folder.collapsed}
+      data-pin-signal={status || unread > 0 ? '' : undefined}
       title={label + ' · ' + summary} aria-label={label} aria-description={summary}
       disabled={controls.blocked} onClick={() => controls.toggle(folder)}>
       <Chevron size={12} aria-hidden="true" /><Icon className="pin-folder-icon" size={13} aria-hidden="true" />

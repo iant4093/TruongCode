@@ -11,11 +11,20 @@ pub(in crate::tui) struct Review {
 }
 impl Eq for Review {}
 
+/// This state can ask Git for a fresh review. It never owns a removal plan.
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::tui) struct Changes {
+    pub source: SessionRecord,
+    pub epoch: u64,
+    pub examples: Vec<String>,
+    pub rechecked: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::tui) struct Prompt {
     pub row: WorkspaceRow,
     pub review: Option<Arc<Review>>,
-    pub examples: Vec<String>,
+    pub changes: Option<Box<Changes>>,
 }
 
 impl AppState {
@@ -51,7 +60,7 @@ impl AppState {
             removal: Some(Box::new(Prompt {
                 row,
                 review: None,
-                examples: Vec::new(),
+                changes: None,
             })),
             ticket: Some(ticket),
             ..Form::default()
@@ -73,12 +82,25 @@ impl AppState {
             menu.checkout = None;
             self.move_overlay_selection(if key.code == KeyCode::Down { 1 } else { -1 });
         } else if key.kind == KeyEventKind::Press
-            && key.modifiers == KeyModifiers::CONTROL
             && matches!(key.code, KeyCode::Char('d' | 'D'))
             && form.ticket.is_none()
             && form.visible
-            && form.removal.as_ref().is_some_and(|r| r.review.is_some())
+            && form.error.is_none()
         {
+            let Some(prompt) = form.removal.as_deref() else {
+                return vec![];
+            };
+            // A recheck cannot consume a confirmation, even on a repeat.
+            let allowed = match (&prompt.review, &prompt.changes) {
+                (Some(_), None) => key.modifiers == KeyModifiers::CONTROL,
+                (None, Some(_)) => {
+                    matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return vec![];
+            }
             self.suppress_repeat = true;
             let ticket = Uuid::new_v4();
             form.ticket = Some(ticket);

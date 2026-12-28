@@ -260,10 +260,10 @@ pub use references::{
 };
 pub use settings::mcp_login::{McpLogin, McpLoginError, McpLoginField};
 pub use settings::{
-    apply_websearch_provider, load_config, read_websearch_provider,
+    apply_websearch_provider, load_config, load_config_documents, read_websearch_provider,
     read_websearch_provider_from_path, websearch_provider_setting, AgentModels, Config,
-    ProviderTimeoutSettings, WebsearchProviderSetting, DEFAULT_COMPACTION_THRESHOLD,
-    DEFAULT_MAX_STEPS_PER_TURN,
+    ConfigDocument, ProviderTimeoutSettings, WebsearchProviderSetting,
+    DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN,
 };
 pub use skills::{
     delete_custom_skill, load_custom_skill_manager, load_skills, save_custom_skill,

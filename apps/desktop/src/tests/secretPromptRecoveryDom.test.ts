@@ -361,12 +361,14 @@ describe('Secret receipt recovery', () => {
     await click('save');
     expect(input().type).toBe('password');
     await elapsed(29_999);
+    expect(input().form?.hasAttribute('data-recovering')).toBe(false);
     expect(pending).toHaveBeenCalledTimes(1);
     pending.mockResolvedValueOnce([first, second]);
     await elapsed(1);
     expect(input().value).toBe('');
     expect(input().disabled).toBe(true);
     expect(button('recovery').textContent).toContain('earlier reply');
+    expect(input().form?.hasAttribute('data-recovering')).toBe(true);
     expect(document.activeElement).toBe(button('check'));
     await act(async () => {
       key('Escape');
@@ -376,6 +378,7 @@ describe('Secret receipt recovery', () => {
     pending.mockResolvedValueOnce([second]);
     await click('check');
     expect(current()).toBe(second.id);
+    expect(input().form?.hasAttribute('data-recovering')).toBe(false);
     await type('new simulated input');
     await act(async () => { result.resolve(receipt(second)); });
     expect(current()).toBe(second.id);

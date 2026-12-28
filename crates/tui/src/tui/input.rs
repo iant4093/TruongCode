@@ -1147,6 +1147,7 @@ impl AppState {
                     || self.command_selected(super::completions::BuiltinCommand::Update)
                     || self.command_selected(super::completions::BuiltinCommand::Terminal)
                     || self.command_selected(super::completions::BuiltinCommand::Approvals)
+                    || self.command_selected(super::completions::BuiltinCommand::Export)
                     || self.command_selected(super::completions::BuiltinCommand::Review))
                 && (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
             {
@@ -1207,6 +1208,7 @@ impl AppState {
                 return match command {
                     super::completions::BuiltinCommand::Init => self.prepare_init(false),
                     super::completions::BuiltinCommand::Review => self.prepare_git_review(false),
+                    super::completions::BuiltinCommand::Export => self.typed_export(),
                     _ => Vec::new(),
                 };
             }
@@ -1702,7 +1704,7 @@ impl AppState {
     /// host routes coordinate-bearing scrollbar gestures separately.
     pub fn handle_mouse(&mut self, kind: MouseEventKind) {
         self.scrollbar_input = None;
-        if self.pending_question.is_some() || self.pending_secret.is_some() {
+        if self.focused_question().is_some() || self.pending_secret.is_some() {
             return;
         }
         if self.pending_permission.is_some() {
@@ -1973,7 +1975,7 @@ impl AppState {
     /// Only real terminal grants consume a credited frame. Denial, cancel,
     /// editing and scrolling stay immediately available on a partial frame.
     pub(super) fn tool_grant_key(&self, key: KeyEvent) -> bool {
-        if key.kind != KeyEventKind::Press || self.pending_question.is_some() {
+        if key.kind != KeyEventKind::Press || self.focused_question().is_some() {
             return false;
         }
         if self.pending_secret.is_some() {
@@ -2176,7 +2178,7 @@ impl AppState {
         key.code == KeyCode::Enter
             && key.kind == KeyEventKind::Press
             && key.modifiers.is_empty()
-            && self.pending_question.as_ref().is_some_and(|form| {
+            && self.focused_question().is_some_and(|form| {
                 self.reviewing_questions()
                     || form.editing_custom
                     || form.other_row() != Some(form.highlighted)

@@ -582,6 +582,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             read_artifact,
             save_artifact_text,
             app::markdown_export::save_session_markdown,
+            app::opencode_export::save_opencode_session,
             app::recording_export::save_recorded_session_json,
             set_websearch_provider,
             test_websearch,

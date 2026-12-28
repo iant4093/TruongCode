@@ -30,6 +30,7 @@ fn stream(id: &str, base: &str, sse: &str) -> ResponseState {
 
 enum ToolStream {
     Confirmed,
+    MalformedJsonWithStop,
     MissingFinish,
     CorruptEnvelope,
     MalformedContinuation,
@@ -74,6 +75,10 @@ impl Provider for ToolStream {
         let reason = (!matches!(self, Self::MissingFinish)).then_some("tool_calls");
         let mut end = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":reason}]});
         match self {
+            Self::MalformedJsonWithStop => {
+                end["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = json!("bad");
+                end["choices"][0]["finish_reason"] = json!("stop");
+            }
             Self::DifferentChoice => end["choices"][0]["index"] = json!(1),
             Self::MultipleChoices => end["choices"]
                 .as_array_mut()
@@ -156,6 +161,73 @@ impl Tool for Recorder {
     }
 }
 
+fn model() -> ModelSpec {
+    ModelSpec {
+        id: "test/model".into(),
+        provider: "openrouter".into(),
+        context_window: 200_000,
+        max_output: 4096,
+        supports_thinking: false,
+        reasoning_efforts: None,
+        retired_replacement: None,
+        input_media: None,
+        supports_tools: None,
+        release: None,
+        edit_tools: None,
+        supports_caching: false,
+        input_cost_per_mtok: 1.0,
+        output_cost_per_mtok: 1.0,
+    }
+}
+
+#[tokio::test]
+async fn malformed_chat_arguments_with_stop_reach_the_runner_as_one_tool_error() {
+    let session = Uuid::new_v4();
+    let store = Arc::new(InMemoryMessageStore::new());
+    let recorder = Arc::new(Recorder::default());
+    let runner = AgentRunner::new(
+        AgentRunnerConfig::new(
+            session,
+            Arc::new(ToolStream::MalformedJsonWithStop),
+            model(),
+            "test",
+            store.clone(),
+        )
+        .with_tools(vec![recorder.clone()])
+        .with_max_steps_per_turn(2),
+    );
+
+    let outcome = runner.run_turn("record").await.unwrap();
+    assert_eq!(recorder.0.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(outcome.final_text.as_deref(), Some("done"));
+    let messages = store.load_messages(session).unwrap();
+    let parts = || messages.iter().flat_map(|m| &m.parts);
+    let errors: Vec<_> = parts()
+        .filter(|part| matches!(part, MessagePart::ToolResult { .. }))
+        .collect();
+    assert!(matches!(errors.as_slice(), [MessagePart::ToolResult{
+        call_id, name, is_error:true, cancelled:false, output, ..
+    }] if call_id == "call_1" && name == "record" && output.starts_with("Invalid arguments: ")));
+    assert!(parts().any(|part| matches!(part, MessagePart::ToolCall {
+        call_id, arguments: Value::Null, ..
+    } if call_id == "call_1")));
+    assert_eq!(
+        parts()
+            .filter(|part| matches!(
+                part,
+                MessagePart::StepMeta {
+                    input_tokens: 9,
+                    output_tokens: 7,
+                    cost_usd: 0.125,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn chat_done_sentinel_cannot_authorize_a_fragmented_tool_without_finish_reason() {
     for stream in [
@@ -185,22 +257,7 @@ async fn chat_done_sentinel_cannot_authorize_a_fragmented_tool_without_finish_re
         let recorder = Arc::new(Recorder::default());
         let session_id = Uuid::new_v4();
         let store = Arc::new(InMemoryMessageStore::new());
-        let model = ModelSpec {
-            id: "test/model".into(),
-            provider: "openrouter".into(),
-            context_window: 200_000,
-            max_output: 4096,
-            supports_thinking: false,
-            reasoning_efforts: None,
-            retired_replacement: None,
-            input_media: None,
-            supports_tools: None,
-            release: None,
-            edit_tools: None,
-            supports_caching: false,
-            input_cost_per_mtok: 1.0,
-            output_cost_per_mtok: 1.0,
-        };
+        let model = model();
         let runner = AgentRunner::new(
             AgentRunnerConfig::new(session_id, Arc::new(stream), model, "test", store.clone())
                 .with_tools(vec![recorder.clone()])
@@ -931,6 +988,87 @@ async fn multiline_events_do_not_reparse_growing_prefixes_at_every_line() {
         Some(Ok(StreamChunk::Done { .. }))
     ));
     assert!(state.next_item().await.is_none());
+}
+
+#[tokio::test]
+async fn malformed_stream_frames_name_only_the_fixed_protocol_and_never_retry() {
+    for (base, protocol) in [
+        (
+            "https://example.invalid/PRIVATE/chat/completions",
+            "Chat Completions",
+        ),
+        ("https://example.invalid/PRIVATE/responses", "Responses"),
+        (ROUTER, "Chat Completions"),
+    ] {
+        let mut state = stream(
+            if base == ROUTER {
+                "openrouter"
+            } else {
+                "PRIVATE"
+            },
+            base,
+            "event: PRIVATE\ndata: {\"PRIVATE\": \"fixture-key\", broken}\n\ndata: [DONE]\n\n",
+        );
+        for (result, detail) in [
+            (
+                state.process_line(b"data: PRIVATE\xff").unwrap_err(),
+                "invalid UTF-8 in SSE stream",
+            ),
+            (
+                state
+                    .check_patch_event_size(stream_limits::MAX_EVENT + 1)
+                    .unwrap_err(),
+                "event exceeded the input limit",
+            ),
+            (
+                state.next_item().await.unwrap().unwrap_err(),
+                "malformed JSON in SSE data",
+            ),
+        ] {
+            assert!(!result.is_retryable());
+            assert!(
+                matches!(result, ProviderError::Decode { ref message } if message == &format!("{protocol}: {detail}.")),
+                "{result:?}"
+            );
+        }
+        assert!(state.next_item().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn malformed_frame_shapes_name_the_protocol_and_preserve_usage_without_completion() {
+    for (route, malformed, protocol) in [
+        (
+            "chat/completions",
+            json!({"choices":"PRIVATE","usage":{"prompt_tokens":8}}),
+            "Chat Completions",
+        ),
+        (
+            "chat/completions",
+            json!({"choices":[{"finish_reason":["PRIVATE"]}],"usage":{"prompt_tokens":8}}),
+            "Chat Completions",
+        ),
+        (
+            "responses",
+            json!({"type":["PRIVATE"],"response":{"usage":{"input_tokens":8}}}),
+            "Responses",
+        ),
+    ] {
+        let mut state = stream(
+            "PRIVATE",
+            &format!("https://example.invalid/PRIVATE/{route}"),
+            &format!("data: {malformed}\n\ndata: [DONE]\n\n"),
+        );
+        assert!(
+            matches!(state.next_item().await, Some(Ok(StreamChunk::Usage(u))) if u.input_tokens == 8)
+        );
+        let error = state.next_item().await.unwrap().unwrap_err();
+        assert!(!error.is_retryable());
+        assert!(
+            matches!(error, ProviderError::Stream {message} if message.contains(protocol) && !message.contains("PRIVATE"))
+        );
+        assert!(state.next_item().await.is_none());
+    }
 }
 
 #[tokio::test]

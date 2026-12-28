@@ -581,7 +581,23 @@ impl EnvSecretStore {
     /// can still be printed by a command that read the environment before the
     /// override took effect).
     pub fn redaction_values(&self, workspace: &Path) -> Result<Vec<String>, EnvSecretError> {
-        let file = self.load()?;
+        Self::projected_values(workspace, self.load()?)
+    }
+
+    /// Inspect already bounded, non-following input without invoking the
+    /// normal store read's best-effort permission repair.
+    pub(crate) fn inspection_values(
+        &self,
+        workspace: &Path,
+        text: &str,
+    ) -> Result<Vec<String>, EnvSecretError> {
+        Self::projected_values(workspace, self.parse(text)?)
+    }
+
+    fn projected_values(
+        workspace: &Path,
+        file: SecretsFile,
+    ) -> Result<Vec<String>, EnvSecretError> {
         let workspace_key = canonical_workspace_key(workspace)?;
         let mut values: Vec<String> = file
             .global
@@ -633,8 +649,12 @@ impl EnvSecretStore {
         let mut text = String::new();
         file.read_to_string(&mut text)
             .map_err(|source| self.io_error(source))?;
+        self.parse(&text)
+    }
+
+    fn parse(&self, text: &str) -> Result<SecretsFile, EnvSecretError> {
         let document: SecretsFile =
-            serde_json::from_str(&text).map_err(|error| EnvSecretError::Corrupt {
+            serde_json::from_str(text).map_err(|error| EnvSecretError::Corrupt {
                 path: self.path.display().to_string(),
                 reason: format!("invalid JSON: {error}"),
             })?;

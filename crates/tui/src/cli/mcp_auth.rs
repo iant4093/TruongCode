@@ -28,15 +28,38 @@ use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::time::Duration;
 
-use opencode_integrations::config::{load_config, ConfigPaths, McpLogin, McpServerConfig};
+use opencode_integrations::config::{
+    load_config, ConfigError, ConfigPaths, McpLogin, McpServerConfig,
+};
+use opencode_integrations::mcp::oauth::{OAuthError, OAuthErrorKind};
 use opencode_integrations::mcp::{
     revoke_stored_tokens, McpOAuthFlow, McpTransport, OAuthBrowserOpener, OAuthTokenStore,
     StoredServerAuth, MCP_OAUTH_FILE_NAME, REVOCATION_TIMEOUT,
 };
 
 use crate::cli::auth_picker::{choose_account, AccountField, Choice, Labels};
-use crate::cli::{display, CliError, McpAuthArgs, McpLogoutArgs};
+use crate::cli::{display, mcp_label, CliError, McpAuthArgs, McpLogoutArgs};
 use crate::runtime::{EXIT_CANCELLED, EXIT_SUCCESS};
+
+fn settings_error(error: ConfigError) -> CliError {
+    match error {
+        ConfigError::Parse { .. } => CliError::Message(
+            "Invalid TOML or unexpected value type in the global config. Check config.toml.".into(),
+        ),
+        _ => CliError::Message("Could not read global MCP settings. Check config.toml.".into()),
+    }
+}
+
+fn store_error(error: OAuthError) -> CliError {
+    if error.kind() == OAuthErrorKind::Storage {
+        CliError::Message(
+            "Cannot access the local MCP account store. Check mcp-oauth.json and its permissions."
+                .into(),
+        )
+    } else {
+        error.into()
+    }
+}
 
 fn token_store(paths: &ConfigPaths) -> Result<OAuthTokenStore, CliError> {
     // A relative XDG_DATA_HOME or LOCALAPPDATA would select credentials
@@ -144,6 +167,7 @@ pub(super) fn contains_credential(saved: &BTreeMap<String, StoredServerAuth>, na
 }
 
 fn pick_server<'a>(
+    paths: &ConfigPaths,
     servers: &'a BTreeMap<String, McpServerConfig>,
     store: &OAuthTokenStore,
 ) -> Result<Option<Selection<'a>>, CliError> {
@@ -156,19 +180,22 @@ fn pick_server<'a>(
         return Ok(None);
     }
     // A visible label can repeat a token from an old or disabled registration.
-    let mut saved = store.read_all_servers()?;
-    let rows: Vec<_> = choices
-        .iter()
-        .map(|server| {
-            let hint = sign_in_hint(server, saved.get(&server.name));
-            let private = contains_credential(&saved, &server.name);
-            Choice {
+    let mut saved = store.read_all_servers().map_err(store_error)?;
+    let rows: Vec<_> = mcp_label::with_visibility(paths, servers, &saved, |public| {
+        choices
+            .iter()
+            .map(|server| Choice {
                 name: &server.name,
-                hint,
-                private,
-            }
-        })
-        .collect();
+                hint: sign_in_hint(server, saved.get(&server.name)),
+                private: !public(&server.name),
+            })
+            .collect()
+    })
+    .map_err(|_| {
+        CliError::Message(
+            "Cannot safely display MCP servers. Check your local account settings.".into(),
+        )
+    })?;
     let labels = Labels {
         title: "Select MCP server",
         prompt: "Choose a server number",
@@ -202,29 +229,40 @@ fn verify_registration(paths: &ConfigPaths, server: &McpServerConfig) -> Result<
 pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
     let interactive =
         io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
-    let requested = args.server.as_deref().map(str::trim);
+    let requested = args.server.as_deref();
     if requested.is_none() && !interactive {
         return Err(CliError::Message(
             "Pass an MCP server name when running without an interactive terminal.".into(),
         ));
     }
-    if requested == Some("") {
+    if requested.is_some_and(|name| name.trim().is_empty()) {
         return Err(CliError::Message(
             "choose an MCP server to sign in to".to_owned(),
         ));
     }
+    if requested.is_some_and(|name| name.trim() != name) {
+        return Err(CliError::Message(
+            "Pass the exact MCP server name without leading or trailing whitespace.".into(),
+        ));
+    }
     let paths = super::mcp_add::global_paths()?;
     let store = token_store(&paths)?;
-    let config = load_config(&paths)?;
+    let config = load_config(&paths).map_err(settings_error)?;
     let named = if let Some(name) = requested {
+        let [label, config_path] = mcp_label::receipt(
+            &paths,
+            &store,
+            [
+                name,
+                paths.global_config.to_str().unwrap_or(mcp_label::PRIVATE),
+            ],
+        );
         let server = config.mcp_servers.get(name).ok_or_else(|| {
             CliError::Message(format!(
-                "MCP server `{}` was not found in the global config ({})",
-                display::label(name),
-                display::label(&paths.global_config.to_string_lossy())
+                "MCP server `{label}` was not found in the global config ({config_path})"
             ))
         })?;
-        validate_oauth_server(name, server)?;
+        validate_oauth_server(label, server)?;
         Some(server)
     } else {
         None
@@ -237,11 +275,11 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
     let selection = if let Some(server) = named {
         Selection {
             server,
-            previous: store.read_server(&server.name)?,
+            previous: store.read_server(&server.name).map_err(store_error)?,
             group: None,
         }
     } else {
-        let Some(choice) = pick_server(&config.mcp_servers, &store)? else {
+        let Some(choice) = pick_server(&paths, &config.mcp_servers, &store)? else {
             return Ok(EXIT_SUCCESS);
         };
         choice
@@ -258,16 +296,14 @@ pub(super) async fn from_picker(
     previous: Option<StoredServerAuth>,
 ) -> Result<i32, CliError> {
     verify_registration(&paths, server)?;
-    if store.read_server(&server.name)? != previous {
+    if store.read_server(&server.name).map_err(store_error)? != previous {
         return Err(CliError::Message(
             "The MCP sign-in changed. Review it again.".into(),
         ));
     }
+    let [label] = mcp_label::receipt(&paths, &store, [&server.name]);
     if previous.is_none()
-        && !super::confirm::ask(&format!(
-            "Open a browser to sign in to MCP server {}?",
-            display::label(&server.name)
-        ))?
+        && !super::confirm::ask(&format!("Open a browser to sign in to MCP server {label}?"))?
     {
         eprintln!("Cancelled.");
         return Ok(EXIT_SUCCESS);
@@ -339,7 +375,11 @@ async fn authorize(
 ) -> Result<i32, CliError> {
     let server_url = server.url.clone().unwrap_or_default();
     let name = server.name.as_str();
-    let label = display::label(name);
+    let [label, store_path] = mcp_label::receipt(
+        &paths,
+        &store,
+        [name, store.path().to_str().unwrap_or(mcp_label::PRIVATE)],
+    );
     let verify = || {
         if let Some((group_name, reviewed)) = group {
             if !McpLogin::load(&paths, group_name).is_ok_and(|current| &current == reviewed) {
@@ -354,7 +394,7 @@ async fn authorize(
     };
     if group.is_some() {
         verify()?;
-        if store.read_server(name)? != previous {
+        if store.read_server(name).map_err(store_error)? != previous {
             return Err(CliError::Message(
                 "The MCP sign-in changed. Review it again.".into(),
             ));
@@ -381,7 +421,7 @@ async fn authorize(
     }
     if interactive {
         verify()?;
-        if store.read_server(name)? != previous {
+        if store.read_server(name).map_err(store_error)? != previous {
             return Err(CliError::Message(
                 "The MCP sign-in changed. Review it again.".into(),
             ));
@@ -426,14 +466,25 @@ async fn authorize(
         eprintln!("OAuth sign-in cancelled; no tokens were stored.");
         return Ok(EXIT_CANCELLED);
     };
-    let auth = auth?;
+    let auth = auth.map_err(|error| {
+        if label == mcp_label::PRIVATE {
+            CliError::Message(
+                "MCP sign-in failed. Check the MCP registration and account settings.".into(),
+            )
+        } else {
+            store_error(error)
+        }
+    })?;
     verify()?;
-    store.write_server_if_current(name, previous.as_ref(), &auth)?;
+    store
+        .write_server_if_current(name, previous.as_ref(), &auth)
+        .map_err(store_error)?;
+    // Newly saved values can also coincide with a name or a path.
+    let [label, store_path] = mcp_label::receipt(&paths, &store, [label, store_path]);
     super::write_mutation_receipt(
         io::stdout().lock(),
         format_args!(
-            "Signed in to MCP server `{label}`. OAuth tokens saved to {} (mode 0600).",
-            display::label(&store.path().to_string_lossy())
+            "Signed in to MCP server `{label}`. OAuth tokens saved to {store_path} (mode 0600)."
         ),
         "MCP sign-in succeeded and tokens were saved but printing failed.",
     )
@@ -442,38 +493,96 @@ async fn authorize(
 /// `opencode-rs mcp logout <server>`: best-effort RFC 7009 revocation followed
 /// by deletion of the reviewed sign-in only.
 pub async fn logout_command(args: McpLogoutArgs) -> Result<i32, CliError> {
-    let name = args.server.trim();
-    if name.is_empty() {
+    // Older stores may include padded keys. Never revoke a different
+    // account by normalizing a name, even after its registration is gone.
+    let name = args.server.as_str();
+    if name.trim().is_empty() {
         return Err(CliError::Message(
             "choose an MCP server to sign out of".to_owned(),
         ));
     }
     // The registration may have been deleted or the config may need
     // repair. A saved account can still be signed out in either case.
-    let store = token_store(&ConfigPaths::from_env(".")?)?;
-    let Some(stored) = store.read_server(name)? else {
-        let paths = super::mcp_add::global_paths()?;
-        let configured = load_config(&paths)?.mcp_servers.contains_key(name);
+    let paths = super::mcp_add::global_paths()?;
+    let store = token_store(&paths)?;
+    let [label, store_path] = mcp_label::receipt(
+        &paths,
+        &store,
+        [name, store.path().to_str().unwrap_or(mcp_label::PRIVATE)],
+    );
+    let Some(stored) = store.read_server(name).map_err(store_error)? else {
+        let configured = load_config(&paths)
+            .map_err(settings_error)?
+            .mcp_servers
+            .contains_key(name);
         let message = if configured {
             format!(
-                "no stored OAuth tokens for MCP server `{name}` in {}; nothing to sign out of",
-                store.path().display()
+                "no stored OAuth tokens for MCP server `{label}` in {store_path}; nothing to sign out of"
             )
         } else {
             format!(
-                "MCP server `{name}` was not found in the global config and has no stored OAuth tokens; nothing to sign out of"
+                "MCP server `{label}` was not found in the global config and has no stored OAuth tokens; nothing to sign out of"
             )
         };
         return Err(CliError::Message(message));
     };
 
-    let label = display::label(name);
+    revoke_and_remove(&paths, &store, name, label, &stored).await
+}
+
+/// Selecting an item and approving its removal are separate gestures. A
+/// changing registration or sign-in must not authorize another revocation.
+pub(super) async fn logout_from_picker(
+    paths: &ConfigPaths,
+    store: &OAuthTokenStore,
+    server: &McpServerConfig,
+    reviewed: &StoredServerAuth,
+) -> Result<i32, CliError> {
+    let name = &server.name;
+    let changed = || {
+        CliError::Message(
+            "The MCP registration or sign-in changed. Review it again before signing out.".into(),
+        )
+    };
+    let verify = || {
+        let servers = load_config(paths).map_err(|_| changed())?.mcp_servers;
+        let accounts = store.read_all_servers().map_err(|_| changed())?;
+        if servers.get(name) != Some(server)
+            || accounts.get(name) != Some(reviewed)
+            || !selectable(server)
+            || !current_sign_in(server, reviewed)
+            || !mcp_label::with_visibility(paths, &servers, &accounts, |visible| visible(name))
+                .map_err(|_| changed())?
+        {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    verify()?;
+    if !super::confirm::ask(&format!(
+        "Sign out of MCP server {name} and request token revocation?"
+    ))? {
+        return Err(CliError::Message("Cancelled.".into()));
+    }
+    verify()?;
+    revoke_and_remove(paths, store, name, name, reviewed).await
+}
+
+async fn revoke_and_remove(
+    paths: &ConfigPaths,
+    store: &OAuthTokenStore,
+    name: &str,
+    label: &str,
+    stored: &StoredServerAuth,
+) -> Result<i32, CliError> {
     eprintln!("Signing out of MCP server `{label}`...");
-    let outcome = revoke_stored_tokens(name, &stored, REVOCATION_TIMEOUT).await;
+    let outcome = revoke_stored_tokens(name, stored, REVOCATION_TIMEOUT).await;
     // A failed revocation still permits local sign-out. Another process
     // replacing the reviewed sign-in while we waited does not.
-    store.remove_server_if_current(name, &stored)?;
-    let name = label;
+    store
+        .remove_server_if_current(name, stored)
+        .map_err(store_error)?;
+    let [name] = mcp_label::receipt(paths, store, [label]);
     let (receipt, failed) = if outcome.attempted && outcome.revoked {
         (
             format!("Signed out of MCP server `{name}`: token revoked and local tokens deleted."),
@@ -483,6 +592,7 @@ pub async fn logout_command(args: McpLogoutArgs) -> Result<i32, CliError> {
         let detail = outcome
             .message
             .as_deref()
+            .filter(|_| name != mcp_label::PRIVATE)
             .unwrap_or("the revocation request was not accepted");
         (
             format!(
@@ -495,7 +605,8 @@ pub async fn logout_command(args: McpLogoutArgs) -> Result<i32, CliError> {
         let detail = outcome
             .message
             .as_deref()
-            .unwrap_or("the authorization server advertised no revocation endpoint");
+            .filter(|_| name != mcp_label::PRIVATE)
+            .unwrap_or("no verified token revocation endpoint");
         (
             format!(
                 "Signed out of MCP server `{name}` locally: local tokens deleted ({}).",

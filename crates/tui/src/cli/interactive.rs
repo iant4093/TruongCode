@@ -13,7 +13,8 @@ use uuid::Uuid;
 use super::{
     display, latest_continuation, launch_repository, logging, model, normalize_path,
     resolve_continued_session, review_launch_agent, runtime, select_session, tui, CliError,
-    CliMode, ConfigError, ConfigLoader, Continuation, LaunchNotice, LogLevel, Runtime, TuiOptions,
+    CliMode, ConfigError, ConfigLoader, Continuation, LaunchDisplay, LaunchNotice, LogLevel,
+    Runtime, TuiOptions,
 };
 
 /// Options accepted by both the root command and the explicit TUI subcommand.
@@ -59,6 +60,7 @@ pub struct InteractiveArgs {
     #[arg(short = 'p', long, value_name = "TEXT", value_parser = prompt)]
     pub prompt: Option<String>,
     /// Catalog ID or provider/model, optionally with a #reasoning variant.
+    /// A new interactive chat can review a missing ID before starting.
     #[arg(short = 'm', long, value_name = "ID")]
     pub model: Option<String>,
     /// Select build, read-only plan (including a custom plan.md) or a custom primary.
@@ -292,20 +294,37 @@ async fn launch_with_layout(
     let loaded = ConfigLoader::new(paths).load()?;
     let requested_agent =
         super::resolve_plan_alias(args.agent.as_deref(), loaded.plan_file_present);
-    let mut notices = Vec::new();
+    let mut missing_model = false;
+    let mut review_model = false;
     let (id, variant) = if let Some(model) = &args.model {
-        let (id, variant) = model::resolve(&loaded.catalog, model)?;
-        (Some(id), variant)
+        match model::resolve(&loaded.catalog, model) {
+            Ok((id, variant)) => (Some(id), variant),
+            // A fresh blank chat has no outstanding request or owner. Send
+            // the user to the private picker *before* opening runtime services.
+            // Preserve strict errors for scripted or session-bound launches.
+            Err(CliError::Config(ConfigError::UnknownModel { .. }))
+                if !auto
+                    && existing.is_none()
+                    && !args.resume
+                    && args.session.is_none()
+                    && !args.fork
+                    && args.agent.is_none()
+                    && args.prompt.is_none()
+                    && piped_bytes == 0
+                    && !model.contains('#') =>
+            {
+                review_model = true;
+                (None, None)
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         let mut id = None;
         if let Some(session) = existing.as_ref() {
             match loaded.resolve_model(&session.model_id) {
                 Ok(found) => id = Some(found.model.id.clone()),
                 Err(ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. }) => {
-                    notices.push(LaunchNotice::Warning(format!(
-                        "The saved model {} is no longer available. Using the configured mode model.",
-                        display::label(&session.model_id)
-                    )));
+                    missing_model = true;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -329,6 +348,7 @@ async fn launch_with_layout(
         runtime_options.repository.as_ref(),
         existing.as_ref(),
         requested_agent,
+        args.session.is_some(),
     )?;
     if deferred_log && log_level.is_some() {
         logging::init(log_level);
@@ -340,8 +360,9 @@ async fn launch_with_layout(
     }
     let launch = tui::onboarding::Launch {
         colors: options.colors,
+        review_model,
         alternatives: existing.is_none()
-            && args.model.is_none()
+            && (args.model.is_none() || review_model)
             && args.prompt.is_none()
             && args.agent.is_none(),
         automatic: auto,
@@ -376,14 +397,22 @@ async fn launch_with_layout(
     } else {
         building.await?
     };
+    let mut notices = Vec::new();
+    let mut display = LaunchDisplay::new(&runtime.loaded.paths, |notice| notices.push(notice));
+    if let Some(session) = existing.as_ref().filter(|_| missing_model) {
+        display.report(LaunchNotice::Warning(format!(
+            "The saved model {} is no longer available. Using the configured mode model.",
+            display.name(&session.model_id)
+        )));
+    }
     let selected = select_session(
         &runtime,
         existing,
         mode,
         requested_agent,
-        reviewed_agent.as_deref(),
+        &reviewed_agent,
         args.fork,
-        |notice| notices.push(notice),
+        &mut display,
     );
     let (session, agent) = match selected {
         Ok(row) => row,
@@ -397,8 +426,9 @@ async fn launch_with_layout(
         agent.as_deref(),
         args.model.as_deref(),
         variant,
-        |notice| notices.push(notice),
+        &mut display,
     );
+    drop(display);
     let (guard, mut terminal) = match ready
         .terminal
         .map_or_else(tui::terminal::enter_terminal, Ok)

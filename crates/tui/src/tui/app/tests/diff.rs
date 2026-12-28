@@ -2110,3 +2110,268 @@ async fn default_diff_chat_requires_current_local_and_owned_settings_and_obeys_l
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+const REQUESTED_PATCH: &str =
+    "*** Begin Patch\n*** Add File: docs/lexer.md\n+PRIVATE_PAYLOAD\n*** End Patch";
+
+fn request_events(session_id: Uuid, args: serde_json::Value) -> (AgentEvent, AgentEvent) {
+    let (mut start, mut finish) = events(session_id, "apply_patch", "");
+    if let AgentEvent::ToolCallStarted { arguments, .. } = &mut start {
+        *arguments = args;
+    }
+    if let AgentEvent::ToolCallCompleted { output, diff, .. } = &mut finish {
+        *diff = None;
+        *output = "Applied patch to 1 file".into();
+    }
+    (start, finish)
+}
+
+#[tokio::test]
+async fn patch_request_keeps_a_whole_guarded_target_and_never_claims_the_edit_succeeded() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for (args, expected, failure) in [
+        (
+            json!({"patch":REQUESTED_PATCH}),
+            "requested addition: docs/lexer.md",
+            false,
+        ),
+        (
+            json!({"patchText":"*** Begin Patch\n*** Delete File: src/old.rs\n*** End Patch"}),
+            "requested deletion: src/old.rs",
+            true,
+        ),
+        (json!({"patch":EDIT}), "requested update: file.rs", false),
+    ] {
+        let mut host = test_host(&fixture).await;
+        let (start, mut finish) = request_events(host.session_id, args);
+        if let AgentEvent::ToolCallCompleted {
+            is_error, output, ..
+        } = &mut finish
+        {
+            *is_error = failure;
+            if failure {
+                *output = "context mismatch in private-file.rs".into();
+            }
+        }
+        host.handle_agent_event(start);
+        let running = visible_patch_headers(&mut host, 144);
+        assert!(
+            running.contains(expected) && !running.contains("PRIVATE"),
+            "{running}"
+        );
+        host.handle_agent_event(finish);
+        let done = visible_patch_headers(&mut host, 144);
+        assert!(
+            done.contains(expected) && !done.contains("private-file") && !done.contains("PRIVATE"),
+            "{done}"
+        );
+        assert!(!done.contains("created") && !done.contains("+1 -0"));
+        for width in [28, 36, 44, 53, 62, 66, 72, 85, 120] {
+            let header = visible_patch_headers(&mut host, width);
+            if header.contains("requested") {
+                assert!(header.contains(expected), "{width}: {header}");
+            }
+        }
+        host.state.view.hide_tool_details = true;
+        assert!(!visible_patch_headers(&mut host, 144).contains(expected));
+        host.state.view.hide_tool_details = false;
+        let old = host.state.workspace_root.clone();
+        host.state.workspace_root = fixture.state_root.clone();
+        assert!(!visible_patch_headers(&mut host, 144).contains(expected));
+        host.state.workspace_root = old;
+        host.state.paired_outputs.clear();
+        assert!(!visible_patch_headers(&mut host, 144).contains(expected));
+    }
+    assert!(!fixture.workspace.join("docs/lexer.md").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn patch_request_rejects_protected_ambiguous_incomplete_and_mismatched_resources() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let build = |name: &str| REQUESTED_PATCH.replace("docs/lexer.md", name);
+    for args in [
+        json!({"patch":build("docs/.env")}),
+        json!({"patch":build("docs/auth.json")}),
+        json!({"patch":build("../other")}),
+        json!({"patch":build("/root")}),
+        json!({"patch":build("docs/tui-test-key.txt")}),
+        json!({"patch":build("a\u{202e}txt")}),
+        json!({"patch":build("foo · bar")}),
+        json!({"patch":build("docs/client.pem")}),
+        json!({"patch":REQUESTED_PATCH, "path":"other"}),
+        json!({"patch":REQUESTED_PATCH,"patchText":REQUESTED_PATCH}),
+        json!({"patch":REQUESTED_PATCH.trim_end_matches("*** End Patch")}),
+        json!({"patch":PATCH}),
+    ] {
+        let mut host = test_host(&fixture).await;
+        let (start, finish) = request_events(host.session_id, args);
+        host.handle_agent_event(start);
+        assert!(!visible_patch_headers(&mut host, 160).contains("requested"));
+        host.handle_agent_event(finish);
+        let label = visible_patch_headers(&mut host, 160);
+        assert!(
+            label.contains("apply_patch")
+                && !label.contains("requested")
+                && !label.contains("PRIVATE"),
+            "{label}"
+        );
+    }
+    for case in [
+        "cancelled",
+        "truncated",
+        "mismatch",
+        "duplicate",
+        "diff",
+        "code",
+    ] {
+        let mut host = test_host(&fixture).await;
+        let (start, mut finish) = request_events(host.session_id, json!({"patch":REQUESTED_PATCH}));
+        if let AgentEvent::ToolCallCompleted {
+            message_id,
+            cancelled,
+            truncated,
+            diff,
+            exit_code,
+            ..
+        } = &mut finish
+        {
+            match case {
+                "cancelled" => *cancelled = true,
+                "truncated" => *truncated = true,
+                "mismatch" => *message_id = Uuid::new_v4(),
+                "duplicate" => host.handle_agent_event(start.clone()),
+                "diff" => *diff = Some("--- a/incomplete".into()),
+                _ => *exit_code = Some(1),
+            }
+        }
+        host.handle_agent_event(start);
+        host.handle_agent_event(finish);
+        let clipped = visible_patch_headers(&mut host, 160);
+        assert!(
+            !clipped.contains("requested") && !clipped.contains("lexer.md"),
+            "{case}: {clipped}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn patch_request_treats_a_saved_resource_as_a_request_and_keeps_the_checked_diff_separate() {
+    let provider = MockAnthropic::start_scripted(vec![
+        tool_use_sse(
+            "patch-call",
+            "apply_patch",
+            &json!({"patch":REQUESTED_PATCH}),
+        ),
+        text_sse("Done"),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        "[permissions]\nread = \"allow\"\nedit = \"allow\"\nglob = \"allow\"\n",
+    );
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    submit_draft(&mut host, "Add documentation").await;
+    next_turn(&mut host).await;
+    let live = visible_patch_headers(&mut host, 160);
+    assert!(
+        live.contains("docs/lexer.md") && !live.contains("requested") && !live.contains("PRIVATE"),
+        "{live}"
+    );
+    assert!(fixture.workspace.join("docs/lexer.md").is_file());
+    drop(host);
+    let options = fixture.options();
+    let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+    let owner = runtime.repository.get_session(id).unwrap().unwrap();
+    let mut reopened = Host::open(runtime, options, Some(owner), None).unwrap();
+    let replay = visible_patch_headers(&mut reopened, 160);
+    assert!(
+        replay.contains("requested addition: docs/lexer.md")
+            && replay.contains("check /diff session"),
+        "{replay}"
+    );
+    assert!(!replay.contains("PRIVATE") && !replay.contains("created"));
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn patch_batch_withdraws_unverified_targets_live_and_when_reopened() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let message = Uuid::new_v4();
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    for (index, patch) in [REQUESTED_PATCH, EDIT].into_iter().enumerate() {
+        let args = json!({"patchText":patch});
+        let (mut start, mut finish) = request_events(id, args.clone());
+        let key = format!("batch-{index}");
+        if let AgentEvent::ToolCallStarted {
+            message_id,
+            call_id,
+            ..
+        } = &mut start
+        {
+            *message_id = message;
+            *call_id = key.clone();
+        }
+        if let AgentEvent::ToolCallCompleted {
+            message_id,
+            call_id,
+            is_error,
+            output,
+            ..
+        } = &mut finish
+        {
+            *message_id = message;
+            *call_id = key.clone();
+            *is_error = true;
+            *output = "private error".into();
+        }
+        host.handle_agent_event(start);
+        host.handle_agent_event(finish);
+        if index == 0 {
+            assert!(
+                visible_patch_headers(&mut host, 160).contains("requested addition: docs/lexer.md")
+            );
+        }
+        calls.push(MessagePart::tool_call(&key, "apply_patch", args));
+        results.push(MessagePart::tool_result(
+            &key,
+            "apply_patch",
+            "private error",
+            true,
+            false,
+        ));
+    }
+    let check = |headers: String| {
+        assert_eq!(headers.matches("apply_patch").count(), 2, "{headers}");
+        assert_eq!(headers.matches("failed").count(), 2, "{headers}");
+        for hidden in ["requested", "docs/lexer.md", "file.rs", "private error"] {
+            assert!(!headers.contains(hidden), "{headers}");
+        }
+    };
+    check(visible_patch_headers(&mut host, 160));
+    for entry in [
+        Message::new(id, Role::Assistant, calls, 1),
+        Message::new(id, Role::Tool, results, 2),
+    ] {
+        host.runtime.repository.append_message(&entry).unwrap();
+    }
+    drop(host);
+    let options = fixture.options();
+    let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+    let owner = runtime.repository.get_session(id).unwrap().unwrap();
+    let mut reopened = Host::open(runtime, options, Some(owner), None).unwrap();
+    check(visible_patch_headers(&mut reopened, 160));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

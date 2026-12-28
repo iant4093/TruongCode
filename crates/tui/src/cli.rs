@@ -7,7 +7,7 @@
 //! opencode-rs run ["<prompt>"] [--stdin] [--context-file <path>]... [--file <path>]...
 //!                 [--continue|-c | --session <uuid>] [--fork] [--worktree[=name]]
 //!                 [--ephemeral | --title <text>] [--archived] [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes]
-//!                 [--json | --format <default|text|transcript|json|opencode>] [--thinking]
+//!                 [--on-denial <fail|continue>] [--json | --format <default|text|transcript|json|opencode>] [--thinking]
 //! opencode-rs sessions [--json] [--full] [--archived] [--search <query> [--search-offset <n>]] [--limit <n>]
 //! opencode-rs session list [--json] [--full] [--archived] [--search <query> [--search-offset <n>]] [--limit <n>]
 //! opencode-rs session new [--title <text>] [--model <id>] [--mode <build|plan>] [--agent <name>] [--json]
@@ -61,8 +61,10 @@
 //! printing key material.
 //!
 //! Exit codes for `run`: `0` success (`Completed` / `MaxSteps`), `1` runtime /
-//! provider / config / auth errors or unanswered MCP forms, `2` any permission denial, `130`
-//! cancelled by Ctrl+C, `143` cancelled by SIGTERM on Unix.
+//! provider / config / auth errors or unanswered MCP forms, `2` permission denied,
+//! `130` cancelled by Ctrl+C, `143` cancelled by SIGTERM on Unix.
+//! With `--on-denial continue` a completed reply can exit `0` after a
+//! denial. The action remains blocked and the warning goes to stderr.
 //!
 //! The read-only/inspection and session-maintenance subcommands (`sessions`,
 //! `export`, `import`, `review`, `mcp list`, `agents list`, `commands list`,
@@ -92,7 +94,7 @@ use tokio::sync::broadcast;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use opencode_core::agent::{TurnOutcome, UserAttachment};
+use opencode_core::agent::{TaskTextCheck, TurnOutcome, UserAttachment};
 use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::{ModelCatalog, ModelSpec, ProviderSpec};
@@ -105,7 +107,7 @@ use opencode_integrations::config::{
 };
 use opencode_integrations::mcp::{McpServerOutcome, OAuthError};
 use opencode_storage::git_review::GitReviewOptions;
-use opencode_storage::repository::{SessionRecord, SqliteRepository, StorageError};
+use opencode_storage::repository::{RunSelection, SessionRecord, SqliteRepository, StorageError};
 use opencode_storage::review::{ReviewFileStatus, ReviewSource, SessionReview};
 use opencode_storage::snapshots::GitSnapshotManager;
 
@@ -150,6 +152,7 @@ pub mod inventory;
 pub mod mcp_add;
 pub mod mcp_auth;
 mod mcp_input;
+mod mcp_label;
 mod mcp_list;
 pub mod mcp_skills;
 mod mcp_timeout;
@@ -315,6 +318,16 @@ pub enum RunFormat {
     Transcript,
 }
 
+/// How a denied permission affects a completed run's exit status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum OnDenial {
+    /// Exit with status 2 even if the agent answers.
+    #[default]
+    Fail,
+    /// Allow success when the agent finishes with a verified reply.
+    Continue,
+}
+
 /// One headless turn with a prompt, attachments or both.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 #[command(group(clap::ArgGroup::new("run_source").args(["continue_session","session"])))]
@@ -363,7 +376,8 @@ pub struct RunArgs {
     #[arg(long = "reference", value_name = "NAME[/PATH]")]
     pub references: Vec<String>,
     /// Attach UTF-8 text, PNG, JPEG, WebP, GIF, PDF, audio or video. May be repeated.
-    /// A directory attaches only its immediate, non-hidden file and folder
+    /// With --format opencode, select regular files only. Other formats
+    /// accept directories and attach only immediate, non-hidden file and folder
     /// names. Text and lists share the --context-file budget and precede media.
     ///
     /// Files are sent to the provider and stored in session history unless
@@ -374,6 +388,14 @@ pub struct RunArgs {
     /// OGG, FLAC and WebM. Video supports MP4, M4V, MOV and WebM.
     #[arg(short = 'f', long = "file", value_name = "PATH")]
     pub files: Vec<PathBuf>,
+    /// Include small binary or non-UTF-8 --file inputs as base64 data URLs.
+    ///
+    /// Up to 16 KiB per binary file. Encoded text can use many tokens. It
+    /// counts toward the same 1 MiB prompt context budget and stays in
+    /// history unless --ephemeral is set. Images, documents and recordings
+    /// still require their regular formats. --context-file stays text only.
+    #[arg(long, requires = "files")]
+    pub binary_files: bool,
     /// Continue the most recently updated unarchived top-level session in this workspace.
     #[arg(short = 'c', long = "continue", conflicts_with = "session")]
     pub continue_session: bool,
@@ -458,6 +480,11 @@ pub struct RunArgs {
     /// classifications require an exact approval and one-time prompts stay blocked.
     #[arg(long, visible_alias = "auto", aliases = ["yolo", "dangerously-skip-permissions"])]
     pub yes: bool,
+    /// Choose the exit status after a denied request. The action stays blocked.
+    /// Use continue to exit 0 for a completed reply. This option conflicts
+    /// with --output-last-message and --output-schema only in continue mode.
+    #[arg(long, value_enum, default_value_t = OnDenial::Fail)]
+    pub on_denial: OnDenial,
     /// Choose answer text, a human transcript, native JSON or OpenCode-compatible JSON lines.
     #[arg(long, value_enum, conflicts_with = "json")]
     pub format: Option<RunFormat>,
@@ -510,7 +537,7 @@ pub struct SessionsArgs {
     /// Print complete UUIDs for use with --session or session delete.
     #[arg(long)]
     pub full: bool,
-    /// Only list or search archived top-level sessions in the current workspace.
+    /// Only show archived top-level chats in the current workspace or selected project scope.
     #[arg(long)]
     pub archived: bool,
     /// Search session titles and transcripts (case-insensitive, at least 2 characters).
@@ -569,9 +596,14 @@ pub struct ExportArgs {
     #[arg(long, conflicts_with_all = ["session", "session_flag"])]
     pub pick: bool,
     /// Export a structural summary without transcript text, files or identifying metadata.
-    /// This summary cannot be imported as a conversation.
+    /// With --to-opencode, export an importable copy containing only redacted
+    /// placeholders. The default native summary cannot be imported.
     #[arg(long)]
     pub sanitize: bool,
+    /// Export OpenCode JSON with the title and visible user and assistant text.
+    /// Pass a session ID in scripts. Omits files, tools, reasoning and settings.
+    #[arg(long, conflicts_with = "include_recordings")]
+    pub to_opencode: bool,
     /// Save a full chat containing audio or video, including the recording bytes.
     /// Select a session UUID or --pick in this workspace and a new local .json output.
     #[arg(long, requires = "output", conflicts_with = "sanitize")]
@@ -724,6 +756,8 @@ pub enum McpCommand {
     Skills(mcp_skills::McpSkillsArgs),
     /// Sign in to a remote HTTP MCP server with OAuth 2.1 (authorization code + PKCE).
     Auth(McpAuthArgs),
+    /// Show, set or clear a local nickname for a current MCP sign-in, without connecting.
+    Label(mcp_label::McpLabelArgs),
     /// Sign out of an MCP server: best-effort token revocation, then delete local tokens.
     Logout(McpLogoutArgs),
 }
@@ -846,7 +880,8 @@ pub struct LoginArgs {
         allow_hyphen_values = true
     )]
     pub answer: Vec<String>,
-    /// Use api or api-key to save a key. An environment key takes precedence.
+    /// Use key (also "API key"), api or api-key to save a key.
+    /// An environment key takes precedence.
     ///
     /// Use env with an exact provider ID to check for a nonblank environment
     /// key offline. This never prompts, saves a key or verifies it with the
@@ -869,12 +904,49 @@ pub struct LoginArgs {
     /// routes = [{ server="east", answers={region="us"} }, { server="west", answers={region="eu"} }]
     ///
     /// Run opencode-rs auth login team --method mcp --answer region=eu
-    #[arg(long, verbatim_doc_comment, value_parser = ["api", "api-key", "env", "profile", "browse", "mcp"])]
+    #[arg(long, verbatim_doc_comment, value_parser = LoginMethod)]
     pub method: Option<String>,
     /// Print the MCP authorization link on stderr for manual sign-in.
     /// Required for --method mcp without a terminal. Never share the link.
     #[arg(long, requires = "method")]
     pub no_browser: bool,
+}
+
+#[derive(Clone)]
+struct LoginMethod;
+
+impl LoginMethod {
+    const METHODS: [&'static str; 7] = ["api", "api-key", "env", "profile", "browse", "mcp", "key"];
+}
+
+impl clap::builder::TypedValueParser for LoginMethod {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<String, clap::Error> {
+        // The connected-account ID and its label refer to the same key flow.
+        // Keep exact spellings for methods that select other login flows.
+        if value.to_str().is_some_and(|method| {
+            method.eq_ignore_ascii_case("key") || method.eq_ignore_ascii_case("API key")
+        }) {
+            return Ok("key".into());
+        }
+        clap::builder::PossibleValuesParser::new(Self::METHODS).parse_ref(cmd, arg, value)
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(
+            Self::METHODS
+                .into_iter()
+                .map(clap::builder::PossibleValue::new),
+        ))
+    }
 }
 
 impl Command {
@@ -964,9 +1036,14 @@ pub enum AuthCommand {
         /// Profile name. Omit in a terminal to choose from saved profiles.
         profile: Option<String>,
     },
-    /// Remove a saved key without changing environment credentials.
+    /// Sign out of a saved account without changing environment credentials.
+    ///
+    /// In an interactive terminal, run `auth logout` with no arguments to
+    /// choose a provider or a current MCP OAuth sign-in. MCP sign-out asks
+    /// for confirmation before requesting token revocation and removing
+    /// the local account. Named arguments select providers only.
     Logout {
-        /// Provider ID. In a terminal, choose from providers with saved keys.
+        /// Provider ID. Omit to choose in a terminal.
         provider: Option<String>,
         /// Profile name. Required for multiple profiles outside a terminal.
         #[arg(
@@ -1167,9 +1244,11 @@ pub async fn run(cli: Cli) -> i32 {
             args.archived = false;
         }
     }
-    if matches!(&command, Command::Session(args) if args.incompatible_search_format()) {
-        eprintln!("error: --format opencode cannot be used with --search. Use --format json for search results.");
-        return EXIT_ERROR;
+    if let Command::Session(args) = &command {
+        if let Err(message) = args.validate_list() {
+            eprintln!("error: {message}");
+            return EXIT_ERROR;
+        }
     }
     if let Command::Stats(args) = &command {
         if let Err(message) = args.validate_scope() {
@@ -1356,10 +1435,13 @@ fn print_missing_key_hint(missing: &MissingApiKey) {
 
 struct RunSetup<'a> {
     stage: &'a mut RunStage,
-    reviewed_agent: Option<String>,
+    reviewed_agent: ReviewedAgent,
     attachments: Vec<UserAttachment>,
     output: final_output::RunOutput,
 }
+
+const DENIAL_OUTPUT_CONFLICT: &str =
+    "--on-denial continue cannot be used with --output-last-message or --output-schema.";
 
 async fn run_command(
     mut args: RunArgs,
@@ -1379,6 +1461,12 @@ async fn run_command(
         return Err(CliError::Message(
             "--ephemeral requires a new chat without --continue, --session, --fork, --archived, --title or --worktree.".into(),
         ));
+    }
+    if args.on_denial == OnDenial::Continue
+        && (args.output_last_message.is_some() || args.output_schema.is_some())
+    {
+        *stage = RunStage::DenialOutputConflict;
+        return Err(CliError::Message(DENIAL_OUTPUT_CONFLICT.into()));
     }
     if args.format == Some(RunFormat::Transcript) && (args.output_schema.is_some() || args.json) {
         return Err(CliError::Message("Use --format text or json for structured answers. A transcript includes tool activity.".into()));
@@ -1416,6 +1504,7 @@ async fn run_command(
     let output = final_output::RunOutput::load(&args)?;
     // Keep the original --file order for diagnostics, even though text
     // is added to the prompt before the separately validated media parts.
+    let compatible = args.format == Some(RunFormat::OpenCode);
     let has_context = !args.context_files.is_empty()
         || !args.references.is_empty()
         || args
@@ -1431,15 +1520,25 @@ async fn run_command(
         }
         if has_context {
             *stage = RunStage::Attachments;
-            let (with_context, bytes) =
-                context::append(text, &args.context_files, &args.files, &args.references)?;
+            let (with_context, bytes) = context::append(
+                text,
+                &args.context_files,
+                &args.files,
+                &args.references,
+                args.binary_files,
+                compatible.then_some(&mut *stage),
+            )?;
             context_bytes = bytes;
             text = Some(with_context);
         }
         args.prompt = text.into_iter().collect();
     }
     *stage = RunStage::Attachments;
-    let attachments = attachments::load(&args.files, context_bytes)?;
+    let attachments = attachments::load(
+        &args.files,
+        context_bytes,
+        compatible.then_some(&mut *stage),
+    )?;
     if attachments.is_empty() && args.prompt.iter().all(|text| stdin::is_blank(text)) {
         *stage = RunStage::Input;
         let message = if args.ephemeral {
@@ -1520,7 +1619,7 @@ async fn run_command(
     let loaded = ConfigLoader::new(paths).load()?;
     args.agent =
         resolve_plan_alias(args.agent.as_deref(), loaded.plan_file_present).map(str::to_owned);
-    let mut model_note = None;
+    let mut missing_model = false;
     let mut variant = None;
     if let Some(requested) = &args.model {
         let (id, selected) = model::resolve(&loaded.catalog, requested)?;
@@ -1532,10 +1631,7 @@ async fn run_command(
         match loaded.resolve_model(&session.model_id) {
             Ok(_) => options = options.with_model(session.model_id.clone()),
             Err(ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. }) => {
-                model_note = Some(format!(
-                    "session `{}` was recorded with model `{}`, which is no longer in the model catalog; using the configured mode model instead",
-                    session.id, session.model_id
-                ));
+                missing_model = true;
             }
             Err(error) => return Err(error.into()),
         }
@@ -1555,6 +1651,7 @@ async fn run_command(
         options.repository.as_ref(),
         existing.as_ref(),
         args.agent.as_deref(),
+        args.session.is_some(),
     )?;
     if args.agent.is_some() {
         if !args.ephemeral && log_level.is_some() {
@@ -1578,9 +1675,9 @@ async fn run_command(
         *stage = RunStage::Agent;
         validate_run_route(
             &prepared.primary_models(),
-            reviewed_agent.as_deref(),
+            reviewed_agent.selected.as_deref(),
             &args,
-            model_note.is_some(),
+            missing_model,
             &attachments,
             stage,
         )?;
@@ -1602,7 +1699,7 @@ async fn run_command(
         &args,
         existing,
         mode,
-        model_note,
+        missing_model,
         variant,
         RunSetup {
             stage,
@@ -1711,25 +1808,48 @@ fn resolve_continued_session(
     Ok(None)
 }
 
-/// Resolve only the active selection before startup. An explicit Build or
-/// Plan choice replaces a saved custom agent, even if its model is stale.
+struct ReviewedAgent {
+    source: Option<RunSelection>,
+    selected: Option<String>,
+}
+
+fn launch_changed() -> CliError {
+    CliError::Message("The selected chat changed during startup. Reopen the chat.".into())
+}
+
+/// Retain the saved selection even when an explicit choice replaces it.
+/// Only the active agent's model must resolve.
 fn review_launch_agent(
     loaded: &LoadedConfig,
     repository: Option<&SqliteRepository>,
     existing: Option<&SessionRecord>,
     requested: Option<&str>,
-) -> Result<Option<String>, CliError> {
-    let selected = match (requested, existing) {
-        (Some(name), _) => primary_agent(loaded.custom_agents.values(), name)?,
-        (None, Some(session)) => repository
-            .ok_or_else(session::history_unavailable)?
-            .get_session_agent(session.id)
-            .map_err(|_| session::history_unavailable())?,
-        (None, None) => None,
+    explicit_session: bool,
+) -> Result<ReviewedAgent, CliError> {
+    let source = match existing {
+        Some(session) => Some(
+            repository
+                .ok_or_else(session::history_unavailable)?
+                .review_run_selection(
+                    session,
+                    &normalize_path(&loaded.paths.workspace_root),
+                    explicit_session,
+                )
+                .map_err(|_| session::history_unavailable())?
+                .ok_or_else(launch_changed)?,
+        ),
+        None => None,
+    };
+    let selected = match requested {
+        Some(name) => primary_agent(loaded.custom_agents.values(), name, &loaded.paths)?,
+        None => source
+            .as_ref()
+            .and_then(RunSelection::agent)
+            .map(str::to_owned),
     };
     runtime::primary_override(loaded, selected.as_deref())
         .map_err(|message| CliError::Message(message.into()))?;
-    Ok(selected)
+    Ok(ReviewedAgent { source, selected })
 }
 
 /// Repeat the launch check against the actual wired agents before
@@ -1741,6 +1861,7 @@ fn resolve_requested_agent(runtime: &Runtime, requested: &str) -> Result<Option<
             .iter()
             .map(|custom| &custom.definition),
         requested,
+        &runtime.loaded.paths,
     )
 }
 
@@ -1757,6 +1878,7 @@ fn resolve_plan_alias(agent: Option<&str>, plan_file_present: bool) -> Option<&s
 fn primary_agent<'a>(
     definitions: impl Iterator<Item = &'a CustomAgentDefinition>,
     requested: &str,
+    paths: &ConfigPaths,
 ) -> Result<Option<String>, CliError> {
     let requested = requested.trim();
     if requested.is_empty() {
@@ -1779,17 +1901,21 @@ fn primary_agent<'a>(
             subagent = true;
         }
     }
+    if !subagent && requested == "plan" {
+        return Err(CliError::Message(
+            "unknown agent `plan`: plan.md is unavailable. Check that definition or use --mode plan with --agent build.".into(),
+        ));
+    }
+    // Resolve exact names before filtering diagnostics. A private primary
+    // remains selectable, but must not appear as a suggestion for another.
+    let check = runtime::reference_text_check(paths);
+    available.retain(|name| *name == "build" || public_launch_name(name, check.as_ref()));
     let available = available.join(", ");
-    let requested = display::label(requested);
+    let requested = launch_label(requested, check.as_ref());
     if subagent {
         return Err(CliError::Message(format!(
             "agent `{requested}` is a subagent and cannot be selected as the main agent (available primary agents: {available})"
         )));
-    }
-    if requested == "plan" {
-        return Err(CliError::Message(
-            "unknown agent `plan`: plan.md is unavailable. Check that definition or use --mode plan with --agent build.".into(),
-        ));
     }
     Err(CliError::Message(format!(
         "unknown agent `{requested}`: not a loaded custom primary agent (available primary agents: {available})"
@@ -1826,6 +1952,58 @@ impl LaunchNotice {
     }
 }
 
+/// Guard a whole batch of notices with the same local credential check.
+/// Never open a store per service, or while draining events. Launches
+/// without labels (including ordinary JSON runs) need no additional read.
+struct LaunchDisplay<F> {
+    emit: F,
+    paths: ConfigPaths,
+    names: std::sync::OnceLock<Option<TaskTextCheck>>,
+}
+
+impl<F: FnMut(LaunchNotice)> LaunchDisplay<F> {
+    fn new(paths: &ConfigPaths, emit: F) -> Self {
+        Self {
+            emit,
+            paths: paths.clone(),
+            names: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn name<'a>(&self, value: &'a str) -> std::borrow::Cow<'a, str> {
+        let check = self
+            .names
+            .get_or_init(|| runtime::reference_text_check(&self.paths));
+        launch_label(value, check.as_ref())
+    }
+
+    fn report(&mut self, notice: LaunchNotice) {
+        (self.emit)(notice);
+    }
+
+    fn into_check(self) -> Option<TaskTextCheck> {
+        self.names
+            .into_inner()
+            .unwrap_or_else(|| runtime::reference_text_check(&self.paths))
+    }
+}
+
+fn public_launch_name(value: &str, check: Option<&TaskTextCheck>) -> bool {
+    value.len() <= 256
+        && auth_picker::public_name(value)
+        && !value.contains("://")
+        && !value.contains(['@', '?', '=', '`'])
+        && check.is_some_and(|allowed| allowed(value))
+}
+
+fn launch_label<'a>(value: &'a str, check: Option<&TaskTextCheck>) -> std::borrow::Cow<'a, str> {
+    if public_launch_name(value, check) {
+        display::label(value)
+    } else {
+        "[hidden]".into()
+    }
+}
+
 /// Keep the final capability check and the subsequent launch bound to
 /// the same primary selection. An explicit Build overrides a saved agent.
 struct SessionSelection {
@@ -1848,8 +2026,11 @@ fn read_session_selection(
     let stored = match &existing {
         Some(session) => runtime
             .repository
-            .get_session_agent(session.id)
-            .map_err(|_| session::history_unavailable())?,
+            .review_run_selection(session, &runtime.workspace_key, true)
+            .map_err(|_| session::history_unavailable())?
+            .ok_or_else(launch_changed)?
+            .agent()
+            .map(str::to_owned),
         None => None,
     };
     Ok(SessionSelection {
@@ -1866,22 +2047,30 @@ fn select_session(
     existing: Option<SessionRecord>,
     mode: AgentMode,
     requested_agent: Option<&str>,
-    reviewed_agent: Option<&str>,
+    reviewed_agent: &ReviewedAgent,
     fork: bool,
-    report: impl FnMut(LaunchNotice),
+    display: &mut LaunchDisplay<impl FnMut(LaunchNotice)>,
 ) -> Result<(Option<SessionRecord>, Option<String>), CliError> {
     let selection = read_session_selection(runtime, existing, requested_agent)?;
-    apply_session_selection(runtime, selection, reviewed_agent, mode, fork, None, report)
+    apply_session_selection(
+        runtime,
+        selection,
+        reviewed_agent,
+        mode,
+        fork,
+        None,
+        display,
+    )
 }
 
 fn apply_session_selection(
     runtime: &Runtime,
     selection: SessionSelection,
-    reviewed_agent: Option<&str>,
+    reviewed_agent: &ReviewedAgent,
     mode: AgentMode,
     fork: bool,
     title: Option<&str>,
-    mut report: impl FnMut(LaunchNotice),
+    display: &mut LaunchDisplay<impl FnMut(LaunchNotice)>,
 ) -> Result<(Option<SessionRecord>, Option<String>), CliError> {
     let SessionSelection {
         existing,
@@ -1892,7 +2081,9 @@ fn apply_session_selection(
     // catalog. Keep the earlier media diagnostics, then check the exact agent
     // and its declared route before any fork, mode change or first message.
     let current = explicit_agent.as_ref().unwrap_or(&stored).as_deref();
-    if current != reviewed_agent {
+    if current != reviewed_agent.selected.as_deref()
+        || stored.as_deref() != reviewed_agent.source.as_ref().and_then(RunSelection::agent)
+    {
         return Err(CliError::Message(
             "The saved agent changed during startup. Reopen the chat.".into(),
         ));
@@ -1901,24 +2092,16 @@ fn apply_session_selection(
         .map_err(|message| CliError::Message(message.into()))?;
     let (existing, agent) = match existing {
         Some(mut session) => {
+            let review = reviewed_agent.source.as_ref().ok_or_else(launch_changed)?;
+            let source_id = session.id;
             let agent = match &explicit_agent {
                 Some(selected) => selected.clone(),
-                None => match &stored {
-                    Some(name) if runtime.custom_primary_agent(name).is_some() => {
-                        Some(name.clone())
-                    }
-                    Some(stale) => {
-                        report(LaunchNotice::Warning(format!(
-                            "session `{}` was using agent `{}`, which is no longer loaded; continuing with the build agent",
-                            session.id,display::label(stale)
-                        )));
-                        None
-                    }
-                    None => None,
-                },
+                None => stored
+                    .as_ref()
+                    .filter(|name| runtime.custom_primary_agent(name).is_some())
+                    .cloned(),
             };
             if fork {
-                let source_id = session.id;
                 let target = opencode_storage::repository::NewSession::new(
                     &session.workspace_path,
                     &runtime.model.id,
@@ -1931,8 +2114,9 @@ fn apply_session_selection(
                 .with_mode(mode);
                 session = runtime
                     .repository
-                    .fork_session_for_run(&session, target, stored.as_deref(), agent.as_deref())
+                    .fork_reviewed_run(review, target, agent.as_deref())
                     .map_err(|error| match error {
+                        opencode_storage::history::HistoryError::StaleFork => launch_changed(),
                         opencode_storage::history::HistoryError::Storage(_) => {
                             session::history_unavailable()
                         }
@@ -1941,28 +2125,27 @@ fn apply_session_selection(
                         }
                     })?
                     .session;
-                report(LaunchNotice::Forked {
+            } else {
+                session = runtime
+                    .repository
+                    .apply_run_selection(review, mode, &runtime.model.id, agent.as_deref())
+                    .map_err(|_| session::history_unavailable())?
+                    .ok_or_else(launch_changed)?;
+            }
+            if let Some(stale) = stored
+                .as_deref()
+                .filter(|_| explicit_agent.is_none() && agent.is_none())
+            {
+                display.report(LaunchNotice::Warning(format!(
+                    "session `{source_id}` was using agent `{}`, which is no longer loaded; continuing with the build agent",
+                    display.name(stale)
+                )));
+            }
+            if fork {
+                display.report(LaunchNotice::Forked {
                     source: source_id,
                     target: session.id,
                 });
-            } else {
-                if explicit_agent.is_some() {
-                    runtime
-                        .repository
-                        .set_session_agent(session.id, agent.as_deref())?;
-                } else if stored.is_some() && agent.is_none() {
-                    if let Err(error) = runtime.repository.set_session_agent(session.id, None) {
-                        tracing::warn!(%error, "failed to clear the stale session agent");
-                    }
-                }
-                if session.model_id != runtime.model.id {
-                    session = runtime
-                        .repository
-                        .update_session_model(session.id, runtime.model.id.clone())?;
-                }
-                if session.mode != mode {
-                    session = runtime.repository.update_session_mode(session.id, mode)?;
-                }
             }
             (Some(session), agent)
         }
@@ -1974,7 +2157,7 @@ fn apply_session_selection(
         .as_deref()
         .is_some_and(|name| runtime.exact_primary_model(name).is_none())
     {
-        report(LaunchNotice::Warning(
+        display.report(LaunchNotice::Warning(
             "Agent model unavailable. Using the selected chat model.".into(),
         ));
     }
@@ -2028,21 +2211,29 @@ async fn run_with_runtime(
     args: &RunArgs,
     existing: Option<SessionRecord>,
     mode: AgentMode,
-    model_note: Option<String>,
+    missing_model: bool,
     variant: Option<model::Variant>,
     setup: RunSetup<'_>,
 ) -> Result<i32, CliError> {
     let attachments = &setup.attachments;
+    let mut display = LaunchDisplay::new(&runtime.loaded.paths, LaunchNotice::stderr);
     for outcome in &runtime.mcp_outcomes {
-        if let McpServerOutcome::Failed { name, error } = outcome {
-            eprintln!("warning: MCP server `{name}` was skipped: {error}");
+        if let McpServerOutcome::Failed { name, .. } = outcome {
+            // Transport failures may contain a URL, arguments or remote text.
+            eprintln!(
+                "warning: MCP server `{}` was skipped. Check its configuration with mcp list.",
+                display.name(name)
+            );
         }
     }
-    if let Some(note) = &model_note {
-        eprintln!("warning: {note}");
-    }
+    let model_warning = existing.as_ref().filter(|_| missing_model).map(|session| {
+        format!(
+            "warning: session `{}` was recorded with model `{}`, which is no longer in the model catalog; using the configured mode model instead",
+            session.id, display.name(&session.model_id)
+        )
+    });
 
-    *setup.stage = RunStage::Agent;
+    *setup.stage = RunStage::Session;
     let selection = read_session_selection(runtime, existing, args.agent.as_deref())?;
     if args.fast || !attachments.is_empty() {
         let candidate = selection
@@ -2055,7 +2246,7 @@ async fn run_with_runtime(
             &runtime.primary_models(),
             candidate.as_deref(),
             args,
-            model_note.is_some(),
+            missing_model,
             attachments,
             setup.stage,
         )?;
@@ -2069,24 +2260,27 @@ async fn run_with_runtime(
         }
     }
 
-    *setup.stage = RunStage::Agent;
+    *setup.stage = RunStage::Session;
     let (existing, agent) = apply_session_selection(
         runtime,
         selection,
-        setup.reviewed_agent.as_deref(),
+        &setup.reviewed_agent,
         mode,
         args.fork,
         args.title.as_deref(),
-        LaunchNotice::stderr,
+        &mut display,
     )?;
+    if let Some(warning) = model_warning {
+        eprintln!("{warning}");
+    }
     model::apply_launch_variant(
         runtime,
         agent.as_deref(),
         args.model.as_deref(),
         variant,
-        LaunchNotice::stderr,
+        &mut display,
     );
-    Box::pin(execute_run(runtime, existing, agent, args, setup)).await
+    Box::pin(execute_run(runtime, existing, agent, args, setup, display)).await
 }
 
 /// Run one turn, render its events, and return the exit code.
@@ -2101,6 +2295,7 @@ async fn execute_run(
     agent: Option<String>,
     args: &RunArgs,
     setup: RunSetup<'_>,
+    display: LaunchDisplay<impl FnMut(LaunchNotice)>,
 ) -> Result<i32, CliError> {
     let RunSetup {
         stage,
@@ -2159,8 +2354,8 @@ async fn execute_run(
             "Continuing session {} ({}, {}, agent {})",
             session.id,
             effective_mode,
-            session.model_id,
-            agent.as_deref().unwrap_or("build")
+            display.name(&session.model_id),
+            display.name(agent.as_deref().unwrap_or("build"))
         );
     }
     let input = Arc::new(mcp_input::RunInput::new(session.id));
@@ -2182,10 +2377,10 @@ async fn execute_run(
     let turn_done = Arc::new(Notify::new());
     let mut renderer = EventRenderer::new(json);
     renderer.thinking = args.thinking;
-    if !json {
-        // One local privacy check per invocation. Never open stores on the
-        // event-draining path, especially during large tool batches.
-        renderer.tool_names = runtime::reference_text_check(&runtime.loaded.paths);
+    if json {
+        drop(display);
+    } else {
+        renderer.tool_names = display.into_check();
     }
     if matches!(args.format, Some(RunFormat::Text | RunFormat::Transcript)) {
         renderer.text = Some(TextStream::default());
@@ -2239,14 +2434,9 @@ async fn execute_run(
     renderer.waiting = None;
     ctrl_c.abort();
 
-    // T93: touch `sessions.updated_at` after every attempted turn so a later
-    // `run --continue` picks the conversation that was most recently active
-    // (both fresh and continued runs go through this path). `update_session_mode`
-    // with the effective mode preserves the mode and bumps `updated_at`.
-    if let Err(error) = runtime
-        .repository
-        .update_session_mode(session.id, effective_mode)
-    {
+    // A failed provider call still counts as activity. The original chat
+    // may meanwhile have moved, changed mode or been replaced.
+    if let Err(error) = runtime.repository.touch_run_session(&session) {
         tracing::warn!(%error, session = %session.id, "failed to touch the session updated_at");
     }
     // A consumer of the progress stream may have stopped after
@@ -2276,6 +2466,19 @@ async fn execute_run(
         Ok(outcome) => outcome,
         Err(error) => {
             if let Some(stream) = &mut renderer.opencode {
+                // Once a parent was selected, even a rejected first message
+                // belongs to it. Keep storage diagnostics (including paths
+                // and database-supplied text) off both output streams.
+                if matches!(&error, opencode_core::agent::AgentError::Storage(message)
+                    if !opencode_storage::repository::is_runner_recovery_hint(message))
+                {
+                    progress(stream.fail(
+                        &mut io::stdout().lock(),
+                        "unknown",
+                        "The local session history could not be read or saved.",
+                    ))?;
+                    return Ok(EXIT_ERROR);
+                }
                 progress(stream.turn_failed(
                     &mut io::stdout().lock(),
                     &error,
@@ -2290,6 +2493,17 @@ async fn execute_run(
 
     let denied = runtime.permission_tracker.is_denied();
     let code = runtime::exit_code_for(&outcome, denied);
+    // This changes only the final status. Keep the actual denial in tool
+    // receipts, human summaries and any success-only delivery decisions.
+    let continued = code == EXIT_PERMISSION_DENIED
+        && args.on_denial == OnDenial::Continue
+        && !terminated
+        && !unanswered
+        && !renderer.coverage.lagged
+        && !output.requested()
+        && outcome.session_id == session.id
+        && outcome.steps > 0
+        && final_output::completed_answer(&runtime.repository, &outcome).is_ok();
     // A model may recover from the tool error and complete its turn. Keep
     // the genuine events, but do not deliver a successful final answer.
     let input_failed = code == EXIT_SUCCESS && unanswered;
@@ -2308,7 +2522,11 @@ async fn execute_run(
         renderer.summary(io::stderr().lock(), &outcome, denied, input_failed)?;
     }
     if let Some(stream) = &mut renderer.opencode {
-        progress(stream.finish(&mut io::stdout().lock(), outcome.reason, denied))?;
+        progress(stream.finish(
+            &mut io::stdout().lock(),
+            outcome.reason,
+            denied && !continued,
+        ))?;
     }
     if input_failed {
         if let Some(stream) = &renderer.opencode {
@@ -2321,6 +2539,10 @@ async fn execute_run(
         return Ok(143);
     }
     if code == EXIT_PERMISSION_DENIED {
+        if continued {
+            eprintln!("warning: permission denied. The action stayed blocked. Exiting 0 for the completed reply (--on-denial continue).");
+            return Ok(EXIT_SUCCESS);
+        }
         if auto_approve {
             eprintln!("error: permission denied. An explicit deny rule or a required approval blocked the action despite --yes.");
         } else {
@@ -2518,7 +2740,7 @@ struct EventRenderer {
     opencode: Option<opencode_json::Stream>,
     thinking: bool,
     reasoning: ReasoningOutput,
-    tool_names: Option<opencode_core::agent::TaskTextCheck>,
+    tool_names: Option<TaskTextCheck>,
     waiting: Option<progress::Line>,
     structured: bool,
     text: Option<TextStream>,
@@ -2666,7 +2888,7 @@ impl EventRenderer {
             } => {
                 eprintln!(
                     "session {session_id} ({mode}, {})",
-                    display::label(model_id)
+                    launch_label(model_id, self.tool_names.as_ref())
                 );
             }
             AgentEvent::TextDelta { .. } if self.structured => {}
@@ -2918,8 +3140,9 @@ enum SessionInventory {
     Workspace,
     /// Only an explicit session list -n or --max-count, never --limit.
     CountedWorkspace,
-    /// Workspace-scoped OpenCode summaries, always sent directly to stdout.
-    OpenCode,
+    /// Defaults to this workspace. Only an explicit project selection
+    /// can include another workspace in this read-only JSON query.
+    OpenCode(Option<String>),
 }
 
 async fn sessions_command(
@@ -2962,15 +3185,25 @@ async fn sessions_command(
             .filter(|(_, state)| archive.is_none_or(|wanted| state.unwrap_or(false) == wanted))
             .map(|(row, _)| row)
             .collect()
-    } else if archive.is_some() {
+    } else if let Some(wanted) = archive {
         let archives = repository.session_archives()?;
-        let mut local =
-            repository.list_sessions_for_workspace(&normalize_path(&workspace_root), None)?;
-        local.retain(|session| {
-            session.parent_id.is_none()
-                && archives.get(&session.id).copied().unwrap_or(false) == args.archived
+        let selection = match &inventory {
+            SessionInventory::OpenCode(Some(id)) if id != "current" => Some(id.as_str()),
+            _ => None,
+        };
+        let mut rows = if selection.is_some() {
+            repository.list_sessions()?
+        } else {
+            repository.list_sessions_for_workspace(&normalize_path(&workspace_root), None)?
+        };
+        rows.retain(|row| {
+            row.parent_id.is_none()
+                && archives.get(&row.id).copied().unwrap_or(false) == wanted
+                && selection.is_none_or(|id| {
+                    id == "all" || session::project_id(row).eq_ignore_ascii_case(id)
+                })
         });
-        local
+        rows
     } else {
         repository.list_sessions()?
     };
@@ -3060,8 +3293,8 @@ async fn sessions_command(
     if args.ids {
         return print_session_ids(sessions.iter().map(|session| session.id));
     }
-    if matches!(inventory, SessionInventory::OpenCode) {
-        let json = session::opencode_summaries(&sessions)?;
+    if let SessionInventory::OpenCode(project) = &inventory {
+        let json = session::opencode_summaries(&sessions, project.is_some())?;
         return print_listing(|out| writeln!(out, "{json}"));
     }
     if args.json {
@@ -3626,7 +3859,18 @@ fn explicit_or_latest_export(
         .ok_or_else(missing)
 }
 
-async fn export_command(args: ExportArgs, mode: export_pick::Mode) -> Result<i32, CliError> {
+async fn export_command(mut args: ExportArgs, mode: export_pick::Mode) -> Result<i32, CliError> {
+    // Never dump the newest chat to a pipeline just because the script
+    // omitted its ID. Refuse even before inspecting a file or database.
+    if args.to_opencode && args.session.or(args.session_flag).is_none() {
+        if !export_pick::interactive() {
+            return Err(CliError::Message(
+                "Pass a session ID to --to-opencode in a script or choose a chat in a terminal."
+                    .into(),
+            ));
+        }
+        args.pick = true;
+    }
     // Resolve the exact file before entering an interactive picker. The
     // private recording path never returns payload bytes to stdout.
     let file_target = if args.include_recordings {
@@ -3695,7 +3939,9 @@ async fn export_command(args: ExportArgs, mode: export_pick::Mode) -> Result<i32
         });
     }
     let (payload, message_count) = repository.materialize(|db| {
-        if args.sanitize {
+        if args.to_opencode {
+            transfer::opencode_transfer(db, &session, args.sanitize)
+        } else if args.sanitize {
             transfer::export_sanitized_session_json(db, &session)
         } else {
             transfer::ordinary_session_json(db, &session)
@@ -3705,6 +3951,24 @@ async fn export_command(args: ExportArgs, mode: export_pick::Mode) -> Result<i32
         return print_listing(|out| out.write_all(payload.as_bytes()));
     };
     target.write_new(payload.as_bytes())?;
+    if args.to_opencode {
+        if args.json {
+            return print_json_listing(
+                &serde_json::json!({"format":"opencode","sanitized":args.sanitize, "messages":message_count, "bytes":payload.len()}),
+            );
+        }
+        let kind = if args.sanitize {
+            "redacted"
+        } else {
+            "text-only"
+        };
+        return print_listing(|out| {
+            writeln!(
+                out,
+                "Exported {kind} OpenCode chat ({message_count} messages)."
+            )
+        });
+    }
     if args.sanitize {
         if args.json {
             return print_json_listing(
@@ -4075,6 +4339,7 @@ async fn mcp_command(args: McpArgs) -> Result<i32, CliError> {
         McpCommand::List(list) => mcp_list_command(list).await,
         McpCommand::Skills(args) => mcp_skills::command(args).await,
         McpCommand::Auth(auth) => mcp_auth::auth_command(auth).await,
+        McpCommand::Label(args) => mcp_label::command(args),
         McpCommand::Logout(logout) => mcp_auth::logout_command(logout).await,
     }
 }
@@ -4082,12 +4347,12 @@ async fn mcp_command(args: McpArgs) -> Result<i32, CliError> {
 async fn mcp_list_command(args: McpListArgs) -> Result<i32, CliError> {
     let paths = mcp_add::global_paths()?;
     let compact = args.short || args.progress;
-    let list = mcp_timeout::report(&paths, args.progress)
+    let list = mcp_timeout::report(&paths, args.progress, args.json)
         .await
         .map_err(|error| match error {
             // Config errors can quote a malformed registration before the
-            // compact renderer gets a chance to check the server label.
-            CliError::Config(_) if compact => CliError::Message(
+            // output renderer gets a chance to check the server label.
+            CliError::Config(_) => CliError::Message(
                 "Could not read the global MCP configuration. Check config.toml and retry.".into(),
             ),
             other => other,
@@ -4123,7 +4388,7 @@ async fn agents_command(args: AgentsArgs) -> Result<i32, CliError> {
 async fn agents_list_command(args: ListArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
-    let (loaded, plan) = inventory::agent_inventory(&paths)?;
+    let (loaded, plan) = inventory::agent_inventory(&paths, inventory::AgentProjection::Full)?;
     if args.json {
         return print_json_listing(&loaded);
     }
@@ -4295,7 +4560,7 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
                     "Supply the profile name only once.".into(),
                 ));
             }
-            auth::logout_command(provider, account.or(profile).as_deref())
+            auth::logout_command(provider, account.or(profile).as_deref()).await
         }
         AuthCommand::Set { provider } => auth_set(Some(&provider), None, SignIn::Set, None).await,
         AuthCommand::List(list) => {

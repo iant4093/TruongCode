@@ -224,6 +224,35 @@ async fn denial_precedes_unsupported_input_and_never_calls_a_restricted_tool() {
 }
 
 #[tokio::test]
+async fn continue_after_denial_does_not_clear_an_unanswered_form() {
+    let (env, provider) = fixture("allow", true).await;
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "Choose",
+                "--format=opencode",
+                "--on-denial=continue",
+                "--yes",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 2, "the reply cannot answer the pending MCP form");
+    assert_no_answers(&env, &provider, &out, 1);
+    assert_eq!(provider.request_count(), 3);
+    let rows: Vec<Value> = stdout_of(&out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(rows.iter().any(|row| row["part"]["text"] == "Final text"));
+    assert_eq!(rows.last().unwrap()["error"]["type"], "permission");
+    assert!(!stderr_of(&out).contains("warning: permission denied"));
+    provider.shutdown().await;
+}
+
+#[tokio::test]
 async fn closed_progress_cannot_publish_the_answer_after_an_unanswered_form() {
     let (env, provider) = fixture("allow", false).await;
     let mut child = env

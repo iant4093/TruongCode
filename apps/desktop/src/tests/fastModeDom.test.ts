@@ -27,6 +27,9 @@ const supported = model({ id: 'test', provider: 'openai', supports_fast: true })
 const target = {
   sessionId: SESSION_ID, workspace: '/work/demo', provider: 'openai', modelId: 'test', mode: 'build', agent: 'build',
 };
+const inspector = {
+  name: 'inspector', mode: 'primary', scope: 'project', description: 'Review changes', model: null, tools: 'Only read',
+};
 let displayed: WorkspaceSnapshot;
 let root: Root;
 let container: HTMLDivElement;
@@ -175,6 +178,15 @@ it('disarms on replacement and never reuses a dismissed confirmation after a per
   await arm();
   await refresh({ agent: 'inspector' });
   expect(speed().getAttribute('aria-pressed')).toBe('false');
+  // A saved route is ineligible until it appears in the current inventory.
+  expect(speed().disabled).toBe(true);
+  expect(speed().title).toContain('Agent unavailable');
+  await click(speed());
+  expect(dialog()).toBeNull();
+  expect(bridge.send).not.toHaveBeenCalled();
+  await refresh({ agents: [inspector] });
+  expect(speed().disabled).toBe(false);
+  expect(speed().getAttribute('aria-pressed')).toBe('false');
   await arm();
   await refresh({ mode: 'plan', session: { ...primary, mode: 'plan' } });
   expect(speed().getAttribute('aria-pressed')).toBe('false');
@@ -187,6 +199,30 @@ it('disarms on replacement and never reuses a dismissed confirmation after a per
   await click(oldButton);
   expect(speed().getAttribute('aria-pressed')).toBe('false');
   expect(bridge.send).not.toHaveBeenCalled();
+});
+
+it('revokes Fast confirmation when the same agent disappears and does not re-arm on return', async () => {
+  await mount();
+  await refresh({ agent: inspector.name, agents: [inspector] });
+  await type('Keep this private draft');
+  await click(speed());
+  const stale = dialog()!.querySelector<HTMLButtonElement>('.button-primary')!;
+  await refresh({ agents: [] });
+  expect(dialog()).toBeNull();
+  expect(speed().disabled).toBe(true);
+  await click(stale);
+  await key('Enter', input());
+  expect(input().value).toBe('Keep this private draft');
+  expect(bridge.send).not.toHaveBeenCalled();
+  await refresh({ agents: [inspector] });
+  expect(speed().getAttribute('aria-pressed')).toBe('false');
+  await arm();
+  await refresh({ agents: [inspector, { ...inspector, mode: 'all' }] });
+  expect(speed().disabled).toBe(true);
+  expect(speed().getAttribute('aria-pressed')).toBe('false');
+  await refresh({ agents: [inspector] });
+  await key('Enter', input());
+  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Keep this private draft' }]]);
 });
 
 it('keeps saved submit chords local, live and subject to confirmation, IME and anti-repeat guards', async () => {

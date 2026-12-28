@@ -20,7 +20,7 @@ use opencode_core::recording::{
 };
 use opencode_core::{MessagePart, Role};
 
-use super::CliError;
+use super::{CliError, RunStage};
 
 /// Recognized media must always take the strict binary validation path.
 pub(super) fn media_type(path: &Path) -> Option<&'static str> {
@@ -59,6 +59,7 @@ pub(super) fn read_reason(error: io::Error) -> String {
 pub(super) fn load(
     paths: &[PathBuf],
     context_bytes: usize,
+    mut compatibility: Option<&mut RunStage>,
 ) -> Result<Vec<UserAttachment>, CliError> {
     if paths.len() > MAX_MESSAGE_ATTACHMENTS {
         return Err(too_many());
@@ -67,6 +68,9 @@ pub(super) fn load(
     for (index, path) in paths.iter().enumerate() {
         if media_type(path).is_some() {
             staged.append(path).map_err(|error| {
+                if let Some(stage) = compatibility.as_deref_mut() {
+                    *stage = RunStage::File(index + 1);
+                }
                 CliError::Message(format!("cannot attach --file #{} ({error})", index + 1))
             })?;
         }
@@ -509,7 +513,7 @@ mod tests {
         assert!(recording_path(&selected));
         assert_eq!(media_type(&selected), Some("video/mp4"));
         fs::write(&selected, data).unwrap();
-        let files = load(std::slice::from_ref(&selected), 0).unwrap();
+        let files = load(std::slice::from_ref(&selected), 0, None).unwrap();
         assert!(matches!(files.as_slice(), [UserAttachment::Recording(file)]
             if file.name.as_deref() == Some("旅行.M4v") && file.media_type == "video/mp4"
                 && file.data == encode_base64(data)));
@@ -519,7 +523,7 @@ mod tests {
             b"not video",
         ] {
             fs::write(&selected, bytes).unwrap();
-            let error = load(std::slice::from_ref(&selected), 0).unwrap_err();
+            let error = load(std::slice::from_ref(&selected), 0, None).unwrap_err();
             assert!(!error.to_string().contains("旅行"));
         }
     }
@@ -541,11 +545,11 @@ mod tests {
         let paths = inputs.map(|(path, _)| root.join(path));
         let total = inputs.iter().map(|(_, data)| data.len()).sum::<usize>();
         let budget = MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES - total;
-        let staged = load(&paths, budget).unwrap();
+        let staged = load(&paths, budget, None).unwrap();
         assert!(
             matches!(&staged[..],[UserAttachment::Recording(a),UserAttachment::Image(_),UserAttachment::Recording(v),UserAttachment::Document(_)] if a.media_type=="audio/wav" && a.name.as_deref()==Some("audio.WAV") && a.data==encode_base64(WAVE) && v.media_type=="video/webm" && v.name.as_deref()==Some("clip.webm") && v.data==encode_base64(VIDEO))
         );
-        assert!(load(&paths, budget + 1)
+        assert!(load(&paths, budget + 1, None)
             .unwrap_err()
             .to_string()
             .contains("20 MiB"));

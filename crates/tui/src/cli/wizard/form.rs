@@ -197,10 +197,13 @@ pub(super) fn load<'a>(
             selected: 0,
             label,
             choices,
+            // Candidate profile names and nicknames have not passed the
+            // command's privacy checks yet. Keep their targets visible.
             // MCP URLs, headers, arguments and environment assignments may
             // contain credentials. Auth and secret values have their own
             // existing masked prompts after dispatch.
             sensitive: (node.get_name() == "login" && key == "profile")
+                || (node.get_name() == "label" && key == "set")
                 || matches!(
                     key,
                     "header" | "env" | "url" | "command" | "token" | "password" | "answer"

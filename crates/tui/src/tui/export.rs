@@ -26,10 +26,30 @@ pub(super) const STALE: &str = "The chat or folder changed. Reopen export to rev
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    Open { slash: bool },
+    Open {
+        slash: bool,
+    },
+    /// An explicit external destination. Typed variants carry their input
+    /// identity. Key bindings never consume a composer draft.
+    OpenAt(Preset, Option<Uuid>),
     ChangeLocation(Uuid, bool),
     Review(Uuid),
     Save(Uuid),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Project,
+    Temporary,
+}
+
+impl Preset {
+    pub(super) fn location(self) -> Location {
+        match self {
+            Self::Project => Location::Project,
+            Self::Temporary => Location::Temporary(Uuid::new_v4()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +57,14 @@ pub(super) enum Format {
     Markdown,
     Plain,
     Json,
+    Roles,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Row {
+    Format,
+    Location,
+    Sanitize,
 }
 
 impl Format {
@@ -45,6 +73,7 @@ impl Format {
             Self::Markdown => "Markdown",
             Self::Plain => "Plain text",
             Self::Json => "Readable JSON",
+            Self::Roles => "Sanitized JSON",
         }
     }
 
@@ -52,12 +81,17 @@ impl Format {
         match self {
             Self::Markdown => "md",
             Self::Plain => "txt",
-            Self::Json => "json",
+            Self::Json | Self::Roles => "json",
         }
+    }
+
+    pub(super) fn json(self) -> bool {
+        matches!(self, Self::Json | Self::Roles)
     }
 
     fn cycle(self, reverse: bool) -> Self {
         match (self, reverse) {
+            (Self::Roles, _) => Self::Roles,
             (Self::Markdown, false) | (Self::Json, true) => Self::Plain,
             (Self::Plain, false) | (Self::Markdown, true) => Self::Json,
             _ => Self::Markdown,
@@ -70,11 +104,15 @@ pub(super) struct Document {
     pub(super) text: Arc<str>,
     pub(super) prompts: usize,
     pub(super) replies: usize,
+    // Two different conversations can yield identical sanitized bytes.
+    // Recheck the original review without retaining a second copy of the text.
+    reviewed_source: Option<blake3::Hash>,
 }
 
 #[derive(Serialize)]
 struct Entry {
     role: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
     text: String,
 }
 
@@ -226,10 +264,29 @@ fn render_document<'a>(
     let mut total = 0;
     let mut prompts = 0;
     let mut entries = Vec::new();
+    let mut reviewed = (format == Format::Roles).then(blake3::Hasher::new);
     for (role, raw) in lines {
         total += raw.len();
         if total > MAX_BYTES {
             return Err(LARGE);
+        }
+        if let Some(hasher) = &mut reviewed {
+            if !raw
+                .chars()
+                .any(|c| !c.is_whitespace() && !unsafe_character(c))
+            {
+                continue;
+            }
+            hasher
+                .update(role.as_bytes())
+                .update(&raw.len().to_le_bytes())
+                .update(raw.as_bytes());
+            prompts += usize::from(role == "user");
+            entries.push(Entry {
+                role,
+                text: String::new(),
+            });
+            continue;
         }
         let mut text = raw.replace("\r\n", "\n").replace('\r', "\n");
         text.retain(|c| matches!(c, '\n' | '\t') || !unsafe_character(c));
@@ -248,7 +305,8 @@ fn render_document<'a>(
     if entries.is_empty() {
         return Err("No visible prompts or replies to export.");
     }
-    if matches!(source, Source::View)
+    if format != Format::Roles
+        && matches!(source, Source::View)
         && protected_fragments(protected, entries.iter().map(|entry| entry.text.as_str()))
     {
         return Err(UNSAFE);
@@ -256,11 +314,15 @@ fn render_document<'a>(
     let replies = entries.len() - prompts;
     let mut text = String::new();
     match format {
-        Format::Json => {
+        Format::Json | Format::Roles => {
             // Distinct envelope: a text transcript cannot be imported as a
             // complete native conversation with provider or tool metadata.
             text = serde_json::to_string_pretty(&Transcript {
-                format: "truongcode_visible_transcript_v1",
+                format: if format == Format::Roles {
+                    "truongcode_visible_roles_v1"
+                } else {
+                    "truongcode_visible_transcript_v1"
+                },
                 entries,
             })
             .map_err(|_| "Could not format this transcript.")?;
@@ -305,6 +367,7 @@ fn render_document<'a>(
         return Err(UNSAFE);
     }
     Ok(Document {
+        reviewed_source: reviewed.map(|hasher| hasher.finalize()),
         text: text.into(),
         prompts,
         replies,
@@ -348,7 +411,10 @@ pub(super) enum Phase {
 pub struct Dialog {
     pub(super) session: Uuid,
     pub(super) destination: file::Destination,
-    pub(super) location_row: bool,
+    pub(super) row: Row,
+    // Put Temporary next to the requested first choice, and keep the
+    // third folder accessible in either order.
+    pub(super) project_first: bool,
     pub(super) format: Format,
     pub(super) stem: String,
     pub(super) replace: bool,
@@ -377,7 +443,8 @@ impl Dialog {
         Self {
             session,
             destination,
-            location_row: false,
+            row: Row::Format,
+            project_first: false,
             command,
             format: Format::Markdown,
             stem: suggested(),
@@ -444,7 +511,59 @@ impl Dialog {
 }
 
 impl AppState {
+    pub(super) fn export_intent(&self) -> Option<(Preset, Uuid)> {
+        let id = self.direct_command_id()?;
+        if self.has_files()
+            || self.composer.has_recall_draft()
+            || self.composer.selection().is_some()
+        {
+            return None;
+        }
+        let draft = self.composer.text();
+        if draft.contains(char::is_control)
+            || self.native_prompt_command(&draft)
+                != Some(super::completions::BuiltinCommand::Export)
+        {
+            return None;
+        }
+        let (verb, arg) = draft.split_once(' ')?;
+        if !verb.eq_ignore_ascii_case("/export") {
+            return None;
+        }
+        let arg = arg.trim_matches(' ');
+        if arg.eq_ignore_ascii_case("project") {
+            Some((Preset::Project, id))
+        } else if arg.eq_ignore_ascii_case("temp") {
+            Some((Preset::Temporary, id))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn typed_export(&mut self) -> Vec<Effect> {
+        if self
+            .composer
+            .text()
+            .trim_end_matches(' ')
+            .eq_ignore_ascii_case("/export")
+        {
+            return self.request_export(true);
+        }
+        let Some((preset, id)) = self.export_intent() else {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Type /export project or /export temp directly. Use Ctrl+X X to keep a draft.",
+            );
+            return Vec::new();
+        };
+        self.open_export(Action::OpenAt(preset, Some(id)))
+    }
+
     pub(super) fn request_export(&mut self, slash: bool) -> Vec<Effect> {
+        self.open_export(Action::Open { slash })
+    }
+
+    pub(super) fn open_export(&mut self, action: Action) -> Vec<Effect> {
         self.suppress_repeat = true;
         let Some(session) = self.session_id else {
             return Vec::new();
@@ -453,7 +572,7 @@ impl AppState {
             self.push_notice(NoticeKind::Warning, "Export from an idle primary chat.");
             return Vec::new();
         }
-        if slash
+        if matches!(action, Action::Open { slash: true })
             && (self.composer.has_recall_draft()
                 || self.composer.cursor() != self.composer.chars().len()
                 || self.composer.chars().iter().any(|ch| ch.is_control()))
@@ -465,10 +584,7 @@ impl AppState {
             self.refresh_completion_overlay();
             return Vec::new();
         }
-        vec![Effect::Export {
-            session,
-            action: Action::Open { slash },
-        }]
+        vec![Effect::Export { session, action }]
     }
 
     pub(super) fn export_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -492,12 +608,36 @@ impl AppState {
         match menu.phase {
             Phase::Options => {
                 if plain && matches!(key.code, KeyCode::Down | KeyCode::Up) {
-                    menu.location_row = key.code == KeyCode::Down;
+                    menu.row = match (menu.row, key.code) {
+                        (Row::Location | Row::Sanitize, KeyCode::Down) if menu.format.json() => {
+                            Row::Sanitize
+                        }
+                        (Row::Sanitize, KeyCode::Up) | (_, KeyCode::Down) => Row::Location,
+                        _ => Row::Format,
+                    };
                     menu.screen = None;
                     menu.armed = None;
                     return Vec::new();
                 }
-                if menu.location_row
+                if menu.row == Row::Sanitize
+                    && plain
+                    && matches!(
+                        key.code,
+                        KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                    )
+                {
+                    if menu.screen.is_some() && menu.format.json() {
+                        menu.format = match key.code {
+                            KeyCode::Right => Format::Roles,
+                            KeyCode::Left => Format::Json,
+                            _ if menu.format == Format::Roles => Format::Json,
+                            _ => Format::Roles,
+                        };
+                        menu.reset(None);
+                    }
+                    return Vec::new();
+                }
+                if menu.row == Row::Location
                     && plain
                     && matches!(
                         key.code,
@@ -520,7 +660,14 @@ impl AppState {
                     || (key.modifiers == KeyModifiers::SHIFT
                         && matches!(key.code, KeyCode::BackTab | KeyCode::Tab));
                 if reverse || plain && matches!(key.code, KeyCode::Tab | KeyCode::Right) {
-                    menu.location_row = false;
+                    if menu.format == Format::Roles {
+                        menu.row = Row::Sanitize;
+                        menu.reset(Some(
+                            "Turn Sanitize off before switching to a format that includes text.",
+                        ));
+                        return Vec::new();
+                    }
+                    menu.row = Row::Format;
                     menu.format = menu.format.cycle(reverse);
                     menu.reset(None);
                 } else if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {

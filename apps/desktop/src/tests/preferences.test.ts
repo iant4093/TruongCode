@@ -182,11 +182,19 @@ describe('UI preference defaults', () => {
     expect(parsePreferences({ timelineWidth: 'focused' }).timelineWidth).toBe('focused');
   });
 
+  it('enables empty Enter queue review only on an explicit boolean opt-in', () => {
+    for (const value of [false, undefined, null, 1, 'true', {}, []]) {
+      expect(parsePreferences({ reviewQueuedOnEnter: value }).reviewQueuedOnEnter).toBe(false);
+    }
+    expect(parsePreferences({ reviewQueuedOnEnter: true }).reviewQueuedOnEnter).toBe(true);
+  });
+
   it('matches the defaults: spellcheck on, auto-accept fallback off, dark, 100%, system motion, all models visible (no Show agent field since T60)', () => {
     expect(DEFAULT_PREFERENCES).toEqual({
       spellcheck: true,
       autoAcceptPermissions: false,
       followUpBehavior: 'steer',
+      reviewQueuedOnEnter: false,
       questionSubmitKey: 'enter',
       timelineShell: 'grouped', timelineEdits: 'grouped', timelineReasoning: 'grouped',
       timelineWorkers: 'grouped', timelineNotices: 'separate', timelineTools: 'grouped',

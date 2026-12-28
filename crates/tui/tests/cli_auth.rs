@@ -711,6 +711,86 @@ async fn auth_remove_deletes_only_the_stored_key_atomically_and_reports_cleanly(
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_mcp_receipts_hide_untrusted_names_and_paths_on_missing_or_ineligible_accounts() {
+    use opencode_integrations::mcp::{OAuthTokenStore, StoredServerAuth, StoredTokens};
+    let env = TestEnv::new();
+    env.write_models();
+    env.write_global_config(
+        "[mcp.servers.local]\ntransport='streamable_http'\nurl='http://127.0.0.1:9/mcp'\nheaders={Authorization='bearer HeaderMirror'}\n\
+         [mcp.servers.HeaderMirror]\ntransport='stdio'\ncommand='never-run'\n",
+    );
+    let keys = AuthStore::new(env.auth_path());
+    keys.save_api_key("anthropic", "SavedMirror").unwrap();
+    keys.save_api_key("openai", "data-home").unwrap();
+    keys.save_api_key("meta", "config-home").unwrap();
+    let store = OAuthTokenStore::new(env.oauth_store_path());
+    store
+        .write_server(
+            "former",
+            &StoredServerAuth {
+                server_url: "http://127.0.0.1:9/mcp".into(),
+                resource: None,
+                tokens: StoredTokens {
+                    access_token: "AccessMirror".into(),
+                    refresh_token: Some("RenewalMirror".into()),
+                    ..Default::default()
+                },
+                client: None,
+                discovery: None,
+                updated_at: 1,
+            },
+        )
+        .unwrap();
+    let saved = std::fs::read(store.path()).unwrap();
+    for name in [
+        "Bad\nMirror",
+        "Bad\u{202e}Mirror",
+        "SavedMirror",
+        "EnvMirror",
+        "AccessMirror",
+        "RenewalMirror",
+        "HeaderMirror",
+        "local",
+        "missing",
+    ] {
+        let commands = [
+            &["mcp", "auth", name, "--no-browser"][..],
+            &["mcp", "logout", name][..],
+        ];
+        for args in commands {
+            if name == "local" && args[1] == "auth" {
+                continue;
+            }
+            let out = env
+                .run_cli(args, None, &[("META_MODEL_API_KEY", "EnvMirror")])
+                .await;
+            assert_exit(&out, 1, "missing or ineligible MCP registration");
+            assert!(out.stdout.is_empty());
+            assert_no_secret(
+                &out,
+                &["Mirror", "data-home", "config-home", "\u{202e}"],
+                "MCP validation",
+            );
+            if name == "local" || name == "missing" {
+                assert!(stderr_of(&out).contains(name));
+            }
+        }
+    }
+    assert_eq!(std::fs::read(store.path()).unwrap(), saved);
+    // Broken settings cannot keep a former registration from signing out.
+    env.write_global_config("PrivateConfigurationMirror [");
+    let out = env.run_cli(&["mcp", "logout", "former"], None, &[]).await;
+    assert_exit(&out, 0, "removed registration");
+    assert!(stdout_of(&out).contains("local tokens deleted"));
+    assert_no_secret(
+        &out,
+        &["former", "Mirror", "data-home", "config-home"],
+        "settings unavailable",
+    );
+    assert!(!store.path().exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_auth_and_logout_reject_non_oauth_or_unconfigured_servers_cleanly() {
     let env = TestEnv::new();
     env.write_models();
@@ -914,6 +994,111 @@ async fn mcp_account_commands_require_absolute_global_roots_before_lookup() {
 }
 
 #[tokio::test]
+async fn interactive_logout_does_not_route_noninteractive_or_explicit_provider_names_to_mcp() {
+    use opencode_integrations::mcp::{OAuthTokenStore, StoredServerAuth, StoredTokens};
+
+    let env = TestEnv::new();
+    env.write_models();
+    let help = env.run_cli(&["auth", "logout", "--help"], None, &[]).await;
+    assert_exit(&help, 0, "logout help");
+    let help = stdout_of(&help)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        help.contains("MCP OAuth sign-in")
+            && help.contains("Named arguments select providers only")
+    );
+    env.write_global_config("[mcp.servers.openai]\ntransport='streamable_http'\nurl='http://127.0.0.1:9/private-only'\n");
+    let store = OAuthTokenStore::new(env.oauth_store_path());
+    store
+        .write_server(
+            "openai",
+            &StoredServerAuth {
+                server_url: "http://127.0.0.1:9/private-only".into(),
+                resource: None,
+                tokens: StoredTokens {
+                    access_token: "synthetic-private-value".into(),
+                    ..Default::default()
+                },
+                client: None,
+                discovery: None,
+                updated_at: 1,
+            },
+        )
+        .unwrap();
+    let before = std::fs::read(store.path()).unwrap();
+    for args in [&["auth", "logout"][..], &["auth", "logout", "openai"]] {
+        let output = env.run_cli(args, None, &[]).await;
+        assert_exit(&output, 1, "noninteractive sign-out");
+        assert_no_secret(
+            &output,
+            &["private-only", "synthetic-private-value", "MCP OAuth:"],
+            "noninteractive sign-out",
+        );
+        assert!(output.stdout.is_empty());
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn mcp_exact_logout_never_selects_a_trimmed_or_folded_neighbor() {
+    use opencode_integrations::mcp::{OAuthTokenStore, StoredServerAuth, StoredTokens};
+    let env = TestEnv::new();
+    env.write_models();
+    env.write_global_config("[mcp.servers.demo]\ntransport='stdio'\ncommand='never-started'\n");
+    let store = OAuthTokenStore::new(env.oauth_store_path());
+    let removed = " \tdemo\u{3000}";
+    for (index, name) in ["demo", "Demo", removed].into_iter().enumerate() {
+        store
+            .write_server(
+                name,
+                &StoredServerAuth {
+                    server_url: format!("http://127.0.0.1:9/former-{index}"),
+                    resource: None,
+                    tokens: StoredTokens {
+                        access_token: format!("stored-value-{index}"),
+                        ..Default::default()
+                    },
+                    client: None,
+                    // Keep the test entirely local, including the removed server.
+                    discovery: None,
+                    updated_at: 1,
+                },
+            )
+            .unwrap();
+    }
+    let mut expected = store.read_all_servers().unwrap();
+    for (name, exists) in [
+        ("DEMO", false),
+        ("demo ", false),
+        (" demo", false),
+        (removed, true),
+        (removed, false),
+        ("Demo", true),
+        ("demo", true),
+    ] {
+        let before = std::fs::read(store.path()).unwrap();
+        let out = env.run_cli(&["mcp", "logout", name], None, &[]).await;
+        assert_no_secret(
+            &out,
+            &["stored-value-", "/former-", removed],
+            "exact sign-out",
+        );
+        if exists {
+            assert_exit(&out, 0, "exact sign-out");
+            assert!(stdout_of(&out).contains("local tokens deleted"));
+            assert!(expected.remove(name).is_some());
+        } else {
+            assert_exit(&out, 1, "missing exact account");
+            assert!(out.stdout.is_empty());
+            assert_eq!(before, std::fs::read(store.path()).unwrap());
+        }
+        assert_eq!(store.read_all_servers().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
 async fn mcp_logout_keeps_local_signout_available_without_a_valid_global_config() {
     use opencode_integrations::mcp::{OAuthTokenStore, StoredServerAuth, StoredTokens};
 
@@ -981,6 +1166,69 @@ async fn mcp_logout_keeps_local_signout_available_without_a_valid_global_config(
             Some(synthetic("other"))
         );
     }
+}
+
+#[tokio::test]
+async fn login_key_method_round_trips_connected_inventory_for_both_paths() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store.save_profile("openai", "Work", OPENAI_SECRET).unwrap();
+    let inventory = env
+        .run_cli(&["auth", "list", "--connected", "--json"], None, &[])
+        .await;
+    assert_exit(&inventory, 0, "connected method");
+    assert_no_secret(&inventory, &[OPENAI_SECRET], "connected method");
+    let rows: Value = serde_json::from_slice(&inventory.stdout).unwrap();
+    let provider = rows[0]["id"].as_str().unwrap();
+    let method = rows[0]["connections"][0]["method"].as_str().unwrap();
+    assert_eq!((provider, method), ("openai", "key"));
+    for path in [&["auth", "login"][..], &["login"]] {
+        for spelling in [method, "KeY", "API key", "aPi KeY"] {
+            let mut args = path.to_vec();
+            args.extend([provider, "--method", spelling]);
+            let target = TestEnv::new();
+            target.write_models();
+            let saved = target.run_cli(&args, Some(OPENAI_SECRET), &[]).await;
+            assert_exit(&saved, 0, "key method");
+            assert_no_secret(&saved, &[OPENAI_SECRET], "key method");
+            assert!(
+                load_auth_file(&target.auth_path()).unwrap().providers[provider].api_key
+                    == OPENAI_SECRET
+            );
+            assert!(!target.oauth_store_path().exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn login_key_method_keeps_exact_method_and_browser_boundaries() {
+    let env = TestEnv::new();
+    env.write_models();
+    for path in [&["auth", "login"][..], &["login"]] {
+        for spelling in ["key ", "ke", "API  key", "EnV", "MCP"] {
+            let mut args = path.to_vec();
+            args.extend(["openai", "--method", spelling]);
+            let rejected = env.run_cli(&args, Some(OPENAI_SECRET), &[]).await;
+            assert_exit(&rejected, 2, "unsupported method");
+            assert_no_secret(&rejected, &[OPENAI_SECRET], "unsupported method");
+        }
+        for extra in [
+            &["--method", "key"][..],
+            &["openai", "--method", "API key", "--no-browser"],
+        ] {
+            let mut args = path.to_vec();
+            args.extend_from_slice(extra);
+            let rejected = env.run_cli(&args, Some(OPENAI_SECRET), &[]).await;
+            assert_exit(
+                &rejected,
+                1,
+                "missing provider or unexpected browser option",
+            );
+            assert_no_secret(&rejected, &[OPENAI_SECRET], "key method guard");
+        }
+    }
+    assert!(!env.auth_path().exists() && !env.oauth_store_path().exists());
 }
 
 #[tokio::test]
@@ -1763,6 +2011,115 @@ async fn account_receipts_and_missing_names_do_not_echo_shadowed_environment_val
         assert_no_secret(&output, &[hidden, ENV_OPENAI_SECRET], "unknown provider");
     }
     assert!(std::fs::read(env.auth_path()).unwrap() == before);
+}
+
+#[tokio::test]
+async fn account_visibility_hides_unlisted_values_without_activating_provider_bindings() {
+    let env = TestEnv::new();
+    env.write_models();
+    let models = std::fs::read_to_string(&env.models_path).unwrap();
+    std::fs::write(
+        &env.models_path,
+        models.replace("OPENAI_API_KEY", "TEST_EFFECTIVE_KEY"),
+    )
+    .unwrap();
+    let store = AuthStore::new(env.auth_path());
+    store
+        .save_profile("openai", "NorthField", OPENAI_SECRET)
+        .unwrap();
+    store.save_profile("openai", "Work", LEGACY_SECRET).unwrap();
+    let before = std::fs::read(env.auth_path()).unwrap();
+    let args = ["auth", "list", "--connected", "--json"];
+    for variable in ["UNLISTED_API_KEY", "OPENAI_API_KEY", "Custom_api_key"] {
+        let hidden = env
+            .run_cli(&args, None, &[(variable, "  NorthField ")])
+            .await;
+        assert_no_secret(
+            &hidden,
+            &["NorthField", OPENAI_SECRET, LEGACY_SECRET],
+            "private inactive profile",
+        );
+        assert_exit(&hidden, 1, "private inactive profile");
+        assert!(hidden.stdout.is_empty());
+        assert!(stderr_of(&hidden).contains("Cannot display connections"));
+
+        let safe = env.run_cli(&args, None, &[(variable, "SouthField")]).await;
+        assert_exit(&safe, 0, "unrelated setting");
+        assert_no_secret(
+            &safe,
+            &["SouthField", OPENAI_SECRET, LEGACY_SECRET],
+            "unrelated setting",
+        );
+        let rows: Value = serde_json::from_slice(&safe.stdout).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], "openai");
+        assert_eq!(rows[0]["connections"].as_array().unwrap().len(), 2);
+        assert_eq!(rows[0]["connections"][0]["id"], "Work");
+        assert_eq!(rows[0]["connections"][0]["active"], true);
+        assert_eq!(rows[0]["connections"][1]["active"], false);
+    }
+    assert!(std::fs::read(env.auth_path()).unwrap() == before);
+    assert!(!env.oauth_store_path().exists());
+}
+
+#[tokio::test]
+async fn account_visibility_keeps_broken_catalog_logout_private_and_local() {
+    let env = TestEnv::new();
+    std::fs::write(&env.models_path, "[broken 'unreadable'").unwrap();
+    let store = AuthStore::new(env.auth_path());
+    let provider = "ValleyRoute";
+    let label = "EchoHill";
+    store.save_profile(provider, label, OPENAI_SECRET).unwrap();
+    store
+        .save_profile(provider, "Other", LEGACY_SECRET)
+        .unwrap();
+    let removed = env
+        .run_cli(
+            &["auth", "logout", provider, "--profile", label],
+            None,
+            &[
+                ("UNLISTED_API_KEY", label),
+                ("CUSTOM_CATALOG_KEY", provider),
+            ],
+        )
+        .await;
+    assert_exit(&removed, 0, "named logout remains available");
+    assert_no_secret(
+        &removed,
+        &[provider, label, OPENAI_SECRET, LEGACY_SECRET, "unreadable"],
+        "broken catalog sign-out",
+    );
+    assert_eq!(stdout_of(&removed).trim(), "Removed saved profile.");
+    let current = store.load().unwrap();
+    assert!(current.providers[provider].api_key == LEGACY_SECRET);
+    assert_eq!(current.providers[provider].profile_names(), ["Other"]);
+    assert!(!env.oauth_store_path().exists());
+}
+
+#[tokio::test]
+async fn account_visibility_rejects_new_names_matching_an_unlisted_key() {
+    let env = TestEnv::new();
+    env.write_models();
+    let args = [
+        "auth",
+        "login",
+        "openai",
+        "--method",
+        "key",
+        "--profile",
+        "WorkHillSide",
+    ];
+    let denied = env
+        .run_cli(
+            &args,
+            Some(OPENAI_SECRET),
+            &[("UNLISTED_API_KEY", " HillSide ")],
+        )
+        .await;
+    assert_no_secret(&denied, &["HillSide", OPENAI_SECRET], "private profile");
+    assert_exit(&denied, 1, "private profile");
+    assert!(stderr_of(&denied).contains("Choose a public profile name"));
+    assert!(!env.auth_path().exists() && !env.oauth_store_path().exists());
 }
 
 #[tokio::test]

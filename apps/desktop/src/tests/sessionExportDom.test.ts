@@ -3,13 +3,21 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import type { AgentEvent } from '../contract';
+import { setFieldValue } from '../lib/fieldEdit';
 import { session, snapshot, userMessage } from './fixtures';
 import { exportOwner } from '../lib/sessionExport';
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+const events = vi.hoisted(() => ({ receive: null as ((event: { payload: AgentEvent }) => void) | null }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, callback: typeof events.receive) => {
+    if (name === 'agent-event') events.receive = callback;
+    return () => {};
+  },
+}));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 
 const active = session();
@@ -44,6 +52,7 @@ beforeEach(async () => {
       case 'pending_questions':
       case 'pending_secret_requests': return [];
       case 'save_session_markdown': return pick();
+      case 'save_opencode_session': return pick();
       case 'save_recorded_session_json': return pick();
       case 'export_session_json': return read();
       default: throw new Error('Unavailable ' + cmd);
@@ -83,6 +92,167 @@ async function palette(label: string) {
   expect(action).toBeDefined();
   await act(async () => action!.click());
 }
+
+const openCodeButton = (choice: string) =>
+  document.querySelector<HTMLButtonElement>('.session-export-dialog [data-export-choice="' + choice + '"]')!;
+const desktop = async (next = board) => {
+  source = next;
+  act(() => root.unmount());
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  root = createRoot(container);
+  await act(async () => root.render(createElement(App)));
+};
+
+const key = (target: EventTarget, name: string, flags: KeyboardEventInit = {}) => {
+  const event = new KeyboardEvent('keydown', {
+    key: name, code: name, bubbles: true, cancelable: true, ...flags,
+  });
+  target.dispatchEvent(event);
+  return event.defaultPrevented;
+};
+
+async function exportCommand() {
+  await act(async () => { key(window, 'k', { code: 'KeyK', ctrlKey: true, shiftKey: true }); });
+  const input = document.querySelector<HTMLInputElement>('.palette-search-input')!;
+  const query = 'Save OpenCode JSON';
+  await act(async () => { setFieldValue(input, query, query.length); });
+  expect(document.querySelector('[aria-label="Save OpenCode JSON…"]')).toBeTruthy();
+  return input;
+}
+
+it('opens a keyboard review, prevents held keys and closes quietly on native cancellation', async () => {
+  await desktop();
+  pick = async () => null;
+  const input = await exportCommand();
+  await act(async () => { key(input, 'Enter', { repeat: true }); });
+  expect(openCodeButton('cancel')).toBeNull();
+  await act(async () => { key(input, 'Enter'); });
+  expect(document.activeElement).toBe(openCodeButton('cancel'));
+  expect(calls('save_opencode_session')).toHaveLength(0);
+  await act(async () => { key(openCodeButton('cancel'), 'Tab'); });
+  expect(document.activeElement).toBe(openCodeButton('redacted'));
+  await act(async () => { key(openCodeButton('redacted'), 'Tab', { shiftKey: true }); });
+  expect(document.activeElement).toBe(openCodeButton('cancel'));
+  await act(async () => { key(openCodeButton('cancel'), 'Tab', { shiftKey: true }); });
+  const text = openCodeButton('text');
+  expect(document.activeElement).toBe(text);
+  for (const held of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+    expect(key(text, 'Enter', held)).toBe(true);
+  }
+  await act(async () => { key(text, 'Escape'); });
+  expect(openCodeButton('cancel')).toBeNull();
+  expect(calls('save_opencode_session')).toHaveLength(0);
+  await choose(active.id, 'opencode');
+  await act(async () => openCodeButton('text').click());
+  expect(openCodeButton('cancel')).toBeNull();
+  expect(calls('save_opencode_session')).toHaveLength(1);
+  expect(document.body.textContent).not.toContain('JSON saved');
+  expect(document.body.textContent).not.toContain('Could not save');
+});
+
+it('offers only redacted placeholders for recordings and never loads their payload', async () => {
+  await desktop({ ...board, messages: [{
+    ...userMessage('recording-id', ''), parts: [{
+      type: 'recording', media_type: 'video/mp4', name: 'private-recording.mp4', sha256: 'e'.repeat(64), size: 300,
+    }],
+  }] });
+  await choose(active.id, 'opencode');
+  const dialog = document.querySelector('.session-export-dialog')!;
+  expect(dialog.textContent).toContain('recording');
+  expect(dialog.textContent).toContain('placeholders');
+  expect(dialog.textContent).not.toContain('private-recording.mp4');
+  expect(openCodeButton('text')).toBeNull();
+  expect(calls('save_opencode_session')).toHaveLength(0);
+  await act(async () => { key(openCodeButton('cancel'), 'Tab'); });
+  expect(document.activeElement).toBe(openCodeButton('redacted'));
+  await act(async () => openCodeButton('redacted').click());
+  expect(calls('save_opencode_session')).toEqual([['save_opencode_session', {
+    sessionId: active.id, workspace: board.workspace_path, createdAt: active.created_at, sanitize: true,
+  }]]);
+  expect(calls('save_recorded_session_json')).toEqual([]);
+  expect(calls('read_chat_recording')).toEqual([]);
+  expect(calls('export_session_json')).toEqual([]);
+  expect(document.body.textContent).toContain('Redacted OpenCode JSON saved.');
+});
+
+it('never exposes a native failure or changes the export choice without a new click', async () => {
+  await desktop();
+  pick = async () => { throw new Error(recorded + ' /private/Confidential.json'); };
+  await choose(active.id, 'opencode');
+  await act(async () => openCodeButton('text').click());
+  expect(document.querySelector('.session-export-dialog [role=alert]')?.textContent).toContain('Could not save');
+  expect(document.body.textContent).not.toContain('/private');
+  expect(document.body.textContent).not.toContain(recorded);
+  expect(calls('save_opencode_session').map(call => call[1].sanitize)).toEqual([false]);
+  expect(calls('save_recorded_session_json')).toEqual([]);
+  expect(document.activeElement).toBe(openCodeButton('cancel'));
+  pick = async () => '/private/Redacted.json';
+  await act(async () => openCodeButton('redacted').click());
+  expect(calls('save_opencode_session').map(call => call[1].sanitize)).toEqual([false, true]);
+  expect(document.body.textContent).not.toContain('Redacted.json');
+  expect(document.body.textContent).toContain('Redacted OpenCode JSON saved.');
+});
+
+it.each(['review', 'saving'] as const)('retires a stale OpenCode %s without exposing the result', async phase => {
+  await desktop();
+  let resolve!: (path: string) => void;
+  pick = () => new Promise(done => { resolve = done; });
+  await choose(active.id, 'opencode');
+  const text = openCodeButton('text');
+  if (phase === 'saving') {
+    await act(async () => { text.click(); text.click(); openCodeButton('redacted').click(); });
+    expect(calls('save_opencode_session')).toHaveLength(1);
+    expect(openCodeButton('redacted').disabled).toBe(true);
+  }
+  await act(async () => events.receive!({ payload: {
+    type: 'session_updated', session_id: active.id, updated_at: active.updated_at + 1, title: 'Changed elsewhere',
+  } }));
+  expect(openCodeButton('cancel')).toBeNull();
+  await act(async () => text.click());
+  if (phase === 'saving') await act(async () => resolve('/private/Do-not-show.json'));
+  expect(calls('save_opencode_session')).toHaveLength(phase === 'saving' ? 1 : 0);
+  expect(document.body.textContent).not.toContain('JSON saved');
+  expect(document.body.textContent).not.toContain('Do-not-show');
+  expect(document.body.textContent).not.toContain('/private');
+});
+
+it('keeps OpenCode out of other chats’ menus and disables the command during a live turn', async () => {
+  await desktop({ ...board, busy: true, running_session_id: active.id, running_session_ids: [active.id] });
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>('.session-row-wrap[data-session-id="' + other.id + '"] .session-row-actions')!.click();
+  });
+  expect(document.querySelector('[data-session-action="save-opencode"]')).toBeNull();
+  await act(async () => { key(document.activeElement!, 'Escape'); });
+  const input = await exportCommand();
+  expect(document.querySelector('[aria-label="Save OpenCode JSON…"]')?.getAttribute('aria-disabled')).toBe('true');
+  await act(async () => { key(input, 'Enter'); });
+  expect(openCodeButton('cancel')).toBeNull();
+  expect(calls('save_opencode_session')).toHaveLength(0);
+  expect(calls('open_session')).toHaveLength(0);
+});
+
+it('offers an explicit text-only OpenCode JSON choice from the current session menu', async () => {
+  await desktop();
+  await choose(active.id, 'opencode');
+  const dialog = document.querySelector('.session-export-dialog')!;
+  expect(dialog.textContent).toContain('Save OpenCode JSON');
+  expect(dialog.textContent).toContain('tool results');
+  expect(dialog.textContent).toContain('attachments');
+  expect(dialog.textContent).toContain('reasoning');
+  expect(dialog.textContent).toContain('rules');
+  expect(document.activeElement).toBe(openCodeButton('cancel'));
+  expect(calls('save_opencode_session')).toHaveLength(0);
+  await act(async () => openCodeButton('text').click());
+  expect(calls('save_opencode_session')).toEqual([['save_opencode_session', {
+    sessionId: active.id, workspace: board.workspace_path, createdAt: active.created_at, sanitize: false,
+  }]]);
+  expect(calls('write_session_export')).toEqual([]);
+  expect(calls('export_session_json')).toEqual([]);
+  expect(calls('save_recorded_session_json')).toEqual([]);
+  expect(document.body.textContent).toContain('OpenCode JSON saved.');
+  expect(document.body.textContent).not.toContain('Transcript.md');
+  expect(document.body.textContent).not.toContain('/private');
+});
 
 it('never loads recording bytes into clipboard or webview when the visible chat has recordings', async () => {
   source = { ...board, messages: [{

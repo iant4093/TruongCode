@@ -75,6 +75,7 @@ import {
   exportSessionJson,
   RECORDED_SESSION_EXPORT,
   saveRecordedSessionJson,
+  saveOpenCodeSession,
   saveSessionMarkdown,
   type SessionExportTarget,
   exportSanitizedSessionJson,
@@ -312,6 +313,7 @@ import { UnsentMessages } from './components/UnsentMessages';
 import { ParkedAttachments } from './components/ParkedAttachments';
 import { SourceCommentList } from './components/SourceCommentList';
 import { SteerDelivery, type DeliveryAction, type QueueSteer } from './lib/queueSteer';
+import type { ReviewFirstQueued } from './lib/queueEnter';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
 import { SideQuestionDialog } from './components/SideQuestionDialog';
@@ -452,6 +454,7 @@ import { SecretEditorModal } from './components/SecretEditorModal';
 import { goalCommand, isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand, type SetupAction } from './lib/secretCommands';
 import { SecretRequestModal } from './components/SecretRequestModal';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
+import { QueuePicker } from './components/QueuePicker';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { TitleSuggestions } from './lib/titleSuggestion';
@@ -498,6 +501,7 @@ import {
 } from './lib/tabSections';
 import { indexSessionTabs, type SessionPreviewTab } from './components/SessionTabPreview';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
+import { SessionExportDialog } from './components/SessionExportDialog';
 import { firstModelChoices } from './lib/modelSearch';
 import { modelName } from './lib/modelLabel';
 import { sameCompaction, validCompaction } from './lib/compactionSettings';
@@ -519,7 +523,7 @@ import { TopTabsBar } from './components/TopTabsBar';
 import { TurnCard, type SessionChipMenu } from './components/TurnCard';
 import { SessionChipPreview } from './components/SessionChipPreview';
 import { timelineFamily, TimelineDisclosures } from './lib/timelineDisclosure';
-import { timelineDetail } from './lib/timelineDetail';
+import { DETAIL_KEYS, timelineDetail } from './lib/timelineDetail';
 import { useMcpAppViews } from './lib/mcpAppViews';
 import {
   WindowsCaptionButtons,
@@ -775,7 +779,7 @@ import {
   createAutoAcceptController,
   type AutoAcceptController,
 } from './lib/permissionAutoAccept';
-import { agentDisplayName, nextAgentId } from './lib/agents';
+import { agentAvailable, agentDisplayName, nextAgentId, offeredAgents, UNAVAILABLE_AGENT } from './lib/agents';
 import {
   ensureNotificationPermission,
   guardedNotification,
@@ -904,6 +908,7 @@ import {
 } from './lib/followups';
 import { acceptedDelivery, queueDelivery, writeSavedQueueChange } from './lib/queueDelivery';
 import { queueEditContent, QueueEdits, type QueueEdit } from './lib/queueEdits';
+import { currentQueueChoice, type QueueSource, type SelectQueued } from './lib/queueSearch';
 import { QUEUE_UNDO_MS, removeForUndo } from './lib/queueUndo';
 import { moveToDraft, ordinaryDraft } from './lib/queueDraft';
 import { ArchiveSync, mergeSessionArchives } from './lib/archive';
@@ -948,6 +953,7 @@ import {
   defaultSessionExportPath,
   exportOwner,
   hasVisibleRecording,
+  openCodeExportTarget,
   sessionExportSavedToast,
   withSessionExport,
   sessionImportSuccessToast,
@@ -1133,6 +1139,7 @@ import {
   type WorkbenchState,
 } from './lib/workbench';
 import { mergeHandoffTurns } from './lib/sessionControl';
+import { SettledSessions } from './lib/settledSession';
 import { keepAdmittedTurns } from './lib/sessionHandoff';
 import {
   backgroundTurnNotice,
@@ -1219,6 +1226,7 @@ interface Toast {
   /** T31: optional inline action (Undo on the session-deleted toast). */
   action?: ToastAction;
   modelSwitch?: boolean;
+  agentSwitch?: boolean;
 }
 
 interface FirstSend {
@@ -1402,6 +1410,7 @@ interface AppState {
   /** App-wide command palette (⌘K / ⇧⌘P; Ctrl+K / Ctrl+Shift+P elsewhere). */
   paletteOpen: boolean;
   paletteReference?: { anchor: HTMLElement | null; phase: 'menu' | 'launch' };
+  paletteQueue?: { items: readonly QueuedPrompt[]; revision: number; turn: ActiveSteer | null };
   /** Bound on opening, never reassigned to a new turn while the palette is visible. */
   paletteTurns?: { undo: string | null; redo?: string; keepFiles?: boolean };
   paletteReload?: boolean;
@@ -1412,6 +1421,12 @@ interface AppState {
   paletteShells?: ShellMove | null;
   /** Captured when the menu opens. Never redirect an old action to another chat. */
   chatWindowOrigin: ChatWindowTarget | null;
+  sessionExport?: {
+    origin: ChatWindowTarget;
+    anchor: HTMLElement | null;
+    recorded: boolean;
+    status: 'review' | 'saving' | 'failed';
+  };
   openingChatWindow: ChatWindowTarget | null;
   reopeningWindow: boolean;
   paletteMode: PaletteMode;
@@ -1989,7 +2004,7 @@ function displayTransitionLocked(cur: AppState, restoring = false): boolean {
     !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats || !!cur.sideQuestion || !!cur.goalSession ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
-    !!cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
+    !!cur.importing || !!cur.sessionExport || cur.deleting || cur.moving || cur.workspaceOpen ||
     currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
 }
 
@@ -2137,11 +2152,13 @@ function statsBlocked(s: AppState) {
 }
 
 function sideQuestionBlocked(s: AppState, reviewing = false) {
+  if (!agentAvailable(s.board.agent, s.board.agents)) return UNAVAILABLE_AGENT;
   if (!asideTarget(s.board)) return 'Open a primary chat with an available model';
   return chatActionBlocked(s, reviewing);
 }
 
 function goalBlocked(s: AppState, reviewing = false) {
+  if (!agentAvailable(s.board.agent, s.board.agents)) return UNAVAILABLE_AGENT;
   if (!goalTarget(s.board)) return 'Choose a primary agent and an available model';
   return chatActionBlocked(s, reviewing);
 }
@@ -2254,6 +2271,7 @@ function artifactsBlocked(s: AppState): string | undefined {
 /** A running turn, another screen, or a changing runtime revokes consent
  * immediately, even if the same target is subsequently restored. */
 function fastUnavailable(s: AppState): string | undefined {
+  if (!agentAvailable(s.board.agent, s.board.agents)) return UNAVAILABLE_AGENT;
   if (s.view !== 'workbench' || s.shellMode || workerParentId(s.board) !== null) {
     return 'Open a primary chat or new thread';
   }
@@ -2614,6 +2632,7 @@ export function App() {
   const panelClosedAt = useRef<number | null>(null);
   const settlingFailures = useRef(new Set<TabFailure>());
   const keyboardTab = useRef<{ load: KeyboardTabLoad; valid: (s: AppState) => boolean } | null>(null);
+  const tabSyncConflict = useRef<{ sessionId: string; owner: number } | null>(null);
   useEffect(() => () => keyboardTab.current?.load.cancel(), []);
   const departingEditor = useRef<{ key: number; field: HTMLTextAreaElement } | null>(null);
   useLayoutEffect(() => {
@@ -2991,6 +3010,12 @@ export function App() {
     // Invalidate pending jumps synchronously, even on a round trip before paint.
     const promptOwnerChanged = changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
       previous.board.activeSession?.created_at !== next.board.activeSession?.created_at;
+    if ((promptOwnerChanged || next.board.agent !== previous.board.agent ||
+        (next.board.agents !== previous.board.agents &&
+          agentAvailable(next.board.agent, next.board.agents) !== agentAvailable(previous.board.agent, previous.board.agents))) &&
+        next.toasts.some(toast => toast.agentSwitch)) {
+      next = { ...next, toasts: next.toasts.filter(toast => !toast.agentSwitch) };
+    }
     if ((promptOwnerChanged || next.view !== 'workbench' || next.shellMode) &&
         next.toasts.some(toast => toast.action?.queueUndo)) {
       next = { ...next, toasts: next.toasts.filter(toast => !toast.action?.queueUndo) };
@@ -3094,6 +3119,13 @@ export function App() {
     if (next.chatWindowOrigin && (changedOwner || next.view !== 'workbench' ||
         (!next.paletteOpen && !next.sessionMenu))) {
       next = { ...next, chatWindowOrigin: null };
+    }
+    if (next.sessionExport && (changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
+        previous.board.activeSession?.updated_at !== next.board.activeSession?.updated_at ||
+        previous.board.activeSession?.title !== next.board.activeSession?.title ||
+        previous.board.turns !== next.board.turns || next.paletteOpen || next.sessionMenu ||
+        openCodeExportBlocked(next, next.sessionExport.origin))) {
+      next = { ...next, sessionExport: undefined };
     }
     // A search jump can adopt a tab after opening Find. Retire the
     // previous preview immediately, preserving the verified chat's query.
@@ -3325,6 +3357,10 @@ export function App() {
     if (next.paletteShells && (!next.paletteOpen || changedOwner ||
         previous.preferences.activeTabId !== next.preferences.activeTabId)) {
       next = { ...next, paletteShells: undefined };
+    }
+    if (next.paletteQueue && (!next.paletteOpen || changedOwner ||
+        previous.preferences.activeTabId !== next.preferences.activeTabId)) {
+      next = { ...next, paletteQueue: undefined };
     }
     if (next.paletteTurns && (!next.paletteOpen || changedOwner ||
         previous.composerRevision !== next.composerRevision ||
@@ -3822,6 +3858,10 @@ export function App() {
   const queueTransferEpoch = useRef(0);
   const queueClient = useRef({ mounted: true, revision: 0 });
   const [queueRevision, setQueueRevision] = useState(0);
+  const queueSelection = useRef<SelectQueued>(null);
+  const [queuePicker, setQueuePicker] = useState<{
+    source: QueueSource; anchor: HTMLElement | null; current: () => boolean;
+  }>();
   useEffect(() => {
     const client = queueClient.current;
     client.mounted = true;
@@ -3873,6 +3913,7 @@ export function App() {
   }
   const [queueSteers, setQueueSteers] = useState<ReadonlyMap<string, QueueSteer>>(() => new Map());
   const queueSteersRef = useRef(queueSteers);
+  const reviewFirstQueued = useRef<ReviewFirstQueued | null>(null);
   useLayoutEffect(() => () => { queueSteersRef.current = new Map(); }, []);
   // Set by an eligible `turn_finished`; consumed only once the follow-up
   // resync has settled the workspace (busy false, active session confirmed).
@@ -4014,6 +4055,8 @@ export function App() {
   /** All displayed sends, including queued commands, use this same ownership check. */
   async function sendDisplayed(board: WorkbenchState, args: Parameters<typeof sendPrompt>, retained?: RejectedDraft) {
     const submit = () => {
+      const now = ref.current.board;
+      if (now.agent !== board.agent || !agentAvailable(now.agent, now.agents)) throw new Error(UNAVAILABLE_AGENT);
       const pending = sendPrompt(...args);
       if (!retained) return pending;
       return pending.then(result => {
@@ -4406,13 +4449,13 @@ export function App() {
    * T56/T70: live views of background **running** sessions captured when the
    * user switches away from them, keyed by session id. Live events for each
    * background session keep updating its own cache while another session is
-   * displayed; returning merges it with the persisted transcript (no duplicate
-   * messages) so in-flight streaming and the final stop notice are not lost.
-   * Multiple concurrent sessions can each keep a cache at once.
+   * displayed. Returning while it runs merges that cache with persisted
+   * history. A finish retires the board and keeps only bounded status data.
    */
   const hiddenRunningRef = useRef<
     Map<string, { sessionId: string; workspacePath: string; board: WorkbenchState; handoffOnly?: boolean }>
   >(new Map());
+  const [settledSessions] = useState(() => new SettledSessions());
   /** T56: bounded retry when a background-finish resync races the turn task. */
   const backgroundResyncTimerRef = useRef<number | null>(null);
   const displayedResyncTimerRef = useRef<number | null>(null);
@@ -4472,14 +4515,14 @@ export function App() {
   function pushToast(
     kind: ToastKind,
     text: string,
-    options: { action?: ToastAction; duration?: number | null; modelSwitch?: boolean } = {},
+    options: { action?: ToastAction; duration?: number | null; modelSwitch?: boolean; agentSwitch?: boolean } = {},
   ): number {
     const id = (toastSeqRef.current += 1);
     update((s) => ({
       ...s,
       toasts: [
         ...s.toasts,
-        { id, kind, text, action: options.action, modelSwitch: options.modelSwitch },
+        { id, kind, text, action: options.action, modelSwitch: options.modelSwitch, agentSwitch: options.agentSwitch },
       ],
     }));
     const duration = options.duration === undefined ? 4800 : options.duration;
@@ -4895,6 +4938,12 @@ export function App() {
           workerParentId(ref.current.board, sessionId) !== null ||
           (cached && workerParentId(cached.board, sessionId) !== null)
         ) return;
+        if ([cached?.board, ref.current.board].some(board => board?.activeSessionId === sessionId &&
+            !agentAvailable(board.agent, board.agents))) {
+          heldQueuesRef.current.add(bucket);
+          pushToast('warning', 'A background queue is paused. Open its chat and choose an available agent.');
+          return;
+        }
         // A retry belongs only to the original head. Editing, moving or
         // removing it must never submit its replacement behind the user.
         if (allSessionPrompts(queuesRef.current, sessionId)[0] !== (sending?.pending ?? item)) return;
@@ -5030,6 +5079,10 @@ export function App() {
     if (options.auto ? queuePaused(expectedKey) || queueEdits.defer(queued) : queueEdits.editing(queued)) return;
     const current = queued.find((entry) => entry.id === item.id);
     if (current !== item) return;
+    if (!canSendWithAgent(cur)) {
+      heldQueuesRef.current.add(expectedKey);
+      return;
+    }
     if (holdQueuedLocalAction(current.text, targetSessionId)) return;
     const target = displayedQueueTarget(cur.board);
     if (!target || (current.delivery && !options.reviewed) || !sameQueueTarget(options.reviewed ?? current.target, target)) {
@@ -5212,9 +5265,22 @@ export function App() {
     return false;
   }
 
+  function warnUnavailableAgent() {
+    if (!ref.current.toasts.some(toast => toast.agentSwitch)) {
+      pushToast('warning', UNAVAILABLE_AGENT, { agentSwitch: true });
+    }
+  }
+
+  function canSendWithAgent(s: AppState) {
+    if (agentAvailable(s.board.agent, s.board.agents)) return true;
+    warnUnavailableAgent();
+    return false;
+  }
+
   function validSubmission(start: AppState) {
     const now = ref.current;
     return sameSubmission(start, now) && start.sourceChecks === now.sourceChecks &&
+      start.board.agent === now.board.agent && agentAvailable(now.board.agent, now.board.agents) &&
       now.view === 'workbench' && !now.shellMode &&
       !navigationLocked(now) && workerParentId(now.board) === null &&
       !now.secretRequests.pending.length && !now.questions.pending.length;
@@ -5234,6 +5300,7 @@ export function App() {
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
     if (consumeSetupCommand(cur)) return;
+    if (!canSendWithAgent(cur)) return;
     const first = intent === 'first';
     if (first && (!cur.board.busy || cur.board.cancelling)) return;
     // T34: the queue is text-only. Never enqueue (or silently drop) a prompt
@@ -5390,6 +5457,7 @@ export function App() {
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
     if (consumeSetupCommand(cur)) return;
+    if (!canSendWithAgent(cur)) return;
     if (cur.phase !== 'ready' || cur.resyncing || cur.pendingSessionId !== null) return;
     if (cur.pendingAttachments.length > 0) {
       const errors = cur.pendingAttachments.every(isPendingImage) ? IMAGE_ERRORS : ATTACHMENT_ERRORS;
@@ -5758,7 +5826,8 @@ export function App() {
     const cur = ref.current;
     const { target, item, items } = entry;
     const id = target.turn.session_id;
-    return cur.composerOwner === entry.owner && cur.preferences.activeTabId === entry.tab &&
+    return agentAvailable(cur.board.agent, cur.board.agents) &&
+      cur.composerOwner === entry.owner && cur.preferences.activeTabId === entry.tab &&
       !!cur.board.activeSession && sessionTitle(cur.board.activeSession) === entry.title &&
       activeSteer(cur.board) === target && workbenchInputAvailable(cur) && !cur.shellMode &&
       !getContextMenuRequest() && !cur.sendingTurnId && !cur.attachmentRead &&
@@ -5770,13 +5839,15 @@ export function App() {
 
   function reviewQueueSteer(entry: QueueSteer) {
     const id = entry.target.turn.session_id;
-    if (queueSteersRef.current.has(id) || !queueSteerCurrent(entry)) return;
+    if (!canSendWithAgent(ref.current)) return false;
+    if (queueSteersRef.current.has(id) || !queueSteerCurrent(entry)) return false;
     pauseSteerQueue(id);
     if (!matchesSavedQueues(withoutPending(queuesRef.current))) {
       pushToast('warning', 'The saved queue could not be verified. This queue is paused.');
-      return;
+      return false;
     }
     setQueueSteer(id, entry);
+    return true;
   }
 
   function finishQueueSteer(entry: QueueSteer, result: 'cancel' | 'stale' | 'absent' | 'unknown' | 'delivered') {
@@ -5884,6 +5955,7 @@ export function App() {
     const sessionId = cur.board.activeSessionId;
     const first = allSessionPrompts(queuesRef.current, sessionId)[0];
     if (!first || (first.delivery ? reviewed !== first : !!reviewed)) return;
+    if (!canSendWithAgent(cur)) return;
     const target = displayedQueueTarget(cur.board);
     const confirmed = reviewed && sameQueueTarget(reviewed.delivery?.destination, target);
     heldQueuesRef.current.delete(queueStorageKey(sessionId));
@@ -8703,6 +8775,7 @@ export function App() {
       active !== null &&
       runningSessionIdsOf(cur.board).includes(active)
     ) {
+      settledSessions.forget(active);
       hiddenRunningRef.current.set(active, {
         sessionId: active,
         workspacePath: cur.board.workspacePath,
@@ -8714,9 +8787,9 @@ export function App() {
   /**
    * Merge the cached live view of a running session into a freshly hydrated
    * board for that session. Applies only when the cache belongs to the opened
-   * session and either that session owns the running turn or the workspace is
-   * idle (a background finish); opening a third session while another turn
-   * runs leaves the cache for the actual running session untouched.
+   * session and that session owns the running turn. Idle sessions recover
+   * only their status. Opening a third session while another turn runs
+   * leaves the active run's cache untouched.
    */
   function mergeHiddenRunningView(
     board: WorkbenchState,
@@ -8727,9 +8800,11 @@ export function App() {
   ): WorkbenchState {
     if (sessionId === null) return board;
     const hidden = hiddenRunningRef.current.get(sessionId);
-    if (hidden === undefined) return board;
+    if (hidden === undefined) return settledSessions.restore(board);
+    settledSessions.forget(sessionId);
     if (hidden.workspacePath !== board.workspacePath ||
         (hidden.board.activeSession && (hidden.board.activeSession.id !== sessionId ||
+          hidden.board.activeSession.parent_id !== board.activeSession?.parent_id ||
           hidden.board.activeSession.created_at !== board.activeSession?.created_at))) {
       // Never merge a cached step into a moved or replaced chat.
       hiddenRunningRef.current.delete(sessionId);
@@ -9308,6 +9383,7 @@ export function App() {
       handoffRevision.current += 1;
       const background = hiddenHandoffBoard(board, event, now);
       if (background) {
+        settledSessions.forget(event.session_id);
         hiddenRunningRef.current.set(event.session_id, {
           sessionId: event.session_id, workspacePath: event.workspace_path,
           board: background, handoffOnly: true,
@@ -9513,6 +9589,12 @@ export function App() {
       ? tabFailure(cur, event.session_id, permissionScope(cur.board, event.session_id)) : undefined;
 
     let nextBoard = projectContextEvent(ref.current.board, event);
+    // Rebuilding the mention directory would retire even an unchanged
+    // label's open menu. Only refresh a known chat for an accepted title.
+    // A title-less move and an update from another project still need a lookup.
+    if (event.type === 'session_updated' && event.title != null && nextBoard === ref.current.board &&
+        (nextBoard.activeSessionId === event.session_id ||
+          nextBoard.sessions.some(row => row.id === event.session_id))) return;
 
     // Do not replay pre-receipt notices into a recording that may have been
     // started later. Only the foreground reducer can accept a live retry.
@@ -9612,6 +9694,7 @@ export function App() {
         // hidden view to reconcile when the user returns to it. Other
         // background sessions keep their caches.
         hiddenRunningRef.current.delete(event.session_id);
+        settledSessions.forget(event.session_id);
       }
       // T43/T70: a finished turn cannot have a pending question left. Clear
       // only questions belonging to THIS turn's session tree (board + hidden
@@ -9723,6 +9806,7 @@ export function App() {
       // T70: a background session's queued follow-up auto-drains without
       // switching the display (send_prompt_to_session), concurrently with any
       // other running turns. Cancelled turns hold the queue for manual resume.
+      const finishing = hiddenRunningRef.current.get(event.session_id);
       if (hiddenFinish && ownedRun && event.reason !== 'cancelled') {
         void drainHiddenQueue(event.session_id);
       }
@@ -9769,14 +9853,18 @@ export function App() {
         if (notice.unread) markUnreadFor(event.session_id, failure);
         pushToast(notice.kind, notice.text);
       }
+      // Initial queue reservation, owner checks and notification handling
+      // above still need the live board. A load may already have removed
+      // this id from the running list by the time its finish arrives. Drop
+      // the exact settled view in either order, never a replacement run.
+      if ((hiddenFinish || finishing) && finishing === hiddenRunningRef.current.get(event.session_id) &&
+          !finishing?.board.busy && !finishing?.board.streamingTurnId) {
+        settledSessions.remember(event.session_id, finishing?.handoffOnly ? undefined : finishing?.board);
+        hiddenRunningRef.current.delete(event.session_id);
+      }
       // The bridge drops events on broadcast lag; bootstrap rebuilds the final
       // transcript, sessions and telemetry and clears optimistic streaming.
       if (hiddenFinish) {
-        // A partial cache has no display state to restore. Once finished,
-        // reopening the receiver should load the authoritative transcript.
-        if (hiddenRunningRef.current.get(event.session_id)?.handoffOnly) {
-          hiddenRunningRef.current.delete(event.session_id);
-        }
         void resyncAfterBackgroundFinish(event.session_id);
       } else {
         // The first snapshot can race release of the native run, including
@@ -10070,6 +10158,7 @@ export function App() {
     if (!speed) clearFast();
     if (consumeDirectoryCommand(cur)) return;
     if (consumeSetupCommand(cur)) return;
+    if (!canSendWithAgent(cur)) return;
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||
@@ -10588,7 +10677,9 @@ export function App() {
       update((s) => ({ ...s, board, selection: null, draftEffort }));
       if (board === current.board || request.kind === 'restore') return;
       if (request.kind === 'agent') {
-        pushToast('success', `Agent: ${agentDisplayName(board.agent)}.`);
+        if (agentAvailable(board.agent, board.agents)) {
+          pushToast('success', `Agent: ${agentDisplayName(board.agent, board.agents)}.`, { agentSwitch: true });
+        } else warnUnavailableAgent();
       } else {
         const preset = request.preset;
         // Only a confirmed manual change counts. Agent routing, draft
@@ -10617,6 +10708,8 @@ export function App() {
           { modelSwitch: true });
       } else if (request.kind === 'restore') {
         pushToast('warning', 'The saved draft settings are unavailable. Check the model and agent before sending.');
+      } else if (!agentAvailable(ref.current.board.agent, ref.current.board.agents)) {
+        warnUnavailableAgent();
       } else {
         const item = request.kind === 'agent' ? 'agent' : 'model';
         pushToast('error', `Could not switch ${item}: ${describeError(reason)}`, { modelSwitch: !!search });
@@ -10688,7 +10781,12 @@ export function App() {
   function cycleAgent(reverse = false) {
     const cur = ref.current;
     if (cur.phase !== 'ready') return;
-    if (cur.board.agents.length === 0) return;
+    if (!agentAvailable(cur.board.agent, cur.board.agents)) {
+      warnUnavailableAgent();
+      return;
+    }
+    const agents = offeredAgents(cur.board.agents);
+    if (agents.length === 0) return;
     if (selectionBusy(cur.board) || cur.board.cancelling) {
       pushToast('error', 'Finish the running turn before switching agents.');
       return;
@@ -10698,7 +10796,7 @@ export function App() {
       return;
     }
     if (pickerBlocked(cur)) return;
-    const next = nextAgentId(cur.board.agent, cur.board.agents, reverse);
+    const next = nextAgentId(cur.board.agent, agents, reverse);
     if (next === null || next === cur.board.agent) return;
     handleSetAgent(next);
   }
@@ -11018,6 +11116,7 @@ export function App() {
       // T31: opening a session marks it read.
       clearSessionUnread(sessionId);
       clearSessionUnread(detail.session.id);
+      reconcileWorkbenchTab(sessionId);
     } catch (reason) {
       if (releaseStaleLink()) return;
       const message = describeError(reason);
@@ -11153,6 +11252,10 @@ export function App() {
     }
     if (action === 'chat-window') {
       void launchChatWindow('menu');
+      return;
+    }
+    if (action === 'save-opencode') {
+      reviewOpenCodeExport('menu');
       return;
     }
     const sessionId = menu.sessionId;
@@ -13746,6 +13849,7 @@ export function App() {
       // T31: opening a cross-workspace session marks it read too.
       clearSessionUnread(sessionId);
       clearSessionUnread(snapshot.session?.id);
+      reconcileWorkbenchTab(sessionId);
       void refreshProjects(true);
       void refreshComposerMenu(true);
       void refreshHomeOverview(true);
@@ -13983,9 +14087,13 @@ export function App() {
     const undo = latestUndoMessage(cur.board);
     const undoAnchor = undo && rewindTarget(cur, undo);
     const keepFiles = !!undoAnchor && !!keepTurnRequest(cur, { ...undoAnchor, mode: 'undo' });
+    const queued = allSessionPrompts(queuesRef.current, cur.board.activeSessionId);
     update((s) => ({
       ...s,
       paletteOpen: true,
+      paletteQueue: queued.length && cur.board.activeSessionId && cur.view === 'workbench' ? {
+        items: queued, revision: queueClient.current.revision, turn: activeSteer(cur.board),
+      } : undefined,
       paletteTurns: { undo, redo: cur.turnRedo?.preview.ticket, keepFiles },
       paletteReload: !reloadBlocked(cur),
       paletteCompaction: transcriptAvailable
@@ -14522,7 +14630,31 @@ export function App() {
       tabAutoOptions(cur),
     );
     if (next.tabs !== prefs.openTabs || next.activeTabId !== prefs.activeTabId) {
-      updatePreferences({ openTabs: next.tabs, activeTabId: next.activeTabId });
+      return updatePreferences({ openTabs: next.tabs, activeTabId: next.activeTabId });
+    }
+    return true;
+  }
+
+  // Reconcile a confirmed load in its existing React batch. Waiting for
+  // the effect paints the new transcript under the old tab first and then
+  // redraws every card to replace its tab-scoped callbacks. Keyboard handoffs
+  // and explicit history restores still manage their own intermediate views.
+  function reconcileWorkbenchTab(loaded?: string) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || cur.view !== 'workbench' || cur.navigating) return;
+    const id = cur.board.activeSessionId;
+    if (loaded !== undefined && (id !== loaded || cur.board.activeSession?.id !== loaded ||
+        cur.pendingSessionId !== null || keyboardTab.current)) return;
+    if (cur.pendingSessionId && keyboardTab.current?.load.target.sessionId === cur.pendingSessionId) return;
+    if (reopeningTabRef.current?.sessionId === id) return;
+    if (id === null) {
+      if (cur.preferences.activeTabId !== null) updatePreferences({ activeTabId: null });
+      return;
+    }
+    // A competing window changed the tabs during load. Don't repeat the
+    // failed write and warning in the fallback effect for this same switch.
+    if (!ensureTabForSession(id) && loaded !== undefined) {
+      tabSyncConflict.current = { sessionId: id, owner: cur.composerOwner };
     }
   }
 
@@ -17046,6 +17178,17 @@ export function App() {
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     switch (id) {
+      case 'search-queue': {
+        const target = cur.paletteQueue;
+        if (!cur.paletteOpen || !target || target !== state.paletteQueue || cur.paletteMode !== state.paletteMode ||
+            target.items !== activeQueue || target.revision !== queueClient.current.revision ||
+            target.turn !== activeSteer(cur.board) || !queueActions?.search ||
+            !primaryComposerAvailable({ ...cur, paletteOpen: false })) return;
+        const anchor = paletteReturnFocusRef.current;
+        flushSync(() => closePalette(false));
+        queueActions.search.open(anchor);
+        return;
+      }
       case 'reload-workspace':
         void reloadFromCommands(cur);
         return;
@@ -17183,6 +17326,7 @@ export function App() {
         return;
       }
       case 'chat-window': return void launchChatWindow('palette');
+      case 'save-session-opencode': return reviewOpenCodeExport('palette');
       case 'reopen-window': return void recoverChatWindow();
       case 'open-project': return switchPalette('quick');
       case 'search-commands': return switchPalette('commands');
@@ -17468,6 +17612,7 @@ export function App() {
   }
 
   function titleGenerationBlocked(cur: AppState): string | undefined {
+    if (!agentAvailable(cur.board.agent, cur.board.agents)) return UNAVAILABLE_AGENT;
     if (!cur.board.activeSession || workerParentId(cur.board) !== null) return 'Open a primary chat';
     if (selectionTransition(cur) || navigationLocked(cur) || cur.renameBusy ||
         selectionDisabledReason(cur.board) || cur.board.busy) return 'Wait for the chat to become idle';
@@ -17539,8 +17684,15 @@ export function App() {
       const current = ref.current;
       if (current.renameTarget !== target) return;
       const renamed = snapshot.session;
+      const active = current.board.activeSession;
+      const listed = current.board.sessions.filter(row => row.id === target.session_id);
       if (snapshot.workspace_path !== target.workspace || renamed?.id !== target.session_id ||
-          renamed.parent_id !== null || renamed.title !== title) {
+          renamed.parent_id !== null || renamed.title !== title || active?.id !== target.session_id ||
+          active.parent_id !== null || listed.length > 1 ||
+          renamed.created_at !== cur.board.activeSession?.created_at || renamed.created_at !== active.created_at ||
+          !Number.isSafeInteger(renamed.updated_at) || renamed.updated_at < 0 || renamed.updated_at < active.updated_at ||
+          listed.some(row => row.parent_id !== null || row.created_at !== renamed.created_at ||
+            row.updated_at > renamed.updated_at)) {
         throw new Error('The chat changed. Reopen it to check the title.');
       }
       if (inline && sameSubmission(inline, current)) handleDraftChange('');
@@ -17548,7 +17700,7 @@ export function App() {
         ...s,
         board: applyAgentEvent(s.board, {
           type: 'session_updated', session_id: target.session_id, title,
-          updated_at: Math.max(renamed.updated_at, s.board.activeSession?.updated_at ?? 0),
+          updated_at: renamed.updated_at,
         }),
         renameOpen: false, renameTarget: null, renameSuggest: false,
         renameBusy: false, renameError: null, focusSignal: s.focusSignal + 1,
@@ -17683,6 +17835,67 @@ export function App() {
       pushToast('error', format === 'json' ? 'Could not save the session JSON.' :
         `Could not save the ${label}. ${describeError(reason)}`);
     }
+  }
+
+  function openCodeExportBlocked(cur: AppState, origin = cur.chatWindowOrigin) {
+    if (!isTauri() || !origin || !openCodeExportTarget(cur, origin)) return 'Open a visible primary chat';
+    if (cur.board.busy || runningSessionIdsOf(cur.board).includes(origin.sessionId)) {
+      return 'Wait for the turn to finish';
+    }
+    const base = { ...cur, sessionExport: undefined, paletteOpen: false, sessionMenu: null };
+    if (!primaryComposerAvailable(base) || windowActionBlocked(base)) return 'Another action is in progress';
+  }
+
+  function reviewOpenCodeExport(from: 'palette' | 'menu') {
+    const cur = ref.current;
+    const origin = cur.chatWindowOrigin;
+    if (!origin || origin !== state.chatWindowOrigin || cur.sessionExport || openCodeExportBlocked(cur, origin) ||
+        pendingExports.current.has(origin.sessionId) || getContextMenuRequest() || streamDocumentHidden()) return;
+    const menu = cur.sessionMenu;
+    if (from === 'menu') {
+      if (!menu || menu !== state.sessionMenu || menu.sessionId !== origin.sessionId ||
+          menu.workspacePath !== origin.workspacePath || !currentMenuRow(cur, menu)) return;
+    } else if (!cur.paletteOpen || cur.paletteMode !== state.paletteMode) return;
+    const anchor = from === 'menu' ? menu!.anchor : paletteReturnFocusRef.current;
+    if (from === 'menu') closeSessionMenu(false, menu);
+    else closePalette(false);
+    update(s => ({ ...s, sessionExport: {
+      origin, anchor, recorded: hasVisibleRecording(s.board, origin.sessionId), status: 'review',
+    } }));
+  }
+
+  function finishOpenCodeExport(review: AppState['sessionExport']) {
+    const cur = ref.current;
+    if (!review || cur.sessionExport !== review) return;
+    update(s => ({ ...s, sessionExport: undefined }));
+    restoreShellFocus(review.anchor, () => cur.composerOwner === ref.current.composerOwner &&
+      cur.preferences.activeTabId === ref.current.preferences.activeTabId &&
+      !ref.current.sessionExport && !openCodeExportBlocked(ref.current, review.origin));
+  }
+
+  async function confirmOpenCodeExport(review: AppState['sessionExport'], sanitize: boolean) {
+    const cur = ref.current;
+    if (!review || review !== cur.sessionExport || review.status === 'saving' ||
+        openCodeExportBlocked(cur, review.origin) || getContextMenuRequest() || streamDocumentHidden()) return;
+    const target = openCodeExportTarget(cur, review.origin);
+    if (!target || (!sanitize && (review.recorded || hasVisibleRecording(cur.board, target.sessionId)))) return;
+    const saving = { ...review, status: 'saving' } as const;
+    const mount = replyMount.current;
+    await withSessionExport(pendingExports.current, target.sessionId, async () => {
+      update(s => ({ ...s, sessionExport: saving }));
+      const current = () => replyMount.current === mount && ref.current.sessionExport === saving &&
+        !openCodeExportBlocked(ref.current, saving.origin);
+      if (!current()) return;
+      try {
+        const saved = await saveOpenCodeSession(target, sanitize);
+        if (!current()) return;
+        if (saved !== null && (typeof saved !== 'string' || !saved.trim())) throw new Error('Invalid save response');
+        finishOpenCodeExport(saving);
+        if (saved) pushToast('success', sanitize ? 'Redacted OpenCode JSON saved.' : 'OpenCode JSON saved.');
+      } catch {
+        if (current()) update(s => ({ ...s, sessionExport: { ...saving, status: 'failed' } }));
+      }
+    });
   }
 
   function openWorkspaceDialog() {
@@ -18166,6 +18379,7 @@ export function App() {
     ) {
       return;
     }
+    if (!canSendWithAgent(cur)) return;
     update((s) => ({ ...s, compacting: true }));
     try {
       const compacted = await compactNow();
@@ -18386,20 +18600,28 @@ export function App() {
     actionsRef.current.reviewRequestDraft(request), []);
   const handleKeepFiles = useCallback((request: TurnRequest) =>
     actionsRef.current.keepFilesAction(request), []);
-  // A stale menu cannot reuse an anchor in a different chat or tab.
+  // The tab strip can highlight a destination before its history arrives.
+  // Keep callbacks on the outgoing transcript's unique tab until then.
+  // With duplicate views we must not guess which tab owned the action.
   const historyOwner = state.composerOwner;
-  const historyTab = state.preferences.activeTabId;
+  const outgoing = state.pendingSessionId && state.preferences.openTabs.some(tab =>
+    tab.id === state.preferences.activeTabId && tab.sessionId === state.pendingSessionId)
+    ? state.preferences.openTabs.filter(tab => tab.sessionId === state.board.activeSessionId) : null;
+  const historyTab = outgoing?.length === 1 ? outgoing[0].id : state.preferences.activeTabId;
+  const historySession = state.board.activeSessionId;
   const historyCreatedAt = state.board.activeSession?.created_at;
+  const historyCurrent = useCallback(() => {
+    const cur = ref.current;
+    return cur.pendingSessionId === null && cur.composerOwner === historyOwner &&
+      cur.preferences.activeTabId === historyTab && cur.board.activeSessionId === historySession &&
+      cur.board.activeSession?.created_at === historyCreatedAt;
+  }, [historyOwner, historyTab, historySession, historyCreatedAt]);
   const handleForkHere = useCallback((messageId: string) => {
-    const cur = ref.current;
-    if (cur.composerOwner === historyOwner && cur.preferences.activeTabId === historyTab &&
-        cur.board.activeSession?.created_at === historyCreatedAt) actionsRef.current.handleForkFromMessage(messageId);
-  }, [historyOwner, historyTab, historyCreatedAt]);
+    if (historyCurrent()) actionsRef.current.handleForkFromMessage(messageId);
+  }, [historyCurrent]);
   const handleRewindHere = useCallback((messageId: string, mode?: 'undo') => {
-    const cur = ref.current;
-    if (cur.composerOwner === historyOwner && cur.preferences.activeTabId === historyTab &&
-        cur.board.activeSession?.created_at === historyCreatedAt) actionsRef.current.handleRewindToMessage(messageId, mode);
-  }, [historyOwner, historyTab, historyCreatedAt]);
+    if (historyCurrent()) actionsRef.current.handleRewindToMessage(messageId, mode);
+  }, [historyCurrent]);
   const handleUndoHere = useCallback((messageId: string) => handleRewindHere(messageId, 'undo'), [handleRewindHere]);
   function workingPlanBlocked(s: AppState): string | undefined {
     if (s.view !== 'workbench' || !s.board.workspacePath ||
@@ -19137,9 +19359,9 @@ export function App() {
       pushToast('info', 'Switch to a primary chat before choosing an agent.');
       return;
     }
-    const agents = cur.board.agents.filter((item) => item.mode === 'primary' || item.mode === 'all');
-    if (cur.board.agent !== 'build' && !agents.some((item) => item.name === cur.board.agent)) {
-      pushToast('info', 'The selected agent is unavailable. Refresh the workspace first.');
+    const agents = offeredAgents(cur.board.agents);
+    if (!name && !agentAvailable(cur.board.agent, agents)) {
+      warnUnavailableAgent();
       return;
     }
     const next = name || nextAgentId(cur.board.agent, agents);
@@ -21425,38 +21647,14 @@ export function App() {
       state.board.activeSessionId, state.board.sessions, state.board.workspacePath, state.overview, state.pendingDelete,
       state.sessionUi, state.emptySessionIds, state.closedMetadataReady, state.preferences.snoozedTabs]);
 
-  // T22: keep persisted tabs/active tab in step with the live backend session.
-  // Explicit tab actions set activeTabId first; this effect adds/reuses tabs
-  // for every other route (sidebar, Home, Search, new session, fork, delete).
+  // T22: also sync indirect transitions (startup, first send, fork, delete,
+  // returning to a loaded chat after its last tab was closed from Home).
   useEffect(() => {
+    const conflict = tabSyncConflict.current;
+    tabSyncConflict.current = null;
+    if (conflict && conflict.owner === state.composerOwner && conflict.sessionId === state.board.activeSessionId) return;
     if (state.phase !== 'ready' || state.setupReconfigure) return;
-    const cur = ref.current;
-    // Home / Search / Settings never invent a tab on their own: closing the
-    // last tab lands on Home with the thread still loaded (`activeSessionId`
-    // unchanged), so only the workbench syncs. Re-entering the workbench via
-    // the same session's Home/Search row then opens a fresh tab because `view`
-    // is part of the effect's dependencies.
-    if (cur.view !== 'workbench') return;
-    const prefs = cur.preferences;
-    const activeSessionId = cur.board.activeSessionId;
-    // A just-settled load can already have a keyboard follow-up in flight.
-    // Don't replace that exact optimistic view with the intermediate chat.
-    if (cur.pendingSessionId && keyboardTab.current?.load.target.sessionId === cur.pendingSessionId) return;
-    // Reopen restores its own record, including the original duplicate tab ID.
-    if (cur.navigating || reopeningTabRef.current?.sessionId === activeSessionId) return;
-    if (activeSessionId === null) {
-      if (prefs.activeTabId !== null) updatePreferences({ activeTabId: null });
-      return;
-    }
-    const next = syncTabsWithSession(
-      prefs.openTabs,
-      prefs.activeTabId,
-      activeSessionId,
-      tabAutoOptions(cur),
-    );
-    if (next.tabs !== prefs.openTabs || next.activeTabId !== prefs.activeTabId) {
-      updatePreferences({ openTabs: next.tabs, activeTabId: next.activeTabId });
-    }
+    reconcileWorkbenchTab();
   }, [
     state.phase,
     state.setupReconfigure,
@@ -22065,7 +22263,27 @@ export function App() {
         (!queueSession || (!hiddenDrainInFlightRef.current.has(queueSession) &&
           pendingDrainRef.current?.sessionId !== queueSession));
     };
+    const open = (item: QueuedPrompt) => !!queueTargetTurn && current() && reviewQueueSteer({
+      item, items: activeQueue, target: queueTargetTurn, title: queueTitle, owner: queueOwner,
+      tab: queueTab, held: queuePaused(queueStorageKey(queueSession)),
+    });
     return {
+      search: destination?.kind === 'chat' && !queueReview && !queueEdit ? {
+        select: queueSelection,
+        open(anchor: HTMLElement | null) {
+          const valid = () => current() && canMove() && queueClient.current.mounted &&
+            queueClient.current.revision === queueRevision && !activeQueue.some(item => item.sending) &&
+            !streamDocumentHidden() && canUseWorkbenchOverlay();
+          if (!valid() || !queueSelection.current ||
+              document.querySelector('[aria-modal="true"],dialog[open],[data-queue-lifted]')) return;
+          if (!matchesSavedQueues(withoutPending(queuesRef.current))) {
+            pushToast('warning', 'The saved queue changed. Reload before searching.');
+            return;
+          }
+          setQueuePicker({ source: { items: activeQueue, owner: destination, turn: queueTargetTurn?.turn },
+            anchor, current: valid });
+        },
+      } : undefined,
       editor: {
         resume: queueEdit && sameQueueTarget(queueEdit.owner, destination) ? queueEdit : undefined,
         start(item: QueuedPrompt) {
@@ -22115,11 +22333,12 @@ export function App() {
           disabled: withdrawalDisabled,
           request: () => void withdrawSteer(queueWithdrawal, queueTargetTurn),
         } : undefined,
-        open(item: QueuedPrompt) {
-          if (current() && queueTargetTurn) reviewQueueSteer({
-            item, items: activeQueue, target: queueTargetTurn, title: queueTitle, owner: queueOwner,
-            tab: queueTab, held: queuePaused(queueStorageKey(queueSession)),
-          });
+        open,
+        fromComposer(field: HTMLTextAreaElement) {
+          const cur = ref.current;
+          return cur.preferences.reviewQueuedOnEnter && !cur.draft && plainEditor(cur) && cur.board.busy &&
+            !streamDocumentHidden() && composeInput.target.current?.field === field &&
+            queueClient.current.revision === queueRevision && canMove() && open(activeQueue[0]);
         },
         confirm() { if (queueReview) void confirmQueueSteer(queueReview); },
         cancel() { if (queueReview && !queueReview.delivery) finishQueueSteer(queueReview, 'cancel'); },
@@ -22147,7 +22366,7 @@ export function App() {
     };
   }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle,
     queueWithdrawal, withdrawalDisabled, queueHeld, queueBusy, queueTurn, queueEdits, queueEdit, queueDestination,
-    queueRevision, draftRevision]);
+    queueRevision, draftRevision, composeInput.target]);
   const runningSessionIds = runningSessionIdsOf(board);
   const hasRunning = runningSessionIds.length > 0;
   // Index only the immutable local list. Running ownership and the mutable
@@ -22276,14 +22495,14 @@ export function App() {
     if (active) {
       flags.push(
         ...newThreadChoiceFlags(input, {
-          agent: `Agent: ${agentDisplayName(board.agent)}`,
+          agent: `Agent: ${agentDisplayName(board.agent, board.agents)}`,
           model: `Model: ${modelDisplayName(baseModel(board))}`,
           access: accessModeLabel(access),
         }),
       );
     } else if (newThreadMeta !== null) {
       if (newThreadMeta.agent !== 'build') {
-        flags.push(`Agent: ${agentDisplayName(newThreadMeta.agent)}`);
+        flags.push(`Agent: ${agentDisplayName(newThreadMeta.agent, board.agents)}`);
       }
       if (
         newThreadMeta.modelId.length > 0 &&
@@ -22308,6 +22527,7 @@ export function App() {
     state.draftEffort,
     board.activeSessionId,
     board.agent,
+    board.agents,
     board.modelId,
     board.draftModelId,
     board.workspacePath,
@@ -22424,7 +22644,7 @@ export function App() {
   const fileNavigation = useMemo<FileNavigation>(() => {
     const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
     const owner = state.composerOwner;
-    const tab = state.preferences.activeTabId;
+    const tab = historyTab;
     const created = board.activeSession?.created_at;
     const root = openFiles.root;
     function openWebLink(url: string, anchor: HTMLElement, available: () => boolean) {
@@ -22580,7 +22800,7 @@ export function App() {
       open(target, anchor, tool) {
         const available = () => {
           const cur = ref.current;
-          return anchor.isConnected && !anchor.closest('[inert]') &&
+          return historyCurrent() && anchor.isConnected && !anchor.closest('[inert]') &&
             sameComposerOrigin(origin, cur.board) && canUseWorkbenchOverlay() &&
             !cur.workspaceBusy && !cur.navigating && !cur.fileViewerOpen && !cur.quickOpenOpen &&
             !cur.questions.pending.length && !cur.secretRequests.pending.length;
@@ -22643,7 +22863,7 @@ export function App() {
       },
     };
   }, [board.activeSessionId, board.activeSession?.id, board.activeSession?.created_at, board.workspacePath,
-    state.composerOwner, state.preferences.activeTabId, openFiles.root, primaryTranscript]);
+    state.composerOwner, historyTab, historyCurrent, openFiles.root, primaryTranscript]);
   // Retire an active clip even if an incoming prompt did not take keyboard
   // focus. The memoized reply may itself skip this render.
   useLayoutEffect(() => { fileNavigation.pictures?.clips?.verify(); });
@@ -22676,6 +22896,17 @@ export function App() {
   }, state.overview, board.activeSessionId, sidebarHiddenIds, state.sessionUi.archived, pendingDeletedIds),
   [board.workspacePath, board.sessions, board.activeSession, state.overview, board.activeSessionId,
     sidebarHiddenIds, state.sessionUi.archived, pendingDeletedIds]);
+  useLayoutEffect(() => {
+    // A real rename can replace the Markdown node underneath an open
+    // context menu. Retire only that menu, without activating a new chip.
+    const menu = getContextMenuRequest();
+    if (menu?.testId !== 'context-menu-session-chip' || menu.anchor?.isConnected) return;
+    const focused = menu.menuId && document.activeElement?.closest('[data-context-menu]')?.id === menu.menuId;
+    hideContextMenu();
+    if (focused && workbenchInputAvailable(ref.current) && canUseWorkbenchOverlay()) {
+      scrollerRef.current?.focus({ preventScroll: true });
+    }
+  }, [sessionLinkIndex]);
   const sessionMentionCurrent = useCallback((row: HomeSession) => {
     const s = ref.current;
     if (!ownsAction() || s.preferences.activeTabId !== state.preferences.activeTabId ||
@@ -22686,13 +22917,16 @@ export function App() {
     return !!saved && !saved.hidden.includes(row.id) && !saved.archived.includes(row.id);
   }, [ownsAction, state.preferences.activeTabId, sessionLinkIndex]);
   const handleOpenSessionLink = useCallback((id: string) => {
-    actionsRef.current.openSessionLink(id, sessionLinkIndex.owner(id), state.composerOwner);
-  }, [sessionLinkIndex, state.composerOwner]);
+    if (historyCurrent()) actionsRef.current.openSessionLink(id, sessionLinkIndex.owner(id), historyOwner);
+  }, [sessionLinkIndex, historyCurrent, historyOwner]);
   const handleSessionChipMenu = useCallback((chip: SessionChipMenu) => {
-    actionsRef.current.openSessionChipMenu(chip, sessionLinkIndex, state.composerOwner, state.preferences.activeTabId);
-  }, [sessionLinkIndex, state.composerOwner, state.preferences.activeTabId]);
+    if (historyCurrent()) actionsRef.current.openSessionChipMenu(chip, sessionLinkIndex, historyOwner, historyTab);
+  }, [sessionLinkIndex, historyCurrent, historyOwner, historyTab]);
   const turns = board.turns;
-  const transcriptDetail = useMemo(() => timelineDetail(state.preferences), [state.preferences]);
+  // The fixed key list is shared with the reader. Updating tab recency or
+  // unrelated preferences must not invalidate every card's display options.
+  const transcriptDetail = useMemo(() => timelineDetail(state.preferences),
+    DETAIL_KEYS.map(key => state.preferences[key]));
   const previewTurn = !board.busy && !workerParent && !state.workspaceBusy &&
     state.settingsOverview?.mcp_app_views !== false && !state.settingsOverview?.mcp_app_views_blocked
     ? turns.at(-1) : undefined;
@@ -22937,7 +23171,8 @@ export function App() {
   useEffect(() => {
     if (!state.diagnostics) diagnosticsFocus.current = null;
   }, [state.diagnostics]);
-  const modalOpen =
+  const otherModalOpen =
+    !!state.sessionExport ||
     !!state.importing ||
     state.openCodeImport !== null ||
     state.snoozeDialog !== null ||
@@ -22966,6 +23201,12 @@ export function App() {
     state.deleteTarget !== null ||
     state.rewindTarget !== null ||
     state.moveTarget !== null;
+  const showQueuePicker = !!queuePicker && !otherModalOpen && queuePicker.source.items === activeQueue &&
+    queuePicker.current();
+  const modalOpen = otherModalOpen || showQueuePicker;
+  useLayoutEffect(() => {
+    if (queuePicker && !showQueuePicker) setQueuePicker(undefined);
+  }, [queuePicker, showQueuePicker]);
   const navigationKeys = useShortcutSequence(currentKeymap, () => {
     const cur = ref.current;
     if (modalOpen || !canUseWorkbenchOverlay() || displayTransitionLocked(cur) ||
@@ -23194,6 +23435,12 @@ export function App() {
   const sectionUndo = paletteScope && sectionOffer(paletteScope, sectionProject, 'undo');
   const sectionRedo = paletteScope && sectionOffer(paletteScope, sectionProject, 'redo');
   const paletteCommandList = state.paletteOpen ? paletteCommands({
+    queue: state.paletteQueue ? {
+      blocked: state.paletteQueue.items !== activeQueue || state.paletteQueue.revision !== queueRevision ||
+        state.paletteQueue.turn !== queueTargetTurn ? 'Reopen commands for the current queue'
+          : !queueActions?.search || !paletteScope || !primaryComposerAvailable(paletteScope)
+            ? 'Finish the current action first' : undefined,
+    } : undefined,
     reloadWorkspace: { blocked: reloadBlocked(state) ??
       (!state.paletteReload || !state.paletteTurns ? 'Reopen commands for this workspace' : undefined) },
     turnHistory: paletteScope && state.paletteTurns ? {
@@ -23230,6 +23477,7 @@ export function App() {
     chatWindow: isTauri() ? {
       blocked: chatWindowBlocked(state), reopenBlocked: windowActionBlocked(state),
     } : undefined,
+    openCodeExport: isTauri() ? { blocked: openCodeExportBlocked(state) } : undefined,
     titleGenerationBlocked: titleGenerationBlocked(state),
     importBlocked: importBlockReason({ ...state, paletteOpen: false }),
     forkBlocked: forkInputBlocked(state),
@@ -23277,7 +23525,8 @@ export function App() {
     sectionHistory: { undo: !!sectionUndo, redo: !!sectionRedo },
     closedSearchShortcut: IS_MAC_PLATFORM ? undefined : 'Ctrl+H',
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
-    canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0,
+    canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0 &&
+      agentAvailable(board.agent, board.agents),
     canAttachFile: !attachFileBlocked(state),
     reference: isTauri() ? { blocked: referenceBlocked(state), shortcut: draftShortcut('attachReference') } : undefined,
     canBackgroundShells: !!state.paletteShells && !shellPending && !!pendingShells(state.paletteShells, visibleShells),
@@ -25056,6 +25305,10 @@ export function App() {
     state.pendingDelete?.hiddenIds.includes(board.activeSessionId ?? '')
     ? [] : steerRecoveries.filter(entry => steerChatDisplayed(board, entry));
   const directReview = directReviews[0];
+  const enterReview = state.preferences.reviewQueuedOnEnter && primaryAvailable && !queueLocked &&
+    !directReview && !queueEntry && !queueEdit && queueTargetTurn &&
+    canSteerQueued(activeQueue[0], queueTargetTurn.turn) && !activeQueue.some(item => item.delivery || item.sending)
+    ? reviewFirstQueued : undefined;
   const restoreSteer = directReview && canRestoreSteer(state, directReview);
   const queueSteerRecovery = useMemo(() => directReview && canQueueWithdrawn(directReview), [directReview]);
   useLayoutEffect(() => {
@@ -25314,6 +25567,7 @@ export function App() {
               <QueuedFollowUps
                 key={queueOwner}
                 items={activeQueue}
+                reviewFirstQueued={enterReview}
                 withSteers={directPending.length > 0 || !!directReview}
                 newThread={board.activeSessionId === null}
                 busy={board.busy}
@@ -25453,6 +25707,7 @@ export function App() {
               backgroundShellPending={shellPending}
               backgroundShellShortcut={shellShortcut}
               followUpBehavior={state.preferences.followUpBehavior}
+              reviewFirstQueued={enterReview}
               queuedCount={activeQueue.length}
               onCancel={onCancelStable}
               showProjectRow={emptyThread}
@@ -26452,10 +26707,22 @@ export function App() {
             !state.preferences.openTabs.some((tab) => tab.sessionId === sessionMenuSession.id)}
           chatWindow={state.chatWindowOrigin?.sessionId === sessionMenuSession.id
             ? { blocked: chatWindowBlocked(state) } : undefined}
+          openCodeExport={state.chatWindowOrigin?.sessionId === sessionMenuSession.id
+            ? { blocked: openCodeExportBlocked(state) } : undefined}
           running={sessionMenuRunning}
           stopping={sessionMenuStopping}
           onClose={(restoreFocus) => closeSessionMenu(restoreFocus, state.sessionMenu)}
           onAction={(action) => handleSessionAction(action, state.sessionMenu)}
+        />
+      )}
+
+      {state.sessionExport && (
+        <SessionExportDialog
+          recorded={state.sessionExport.recorded}
+          saving={state.sessionExport.status === 'saving'}
+          failed={state.sessionExport.status === 'failed'}
+          onCancel={() => finishOpenCodeExport(state.sessionExport)}
+          onSave={sanitize => void confirmOpenCodeExport(state.sessionExport, sanitize)}
         />
       )}
 
@@ -26715,6 +26982,27 @@ export function App() {
           media={state.messageNavSession.media}
           onDismiss={() => closeMessageNav()}
           onPick={closeMessageNav}
+        />
+      )}
+      {showQueuePicker && queuePicker && (
+        <QueuePicker source={queuePicker.source} keymap={currentKeymap}
+          onDismiss={() => {
+            flushSync(() => setQueuePicker(undefined));
+            const anchor = queuePicker.anchor;
+            if (queuePicker.current() && anchor?.isConnected && !anchor.closest('[inert],[hidden]')) {
+              anchor.focus({ preventScroll: true });
+            }
+          }}
+          onPick={(choice, action) => {
+            if (!queuePicker.current() || !currentQueueChoice(queuePicker.source, choice)) return;
+            flushSync(() => setQueuePicker(undefined));
+            if (!queuePicker.current()) return;
+            if (!matchesSavedQueues(withoutPending(queuesRef.current))) {
+              pushToast('warning', 'The saved queue changed. Reload before trying again.');
+              return;
+            }
+            queueSelection.current?.(choice, action);
+          }}
         />
       )}
       {state.paletteOpen && state.phase === 'ready' && !state.setupReconfigure && (

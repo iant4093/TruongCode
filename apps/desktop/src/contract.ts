@@ -758,6 +758,8 @@ export interface MessageDto {
   role: Role;
   parts: MessagePart[];
   created_at: number;
+  /** Local status of an unanswered user prompt, excluded from transfers. */
+  prompt_failure?: 'access_denied' | 'rate_limited' | 'rejected' | 'connection' | 'failed';
   /** Desktop transcript only. An explicit empty list withholds saved diffs. */
   tool_changes?: Array<{ message_id: string; result_id: string; call_id: string; name: string; diff: string }>;
 }
@@ -3716,6 +3718,11 @@ export function saveRecordedSessionJson({ sessionId, workspace, createdAt }: Ses
 /** The host projects text and owns both the destination picker and the write. */
 export function saveSessionMarkdown({ sessionId, workspace, createdAt }: SessionExportTarget): Promise<string | null> {
   return invoke<string | null>('save_session_markdown', { sessionId, workspace, createdAt });
+}
+
+/** Project the saved conversation in native code. Only a selected path or cancellation comes back. */
+export function saveOpenCodeSession({ sessionId, workspace, createdAt }: SessionExportTarget, sanitize: boolean) {
+  return invoke<string | null>('save_opencode_session', { sessionId, workspace, createdAt, sanitize });
 }
 
 /** Non-restorable structural diagnostics. Never request the full export for this action. */

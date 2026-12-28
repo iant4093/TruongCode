@@ -57,6 +57,7 @@ export type PaletteCommandId =
   | 'previous-unseen'
   | 'next-unseen'
   | 'jump-message'
+  | 'search-queue'
   | 'previous-message'
   | 'next-message'
   | 'first-user-message'
@@ -71,6 +72,7 @@ export type PaletteCommandId =
   | 'export-session'
   | 'save-session-export'
   | 'save-session-markdown'
+  | 'save-session-opencode'
   | 'import-session'
   | 'import-opencode'
   | 'import-opencode-files'
@@ -178,6 +180,7 @@ export interface PaletteCommandInput {
   reloadWorkspace?: { blocked?: string };
   settingsWindow?: { blocked: boolean };
   chatWindow?: { blocked?: string; reopenBlocked?: string };
+  openCodeExport?: { blocked?: string };
   textRenderingBlocked?: string;
   artifactsBlocked?: string;
   diagnosticsBlocked?: string;
@@ -214,6 +217,7 @@ export interface PaletteCommandInput {
   contextUsage?: { blocked?: string };
   compaction?: { open?: boolean; blocked?: string };
   pinnedTools?: { blocked?: string };
+  queue?: { blocked?: string };
   workspaceStats?: { blocked?: string };
   sessionJobs?: { blocked?: string };
   cancelling?: boolean;
@@ -250,7 +254,9 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   const previousPrompt = relative ?? (input.promptNavigation?.previous === false ? 'No earlier user message' : undefined);
   const nextPrompt = relative ?? (input.promptNavigation?.next === false ? 'Already at the latest message' : undefined);
   const primaryOnly = noSession ?? (input.worker ? 'Open a primary chat' : undefined);
+  const queueBlocked = primaryOnly ?? input.queue?.blocked;
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
+  const openCodeExportBlocked = primaryOnly ?? busyReason ?? input.openCodeExport?.blocked;
   const reloadBlocked = input.reloadWorkspace?.blocked ?? busyReason ??
     (input.worker ? 'Open a primary chat' : input.settingsLocked ? 'Another action is in progress' : undefined);
   const undoTurnBlocked = primaryOnly ?? busyReason ?? input.turnHistory?.undoBlocked;
@@ -339,6 +345,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       disabled: !canUnseen,
       disabledReason: canUnseen ? undefined : 'No unseen sessions',
     },
+    ...(input.queue ? [{
+      id: 'search-queue' as const,
+      label: 'Search queued prompts',
+      description: 'Find a follow-up to review or edit in this chat',
+      keywords: ['queue', 'follow-up', 'queued', 'steer', 'prompt'],
+      disabled: !!queueBlocked,
+      disabledReason: queueBlocked,
+    }] : []),
     {
       id: 'jump-message',
       label: 'Jump to message…',
@@ -460,6 +474,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       disabled: !hasSession,
       disabledReason: noSession,
     },
+    ...(input.openCodeExport ? [{
+      id: 'save-session-opencode' as const,
+      label: 'Save OpenCode JSON…',
+      description: 'Choose saved chat text or redacted placeholders',
+      keywords: ['export', 'conversation', 'text only', 'redacted', 'opencode', 'file'],
+      disabled: !!openCodeExportBlocked,
+      disabledReason: openCodeExportBlocked,
+    }] : []),
     {
       id: 'import-session',
       label: 'Import session JSON…',

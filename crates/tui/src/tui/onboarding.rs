@@ -32,6 +32,7 @@ const AUTH: &str = "Cannot save this key. Check the local auth store and try aga
 pub(crate) struct Launch {
     pub colors: super::theme::colors::LaunchColors,
     pub alternatives: bool,
+    pub review_model: bool,
     pub prompt: bool,
     pub automatic: bool,
 }
@@ -131,11 +132,13 @@ impl Setup {
                 .position(|row| row.stored || row.environment)
                 .unwrap_or(0)
         };
-        let default = if requested.is_none() && loaded.config.default_model.is_none() {
-            default_model::Offer::review(&loaded.paths)
-        } else {
-            None
-        };
+        let default =
+            if !launch.review_model && requested.is_none() && loaded.config.default_model.is_none()
+            {
+                default_model::Offer::review(&loaded.paths)
+            } else {
+                None
+            };
         Ok(Self {
             destination,
             default,
@@ -177,6 +180,7 @@ impl Setup {
             Startup {
                 model,
                 switch_model: choices.len() > 1,
+                review_model: self.launch.review_model,
                 automatic: self.launch.automatic,
                 prompt: self.launch.prompt,
                 default: self
@@ -339,7 +343,10 @@ pub(crate) async fn prepare(
                 let model = setup.finish(loaded, &paths).map_err(message)?;
                 // Keep raw mode and bracketed paste through startup. Never
                 // expose a cooked shell echo between credential and chat UI.
-                terminal.clear()?;
+                // Clearing via Terminal::clear asks the TTY to report its
+                // cursor position. Some PTYs and SSH clients never respond.
+                // Fullscreen resize clears and invalidates both buffers locally.
+                terminal.resize(terminal.size()?.into())?;
                 return Ok(Some(Ready {
                     model,
                     terminal: Some((guard, terminal)),

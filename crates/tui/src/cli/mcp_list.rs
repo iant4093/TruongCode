@@ -7,7 +7,48 @@ use super::{
     stats::layout::{cells, line, wrap},
     yes_no,
 };
+use opencode_integrations::config::{ConfigPaths, McpServerConfig};
+use opencode_integrations::mcp::OAuthTokenStore;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+
+pub(super) const HIDDEN: &str = "[hidden]";
+
+/// Keep raw identities through startup. Check both the exact key used in
+/// JSON and its one-line table form against a single local account snapshot.
+/// Return only reviewed names, never account data or partially verified keys.
+pub(super) fn visible_names(
+    paths: &ConfigPaths,
+    registrations: &BTreeMap<String, McpServerConfig>,
+) -> BTreeSet<String> {
+    if registrations.is_empty() {
+        return BTreeSet::new();
+    }
+    let Some(saved) = OAuthTokenStore::for_paths(paths)
+        .ok()
+        .and_then(|store| store.read_all_servers().ok())
+    else {
+        return BTreeSet::new();
+    };
+    super::mcp_label::with_provider_keys(paths, |provider_key, _| {
+        let private = |value: &str| {
+            provider_key(value) || super::auth::browse::private(value, registrations, &saved)
+        };
+        registrations
+            .keys()
+            .filter(|name| {
+                let shown = display::label(name);
+                let label = shown.trim();
+                !name.contains(['/', '\\'])
+                    && public_label(label) != HIDDEN
+                    && !private(name)
+                    && (name.as_str() == shown || !private(&shown))
+            })
+            .cloned()
+            .collect()
+    })
+    .unwrap_or_default()
+}
 
 fn public_label(name: &str) -> &str {
     if name.chars().count() <= opencode_integrations::mcp::MAX_NAME_CHARS
@@ -18,7 +59,7 @@ fn public_label(name: &str) -> &str {
     {
         name
     } else {
-        "[hidden]"
+        HIDDEN
     }
 }
 

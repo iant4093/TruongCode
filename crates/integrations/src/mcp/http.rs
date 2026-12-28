@@ -18,6 +18,7 @@ use super::protocol::{self, SseDecoder};
 use super::transport::{NotificationHandler, RpcTransport};
 use super::{McpError, McpServerConfig, MCP_PROTOCOL_VERSION};
 
+mod resume;
 mod startup;
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -298,7 +299,7 @@ impl HttpTransport {
         }
         self.remember_session(response.headers());
         let generation = self.session_generation();
-        let result = self.read_response(response, id, "initialize").await?;
+        let result = self.read_response(response, id, "initialize", None).await?;
         self.remember_protocol_version(&result);
         if advertised_notification_stream(&result) {
             self.start_event_stream();
@@ -317,6 +318,15 @@ impl HttpTransport {
         Ok(())
     }
 
+    // A transport failure after posting a call says nothing about whether
+    // the tool changed anything. Never expose partial data or the endpoint.
+    fn lost_tool_reply() -> McpError {
+        McpError::Http(
+            "The tool reply was lost. The tool may already have run. Check its effects before retrying."
+                .into(),
+        )
+    }
+
     /// Read a successful response (JSON, JSON batch, SSE, or JSON body containing SSE events) into
     /// the JSON-RPC result for `expected_id`.
     async fn read_response(
@@ -324,10 +334,13 @@ impl HttpTransport {
         response: reqwest::Response,
         expected_id: u64,
         method: &str,
+        owner: Option<resume::Owner>,
     ) -> Result<Value, McpError> {
         let content_type = Self::response_content_type(&response);
         if content_type.contains("text/event-stream") {
-            return self.read_sse_response(response, expected_id, method).await;
+            return self
+                .read_sse_response(response, expected_id, method, owner)
+                .await;
         }
         let limit = super::limits::response_limit(method);
         let too_large =
@@ -339,6 +352,9 @@ impl HttpTransport {
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| {
+                if method == "tools/call" {
+                    return Self::lost_tool_reply();
+                }
                 McpError::Http(format!(
                     "failed to read `{method}` response body: {}",
                     error.without_url()
@@ -486,7 +502,13 @@ impl HttpTransport {
                     continue;
                 }
             }
-            let response = response.map_err(|error| startup::failure(method, error))?;
+            let response = response.map_err(|error| {
+                if method == "tools/call" && !error.is_connect() && !error.is_builder() {
+                    Self::lost_tool_reply()
+                } else {
+                    startup::failure(method, error)
+                }
+            })?;
             if response.status().is_redirection() {
                 return Err(McpError::Http(format!(
                     "MCP redirect refused (HTTP {}). Configure the final server URL.",
@@ -570,21 +592,31 @@ impl HttpTransport {
     /// Do not use a diagnostic excerpt as evidence that a side effect
     /// never ran. Require a complete, bounded JSON response from the same
     /// POST. An explicit retry veto takes precedence over the body.
-    async fn header_mismatch(mut response: reqwest::Response, id: u64) -> bool {
+    async fn header_mismatch(response: reqwest::Response, id: u64) -> bool {
         let headers = response.headers();
         if headers.get_all(CONTENT_TYPE).iter().count() != 1
             || Self::response_content_type(&response)
                 .split(';')
                 .next()
                 .is_none_or(|mime| mime.trim() != "application/json")
-            || headers.contains_key(reqwest::header::RETRY_AFTER)
+            || Self::retry_veto(headers)
+        {
+            return false;
+        }
+        Self::bounded_rejection(response)
+            .await
+            .is_some_and(|body| protocol::header_mismatch(&body, id))
+    }
+
+    fn retry_veto(headers: &HeaderMap) -> bool {
+        headers.contains_key(reqwest::header::RETRY_AFTER)
             || headers.get_all("x-should-retry").iter().any(|v| {
                 !v.to_str()
                     .is_ok_and(|s| s.trim().eq_ignore_ascii_case("true"))
             })
-        {
-            return false;
-        }
+    }
+
+    async fn bounded_rejection(mut response: reqwest::Response) -> Option<Vec<u8>> {
         const MAX: usize = 16 * 1024;
         let read = async {
             let mut bytes = Vec::new();
@@ -593,14 +625,25 @@ impl HttpTransport {
                     Ok(Some(chunk)) if chunk.len() <= MAX - bytes.len() => {
                         bytes.extend_from_slice(&chunk)
                     }
-                    Ok(None) => return protocol::header_mismatch(&bytes, id),
-                    _ => return false,
+                    Ok(None) => return Some(bytes),
+                    _ => return None,
                 }
             }
         };
         tokio::time::timeout(Duration::from_secs(1), read)
             .await
-            .unwrap_or(false)
+            .ok()
+            .flatten()
+    }
+
+    fn explicit_expiry(content_type: &str, body: &[u8]) -> bool {
+        match content_type.split(';').next().map(str::trim) {
+            Some("application/json") => protocol::expired_session(body),
+            Some("" | "text/plain") => {
+                body.is_empty() || body.trim_ascii().eq_ignore_ascii_case(b"session expired")
+            }
+            _ => false,
+        }
     }
 
     async fn read_error_body(mut response: reqwest::Response) -> String {
@@ -764,6 +807,10 @@ impl HttpTransport {
     ) -> Result<Option<Value>, McpError> {
         let mut outcome = None;
         while let Some(payload) = decoder.next_event() {
+            if payload.is_empty() {
+                // An empty data event can prime a resumable stream.
+                continue;
+            }
             let value: Value = match serde_json::from_str(&payload) {
                 Ok(value) => value,
                 Err(error) => {
@@ -806,7 +853,10 @@ impl HttpTransport {
         response: reqwest::Response,
         expected_id: u64,
         method: &str,
+        owner: Option<resume::Owner>,
     ) -> Result<Value, McpError> {
+        let mut owner = owner.filter(|o| o.accepts(self, &response));
+        let mut primer = Vec::new();
         let mut decoder = SseDecoder::new();
         let mut stream = response.bytes_stream();
         let mut remaining = super::limits::response_limit(method);
@@ -818,11 +868,19 @@ impl HttpTransport {
                             "MCP {method} event stream exceeded response limit"
                         ))
                     })?;
+                    if owner.is_some() {
+                        if chunk.len() <= resume::MAX_PRIMER - primer.len() {
+                            primer.extend_from_slice(&chunk);
+                        } else {
+                            owner = None;
+                        }
+                    }
                     decoder.push(&chunk);
                     if let Some(result) = self.drain_sse_events(&mut decoder, expected_id)? {
                         return Ok(result);
                     }
                 }
+                Some(Err(_)) if method == "tools/call" => return Err(Self::lost_tool_reply()),
                 Some(Err(error)) => {
                     return Err(McpError::Http(format!(
                         "failed to read SSE response for `{method}`: {}",
@@ -834,6 +892,16 @@ impl HttpTransport {
                     decoder.push(b"\n\n");
                     if let Some(result) = self.drain_sse_events(&mut decoder, expected_id)? {
                         return Ok(result);
+                    }
+                    if let Some(owner) = owner {
+                        if let Some(result) =
+                            owner.receive(self, &primer, expected_id, remaining).await
+                        {
+                            return Ok(result);
+                        }
+                    }
+                    if method == "tools/call" {
+                        return Err(Self::lost_tool_reply());
                     }
                     return Err(McpError::Protocol(format!(
                         "SSE stream for `{method}` ended before a JSON-RPC response arrived"
@@ -868,21 +936,57 @@ impl HttpTransport {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let message = protocol::request_message(id, method, params);
         let modern = super::modern::is_modern(&message);
+        let owner = resume::Owner::capture(self, method, modern);
         let mut reinitialized = false;
         loop {
             self.check_session(method, modern, reviewed)?;
+            let generation = self.session_generation();
             let response = self.send_post(&message, method, schema, reviewed).await?;
             self.check_session(method, modern, reviewed)?;
             let status = response.status();
             if status == StatusCode::NOT_FOUND
                 && !modern
-                && !reinitialized
                 && method != "initialize"
                 && self.session_id().is_some()
             {
+                // Legacy servers may map an unknown RPC method to HTTP 404.
+                // Keep the current session and never resend a rejected call,
+                // including after an earlier, genuine expiry.
+                let content_type = Self::response_content_type(&response);
+                let headers = response.headers();
+                let retry_allowed = !Self::retry_veto(headers)
+                    && (!headers.contains_key(CONTENT_TYPE)
+                        || (!content_type.trim().is_empty()
+                            && headers.get_all(CONTENT_TYPE).iter().count() == 1))
+                    && (!headers.contains_key(SESSION_HEADER)
+                        || (headers.get_all(SESSION_HEADER).iter().count() == 1
+                            && session_header(headers) == self.session_id().as_deref()));
+                let rejection = Self::bounded_rejection(response).await;
+                if rejection
+                    .as_ref()
+                    .is_some_and(|body| protocol::method_not_found(body, id))
+                {
+                    return Err(McpError::Rpc {
+                        code: -32601,
+                        message: "Method not found.".into(),
+                    });
+                }
+                // A malformed or unrelated JSON-RPC reply never justifies
+                // resending tool arguments to a new session.
+                if method == "tools/call"
+                    && (!retry_allowed
+                        || generation != self.session_generation()
+                        || rejection
+                            .as_ref()
+                            .is_none_or(|body| !Self::explicit_expiry(&content_type, body)))
+                {
+                    return Err(Self::lost_tool_reply());
+                }
+                if reinitialized {
+                    return Err(self.status_error(method, status, ""));
+                }
                 // 2025-06-18 Streamable HTTP: a request after session expiry answers HTTP 404.
                 // Start a fresh session and retry only replayable requests.
-                let _ = Self::read_error_body(response).await;
                 tracing::debug!(
                     target: "opencode_integrations::mcp",
                     server = %self.server,
@@ -953,7 +1057,7 @@ impl HttpTransport {
                 }
                 return Err(self.status_error(method, status, &body));
             }
-            let result = self.read_response(response, id, method).await?;
+            let result = self.read_response(response, id, method, owner).await?;
             self.check_session(method, modern, reviewed)?;
             if method == "initialize" {
                 if self.skills {

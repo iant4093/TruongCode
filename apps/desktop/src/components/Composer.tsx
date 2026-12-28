@@ -42,6 +42,7 @@ import type {
   PointerEvent,
   ReactNode,
   Ref,
+  RefObject,
 } from 'react';
 import {
   ArrowDownToLine,
@@ -186,7 +187,7 @@ import { reviewedChoiceIndex, type PopupItem } from '../lib/composerChoice';
 import { composerFileQuery, composerOpenFiles, composerSample, useComposerFiles } from '../lib/composerFiles';
 import { useMcpSkillMentions } from '../lib/mcpSkillMentions';
 import type { FileTabs } from '../lib/fileTabs';
-import { agentDisplayName, agentModelBadge } from '../lib/agents';
+import { agentAvailable, agentDisplayName, agentModelBadge, offeredAgents, UNAVAILABLE_AGENT } from '../lib/agents';
 import {
   ACCESS_MODE_OPTIONS,
   accessModeDescription,
@@ -197,6 +198,7 @@ import type { HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
 import { goalCommand, isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand } from '../lib/secretCommands';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
+import { canReviewFromField, queueEnterKey, type ReviewFirstQueued } from '../lib/queueEnter';
 import { homeSessionTitle } from '../lib/home';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import {
@@ -445,6 +447,7 @@ function ComposerImpl({
   onSend,
   onQueue,
   onSteer,
+  reviewFirstQueued,
   onBackgroundShells,
   backgroundShellKey,
   backgroundShellLaunch,
@@ -590,8 +593,8 @@ function ComposerImpl({
   sessions: readonly HomeSession[] | (() => readonly HomeSession[]);
   sessionMentionCurrent?: (row: HomeSession) => boolean;
   /**
-   * T65: loaded custom primary agents. Empty hides the composer agent picker
-   * entirely (matching OpenCode with no custom agents); Build is implicit.
+   * T65: available custom primary agents. The implicit Build choice remains
+   * reachable when the saved custom agent disappeared.
    */
   agents?: readonly AgentOption[];
   /** T65: current primary agent id (`build` or a custom primary agent name). */
@@ -631,6 +634,7 @@ function ComposerImpl({
    * default Steer preference, or Alt+Enter under the Queue preference).
    */
   onSteer: (intent?: 'in-place') => void;
+  reviewFirstQueued?: RefObject<ReviewFirstQueued | null>;
   /** Present only while the displayed turn owns a transferable shell. */
   onBackgroundShells?: () => void;
   backgroundShellKey?: string;
@@ -804,7 +808,7 @@ function ComposerImpl({
   const [accessOpen, setAccessOpen] = useState(false);
   const [menuPosition, setMenuPosition] = useState<CSSProperties>({});
   const accessRef = useRef<HTMLDivElement>(null);
-  // T65: custom primary agent picker (shown only when `agents` is non-empty).
+  // T65: custom primary agent picker and explicit return to Build.
   const [agentOpen, setAgentOpen] = useState(false);
   const agentRef = useRef<HTMLDivElement>(null);
   const agentTriggerRef = useRef<HTMLButtonElement>(null);
@@ -960,6 +964,9 @@ function ComposerImpl({
     document.addEventListener('pointerdown', dismiss, true);
     return () => document.removeEventListener('pointerdown', dismiss, true);
   }, [agentOpen]);
+  const mentionAgents = useMemo(() => offeredAgents(agents), [agents]);
+  const agentMissing = !agentAvailable(agent, agents);
+  const showAgents = agentMissing || mentionAgents.length > 0;
   const agentPickerDisabled =
     !!selectionBlocked ||
     locked ||
@@ -970,7 +977,7 @@ function ComposerImpl({
     agentPending ||
     modePending ||
     modelPickerOpen ||
-    agents.length === 0;
+    !showAgents;
   useEffect(() => {
     if (agentPickerDisabled) setAgentOpen(false);
   }, [agentPickerDisabled]);
@@ -983,16 +990,16 @@ function ComposerImpl({
         description: 'Default agentic agent — full toolset and access modes',
         badge: 'Default',
       },
-      ...agents.map((option) => ({
+      ...mentionAgents.map((option) => ({
         id: option.name,
         label: option.name,
         description: option.description,
         badge: agentModelBadge(option, models),
       })),
     ],
-    [agents, models],
+    [mentionAgents, models],
   );
-  const agentLabel = agentDisplayName(agent);
+  const agentLabel = agentDisplayName(agent, agents);
   const agentDisabledTitle =
     selectionBusy || cancelling
       ? 'Finish the running turn before switching agents.'
@@ -1008,8 +1015,8 @@ function ComposerImpl({
                 ? 'Switching mode…'
                 : undefined;
   const agentTitle =
-    agentDisabledTitle ?? selectionBlocked ??
-    `${agentLabel} agent${cycleAgentHint ? ` · Switch agent (${cycleAgentHint})` : ' · Switch agent'}`;
+    agentDisabledTitle ?? selectionBlocked ?? (agentMissing ? UNAVAILABLE_AGENT :
+      `${agentLabel} agent${cycleAgentHint ? ` · Switch agent (${cycleAgentHint})` : ' · Switch agent'}`);
 
   // Opening the App-owned model picker (mod+k / mod+' / `/model` / palette /
   // composer button) owns the screen, so close the slash/@ popup and the "+"
@@ -1068,13 +1075,6 @@ function ComposerImpl({
   const localSkills = useMemo(
     () => skills.filter((skill) => isMentionableSkillId(skill.id)),
     [skills],
-  );
-  // T65: custom primary agents offered in the `@` popup Agents group. Only
-  // custom primaries are listed (Build is implicit); selecting one sets the
-  // chat's agent instead of inserting a token.
-  const mentionAgents = useMemo(
-    () => agents.filter((option) => option.name.length > 0),
-    [agents],
   );
   const mentioning = trigger?.kind === 'mention';
   const exactSession = mentioning ? sessionQueryId(trigger.query) : null;
@@ -1838,6 +1838,10 @@ function ComposerImpl({
   const mentionable = !locked && !composing && !editingComment && !local &&
     !preview && !plusOpen && !agentOpen && !accessOpen && !popupOpen && !searching && !attachmentBusy &&
     !plusBusy && !dragActive && !dictation.status && historyCursor === null;
+  const queueReview = reviewFirstQueued && busy && !cancelling && mentionable && !sessionFindOpen &&
+    !workspaceReview && !value && !quotes.length && !attachments.length && keymap.byChord.Enter === 'composerSend'
+    ? reviewFirstQueued : undefined;
+  const busyHint = queueReview ? 'Enter reviews the first queued prompt' : keys.busy;
   // Quick Open covers the editor. Only inspect the selection while it is
   // covered. The ordinary insertion target below still owns the edit.
   useImperativeHandle(quickMentionField, () => () => {
@@ -2450,10 +2454,20 @@ function ComposerImpl({
   function chooseAgent(next: string) {
     setAgentOpen(false);
     if (next !== agent) onAgent(next);
-    requestAnimationFrame(() => agentTriggerRef.current?.focus());
+    requestAnimationFrame(() => {
+      const trigger = agentTriggerRef.current;
+      if (trigger) trigger.focus();
+      // Choosing Build can remove the only remaining agent control.
+      else if (agentMissing && document.activeElement === document.body &&
+          !document.querySelector('[aria-modal="true"], [role="menu"], [data-question-dock]')) {
+        textareaRef.current?.focus({ preventScroll: true });
+      }
+    });
   }
 
   function handleAgentTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    guardStopKey(event);
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       openAgentMenu(event.key === 'ArrowDown' ? 'first' : 'last');
@@ -2465,6 +2479,8 @@ function ComposerImpl({
   }
 
   function handleAgentMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    guardStopKey(event);
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -2485,7 +2501,8 @@ function ComposerImpl({
       // Explicit activation mirrors native buttons and works with any
       // assistive tech; the focused menuitemradio is chosen.
       const active = document.activeElement;
-      if (active instanceof HTMLButtonElement && active.getAttribute('role') === 'menuitemradio') {
+      if (active instanceof HTMLButtonElement && event.currentTarget.contains(active) &&
+          active.getAttribute('role') === 'menuitemradio') {
         event.preventDefault();
         active.click();
       }
@@ -2717,7 +2734,17 @@ function ComposerImpl({
       return;
     }
     event.preventDefault();
-    if (binding === 'unboundEnter' || event.repeat || !hasText) return;
+    if (binding === 'unboundEnter' || event.repeat) return;
+    if (!hasText) {
+      const field = event.currentTarget;
+      if (queueReview?.current && binding === 'composerSend' && queueEnterKey(event.nativeEvent) &&
+          !reader.current && field === textareaRef.current &&
+          field === document.activeElement && currentPrompt?.() && canReviewFromField(field)) {
+        event.stopPropagation();
+        queueReview.current(field);
+      }
+      return;
+    }
     if (review) {
       if ((goal || turn) && (binding === 'composerQueue' || binding === 'composerQueueFirst')) return;
       if (turn && (busy || !canSend || binding === 'composerInPlace')) return;
@@ -3400,7 +3427,7 @@ function ComposerImpl({
           }
           aria-keyshortcuts={[keys.aria, canSearch && 'Shift+ArrowUp', reviewShortcut && 'F4',
             popupOpen && items.length > 0 && pickerAliases(keymap)].filter(Boolean).join(' ') || undefined}
-          title={[busy ? keys.promptBusy : keys.promptIdle, historyCount > 0 && !popupOpen &&
+          title={[queueReview ? busyHint : busy ? keys.promptBusy : keys.promptIdle, historyCount > 0 && !popupOpen &&
             (historyCursor === null ? '↑ at the start recalls sent prompts' : '↑ or ↓ at either end moves through sent prompts'),
             canSearch && 'Shift+↑ searches sent prompts'].filter(Boolean).join(' · ')}
           spellCheck={!local && spellcheck}
@@ -3541,6 +3568,12 @@ function ComposerImpl({
             Undo dictation
           </button>
         )}
+        {agentMissing && (
+          <div className="composer-mcp-hint" role="status">
+            <Bot size={14} aria-hidden="true" />
+            <span>{UNAVAILABLE_AGENT}</span>
+          </div>
+        )}
         {setup && !setup.bare && (
           <div className="composer-mcp-hint" role="status">
             <span className="composer-popup-badge">Local</span>
@@ -3614,7 +3647,7 @@ function ComposerImpl({
                 <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
               )}
             </button>
-            {agents.length > 0 && (
+            {showAgents && (
               <div className={`composer-agent${agent === 'build' ? '' : ' is-custom'}`} ref={agentRef}>
                 <button
                   ref={agentTriggerRef}
@@ -3624,10 +3657,10 @@ function ComposerImpl({
                   aria-expanded={agentOpen}
                   aria-controls={agentOpen ? agentMenuId : undefined}
                   aria-label={`Agent: ${agentLabel}`}
-                  aria-keyshortcuts={ariaShortcuts?.cycleAgent}
+                  aria-keyshortcuts={agentMissing ? undefined : ariaShortcuts?.cycleAgent}
                   title={agentTitle}
                   data-testid="composer-agent-trigger"
-                  data-agent={agent}
+                  data-agent={agentMissing ? undefined : agent}
                   disabled={agentPickerDisabled}
                   onClick={() => {
                     if (agentOpen) closeAgent(false);
@@ -3933,7 +3966,7 @@ function ComposerImpl({
                 className="button button-primary composer-send"
                 disabled={!canSend || locked || attachmentBusy !== null || !!media?.blocked}
                 aria-label={review ?? 'Send prompt'}
-                title={review ?? (editingComment ? 'Save or cancel the quote comment first' :
+                title={review ?? (agentMissing ? UNAVAILABLE_AGENT : editingComment ? 'Save or cancel the quote comment first' :
                   media?.blocked ?? (keys.send + ' · Shift-click to send in place'))}
                 aria-description={review ? undefined : 'Shift-click to keep your place in the chat'}
                 aria-keyshortcuts={keys.sendAria}
@@ -4008,9 +4041,9 @@ function ComposerImpl({
           )}
           {goalIndicator}
           {busy && !showProjectRow && todoIndicator}
-          {busy && !locked && keys.busy && (
-            <span className="composer-hint" title={keys.busy}>
-              {keys.busy}
+          {busy && !locked && busyHint && (
+            <span className="composer-hint" title={busyHint}>
+              {busyHint}
             </span>
           )}
           {busy && !locked && !cancelling && onBackgroundShells && (

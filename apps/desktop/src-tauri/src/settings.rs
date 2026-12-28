@@ -1833,21 +1833,25 @@ pub fn custom_command_settings(entries: &[CommandFileEntry]) -> Vec<CustomComman
 pub fn custom_agent_settings(
     agents: &BTreeMap<String, CustomAgentDefinition>,
 ) -> Vec<CustomAgentSettingDto> {
-    agents
-        .values()
-        .map(|agent| CustomAgentSettingDto {
-            name: agent.name.clone(),
-            description: agent.description.clone(),
-            scope: match agent.scope {
-                opencode_integrations::config::ConfigScope::Global => "global",
-                opencode_integrations::config::ConfigScope::Project => "project",
-            }
+    agents.values().map(custom_agent_summary).collect()
+}
+
+pub(crate) fn custom_agent_summary(agent: &CustomAgentDefinition) -> CustomAgentSettingDto {
+    CustomAgentSettingDto {
+        name: agent.name.clone(),
+        description: agent
+            .display_description()
+            .unwrap_or("Custom agent")
             .to_owned(),
-            mode: agent.mode.as_str().to_owned(),
-            model: agent.model.clone(),
-            tools: agent.tools.summary(),
-        })
-        .collect()
+        scope: match agent.scope {
+            opencode_integrations::config::ConfigScope::Global => "global",
+            opencode_integrations::config::ConfigScope::Project => "project",
+        }
+        .to_owned(),
+        mode: agent.mode.as_str().to_owned(),
+        model: agent.model.clone(),
+        tools: agent.tools.summary(),
+    }
 }
 
 /// T82: every custom-agent file row (project + global, including shadowed,

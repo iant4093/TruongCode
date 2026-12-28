@@ -178,7 +178,7 @@ impl<'a> Menu<'a> {
         self.ambiguous = false;
         let numeric = self.number();
         let number = self.query.parse::<usize>().ok();
-        let needle = Zeroizing::new(self.query.to_ascii_lowercase());
+        let needle = Zeroizing::new(self.query.to_lowercase());
         let mut exact = None;
         let mut folded = None;
         let mut count = 0;
@@ -187,14 +187,17 @@ impl<'a> Menu<'a> {
                 continue;
             }
             let name = choice.name;
+            // Match the displayed label, keeping the original spelling and
+            // snapshot index for exact matches and the eventual selection.
+            let searchable = name.to_lowercase();
             if numeric {
                 if number != Some(index + 1) && name != self.query.as_str() {
                     continue;
                 }
-            } else if !name.to_ascii_lowercase().contains(needle.as_str()) {
+            } else if !searchable.contains(needle.as_str()) {
                 continue;
             }
-            if name.eq_ignore_ascii_case(self.query.as_str()) {
+            if searchable == needle.as_str() {
                 folded = Some(self.matches.len());
                 count += 1;
                 if name == self.query.as_str() {

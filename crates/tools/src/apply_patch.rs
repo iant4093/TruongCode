@@ -55,11 +55,38 @@ struct ApplyPatchArgs {
     patch: String,
 }
 
+/// Operation parsed from the proposal alone. It says nothing about
+/// permissions, the target on disk or the outcome of the tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileAction {
+pub enum FileAction {
+    /// Request to add a new path.
     Create,
+    /// Request to change an existing path.
     Modify,
+    /// Request to remove a path.
     Delete,
+}
+
+/// Bounded, syntax-only description of a single requested file for UI
+/// labels. The returned path is untrusted and must pass the caller's
+/// display policy. Never resolve or access it from this description.
+pub fn single_file_request(patch: &str) -> Option<(FileAction, String)> {
+    if patch.is_empty()
+        || patch.len() > 128 * 1024
+        || patch.contains('\0')
+        || patch.lines().take(4097).count() > 4096
+    {
+        return None;
+    }
+    let mut changes = parse_patch(patch).ok()?;
+    if changes.len() != 1 {
+        return None;
+    }
+    let change = changes.pop()?;
+    change
+        .move_to
+        .is_none()
+        .then_some((change.action, change.path))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -925,4 +952,47 @@ fn apply_hunks(display: &str, original: &str, hunks: &[Hunk]) -> Result<String, 
     }
     output_lines.extend_from_slice(&source_lines[cursor..]);
     Ok(join_text_lines(&output_lines))
+}
+
+#[cfg(test)]
+mod request_label_tests {
+    use super::*;
+    #[test]
+    fn single_file_request_shares_the_real_parser_without_following_paths_or_guessing_moves() {
+        for (proposal, expected) in [
+            (
+                "*** Begin Patch\n*** Add File: docs/lexer.md\n+body\n*** End Patch",
+                FileAction::Create,
+            ),
+            (
+                "--- a/docs/lexer.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n",
+                FileAction::Delete,
+            ),
+            (
+                "*** Begin Patch\n*** Update File: docs/lexer.md\n@@\n-old\n+new\n*** End Patch",
+                FileAction::Modify,
+            ),
+        ] {
+            assert_eq!(
+                single_file_request(proposal),
+                Some((expected, "docs/lexer.md".to_owned()))
+            );
+        }
+        for bad in [
+            "*** Begin Patch\n*** Add File: private\n+line",
+            "*** Begin Patch\n*** Delete File: a\n*** Add File: b\n+x\n*** End Patch",
+            "*** Begin Patch\n*** Update File: a\n*** Move to: b\n@@\n-a\n+b\n*** End Patch",
+            "*** Begin Patch\n*** Delete File: te\0st\n*** End Patch",
+            &format!(
+                "*** Begin Patch\n*** Add File: a\n+{}\n*** End Patch",
+                "a".repeat(128 * 1024)
+            ),
+            &format!(
+                "*** Begin Patch\n*** Add File: a\n{}*** End Patch",
+                "+a\n".repeat(4100)
+            ),
+        ] {
+            assert!(single_file_request(bad).is_none());
+        }
+    }
 }

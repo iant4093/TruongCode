@@ -18,6 +18,7 @@
 
 pub(super) mod browse;
 pub(super) mod login;
+mod logout;
 pub(super) mod mcp_login;
 
 use std::borrow::Cow;
@@ -115,14 +116,17 @@ pub(super) fn profile_error(error: super::ConfigError) -> CliError {
     }
 }
 
-/// Effective catalog bindings only. Membership drives the status hint, while
-/// even shadowed values are protected from display. No keychain reads.
+/// Only effective catalog bindings drive status. Unlisted API keys and
+/// shadowed values are also private when rendering account labels.
 #[derive(Default)]
-pub(super) struct Environment<'a>(std::collections::BTreeMap<&'a str, zeroize::Zeroizing<String>>);
+pub(super) struct Environment<'a> {
+    bindings: std::collections::BTreeMap<&'a str, zeroize::Zeroizing<String>>,
+    unlisted: Vec<zeroize::Zeroizing<String>>,
+}
 
 impl<'a> Environment<'a> {
     pub(super) fn capture(catalog: &'a ModelCatalog) -> Result<Self, CliError> {
-        let mut environment = std::collections::BTreeMap::new();
+        let mut bindings = std::collections::BTreeMap::new();
         for variable in catalog.providers.iter().flat_map(variables) {
             if variable.contains(['=', '\0']) {
                 return Err(unavailable());
@@ -130,15 +134,30 @@ impl<'a> Environment<'a> {
             if let Ok(value) = std::env::var(variable) {
                 let value = zeroize::Zeroizing::new(value);
                 if !value.trim().is_empty() {
-                    environment.insert(variable, value);
+                    bindings.insert(variable, value);
                 }
             }
         }
-        Ok(Self(environment))
+        // Discard the names so these values cannot be used to infer
+        // provider availability or select a login method.
+        let unlisted = std::env::vars_os()
+            .filter(|(name, value)| {
+                name.to_string_lossy()
+                    .to_ascii_uppercase()
+                    .ends_with("_API_KEY")
+                    && name
+                        .to_str()
+                        .and_then(|name| bindings.get(name))
+                        .is_none_or(|known| value.to_str() != Some(known.as_str()))
+            })
+            .filter_map(|(_, value)| value.into_string().ok().map(zeroize::Zeroizing::new))
+            .filter(|value| !value.trim().is_empty())
+            .collect();
+        Ok(Self { bindings, unlisted })
     }
 
     fn source<'b>(&self, spec: &'b opencode_core::ProviderSpec) -> Option<&'b str> {
-        variables(spec).find(|key| self.0.contains_key(key))
+        variables(spec).find(|key| self.bindings.contains_key(key))
     }
 
     pub(super) fn active(&self, catalog: &ModelCatalog, id: &str) -> bool {
@@ -148,8 +167,13 @@ impl<'a> Environment<'a> {
             .is_some()
     }
 
-    fn private(&self, auth: &AuthFile, text: &str) -> bool {
-        auth.contains_saved_key(text) || self.0.values().any(|value| text.contains(value.trim()))
+    pub(super) fn private(&self, auth: &AuthFile, text: &str) -> bool {
+        auth.contains_saved_key(text)
+            || self
+                .bindings
+                .values()
+                .chain(&self.unlisted)
+                .any(|value| text.contains(value.trim()))
     }
 
     fn public(&self, auth: &AuthFile, name: &str) -> bool {
@@ -814,11 +838,11 @@ pub(super) fn switch_command(
     )
 }
 
-pub(super) fn logout_command(
+pub(super) async fn logout_command(
     provider: Option<String>,
     profile: Option<&str>,
 ) -> Result<i32, CliError> {
-    remove(provider, Removal::Profile(profile))
+    remove(provider, Removal::Profile(profile)).await
 }
 
 fn yes_no(flag: bool) -> &'static str {
@@ -831,7 +855,7 @@ fn yes_no(flag: bool) -> &'static str {
 
 /// `opencode-rs auth remove <provider>`.
 pub async fn remove_command(provider: &str) -> Result<i32, CliError> {
-    remove(Some(provider.to_owned()), Removal::All)
+    remove(Some(provider.to_owned()), Removal::All).await
 }
 
 enum Removal<'a> {
@@ -839,7 +863,7 @@ enum Removal<'a> {
     All,
 }
 
-fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, CliError> {
+async fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, CliError> {
     let pick_provider = provider.is_none();
     if pick_provider && !interactive() {
         return Err(CliError::Message(
@@ -864,6 +888,17 @@ fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, CliErro
         Target::RemoveAll
     } else {
         Target::Saved
+    };
+    // Only an entirely interactive, unnamed logout may select a different
+    // kind of account. Keep the provider snapshot and its existing review.
+    let provider = if pick_provider && matches!(removal, Removal::Profile(None)) {
+        match Box::pin(logout::pick(&auth, &environment)).await? {
+            browse::Pick::ProvidersOnly => None,
+            browse::Pick::Provider(id) => Some(id),
+            browse::Pick::Finished(code) => return Ok(code),
+        }
+    } else {
+        provider
     };
     let requested = provider.as_deref();
     let provider = provider_id(
@@ -948,11 +983,17 @@ fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, CliErro
             }
             store.remove_profile_if_current(provider, profile, &revision)?;
             (
-                format!(
-                    "Removed saved profile {} for {}.",
-                    environment.label(&auth, profile),
-                    environment.label(&auth, provider)
-                ),
+                if catalog.is_some() {
+                    format!(
+                        "Removed saved profile {} for {}.",
+                        environment.label(&auth, profile),
+                        environment.label(&auth, provider)
+                    )
+                } else {
+                    // An explicit sign-out can repair local accounts even
+                    // when a broken catalog prevents checking key aliases.
+                    "Removed saved profile.".to_owned()
+                },
                 "The saved profile was removed but printing failed. Check auth list before retrying.",
             )
         }

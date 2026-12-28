@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { ModelSetupReview, SetupInfo, WorkspaceSnapshot } from '../contract';
 import { loadRecentModels, RECENT_MODELS_KEY } from '../lib/modelRecents';
+import { setFieldValue } from '../lib/fieldEdit';
+import { loadQueueStore, enqueuePrompt, saveQueueStore, queueForSession } from '../lib/followups';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { model, session, SESSION_ID_2, snapshot } from './fixtures';
 
@@ -65,6 +67,138 @@ afterEach(() => {
   Element.prototype.scrollIntoView = oldScroll;
   localStorage.clear();
   vi.unstubAllGlobals();
+});
+
+describe('a saved custom primary missing from the available routes', () => {
+  const hidden = 'retired-agent';
+  const offered = { name: 'helper', mode: 'primary', scope: 'global', description: 'Example', tools: 'All', model: null };
+  const target = { workspace: initial.workspace_path, session_id: owner.id, model: initial.model_id, agent: hidden };
+  const trigger = '.composer-agent-trigger';
+  const option = '[data-agent-option="build"]';
+  const calls = (command: string) => native.invoke.mock.calls.filter(([name]) => name === command);
+  const field = () => host.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  const enter = (flags: KeyboardEventInit = {}) => act(async () => {
+    field().dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', code: 'Enter', bubbles: true, cancelable: true, ...flags,
+    }));
+  });
+  const type = (text: string) => act(async () => {
+    field().focus();
+    setFieldValue(field(), text, text.length);
+  });
+  const start = async (options: Partial<WorkspaceSnapshot> = {}) => {
+    const base = native.invoke.getMockImplementation()!;
+    native.invoke.mockImplementation(async (command, args) => {
+      if (command === 'bootstrap') return { ...initial, agent: hidden, agents: [], ...options };
+      if (command === 'set_agent') {
+        if (args.agentId === offered.name) return { ...initial, agent: offered.name, agents: [] };
+        return initial;
+      }
+      return base(command, args);
+    });
+    await mount();
+  };
+
+  it.each([false, true])('keeps the ID off passive surfaces, gates Send and permits Build with sibling=%s', async sibling => {
+    await start({ agents: sibling ? [offered] : [] });
+    await type('Continue here');
+    expect(host.innerHTML).not.toContain(hidden);
+    expect(get(trigger).getAttribute('aria-label')).toBe('Agent: Unavailable');
+    expect(get(trigger).title).toContain('Choose Build');
+    expect(get(trigger).hasAttribute('data-agent')).toBe(false);
+    expect(calls('set_agent')).toEqual([]);
+    await enter();
+    await enter({ altKey: true });
+    await click('.composer-send');
+    expect(calls('send_prompt')).toEqual([]);
+    expect(calls('set_agent')).toEqual([]);
+    expect(get('.toast-stack').textContent).toContain('Choose Build');
+    expect(get('.toast-stack').textContent?.match(/Choose Build/g)).toHaveLength(1);
+    expect(field().value).toBe('Continue here');
+    expect(loadQueueStore()).toEqual({});
+    await click(trigger);
+    expect(get(option).getAttribute('aria-checked')).toBe('false');
+    expect(host.innerHTML).not.toContain(hidden);
+    await click(option);
+    expect(calls('set_agent')).toEqual([['set_agent', { agentId: 'build', target }]]);
+    expect(field().value).toBe('Continue here');
+    expect(calls('send_prompt')).toEqual([]);
+    expect(host.innerHTML).not.toContain(hidden);
+    expect(get('.toast-stack').textContent).toContain('Agent: Build.');
+    expect(get('.toast-stack').textContent).not.toContain('Choose Build');
+    await enter();
+    expect(calls('send_prompt')).toHaveLength(1);
+  });
+
+  it('preserves model switching as an explicit recovery, with the actual source agent', async () => {
+    await start();
+    await type('Work in progress');
+    await choose();
+    expect(calls('set_model')).toEqual([['set_model', { modelId: selection.id, target }]]);
+    expect(calls('set_agent')).toEqual([]);
+    expect(host.innerHTML).not.toContain(hidden);
+    expect(field().value).toBe('Work in progress');
+    expect(host.textContent).not.toContain('Agent unavailable');
+  });
+
+  it('keeps a rejected recovery private and accepts a later explicit /agent build', async () => {
+    await start();
+    await type('/agent build');
+    native.invoke.mockRejectedValueOnce(new Error('Internal route ' + hidden));
+    await enter();
+    expect(calls('set_agent')).toHaveLength(1);
+    expect(field().value).toBe('/agent build');
+    expect(host.innerHTML).not.toContain(hidden);
+    await enter();
+    expect(calls('set_agent')).toHaveLength(2);
+    expect(field().value).toBe('');
+    expect(calls('send_prompt')).toHaveLength(0);
+  });
+
+  it('leaves the exact new choice unavailable if its successful snapshot no longer offers it', async () => {
+    await start({ agents: [offered] });
+    await click(trigger);
+    await click('[data-agent-option="helper"]');
+    expect(calls('set_agent')).toEqual([['set_agent', { agentId: offered.name, target }]]);
+    expect(get('.toast-stack').textContent).not.toContain('helper');
+    expect(get(trigger).textContent).toContain('Unavailable');
+    await type('Go');
+    await enter();
+    expect(calls('send_prompt')).toHaveLength(0);
+    await click(trigger);
+    await click(option);
+    expect(calls('set_agent')[1]).toEqual(['set_agent', { agentId: 'build', target: { ...target, agent: offered.name } }]);
+  });
+
+  it('blocks steering and queueing during a live run without disabling Stop', async () => {
+    await start({ running_session_id: owner.id, running_session_ids: [owner.id], busy: true,
+      steer_turn_id: 'ffffffff-ffff-4fff-8fff-ffffffffffff' });
+    await type('Hold this thought');
+    await enter();
+    await enter({ altKey: true });
+    expect(field().value).toBe('Hold this thought');
+    expect(get('.composer-stop').disabled).toBe(false);
+    expect(calls('steer_prompt')).toEqual([]);
+    expect(calls('steer_active_turn')).toEqual([]);
+    expect(calls('send_prompt')).toEqual([]);
+    expect(loadQueueStore()).toEqual({});
+    expect(get(trigger).disabled).toBe(true);
+  });
+
+  it('keeps a queued prompt for deliberate resumption after Build is selected', async () => {
+    const result = enqueuePrompt({}, owner.id, 'Queued', {
+      target: { kind: 'chat', sessionId: owner.id, workspace: initial.workspace_path, createdAt: owner.created_at },
+    });
+    saveQueueStore(result.store);
+    await start();
+    await click('.followup-queue-send-next');
+    expect(queueForSession(loadQueueStore(), owner.id).map(item => item.text)).toEqual(['Queued']);
+    expect(calls('send_prompt')).toEqual([]);
+    await click(trigger);
+    await click(option);
+    expect(calls('send_prompt')).toEqual([]);
+    expect(queueForSession(loadQueueStore(), owner.id).map(item => item.text)).toEqual(['Queued']);
+  });
 });
 
 it('records an explicit route only after acceptance and clears history without switching again', async () => {

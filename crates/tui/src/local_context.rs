@@ -29,6 +29,10 @@ pub struct LocalContext {
     body: String,
 }
 
+fn non_text(c: char) -> bool {
+    c.is_control() && !matches!(c, '\t' | '\n' | '\r')
+}
+
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
@@ -112,10 +116,7 @@ impl LocalContext {
         if text.starts_with("%PDF-") || image_mime_for_bytes(text.as_bytes()).is_some() {
             return Err(invalid("use a media attachment for images and PDFs"));
         }
-        if text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-        {
+        if text.chars().any(non_text) {
             return Err(invalid("binary data or unsupported control characters"));
         }
         if text.trim().is_empty() {
@@ -248,18 +249,19 @@ impl LocalContext {
     /// Read a path chosen by a native user picker. A changed file kind
     /// cannot convert a text-file selection into a directory grant.
     pub fn read_for_user(path: &Path, directory: bool) -> io::Result<Self> {
-        Self::read(path, Some(directory), MAX_CONTEXT_BYTES)
+        Self::read(path, Some(directory), MAX_CONTEXT_BYTES, false)
     }
 
     pub(crate) fn read_for_cli(
         path: &Path,
-        explicit_text: bool,
+        file_only: bool,
         budget: usize,
+        binary: bool,
     ) -> io::Result<Self> {
-        Self::read(path, explicit_text.then_some(false), budget)
+        Self::read(path, file_only.then_some(false), budget, binary)
     }
 
-    fn read(path: &Path, directory: Option<bool>, budget: usize) -> io::Result<Self> {
+    fn read(path: &Path, directory: Option<bool>, budget: usize, binary: bool) -> io::Result<Self> {
         validate_user_path(path)?;
         let name = path
             .file_name()
@@ -283,6 +285,30 @@ impl LocalContext {
             } else {
                 "image or PDF data requires a matching file extension"
             }));
+        }
+        // Make the decision using the very same bounded open. A second
+        // read would let the selected file change after media inspection.
+        if binary && !std::str::from_utf8(&bytes).is_ok_and(|text| !text.chars().any(non_text)) {
+            const PREFIX: &str = "data:application/octet-stream;base64,";
+            if bytes.len() > 16 * 1024 {
+                return Err(invalid("binary file too large (up to 16 KiB)"));
+            }
+            if PREFIX.len() + bytes.len().div_ceil(3) * 4 > budget {
+                return Err(invalid(
+                    "encoded binary file exceeds the text context budget",
+                ));
+            }
+            if opencode_core::document::is_pdf_bytes(&bytes)
+                || ["wav", "mp3", "m4a", "ogg", "flac", "webm", "mp4", "mov"]
+                    .into_iter()
+                    .any(|extension| {
+                        opencode_core::recording::recording_mime_for_file(extension, &bytes).is_ok()
+                    })
+            {
+                return Err(invalid("media data requires a matching file extension"));
+            }
+            let body = format!("{PREFIX}{}", opencode_core::encode_base64(&bytes));
+            return Self::file(name, body);
         }
         let text = String::from_utf8(bytes).map_err(|_| invalid("expected UTF-8 text"))?;
         Self::file(name, text)

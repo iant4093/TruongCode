@@ -21,7 +21,7 @@ use super::{
 enum ListFormat {
     Table,
     Json,
-    /// OpenCode JSON summaries with local UUIDs and no project ID. Unavailable with --search.
+    /// OpenCode JSON summaries with local UUIDs. Use --project for stable local project IDs.
     #[value(name = "opencode")]
     OpenCode,
 }
@@ -37,6 +37,10 @@ struct ListArgs {
     /// Output format. Defaults to a table.
     #[arg(long, value_enum, conflicts_with_all = ["json","ids"])]
     format: Option<ListFormat>,
+    /// Include projectId with --format opencode. Select current, all, or a full local project ID.
+    /// IDs group stored workspace paths, even if the folder is no longer mounted.
+    #[arg(long, value_name = "current|all|ID")]
+    project: Option<String>,
 }
 
 /// Local session operations.
@@ -50,9 +54,23 @@ pub struct SessionArgs {
 }
 
 impl SessionArgs {
-    pub(super) fn incompatible_search_format(&self) -> bool {
-        matches!(&self.operation, Operation::List(args)
-            if args.format == Some(ListFormat::OpenCode) && args.options.search.is_some())
+    pub(super) fn validate_list(&self) -> Result<(), &'static str> {
+        let Operation::List(args) = &self.operation else {
+            return Ok(());
+        };
+        if args.format == Some(ListFormat::OpenCode) && args.options.search.is_some() {
+            return Err("--format opencode cannot be used with --search. Use --format json for search results.");
+        }
+        if let Some(value) = args.project.as_deref() {
+            if args.format != Some(ListFormat::OpenCode) {
+                return Err("--project requires --format opencode.");
+            }
+            let id = value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
+            if !matches!(value, "current" | "all") && !id {
+                return Err("Choose --project current, all, or the full projectId from session list --format opencode --project all.");
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn explicit_log_only(&self) -> bool {
@@ -166,9 +184,18 @@ pub(super) fn existing_repository(
         .map_err(|_| history_unavailable())
 }
 
-// Local history has no OpenCode project ID. An empty title is the storage
-// sentinel for an unnamed session. Keep the other fields verbatim.
-pub(super) fn opencode_summaries(rows: &[SessionRecord]) -> Result<String, serde_json::Error> {
+// Derive the local project ID from the same normalized path as snapshots.
+// Never canonicalize a stored path or inspect another project's checkout.
+pub(super) fn project_id(row: &SessionRecord) -> String {
+    opencode_storage::snapshots::workspace_hash(std::path::Path::new(&row.workspace_path))
+}
+
+// An empty title is the storage sentinel for an unnamed session. Keep the
+// original summary shape unless project selection was requested.
+pub(super) fn opencode_summaries(
+    rows: &[SessionRecord],
+    projects: bool,
+) -> Result<String, serde_json::Error> {
     #[derive(serde::Serialize)]
     struct Summary<'a> {
         id: Uuid,
@@ -176,6 +203,8 @@ pub(super) fn opencode_summaries(rows: &[SessionRecord]) -> Result<String, serde
         title: Option<&'a str>,
         updated: i64,
         created: i64,
+        #[serde(rename = "projectId", skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
         directory: &'a str,
     }
 
@@ -186,6 +215,7 @@ pub(super) fn opencode_summaries(rows: &[SessionRecord]) -> Result<String, serde
             title: (!row.title.is_empty()).then_some(row.title.as_str()),
             updated: row.updated_at,
             created: row.created_at,
+            project_id: projects.then(|| project_id(row)),
             directory: &row.workspace_path,
         })
         .collect();
@@ -204,7 +234,7 @@ pub(super) async fn command(args: SessionArgs, explicit_log: bool) -> Result<i32
                 .or(options.limit)
                 .or_else(|| options.search.is_none().then_some(100));
             let inventory = if args.format == Some(ListFormat::OpenCode) {
-                SessionInventory::OpenCode
+                SessionInventory::OpenCode(args.project)
             } else if args.max_count.is_some() {
                 SessionInventory::CountedWorkspace
             } else {
@@ -225,6 +255,7 @@ pub(super) async fn command(args: SessionArgs, explicit_log: bool) -> Result<i32
                 if !explicit_log
                     && !export.pick
                     && !export.sanitize
+                    && !export.to_opencode
                     && export.output.is_none()
                     && std::io::stdout().is_terminal()
                 {

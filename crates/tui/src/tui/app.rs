@@ -344,7 +344,7 @@ enum ReviewPage {
 
 impl ReviewPage {
     fn current(state: &AppState) -> Option<Self> {
-        if state.pending_question.is_some() {
+        if state.focused_question().is_some() {
             return state
                 .question_page
                 .filter(|page| page.shown)
@@ -794,14 +794,13 @@ pub(super) fn agent_choices(runtime: &Runtime) -> Vec<AgentChoice> {
         primary: true,
     }];
     for custom in &runtime.custom_agents {
-        let description = custom.definition.description.trim();
         choices.push(AgentChoice {
             id: custom.definition.name.clone(),
-            description: if description.is_empty() {
-                "Custom agent".to_owned()
-            } else {
-                description.to_owned()
-            },
+            description: custom
+                .definition
+                .display_description()
+                .unwrap_or("Custom agent")
+                .to_owned(),
             model: custom.model.id.clone(),
             tools: custom.definition.tools.summary(),
             primary: custom.is_primary_selectable(),
@@ -955,8 +954,8 @@ impl Host {
                     .collect(),
             )
             .with_commands(collect_tui_commands(&runtime.loaded.commands))
-            .with_agents(agent_choices(&runtime))
             .with_workspace_files(files);
+        state.install_agent_choices(agent_choices(&runtime), &runtime.loaded.paths);
         state.file_menu.guarded = true;
         state.mini_replay = options.mini_replay;
         state.mini_quiet = options.mini_quiet && options.mini_replay.is_some();
@@ -970,7 +969,7 @@ impl Host {
         state.load_favorites(&runtime.loaded.paths.data_dir);
         mcp_prompt_host::install_catalog(&mut state, &runtime);
         state.usage.catalog(&runtime.loaded.catalog);
-        state.begin_session_with(&session, &messages, || {
+        state.begin_saved_session(&session, &messages, Some(&runtime.repository), || {
             excerpt_host::reference_protection(&runtime, &secret_store).ok()
         });
         if fresh_mini {
@@ -2429,7 +2428,45 @@ impl Host {
     /// The reducer consumes a grant by marking it answered or submitting.
     /// An unavailable key (e.g. 'a' on a one-shot prompt) changes nothing.
     fn can_grant_tool(&self) -> bool {
-        self.state.tool_frame_current() && self.owns_tool_prompt()
+        self.state.tool_frame_current()
+            && self.owns_tool_prompt()
+            && (!self.state.reviewing_child_access() || self.child_access_live())
+    }
+
+    fn child_access_live(&self) -> bool {
+        self.owns_question()
+            && self
+                .state
+                .pending_permission
+                .as_ref()
+                .is_some_and(|access| {
+                    self.is_current_session_or_child(access.request.session_id)
+                        && self
+                            .runtime
+                            .permission_engine
+                            .is_prompt_pending(access.request.id)
+                })
+    }
+
+    /// This shortcut changes focus only. Neither broker receives an answer.
+    fn child_access_key(&mut self, key: crossterm::event::KeyEvent, blocked: bool) -> bool {
+        use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+        if key.modifiers != KeyModifiers::CONTROL
+            || !matches!(key.code, KeyCode::Char('g' | 'G'))
+            || self.state.pending_permission.is_none()
+            || self.state.pending_question.is_none()
+        {
+            return false;
+        }
+        if !blocked
+            && key.kind == KeyEventKind::Press
+            && self.state.pending_secret.is_none()
+            && self.child_access_live()
+            && (!self.state.reviewing_child_access() || self.state.tool_frame_current())
+        {
+            self.state.switch_child_access();
+        }
+        true
     }
 
     fn owns_tool_prompt(&self) -> bool {
@@ -3278,7 +3315,7 @@ impl Host {
         // Match the topmost prompt, before transcript selection, tabs,
         // shells or permission scrollbars can observe the gesture.
         if let Event::Mouse(mouse) = &event {
-            if self.state.pending_question.is_some() || self.state.pending_secret.is_some() {
+            if self.state.focused_question().is_some() || self.state.pending_secret.is_some() {
                 self.state.tab_pointer.clear();
                 self.state.scrollbar_input = None;
                 self.state.selection.clear();
@@ -3430,6 +3467,9 @@ impl Host {
                     if key.kind == crossterm::event::KeyEventKind::Press && !clipboard {
                         self.insert_tab_mention();
                     }
+                    return true;
+                }
+                if self.child_access_key(key, selected || clipboard || permission_press.is_some()) {
                     return true;
                 }
                 self.state.enable_question_tabs();
@@ -5229,10 +5269,25 @@ impl Host {
         ))
     }
 
-    fn queued_steer_target(&self, source: super::queue::Source) -> Option<super::queue::Target> {
+    fn queued_steer_target(
+        &self,
+        source: super::queue::Source,
+        plan: super::queue::QueuePlan,
+    ) -> Option<super::queue::Target> {
         let (target, guard) = self.active_steer_target(source.session, source.job)?;
-        let text = self.state.queued()?.get(source.index)?;
-        super::queue::plain_steer(text, &guard).then_some(target)
+        let queue = self.state.queued()?;
+        let eligible = match plan {
+            super::queue::QueuePlan::Steer => {
+                super::queue::plain_steer(queue.get(source.index)?, &guard)
+            }
+            super::queue::QueuePlan::Resume => {
+                self.state.may_resume_queue()
+                    && queue
+                        .iter()
+                        .all(|text| super::queue::plain_steer(text, &guard))
+            }
+        };
+        eligible.then_some(target)
     }
 
     fn fresh_pending_steers(&self) -> Option<super::queue::withdraw::Menu> {
@@ -5331,20 +5386,32 @@ impl Host {
     }
 
     fn queued_steer(&mut self, ticket: Uuid) {
-        let Some((source, reviewed)) = self.state.queue_ticket(ticket) else {
+        use super::queue::{QueuePlan, Reviewed};
+        let Some(Reviewed {
+            source,
+            plan,
+            target: reviewed,
+        }) = self.state.queue_ticket(ticket)
+        else {
             return;
         };
-        let Some(target) = self.queued_steer_target(source) else {
-            self.state
-                .reject_queue_steer("Can't safely steer this prompt. The queue stayed paused.");
+        let Some(target) = self.queued_steer_target(source, plan) else {
+            self.state.reject_queue_steer(match plan {
+                QueuePlan::Steer => "Can't safely steer this prompt. The queue stayed paused.",
+                QueuePlan::Resume => "Can't safely resume these prompts. The queue stayed paused.",
+            });
             return;
         };
         let Some(reviewed) = reviewed else {
-            self.state.start_queue_review(source, target);
+            self.state.start_queue_review(source, target, plan);
             return;
         };
         if !reviewed.same(&target) {
             self.state.reject_queue_steer(super::queue::STALE);
+            return;
+        }
+        if plan == QueuePlan::Resume {
+            self.state.resume_reviewed_queue(source);
             return;
         }
         if !self.submit_queued_steer(target, source.job, source.index) {
@@ -6082,7 +6149,8 @@ impl Host {
             }
             Some(stale) => {
                 agent_warnings.push(format!(
-                    "Session was using agent `{stale}`, which is no longer loaded; using the build agent"
+                    "Session was using agent `{}`, which is no longer loaded; using the build agent",
+                    self.state.agent_labels.requested(&stale)
                 ));
                 // The old runtime may have yielded during shutdown. Do not
                 // erase a different selection made in another window.
@@ -6127,9 +6195,10 @@ impl Host {
         self.runner = runner;
         self.active_agent = active_agent.clone();
         self.session_id = session.id;
-        self.state.begin_session_with(session, messages, || {
-            excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
-        });
+        self.state
+            .begin_saved_session(session, messages, Some(&self.runtime.repository), || {
+                excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
+            });
         self.state.paused_goal = goal_host::paused(&self.runtime, session);
         self.state.set_model(&self.runtime.model.id);
         self.state.set_active_agent(active_agent);
@@ -6650,7 +6719,8 @@ impl Host {
     /// Rebuild the `/agent` rows from the runtime (Build's model follows a
     /// `/model` switch; custom definitions are loaded at runtime build).
     fn refresh_agent_choices(&mut self) {
-        self.state.set_agents(agent_choices(&self.runtime));
+        self.state
+            .install_agent_choices(agent_choices(&self.runtime), &self.runtime.loaded.paths);
         self.state.bind_usage(&self.runner);
     }
 
@@ -6677,8 +6747,11 @@ impl Host {
                     self.state.push_notice(
                         NoticeKind::Error,
                         format!(
-                            "Agent `{name}` is not a loaded custom primary agent; keeping `{}`",
-                            previous.as_deref().unwrap_or("build")
+                            "Agent `{}` is not a loaded custom primary agent; keeping `{}`",
+                            self.state.agent_labels.requested(&name),
+                            self.state
+                                .agent_labels
+                                .name(previous.as_deref().unwrap_or("build"))
                         ),
                     );
                     self.state.set_active_agent(previous);
@@ -6749,7 +6822,9 @@ impl Host {
                 self.state.push_notice(
                     NoticeKind::Success,
                     format!(
-                        "Agent switched to `{agent}` (model {model}) — applies to your next turn"
+                        "Agent switched to `{}` (model {}) — applies to your next turn",
+                        self.state.agent_labels.name(&agent),
+                        self.state.agent_labels.detail(&model)
                     ),
                 );
             }

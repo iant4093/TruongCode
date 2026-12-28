@@ -1,4 +1,5 @@
 import type { AgentMode, EffortTarget, NewThreadSelection, SessionDto, WorkspaceSnapshot } from '../contract';
+import { agentAvailable } from './agents';
 import { offersEffort, selectableVariants, type ModelEffort, type ModelPreset } from './modelPresets';
 import { sessionDescendants } from './sessionTree';
 import type { WorkbenchState } from './workbench';
@@ -100,12 +101,12 @@ export function ownsSelection(board: WorkbenchState, pending: ModelSelection): b
   if (request.kind === 'restore') {
     return pending.restoring && target.session_id === null &&
       board.models.some((row) => row.id === request.selection.model_id) &&
-      (request.selection.agent === 'build' || (mode !== 'explore' &&
-        board.agents.some((row) => row.name === request.selection.agent)));
+      (request.selection.agent === 'build' || mode !== 'explore') &&
+      agentAvailable(request.selection.agent, board.agents);
   }
   if (request.kind === 'agent') {
     return mode !== 'explore' && request.agent !== board.agent &&
-      (request.agent === 'build' || board.agents.some((row) => row.name === request.agent));
+      agentAvailable(request.agent, board.agents);
   }
   const { model, preset } = request;
   // Picking the shown model explicitly resets a custom primary to Build.
@@ -161,7 +162,9 @@ export function applySelection(
       ? board.sessions.map((row) => row.id === changed.id ? { ...row, model_id: base } : row)
       : board.sessions,
     models: snapshot.models,
-    agents: snapshot.agents ?? board.agents,
+    // An ID is still needed for a later explicit switch. Only this reply's
+    // inventory can make the ID visible or eligible for sending.
+    agents: snapshot.agents ?? [],
     reasoningEffort: snapshot.reasoning_effort,
     reasoningVariants: snapshot.reasoning_variants,
     warnings: snapshot.warnings,

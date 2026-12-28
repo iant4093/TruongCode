@@ -125,7 +125,8 @@ import type { ClosedHit } from '../lib/closedTabs';
 import type { WorkerChoice } from '../lib/workerTranscript';
 
 function boundCommand(id: PaletteCommandId) {
-  return id === 'reload-workspace' || id === 'toggle-compaction' || id === 'collapse-group' || id === 'jump-message' ||
+  return id === 'save-session-opencode' || id === 'search-queue' || id === 'reload-workspace' || id === 'toggle-compaction' ||
+    id === 'collapse-group' || id === 'jump-message' ||
     id === 'previous-message' || id === 'next-message' || id === 'first-user-message' || id === 'last-user-message';
 }
 
@@ -197,6 +198,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'previous-unseen': ArrowUp,
   'next-unseen': ArrowDown,
   'jump-message': MessageSquare,
+  'search-queue': Search,
   'previous-message': ArrowUp,
   'next-message': ArrowDown,
   'first-user-message': ArrowUpToLine,
@@ -211,6 +213,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'export-session': FileJson,
   'save-session-export': FileDown,
   'save-session-markdown': FileText,
+  'save-session-opencode': FileJson,
   'import-session': FileUp,
   'import-opencode': FileUp,
   'import-opencode-files': FileUp,

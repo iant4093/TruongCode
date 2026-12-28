@@ -30,7 +30,7 @@ use opencode_core::provider::ReasoningEffort;
 use opencode_core::todo::TodoItem;
 use opencode_integrations::config::{expand_command_template, parse_command_draft};
 use opencode_integrations::env_secrets::{EnvSecretScope, MAX_ENV_SECRET_VALUE_BYTES};
-use opencode_storage::repository::SessionRecord;
+use opencode_storage::repository::{SessionRecord, SqliteRepository};
 
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionPrompt, QuestionResolved};
 use crate::secrets::{PendingSecretRequest, SecretRequestResolved};
@@ -721,6 +721,16 @@ impl std::fmt::Debug for SavedReviewHint {
     }
 }
 
+// A proposal label is separate from every receipt or diff capability.
+// It cannot prove that the requested operation happened.
+#[derive(Clone, PartialEq)]
+struct PatchRequest {
+    origin: diff::Origin,
+    message: Uuid,
+    call: Box<str>,
+    label: Box<str>,
+}
+
 /// One collapsible tool-call card.
 #[derive(Clone, PartialEq)]
 pub struct ToolCard {
@@ -750,6 +760,7 @@ pub struct ToolCard {
     // saved rows or let a replay authorize a matching late live event.
     saved_change: Option<Box<opencode_storage::repository::SavedChangeKey>>,
     patch_heading: Option<Box<diff::PatchHeading>>,
+    patch_request: Option<Box<PatchRequest>>,
     task_receipt: Option<Box<super::todos::Receipt>>,
     question_receipt: Option<Box<QuestionReceipt>>,
     /// Whether the tool reported an error.
@@ -946,6 +957,90 @@ impl ToolCard {
         receipt.label.as_deref()
     }
 
+    fn capture_patch_request<'a>(
+        &mut self,
+        state: &AppState,
+        session: Uuid,
+        protect: impl FnOnce() -> Option<&'a LabelProtection>,
+    ) {
+        use opencode_tools::apply_patch::{single_file_request, FileAction};
+        if self.name != "apply_patch"
+            || self.call_id.is_empty()
+            || self.call_id.len() > 256
+            || state.quiet_mini()
+            || state.view.hide_tool_details
+        {
+            return;
+        }
+        let Some(origin) = diff::Origin::start(state, session, &self.name) else {
+            return;
+        };
+        let Some(message) = self.message_id.filter(|id| !id.is_nil()) else {
+            return;
+        };
+        let Some(fields) = self.arguments.as_object().filter(|args| args.len() == 1) else {
+            return;
+        };
+        let Some((kind, path)) = fields
+            .get("patch")
+            .or_else(|| fields.get("patchText"))
+            .and_then(Value::as_str)
+            .and_then(single_file_request)
+        else {
+            return;
+        };
+        if !simple_label(&path)
+            || path.contains(" · ")
+            || path.contains(" - ")
+            || path
+                .split('/')
+                .any(|p| p.is_empty() || p.starts_with('.') || p.trim() != p)
+            || !protect().is_some_and(|guard| guard.allows(&path, &path))
+        {
+            return;
+        }
+        let action = match kind {
+            FileAction::Create => "addition",
+            FileAction::Modify => "update",
+            FileAction::Delete => "deletion",
+        };
+        self.patch_request = Some(Box::new(PatchRequest {
+            origin,
+            message,
+            call: self.call_id.as_str().into(),
+            label: format!("requested {action}: {path}").into(),
+        }));
+    }
+
+    pub(super) fn requested_patch(&self, state: &AppState, entry: usize) -> Option<&str> {
+        let request = self.patch_request.as_ref()?;
+        if state.quiet_mini()
+            || state.view.hide_tool_details
+            || self.name != "apply_patch"
+            || self.truncated
+            || self.diff.is_some()
+            || self.patch_heading.is_some()
+            || self.call_id != request.call.as_ref()
+            || self.message_id != Some(request.message)
+            || !request.origin.current(state)
+            || !self.images.is_empty()
+            || self.exit_code.is_some()
+        {
+            return None;
+        }
+        let current = match self.status {
+            ToolStatus::Running => {
+                self.started_at.is_some() && self.diff_origin.as_ref() == Some(&request.origin)
+            }
+            ToolStatus::Completed | ToolStatus::Error => {
+                state.bookmark_rows_valid
+                    && state.paired_outputs.get(&entry) == Some(&request.message)
+            }
+            ToolStatus::Unknown | ToolStatus::Cancelled => false,
+        };
+        current.then_some(request.label.as_ref())
+    }
+
     pub(super) fn patch_labels(
         &self,
         state: &AppState,
@@ -1047,6 +1142,7 @@ impl ToolCard {
             diff_origin: None,
             saved_change: None,
             patch_heading: None,
+            patch_request: None,
             task_receipt: None,
             question_receipt: None,
             is_error: false,
@@ -1272,6 +1368,7 @@ pub fn format_tokens(tokens: u64) -> String {
 #[path = "activity.rs"]
 mod activity;
 mod agent_menu;
+pub use agent_menu::agent_label_check;
 #[path = "diff.rs"]
 pub(super) mod diff;
 mod edit;
@@ -1919,6 +2016,9 @@ pub(super) struct QuestionPage {
     review: bool,
     // One slot per unmodified digit. Only a painted label marks its slot.
     pub(super) numbered: [bool; 9],
+    /// The user can switch to this specific child request only if the
+    /// shortcut was visible on the question they are reading.
+    pub(super) child_permission: Option<Uuid>,
     // Count and clear/select direction of the visible multi-choice action.
     pub(super) all_choices: Option<(usize, bool)>,
     size: (usize, usize),
@@ -1947,9 +2047,11 @@ impl AppState {
     }
 
     pub(super) fn awaiting_question_frame(&self) -> bool {
-        self.pending_question
-            .as_ref()
-            .is_some_and(|m| !m.submitting)
+        !self.reviewing_child_access()
+            && self
+                .pending_question
+                .as_ref()
+                .is_some_and(|m| !m.submitting)
             && !self.current_question_page().is_some_and(|p| p.shown)
     }
 
@@ -2021,6 +2123,7 @@ impl AppState {
                 editing: modal.editing_custom,
                 review: self.reviewing_questions(),
                 numbered: [false; 9],
+                child_permission: None,
                 all_choices: None,
                 size,
                 total,
@@ -2688,13 +2791,17 @@ pub(super) struct ToolFrame {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolAction {
-    Permission { offset: usize, expanded: bool },
+    Permission {
+        offset: usize,
+        expanded: bool,
+        form: Option<Uuid>,
+    },
     Save(EnvSecretScope),
 }
 
 impl AppState {
     fn tool_frame(&self) -> Option<ToolFrame> {
-        if self.pending_question.is_some() {
+        if self.pending_question.is_some() && !self.reviewing_child_access() {
             return None;
         }
         let (request, requester, action) = if let Some(secret) = self.pending_secret.as_ref() {
@@ -2716,6 +2823,7 @@ impl AppState {
                 modal.request.id,
                 modal.request.session_id,
                 ToolAction::Permission {
+                    form: self.pending_question.as_ref().map(|form| form.question_id),
                     offset: view.offset,
                     expanded: self.permission_fullscreen(),
                 },
@@ -2741,7 +2849,7 @@ impl AppState {
     }
 
     pub(super) fn awaiting_tool_frame(&self) -> bool {
-        self.pending_question.is_none()
+        (self.pending_question.is_none() || self.reviewing_child_access())
             && self.pending_secret.as_ref().map_or_else(
                 || {
                     self.pending_permission
@@ -2851,6 +2959,7 @@ pub struct AppState {
     /// T98: loaded agents for `/agent` and per-command validation (Build
     /// first, then custom definitions in name order).
     pub agents: Vec<AgentChoice>,
+    pub(super) agent_labels: agent_menu::AgentLabels,
     pub(super) local_scope: Option<Box<super::sessions::LocalScope>>,
     pub(super) saved_search: Option<Box<super::saved_search::Panel>>,
     pub(super) skill_menu: Option<Box<super::navigation::SkillMenu>>,
@@ -2983,6 +3092,9 @@ pub struct AppState {
     /// T101: active ask-user question form, if the model is waiting for an answer.
     pub pending_question: Option<QuestionModal>,
     pub(super) question_page: Option<QuestionPage>,
+    // An explicit detour to a child's access request. Both brokers keep
+    // their original owners and the form draft stays in its existing slot.
+    question_access: Option<(Uuid, Uuid)>,
     pub(super) question_pointer: super::render::QuestionPointer,
     question_tabs: Option<QuestionTabs>,
     /// T101: pending question sets queued behind the active form (several
@@ -3238,6 +3350,7 @@ impl AppState {
             expanded_prompt: None,
             commands: tui_builtin_commands(),
             agents: Vec::new(),
+            agent_labels: Default::default(),
             local_scope: None,
             saved_search: None,
             skill_menu: None,
@@ -3315,6 +3428,7 @@ impl AppState {
             permission_backlog: VecDeque::new(),
             pending_question: None,
             question_page: None,
+            question_access: None,
             question_pointer: Default::default(),
             question_tabs: None,
             question_backlog: VecDeque::new(),
@@ -3407,6 +3521,15 @@ impl AppState {
         self.agents = agents;
     }
 
+    pub(super) fn install_agent_choices(
+        &mut self,
+        agents: Vec<AgentChoice>,
+        paths: &opencode_integrations::config::ConfigPaths,
+    ) {
+        self.agent_labels.install(&agents, paths);
+        self.set_agents(agents);
+    }
+
     /// T98: mirror the session's active primary agent (`None` = Build) for the
     /// status rail and picker marker. The host owns persistence and runner
     /// construction.
@@ -3415,7 +3538,7 @@ impl AppState {
         self.active_agent = agent;
     }
 
-    /// T98: display label of the active primary agent (`build` when default).
+    /// Exact primary agent identity for routing (`build` when default).
     pub fn active_agent_label(&self) -> &str {
         self.active_agent.as_deref().unwrap_or("build")
     }
@@ -3457,9 +3580,13 @@ impl AppState {
 
     pub(super) fn native_prompt_command(&self, text: &str) -> Option<BuiltinCommand> {
         let name = text.split_whitespace().next()?.strip_prefix('/')?;
-        let command = [BuiltinCommand::Init, BuiltinCommand::Review]
-            .into_iter()
-            .find(|command| name.eq_ignore_ascii_case(command.name()))?;
+        let command = [
+            BuiltinCommand::Init,
+            BuiltinCommand::Review,
+            BuiltinCommand::Export,
+        ]
+        .into_iter()
+        .find(|command| name.eq_ignore_ascii_case(command.name()))?;
         self.commands
             .iter()
             .any(|row| row.kind == SlashCommandKind::Builtin(command))
@@ -3483,6 +3610,7 @@ impl AppState {
             return Some(super::app::approvals::DIRECT);
         }
         match self.native_prompt_command(text)? {
+            BuiltinCommand::Export => Some("Type /export directly to review a transcript."),
             BuiltinCommand::Review => Some("Type /review directly to inspect Git changes."),
             BuiltinCommand::Init => Some("Type /init directly to prepare a draft."),
             _ => None,
@@ -3620,11 +3748,12 @@ impl AppState {
         &mut self,
         session: &SessionRecord,
         messages: &[Message],
+        repo: &SqliteRepository,
         protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
     ) {
         let startup_limit = self.mini_replay;
         self.mini_replay = startup_limit.map(|_| messages.len());
-        self.begin_session_with(session, messages, protect);
+        self.begin_saved_session(session, messages, Some(repo), protect);
         self.mini_replay = startup_limit;
     }
 
@@ -3632,6 +3761,16 @@ impl AppState {
         &mut self,
         session: &SessionRecord,
         messages: &[Message],
+        protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
+    ) {
+        self.begin_saved_session(session, messages, None, protect);
+    }
+
+    pub(super) fn begin_saved_session(
+        &mut self,
+        session: &SessionRecord,
+        messages: &[Message],
+        repo: Option<&SqliteRepository>,
         protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
     ) {
         self.variant_request = None;
@@ -3748,6 +3887,7 @@ impl AppState {
         self.feedback_offer = None;
         self.bind_permission();
         self.permission_backlog.clear();
+        self.question_access = None;
         self.pending_question = None;
         self.question_backlog.clear();
         self.pending_secret = None;
@@ -3778,7 +3918,13 @@ impl AppState {
             }
             _ => messages,
         };
-        self.load_messages_with(replay, || local.then(protect).flatten());
+        // Match only the part of history actually on screen. A missing or
+        // unreadable annotation must never prevent a chat from reopening.
+        let failures = repo
+            .filter(|_| local)
+            .and_then(|repo| repo.prompt_failures(session, replay).ok())
+            .unwrap_or_default();
+        self.load_messages_with(replay, failures, || local.then(protect).flatten());
         if local {
             self.enter_tab(session);
         } else {
@@ -3789,12 +3935,13 @@ impl AppState {
     /// Rebuild transcript entries, tool cards and token totals from persisted
     /// messages (session switch / initial history load).
     pub fn load_messages(&mut self, messages: &[Message]) {
-        self.load_messages_with(messages, || None);
+        self.load_messages_with(messages, HashMap::new(), || None);
     }
 
     fn load_messages_with(
         &mut self,
         messages: &[Message],
+        mut failures: HashMap<Uuid, opencode_core::agent::PromptFailure>,
         protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
     ) {
         self.rewind_window.include(messages);
@@ -3838,10 +3985,11 @@ impl AppState {
             // with leading results. Its first new prompt or reply ends it.
             let mut leading = matches!(message.role, Role::User | Role::Assistant);
             let mut has_result = false;
-            // Only restore child status and task counts from unique, native call/result
+            // Only restore child status, task counts and patch proposals from unique, native call/result
             // pairs. Legacy inline, ambiguous and partial rows retain the
             // invocation status without inventing a process outcome.
             let mut identifiers = HashMap::new();
+            let mut patch_calls = 0usize;
             let has_receipt = |part: &MessagePart| {
                 matches!(
                     part,
@@ -3849,10 +3997,13 @@ impl AppState {
                         | MessagePart::ToolResult { name, exit_code: Some(_), .. } if name == "bash"
                 ) || matches!(part,
                     MessagePart::ToolCall { name, .. } | MessagePart::ToolResult { name, .. }
-                    if name == "todowrite")
+                    if name == "todowrite" || name == "apply_patch")
             };
             if first_seen && !message.id.is_nil() && message.parts.iter().any(has_receipt) {
                 for part in &message.parts {
+                    if matches!(part, MessagePart::ToolCall { name, .. } if name == "apply_patch") {
+                        patch_calls += 1;
+                    }
                     if let MessagePart::ToolCall { call_id, .. }
                     | MessagePart::ToolResult { call_id, .. } = part
                     {
@@ -3972,6 +4123,16 @@ impl AppState {
                                 }
                             });
                         card.message_id = Some(message.id);
+                        if owned
+                            && first_seen
+                            && visible
+                            && patch_calls == 1
+                            && identifiers.get(call_id.as_str()) == Some(&true)
+                        {
+                            card.capture_patch_request(self, message.session_id, || {
+                                protected.as_ref()
+                            });
+                        }
                         // Persistence proves a request, never a running process.
                         // A paired result below replaces this provisional state.
                         card.status = ToolStatus::Unknown;
@@ -4075,6 +4236,25 @@ impl AppState {
                         if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
                             card.finish(output, status, *truncated, images, None, elapsed);
                             card.task_receipt = task_receipt;
+                            if card.patch_request.is_some()
+                                && (!paired
+                                    || !first_seen
+                                    || exit_code.is_some()
+                                    || !documents.is_empty()
+                                    || !recordings.is_empty()
+                                    || !position
+                                        .checked_sub(1)
+                                        .and_then(|p| messages.get(p))
+                                        .is_some_and(|before| {
+                                            before.role == Role::Assistant
+                                                && Some(before.id) == card.message_id
+                                        })
+                                    || messages
+                                        .get(position + 1)
+                                        .is_some_and(|next| next.role == Role::Tool))
+                            {
+                                card.patch_request = None;
+                            }
                             if let Some(code) = exit_code.filter(|_| paired) {
                                 card.process_result(code);
                             }
@@ -4108,6 +4288,23 @@ impl AppState {
                     }
                     // Provider replay and non-display metadata stay private.
                     _ => {}
+                }
+            }
+            // A passive status, not a live error, retry offer or model row.
+            if first_seen && message.role == Role::User {
+                if let Some(failure) = failures.remove(&message.id) {
+                    use opencode_core::agent::PromptFailure;
+                    let text = match failure {
+                        PromptFailure::AccessDenied => "Access denied",
+                        PromptFailure::RateLimited => "Rate limited",
+                        PromptFailure::Rejected => "Request rejected",
+                        PromptFailure::Connection => "Connection failed",
+                        PromptFailure::Failed => "Provider error",
+                    };
+                    self.transcript.push(TranscriptEntry::Notice {
+                        kind: NoticeKind::Error,
+                        text: text.to_owned(),
+                    });
                 }
             }
             // Only a pure legacy user result row can continue the prior
@@ -4458,6 +4655,26 @@ impl AppState {
                     }
                 }
                 card.diff_origin = diff::Origin::start(self, *session_id, name);
+                if name == "apply_patch" {
+                    let first = self.first_live_tool.unwrap_or(self.transcript.len());
+                    // Request-only filenames are useful for a standalone patch.
+                    // In a batch they can look like part of a sibling's change
+                    // receipt. Keep only verified diffs there, including replay.
+                    let mut standalone = true;
+                    for entry in self.transcript.iter_mut().skip(first).rev() {
+                        if let TranscriptEntry::Tool(other) = entry {
+                            if other.message_id == Some(*message_id)
+                                && (other.call_id == *call_id || other.name == "apply_patch")
+                            {
+                                other.patch_request = None;
+                                standalone = false;
+                            }
+                        }
+                    }
+                    if standalone {
+                        card.capture_patch_request(self, *session_id, || protected.as_ref());
+                    }
+                }
                 self.begin_file_report(&card, guard);
                 // Progress carries no assistant ID. A second outstanding call
                 // with the same ID makes either possible owner ambiguous.
@@ -4546,6 +4763,19 @@ impl AppState {
                     })
                 });
                 if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
+                    if card.patch_request.is_some()
+                        && (card.status != ToolStatus::Running
+                            || card.started_at.is_none()
+                            || card.message_id != Some(*message_id)
+                            || card.name != *name
+                            || exit_code.is_some()
+                            || card
+                                .diff_origin
+                                .as_ref()
+                                .is_none_or(|owner| owner.session != *session_id))
+                    {
+                        card.patch_request = None;
+                    }
                     if (card.task_receipt.is_some() || card.question_receipt.is_some())
                         && (card.status != ToolStatus::Running
                             || card.started_at.is_none()
@@ -4699,6 +4929,7 @@ impl AppState {
                 self.turn_finished_seen = true;
                 // T101: a finished turn can never still be waiting on a form;
                 // drop any stale ask-user state so the composer is usable.
+                self.question_access = None;
                 self.pending_question = None;
                 self.question_backlog.clear();
                 // T111: same for a masked secret prompt / queue.
@@ -4952,6 +5183,7 @@ impl AppState {
         self.busy = false;
         self.cancelling = false;
         self.turn_finished_seen = true;
+        self.question_access = None;
         self.pending_question = None;
         self.question_backlog.clear();
         self.pending_secret = None;
@@ -5028,6 +5260,7 @@ impl AppState {
     }
 
     fn promote_permission_backlog(&mut self) {
+        self.question_access = None;
         if self.pending_permission.is_none() {
             self.pending_permission =
                 self.permission_backlog
@@ -6050,7 +6283,7 @@ impl AppState {
         self.agents
             .iter()
             .enumerate()
-            .filter_map(|(index, agent)| agent.primary.then_some(index))
+            .filter_map(|(index, agent)| self.agent_labels.selectable(agent).then_some(index))
             .collect()
     }
 
@@ -6093,6 +6326,9 @@ impl AppState {
         if !self.tab_idle() {
             return;
         }
+        // Rows and local credentials can change between picker visits. Take
+        // one view now and use it for every query and paint until dismissal.
+        self.agent_labels.refresh(&self.agents);
         let Some((menu, selected)) = agent_menu::AgentMenu::open(self) else {
             self.push_notice(
                 NoticeKind::Warning,
@@ -6154,9 +6390,10 @@ impl AppState {
                 available.extend(
                     self.agents
                         .iter()
-                        .filter(|agent| agent.primary && agent.id != "build")
+                        .filter(|agent| self.agent_labels.selectable(agent) && agent.id != "build")
                         .map(|agent| agent.id.clone()),
                 );
+                let trimmed = self.agent_labels.requested(trimmed);
                 self.push_notice(
                     NoticeKind::Error,
                     format!(
@@ -6171,7 +6408,7 @@ impl AppState {
 
     fn apply_agent_selection(&mut self, target: Option<String>) -> (Vec<Effect>, bool) {
         if self.active_agent == target {
-            let label = target.as_deref().unwrap_or("build");
+            let label = self.agent_labels.name(target.as_deref().unwrap_or("build"));
             self.push_notice(NoticeKind::Info, format!("Already using agent `{label}`"));
             return (Vec::new(), true);
         }
@@ -6180,6 +6417,7 @@ impl AppState {
     }
 
     fn push_subagent_only_agent_notice(&mut self, name: &str) {
+        let name = self.agent_labels.requested(name);
         self.push_notice(
             NoticeKind::Error,
             format!(
@@ -6718,10 +6956,60 @@ impl AppState {
         self.question_backlog.push_back(pending);
     }
 
+    fn child_access_pair(&self) -> Option<(Uuid, Uuid)> {
+        let form = self.pending_question.as_ref()?;
+        let permission = self.pending_permission.as_ref()?;
+        let owner = self.session_id?;
+        (form.session_id == owner
+            && permission.request.session_id != owner
+            && !form.submitting
+            && self.overlay.is_none()
+            && !self.cancelling
+            && !self.directory_blurred
+            && self.pending_secret.is_none()
+            && self.permission_note.is_none()
+            && self.permission_current())
+        .then_some((form.question_id, permission.request.id))
+    }
+
+    pub(super) fn offered_child_access(&self) -> Option<Uuid> {
+        let (_, request) = self.child_access_pair()?;
+        self.pending_permission
+            .as_ref()?
+            .answered
+            .is_none()
+            .then_some(request)
+    }
+
+    pub(super) fn reviewing_child_access(&self) -> bool {
+        self.question_access.is_some() && self.question_access == self.child_access_pair()
+    }
+
+    pub(super) fn switch_child_access(&mut self) {
+        if self.reviewing_child_access() {
+            self.question_access = None;
+        } else {
+            let Some(request) = self.offered_child_access() else {
+                return;
+            };
+            if !self
+                .current_question_page()
+                .is_some_and(|page| page.shown && page.child_permission == Some(request))
+            {
+                return;
+            }
+            self.question_access = self.child_access_pair();
+        }
+        // A queued key, mouse release or grant must not cross this boundary.
+        self.question_page = None;
+        self.question_pointer.cancel();
+        self.invalidate_permission_frame();
+    }
+
     pub(super) fn focused_question(&self) -> Option<&QuestionModal> {
         self.pending_question
             .as_ref()
-            .filter(|_| !self.editing_masked_field())
+            .filter(|_| !self.editing_masked_field() && !self.reviewing_child_access())
     }
 
     fn editing_masked_field(&self) -> bool {
@@ -6756,6 +7044,7 @@ impl AppState {
             .as_ref()
             .is_some_and(|modal| modal.question_id == resolved.id);
         if matches_active {
+            self.question_access = None;
             if let Some(modal) = self.pending_question.take() {
                 self.record_question_outcome(&modal, resolved.status);
             }
@@ -6833,6 +7122,7 @@ impl AppState {
     /// T101: clear every ask-user form/queue entry (cancel turn, session
     /// switch, TUI quit).
     pub fn clear_questions(&mut self) {
+        self.question_access = None;
         self.pending_question = None;
         self.question_backlog.clear();
     }
@@ -6846,6 +7136,7 @@ impl AppState {
             .as_ref()
             .is_some_and(|modal| modal.question_id == question_id);
         if matches_active {
+            self.question_access = None;
             self.pending_question = None;
             self.promote_question_backlog();
             self.push_notice(
@@ -6865,6 +7156,7 @@ impl AppState {
     /// active one). Called by the host when the broker emits
     /// `SecretRequestEvent::Requested`.
     pub fn present_secret_request(&mut self, pending: PendingSecretRequest) {
+        self.question_access = None;
         self.invalidate_permission_frame();
         self.interrupt_review();
         if self.pending_secret.is_none() {
@@ -7805,7 +8097,7 @@ impl AppState {
         let chars = self.composer.chars();
         // Prompt arguments never initiate a file lookup.
         let prompt = chars.first() == Some(&'/')
-            && ["/init", "/review"].into_iter().any(|verb| {
+            && ["/init", "/review", "/export"].into_iter().any(|verb| {
                 chars.get(verb.len()).is_some_and(|c| c.is_whitespace())
                     && chars[..verb.len()]
                         .iter()

@@ -2482,6 +2482,142 @@ fn current_opencode_import_recognizes_named_empty_sessions_and_replaces_location
 }
 
 #[test]
+fn opencode_visible_content_requires_matching_declared_owners_before_storage() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let file = lab.paths.workspace_root.join("input.json");
+    let mut export = current_opencode_export();
+    export["messages"] = json!([
+        {"type":"user","id":"msg_q","text":"PRIVATE question","files":[
+            {"mime":"image/png","data":"iVBORw0KGgo=","source":{"type":"inline"}}
+        ]},
+        {"type":"assistant","id":"msg_a","content":[{"type":"text","text":"PRIVATE answer"}]},
+        {"info":{"id":"msg_b","role":"user"},"parts":[
+            {"type":"text","text":"PRIVATE legacy"},
+            {"type":"file","mime":"image/png","url":"data:image/png;base64,iVBORw0KGgo="}
+        ]}
+    ]);
+    let reject = |wire: String, media: bool| {
+        std::fs::write(&file, wire).unwrap();
+        for prefix in [&["session", "import"][..], &["import"]] {
+            let mut args = prefix.to_vec();
+            args.extend(["input.json", "--skip-existing"]);
+            if media {
+                args.extend(["--from-opencode", "--include-media", "--json"]);
+            }
+            let out = lab.offline(&args);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(err.contains("OpenCode"), "{err}");
+            for raw in ["PRIVATE", "iVBOR", "msg_", "ses_", "input.json"] {
+                assert!(!err.contains(raw), "{err}");
+            }
+            assert!(!lab.root.path().join("data").exists());
+            assert!(!lab.root.path().join("state").exists());
+        }
+    };
+    for (path, field, value, media) in [
+        ("/messages/0", "sessionID", json!("ses_PRIVATE"), false),
+        ("/messages/1", "messageID", json!("msg_PRIVATE"), false),
+        (
+            "/messages/1/content/0",
+            "sessionID",
+            json!("ses_PRIVATE"),
+            false,
+        ),
+        ("/messages/1/content/0", "messageID", json!("msg_q"), false),
+        ("/messages/2/info", "sessionID", Value::Null, false),
+        (
+            "/messages/2/parts/0",
+            "messageID",
+            json!({"bad":"PRIVATE"}),
+            false,
+        ),
+        (
+            "/messages/2/parts/0",
+            "sessionID",
+            json!("ses_PRIVATE"),
+            false,
+        ),
+        ("/messages/2", "id", json!("msg_PRIVATE"), false),
+        ("/messages/0/files/0", "messageID", json!("msg_a"), true),
+        ("/messages/0/files/0", "sessionID", Value::Null, true),
+        (
+            "/messages/2/parts/1",
+            "sessionID",
+            json!("ses_PRIVATE"),
+            true,
+        ),
+        ("/messages/2/parts/1", "messageID", json!(""), true),
+    ] {
+        let mut bad = export.clone();
+        bad.pointer_mut(path).unwrap()[field] = value;
+        reject(bad.to_string(), media);
+    }
+    for (field, media) in [
+        (r#""id":"msg_q""#, false),
+        (r#""type":"text""#, false),
+        (r#""mime":"image/png""#, true),
+    ] {
+        let wire = export.to_string().replacen(
+            field,
+            &format!(r#"{field},"sessionID":"ses_dddddddd0004","sessionID":"ses_dddddddd0004""#),
+            1,
+        );
+        assert_ne!(wire, export.to_string());
+        reject(wire, media);
+    }
+}
+
+#[test]
+fn opencode_owner_checks_preserve_visible_rows_and_skip_unrelated_parts() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let mut export = current_opencode_export();
+    export["messages"] = json!([
+        {"type":"user","id":"msg_q","text":"Keep","sessionID":"ses_dddddddd0004","files":[
+            {"data":"iVBORw0KGgo=","mime":"image/png","source":{"type":"inline"},"messageID":"msg_q"},
+            {"data":"private","mime":"unknown","sessionID":null}
+        ]},
+        {"type":"assistant","id":"msg_a","content":[
+            {"type":"text","ignored":true,"text":"private","messageID":1},
+            {"type":"tool","sessionID":"ses_other"},
+            {"type":"text","text":"Reply","messageID":"msg_a"}
+        ]},
+        {"info":{"id":"msg_l","role":"user","sessionID":"ses_dddddddd0004"},"parts":[
+            {"type":"text","messageID":"msg_l","text":"Followup"},
+            {"type":"file","url":"file:///private","mime":"image/png","sessionID":null}
+        ]},
+        {"type":"user","hidden":true,"text":"private","sessionID":false}
+    ]);
+    std::fs::write(
+        lab.paths.workspace_root.join("input.json"),
+        export.to_string(),
+    )
+    .unwrap();
+    let out = lab.offline(&[
+        "session",
+        "import",
+        "input.json",
+        "--from-opencode",
+        "--include-media",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = Uuid::parse_str(receipt["session_id"].as_str().unwrap()).unwrap();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let rows = repo.load_messages(id).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|m| m.session_id == id));
+    assert_eq!(receipt["parts"], 4);
+    assert_eq!(rows[0].parts[0], MessagePart::text("Keep"));
+    assert_eq!(rows[1].parts, [MessagePart::text("Reply")]);
+    assert_eq!(rows[2].parts, [MessagePart::text("Followup")]);
+}
+
+#[test]
 fn current_opencode_import_is_text_only_and_deduplicates_with_explicit_imports() {
     let lab = Lab::new();
     std::fs::remove_file(&lab.paths.project_config).unwrap();
@@ -3425,4 +3561,464 @@ fn session_id_pipes_keep_scope_filters_archive_and_search_order_without_copying_
     );
     assert_eq!(db.list_sessions().unwrap(), before);
     assert!(!lab.root.path().join("state").exists());
+}
+
+#[test]
+fn opencode_transfer_requires_an_explicit_chat_on_a_pipe_before_any_output_or_database_access() {
+    let lab = Lab::new();
+    let file = lab.paths.workspace_root.join("chosen.json");
+    for args in [
+        &["session", "export", "--to-opencode"][..],
+        &["export", "--to-opencode", "--json", "--sanitize"],
+        &[
+            "session",
+            "export",
+            "--to-opencode",
+            "--pick",
+            "-o",
+            "chosen.json",
+        ],
+    ] {
+        let result = lab.offline(args);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Pass a session ID"));
+        assert!(!database_path(&lab.paths).exists() && !file.exists());
+    }
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    db.create_session(
+        &NewSession::new(normalize_path(&lab.paths.workspace_root), "test")
+            .with_title("NEVER_IMPLICIT"),
+    )
+    .unwrap();
+    let denied = lab.offline(&["session", "export", "--to-opencode"]);
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&denied.stderr).contains("NEVER_IMPLICIT"));
+}
+
+#[test]
+fn opencode_independent_sanitized_backups_never_collapse_to_one_chat() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let root = &lab.paths.workspace_root;
+    std::fs::create_dir(root.join("other")).unwrap();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for payload in ["private question one", "private question two"] {
+        let source = db
+            .create_session(
+                &NewSession::new(normalize_path(root), "source").with_title("private title"),
+            )
+            .unwrap();
+        db.append_message(&Message::text(
+            source.id,
+            Role::User,
+            payload,
+            source.created_at,
+        ))
+        .unwrap();
+        let out = lab.offline(&[
+            "export",
+            &source.id.to_string(),
+            "--to-opencode",
+            "--sanitize",
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("private"));
+        std::fs::write(root.join("source.json"), out.stdout).unwrap();
+        // A replay of the same file is also inconclusive. Neither external
+        // IDs nor the identical placeholder can establish chat identity.
+        for args in [
+            &[
+                "session",
+                "import",
+                "source.json",
+                "--directory",
+                "other",
+                "--skip-existing",
+                "--json",
+            ][..],
+            &[
+                "import",
+                "source.json",
+                "--directory",
+                "other",
+                "--skip-existing",
+                "--json",
+                "--from-opencode",
+            ],
+        ] {
+            let out = lab.offline(args);
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+            let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(r["skipped"], false);
+            assert!(r["warning"].as_str().unwrap().contains("fully compare"));
+            let id = Uuid::parse_str(r["session_id"].as_str().unwrap()).unwrap();
+            assert!(ids.insert(id));
+            assert_ne!(id, source.id);
+            let rows = db.load_messages(id).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].parts, [MessagePart::text("[redacted: text]")]);
+        }
+        assert_eq!(
+            db.load_messages(source.id).unwrap()[0].parts,
+            [MessagePart::text(payload)]
+        );
+        let full = lab.offline(&["export", &source.id.to_string(), "--to-opencode"]);
+        assert!(full.status.success(), "{full:?}");
+        std::fs::write(root.join("full.json"), full.stdout).unwrap();
+        let import_full = || {
+            let out = lab.offline(&[
+                "session",
+                "import",
+                "full.json",
+                "--directory",
+                "other",
+                "--skip-existing",
+                "--json",
+            ]);
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let saved = import_full();
+        let copy = Uuid::parse_str(saved["session_id"].as_str().unwrap()).unwrap();
+        assert_ne!(copy, source.id);
+        assert_eq!(
+            db.load_messages(copy).unwrap()[0].parts,
+            [MessagePart::text(payload)]
+        );
+        assert_eq!(import_full(), json!({"skipped":true}));
+    }
+    assert_eq!(db.list_sessions().unwrap().len(), 8);
+}
+
+#[test]
+fn opencode_only_complete_redaction_markers_are_inconclusive() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let mut export = current_opencode_export();
+    let file = lab.paths.workspace_root.join("input.json");
+    for (text, answer, inconclusive) in [
+        (
+            "[redacted]",
+            "[redacted: text, tool_call, tool_result, recording]",
+            true,
+        ),
+        ("[redacted: text]", "actual answer", false),
+        ("[redacted: text] was the question", "[redacted]", false),
+        ("[redacted: unknown]", "[redacted]", false),
+        ("[redacted:text:msg_qa] said yes", "[redacted]", false),
+        ("[redacted:text:msg_qa]", "[redacted:text:msg_answer]", true),
+    ] {
+        export["messages"] = json!([
+            {"type":"user","id":"msg_qa","text":text,"time":{"created":1},
+             "files":[{"name":"ignored","source":{"type":"uri","uri":"file:///private"}}]},
+            {"type":"assistant","id":"msg_answer","agent":"build","model":{"id":"source","providerID":"local"},
+             "time":{"created":2,"completed":2},"content":[
+                {"type":"text","text":answer},
+                {"type":"text","text":"private","hidden":true},
+                {"type":"tool","output":"not evidence"}
+            ]}
+        ]);
+        std::fs::write(&file, export.to_string()).unwrap();
+        let run = || {
+            let out = lab.offline(&[
+                "session",
+                "import",
+                "input.json",
+                "--skip-existing",
+                "--json",
+            ]);
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let first = run();
+        assert_eq!(first["skipped"], false);
+        assert_eq!(first.get("warning").is_some(), inconclusive);
+        let replay = run();
+        if inconclusive {
+            assert_eq!(replay["skipped"], false);
+            assert_ne!(first["session_id"], replay["session_id"]);
+            let out = lab.offline(&["import", "input.json", "--skip-existing"]);
+            assert!(
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stderr).contains("fully compare")
+            );
+        } else {
+            assert_eq!(replay, json!({"skipped":true}));
+        }
+    }
+    let defaults = lab.offline(&["import", "input.json", "--json"]);
+    assert!(defaults.status.success() && defaults.stderr.is_empty());
+    let receipt: Value = serde_json::from_slice(&defaults.stdout).unwrap();
+    assert!(receipt.get("warning").is_none() && receipt.get("skipped").is_none());
+
+    // Real evidence may also come from a deliberately included attachment.
+    export["messages"][0]["files"] = json!([
+        {"mime":"image/png","source":{"type":"inline"},"data":"iVBORw0KGgo="}
+    ]);
+    std::fs::write(file, export.to_string()).unwrap();
+    let media = || {
+        let out = lab.offline(&[
+            "import",
+            "input.json",
+            "--from-opencode",
+            "--include-media",
+            "--skip-existing",
+            "--json",
+        ]);
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let attached = media();
+    assert_eq!(attached["parts"], 3);
+    assert!(attached.get("warning").is_none());
+    assert_eq!(media(), json!({"skipped":true}));
+}
+
+#[test]
+fn opencode_transfer_files_round_trip_as_current_text_including_redacted_and_empty_chats() {
+    for (sanitize, empty) in [(false, false), (true, false), (true, true), (false, true)] {
+        let lab = Lab::new();
+        let target = lab.root.path().join("destination");
+        std::fs::create_dir(&target).unwrap();
+        let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+        let key = normalize_path(&lab.paths.workspace_root);
+        let session = db
+            .create_session(&NewSession::new(&key, "ORIGINAL_ROUTE").with_title("Original title"))
+            .unwrap();
+        if !empty {
+            for (role, content) in [
+                (Role::User, "Visible prompt"),
+                (Role::Assistant, "Visible answer"),
+            ] {
+                db.append_message(&Message::text(
+                    session.id,
+                    role,
+                    content,
+                    session.created_at,
+                ))
+                .unwrap();
+            }
+        }
+        let id = session.id.to_string();
+        let out = "private-destination.json";
+        let mut args = vec![
+            "session",
+            "export",
+            "-s",
+            &id,
+            "--to-opencode",
+            "-o",
+            out,
+            "--json",
+        ];
+        if sanitize {
+            args.push("--sanitize");
+        }
+        let written = lab.offline(&args);
+        assert!(
+            written.status.success() && written.stderr.is_empty(),
+            "{written:?}"
+        );
+        let bytes = std::fs::read(lab.paths.workspace_root.join(out)).unwrap();
+        let count = if empty { 0 } else { 2 };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&written.stdout).unwrap(),
+            json!({"format":"opencode","sanitized":sanitize,"messages":count,"bytes":bytes.len()})
+        );
+        let repeat = lab.offline(&args);
+        assert!(!repeat.status.success() && repeat.stdout.is_empty());
+        assert_eq!(
+            std::fs::read(lab.paths.workspace_root.join(out)).unwrap(),
+            bytes
+        );
+        let imported = lab.run(&[
+            "session",
+            "import",
+            out,
+            "--directory",
+            target.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(imported.status.success(), "{imported:?}");
+        let result: Value = serde_json::from_slice(&imported.stdout).unwrap();
+        assert_eq!(result["source"], "opencode_text");
+        assert_eq!(result["messages"], count);
+        let new = db
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id != session.id)
+            .unwrap();
+        assert_eq!(
+            new.workspace_path,
+            normalize_path(&canonicalize_workspace(&target).unwrap())
+        );
+        assert_ne!(new.model_id, "ORIGINAL_ROUTE");
+        let messages = db.load_messages(new.id).unwrap();
+        assert_eq!(messages.len(), count);
+        if !empty {
+            for (row, role, original) in [
+                (&messages[0], Role::User, "Visible prompt"),
+                (&messages[1], Role::Assistant, "Visible answer"),
+            ] {
+                assert_eq!(row.role, role);
+                assert_eq!(
+                    row.parts,
+                    vec![MessagePart::text(if sanitize {
+                        "[redacted: text]"
+                    } else {
+                        original
+                    })]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn opencode_transfer_refuses_recordings_but_can_emit_their_public_shape() {
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let session = db
+        .create_session(&NewSession::new(
+            normalize_path(&lab.paths.workspace_root),
+            "test",
+        ))
+        .unwrap();
+    db.append_message(&Message::new(
+        session.id,
+        Role::User,
+        vec![MessagePart::recording(
+            "audio/wav",
+            "AQ==",
+            Some("hidden.wav".into()),
+        )],
+        42,
+    ))
+    .unwrap();
+    let id = session.id.to_string();
+    for args in [
+        &["export", &id, "--to-opencode"][..],
+        &[
+            "export",
+            &id,
+            "--to-opencode",
+            "--include-recordings",
+            "-o",
+            "clip.json",
+        ],
+    ] {
+        let blocked = lab.offline(args);
+        assert!(!blocked.status.success() && blocked.stdout.is_empty());
+        assert!(!lab.paths.workspace_root.join("clip.json").exists());
+    }
+    let ok = lab.offline(&["export", &id, "--to-opencode", "--sanitize"]);
+    assert!(ok.status.success(), "{ok:?}");
+    let text = String::from_utf8(ok.stdout).unwrap();
+    assert!(
+        text.contains("[redacted: recording]")
+            && !text.contains("AQ==")
+            && !text.contains("hidden.wav")
+    );
+}
+
+#[test]
+fn opencode_project_summaries_can_select_one_local_identity_before_counting() {
+    use opencode_storage::snapshots::workspace_hash;
+    let lab = Lab::new();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let local_id = workspace_hash(&lab.paths.workspace_root);
+    let unmounted = "Q:/Archive/Project with spaces";
+    let other_id = workspace_hash(std::path::Path::new(unmounted));
+    let first = db.create_session(&NewSession::new(&key, "test")).unwrap();
+    let second = seed(&db, unmounted, None);
+    seed(&db, unmounted, Some(second));
+    let archived = seed(&db, unmounted, None);
+    db.set_session_archived(archived, true).unwrap();
+    let args = ["session", "list", "--format", "opencode"];
+    let read = |flags: &[&str]| {
+        let output = lab.offline(&[&args[..], flags].concat());
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        let json = String::from_utf8(output.stdout).unwrap();
+        assert!(!json.contains("private prompt"));
+        serde_json::from_str::<Vec<Value>>(&json).unwrap()
+    };
+    let old = read(&[]);
+    assert_eq!(old.len(), 1);
+    assert!(old[0].get("projectId").is_none());
+    let here = read(&["--project", "current"]);
+    assert_eq!(
+        here,
+        vec![json!({
+            "id":first.id,"updated":first.updated_at,"created":first.created_at,
+            "projectId":local_id,"directory":key,
+        })]
+    );
+    let both = read(&["--project", "all", "-n", "2"]);
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0]["id"], json!(second));
+    assert_eq!(both[0]["projectId"], other_id);
+    assert_eq!(both[0]["directory"], unmounted);
+    assert_eq!(both[1], here[0]);
+    let recovered = both[0]["projectId"].as_str().unwrap();
+    assert_eq!(read(&["--project", recovered]), vec![both[0].clone()]);
+    assert_eq!(
+        read(&["--project", &local_id.to_ascii_uppercase(), "-n", "1"]),
+        here
+    );
+    assert!(read(&["--project", recovered, "--since", "2999-01-01"]).is_empty());
+    assert!(read(&["--project", &"f".repeat(64)]).is_empty());
+    let past = read(&["--project", recovered, "--archived"]);
+    assert_eq!(past.len(), 1);
+    assert_eq!(past[0]["id"], json!(archived));
+    assert_eq!(past[0]["projectId"], recovered);
+    assert!(read(&["--archived", "--project", "current"]).is_empty());
+}
+
+#[test]
+fn opencode_project_selection_is_explicit_and_rejected_before_profile_creation() {
+    let lab = Lab::new();
+    for bad in [
+        &["--project", "all"][..],
+        &["--format", "json", "--project", "all"],
+        &["--format", "opencode", "--project", "private-query"],
+        &["--format", "opencode", "--project", "ARCHIVE"],
+        &["--format", "opencode", "--project", ""],
+        &[
+            "--format",
+            "opencode",
+            "--project",
+            "all",
+            "--search",
+            "private-query",
+        ],
+    ] {
+        let out = lab.offline(&[&["session", "list", "--log-level", "debug"][..], bad].concat());
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(!message.contains("private-query"));
+        assert!(
+            message.contains("--project") || message.contains("--search"),
+            "{message}"
+        );
+    }
+    let out = lab.offline(&[
+        "session",
+        "list",
+        "--format",
+        "opencode",
+        "--project",
+        "all",
+    ]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"[]\n");
+    for name in ["cfg", "state", "data"] {
+        assert!(!lab.root.path().join(name).exists(), "{name}");
+    }
 }

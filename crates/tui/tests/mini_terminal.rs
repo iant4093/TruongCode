@@ -12052,6 +12052,62 @@ fn terminal_session_export_bare_empty_verifies_scope_history_and_sidecars() {
 }
 
 #[test]
+fn terminal_opencode_transfer_needs_a_picker_choice_and_names_the_requested_disclosure() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let session = db
+        .create_session(
+            &NewSession::new(normalize_path(&paths.workspace_root), "test")
+                .with_title("Selected conversation"),
+        )
+        .unwrap();
+    db.append_message(&Message::text(
+        session.id,
+        Role::User,
+        "TEXT_ONLY_MESSAGE",
+        session.created_at,
+    ))
+    .unwrap();
+    for redacted in [true, false] {
+        let mut args = vec!["session", "export", "--to-opencode"];
+        if redacted {
+            args.push("--sanitize");
+        }
+        for cancel in [true, false] {
+            let mut term = launch_export(root.path(), &paths.workspace_root, &args);
+            term.wait(if redacted {
+                "OpenCode redacted chat"
+            } else {
+                "OpenCode title and chat text"
+            });
+            term.wait("Selected conversation");
+            term.wait("Enter Export");
+            term.wait("\x1b[?25h");
+            if cancel {
+                term.send(b"\x1b");
+                assert!(finish_export(&mut term, 130).is_empty());
+            } else {
+                term.send(b"\r");
+                let output = finish_export(&mut term, 0);
+                let data: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(
+                    data["messages"][0]["text"],
+                    if redacted {
+                        "[redacted: text]"
+                    } else {
+                        "TEXT_ONLY_MESSAGE"
+                    }
+                );
+                assert!(Pty::primary(&term.bytes).trim().is_empty());
+            }
+            let shown = String::from_utf8_lossy(&term.bytes);
+            assert!(!shown.contains("TEXT_ONLY_MESSAGE") && !shown.contains("Full JSON"));
+        }
+    }
+}
+
+#[test]
 fn terminal_session_export_bare_console_still_selects_live_history() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());

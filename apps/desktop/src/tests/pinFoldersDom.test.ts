@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { PinFolderHeader } from '../components/PinFolders';
 import { hideContextMenu } from '../components/ContextMenu';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
@@ -161,6 +162,21 @@ async function mount(options: {
 }
 
 describe('grouped pins in the recent sidebar', () => {
+  it('retains the status contrast only while the disabled heading actually shows a signal', () => {
+    const controls = {
+      workspace, folders: [group], owners: new Map(), order: [], revision: 1, owner: 1,
+      move: () => false, blocked: true, toggle: vi.fn(), menu: vi.fn(),
+    };
+    for (const mark of ['approval', 'failed', 'question', 'unread', undefined] as const) {
+      act(() => root.render(createElement(PinFolderHeader, {
+        controls, folder: group, count: 3, active: true, running: 1, mark, unread: mark === 'unread' ? 1 : 0,
+      })));
+      expect(toggle().matches(':disabled')).toBe(true);
+      expect(toggle().hasAttribute('data-pin-signal')).toBe(!!mark);
+      expect(toggle().querySelector('[data-pin-status]')?.getAttribute('data-pin-status')).toBe(mark);
+    }
+  });
+
   it('creates a folder from the keyboard, validates input and keeps drafts, duplicate views and order', async () => {
     await mount();
     const tabs = names();

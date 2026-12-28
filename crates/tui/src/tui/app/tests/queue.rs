@@ -4268,3 +4268,212 @@ async fn interrupted_prompt_undo_refuses_stale_or_nonphysical_decisions() {
         provider.shutdown();
     }
 }
+
+async fn review_resume(host: &mut Host) {
+    let screen = display(host, 106, 28);
+    assert!(screen.contains("Ctrl+R Resume"), "{screen}");
+    ctrl_key(host, 'r').await;
+    assert!(!host.state.followups.running(host.session_id));
+    let review = display(host, 106, 28);
+    assert!(
+        review.contains("Resume queued prompts?")
+            && review.contains("Ctrl+Y Resume")
+            && review.contains("model costs")
+            && review.contains(&host.session_id.to_string()),
+        "{review}"
+    );
+    assert!(
+        review.contains("1. pending one") && review.contains("2. pending two"),
+        "{review}"
+    );
+    assert!(!review.contains("Ctrl+Y Steer") && !review.contains("keep in draft"));
+    assert!(!format!("{:?}", host.state.overlay).contains("pending one"));
+}
+
+#[tokio::test]
+async fn queue_resume_waits_for_success_and_sends_each_confirmed_row_once_in_order() {
+    for cancel in [false, true] {
+        let (arrived, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let provider = MockAnthropic::start_with_gate(
+            vec![
+                text_sse("initial response"),
+                text_sse("one response"),
+                text_sse("two response"),
+            ],
+            Some((arrived, held)),
+        )
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "Test".into());
+        submit_draft(&mut host, "original").await;
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        queue_text(&mut host, "pending one").await;
+        queue_text(&mut host, "pending two").await;
+        host.state.composer.set_text("keep in draft");
+        host.state.composer.move_left();
+        let caret = host.state.composer.cursor();
+        workspace_shortcut(&mut host, 'q').await;
+        review_resume(&mut host).await;
+        let ticket = queue_confirmation(&mut host);
+        host.execute_effect(ticket.clone()).await;
+        host.execute_effect(ticket).await;
+        assert!(host.state.overlay.is_none() && host.state.followups.running(host.session_id));
+        assert_eq!(waiting(&host), ["pending one", "pending two"]);
+        assert_eq!(provider.turn_requests().len(), 1);
+        assert_eq!(host.runner.pending_steers(), 0);
+        if cancel {
+            host.runner.cancel();
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+            assert!(!host.state.followups.running(host.session_id));
+            assert_eq!(waiting(&host), ["pending one", "pending two"]);
+            assert_eq!(provider.turn_requests().len(), 1);
+        } else {
+            release.send(()).unwrap();
+            for busy in [true, true, false] {
+                assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+                assert_eq!(host.state.busy, busy);
+            }
+            assert!(host.state.queued().is_none());
+            let requests = provider.turn_requests();
+            assert_eq!(requests.len(), 3);
+            for (idx, body) in requests.iter().enumerate() {
+                assert_eq!(body.matches("pending one").count(), usize::from(idx >= 1));
+                assert_eq!(body.matches("pending two").count(), usize::from(idx >= 2));
+                assert!(!body.contains("keep in draft"));
+            }
+        }
+        assert_eq!(host.state.composer.text(), "keep in draft");
+        assert_eq!(host.state.composer.cursor(), caret);
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn queue_resume_cannot_approve_an_unread_changed_or_interrupted_sequence() {
+    let endpoint = MockAnthropic::start().await;
+    for case in [
+        "resize",
+        "paste",
+        "focus",
+        "permission",
+        "policy",
+        "agent",
+        "revision",
+        "job",
+        "cancel",
+        "archive",
+        "escape",
+    ] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        prepare_steer_job(&mut host);
+        let owner = host.session_id;
+        for text in ["pending one", "pending two"] {
+            queue_text(&mut host, text).await;
+        }
+        workspace_shortcut(&mut host, 'q').await;
+        ctrl_key(&mut host, 'r').await;
+        assert!(host.state.displayed_queue_steer().is_none());
+        review_resume(&mut host).await;
+        let ticket = queue_confirmation(&mut host);
+        match case {
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(70, 19)).await;
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("y\r".into())).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "permission" => host.state.apply_event(&AgentEvent::PermissionRequested {
+                request: PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id: owner,
+                    action: PermissionAction::Read,
+                    target: "pending".into(),
+                    description: None,
+                },
+            }),
+            "policy" => fixture.write_global_config("[permissions]\nread = 'deny'\n"),
+            "agent" => host.state.active_agent = Some("other".into()),
+            "revision" => host.state.followups.pause(),
+            "job" => host.active_job = Some(host.job_seq + 1),
+            "cancel" => host.runner.cancel(),
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(owner, true)
+                .unwrap(),
+            "escape" => host_key_plain(&mut host, KeyCode::Esc).await,
+            _ => unreachable!(),
+        }
+        host.execute_effect(ticket).await;
+        assert!(!host.state.followups.running(owner), "{case}");
+        assert_eq!(waiting(&host), ["pending one", "pending two"], "{case}");
+        assert_eq!(host.runner.pending_steers(), 0);
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn queue_resume_rejects_filtered_sensitive_and_unread_rows_until_a_complete_review() {
+    let endpoint = MockAnthropic::start().await;
+    for case in ["filter", "secret", "trimmed", "multiline", "pages"] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        prepare_steer_job(&mut host);
+        let long = format!("{} LAST_ROW", "word ".repeat(320));
+        let other = match case {
+            "secret" => "tui-test-key",
+            "trimmed" => " second ",
+            "multiline" => "second\nthird",
+            "pages" => &long,
+            _ => "second",
+        };
+        queue_text(&mut host, "first").await;
+        queue_text(&mut host, other).await;
+        workspace_shortcut(&mut host, 'q').await;
+        if case == "filter" {
+            host.state.handle_paste("first");
+        }
+        display(&mut host, 72, 18);
+        ctrl_key(&mut host, 'r').await;
+        ctrl_key(&mut host, 'y').await;
+        let first = display(&mut host, 72, 18);
+        if case == "pages" {
+            assert!(
+                first.contains("PgDn to review more") && !first.contains("LAST_ROW"),
+                "{first}"
+            );
+            ctrl_key(&mut host, 'y').await;
+            assert!(!host.state.followups.running(host.session_id));
+            for _ in 0..30 {
+                host_key_plain(&mut host, KeyCode::PageDown).await;
+                ctrl_key(&mut host, 'y').await;
+                if display(&mut host, 72, 18).contains("Ctrl+Y Resume") {
+                    break;
+                }
+            }
+            let last = display(&mut host, 72, 18);
+            assert!(
+                last.contains("LAST_ROW") && last.contains("Ctrl+Y Resume"),
+                "{last}"
+            );
+            host_key_plain(&mut host, KeyCode::Esc).await;
+        } else {
+            assert!(!first.contains("Resume queued prompts?"), "{case}: {first}");
+            assert!(host.state.displayed_queue_steer().is_none());
+        }
+        assert!(!host.state.followups.running(host.session_id));
+        assert_eq!(waiting(&host), ["first", other]);
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

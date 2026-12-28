@@ -490,6 +490,7 @@ fn static_values_only_include_visible_clap_choices_on_every_shell() {
             "--method=profile",
             "--method=browse",
             "--method=mcp",
+            "--method=key",
             "--sort=relevance",
             "--completions=powershell",
             "--color=always",
@@ -499,6 +500,8 @@ fn static_values_only_include_visible_clap_choices_on_every_shell() {
         }
         for hidden in [
             "--completions=pwsh",
+            "--method=API key",
+            "--method=KEY",
             "--format=opencode-json",
             "--format=opencode-text",
             "--sort=recent",
@@ -536,6 +539,8 @@ probe auth login openai --method e
 probe login --method=e
 probe auth login openai --method p
 probe login --method=p
+probe auth login openai --method k
+probe login --method=k
 test ! -e bad
 "#;
     let expected = [
@@ -563,6 +568,8 @@ test ! -e bad
         "[--method=env]",
         "[profile]",
         "[--method=profile]",
+        "[key]",
+        "[--method=key]",
     ];
     let bash = invoke(&["--completions", "bash"]);
     let setup = r#"

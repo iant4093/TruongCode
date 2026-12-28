@@ -96,6 +96,32 @@ fn mcp_group_optional_and_required_prompts_are_private_and_need_fresh_browser_co
 }
 
 #[test]
+fn account_visibility_keeps_unlisted_key_values_out_of_group_titles() {
+    let root = tempfile::tempdir().unwrap();
+    let config = group().replace("title=\"Region\"", "title=\"SelectFieldArea\"");
+    let (paths, store) = setup(root.path(), &config);
+    let mut command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["login", "team", "--method=mcp"],
+    );
+    command.env("UNLISTED_API_KEY", " FieldArea ");
+    let mut term = Pty::attach(command, false);
+    wait_for_export_exit(&mut term, 1);
+    let output = String::from_utf8_lossy(&term.bytes);
+    assert!(output.contains("global config.toml"));
+    for omitted in [
+        "FieldArea",
+        "Where data lives",
+        "Local choice",
+        "Starting OAuth",
+    ] {
+        assert!(!output.contains(omitted));
+    }
+    assert!(!paths.auth_file.exists() && store.read_all_servers().unwrap().is_empty());
+}
+
+#[test]
 fn mcp_group_titles_matching_private_accounts_are_never_displayed() {
     for mode in ["saved", "header", "provider"] {
         let dir = tempfile::tempdir().unwrap();

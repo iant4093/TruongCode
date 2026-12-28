@@ -87,7 +87,7 @@ pub struct QueueMenu {
     pub(super) painted: Option<Source>,
     job: Option<u64>,
     pub(super) merge: Option<Box<MergeFrame>>,
-    ticket: Option<(Uuid, Source)>,
+    ticket: Option<(Uuid, Source, QueuePlan)>,
     pub(super) review: Option<Box<Review>>,
 }
 
@@ -797,7 +797,11 @@ impl AppState {
         }
         if menu.review.is_some()
             || menu.ticket.is_some()
-            || (!menu.deleting && ctrl && matches!(key.code, KeyCode::Char('s' | 'S')))
+            || (!menu.deleting
+                && ctrl
+                && (matches!(key.code, KeyCode::Char('s' | 'S'))
+                    || matches!(key.code, KeyCode::Char('r' | 'R'))
+                        && self.keymap.queued_action(key).is_none()))
         {
             return self.queue_steer_key(key);
         }
@@ -1064,8 +1068,21 @@ impl Target {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum QueuePlan {
+    Steer,
+    Resume,
+}
+
+pub(super) struct Reviewed {
+    pub source: Source,
+    pub plan: QueuePlan,
+    pub target: Option<Arc<Target>>,
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Review {
+    pub plan: QueuePlan,
     pub target: Arc<Target>,
     pub source: Source,
     pub page: Page,
@@ -1114,6 +1131,50 @@ impl AppState {
         })
     }
 
+    /// Ctrl+R only reviews the complete ordered list for this foreground
+    /// turn. A filter, another owner's receipt or a special draft is never
+    /// silently included in a batch of ordinary follow-ups.
+    pub(super) fn may_resume_queue(&self) -> bool {
+        let Some(source) = self.queue_source() else {
+            return false;
+        };
+        let Overlay::Queue(menu) = &self.overlay else {
+            return false;
+        };
+        let key = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        self.keymap.queued_action(key).is_none()
+            && !self.directory_blurred
+            && !self.cancelling
+            && !menu.filter_rejected
+            && !menu.click_wait
+            && menu.query.is_empty()
+            && self.followups.can_resume(source.session, source.job)
+            && self.queued().is_some_and(|queue| {
+                !queue.is_empty()
+                    && menu.matches.iter().copied().eq(0..queue.len())
+                    && queue.iter().enumerate().all(|(idx, text)| {
+                        self.followups.mergeable(source.session, idx)
+                            && Self::plain_enter_line(text)
+                            && !text.contains(['\r', '\n', '\t'])
+                    })
+            })
+    }
+
+    pub(super) fn resume_reviewed_queue(&mut self, source: Source) {
+        if self.queue_source() == Some(source)
+            && self.may_resume_queue()
+            && self.followups.resume(source.session, source.job)
+        {
+            self.close_queue();
+            self.push_notice(
+                NoticeKind::Info,
+                "Queue resumed. Each follow-up waits for the previous turn to succeed.",
+            );
+        } else {
+            self.reject_queue_steer(STALE);
+        }
+    }
+
     pub(super) fn awaiting_queue_frame(&self) -> bool {
         matches!(&self.overlay,Overlay::Queue(menu)
             if menu.click_wait || menu.deleting && !menu.confirmation_visible
@@ -1130,6 +1191,7 @@ impl AppState {
         let review = menu.review.as_deref()?;
         let target = &review.target;
         (review.source == source
+            && (review.plan != QueuePlan::Resume || self.may_resume_queue())
             && self.active_agent == target.agent
             && self.mode == target.owner.mode
             && self.model_id == target.owner.model_id
@@ -1148,11 +1210,11 @@ impl AppState {
         }
     }
 
-    pub(super) fn queue_ticket(&mut self, id: Uuid) -> Option<(Source, Option<Arc<Target>>)> {
+    pub(super) fn queue_ticket(&mut self, id: Uuid) -> Option<Reviewed> {
         let Overlay::Queue(menu) = &mut self.overlay else {
             return None;
         };
-        let (ticket, source) = menu.ticket?;
+        let (ticket, source, plan) = menu.ticket?;
         if ticket != id {
             return None;
         }
@@ -1163,22 +1225,30 @@ impl AppState {
             .map(|review| Arc::clone(&review.target));
         let valid = if review.is_some() {
             self.displayed_queue_steer()
-                .is_some_and(|(r, _)| r.visible && r.page.complete())
+                .is_some_and(|(r, _)| r.plan == plan && r.visible && r.page.complete())
         } else {
             menu.painted == Some(source)
         };
-        if !valid || Some(source) != self.queue_source() {
+        if !valid
+            || Some(source) != self.queue_source()
+            || plan == QueuePlan::Resume && !self.may_resume_queue()
+        {
             self.reject_queue_steer(STALE);
             return None;
         }
-        Some((source, review))
+        Some(Reviewed {
+            source,
+            plan,
+            target: review,
+        })
     }
 
-    pub(super) fn start_queue_review(&mut self, source: Source, target: Target) {
+    pub(super) fn start_queue_review(&mut self, source: Source, target: Target, plan: QueuePlan) {
         if let Overlay::Queue(menu) = &mut self.overlay {
             menu.disarm_steer();
             menu.warning = None;
             menu.review = Some(Box::new(Review {
+                plan,
                 source,
                 target: Arc::new(target),
                 page: Page::default(),
@@ -1248,8 +1318,18 @@ impl AppState {
             menu.warning = Some("Show the selected row before steering.");
             return Vec::new();
         }
+        let plan = menu.review.as_ref().map_or_else(
+            || {
+                if matches!(key.code, KeyCode::Char('r' | 'R')) {
+                    QueuePlan::Resume
+                } else {
+                    QueuePlan::Steer
+                }
+            },
+            |r| r.plan,
+        );
         let id = Uuid::new_v4();
-        menu.ticket = Some((id, source));
+        menu.ticket = Some((id, source, plan));
         vec![Effect::QueueSteer(id)]
     }
 }

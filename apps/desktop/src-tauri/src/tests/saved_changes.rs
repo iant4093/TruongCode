@@ -96,3 +96,70 @@ fn transfer_never_trusts_tool_changes_from_a_deserialized_message() {
     assert!(output.get("tool_changes").is_none());
     assert!(output["parts"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopened_failed_prompts_show_only_fixed_categories_and_never_transfer() {
+    use opencode_core::{agent::PromptFailure, Message, Role};
+
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let id = runtime.new_session().await.unwrap().session.id;
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let session = db.get_session(id).unwrap().unwrap();
+    let store = db.runner_store(&session, &session.workspace_path);
+    for (i, kind) in [PromptFailure::Rejected, PromptFailure::RateLimited]
+        .into_iter()
+        .enumerate()
+    {
+        let prompt = Message::text(id, Role::User, "attempt", session.created_at + i as i64);
+        store.save_message(&prompt).unwrap();
+        store.record_prompt_failure(&prompt, kind);
+    }
+    store
+        .save_message(&Message::text(
+            id,
+            Role::User,
+            "retry",
+            session.created_at + 2,
+        ))
+        .unwrap();
+    store
+        .save_message(&Message::text(
+            id,
+            Role::Assistant,
+            "answer",
+            session.created_at + 3,
+        ))
+        .unwrap();
+    let before = db.load_messages(id).unwrap();
+    runtime.new_session().await.unwrap();
+    let detail = runtime.load_session(&id.to_string()).await.unwrap();
+    let snapshot = runtime.bootstrap().await.unwrap();
+    let rows = serde_json::to_value(&detail.messages).unwrap();
+    assert_eq!(rows, serde_json::to_value(&snapshot.messages).unwrap());
+    assert_eq!(rows.as_array().unwrap().len(), 4);
+    assert_eq!(rows[0]["prompt_failure"], "rejected");
+    assert_eq!(rows[1]["prompt_failure"], "rate_limited");
+    assert!(rows[2].get("prompt_failure").is_none());
+    assert!(rows[3].get("prompt_failure").is_none());
+    let mut forged = rows[0].clone();
+    forged["prompt_failure"] = json!("PRIVATE_PROVIDER_DETAILS");
+    let decoded: MessageDto = serde_json::from_value(forged).unwrap();
+    let encoded = serde_json::to_value(decoded).unwrap();
+    assert!(encoded.get("prompt_failure").is_none());
+    let exported = runtime
+        .export_session_json(Some(&id.to_string()))
+        .await
+        .unwrap();
+    assert!(!exported.contains("prompt_failure") && !exported.contains("rate_limited"));
+    let blocked = SessionExport {
+        session: detail.session,
+        workspace_path: snapshot.workspace_path,
+        messages: detail.messages,
+    };
+    assert!(serde_json::to_string(&blocked).is_err());
+    assert_eq!(db.load_messages(id).unwrap(), before);
+    assert!(runtime.pending_permissions().await.is_empty());
+    runtime.shutdown().await;
+}

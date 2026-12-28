@@ -131,6 +131,9 @@ describe('model and primary selection', () => {
       ...choice, target: effortOwner(live).target, request: { kind: 'agent', agent: 'coach' },
     };
     expect(applySelection(live, agent, custom).modelId).toBe('override');
+    expect(applySelection(live, agent, { ...custom, agents: undefined })).toMatchObject({
+      modelId: 'override', agent: 'coach', agents: [],
+    });
     expect(applySelection(live, agent, { ...custom, model_id: parent.model_id }).agent).toBe('coach');
     expect(applySelection(live, agent, { ...custom, model_id: 'another' })).toBe(live);
   });

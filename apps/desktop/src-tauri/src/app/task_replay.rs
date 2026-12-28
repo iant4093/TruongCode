@@ -32,6 +32,12 @@ pub(super) fn visible(
     for change in runtime.saved_tool_changes(&projection.session, messages) {
         changes.entry(change.result_id).or_default().push(change);
     }
+    // An older database or an unreadable optional table still has a
+    // perfectly usable transcript. Never propagate SQLite details here.
+    let mut failures = runtime
+        .repository
+        .prompt_failures(&projection.session, messages)
+        .unwrap_or_default();
     let last = latest_todo_arguments(messages, expected.id);
     // Avoid credential-store reads entirely on chats without a matched plan.
     let mut safe = last.and_then(|args| {
@@ -66,6 +72,9 @@ pub(super) fn visible(
         .enumerate()
         .map(|(index, (source, previews))| {
             let mut message = MessageDto::with_previews(source, previews);
+            if let Some(failure) = failures.remove(&message.id) {
+                message.display_failure(failure);
+            }
             if session.parent_id.is_none() && message.role == opencode_core::Role::Tool {
                 message.display_changes(changes.remove(&message.id).unwrap_or_default());
             }

@@ -109,14 +109,34 @@ fn settings_changed() -> CliError {
     CliError::Message("Could not verify the same global MCP settings. Run mcp list again.".into())
 }
 
-pub(super) async fn report(paths: &ConfigPaths, progress: bool) -> Result<Report, CliError> {
+pub(super) async fn report(
+    paths: &ConfigPaths,
+    progress: bool,
+    json: bool,
+) -> Result<Report, CliError> {
     // Connect and project timeouts from the same trusted registrations.
     // Check the full map after shutdown, including fields we never display.
     let config = load_config(paths)?;
     let rows = inventory::mcp_inventory(&config, paths, progress)
         .await?
         .servers;
-    complete(paths, config.mcp_servers, rows)
+    let visible = super::mcp_list::visible_names(paths, &config.mcp_servers);
+    let mut report = complete(paths, config.mcp_servers, rows)?;
+    for entry in &mut report.servers {
+        if !visible.contains(&entry.server.name) {
+            if json {
+                // A replacement identity could target the wrong server in a script.
+                return Err(CliError::Message(
+                    "MCP server names cannot be shown safely in JSON. Check local registrations and account settings.".into(),
+                ));
+            }
+            // A failure diagnostic can repeat the registration name.
+            entry.server.name = super::mcp_list::HIDDEN.into();
+            entry.server.error = None;
+            entry.server.auth.message = None;
+        }
+    }
+    Ok(report)
 }
 
 fn complete(

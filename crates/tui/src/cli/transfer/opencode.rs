@@ -52,7 +52,8 @@ struct Entry<'a> {
     #[serde(borrow)]
     files: Option<&'a RawValue>,
     // Earlier exports paired a message header with a separate parts array.
-    info: Option<Header>,
+    #[serde(borrow)]
+    info: Option<&'a RawValue>,
     #[serde(borrow)]
     parts: Option<&'a RawValue>,
     #[serde(default)]
@@ -67,9 +68,29 @@ struct Entry<'a> {
 struct Header {
     id: String,
     role: String,
-    #[serde(rename = "sessionID")]
-    session_id: Option<String>,
     time: Option<Time>,
+}
+
+// Read ownership separately, only for rows and parts we are actually
+// importing. Ignored tool data and absent attachments supply no evidence.
+// Serde rejects duplicate keys, and supplied distinguishes null from absent.
+fn check_owner(row: &RawValue, session: &str, message: &str) -> Result<(), TransferError> {
+    #[derive(Deserialize)]
+    struct Owner {
+        #[serde(rename = "sessionID", default, deserialize_with = "super::supplied")]
+        session: Option<String>,
+        #[serde(rename = "messageID", default, deserialize_with = "super::supplied")]
+        message: Option<String>,
+    }
+    let owner: Owner = serde_json::from_str(row.get()).map_err(|_| malformed())?;
+    if owner.session.is_some_and(|id| id != session)
+        || owner.message.is_some_and(|id| id != message)
+    {
+        return Err(invalid(
+            "OpenCode content belongs to a different session or message",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -133,6 +154,42 @@ fn text_part(text: Option<String>, parts: &mut Vec<MessagePart>) -> Result<(), T
     Ok(())
 }
 
+// Recognize only the complete placeholders emitted by OpenCode and by
+// portable::redacted. A real sentence mentioning a marker is still evidence.
+fn redaction_marker(part: &MessagePart) -> bool {
+    let MessagePart::Text { text } = part else {
+        return false;
+    };
+    if text == "[redacted]" {
+        return true;
+    }
+    let Some(body) = text.strip_suffix(']') else {
+        return false;
+    };
+    if let Some(id) = body.strip_prefix("[redacted:text:msg_") {
+        return !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    }
+    body.strip_prefix("[redacted: ").is_some_and(|kinds| {
+        kinds.split(", ").all(|kind| {
+            matches!(
+                kind,
+                "text"
+                    | "reasoning"
+                    | "tool_call"
+                    | "tool_result"
+                    | "image"
+                    | "document"
+                    | "recording"
+                    | "compaction"
+                    | "step_meta"
+            )
+        })
+    })
+}
+
 /// Import only visible user and assistant text, ignoring all attachment data.
 pub fn parse_opencode_text(json: &str) -> Result<ParsedSessionImport, TransferError> {
     Ok(parse(json, false)?.parsed)
@@ -181,9 +238,10 @@ pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInpu
                 };
                 (entry.id.ok_or_else(malformed)?, kind, entry.time, content)
             }
-            (None, Some(header)) => {
-                if header.session_id.is_some_and(|id| id != info.id) {
-                    return Err(invalid("message belongs to a different OpenCode session"));
+            (None, Some(raw)) => {
+                let header: Header = serde_json::from_str(raw.get()).map_err(|_| malformed())?;
+                if entry.id.is_some_and(|id| id != header.id) {
+                    return Err(malformed());
                 }
                 (
                     header.id,
@@ -218,6 +276,9 @@ pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInpu
                     continue;
                 }
                 if part.kind == "text" {
+                    if part.text.as_ref().is_some_and(|t| !t.trim().is_empty()) {
+                        check_owner(item, &info.id, &id)?;
+                    }
                     text_part(part.text, &mut parts)?;
                 } else if include_media && legacy && role == Role::User && part.kind == "file" {
                     parts.extend(media::legacy(item, &info.id, &id)?);
@@ -233,12 +294,15 @@ pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInpu
                 let files = rows(files, remaining)?;
                 total += files.len();
                 for file in files {
-                    parts.extend(media::current(file)?);
+                    parts.extend(media::current(file, &info.id, &id)?);
                 }
             }
         }
-        seen.insert(id);
         if !parts.is_empty() {
+            check_owner(row, &info.id, &id)?;
+            if let Some(header) = entry.info {
+                check_owner(header, &info.id, &id)?;
+            }
             validate_parts_with_recordings(
                 index + 1,
                 role,
@@ -254,6 +318,7 @@ pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInpu
                 created_at,
             });
         }
+        seen.insert(id);
     }
     if imported.is_empty() && !empty_chat {
         return Err(invalid(if include_media {
@@ -263,6 +328,11 @@ pub(super) fn parse(json: &str, include_media: bool) -> Result<super::ImportInpu
         }));
     }
     Ok(super::ImportInput {
+        redacted_only: !imported.is_empty()
+            && imported
+                .iter()
+                .flat_map(|message| &message.parts)
+                .all(redaction_marker),
         parsed: ParsedSessionImport {
             title: sanitize_import_title(
                 info.title.as_deref().unwrap_or_default(),

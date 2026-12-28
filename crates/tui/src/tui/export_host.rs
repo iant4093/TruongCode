@@ -86,12 +86,18 @@ impl Host {
     }
 
     pub(super) fn export_action(&mut self, session: Uuid, action: Action) {
-        if let Action::Open { slash } = action {
+        if matches!(action, Action::Open { .. } | Action::OpenAt(..)) {
             if !self.state.workspace_idle(session) || !self.can_export(session) {
                 self.state.push_notice(NoticeKind::Warning, STALE);
                 return;
             }
-            let command = if slash {
+            let command = if let Action::OpenAt(preset, Some(id)) = action {
+                if self.state.export_intent() != Some((preset, id)) {
+                    self.state.push_notice(NoticeKind::Warning, STALE);
+                    return;
+                }
+                Some(self.state.composer.text())
+            } else if action == (Action::Open { slash: true }) {
                 let current = self.state.composer.text();
                 if current.trim_end().eq_ignore_ascii_case("/export")
                     && !self.state.composer.has_recall_draft()
@@ -106,8 +112,17 @@ impl Host {
             };
             match Destination::capture(&self.runtime.loaded.paths.data_dir) {
                 Ok(destination) => {
-                    self.state.overlay =
-                        Overlay::Export(Box::new(Dialog::new(session, destination, command)));
+                    let mut dialog = Dialog::new(session, destination, command);
+                    if let Action::OpenAt(preset, _) = action {
+                        let target = preset.location();
+                        if let Err(error) = self.select_export_location(&mut dialog, target) {
+                            // Don't silently change an explicit destination.
+                            self.state.push_notice(NoticeKind::Warning, error);
+                            return;
+                        }
+                        dialog.project_first = target == Location::Project;
+                    }
+                    self.state.overlay = Overlay::Export(Box::new(dialog));
                 }
                 Err(error) => self.state.push_notice(NoticeKind::Warning, error),
             }
@@ -139,12 +154,11 @@ impl Host {
         self.state.overlay = Overlay::Export(dialog);
     }
 
-    fn cycle_export_location(
+    fn select_export_location(
         &self,
         dialog: &mut Dialog,
-        reverse: bool,
+        next: Location,
     ) -> Result<(), &'static str> {
-        let next = dialog.destination.location.next(reverse);
         // An unavailable project must never strand the user at Temporary.
         // A failed change clears every authorization and only offers the
         // original, private location for a new review.
@@ -252,10 +266,16 @@ impl Host {
 
     fn apply_export(&mut self, dialog: &mut Dialog, action: Action) -> Result<(), &'static str> {
         if let Action::ChangeLocation(_, reverse) = action {
-            if !matches!(dialog.phase, Phase::Options) || !dialog.location_row {
+            if !matches!(dialog.phase, Phase::Options)
+                || dialog.row != crate::tui::export::Row::Location
+            {
                 return Err(STALE);
             }
-            return self.cycle_export_location(dialog, reverse);
+            let next = dialog
+                .destination
+                .location
+                .next(reverse ^ dialog.project_first);
+            return self.select_export_location(dialog, next);
         }
         let name = dialog.filename()?;
         let root = self

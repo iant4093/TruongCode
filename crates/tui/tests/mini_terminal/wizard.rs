@@ -166,6 +166,59 @@ fn wizard_masks_login_profile_labels_during_entry_and_review() {
 }
 
 #[test]
+fn wizard_masks_pending_mcp_nicknames_and_keeps_the_server_visible_through_cancellation() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &[
+            "mcp",
+            "label",
+            "project_docs",
+            "--set",
+            "NorthField",
+            "--wizard",
+        ],
+    );
+    let mut term = Pty::attach(command, true);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(
+        &mut term,
+        &[
+            "Command wizard",
+            "project_docs",
+            "--set",
+            "••••••",
+            "F10 Review",
+        ],
+    );
+    term.send(b"\x1b[B\r");
+    screen.wait(&mut term, &["Edit --set", "Masked value"]);
+    term.send(b"\x15South Ridge\r");
+    screen.wait(
+        &mut term,
+        &["Command wizard", "project_docs", "› --set", "••••••"],
+    );
+    term.send(b"\x1b[21~");
+    screen.wait(
+        &mut term,
+        &["Run this command", "project_docs", "--set", "••••••"],
+    );
+    term.send(b"n");
+    assert!(finish_export(&mut term, 0).is_empty());
+    assert_eq!(Pty::primary(&term.bytes).trim(), "Wizard cancelled.");
+    let text = String::from_utf8_lossy(&term.bytes);
+    assert!(!text.contains("NorthField") && !text.contains("South Ridge"));
+    assert!(!paths.global_config.exists());
+    assert!(!paths.auth_file.exists() && !database_path(&paths).exists());
+    assert!(!paths
+        .data_dir
+        .join(opencode_integrations::mcp::MCP_OAUTH_FILE_NAME)
+        .exists());
+}
+
+#[test]
 fn wizard_decline_discards_masked_repeatable_registration_fields_without_dispatching() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());
@@ -569,4 +622,122 @@ fn wizard_empty_required_filename_stays_editable_until_escape_then_cancels_priva
     assert!(finish_export(&mut term, 0).is_empty());
     assert_eq!(Pty::primary(&term.bytes).trim(), "Wizard cancelled.");
     assert!(!database_path(&paths).exists());
+}
+
+#[test]
+fn wizard_declines_a_counted_batch_of_masked_environment_entries_without_dispatching() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &[
+            "mcp",
+            "add",
+            "docs",
+            "--global",
+            "--wizard",
+            "--",
+            "never-start-this",
+        ],
+    );
+    let mut term = Pty::attach(command, true);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(&mut term, &["Command wizard", "› <NAME>"]);
+    term.send(b"kkk");
+    screen.wait(&mut term, &["› --env", "Ctrl+N Batch"]);
+    term.send(b"\x0e");
+    screen.wait(
+        &mut term,
+        &["Add --env entries", "Count   1", "Enter Continue"],
+    );
+    term.send(b"j\r");
+    screen.wait(&mut term, &["Count   0", "greater than or equal to 1"]);
+    term.send(b"kk\r");
+    screen.wait(&mut term, &["Edit --env", "1 of 2", "Enter Next"]);
+    term.send(b"A=synthetic-hidden\r");
+    screen.wait(&mut term, &["Edit --env", "2 of 2", "Enter Save all"]);
+    term.send(b"\x1b[21~B=two words");
+    screen.check(
+        &mut term,
+        &["2 of 2", "••••••"],
+        &["Run this command", "two words", "synthetic-hidden"],
+    );
+    term.send(b"\r");
+    screen.wait(&mut term, &["› --env", "2/2", "F10 Review"]);
+    term.send(b"\x1b[21~");
+    screen.wait(
+        &mut term,
+        &["Run this command", "--env", "--global", "docs", "••••••"],
+    );
+    assert_eq!(
+        screen.parser.screen().contents().matches("--env").count(),
+        2
+    );
+    term.send(b"n");
+    assert!(finish_export(&mut term, 0).is_empty());
+    assert_eq!(Pty::primary(&term.bytes).trim(), "Wizard cancelled.");
+    for hidden in ["synthetic-hidden", "two words", "never-start-this"] {
+        assert!(!String::from_utf8_lossy(&term.bytes).contains(hidden));
+    }
+    assert!(!paths.global_config.exists() && !paths.project_config.exists());
+    assert!(!database_path(&paths).exists());
+}
+
+#[test]
+fn wizard_review_arrows_decline_a_private_registration_and_enable_a_separate_confirmed_command() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    for run in [false, true] {
+        let args = if run {
+            vec!["debug", "paths", "home", "--wizard"]
+        } else {
+            vec![
+                "mcp",
+                "add",
+                "docs",
+                "--global",
+                "--env",
+                "A=private-one",
+                "--env",
+                "B=private-two",
+                "--wizard",
+                "--",
+                "private-command",
+            ]
+        };
+        let mut term = Pty::attach(
+            export_command(root.path(), &paths.workspace_root, &args),
+            true,
+        );
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["Command wizard", "F10 Review"]);
+        term.send(b"\x1b[21~");
+        screen.wait(&mut term, &["Run this command", "Enter Confirm", "Y Run"]);
+        term.send(b"\x1b[C");
+        screen.wait(&mut term, &["[No]", "Enter Confirm"]);
+        if run {
+            term.send(b"l");
+            screen.wait(&mut term, &["[Yes]", "home", "Enter Confirm"]);
+        } else {
+            assert_eq!(
+                screen.parser.screen().contents().matches("--env").count(),
+                2
+            );
+        }
+        term.send(b"\r");
+        let stdout = finish_export(&mut term, 0);
+        if run {
+            assert_eq!(stdout, format!("{}\n", root.path().display()).as_bytes());
+        } else {
+            assert!(stdout.is_empty());
+            assert_eq!(Pty::primary(&term.bytes).trim(), "Wizard cancelled.");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("private-"));
+        assert!(
+            !paths.global_config.exists()
+                && !paths.project_config.exists()
+                && !database_path(&paths).exists()
+        );
+    }
 }

@@ -14,6 +14,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Default external editor', 'open in automatic IDE VS Code vscode cursor zed sublime text'],
     ['Remember panels per chat', 'shared side panel right dock files review separate sessions tabs restore'],
     ['Follow-up behavior', 'composer steer queue follow up messages'],
+    ['Review queued prompt with Enter', 'empty composer steer follow up return keyboard confirm'],
     ['Submit question answers with', 'enter keyboard return shortcut'],
     ['Spellcheck', 'spelling editor'],
     ['Language server navigation', 'lsp tool language servers editor files outline symbols go to definition source project trusted routes extensions'],

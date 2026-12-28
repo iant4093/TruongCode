@@ -29,6 +29,7 @@ export type SessionActionId =
   | 'copy-summary'
   | 'save-json'
   | 'save-markdown'
+  | 'save-opencode'
   | 'import-json'
   | 'delete';
 
@@ -59,6 +60,7 @@ export interface SessionMenuOptions {
   pinFolder?: boolean;
   pinMove?: { index: number; count: number; custom: boolean };
   chatWindow?: { blocked?: string };
+  openCodeExport?: { blocked?: string };
   /** True when the row is currently pinned (toggles the Pin label). */
   pinned: boolean;
   /** True when the row is currently archived (toggles the Archive label). */
@@ -281,6 +283,14 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
           label: 'Save session Markdown…',
           description: 'Save prompts and replies without tool output or reasoning',
         },
+        ...(options.openCodeExport && !options.crossProject && !options.isChild && !options.archived && !options.hidden
+          ? [{
+              id: 'save-opencode' as const,
+              label: 'Save OpenCode JSON…',
+              description: 'Choose saved chat text or redacted placeholders',
+              disabled: !!options.openCodeExport.blocked || !!options.running,
+              hint: options.running ? 'Wait for the turn to finish' : options.openCodeExport.blocked,
+            }] : []),
         {
           id: 'import-json',
           label: 'Import session JSON…',

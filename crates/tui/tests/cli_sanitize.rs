@@ -333,3 +333,134 @@ fn sanitized_shape_does_not_require_a_transferable_session_or_reveal_recording_m
         assert!(!error.contains("private"));
     }
 }
+
+#[test]
+fn opencode_transfer_omits_hidden_content_and_the_sanitized_copy_is_importable_without_any_source_values(
+) {
+    let root = TempDir::new().unwrap();
+    let folder = root.path();
+    let workspace = folder.join("private-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let paths = ConfigPaths::from_roots(
+        folder.join("config"),
+        folder.join("data"),
+        canonicalize_workspace(&workspace).unwrap(),
+    );
+    let repo = SqliteRepository::open(database_path(&paths)).unwrap();
+    let session = seed(&repo, &normalize_path(&paths.workspace_root));
+    let id = session.id.to_string();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+            .args(args)
+            .current_dir(&workspace)
+            .env("XDG_CONFIG_HOME", folder.join("config"))
+            .env("XDG_DATA_HOME", folder.join("data"))
+            .env("XDG_STATE_HOME", folder.join("state"))
+            .env("HOME", folder)
+            .env("USERPROFILE", folder)
+            .env("APPDATA", folder.join("config"))
+            .env("LOCALAPPDATA", folder.join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        assert!(output.stdout.ends_with(b"\n") && output.stdout.starts_with(b"{\n  \"info\""));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = run(&["session", "export", &id, "--to-opencode"]);
+    let json: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["info"]["title"], "private-title");
+    assert_eq!(json["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(json["messages"][0]["text"], "private-prompt");
+    assert_eq!(
+        json["messages"][1]["content"],
+        json!([{"type":"text","text":"private-answer"}])
+    );
+    assert_eq!(
+        json["messages"][1]["model"],
+        json!({"id":"unspecified","providerID":"local"})
+    );
+    for forbidden in [
+        "private-model",
+        "private-workspace",
+        "private-instructions",
+        "private-image",
+        "private-document",
+        "private-summary",
+        "private-result",
+        "private-tool",
+        "cHJpdmF0",
+        "JVBERi",
+        "\"type\": \"reasoning\"",
+        "tool_call",
+        "tool_result",
+        "signature",
+        "parentID",
+        "permissions",
+        "file:",
+    ] {
+        assert!(!text.contains(forbidden), "{forbidden}");
+    }
+    let redacted = run(&["export", "-s", &id, "--sanitize", "--to-opencode"]);
+    let masked: Value = serde_json::from_str(&redacted).unwrap();
+    assert_eq!(masked["info"]["title"], "Redacted conversation");
+    assert_eq!(masked["info"]["location"], json!({"directory":"/export"}));
+    assert_eq!(masked["info"]["time"], json!({"created":0,"updated":4}));
+    assert_ne!(json["info"]["id"], masked["info"]["id"]);
+    let rows = masked["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["text"], "[redacted: text, image, document]");
+    assert_eq!(
+        rows[1]["content"][0]["text"],
+        "[redacted: reasoning, tool_call, step_meta]"
+    );
+    assert_eq!(
+        rows[2]["content"][0]["text"],
+        "[redacted: compaction, text]"
+    );
+    assert_eq!(rows[3]["content"][0]["text"], "[redacted]");
+    for original in [
+        "private",
+        "cHJpdmF0",
+        "JVBERi",
+        "1234567",
+        &id,
+        &session.id.simple().to_string(),
+        &session.created_at.to_string(),
+    ] {
+        assert!(!redacted.contains(original), "{original}");
+    }
+    for original in repo.load_messages(session.id).unwrap() {
+        assert!(!redacted.contains(&original.id.simple().to_string()));
+    }
+    for (payload, count) in [(&text, 2), (&redacted, 4)] {
+        let input = opencode_tui::cli::transfer::parse_opencode_text(payload).unwrap();
+        assert_eq!(input.messages.len(), count);
+        assert!(input.mode.is_none() && input.model_id.is_empty());
+        assert!(input
+            .messages
+            .iter()
+            .all(|m| matches!(m.parts.as_slice(), [MessagePart::Text { .. }])));
+    }
+
+    repo.append_message(&Message::text(
+        session.id,
+        Role::User,
+        "<background-result>synthetic-job-data</background-result>",
+        9988,
+    ))
+    .unwrap();
+    let updated = run(&["export", &id, "--to-opencode"]);
+    assert!(!updated.contains("synthetic-job-data"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&updated).unwrap()["messages"],
+        json["messages"]
+    );
+    let renewed = run(&["export", &id, "--to-opencode", "--sanitize"]);
+    assert!(!renewed.contains("synthetic-job-data"));
+    let renewed: Value = serde_json::from_str(&renewed).unwrap();
+    assert_ne!(renewed["info"]["id"], masked["info"]["id"]);
+    assert_ne!(renewed["messages"][0]["id"], rows[0]["id"]);
+}

@@ -642,6 +642,14 @@ const proseOwners = new WeakMap<readonly LedgerBlock[], {
   report: boolean; quoteInvalid?: boolean; assistantAt?: number;
 }>();
 
+// The final request stays stable when streaming replaces its block array.
+// Keep just its owner to recognize a background finish. It cannot validate
+// changed prose for a quote or grant a history action.
+const savedTails = new WeakMap<TurnRequest, string>();
+export function savedTailOwner(request: TurnRequest) {
+  return savedTails.get(request);
+}
+
 export function savedQuoteTime(turn: TurnView, session: string, role: 'user' | 'assistant') {
   const origin = proseOwners.get(turn.blocks);
   if (!origin || origin.quoteInvalid || origin.session !== session || origin.request !== turn.request?.id) return null;
@@ -656,6 +664,18 @@ export function savedTurnRequest(turn: TurnView, session: string): TurnRequest |
   return origin && row && origin.session === session && origin.original === row &&
     origin.request === row.id && origin.report === !!row.report && turn.id === 'turn-' + row.id &&
     origin.createdAt === row.createdAt && Number.isSafeInteger(row.createdAt) ? row : null;
+}
+
+function savedFailureText(category: MessageDto['prompt_failure']): string | undefined {
+  // Never pass through an unknown value as display text.
+  switch (category) {
+    case 'access_denied': return 'The provider denied access to this request.';
+    case 'rate_limited': return 'The provider rate-limited this request.';
+    case 'rejected': return 'The provider rejected this request.';
+    case 'connection': return 'Could not connect to the provider.';
+    case 'failed': return 'The provider could not complete this request.';
+    default: return undefined;
+  }
 }
 
 /**
@@ -793,10 +813,20 @@ export function buildTurnsFromMessages(
   const measured = new Set<string>();
   const policies = models && usageOwner ? cachePolicies(models) : undefined;
   let promptOwned = false;
+  let unanswered: { turn: TurnView; text: string } | undefined;
+  const markUnanswered = () => {
+    if (!unanswered) return;
+    const { turn, text } = unanswered;
+    turn.status = 'error';
+    turn.notices.push({ kind: 'error', id: 'prompt-failure', text });
+  };
   for (const message of messages) {
     if (message.role === 'system') {
       continue;
     }
+    // Any assistant or tool response supersedes a stale failure hint.
+    if (message.role === 'user') markUnanswered();
+    unanswered = undefined;
     if (message.role === 'assistant') {
       lastMeaningful = message;
     }
@@ -840,6 +870,10 @@ export function buildTurnsFromMessages(
         };
         rememberRequest(request, message);
         const turn = startTurn(`turn-${message.id}`, request, message.created_at);
+        if (unambiguous && promptOwned && !steered && !compactions.length && message.prompt_failure) {
+          const text = savedFailureText(message.prompt_failure);
+          if (text) unanswered = { turn, text };
+        }
         for (const compaction of compactions) {
           appendBlockDraft(turn, { kind: 'compaction', summary: compaction.summary });
         }
@@ -946,6 +980,9 @@ export function buildTurnsFromMessages(
     }
   }
 
+  markUnanswered();
+  const tail = turns.at(-1)?.request;
+  if (unambiguous && session && tail?.id && !tail.report) savedTails.set(tail, session);
   return turns;
 }
 
