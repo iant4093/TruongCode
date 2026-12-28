@@ -92,6 +92,75 @@ it('updates both labels on rename and never includes the clipped title tail or a
   expect(scan(sessionLinkLabel(id)).total).toBe(0);
 });
 
+function pointer(chip: HTMLButtonElement, type: string, clientX = 5, mods: MouseEventInit = {}) {
+  chip.firstElementChild!.dispatchEvent(new MouseEvent(type, {
+    bubbles: true, cancelable: true, clientX, clientY: 7, button: 0, detail: 1, ...mods,
+  }));
+}
+
+it.each([0, 1])('accepts a deliberate press on chip %i, ignoring drag, modifiers and stale presses', index => {
+  render('Initial');
+  const chip = buttons()[index];
+  const click = (mods: MouseEventInit = {}) => pointer(chip, 'click', 5, mods);
+  for (const modifiers of [{ ctrlKey: true }, { altKey: true }, { shiftKey: true }, { metaKey: true }]) {
+    pointer(chip, 'pointerdown', 5, modifiers);
+    pointer(chip, 'pointerup');
+    click();
+    pointer(chip, 'pointerdown');
+    pointer(chip, 'pointerup');
+    click(modifiers);
+  }
+  pointer(chip, 'pointerdown');
+  pointer(chip, 'pointermove', 34, { buttons: 1 });
+  pointer(chip, 'pointerup');
+  click();
+  pointer(chip, 'pointerdown');
+  pointer(chip, 'pointercancel');
+  pointer(chip, 'pointerup');
+  click();
+  pointer(chip, 'pointerdown');
+  const range = document.createRange();
+  range.selectNodeContents(chip);
+  window.getSelection()!.addRange(range);
+  pointer(chip, 'pointerup');
+  click();
+  expect(window.getSelection()?.toString()).toBe('Initial');
+  window.getSelection()!.removeAllRanges();
+  pointer(chip, 'pointerdown');
+  render('Renamed');
+  const updated = buttons()[index];
+  pointer(updated, 'pointerup');
+  pointer(updated, 'click');
+  expect(open).not.toHaveBeenCalled();
+  pointer(updated, 'pointerdown');
+  pointer(updated, 'pointerup');
+  pointer(updated, 'click');
+  expect(open.mock.calls).toEqual([[id]]);
+  updated.firstElementChild!.textContent = 'Wrong target';
+  updated.click();
+  expect(open).toHaveBeenCalledTimes(1);
+});
+
+it('keeps assisted and normal keyboard activation without accepting stale Space, held keys or IME', () => {
+  render('Old title');
+  const press = (chip: HTMLButtonElement, options: KeyboardEventInit = {}) =>
+    chip.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...options }));
+  const [chip] = buttons();
+  chip.focus();
+  press(chip, { key: ' ' });
+  render('New title');
+  const [current] = buttons();
+  current.click();
+  expect(open).not.toHaveBeenCalled();
+  for (const options of [{ repeat: true }, { isComposing: true }, { shiftKey: true }]) {
+    expect(press(current, options)).toBe(false);
+  }
+  expect(press(current)).toBe(true);
+  current.click();
+  buttons()[1].click();
+  expect(open.mock.calls).toEqual([[id], [id]]);
+});
+
 function siblingReply() {
   const workspace = 'C:/work/Chat';
   const current = vi.fn(() => true);

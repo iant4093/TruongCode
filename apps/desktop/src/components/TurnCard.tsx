@@ -82,7 +82,7 @@ import {
 } from '../lib/sessionMentions';
 import { emitToast } from '../lib/toastBus';
 import { showContextMenu, toContextSections, type ContextMenuIcon } from './ContextMenu';
-import { bindSessionChip, sessionChipToken } from '../lib/sessionChip';
+import { activatedSessionChip, bindSessionChip, sessionChipGestures, sessionChipToken } from '../lib/sessionChip';
 import { MarkdownView } from './MarkdownView';
 import { StreamingText } from './StreamingText';
 import type { FileNavigation } from '../lib/fileNavigation';
@@ -187,7 +187,7 @@ function SessionChip({
   onOpen: (sessionId: string) => void;
 }) {
   const bind = useCallback((button: HTMLButtonElement | null) =>
-    button ? bindSessionChip(button, { id, raw }, label) : undefined, [id, raw, label]);
+    button ? bindSessionChip(button, { id, raw }, label) : undefined, [id, raw, label, title, onOpen]);
   return (
     <button
       type="button"
@@ -198,7 +198,7 @@ function SessionChip({
       data-session-raw={raw}
       title={title}
       aria-label={title}
-      onClick={(event) => { if (sessionChipToken(event.currentTarget)?.id === id) onOpen(id); }}
+      onClick={(event) => { if (activatedSessionChip(event.currentTarget, event)?.id === id) onOpen(id); }}
     >
       <span className="session-link-label">{label}</span>
     </button>
@@ -868,6 +868,7 @@ function TurnCardImpl({
       aria-current={navigationTarget ? 'true' : undefined}
       onContextMenu={handleTurnContextMenu}
       onKeyDown={handleChipKey}
+      {...sessionChipGestures}
     >
       {navigationTarget && turn.request && !report && (
         <span role="heading" aria-level={3} aria-label={loadedPosition}

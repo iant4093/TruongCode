@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent } from '../contract';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
+import { draftForSessionId, draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, session, SESSION_ID_2, snapshot, userMessage } from './fixtures';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -542,4 +543,97 @@ it('does not switch chats when a deferred owner lookup outlives the window', asy
   root = createRoot(host);
   await act(async () => finish([{ id: next.id, created_at: next.created_at, workspace_path: away }]));
   expect(calls('open_session_anywhere')).toEqual([]);
+});
+
+async function publishVisibility(kind: 'hidden' | 'archived', id: string | null) {
+  await act(async () => {
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ [kind]: id ? [id] : [] }));
+    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY }));
+  });
+}
+
+it.each(['archived', 'hidden'] as const)('rechecks %s in the saved history when activating a rendered chip', async kind => {
+  await render([current, next], [recent], next.id, true);
+  await type('My draft');
+  await publishVisibility(kind, next.id);
+  const visible = chips();
+  expect(visible).toHaveLength(6);
+  for (const chip of visible) await act(async () => chip.click());
+  expect(calls('closed_chat_owners')).toEqual([]);
+  expect(calls('open_session_anywhere')).toEqual([]);
+  expect(prompt().value).toBe('My draft');
+  await publishVisibility(kind, null);
+  opened.mockReturnValueOnce(snapshot({ workspace_path: here, session: next, sessions: [current, next] }));
+  await act(async () => chips()[0].click());
+  expect(calls('open_session_anywhere')).toEqual([{
+    sessionId: next.id, expectedWorkspace: here, expectedCreatedAt: next.created_at,
+  }]);
+});
+
+it('refuses an ambiguous saved state and a late exclusion during an explicit lookup', async () => {
+  let finish!: (value: unknown) => void;
+  lookup.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await render([current], []);
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, 'not json');
+  await act(async () => chips()[0].click());
+  expect(calls('closed_chat_owners')).toEqual([]);
+  await publishVisibility('hidden', null);
+  await act(async () => chips()[1].click());
+  expect(calls('closed_chat_owners')).toEqual([{ sessionIds: [next.id] }]);
+  await publishVisibility('hidden', next.id);
+  await act(async () => finish([{ id: next.id, workspace_path: away, created_at: next.created_at }]));
+  expect(calls('open_session_anywhere')).toEqual([]);
+  expect(chips()).toHaveLength(2);
+  expect(prompt().disabled).toBe(false);
+});
+
+it('keeps each draft with its owner if an archive arrives after the native display switch', async () => {
+  let finish!: (value: unknown) => void;
+  opened.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  saveDrafts({ [draftStorageKey(next.id)]: 'Already saved at destination' });
+  await render();
+  await type('Stay here');
+  await act(async () => chips()[0].click());
+  expect(calls('open_session_anywhere')).toHaveLength(1);
+  expect(prompt().readOnly).toBe(true);
+  expect(prompt().value).toBe('Stay here');
+  await type('Late draft edit');
+  await act(async () => chips()[1].click());
+  await publishVisibility('archived', next.id);
+  await act(async () => finish(snapshot({ workspace_path: here, session: next, sessions: [next] })));
+  expect(chips()).toHaveLength(0);
+  expect(prompt().disabled).toBe(false);
+  expect(prompt().readOnly).toBe(false);
+  expect(prompt().value).toBe('Already saved at destination');
+  expect(draftForSessionId(loadDrafts(), current.id)).toBe('Stay here');
+  expect(JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!).archived).toEqual([next.id]);
+  expect(calls('set_session_archived')).toEqual([]);
+  expect(calls('open_session_anywhere')).toHaveLength(1);
+});
+
+it('leaves a private unsaved question untouched instead of switching chats', async () => {
+  await render();
+  await type('/btw unfinished question');
+  await act(async () => chips()[0].click());
+  expect(calls('open_session_anywhere')).toEqual([]);
+  expect(prompt().value).toBe('/btw unfinished question');
+  expect(draftForSessionId(loadDrafts(), current.id)).toBe('');
+});
+
+it('uses the short ID for an unsafe title but only opens the exact reviewed target', async () => {
+  const unsafe = { ...next, title: 'Name\u202e changed' };
+  await render([current, unsafe], []);
+  for (const chip of chips()) {
+    expect(chip.textContent).toBe('Session 22222222');
+    expect(chip.title).toBe('Open session: Session 22222222 · local');
+    expect(chip.getAttribute('aria-label')).not.toContain('Name');
+    await openMenu(chip);
+    expect(actions()).toEqual(['session-chip-open', 'session-chip-copy-id']);
+    await choose('copy-id');
+  }
+  opened.mockReturnValueOnce(snapshot({ workspace_path: here, session: unsafe, sessions: [unsafe] }));
+  await act(async () => chips()[1].click());
+  expect(calls('open_session_anywhere')).toEqual([{
+    sessionId: unsafe.id, expectedWorkspace: here, expectedCreatedAt: unsafe.created_at,
+  }]);
 });

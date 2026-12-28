@@ -7,13 +7,14 @@ import { StreamingText } from '../components/StreamingText';
 import { searchFile } from '../lib/fileSearch';
 import { indexMarkdown } from '../lib/markdownFind';
 import { selectedMarkdown } from '../lib/markdownQuote';
+import { observeMarkdownTables } from '../lib/markdownTables';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const grid = '| Platform | Result |\n|---|---|\n| [macOS](https://example.invalid) | success |';
 const text = 'Before\n\n' + grid + '\n\nAfter';
 const observe = vi.fn();
 const disconnect = vi.fn();
-let resize: () => void;
+let resize: (entries?: Pick<ResizeObserverEntry, 'target' | 'contentRect'>[]) => void;
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
@@ -110,6 +111,52 @@ it('keeps directional edges current without rereading dimensions on scroll, and 
   expect(disconnect).toHaveBeenCalledTimes(1);
   resize();
   expect(read).toHaveBeenCalledTimes(1);
+});
+
+it('reports reply widths once per resize and keeps nested tables, selections and Find ranges local', () => {
+  host.className = 'workbench-shell';
+  const feed = document.createElement('div');
+  feed.className = 'turn-feed';
+  const body = document.createElement('div');
+  body.className = 'md-body';
+  const sample = '<table><thead><tr><th>Build time</th></tr></thead><tbody><tr><td>1.0 s</td></tr></tbody></table>';
+  body.innerHTML = sample + '<div class="md-segment">' + sample + '</div><blockquote>' + sample + '</blockquote>';
+  feed.append(body);
+  host.append(feed);
+  const [plain, segment, nested] = body.querySelectorAll('table');
+  const { size, read } = dimensions(plain, 576, 576);
+  dimensions(segment, 741, 741);
+  dimensions(nested, 350, 700);
+  const index = indexMarkdown(body);
+  const hit = searchFile(index.lines, 'Build time').at(0)!;
+  const selection = document.getSelection()!;
+  selection.selectAllChildren(body);
+  const original = selection.toString();
+  const width = (table: HTMLTableElement) => table.style.getPropertyValue('--table-width');
+  const dispose = observeMarkdownTables(body)!;
+  try {
+    expect(observe).toHaveBeenCalledWith(host);
+    resize([{ target: host, contentRect: new DOMRect(0, 0, 682.25, 740) }]);
+    expect([plain, segment, nested].map(width)).toEqual(['576px', '741px', '']);
+    expect(plain.style.getPropertyValue('--table-frame')).toBe('682.25px');
+    expect(nested.style.getPropertyValue('--table-frame')).toBe('');
+    expect(plain.hasAttribute('tabindex')).toBe(false);
+    expect(nested.tabIndex).toBe(0);
+    size.width = 300;
+    resize();
+    expect(width(plain)).toBe('300px');
+    expect(plain.tabIndex).toBe(0);
+    plain.dispatchEvent(new Event('scroll'));
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(index.range(hit)?.toString()).toBe('Build time');
+    expect(selection.toString()).toBe(original);
+  } finally {
+    dispose();
+  }
+  resize();
+  expect([plain, segment, nested].map(width)).toEqual(['', '', '']);
+  expect(plain.style.getPropertyValue('--table-frame')).toBe('');
+  expect(read).toHaveBeenCalledTimes(2);
 });
 
 it('pans RTL columns in visual order and leaves composition, link activation and app shortcuts alone', () => {

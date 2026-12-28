@@ -123,23 +123,37 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
   const tables = [...root.querySelectorAll('table')];
   if (!tables.length) return;
   const clearFormat = complete ? formatTables(tables) : undefined;
+  // The native scrollport also tells CSS how much space this table
+  // actually needs. Never remeasure cells or move nested cards on scroll.
+  const shell = root.closest('.workbench-shell');
+  const replies = shell && root.matches('.turn-feed > .md-body')
+    ? new Set(root.querySelectorAll<HTMLTableElement>(':scope > table, :scope > .md-segment > table'))
+    : undefined;
   const ports = new Map<HTMLTableElement, Scrollport>();
   const controller = new AbortController();
   const { signal } = controller;
-  function resize() {
+  function resize(entries: readonly ResizeObserverEntry[] = []) {
     if (signal.aborted) return;
+    // Container units include app zoom in WebKit but not Chromium. The
+    // observer reports the same logical width in both engines.
+    const frame = shell && entries.find(entry => entry.target === shell)?.contentRect.width;
     for (const port of tables.map(measure)) {
+      if (replies?.has(port.table)) {
+        if (frame) port.table.style.setProperty('--table-frame', frame + 'px');
+        if (ports.get(port.table)?.width !== port.width) port.table.style.setProperty('--table-width', port.width + 'px');
+      }
       ports.set(port.table, port);
       apply(port);
     }
   }
   const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize);
+  if (shell && replies?.size) observer?.observe(shell);
   for (const table of tables) {
     observer?.observe(table);
     if (table.tHead) observer?.observe(table.tHead);
   }
   if (!observer) {
-    window.addEventListener('resize', resize, { signal });
+    window.addEventListener('resize', () => resize(), { signal });
     resize();
   }
   root.addEventListener('scroll', (event) => {
@@ -177,6 +191,10 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
   return () => {
     controller.abort();
     observer?.disconnect();
+    replies?.forEach(table => {
+      table.style.removeProperty('--table-width');
+      table.style.removeProperty('--table-frame');
+    });
     clearFormat?.();
   };
 }

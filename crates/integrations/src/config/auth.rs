@@ -138,16 +138,25 @@ impl AuthProvider {
             .collect()
     }
 
-    /// Check a saved account without returning the key or changing the selection.
-    /// Empty entries in a hand-edited file are not usable credentials.
-    pub fn has_profile_key(&self, name: &str) -> bool {
+    fn profile_key(&self, name: &str) -> Option<&str> {
         if name == self.active_profile() {
-            !self.api_key.trim().is_empty()
+            Some(&self.api_key)
         } else {
-            self.inactive_profiles
-                .get(name)
-                .is_some_and(|key| !key.trim().is_empty())
+            self.inactive_profiles.get(name).map(String::as_str)
         }
+    }
+
+    /// Check presence without returning the key. A nonempty but malformed
+    /// credential must remain available for removal or replacement.
+    pub fn has_profile_key(&self, name: &str) -> bool {
+        self.profile_key(name)
+            .is_some_and(|key| !key.trim().is_empty())
+    }
+
+    /// Check only the destination, using the same key rules as backup review.
+    /// A broken current account must not prevent switching to a usable one.
+    pub fn has_usable_profile_key(&self, name: &str) -> bool {
+        self.profile_key(name).is_some_and(usable_profile_key)
     }
 
     fn activate(&mut self, name: &str, key: &str) {
@@ -161,6 +170,10 @@ impl AuthProvider {
         self.active_profile = (name != "default").then(|| name.to_owned());
         self.api_key = key.to_owned();
     }
+}
+
+fn usable_profile_key(key: &str) -> bool {
+    !key.trim().is_empty() && !key.chars().any(char::is_control)
 }
 
 impl fmt::Debug for AuthProvider {
@@ -688,14 +701,14 @@ impl AuthStore {
     ) -> Result<(), ConfigError> {
         let missing = || self.invalid("No such saved profile. See auth list.");
         let entry = auth.providers.get_mut(provider).ok_or_else(missing)?;
+        // Check the writer's current snapshot even for an apparent no-op.
+        if !usable_profile_key(entry.profile_key(name).ok_or_else(missing)?) {
+            return Err(self.invalid("Choose a saved profile with a valid API key."));
+        }
         if name == entry.active_profile() {
             return Ok(());
         }
-        let key = entry
-            .inactive_profiles
-            .remove(name)
-            .filter(|key| !key.trim().is_empty())
-            .ok_or_else(missing)?;
+        let key = entry.inactive_profiles.remove(name).ok_or_else(missing)?;
         entry.activate(name, &key);
         write_auth_file(writer, auth)
     }

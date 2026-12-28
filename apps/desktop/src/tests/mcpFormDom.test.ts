@@ -305,6 +305,32 @@ describe('MCP owner transitions', () => {
     expect(input().value).toBe('North');
   });
 
+  it.each(['resolved', 'covered', 'changed'])('rejects the background return before React commits a %s notice', async (change) => {
+    await ask({ ...form, session_id: child.id });
+    await type('North');
+    await switchTo(other.id);
+    privateSurface();
+    const back = get('.mcp-form-notice button');
+    expect(back).not.toBeNull();
+    host.invoke.mockClear();
+    await act(async () => {
+      if (change === 'resolved') {
+        host.listeners.get('question-resolved')!({ payload: { id: form.id, status: 'cancelled' } });
+      } else if (change === 'covered') {
+        host.listeners.get('agent-event')!({ payload: { type: 'permission_requested', request: permit } });
+      } else {
+        host.listeners.get('question-asked')!({ payload: {
+          ...form, session_id: child.id, mcp: { ...form.mcp, tool: 'replacement' },
+        } });
+      }
+      back.click();
+    });
+    expect(host.invoke.mock.calls.some(([name]) => ['open_session_anywhere', 'load_session'].includes(name))).toBe(false);
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+    privateSurface();
+  });
+
   it('never prioritizes a hidden MCP draft over a request in the active chat', async () => {
     await review();
     await switchTo(other.id);

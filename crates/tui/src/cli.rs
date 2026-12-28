@@ -1041,6 +1041,9 @@ pub enum AuthCommand {
         /// the same terminal and enter the passphrase there only when prompted.
         /// Input must finish within one minute with no pause longer than five seconds.
         file: Option<PathBuf>,
+        /// Check the encrypted backup and count new and existing profiles without saving.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Save a provider key from a hidden prompt or stdin, or check the environment offline.
     Login(LoginArgs),
@@ -4649,7 +4652,7 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
             all,
             output,
         } => auth_backup::export(provider.as_deref(), all, &output),
-        AuthCommand::Import { file } => auth_backup::import(file.as_deref()),
+        AuthCommand::Import { file, dry_run } => auth_backup::import(file.as_deref(), dry_run),
         AuthCommand::Login(args) => login_command(args).await,
         AuthCommand::Switch { provider, profile } => auth::switch_command(provider, profile),
         AuthCommand::Logout {
@@ -4759,14 +4762,23 @@ async fn auth_set(
         }
         Ok(fresh)
     };
+    let overridden =
+        interactive && io::stderr().is_terminal() && preview.active(&catalog, provider);
     let reviewed = form
-        .map(|answers| answers.profile(&auth_store, &auth, provider, &preview, reviewed_account))
+        .map(|answers| {
+            answers.profile(
+                &auth_store,
+                &auth,
+                provider,
+                &preview,
+                overridden,
+                reviewed_account,
+            )
+        })
         .transpose()?;
     let profile = reviewed.as_deref().or(profile);
     let name = login_label(provider);
     let receipt_path = preview.path_label(&auth, &auth_store);
-    let overridden =
-        interactive && io::stderr().is_terminal() && preview.active(&catalog, provider);
     if requested.is_none() || reviewed.is_some() {
         let fresh = reviewed_account()?;
         if let Some(label) = profile {

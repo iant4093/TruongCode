@@ -1955,6 +1955,296 @@ mod pending_steers {
     }
 
     #[tokio::test]
+    async fn reviewed_restart_runs_the_withdrawn_steer_once_and_keeps_queue_paused() {
+        let (_fixture, mut host, endpoint, release) = held_turn().await;
+        let id = host.session_id;
+        queue_text(&mut host, "parked in original slot").await;
+        direct(&mut host, "reviewed correction 雪").await;
+        let receipt = host.state.pending_steer_id().unwrap();
+        let painted = open(&mut host).await;
+        assert!(
+            painted.contains("Ctrl+Y Stop and run this steer") && painted.contains("paid"),
+            "{painted}"
+        );
+        let job = host.active_job.unwrap();
+        press(&mut host, ctrl('y')).await;
+        assert_eq!(host.active_job, Some(job));
+        assert!(host.steer_restart.is_some() && host.runner.is_cancelled());
+        assert!(host.state.overlay.is_none() && host.state.followups.has_direct(id));
+        assert_eq!(host.runner.pending_steers(), 0);
+        assert_eq!(endpoint.turn_requests().len(), 1);
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+        assert!(host.active_job.is_some(), "{:?}", host.state.transcript);
+        assert_ne!(host.active_job, Some(job));
+        assert!(host.steer_restart.is_none());
+        release.send(()).unwrap();
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        host.drain_events();
+        let requests = endpoint.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].matches("reviewed correction 雪").count(), 1);
+        assert!(requests
+            .iter()
+            .all(|body| !body.contains("parked in original slot")));
+        assert_eq!(waiting(&host), ["parked in original slot"]);
+        assert!(!host.state.followups.running(id));
+        assert!(!host.state.followups.has_direct(id));
+        assert!(host.active_job.is_none() && host.state.composer.is_empty());
+        let history = host.runtime.repository.load_messages(id).unwrap();
+        assert!(!history.iter().any(|msg| msg.id == receipt));
+        assert_eq!(
+            history
+                .iter()
+                .filter(|msg| msg.role == Role::User
+                    && msg.parts == [MessagePart::text("reviewed correction 雪")])
+                .count(),
+            1
+        );
+        assert_eq!(host.state.transcript.iter().filter(|entry| matches!(entry, TranscriptEntry::User {text} if text == "reviewed correction 雪")).count(), 1);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn restart_requires_one_visible_plain_draft_and_a_fresh_confirmation() {
+        let (_fixture, mut host, endpoint, release) = held_turn().await;
+        direct(&mut host, "only this steer").await;
+        press(&mut host, ctrl('s')).await;
+        press(&mut host, ctrl('y')).await;
+        assert_eq!(host.runner.pending_steers(), 1);
+        let small = display(&mut host, 44, 11);
+        assert!(small.contains("Restore to draft") && !small.contains("Stop and run"));
+        press(&mut host, ctrl('y')).await;
+        assert!(display(&mut host, 44, 12).contains("Stop and run this steer"));
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            press(
+                &mut host,
+                KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::CONTROL, kind),
+            )
+            .await;
+        }
+        host.handle_terminal_event(Event::Resize(80, 23)).await;
+        press(&mut host, ctrl('y')).await;
+        assert!(host.steer_restart.is_none() && !host.runner.is_cancelled());
+        assert!(display(&mut host, 80, 23).contains("Stop and run this steer"));
+        press(&mut host, plain(KeyCode::Esc)).await;
+        direct(&mut host, "another pending instruction").await;
+        assert!(!open(&mut host).await.contains("Stop and run"));
+        press(&mut host, ctrl('y')).await;
+        assert_eq!(host.runner.pending_steers(), 2);
+        assert!(!host.runner.is_cancelled());
+        host.cancel_turn();
+        drop(release);
+        next_turn(&mut host).await;
+        assert_eq!(endpoint.turn_requests().len(), 1);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn restart_cannot_claim_a_delivered_or_model_expanding_prompt() {
+        let (_fixture, mut host, endpoint, release) = held_turn().await;
+        for text in ["use @folder/file", "run $skill", " leading space", "a\tb"] {
+            direct(&mut host, text).await;
+            assert!(!open(&mut host).await.contains("Stop and run"), "{text}");
+            press(&mut host, ctrl('y')).await;
+            assert_eq!(host.runner.pending_steers(), 1);
+            press(&mut host, ctrl('u')).await;
+            host.state.composer.clear();
+        }
+        direct(&mut host, "runner wins the race").await;
+        assert!(open(&mut host).await.contains("Stop and run"));
+        release.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.runner.pending_steers(), 0);
+        press(&mut host, ctrl('y')).await;
+        assert!(host.steer_restart.is_none() && !host.runner.is_cancelled());
+        host.handle_background(result).await;
+        host.drain_events();
+        assert!(!host.state.followups.has_direct(host.session_id));
+        let requests = endpoint.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].matches("runner wins the race").count(), 1);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn restart_rechecks_context_before_withdrawal_and_after_stop() {
+        for case in [
+            "credentials",
+            "permission",
+            "rules",
+            "profile",
+            "archive",
+            "effort",
+            "cwd",
+            "draft",
+            "epoch",
+            "policy",
+            "second-stop",
+            "partial",
+            "not-cancelled",
+        ] {
+            let (fixture, mut host, endpoint, release) = held_turn().await;
+            let id = host.session_id;
+            direct(&mut host, "recover this steer").await;
+            assert!(open(&mut host).await.contains("Stop and run"), "{case}");
+            if case == "credentials" {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "RESTART_TEST",
+                        "unrelated new synthetic value",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+                press(&mut host, ctrl('y')).await;
+                assert_eq!(host.runner.pending_steers(), 1);
+                assert!(host.steer_restart.is_none() && !host.runner.is_cancelled());
+                host.cancel_turn();
+            } else {
+                press(&mut host, ctrl('y')).await;
+                assert!(
+                    host.steer_restart.is_some() && host.runner.is_cancelled(),
+                    "{case}"
+                );
+                match case {
+                    "permission" => host.runtime.permission_tracker.record_denial(),
+                    "rules" => host
+                        .runtime
+                        .permission_engine
+                        .add_rule(opencode_core::PermissionRule {
+                            action: PermissionAction::Read,
+                            pattern: "changed/**".into(),
+                            effect: opencode_core::PermissionEffect::Deny,
+                            scope: opencode_core::PermissionScope::Project,
+                        })
+                        .unwrap(),
+                    "profile" => host
+                        .runtime
+                        .loaded
+                        .auth_store()
+                        .save_api_key(&host.runtime.model.provider, "rotated-synthetic-key")
+                        .unwrap(),
+                    "archive" => host
+                        .runtime
+                        .repository
+                        .set_session_archived(id, true)
+                        .unwrap(),
+                    "effort" => {
+                        let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+                        host.runtime
+                            .repository
+                            .set_session_effort(
+                                &row,
+                                "build",
+                                &row.model_id,
+                                Some(opencode_core::ReasoningEffort::High),
+                            )
+                            .unwrap();
+                    }
+                    "cwd" => {
+                        std::fs::create_dir(fixture.workspace.join("other")).unwrap();
+                        assert!(host
+                            .runtime
+                            .repository
+                            .set_manual_directory(id, &host.runtime.workspace_key, "other")
+                            .unwrap());
+                    }
+                    "draft" => host.state.composer.set_text("unsubmitted draft"),
+                    "epoch" => host.state.transcript_epoch += 1,
+                    "policy" => fixture.write_global_config("[permissions]\nread = 'deny'\n"),
+                    "second-stop" => press(&mut host, ctrl('c')).await,
+                    "partial" => {
+                        host.runtime
+                            .repository
+                            .append_message(&Message::new(
+                                id,
+                                Role::Assistant,
+                                vec![MessagePart::text("partial answer")],
+                                opencode_core::now_millis(),
+                            ))
+                            .unwrap();
+                    }
+                    "not-cancelled" => {}
+                    _ => unreachable!(),
+                }
+            }
+            let mut result = tokio::time::timeout(Duration::from_secs(10), host.bg_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if case == "not-cancelled" {
+                result = synthetic_turn(&host, TurnStopReason::Completed);
+            }
+            host.handle_background(result).await;
+            drop(release);
+            assert!(
+                host.active_job.is_none() && host.steer_restart.is_none(),
+                "{case}"
+            );
+            assert_eq!(endpoint.turn_requests().len(), 1, "{case}");
+            assert!(host.state.followups.has_direct(id), "{case}");
+            if case == "draft" {
+                assert_eq!(host.state.composer.text(), "unsubmitted draft");
+            } else if case == "partial" {
+                assert!(display(&mut host, 112, 29).contains("Steer kept"));
+                press(&mut host, ctrl('s')).await;
+                assert_eq!(host.state.composer.text(), "recover this steer");
+            }
+            assert_eq!(endpoint.turn_requests().len(), 1);
+            endpoint.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_approval_expires_before_append_and_keeps_the_exact_draft() {
+        let (_fixture, mut host, endpoint, release) = held_turn().await;
+        let id = host.session_id;
+        direct(&mut host, "retry after review").await;
+        assert!(open(&mut host).await.contains("Stop and run"));
+        press(&mut host, ctrl('y')).await;
+        assert!(host.steer_restart.is_some() && host.runner.is_cancelled());
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+        assert!(host.active_job.is_some());
+        // The replacement task cannot run on this current-thread executor
+        // until we yield. Invalidate its stamp after dispatch but before append.
+        let repo = host.runtime.repository.clone();
+        repo.append_message(&Message::text(
+            id,
+            Role::Assistant,
+            "intervening answer",
+            opencode_core::now_millis(),
+        ))
+        .unwrap();
+        drop(release);
+        let result = tokio::time::timeout(Duration::from_secs(10), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &result,
+            Background::Turn {
+                result: Err(AgentError::Storage(_)),
+                ..
+            }
+        ));
+        host.handle_background(result).await;
+        let history = repo.load_messages(id).unwrap();
+        assert_eq!(
+            history.iter().filter(|msg| msg.role == Role::User).count(),
+            1
+        );
+        assert!(host.state.followups.has_direct(id));
+        assert!(host.state.composer.is_empty());
+        press(&mut host, ctrl('s')).await;
+        assert_eq!(host.state.composer.text(), "retry after review");
+        assert_eq!(endpoint.turn_requests().len(), 1);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
     async fn moves_only_the_visible_pending_prompt_and_never_drains_the_queue() {
         let (_fixture, mut host, endpoint, release) = held_turn().await;
         queue_text(&mut host, "already waiting").await;

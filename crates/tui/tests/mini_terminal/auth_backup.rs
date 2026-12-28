@@ -825,3 +825,67 @@ fn backup_file_and_stdin_restore_refuse_a_changed_second_provider_without_partia
         }
     }
 }
+
+#[test]
+fn backup_import_preview_confirms_privately_and_keeps_existing_accounts_and_files_unchanged() {
+    let source = Lab::new();
+    source.seed();
+    let path = source.fixture();
+    let bytes = fs::read(&path).unwrap();
+    let target = Lab::new();
+    target
+        .store()
+        .save_profile("alpha", "work", "synthetic-mine")
+        .unwrap();
+    let before = fs::read(&target.paths.auth_file).unwrap();
+    for attempt in ["preview", "cancel", "replace"] {
+        let mut term = target.start(&["auth", "import", "--dry-run"], &path);
+        term.wait(RESTORE);
+        if attempt == "replace" {
+            fs::rename(&path, source.root.path().join("former.bin")).unwrap();
+            fs::write(&path, &bytes).unwrap();
+        }
+        if attempt == "cancel" {
+            term.send(b"\x1b");
+        } else {
+            enter(&mut term);
+        }
+        let text = finish(term, if attempt == "preview" { 0 } else { 1 });
+        match attempt {
+            "preview" => assert!(text.contains(
+                "Would add 1 saved profile and keep 1 matching profile. No profiles changed."
+            )),
+            "cancel" => assert!(text.contains("cancelled")),
+            _ => assert!(text.contains("changed")),
+        }
+        assert!(!text.contains("Restored") && !text.contains("alpha") && !text.contains("work"));
+        assert!(fs::read(&target.paths.auth_file).unwrap() == before);
+        assert!(fs::read(&path).unwrap() == bytes);
+    }
+    let mut real = target.import(&path);
+    real.wait(RESTORE);
+    enter(&mut real);
+    assert!(finish(real, 0).contains("Restored 1 profiles. Kept 1 existing profiles."));
+}
+
+#[test]
+fn redirected_backup_preview_requires_the_private_keyboard_and_leaves_no_accounts() {
+    let source = Lab::new();
+    source.seed();
+    let bytes = fs::read(source.fixture()).unwrap();
+    let target = Lab::new();
+    let mut cmd = export_command(
+        target.root.path(),
+        &target.paths.workspace_root,
+        &["auth", "import", "--dry-run"],
+    );
+    cmd.env("OPENCODE_RS_MODELS", &target.catalog);
+    let mut term = Pty::attach_input(cmd, false, geometry(24, 100), true);
+    term.child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    term.wait(RESTORE);
+    assert_eq!(flags(&term.slave) & libc::ECHO, 0);
+    enter(&mut term);
+    let text = finish_pipe(term, 0);
+    assert!(text.contains("Would add 2 saved profiles and keep 0 matching profiles."));
+    assert!(!target.paths.auth_file.exists());
+}

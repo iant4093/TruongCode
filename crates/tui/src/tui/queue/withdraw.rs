@@ -1,6 +1,6 @@
 //! Pending instructions belong to one foreground turn. The runner owns
-//! admission. This menu stores only local receipt identities and review
-//! positions, and never clones the prompts into an effect or a diagnostic.
+//! admission. Keep its receipt identities, private authorization and
+//! review positions local. Never include the prompts in effects or diagnostics.
 use super::{
     AppState, Effect, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, NoticeKind, Overlay, Page,
     Target,
@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::tui) enum Action {
+    Restart,
     Restore,
     Park,
     Discard,
@@ -36,6 +37,7 @@ pub struct Menu {
     pub(in crate::tui) page: Page,
     pub(in crate::tui) screen: Option<Size>,
     pub(in crate::tui) deleting: bool,
+    pub(in crate::tui) restart: Option<Arc<crate::tui::app::steer_restart::Offer>>,
     ticket: Option<(Uuid, KeyEvent, Action)>,
 }
 
@@ -104,6 +106,7 @@ impl Menu {
             page: Page::default(),
             screen: None,
             deleting: false,
+            restart: None,
             ticket: None,
         })
     }
@@ -141,6 +144,16 @@ impl Menu {
         self.screen = None;
         self.page = Page::default();
         self.deleting = false;
+    }
+
+    pub(in crate::tui) fn can_restart(&self, page: &Page, screen: Size) -> bool {
+        self.restart.is_some()
+            && !self.deleting
+            && screen.height >= 12
+            && screen.width >= 44
+            && page.complete()
+            && page.top == 0
+            && page.total <= page.size
     }
 
     pub(in crate::tui) fn navigate(&mut self, delta: isize) {
@@ -198,6 +211,12 @@ impl Menu {
             Action::Park
         } else if ctrl && !row.queued && matches!(key.code, KeyCode::Char('u' | 'U')) {
             Action::Restore
+        } else if ctrl
+            && !row.queued
+            && matches!(key.code, KeyCode::Char('y' | 'Y'))
+            && self.can_restart(&self.page, self.screen?)
+        {
+            Action::Restart
         } else {
             return None;
         };
@@ -221,6 +240,8 @@ impl Menu {
             || self.epoch != fresh.epoch
             || self.revision != fresh.revision
             || self.rows != fresh.rows
+            || (action == Action::Restart
+                && (self.restart != fresh.restart || !self.can_restart(&self.page, self.screen?)))
             || self.screen.is_none()
             || !self.page.complete()
             || self.deleting != (action == Action::Discard)

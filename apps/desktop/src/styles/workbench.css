@@ -1919,22 +1919,44 @@
   font-size: 12px;
 }
 
-/* Give top-level replies room to use both gutters. Leave nested cards and
-   file previews inside their own column, with the table as the scrollport. */
+.md-body :is(th, td)[data-table-compact] {
+  white-space: nowrap;
+}
+
+/* Ask the native table layout to shrink numeric columns first. Use word
+   boundaries for short headings and keep compact measurements intact.
+   Nested cards, file previews and explicit alignments retain their rules. */
 .workbench-shell .turn-feed > .md-body > table :is(th, td),
 .workbench-shell .turn-feed > .md-body > .md-segment > table :is(th, td) {
   min-width: 10ch;
 }
 
+.workbench-shell .turn-feed > .md-body > table [data-table-numeric],
+.workbench-shell .turn-feed > .md-body > .md-segment > table [data-table-numeric] {
+  min-width: 8ch;
+  overflow-wrap: normal;
+}
+
+.workbench-shell .turn-feed > .md-body > table th[data-table-compact]:not([align]),
+.workbench-shell .turn-feed > .md-body > .md-segment > table th[data-table-compact]:not([align]) {
+  white-space: normal;
+  overflow-wrap: normal;
+  text-wrap: balance;
+}
+
 @supports (width: 1cqi) {
   .workbench-shell .turn-feed > .md-body > table,
   .workbench-shell .turn-feed > .md-body > .md-segment > table {
+    /* Start flush with prose. Use up to 424px of the trailing margin,
+       then borrow only the missing space from the leading side. The
+       logical margin mirrors in RTL. WebKit includes app zoom in cqi. */
+    --table-space: min(1440px, var(--table-frame, 100cqi / max(1, var(--ui-zoom, 1))) - 72px);
+    --table-gutter: max(0px, (var(--table-space) - 100%) / 2);
     width: max-content;
     min-width: 100%;
-    /* WebKit includes app zoom in cqi. Bound the bleed in both engines. */
-    max-width: max(100%, min(1120px, 100cqi / max(1, var(--ui-zoom, 1)) - 72px));
-    margin-left: 50%;
-    transform: translateX(-50%);
+    max-width: max(100%, var(--table-space));
+    margin-inline-start: clamp(0px - var(--table-gutter),
+      100% + min(424px, var(--table-gutter)) - var(--table-width, 100%), 0px);
   }
 }
 
@@ -1973,10 +1995,6 @@
 .md-body :is(th, td)[data-table-numeric]:not([align]) {
   text-align: right;
   font-variant-numeric: tabular-nums;
-}
-
-.md-body :is(th, td)[data-table-compact] {
-  white-space: nowrap;
 }
 
 .md-body th {

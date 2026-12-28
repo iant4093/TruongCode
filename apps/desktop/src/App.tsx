@@ -1521,6 +1521,8 @@ interface AppState {
   update: UpdateState;
   appVersion: string | null;
   pendingSessionId: string | null;
+  /** Locks the outgoing editor until a checked chat switch settles. */
+  openingChat?: { id: string };
   /** One in-flight model or primary agent choice, including draft restoration. */
   selection: ModelSelection | null;
   /** Invalidate rendered callbacks even on a switch away and back to the same chat. */
@@ -3578,6 +3580,7 @@ export function App() {
         next.preferences.openTabs.some((tab) => tab.id === row.tabId && tab.sessionId === row.id));
       if (waiting.length !== next.backgroundTabs.length) next = { ...next, backgroundTabs: waiting };
     }
+    if (next.openingChat && next.openingChat.id !== next.pendingSessionId) next = { ...next, openingChat: undefined };
     const reviewSnapshot = sourceBelowReview(next.workspaceDock);
     if (reviewSource.current && (!next.fileViewerOpen || !sameFileOwner(previous, next) ||
         previous.board.agent !== next.board.agent || previous.board.mode !== next.board.mode ||
@@ -13795,7 +13798,10 @@ export function App() {
     sessionId: string,
     options: {
       fromMention?: boolean;
-      link?: { owner: NonNullable<ReturnType<typeof closedOwner>> | undefined };
+      link?: {
+        owner: NonNullable<ReturnType<typeof closedOwner>> | undefined;
+        mcpReturn?: { request: PendingQuestion; form: QuestionForm };
+      };
       restoreArchived?: boolean;
       fromHistory?: boolean;
       restoredTab?: ClosedTab;
@@ -13807,6 +13813,7 @@ export function App() {
   ) {
     const fromMention = options.fromMention === true;
     const link = options.link;
+    const openingChat = link ? { id: sessionId } : undefined;
     const mount = replyMount.current;
     const source = document.activeElement;
     const openingState = ref.current;
@@ -13815,6 +13822,37 @@ export function App() {
     const originOwner = cur.composerOwner;
     const origin = cur.board;
     if (chatSwitchBlocked(cur) || cur.workspaceBusy) return;
+    // The other window may have archived or hidden this chat without
+    // replacing the local transcript. Check the selected history at the
+    // gesture and after each wait before dispatch. Find can remain open
+    // on the transcript, and only this operation may own pending.
+    const linkCurrent = (s: AppState, pending: string | null) => {
+      if (!link || document.hidden || s.pendingSessionId !== pending ||
+          (pending && s.openingChat !== openingChat) || historySwitchBlocked(s) ||
+          s.composerOwner !== originOwner || s.preferences.activeTabId !== openingState.preferences.activeTabId ||
+          !sameComposerOrigin(s.board, origin) || s.board.activeSession?.created_at !== origin.activeSession?.created_at ||
+          s.workspaceDock.expanded || !currentSessionLink(s, sessionId, link.owner)) return false;
+      const surface = { ...s, pendingSessionId: null, findOpen: false };
+      if (link.mcpReturn) {
+        // The question itself offers this return to its running parent.
+        // Only that exact notice can navigate while the question is up.
+        const { request, form } = link.mcpReturn;
+        const scope = permissionScope(s.board, request.session_id);
+        if (!link.owner || !request.mcp || !scope || scope.root !== sessionId ||
+            link.owner.workspace !== scope.workspace || !runningSessionIdsOf(s.board).includes(sessionId) ||
+            !workbenchSurfaceAvailable(surface) || questionObscured(surface) || s.questions.busyId ||
+            s.displayedQuestion !== request || !s.questions.pending.includes(request) ||
+            questionDrafts.get(request) !== form || questionDrafts.conflicted(request) ||
+            !ownsQuestionForm(form, scope, s.board) || form.mcpVisible || !windowFocusedRef.current ||
+            getContextMenuRequest()) return false;
+      } else if (!workbenchInputAvailable(surface)) return false;
+      const saved = readSessionState();
+      return !!saved && !historyExcluded(s, sessionId, saved);
+    };
+    if (link && !linkCurrent(cur, null)) {
+      pushToast('error', 'Session unavailable.');
+      return;
+    }
     if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(sessionId)) {
       // T44: a session link whose target was just deleted reports the same
       // clean "unavailable" toast as any other dead link.
@@ -13841,8 +13879,7 @@ export function App() {
     // A navigation history entry also uses the clean "unavailable" error.
     // Only an explicit transcript chip carries its displayed owner here.
     if (link && replyMount.current !== mount) return;
-    if (link && (cur.composerOwner !== originOwner || !sameComposerOrigin(cur.board, origin) ||
-        (cur !== openingState && !currentSessionLink(cur, sessionId, link.owner)))) {
+    if (link && openingState.pendingDelete !== null && !linkCurrent(cur, null)) {
       pushToast('error', 'Session unavailable.');
       return;
     }
@@ -13885,6 +13922,7 @@ export function App() {
     update((s) => ({
       ...s,
       pendingSessionId: sessionId,
+      openingChat,
       projectMenuAnchor: null,
       sessionMenu: null,
       worktreeMenuAnchor: null,
@@ -13896,17 +13934,21 @@ export function App() {
         // Resolve only that ID on activation and bind the open to the reply.
         expected = parseClosedOwners([sessionId], await closedChatOwners([sessionId]))?.get(sessionId);
         if (replyMount.current !== mount) return;
-        const latest = ref.current;
-        if (!expected || latest.pendingSessionId !== sessionId || latest.composerOwner !== originOwner ||
-            !sameComposerOrigin(latest.board, origin) || !currentSessionLink(latest, sessionId, undefined) ||
-            currentPermission(latest.board.permissions) || latest.questions.pending.length ||
-            latest.secretRequests.pending.length) throw new Error('Session unavailable.');
+        if (!expected || !linkCurrent(ref.current, sessionId)) throw new Error('Session unavailable.');
       }
       const snapshot = await openSessionAnywhere(sessionId, expected && {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
       });
+      // The native call commits the display before returning. A concurrent
+      // archive can suppress a new open but cannot undo this one. Keep the
+      // verified display and its own draft, leaving visibility flags alone.
+      if (link && (replyMount.current !== mount || ref.current.openingChat !== openingChat || !expected ||
+          !matchesRestoredSnapshot(snapshot, sessionId, expected) ||
+          snapshot.sessions.filter(row => row.id === sessionId).length !== 1)) {
+        throw new Error('Session unavailable.');
+      }
       if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
-      if (link && replyMount.current !== mount) return;
+      if (link && (replyMount.current !== mount || ref.current.openingChat !== openingChat)) return;
       if (options.fromHistory && historyExcluded(ref.current, sessionId, readSessionState())) {
         if (ref.current.pendingSessionId === sessionId) {
           update(s => ({ ...s, pendingSessionId: null }));
@@ -13914,7 +13956,7 @@ export function App() {
         }
         return;
       }
-      if (((link || background || candidate || search) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) ||
+      if (((background || candidate || search) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) ||
           ((search || project?.current) && snapshot.sessions.filter((row) => row.id === sessionId).length !== 1)) {
         throw new Error('This chat has moved or changed.');
       }
@@ -13988,7 +14030,8 @@ export function App() {
       void refreshHomeOverview(true);
     } catch (reason) {
       const message = describeError(reason);
-      if ((link && replyMount.current !== mount) || ((link || restored) && ref.current.pendingSessionId !== sessionId)) return;
+      if ((link && (replyMount.current !== mount || ref.current.openingChat !== openingChat)) ||
+          ((link || restored) && ref.current.pendingSessionId !== sessionId)) return;
       const changed = restored && message.includes('The closed chat has moved or changed.');
       // A session can be deleted by another client while its tab is closed.
       // Keep the history for a retry on other errors (e.g. a detached drive).
@@ -14051,7 +14094,7 @@ export function App() {
       );
       return;
     }
-    if (owner === null || !currentSessionLink(cur, sessionId, owner)) {
+    if (owner === null) {
       pushToast('error', 'Session unavailable.');
       return;
     }
@@ -15158,8 +15201,12 @@ export function App() {
   }
 
   function workbenchInputAvailable(s: AppState, draftPicker = false): boolean {
+    return !s.questions.pending.length && workbenchSurfaceAvailable(s, draftPicker);
+  }
+
+  function workbenchSurfaceAvailable(s: AppState, draftPicker = false): boolean {
     return !navigationLocked(s) && s.view === 'workbench' && !s.worktreeBusy &&
-      !s.permissionPending && !s.board.permissions.length && !s.questions.pending.length && !s.usageSession &&
+      !s.permissionPending && !s.board.permissions.length && !s.usageSession &&
       !s.secretRequests.pending.length && !s.findOpen && !s.fileViewerOpen && (!s.paletteOpen || draftPicker) &&
       !s.quickOpenOpen && !s.modelPickerOpen && !s.mcpPickerOpen && !s.messageNavSession &&
       !s.sessionMenu && !s.projectMenuAnchor && (!s.worktreeMenuAnchor || draftPicker) && !s.renameOpen &&
@@ -19038,7 +19085,7 @@ export function App() {
   // overwritten until the user edits, sends, or switches sessions.
   const handleDraftChange = useCallback((input: string, media?: MediaChange, edit?: DirectoryEdit) => {
     const current = ref.current;
-    if (state.composerEditor !== current.composerEditor || current.forkRequest || current.retainedSubmission) return;
+    if (state.composerEditor !== current.composerEditor || current.openingChat || current.forkRequest || current.retainedSubmission) return;
     if (edit && (edit.before !== current.draft || state.composerOwner !== current.composerOwner ||
         state.preferences.activeTabId !== current.preferences.activeTabId ||
         (edit.files && edit.files !== current.composerMenu?.files))) return;
@@ -23052,9 +23099,12 @@ export function App() {
     const saved = readSessionState();
     return !!saved && !saved.hidden.includes(row.id) && !saved.archived.includes(row.id);
   }, [ownsAction, state.preferences.activeTabId, sessionLinkIndex]);
+  const linkWorkspace = board.workspacePath;
   const handleOpenSessionLink = useCallback((id: string) => {
-    if (historyCurrent()) actionsRef.current.openSessionLink(id, sessionLinkIndex.owner(id), historyOwner);
-  }, [sessionLinkIndex, historyCurrent, historyOwner]);
+    if (historyCurrent() && ref.current.board.workspacePath === linkWorkspace) {
+      actionsRef.current.openSessionLink(id, sessionLinkIndex.owner(id), historyOwner);
+    }
+  }, [sessionLinkIndex, historyCurrent, historyOwner, linkWorkspace]);
   const handleSessionChipMenu = useCallback((chip: SessionChipMenu) => {
     if (historyCurrent()) actionsRef.current.openSessionChipMenu(chip, sessionLinkIndex, historyOwner, historyTab);
   }, [sessionLinkIndex, historyCurrent, historyOwner, historyTab]);
@@ -25519,13 +25569,11 @@ export function App() {
             onReturn={mcpOrigin && mcpOrigin.workspace === questionForm.owner?.workspace
               ? () => {
                 const cur = ref.current;
-                const owner = permissionScope(cur.board, activeQuestion.session_id);
-                const target = owner && closedOwner(cur, owner.root);
-                if (cur.displayedQuestion === activeQuestion && !questionObscured(cur) &&
-                    cur.composerOwner === state.composerOwner && questionDrafts.get(activeQuestion) === questionForm &&
-                    owner && target?.workspace === mcpOrigin.workspace && target.createdAt === mcpOrigin.createdAt &&
-                    ownsQuestionForm(questionForm, owner, cur.board) && runningSessionIdsOf(cur.board).includes(owner.root)) {
-                  void handleOpenSession(owner.root, { link: { owner: mcpOrigin } });
+                if (questionForm.owner && cur.composerOwner === state.composerOwner &&
+                    cur.preferences.activeTabId === state.preferences.activeTabId) {
+                  void handleOpenSession(questionForm.owner.root, {
+                    link: { owner: mcpOrigin, mcpReturn: { request: activeQuestion, form: questionForm } },
+                  });
                 }
               } : undefined}
             background={activeQuestion.mcp ? !questionForm.mcpVisible : activeQuestion.session_id !== board.activeSessionId &&
@@ -25777,9 +25825,10 @@ export function App() {
               cancelling={board.cancelling}
               statusText={statusText}
               canSend={canSend}
-              locked={state.resyncing || !!state.forkRequest || !!state.retainedSubmission}
-              lockedStatus={state.retainedSubmission ? 'Waiting for acceptance…' : state.forkRequest ? 'Creating the fork…' : undefined}
-              keepFocusWhileLocked={!!state.retainedSubmission || (state.resyncing && state.keepPromptFocus)}
+              locked={state.resyncing || !!state.forkRequest || !!state.retainedSubmission || !!state.openingChat}
+              lockedStatus={state.retainedSubmission ? 'Waiting for acceptance…' : state.forkRequest ? 'Creating the fork…'
+                : state.openingChat ? 'Opening chat…' : undefined}
+              keepFocusWhileLocked={!!state.retainedSubmission || !!state.openingChat || (state.resyncing && state.keepPromptFocus)}
               focusSignal={editorFocusSignal}
               mode={board.mode}
               agents={board.agents}

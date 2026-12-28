@@ -140,6 +140,7 @@ impl<'a> Form<'a> {
         auth: &AuthFile,
         provider: &str,
         environment: &super::Environment<'_>,
+        overridden: bool,
         reviewed_account: impl Fn() -> Result<AuthFile, CliError>,
     ) -> Result<String, CliError> {
         if self.action.is_none() && !interactive() {
@@ -196,6 +197,8 @@ impl<'a> Form<'a> {
                 store,
                 provider,
                 environment,
+                super::ProfileAction::Replace,
+                overridden,
             )?
             .to_owned(),
             (Action::Create, None) => new_name()?,

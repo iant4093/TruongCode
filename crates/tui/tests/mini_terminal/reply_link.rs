@@ -98,6 +98,20 @@ async fn check_reply_set(inline: bool, distinct: bool) {
         }
         term.send(b"\x1b[200~private unsent edit\x1b[201~");
         screen.wait(&mut term, &["private unsent edit", &marker]);
+        if distinct {
+            term.send(b"\x1bl");
+            screen.check(
+                &mut term,
+                &["Linked chats", "@private_title", "Enter open"],
+                &["RECENT_REPLY"],
+            );
+            term.send(b"\x1b");
+            screen.check(
+                &mut term,
+                &["private unsent edit", &marker],
+                &["Linked chats", "RECENT_REPLY"],
+            );
+        }
         let (x, y) = tool_control(&mut term, 37, 118, &marker);
         term.send(format!("\x1b[<35;{x};{y}M").as_bytes());
         term.wait("@private_title");

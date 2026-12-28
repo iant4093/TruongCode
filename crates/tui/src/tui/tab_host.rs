@@ -316,13 +316,16 @@ impl Host {
     // This is a metadata-only review of the exact open label. Never look
     // up another title to substitute for a removed, redacted or renamed tab.
     pub(super) fn reply_title_allowed(&self, id: Uuid) -> bool {
+        self.check_tab_origin(self.session_id).is_ok() && self.reply_label_current(id)
+    }
+
+    // A review already owns the keyboard on Enter. Recheck the shown name
+    // here. Normal tab switching rechecks its origin after closing the review.
+    pub(super) fn reply_label_current(&self, id: Uuid) -> bool {
         let Some(tab) = self.state.tabs.find(id) else {
             return false;
         };
-        if tab.title.is_empty()
-            || tab.title.len() > 256
-            || self.check_tab_origin(self.session_id).is_err()
-        {
+        if tab.title.is_empty() || tab.title.len() > 256 {
             return false;
         }
         let Ok(guard) = super::Guard::new(&self.runtime, &self.secret_store) else {

@@ -2,6 +2,9 @@
 //! requires a separate physical confirmation of its complete local path.
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 
+#[path = "clipboard_host/links.rs"]
+mod links;
+
 use super::{Host, NoticeKind};
 use crate::{
     runtime::aside::Guard,
@@ -478,6 +481,7 @@ impl Host {
             self.state.close_overlay();
             self.state.suppress_repeat = true;
             return Some(Box::new(Link {
+                choices: Box::default(),
                 destination,
                 index: source.index,
                 message: id,
@@ -498,6 +502,9 @@ impl Host {
     /// A new row selection needs its own paint. A fresh press on the
     /// original destination also requires both transcript and owner checks.
     pub(super) fn linked_tab_key(&mut self, key: KeyEvent) -> bool {
+        if self.reply_picker_key(key) {
+            return true;
+        }
         let Some(link) = self.state.tab_link.as_ref() else {
             return false;
         };
@@ -660,6 +667,19 @@ impl Host {
             if matches!(&self.state.overlay, Overlay::Tabs{matches,selected,closed:false,..}
                 if matches.get(*selected)==Some(&id))
             {
+                if !link.choices.is_empty() {
+                    if let Overlay::Tabs {
+                        matches,
+                        selected,
+                        painted,
+                        ..
+                    } = &mut self.state.overlay
+                    {
+                        *matches = link.choices.iter().map(|item| item.target.id).collect();
+                        *selected = 0;
+                        *painted = None;
+                    }
+                }
                 self.state.tab_link = Some(link);
                 self.state.suppress_repeat = true;
                 return;
@@ -690,6 +710,7 @@ impl Host {
             return None;
         }
         let link = ReplyHover {
+            choices: Box::default(),
             destination,
             index,
             message,
@@ -726,6 +747,14 @@ impl Host {
         event: &Event,
         send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
     ) -> bool {
+        if let Event::Key(key) = event {
+            if self.reply_shortcut(*key) {
+                if key.kind == KeyEventKind::Press {
+                    self.review_reply_links().await;
+                }
+                return true;
+            }
+        }
         let prior = self.state.selection.hover.take();
         match self.state.selection_action(event) {
             Action::Skip => return false,
@@ -776,6 +805,7 @@ impl Host {
                 {
                     if let Some(revision) = self.timeline_revision() {
                         self.inspect_link(Box::new(Link {
+                            choices: Box::default(),
                             destination,
                             index,
                             message,

@@ -184,6 +184,59 @@ fn reviewed_switch_validates_exact_input_and_preserves_noop_bytes() {
 }
 
 #[test]
+fn switch_profile_guards_active_and_inactive_keys_without_blocking_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let store = AuthStore::new(root.path().join("auth.toml"));
+    for damaged in [
+        "",
+        "  ",
+        r"synthetic-\tinvalid",
+        r"synthetic-\ninvalid",
+        r"\u007fsynthetic-invalid",
+    ] {
+        let source = format!(
+            "[providers.first]\nactive_profile='Home'\napi_key=\"{damaged}\"\n\
+             [providers.first.inactive_profiles]\nAway=\"{damaged}\"\nGood='synthetic-valid'\n"
+        );
+        fs::write(store.path(), &source).unwrap();
+        let auth = store.load().unwrap();
+        let account = &auth.providers["first"];
+        let review = account.revision();
+        for target in ["Home", "Away"] {
+            assert_eq!(account.has_profile_key(target), !damaged.trim().is_empty());
+            assert!(!account.has_usable_profile_key(target));
+            for result in [
+                store.switch_profile_if_current("first", target, &review),
+                store.switch_profile("first", target),
+            ] {
+                let error = result.unwrap_err();
+                assert!(matches!(error, ConfigError::Invalid { .. }));
+                assert!(!format!("{error:?} {error}").contains("synthetic-"));
+                assert!(fs::read_to_string(store.path()).unwrap() == source);
+            }
+        }
+        assert!(account.has_usable_profile_key("Good"));
+        assert!(!account.has_usable_profile_key("good"));
+        store
+            .switch_profile_if_current("first", "Good", &review)
+            .unwrap();
+        let recovered = store.load().unwrap();
+        assert_eq!(recovered.providers["first"].active_profile(), "Good");
+        assert!(recovered.providers["first"].api_key == "synthetic-valid");
+        let bytes = fs::read(store.path()).unwrap();
+        assert!(store
+            .switch_profile_if_current("first", "Good", &review)
+            .is_err());
+        store.switch_profile("first", "Good").unwrap();
+        assert!(fs::read(store.path()).unwrap() == bytes);
+        store.remove_profile("first", "Away").unwrap();
+        assert!(!store.load().unwrap().providers["first"]
+            .profile_names()
+            .contains(&"Away"));
+    }
+}
+
+#[test]
 fn reviewed_switch_rejects_irreversible_state_even_on_noop() {
     let root = tempfile::tempdir().unwrap();
     let store = AuthStore::new(root.path().join("auth.toml"));

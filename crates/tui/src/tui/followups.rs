@@ -3,6 +3,10 @@
 use opencode_storage::repository::{SessionRecord, SqliteRepository};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use uuid::Uuid;
 
 use super::{
@@ -31,6 +35,27 @@ enum Delivery {
     Uncertain,
 }
 
+/// Identity of an immutable pending draft. Only the reviewed prompt's
+/// durable commit can retire its original (withdrawn) recovery slot.
+#[derive(Clone, Default)]
+pub(super) struct RestartReceipt(Arc<AtomicBool>);
+
+impl PartialEq for RestartReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl RestartReceipt {
+    pub(super) fn acknowledge(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn committed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// No Debug or serialization for a pending instruction. In particular the
 /// receipt is separate from drafts eligible for automatic follow-up.
 pub(super) struct Direct {
@@ -40,10 +65,15 @@ pub(super) struct Direct {
     pub(super) receipt: Uuid,
     draft: SteerDraft,
     delivery: Delivery,
+    restart: RestartReceipt,
+    restart_job: Option<u64>,
 }
 
 impl Direct {
     pub(super) fn delivered(&self, repo: &SqliteRepository) -> Option<bool> {
+        if self.restart.committed() {
+            return Some(true);
+        }
         repo.steer_delivered(&self.owner, self.receipt, self.draft.text.trim())
             .ok()
             .flatten()
@@ -272,11 +302,44 @@ impl Followups {
             receipt,
             draft,
             delivery: Delivery::Pending,
+            restart: RestartReceipt::default(),
+            restart_job: None,
         });
     }
 
     pub(super) fn has_direct(&self, session: Uuid) -> bool {
         self.direct.iter().any(|item| item.owner.id == session)
+    }
+
+    pub(super) fn restart_candidate(
+        &self,
+        session: Uuid,
+        job: u64,
+        settled: bool,
+    ) -> Option<(Uuid, RestartReceipt, &str)> {
+        let mut direct = self.direct.iter().filter(|item| item.owner.id == session);
+        let item = direct.next()?;
+        let required = if settled {
+            Delivery::Missing
+        } else {
+            Delivery::Pending
+        };
+        // The runner's steerable token is retired at settlement. The
+        // withdrawn draft and its exact original job remain until commit.
+        (item.job == job
+            && (settled || self.steerable == Some((session, job)))
+            && item.delivery == required
+            && !item.restart.committed()
+            && item.draft.portable()
+            && direct.next().is_none()
+            && !self.delivery_pending(session))
+        .then(|| (item.receipt, item.restart.clone(), item.draft.text.as_str()))
+    }
+
+    pub(super) fn await_restart(&mut self, draft: &RestartReceipt, job: u64) {
+        if let Some(item) = self.direct.iter_mut().find(|item| &item.restart == draft) {
+            item.restart_job = Some(job);
+        }
     }
 
     pub(super) fn pending(&self, session: Uuid) -> impl Iterator<Item = Pending<'_>> {
@@ -342,9 +405,9 @@ impl Followups {
     }
 
     fn recovery(&self, tab: &Tab) -> Option<&Direct> {
-        self.direct
-            .iter()
-            .find(|item| tab.owns(&item.owner) && item.delivery != Delivery::Pending)
+        self.direct.iter().find(|item| {
+            tab.owns(&item.owner) && item.delivery != Delivery::Pending && !item.restart.committed()
+        })
     }
 
     pub(super) fn take_recovery(
@@ -357,6 +420,9 @@ impl Followups {
             owner.owns(&item.owner) && item.receipt == receipt && item.delivery != Delivery::Pending
         })?;
         let item = self.direct.remove(index)?;
+        if item.restart.committed() {
+            return None;
+        }
         match confirmed {
             Some(true) => None,
             Some(false) => Some((item.draft, item.delivery == Delivery::Uncertain)),
@@ -373,6 +439,16 @@ impl Followups {
         let mut missing = false;
         let mut uncertain = false;
         self.direct.retain_mut(|item| {
+            if item.restart.committed() {
+                return false;
+            }
+            if item.owner.id == session && item.restart_job == Some(job) {
+                // The replacement was cancelled or rejected before durable
+                // append. Check the original receipt before offering recovery.
+                item.restart_job = None;
+                missing = true;
+                return true;
+            }
             if item.owner.id != session || item.job != job || item.delivery != Delivery::Pending {
                 return true;
             }

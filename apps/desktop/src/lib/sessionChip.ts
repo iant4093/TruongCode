@@ -1,8 +1,9 @@
+import type { KeyboardEvent, MouseEvent, PointerEvent } from 'react';
 import { parseSessionMention, sessionLinkLabel, siblingSessionId } from './sessionMentions';
 
 export type ChipToken = { id: string; raw: string; sibling?: (button: HTMLButtonElement) => boolean };
 type Title = { owner: Element; node: Text; label: string };
-type Binding = { token: ChipToken; title?: Title; hint?: string };
+type Binding = { token: ChipToken; title?: Title; hint?: string; label: string; tooltip: string; revision: symbol };
 const bindings = new WeakMap<HTMLButtonElement, Binding>();
 
 // Bind actions to the renderer's token. Repeated labels, altered data
@@ -11,7 +12,7 @@ export function bindSessionChip(button: HTMLButtonElement, token: ChipToken, lab
   const id = token.sibling ? siblingSessionId(token.raw) : parseSessionMention(token.raw);
   if (id !== token.id || button.dataset.sessionId !== token.id ||
       button.dataset.sessionRaw !== token.raw) return;
-  const binding = { token, title: renderedTitle(button, token.id, label) };
+  const binding = { token, title: renderedTitle(button, token.id, label), label, tooltip: button.title, revision: Symbol() };
   // WebKit's default Tab route can skip even a native button. An explicit
   // stop keeps trusted links in document order without trapping focus.
   button.tabIndex = 0;
@@ -47,14 +48,84 @@ export function suspendChipHint(button: HTMLButtonElement, token: ChipToken) {
 }
 
 function boundToken(button: HTMLButtonElement) {
-  const token = bindings.get(button)?.token;
-  return token && button.isConnected && !button.disabled && !button.closest('[inert],[hidden]') &&
+  const binding = bindings.get(button);
+  const token = binding?.token;
+  return token && button.isConnected && !button.disabled && !button.closest('[inert],[hidden],[aria-hidden="true"]') &&
+    button.textContent === binding.label && sessionChipHint(button) === binding.tooltip &&
     button.dataset.sessionId === token.id && button.dataset.sessionRaw === token.raw ? token : null;
 }
 
 export function sessionChipToken(button: HTMLButtonElement) {
   const token = boundToken(button);
   return token?.sibling && !token.sibling(button) ? null : token;
+}
+
+// A prompt button can survive a rename or a new owner between press and
+// release. Keep only a revision and coordinates, never the original chat.
+type Press = { revision: symbol; pointer?: { id: number; x: number; y: number; released: boolean } };
+const presses = new WeakMap<HTMLButtonElement, Press>();
+
+function modified(event: MouseEvent | KeyboardEvent) {
+  return event.ctrlKey || event.metaKey || event.altKey || event.shiftKey;
+}
+
+function gestureButton(event: PointerEvent | KeyboardEvent) {
+  return event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button.session-link') : null;
+}
+
+function trackPointer(event: PointerEvent) {
+  if (event.type === 'pointermove' && !event.buttons) return;
+  const button = gestureButton(event);
+  if (!button) return;
+  const press = presses.get(button)?.pointer;
+  if (event.type === 'pointerdown') {
+    presses.delete(button);
+    const binding = bindings.get(button);
+    if (binding && !modified(event) && event.button === 0 && event.isPrimary !== false) {
+      presses.set(button, { revision: binding.revision,
+        pointer: { id: event.pointerId, x: event.clientX, y: event.clientY, released: false } });
+    }
+    return;
+  }
+  if (!press || press.released || event.pointerId !== press.id) return;
+  if (event.type === 'pointerout' && event.relatedTarget instanceof Node && button.contains(event.relatedTarget)) return;
+  if (event.type === 'pointercancel' || event.type === 'pointerout' || modified(event) ||
+      Math.hypot(event.clientX - press.x, event.clientY - press.y) > (event.pointerType === 'touch' ? 10 : 4)) {
+    presses.delete(button);
+  } else if (event.type === 'pointerup') {
+    press.released = event.button === 0 && button.ownerDocument.getSelection()?.isCollapsed !== false;
+  }
+}
+
+/** Delegate at the turn so a large reply doesn't install listeners per token. */
+export const sessionChipGestures = {
+  onPointerDownCapture: trackPointer,
+  onPointerUpCapture: trackPointer,
+  onPointerMoveCapture: trackPointer,
+  onPointerCancelCapture: trackPointer,
+  onPointerOutCapture: trackPointer,
+  onKeyDownCapture(event: KeyboardEvent) {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const button = gestureButton(event);
+    const binding = button && bindings.get(button);
+    if (!binding) return;
+    if (modified(event) || event.repeat || event.nativeEvent.isComposing || event.keyCode === 229) {
+      event.preventDefault();
+      return;
+    }
+    presses.set(button, { revision: binding.revision });
+  },
+};
+
+export function activatedSessionChip(button: HTMLButtonElement, event: MouseEvent) {
+  const press = presses.get(button);
+  presses.delete(button);
+  if (event.button !== 0 || modified(event)) return null;
+  if (event.detail > 0 && (!press?.pointer?.released || button.ownerDocument.getSelection()?.isCollapsed === false)) return null;
+  // Keyboard and accessibility tools can issue a zero-detail click without
+  // any physical pointer events. Keep that native button behavior.
+  if (press && press.revision !== bindings.get(button)?.revision) return null;
+  return sessionChipToken(button);
 }
 
 // Only the bounded title that the renderer supplied and actually displayed.

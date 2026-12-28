@@ -277,7 +277,7 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
         let mut connections = Vec::new();
         if let Some(account) = auth.providers.get(id) {
             for name in profile_choices(account)? {
-                if !account.has_profile_key(name) {
+                if !account.has_usable_profile_key(name) {
                     continue;
                 }
                 if !environment.public_profile(&auth, &store, id, name) || private(name) {
@@ -475,16 +475,16 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
             .map(|name| (*name).to_owned())
             .collect();
         let env_set = environment.source(spec).is_some();
-        let stored = auth
-            .providers
-            .get(&spec.id)
-            .is_some_and(|entry| !entry.api_key.trim().is_empty());
-        let (usable, source) = if env_set {
-            (true, Some("env"))
+        let account = auth.providers.get(&spec.id);
+        let stored = account.is_some_and(|entry| entry.has_profile_key(entry.active_profile()));
+        let usable = env_set
+            || account.is_some_and(|entry| entry.has_usable_profile_key(entry.active_profile()));
+        let source = if env_set {
+            Some("env")
         } else if stored {
-            (true, Some("auth.toml"))
+            Some("auth.toml")
         } else {
-            (false, None)
+            None
         };
         providers.push(AuthProviderRow {
             provider: spec.id.clone(),
@@ -503,7 +503,7 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
         if listed.contains(provider) {
             continue;
         }
-        let stored = !entry.api_key.trim().is_empty();
+        let stored = entry.has_profile_key(entry.active_profile());
         providers.push(AuthProviderRow {
             provider: provider.clone(),
             profiles: profiles(provider)?,
@@ -511,7 +511,7 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
             env_aliases: Vec::new(),
             stored,
             env_set: false,
-            usable: stored,
+            usable: entry.has_usable_profile_key(entry.active_profile()),
             source: stored.then(|| "auth.toml".to_owned()),
         });
     }
@@ -737,14 +737,26 @@ pub(super) fn reviewed_catalog(
     Ok(())
 }
 
+enum ProfileAction {
+    Switch,
+    SignOut,
+    Replace,
+}
+
 fn pick_profile<'a>(
     names: &[&'a str],
     auth: &AuthFile,
     store: &AuthStore,
     provider: &str,
     environment: &Environment<'_>,
+    action: ProfileAction,
+    overridden: bool,
 ) -> Result<&'a str, CliError> {
     let entry = auth.providers.get(provider).ok_or_else(unavailable)?;
+    let eligible = |name: &str| match action {
+        ProfileAction::Switch => entry.has_usable_profile_key(name),
+        ProfileAction::SignOut | ProfileAction::Replace => entry.has_profile_key(name),
+    };
     let choices: Vec<_> = names
         .iter()
         .map(|name| Choice {
@@ -754,17 +766,39 @@ fn pick_profile<'a>(
             } else {
                 ""
             },
-            private: !entry.has_profile_key(name)
-                || !environment.public_profile(auth, store, provider, name),
+            private: !eligible(name) || !environment.public_profile(auth, store, provider, name),
         })
         .collect();
     let labels = Labels {
-        title: "Choose a profile",
+        title: match action {
+            ProfileAction::Switch => "Switch Profile",
+            ProfileAction::SignOut => "Sign Out",
+            ProfileAction::Replace => "Replace Key",
+        },
         prompt: "Choose a profile number",
         empty: "No profiles found",
         invalid_number: "No profile selected.",
     };
-    let selected = choose_account(AccountField::Profile, labels, &choices)?
+    // Show only the resolved ID from this snapshot, never a typed alias.
+    // Apply the same portable alphabet and privacy checks as a profile row.
+    let caption = (environment.public_profile(auth, store, provider, provider)
+        && provider
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && !provider.ends_with('.')
+        && !provider.contains("..")
+        && auth
+            .providers
+            .keys()
+            .all(|other| other == provider || !other.trim().eq_ignore_ascii_case(provider)))
+    .then(|| format!("Provider {provider}"))
+    .filter(|label| environment.public(auth, label));
+    let field = AccountField::Profile {
+        caption: caption.as_deref(),
+        overridden,
+    };
+    let selected = choose_account(field, labels, &choices)?
         .ok_or_else(|| CliError::Message("Cancelled.".into()))?;
     Ok(names[selected])
 }
@@ -774,9 +808,14 @@ fn named_profile<'a>(names: &[&'a str], name: &str) -> Result<&'a str, CliError>
         .ok_or_else(|| CliError::Message("No such saved profile. See auth list.".into()))
 }
 
-fn confirm_logout(provider: &str, name: &str) -> Result<(), CliError> {
+fn confirm_logout(provider: &str, name: &str, overridden: bool) -> Result<(), CliError> {
+    let notice = if overridden {
+        "The environment key will remain in use.\r\n"
+    } else {
+        ""
+    };
     if !super::confirm::ask(&format!(
-        "Remove saved profile {} for {}?",
+        "{notice}Remove saved profile {} for {}?",
         super::display::label(name),
         super::display::label(provider)
     ))? {
@@ -817,10 +856,20 @@ pub(super) fn switch_command(
     let names = profile_choices(entry)?;
     let profile = match name.as_deref() {
         Some(profile) => named_profile(&names, profile)?,
-        None => pick_profile(&names, &auth, &store, provider, &environment)?,
+        None => pick_profile(
+            &names,
+            &auth,
+            &store,
+            provider,
+            &environment,
+            ProfileAction::Switch,
+            environment.active(&catalog, provider),
+        )?,
     };
     reviewed_catalog(&paths, &catalog, requested, provider, Target::Saved)?;
-    store.switch_profile_if_current(provider, profile, &revision)?;
+    store
+        .switch_profile_if_current(provider, profile, &revision)
+        .map_err(profile_error)?;
     let mut receipt = format!(
         "Selected {} for {}.",
         environment.label(&auth, profile),
@@ -952,12 +1001,21 @@ async fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, C
     let (mut receipt, failed) = match removal {
         Removal::Profile(name) => {
             let names = profile_choices(entry)?;
+            let overridden = catalog
+                .as_ref()
+                .is_some_and(|catalog| environment.active(catalog, provider));
             let profile = match name {
                 Some(name) => named_profile(&names, name)?,
                 None if names.len() == 1 => entry.active_profile(),
-                None if interactive() => {
-                    pick_profile(&names, &auth, &store, provider, &environment)?
-                }
+                None if interactive() => pick_profile(
+                    &names,
+                    &auth,
+                    &store,
+                    provider,
+                    &environment,
+                    ProfileAction::SignOut,
+                    overridden,
+                )?,
                 None => {
                     return Err(CliError::Message(
                         "Multiple saved profiles. Supply a profile name or use --profile.".into(),
@@ -976,7 +1034,7 @@ async fn remove(provider: Option<String>, removal: Removal<'_>) -> Result<i32, C
                 {
                     return Err(unavailable());
                 }
-                confirm_logout(provider, profile)?;
+                confirm_logout(provider, profile, overridden)?;
             }
             if let Some(catalog) = &catalog {
                 reviewed_catalog(&paths, catalog, requested, provider, target)?;

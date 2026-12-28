@@ -19,7 +19,7 @@ impl Slot {
     }
 }
 
-impl ResponseState {
+impl<B: AsRef<[u8]>> ResponseState<B> {
     fn latest_slot(&self, wire: u64) -> Slot {
         let first = Slot::first(wire);
         let end = Slot {

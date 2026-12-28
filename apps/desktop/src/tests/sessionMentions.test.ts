@@ -306,6 +306,9 @@ describe('session chip labels and title index', () => {
     expect(label.length).toBe(SESSION_LINK_LABEL_MAX_CHARS);
     expect(label.endsWith('…')).toBe(true);
     expect(sessionLinkLabel(ID_A, 'Fix\nlogin\tnow')).toBe('Fix login now');
+    expect(sessionLinkLabel(ID_A, 'A\u202eB')).toBe(sessionLinkLabel(ID_A));
+    expect(sessionLinkLabel(ID_A, 'A\u0007B')).toBe(sessionLinkLabel(ID_A));
+    expect(sessionLinkLabel(ID_A, '🔎'.repeat(70))).toBe('🔎'.repeat(29) + '…');
   });
 
   it('tooltips include the target project when known and stay plain text', () => {

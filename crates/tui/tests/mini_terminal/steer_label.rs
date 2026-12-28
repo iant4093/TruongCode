@@ -1,6 +1,70 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_restart_one_pending_steer_requires_a_fresh_key_and_keeps_queue_paused() {
+    for mini in [true, false] {
+        let (_root, server, mut term, release) = held_queue_turn(mini, "restart-one.jsonl").await;
+        term.send(b"WAITING_PRIVATE\x11RESTART_ONCE\x13");
+        term.wait("Ctrl+S Review pending");
+        // A buffered Ctrl+Y cannot authorize the paid restart.
+        term.send(b"\x13\x19");
+        term.wait("Pending steer 1 of 1");
+        term.wait("RESTART_ONCE");
+        term.wait("Ctrl+Y Stop and run this steer");
+        term.wait("\x1b[?25l");
+        term.resize(11, 50);
+        term.wait("Ctrl+U Restore");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        term.resize(31, 108);
+        term.wait("Ctrl+Y Stop and run this steer");
+        term.wait("\x1b[?25l");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\x19");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while server.request_count() < 2 {
+            term.pump();
+            assert!(
+                Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
+                "Missing restart in Mini={mini} {}",
+                String::from_utf8_lossy(&term.bytes)
+            );
+        }
+        release.send(()).unwrap();
+        term.wait(if mini { "Ready" } else { "ready" });
+        term.send(b"\x18q");
+        term.wait("Queued prompts");
+        term.wait("WAITING_PRIVATE");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        // Wait for Esc to close the overlay before emitting Ctrl+C.
+        // In the same packet ESC followed by a key is an Alt chord.
+        if mini {
+            term.wait(LEAVE);
+        } else {
+            term.wait_for_draft_frame("1 paused");
+        }
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].body.matches("RESTART_ONCE").count(), 1);
+        assert!(!requests[0].body.contains("RESTART_ONCE"));
+        assert!(requests
+            .iter()
+            .all(|req| !req.body.contains("WAITING_PRIVATE")));
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "Ctrl+Y Stop and run",
+            "Pending steer 1 of",
+            "WAITING_PRIVATE",
+        ] {
+            assert!(!public.contains(private), "{public}");
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_pending_steer_click_needs_fresh_review_to_park_privately() {
     for mini in [true, false] {
         let (_root, server, mut term, release) = held_queue_turn(mini, "review-label.jsonl").await;

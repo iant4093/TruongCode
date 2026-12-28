@@ -238,6 +238,92 @@ fn compact_mcp_selection_needs_the_entire_server_and_sign_in_status() {
 }
 
 #[test]
+fn profile_captions_never_clip_into_a_different_provider_or_displace_a_row() {
+    let rows = [choice("Home"), choice("Work")];
+    for width in [18, 19, 33, 34, 35, 104] {
+        for extra in [0, 1] {
+            let caption = format!("Provider {}", "x".repeat(usize::from(width) - 11 + extra));
+            let mut menu = Menu::new(
+                Labels {
+                    title: "Switch Profile",
+                    ..labels()
+                },
+                &rows,
+            );
+            menu.field = Some(AccountField::Profile {
+                caption: Some(&caption),
+                overridden: false,
+            });
+            input(&mut menu, "Work");
+            let height = if width < 34 { 14 } else { 8 };
+            let screen = paint(&mut menu, width, height);
+            assert!(
+                screen.contains("Switch Profile") && screen.contains("2. Work"),
+                "{screen}"
+            );
+            assert_eq!(screen.contains("Provider"), extra == 0, "{screen}");
+            assert_eq!(screen.contains(&caption), extra == 0, "{screen}");
+            assert!(matches!(
+                menu.handle(key(KeyCode::Enter)),
+                ControlFlow::Break(Ok(Some(1)))
+            ));
+        }
+    }
+    let mut menu = Menu::new(
+        Labels {
+            title: "Switch Profile",
+            ..labels()
+        },
+        &rows,
+    );
+    menu.field = Some(AccountField::Profile {
+        caption: None,
+        overridden: false,
+    });
+    input(&mut menu, "Work");
+    let screen = paint(&mut menu, 18, 14);
+    assert!(screen.contains("Switch Profile") && !screen.contains("Provider"));
+    assert!(menu.handle(Event::Resize(17, 14)).is_continue());
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    assert!(paint(&mut menu, 17, 14).contains("Enlarge"));
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+}
+
+#[test]
+fn overridden_profiles_keep_the_effective_source_visible_while_filtering_and_resizing() {
+    let name = "x".repeat(64);
+    let rows = [Choice {
+        name: &name,
+        hint: " (selected)",
+        private: false,
+    }];
+    for (width, height) in [(18, 14), (33, 14), (34, 8), (80, 19)] {
+        let mut menu = Menu::new(
+            Labels {
+                title: "Switch Profile",
+                ..labels()
+            },
+            &rows,
+        );
+        menu.field = Some(AccountField::Profile {
+            caption: Some("Provider meta"),
+            overridden: true,
+        });
+        for query in ["", "missing", "xxx"] {
+            menu.clear();
+            input(&mut menu, query);
+            let screen = paint(&mut menu, width, height);
+            for cue in ["Switch Profile", "Env key in use", "Provider meta"] {
+                assert!(screen.contains(cue), "{screen}");
+            }
+            assert_eq!(menu.painted.is_some(), query != "missing", "{screen}");
+        }
+        assert!(menu.handle(Event::Resize(17, 8)).is_continue());
+        assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    }
+}
+
+#[test]
 fn selection_requires_a_complete_current_frame_and_deliberate_keypress() {
     let names = (0..55).map(|n| format!("provider-{n}")).collect::<Vec<_>>();
     let rows = names.iter().map(|s| choice(s)).collect::<Vec<_>>();

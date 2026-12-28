@@ -1055,6 +1055,29 @@ async fn distinct_chat_references_hover_and_select_only_the_clicked_visible_open
         host.restore_open_tabs();
         host.state.composer.set_text("unsent draft");
         let saved = host.runtime.repository.load_messages(source).unwrap();
+        paint(&mut host, 126);
+        host.handle_terminal_event(linked_chats_key()).await;
+        assert!(focused_session(&host, a));
+        let links = paint(&mut host, 126);
+        assert!(at(&links, "@First chat").1 < at(&links, "@Second chat").1);
+        host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)))
+            .await;
+        assert!(focused_session(&host, b));
+        paint(&mut host, 126);
+        host.handle_terminal_event(Event::Paste("First chat".into()))
+            .await;
+        assert!(focused_session(&host, b));
+        host.handle_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        assert_eq!(host.session_id, source);
+        at(&paint(&mut host, 126), "@Second chat");
+        host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "unsent draft");
         for (target, title) in targets {
             let marker = target.to_string();
             let hit = at(&paint(&mut host, 126), &marker);
@@ -2141,4 +2164,71 @@ async fn prompt_parts_drag_recovers_source_spacing_and_wraps_without_chip_presen
     }
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
+}
+
+fn linked_chats_key() -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT))
+}
+
+#[tokio::test]
+async fn keyboard_links_in_the_last_visible_reply_use_title_review_even_without_mouse_capture() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_f, mut host, target, _) =
+            linked_reply_fixture(&provider, mini, |id| format!("Review `{id}`, please.")).await;
+        host.restore_open_tabs();
+        host.state.view.mouse_capture = false;
+        let source = host.session_id;
+        let before = paint(&mut host, 108);
+        at(&before, &target.to_string());
+        assert!(locate(&before, "@Mention target").is_none());
+        assert!(host.handle_terminal_event(linked_chats_key()).await);
+        assert!(focused_session(&host, target));
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(host.handle_terminal_event(enter.clone()).await);
+        assert_eq!(host.session_id, source);
+        let menu = paint(&mut host, 108);
+        at(&menu, "Linked chats");
+        at(&menu, "@Mention target");
+        assert!(locate(&menu, "UNOPENED_BODY").is_none());
+        let mut repeat = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        repeat.kind = KeyEventKind::Repeat;
+        host.handle_terminal_event(Event::Key(repeat)).await;
+        assert_eq!(host.session_id, source);
+        host.handle_terminal_event(enter).await;
+        assert_eq!(host.session_id, target);
+        host.tab_action(target, crate::tui::state::TabAction::Select(source))
+            .await;
+        assert_eq!(host.state.composer.text(), "unsent reply draft");
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn keyboard_links_need_a_live_owner_and_cannot_open_unpainted_or_clipped_rows() {
+    let provider = MockAnthropic::start().await;
+    let (_f, mut host, target, _) =
+        linked_reply_fixture(&provider, false, |id| format!("Review @session:{id}.")).await;
+    let source = host.session_id;
+    host.restore_open_tabs();
+    host.handle_terminal_event(linked_chats_key()).await;
+    assert!(host.state.overlay.is_none());
+    paint(&mut host, 105);
+    host.handle_terminal_event(linked_chats_key()).await;
+    assert!(focused_session(&host, target));
+    let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let narrow = paint(&mut host, 30);
+    assert!(locate(&narrow, "@Mention target").is_none());
+    host.handle_terminal_event(enter.clone()).await;
+    assert_eq!(host.session_id, source);
+    at(&paint(&mut host, 105), "@Mention target");
+    host.runtime
+        .repository
+        .update_session_title(target, "changed owner")
+        .unwrap();
+    host.handle_terminal_event(enter).await;
+    assert_eq!(host.session_id, source);
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.composer.text(), "unsent reply draft");
+    provider.shutdown();
 }

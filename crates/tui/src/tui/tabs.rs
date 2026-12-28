@@ -291,6 +291,8 @@ impl Destination {
 /// directly to a click. Neither holds a draft, prompt or title.
 pub(super) struct Link<Revision = Uuid> {
     pub destination: Destination,
+    // Only a keyboard review can cycle between multiple visible links.
+    pub choices: Box<[Destination]>,
     pub index: usize,
     pub message: Uuid,
     pub created: i64,
@@ -1364,6 +1366,15 @@ impl AppState {
     }
 
     fn update_tab_query(&mut self, text: Option<&str>, clear: bool) {
+        // Pasted text is routed here independently of keyboard shortcuts.
+        // The linked-chat review has a fixed list and no filter.
+        if self
+            .tab_link
+            .as_deref()
+            .is_some_and(|link| !link.choices.is_empty())
+        {
+            return;
+        }
         self.tabs.picker = None;
         self.tab_lookup_ticket = None;
         self.tabs.action_frame = None;

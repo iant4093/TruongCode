@@ -528,6 +528,11 @@ fn draw_chat(
     });
     if matches!(state.overlay, Overlay::Tabs { .. }) {
         let visible = state.tab_switch_ready() && tab_picker_fits(area);
+        let current_link = state
+            .tab_link
+            .as_deref()
+            .filter(|link| !link.choices.is_empty())
+            .map(|link| reply_label(state, link.destination, area).is_some());
         if let Overlay::Tabs {
             matches,
             selected,
@@ -537,10 +542,12 @@ fn draw_chat(
             ..
         } = &mut state.overlay
         {
-            *painted = matches
-                .get(*selected)
-                .copied()
-                .filter(|_| !*filter_rejected && visible && tab_query_fits(area, query));
+            *painted = matches.get(*selected).copied().filter(|_| {
+                !*filter_rejected
+                    && visible
+                    && current_link != Some(false)
+                    && tab_query_fits(area, query)
+            });
             if painted.is_some() && *painted == super::sessions::literal_id(query) {
                 state
                     .tab_lookup_ticket
@@ -8194,6 +8201,18 @@ fn tab_query_fits(area: Rect, query: &str) -> bool {
         || usize::from(area.width) >= 7 + super::tabs::MENTION_LEN
 }
 
+fn reply_label(state: &AppState, expected: super::tabs::Destination, area: Rect) -> Option<String> {
+    let id = expected.target.id;
+    if state.directory_blurred || super::tabs::Destination::capture(state, id) != Some(expected) {
+        return None;
+    }
+    let title = &state.tabs.find(id)?.title;
+    let label = format!("@{title} · {}", &id.to_string()[..8]);
+    // Same dimensions as the modal below, including the selection marker.
+    let width = area.width.saturating_sub(2).min(92).saturating_sub(4);
+    (Span::raw(&label).width() <= usize::from(width)).then_some(label)
+}
+
 fn render_tab_picker(
     frame: &mut Frame,
     area: Rect,
@@ -8220,6 +8239,43 @@ fn render_tab_picker(
             .saturating_sub(2)
             .min(matches.len().clamp(1, 12) as u16 + 4),
     );
+    if let Some(links) = state
+        .tab_link
+        .as_deref()
+        .filter(|link| !link.choices.is_empty())
+    {
+        let block = modal_block(
+            format!("Linked chats · {}", links.choices.len()),
+            theme.accent,
+            theme,
+        );
+        let inner = block.inner(rect);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block, rect);
+        if !tab_picker_fits(area) || state.directory_blurred {
+            return None;
+        }
+        let rows = usize::from(inner.height.saturating_sub(2));
+        let start = visible_window(*selected, links.choices.len(), rows);
+        let mut lines = vec![Line::styled("In reply order", theme.muted_style())];
+        for (index, &choice) in links.choices.iter().enumerate().skip(start).take(rows) {
+            let (prefix, style) = if index == *selected {
+                ("› ", Style::new().fg(theme.text).bg(theme.selection_bg))
+            } else {
+                ("  ", Style::new().fg(theme.text))
+            };
+            lines.push(match reply_label(state, choice, area) {
+                Some(label) => Line::styled(format!("{prefix}{label}"), style),
+                None => Line::styled(format!("{prefix}Unavailable"), theme.muted_style()),
+            });
+        }
+        lines.push(Line::styled(
+            "↑↓ Choose · Enter open · Esc back",
+            theme.muted_style(),
+        ));
+        frame.render_widget(Paragraph::new(lines), inner);
+        return None;
+    }
     let block = modal_block(
         if closed {
             format!("Recently closed tabs · {}", state.tabs.closed().count())

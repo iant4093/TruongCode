@@ -59,6 +59,9 @@ fn auth_import_stdin_help_requires_a_separate_private_terminal_and_forbids_secre
     };
     assert!(parse(&[]).is_ok());
     assert!(parse(&["backup.bin"]).is_ok());
+    assert!(parse(&["--dry-run"]).is_ok());
+    assert!(parse(&["backup.bin", "--dry-run"]).is_ok());
+    assert!(parse(&["--dry-run", "--passphrase", "unacceptable"]).is_err());
     assert!(parse(&["one", "two"]).is_err());
     assert!(parse(&["--passphrase", "unacceptable"]).is_err());
     let help = parse(&["--help"]).unwrap_err();
@@ -71,6 +74,8 @@ fn auth_import_stdin_help_requires_a_separate_private_terminal_and_forbids_secre
     for expected in [
         "[FILE]",
         "auth import < profiles.bin",
+        "--dry-run",
+        "without saving",
         "encrypted backup",
         "1 MiB",
         "same terminal",

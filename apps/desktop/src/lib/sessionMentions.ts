@@ -256,8 +256,12 @@ export function shortSessionId(id: string): string {
  * bounded) session title when known, otherwise `Session <short-id>`.
  */
 export function sessionLinkLabel(id: string, title?: string | null): string {
-  const clean = typeof title === 'string' ? truncate(title, SESSION_LINK_LABEL_MAX_CHARS) : '';
-  return clean.length > 0 ? clean : `Session ${shortSessionId(id)}`;
+  // Keep ordinary whitespace readable, but don't let a directional override
+  // or a control character impersonate another destination in a link.
+  const clean = typeof title === 'string' && title.length <= 2 * SESSION_TITLE_MAX_CHARS
+    ? copyableSessionTitle(title.replace(/[\r\n\t]/g, ' ')) : null;
+  if (!clean) return `Session ${shortSessionId(id)}`;
+  return truncate(clean, SESSION_LINK_LABEL_MAX_CHARS).replace(/[\ud800-\udbff]…$/, '…');
 }
 
 /** Known metadata for a session id, used to label/tooltip session chips. */

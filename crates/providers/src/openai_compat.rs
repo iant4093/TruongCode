@@ -593,12 +593,10 @@ impl OpenAiCompatProvider {
         private_errors: bool,
         tools_requested: bool,
     ) -> ProviderStream {
-        // `bytes_stream` yields `bytes::Bytes`, which is not a direct dependency
-        // of this crate; convert each chunk to `Vec<u8>` without naming it.
-        let body = response
-            .bytes_stream()
-            .map(|item| item.map(|chunk| chunk.to_vec()));
-        let mut state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
+        let mut state = ResponseState::streamed(
+            Box::pin(response.bytes_stream()),
+            self.config.api_key.clone(),
+        );
         state.configure(self, protocol);
         state.tools_requested = tools_requested;
         state.private_errors |= private_errors;
@@ -1619,9 +1617,9 @@ impl NativeFinish {
 
 /// Per-response streaming state. Everything runs inside the returned stream, so
 /// dropping it drops the response body and cancels the HTTP request.
-struct ResponseState {
-    body: Body<Vec<u8>>,
-    lines: Lines<Vec<u8>>,
+struct ResponseState<B = Vec<u8>> {
+    body: Body<B>,
+    lines: Lines<B>,
     buffer: Vec<u8>,
     event_name: String,
     data: String,
@@ -1665,6 +1663,14 @@ struct ResponseState {
 
 impl ResponseState {
     fn new(body: Body<Vec<u8>>, api_key: String) -> Self {
+        Self::streamed(body, api_key)
+    }
+}
+
+// Keep the transport's packet alive across event boundaries without copying
+// the whole packet into a Vec. The line reader only needs its byte slice.
+impl<B: AsRef<[u8]>> ResponseState<B> {
+    fn streamed(body: Body<B>, api_key: String) -> Self {
         Self {
             body,
             lines: Lines::new(),
@@ -4016,6 +4022,44 @@ mod bounded_input_tests {
             Box::pin(futures::stream::iter(parts.into_iter().map(Ok))),
             "KEY".into(),
         )
+    }
+
+    #[tokio::test]
+    async fn non_clone_packets_survive_split_utf8_and_drop_at_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct Packet(&'static [u8], Arc<AtomicUsize>);
+        impl AsRef<[u8]> for Packet {
+            fn as_ref(&self) -> &[u8] {
+                self.0
+            }
+        }
+        impl Drop for Packet {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let packets = [
+            Packet(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"\xe7",
+                dropped.clone(),
+            ),
+            Packet(b"\x8c\xab\"}}]}\n\ndata: [DONE]\n\n", dropped.clone()),
+        ];
+        let body = futures::stream::iter(packets.into_iter().map(Ok)).chain(
+            futures::stream::poll_fn(|_| panic!("read past the first event")),
+        );
+        let mut stream = ResponseState::streamed(Box::pin(body), String::new());
+        assert_eq!(
+            stream.next_item().await.unwrap().unwrap(),
+            StreamChunk::TextDelta("猫".into())
+        );
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        drop(stream);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

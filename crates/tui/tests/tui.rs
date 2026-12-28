@@ -4308,6 +4308,8 @@ fn terminal_help_keeps_local_slash_actions_discoverable_with_safety_controls_fir
             "Question form",
             "Secret prompt",
             "/detach",
+            "Alt+L",
+            "Review linked chats in view",
             "Home End",
             "First / latest in workers with an empty draft",
             "also F1, /help or /docs",
@@ -4333,6 +4335,8 @@ fn terminal_help_keeps_local_slash_actions_discoverable_with_safety_controls_fir
             "/lineage",
             "/jobs",
             "Ctrl+X shortcuts",
+            "Ctrl+X T then Tab",
+            "Insert @session:ID",
         ],
         "local commands",
     );

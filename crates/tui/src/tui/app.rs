@@ -123,6 +123,7 @@ mod search_host;
 #[path = "session_control.rs"]
 mod session_control;
 mod session_model;
+pub(super) mod steer_restart;
 use session_model::SessionModel;
 #[path = "session_settings.rs"]
 pub(in crate::tui) mod session_settings;
@@ -678,6 +679,7 @@ pub(crate) struct Host {
     /// Only this turn and this visible transcript may repair lost deltas.
     live_prompt: Option<rewind_host::LivePrompt>,
     interrupted_prompt: Option<Box<rewind_host::InterruptedPrompt>>,
+    steer_restart: Option<steer_restart::Intent>,
     // Native-only, bounded and destroyed on the next send or scope change.
     turn_redo: Option<rewind_host::turns::Receipt>,
     lagged_turn: Option<(Uuid, u64, u64)>,
@@ -1057,6 +1059,7 @@ impl Host {
             job_seq: 0,
             live_prompt: None,
             interrupted_prompt: None,
+            steer_restart: None,
             turn_redo: None,
             lagged_turn: None,
             active_job: None,
@@ -2995,6 +2998,11 @@ impl Host {
     }
 
     async fn handle_chat_event(&mut self, event: Event, windows: bool) -> bool {
+        if matches!(&event, Event::Paste(_) | Event::FocusLost)
+            || matches!(&event, Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press)
+        {
+            self.steer_restart = None;
+        }
         if self.state.browsing_waiting()
             && matches!(event, Event::Key(_) | Event::Paste(_) | Event::FocusGained)
             && self.fresh_pending_steers().is_none()
@@ -5288,7 +5296,10 @@ impl Host {
         let job = self.active_job?;
         let (target, guard) = self.active_steer_target(self.session_id, job)?;
         let directory = workspace_host::directory_id(&self.runtime.workspace_root).ok()?;
-        super::queue::withdraw::Menu::new(&self.state, target, directory, job, &guard)
+        let mut menu =
+            super::queue::withdraw::Menu::new(&self.state, target, directory, job, &guard)?;
+        menu.restart = self.restart_offer(job, guard, false).map(Arc::new);
+        Some(menu)
     }
 
     /// Only the terminal key path can redeem this ticket. All validation
@@ -5329,6 +5340,12 @@ impl Host {
             );
             return;
         };
+        if action == super::queue::withdraw::Action::Restart {
+            if let Some(offer) = fresh.restart {
+                self.stop_for_steer(receipt, offer);
+            }
+            return;
+        }
         let session = self.session_id;
         let removed = self.active_parent(session).is_some_and(|runner| {
             runner.withdraw_pending_steer(opencode_core::agent::SteerReceipt {
@@ -6659,6 +6676,7 @@ impl Host {
     /// Cancel whichever turn/subtask is active and drop the per-turn runner
     /// handles (used before creating or switching sessions).
     fn cancel_turn(&mut self) {
+        self.steer_restart = None;
         self.checkout_owner = Arc::new(());
         self.handoff_wait = None;
         self.proposed_move = None;
@@ -6683,6 +6701,7 @@ impl Host {
     }
 
     fn cancel_active_work(&mut self) {
+        self.steer_restart = None;
         self.interrupted_prompt = None;
         self.checkout_owner = Arc::new(());
         self.handoff_wait = None;
@@ -7299,6 +7318,7 @@ impl Host {
         // Child asks must reach the same FIFO responder as parent asks.
         // Abandoned jobs must never solicit approval in the next session.
         if let AgentEvent::PermissionRequested { request } = &event {
+            self.steer_restart = None;
             if !self.is_current_session_or_child(request.session_id) {
                 let engine = self.runtime.permission_engine.clone();
                 let request_id = request.id;
@@ -7400,6 +7420,7 @@ impl Host {
     fn handle_question_event(&mut self, event: QuestionEvent) {
         match event {
             QuestionEvent::Asked(pending) => {
+                self.steer_restart = None;
                 // A queued announcement can outlive the waiting tool. Check
                 // its complete trusted origin before putting it on screen.
                 if !self.questions.pending().contains(&pending) {
@@ -7450,6 +7471,7 @@ impl Host {
     fn handle_secret_event(&mut self, event: SecretRequestEvent) {
         match event {
             SecretRequestEvent::Requested(pending) => {
+                self.steer_restart = None;
                 // Resolution can race delivery. As with forms, only a live,
                 // unchanged request for this workspace may take input.
                 let Ok(target) = self.secrets.target(pending.id) else {
@@ -7481,6 +7503,7 @@ impl Host {
     }
 
     fn missed_events(&mut self, skipped: u64) {
+        self.steer_restart = None;
         self.lagged_turn = Some((self.session_id, self.job_seq, self.state.transcript_epoch));
         self.state.usage.missed();
         self.state.reset_todos();
@@ -7717,6 +7740,14 @@ impl Host {
                 if self.active_job != Some(job_id) {
                     return;
                 }
+                let restart_cancelled = self.steer_restart.is_some()
+                    && self.state.cancelling
+                    && self.turn_runner.as_ref().is_some_and(|runner| {
+                        runner.config().session_id == self.session_id
+                            && runner.is_cancelled()
+                            && self.same_tab_route(runner)
+                    })
+                    && matches!(&result, Ok(done) if done.session_id == self.session_id && done.reason == TurnStopReason::Cancelled);
                 let can_continue = !self.quitting
                     && !self.state.cancelling
                     && self.state.pending_secret.is_none()
@@ -7805,7 +7836,9 @@ impl Host {
                     self.session_id,
                     job_id,
                 ) {
-                    self.state.push_notice(NoticeKind::Warning, message);
+                    if self.steer_restart.is_none() {
+                        self.state.push_notice(NoticeKind::Warning, message);
+                    }
                 }
                 if let Some(warning) = self.state.followups.settle_steer(
                     &self.runtime.repository,
@@ -7929,6 +7962,7 @@ impl Host {
                     };
                     self.bells.result = result.map(|value| (self.session_id, job_id, value));
                 }
+                self.finish_steer_restart(job_id, restart_cancelled && !denied);
             }
             Background::Compact { job_id, result } => {
                 if self.active_job != Some(job_id) {

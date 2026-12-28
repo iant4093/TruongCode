@@ -2,7 +2,7 @@
 //! to a terminal, pipeline or shell process.
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs,
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
 };
@@ -93,13 +93,7 @@ impl Destination {
 }
 
 fn revisions(paths: &ConfigPaths) -> Result<BTreeMap<String, AuthRevision>, CliError> {
-    Ok(paths
-        .auth_store()
-        .load()?
-        .providers
-        .into_iter()
-        .map(|(id, account)| (id, account.revision()))
-        .collect())
+    Ok(paths.auth_store().backup_revisions()?)
 }
 
 // Only the backup reader knows the IDs inside the encrypted file. Give it
@@ -200,7 +194,12 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn read_backup(path: &Path) -> Result<Vec<u8>, CliError> {
+struct BackupFile {
+    bytes: Zeroizing<Vec<u8>>,
+    stamp: file::Stamp,
+}
+
+fn read_backup(path: &Path) -> Result<BackupFile, CliError> {
     let metadata = fs::symlink_metadata(path)?;
     let limit = AuthStore::BACKUP_MAX_BYTES;
     if !metadata.is_file() || metadata.len() > limit as u64 {
@@ -208,29 +207,40 @@ fn read_backup(path: &Path) -> Result<Vec<u8>, CliError> {
             "Select a regular profile backup file of at most 1 MiB.".into(),
         ));
     }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    // Resolve a user-selected relative name, then verify the open object
+    // against the original name on both sides of the bounded read.
+    let stamp = file::stamp(path, false).map_err(|_| changed())?;
+    let resolved = path.canonicalize().map_err(|_| changed())?;
+    let input = file::open(&resolved, false).map_err(|_| changed())?;
+    file::verify(path, &input, stamp).map_err(|_| changed())?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    (&input).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    file::verify(path, &input, stamp).map_err(|_| changed())?;
     if bytes.len() > limit {
         return Err(CliError::Message("Backup exceeds 1 MiB.".into()));
     }
-    Ok(bytes)
+    if bytes.len() as u64 != stamp.length {
+        return Err(changed());
+    }
+    Ok(BackupFile { bytes, stamp })
 }
 
-pub(super) fn import(path: Option<&Path>) -> Result<i32, CliError> {
+pub(super) fn import(path: Option<&Path>, dry_run: bool) -> Result<i32, CliError> {
     let Some(path) = path else {
         return super::interactive::with_backup_input(AuthStore::BACKUP_MAX_BYTES, |bytes| {
-            restore(bytes, None)
+            restore(bytes, None, dry_run)
         });
     };
     require_terminal()?;
-    let bytes = read_backup(path)?;
-    let source = file::stamp(path, false).map_err(|_| changed())?;
-    restore(&bytes, Some((path, source)))
+    let input = read_backup(path)?;
+    restore(&input.bytes, Some((path, input.stamp)), dry_run)
 }
 
-fn restore(bytes: &[u8], source: Option<(&Path, file::Stamp)>) -> Result<i32, CliError> {
+fn restore(
+    bytes: &[u8],
+    source: Option<(&Path, file::Stamp)>,
+    dry_run: bool,
+) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
     let destination = Destination::capture(&paths.auth_file)?;
     let review = Review::capture(&paths)?;
@@ -240,8 +250,23 @@ fn restore(bytes: &[u8], source: Option<(&Path, file::Stamp)>) -> Result<i32, Cl
         if file::stamp(path, false).ok() != Some(stamp) {
             return Err(changed());
         }
+        let checked = read_backup(path).map_err(|_| changed())?;
+        if checked.stamp != stamp || checked.bytes.as_slice() != bytes {
+            return Err(changed());
+        }
     }
     destination.verify(&paths.auth_file)?;
+    if dry_run {
+        let (added, skipped) = paths.auth_store().preview_backup_if_current(
+            &review.catalog,
+            bytes,
+            &password,
+            &review.accounts,
+        )?;
+        let noun = |count| if count == 1 { "profile" } else { "profiles" };
+        eprintln!("Import preview. Would add {added} saved {} and keep {skipped} matching {}. No profiles changed.",noun(added),noun(skipped));
+        return Ok(EXIT_SUCCESS);
+    }
     let (added, skipped) = paths.auth_store().restore_backup_if_current(
         &review.catalog,
         bytes,
@@ -262,7 +287,7 @@ mod tests {
         let path = root.path().join("profiles with spaces");
         write_new(&path, b"first").unwrap();
         assert!(write_new(&path, b"second").is_err());
-        assert_eq!(read_backup(&path).unwrap(), b"first");
+        assert_eq!(read_backup(&path).unwrap().bytes.as_slice(), b"first");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
         assert!(read_backup(root.path()).is_err());
         #[cfg(unix)]
@@ -273,9 +298,9 @@ mod tests {
             symlink(&path, &link).unwrap();
             assert!(read_backup(&link).is_err());
             assert!(write_new(&link, b"other").is_err());
-            assert_eq!(read_backup(&path).unwrap(), b"first");
+            assert_eq!(read_backup(&path).unwrap().bytes.as_slice(), b"first");
         }
-        File::create(&path)
+        fs::File::create(&path)
             .unwrap()
             .set_len(AuthStore::BACKUP_MAX_BYTES as u64 + 1)
             .unwrap();

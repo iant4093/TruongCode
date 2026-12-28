@@ -25,7 +25,8 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) -> Option<Page> {
         return blocked(frame, SMALL);
     }
     let width = usize::from(area.width - 2);
-    let size = usize::from(area.height) - 8;
+    let reserve = menu.restart.is_some() && area.height >= 12;
+    let size = usize::from(area.height) - 8 - usize::from(reserve);
     let Some((rows, page)) = timeline::prompt_page(prompt, width, size, &menu.page, &theme) else {
         return blocked(frame, SMALL);
     };
@@ -86,6 +87,14 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) -> Option<Page> {
         },
     ));
     body.push(Line::styled(park, theme.muted_style()));
+    if reserve {
+        let hint = if menu.can_restart(&page, area.as_size()) {
+            "Ctrl+Y Stop and run this steer · paid turn"
+        } else {
+            ""
+        };
+        body.push(Line::styled(hint, warning));
+    }
     body.push(Line::styled(
         "↑↓ Select · PgUp/Dn Read · Esc Close",
         theme.muted_style(),

@@ -37,7 +37,7 @@ import { bindInlineFiles, guardPreviewCode } from '../lib/inlineFile';
 import { replyImagePlan } from '../lib/replyImage';
 import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
-import { bindSessionChip, sessionChipHint, sessionChipToken, type ChipToken } from '../lib/sessionChip';
+import { activatedSessionChip, bindSessionChip, sessionChipHint, type ChipToken } from '../lib/sessionChip';
 import {
   MAX_SESSION_MENTIONS_PER_TEXT,
   sessionLinkLabel,
@@ -370,7 +370,7 @@ const MarkdownViewImpl: FC<{
     if (sessionChip && event.currentTarget.contains(sessionChip)) {
       event.preventDefault();
       event.stopPropagation();
-      const token = sessionChipToken(sessionChip);
+      const token = activatedSessionChip(sessionChip, event);
       if (token) onOpenSessionLink?.(token.id);
       return;
     }

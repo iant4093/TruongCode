@@ -1447,6 +1447,72 @@ async fn closed_auth_receipts_report_each_completed_change_and_preserve_unrelate
 }
 
 #[tokio::test]
+async fn switch_profile_guards_invalid_selections_and_keeps_stored_and_usable_distinct() {
+    let env = TestEnv::new();
+    env.write_models();
+    let path = env.auth_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let source = r#"
+[providers.openai]
+active_profile = "Home"
+api_key = "synthetic-\tbad"
+[providers.openai.inactive_profiles]
+Away = "synthetic-\nbad"
+Good = "synthetic-working"
+[providers.legacy]
+api_key = "synthetic-\tlegacy"
+"#;
+    std::fs::write(&path, source).unwrap();
+    for target in ["Home", "Away"] {
+        let result = env
+            .run_cli(&["auth", "switch", "openai", target], None, &[])
+            .await;
+        assert_exit(&result, 1, "invalid destination");
+        assert_no_secret(&result, &["synthetic-"], "invalid destination");
+        assert!(result.stdout.is_empty());
+        assert!(stderr_of(&result).contains("valid API key"));
+        assert!(!stderr_of(&result).contains("auth.toml"));
+        assert!(std::fs::read_to_string(&path).unwrap() == source);
+    }
+    for overridden in [false, true] {
+        let keys = [("OPENAI_API_KEY", "synthetic-env")];
+        let vars = if overridden { &keys[..] } else { &[] };
+        let result = env.run_cli(&["auth", "list", "--json"], None, vars).await;
+        assert_exit(&result, 0, "inventory");
+        assert_no_secret(&result, &["synthetic-"], "inventory");
+        let payload: Value = serde_json::from_slice(&result.stdout).unwrap();
+        for id in ["openai", "legacy"] {
+            let row = auth_row(&payload, id);
+            assert_eq!(row["stored"], true);
+            assert_eq!(row["usable"], overridden && id == "openai");
+        }
+    }
+    let connected = env
+        .run_cli(&["auth", "list", "--connected", "--json"], None, &[])
+        .await;
+    assert_exit(&connected, 0, "connected");
+    assert_no_secret(&connected, &["synthetic-"], "connected");
+    let entries: Value = serde_json::from_slice(&connected.stdout).unwrap();
+    let profiles = entries[0]["connections"].as_array().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0]["label"], "Good");
+    assert_eq!(profiles[0]["active"], false);
+    let switch = env
+        .run_cli(&["auth", "switch", "openai", "Good"], None, &[])
+        .await;
+    assert_exit(&switch, 0, "repair");
+    assert_no_secret(&switch, &["synthetic-"], "repair");
+    assert!(stdout_of(&switch).contains("Selected Good for openai."));
+    let remove = env
+        .run_cli(&["auth", "logout", "openai", "Away"], None, &[])
+        .await;
+    assert_exit(&remove, 0, "cleanup");
+    assert_no_secret(&remove, &["synthetic-"], "cleanup");
+    let saved = AuthStore::new(path).load().unwrap();
+    assert_eq!(saved.providers["openai"].profile_names(), ["Good", "Home"]);
+}
+
+#[tokio::test]
 async fn named_logins_preserve_legacy_keys_and_switch_without_printing_credentials() {
     let env = TestEnv::new();
     env.write_models();

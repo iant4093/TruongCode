@@ -6,7 +6,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
-    text::Span,
+    text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
 };
@@ -88,16 +88,19 @@ fn ambiguous_name() -> CliError {
 // Only named account and server rows have a compact presentation. Authorization
 // and account-action prompts continue to require their full labels and hints.
 #[derive(Clone, Copy)]
-pub(super) enum AccountField {
+pub(super) enum AccountField<'a> {
     Provider,
     SavedProvider,
-    Profile,
+    Profile {
+        caption: Option<&'a str>,
+        overridden: bool,
+    },
     McpServer,
     Integration,
 }
 
 pub(super) fn choose_account(
-    field: AccountField,
+    field: AccountField<'_>,
     labels: Labels,
     choices: &[Choice<'_>],
 ) -> Result<Option<usize>, CliError> {
@@ -111,7 +114,7 @@ pub(super) fn choose(labels: Labels, choices: &[Choice<'_>]) -> Result<Option<us
 fn select(
     labels: Labels,
     choices: &[Choice<'_>],
-    field: Option<AccountField>,
+    field: Option<AccountField<'_>>,
 ) -> Result<Option<usize>, CliError> {
     if choices.len() > MAX_CHOICES {
         return Err(CliError::Message(
@@ -134,7 +137,7 @@ fn select(
 }
 
 struct Menu<'a> {
-    field: Option<AccountField>,
+    field: Option<AccountField<'a>>,
     labels: Labels,
     choices: &'a [Choice<'a>],
     matches: Vec<usize>,
@@ -360,22 +363,51 @@ fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
         width,
         height,
     );
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .style(base)
         .title(match compact {
             Some(AccountField::Provider) => "Provider",
             Some(AccountField::SavedProvider) => "Saved provider",
-            Some(AccountField::Profile) => "Profile",
             Some(AccountField::McpServer) => "MCP server",
             Some(AccountField::Integration) => "Integration",
-            None => menu.labels.title,
+            Some(AccountField::Profile { .. }) | None => menu.labels.title,
         });
     let area = block.inner(panel);
+    // Never abbreviate an ID into a different provider's name. Keep the
+    // action visible even when the optional caption cannot fit this frame.
+    if let Some(AccountField::Profile {
+        caption: Some(label),
+        ..
+    }) = menu.field
+    {
+        if Span::raw(label).width() <= usize::from(area.width) {
+            block = block.title_bottom(label);
+        }
+    }
+    // Keep the effective source outside the filter and scrolling choices.
+    const ENV_NOTICE: &str = "Env key in use";
+    let overridden = matches!(
+        menu.field,
+        Some(AccountField::Profile {
+            overridden: true,
+            ..
+        })
+    );
+    let compact = compact.is_some();
+    if overridden && !compact {
+        block = block.title_top(Line::from(ENV_NOTICE).right_aligned());
+    }
     frame.render_widget(block, panel);
     let line = |index| Rect::new(area.x, area.y + index, area.width, 1);
-    let compact = compact.is_some();
-    let capacity = usize::from(area.height - if compact { 4 } else { 3 });
+    let capacity = usize::from(
+        area.height
+            - if compact {
+                4 + u16::from(overridden)
+            } else {
+                3
+            },
+    );
     let size = menu.matches.len();
     let status = if compact {
         compact_status(menu)
@@ -442,6 +474,12 @@ fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
         }
     }
     if compact {
+        if overridden {
+            frame.render_widget(
+                Paragraph::new(ENV_NOTICE).style(base),
+                line(area.height - 4),
+            );
+        }
         let (prompt, action) = if menu.invalid {
             ("Backspace or", "Ctrl+U resets")
         } else if size == 0 {

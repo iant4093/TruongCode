@@ -37,6 +37,11 @@ struct Accounts {
 
 type Backup = BTreeMap<String, Accounts>;
 
+enum ImportMode {
+    Preview,
+    Restore,
+}
+
 impl AuthStore {
     /// Maximum total size of one encrypted profile backup.
     pub const BACKUP_MAX_BYTES: usize = 1024 * 1024;
@@ -130,6 +135,43 @@ impl AuthStore {
         Ok(output)
     }
 
+    fn backup_destination(&self) -> Result<super::AuthFile, ConfigError> {
+        let text = super::Writer::snapshot(self.path())?;
+        match text {
+            None => Ok(super::AuthFile::default()),
+            Some(text) => super::parse_auth_file(self.path(), &text),
+        }
+    }
+
+    /// Bind the current saved accounts without opening a writer or creating
+    /// a destination. An encrypted backup may contain several providers.
+    pub fn backup_revisions(&self) -> Result<BTreeMap<String, AuthRevision>, ConfigError> {
+        Ok(self
+            .backup_destination()?
+            .providers
+            .into_iter()
+            .map(|(id, account)| (id, account.revision()))
+            .collect())
+    }
+
+    /// Validate an encrypted import against the reviewed providers and
+    /// count new and existing profiles without creating or updating files.
+    pub fn preview_backup_if_current(
+        &self,
+        catalog: &ModelCatalog,
+        bytes: &[u8],
+        passphrase: &str,
+        reviewed: &BTreeMap<String, AuthRevision>,
+    ) -> Result<(usize, usize), ConfigError> {
+        self.restore_profiles(
+            catalog,
+            bytes,
+            passphrase,
+            Some(reviewed),
+            ImportMode::Preview,
+        )
+    }
+
     /// Restore profiles only into matching catalog providers. The result is
     /// (added, already present). Conflicting credentials and active selections
     /// are never overwritten. No destination write occurs on a failed check.
@@ -139,7 +181,7 @@ impl AuthStore {
         bytes: &[u8],
         passphrase: &str,
     ) -> Result<(usize, usize), ConfigError> {
-        self.restore_profiles(catalog, bytes, passphrase, None)
+        self.restore_profiles(catalog, bytes, passphrase, None, ImportMode::Restore)
     }
 
     /// Restore only when every provider named by the backup still matches
@@ -152,7 +194,13 @@ impl AuthStore {
         passphrase: &str,
         reviewed: &BTreeMap<String, AuthRevision>,
     ) -> Result<(usize, usize), ConfigError> {
-        self.restore_profiles(catalog, bytes, passphrase, Some(reviewed))
+        self.restore_profiles(
+            catalog,
+            bytes,
+            passphrase,
+            Some(reviewed),
+            ImportMode::Restore,
+        )
     }
 
     fn restore_profiles(
@@ -161,6 +209,7 @@ impl AuthStore {
         bytes: &[u8],
         passphrase: &str,
         reviewed: Option<&BTreeMap<String, AuthRevision>>,
+        mode: ImportMode,
     ) -> Result<(usize, usize), ConfigError> {
         if bytes.len() > Self::BACKUP_MAX_BYTES
             || bytes.len() <= HEADER_LEN + AES_256_GCM.tag_len()
@@ -177,7 +226,7 @@ impl AuthStore {
             .map_err(|_| self.invalid(INVALID))?;
         let backup: Backup =
             serde_json::from_slice(plaintext).map_err(|_| self.invalid(INVALID))?;
-        self.merge_profiles(catalog, backup, reviewed)
+        self.merge_profiles(catalog, backup, reviewed, mode)
     }
 
     fn backup_key(
@@ -231,6 +280,7 @@ impl AuthStore {
         catalog: &ModelCatalog,
         backup: Backup,
         reviewed: Option<&BTreeMap<String, AuthRevision>>,
+        mode: ImportMode,
     ) -> Result<(usize, usize), ConfigError> {
         if backup.is_empty() {
             return Err(self.invalid(INVALID));
@@ -242,10 +292,16 @@ impl AuthStore {
             self.check_profiles(id, &accounts.profiles)?;
         }
 
-        let (writer, mut auth) = super::Writer::open(&self.path)?;
-        // A profile can change while the backup is being opened or this
-        // process waits for the writer. Check the whole selection under
-        // the lease before merging even the first provider.
+        let (writer, mut auth) = match mode {
+            ImportMode::Preview => (None, self.backup_destination()?),
+            ImportMode::Restore => {
+                let (writer, auth) = super::Writer::open(&self.path)?;
+                (Some(writer), auth)
+            }
+        };
+        // Check all providers against the original review. A preview
+        // operates on a private read-only snapshot. A real restore repeats
+        // this check under the writer lease, even after a recent preview.
         if let Some(reviewed) = reviewed {
             for id in backup.keys() {
                 Expected::Reviewed(reviewed.get(id)).check(self.path(), auth.providers.get(id))?;
@@ -275,7 +331,7 @@ impl AuthStore {
                 auth.providers.insert(id, profiles);
             }
         }
-        if added != 0 {
+        if let Some(writer) = writer.filter(|_| added != 0) {
             write_auth_file(&writer, &auth)?;
         }
         Ok((added, skipped))
@@ -448,6 +504,78 @@ mod tests {
             assert!(fs::read(dest.path()).ok() == before);
             assert!(!dest.load().unwrap().providers.contains_key("one"));
         }
+    }
+
+    #[test]
+    fn preview_counts_match_real_import_without_creating_a_destination_or_changing_existing_profiles(
+    ) {
+        let root = tempdir().unwrap();
+        let catalog = catalog();
+        let source = AuthStore::new(root.path().join("source.toml"));
+        source
+            .save_profile("one", "Work", "synthetic-different-case")
+            .unwrap();
+        source
+            .save_profile("one", "work", "synthetic-replaced")
+            .unwrap();
+        source
+            .save_profile("one", "incoming", "synthetic-active")
+            .unwrap();
+        source.save_api_key("two", "synthetic-second").unwrap();
+        let bytes = source.encrypted_backup(&catalog, None, PASS).unwrap();
+
+        let dir = root.path().join("missing").join("private");
+        let dest = AuthStore::new(dir.join("target.toml"));
+        let absent = dest.backup_revisions().unwrap();
+        assert!(absent.is_empty());
+        for _ in 0..2 {
+            assert_eq!(
+                dest.preview_backup_if_current(&catalog, &bytes, PASS, &absent)
+                    .unwrap(),
+                (4, 0)
+            );
+        }
+        assert!(dest
+            .preview_backup_if_current(&catalog, &bytes, "wrong", &absent)
+            .is_err());
+        assert!(!root.path().join("missing").exists());
+
+        dest.save_profile("one", "work", "synthetic-kept").unwrap();
+        dest.save_profile("one", "local", "synthetic-local")
+            .unwrap();
+        let before = fs::read(dest.path()).unwrap();
+        assert!(dest
+            .preview_backup_if_current(&catalog, &bytes, PASS, &absent)
+            .is_err());
+        let revisions = dest.backup_revisions().unwrap();
+        let preview = dest
+            .preview_backup_if_current(&catalog, &bytes, PASS, &revisions)
+            .unwrap();
+        assert_eq!(preview, (3, 1));
+        assert!(fs::read(dest.path()).unwrap() == before);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(
+            dest.restore_backup_if_current(&catalog, &bytes, PASS, &revisions)
+                .unwrap(),
+            preview
+        );
+        let saved = dest.load().unwrap();
+        let one = &saved.providers["one"];
+        assert_eq!(one.active_profile(), "local");
+        assert!(one.inactive_profiles["work"] == "synthetic-kept");
+        assert!(one.inactive_profiles["Work"] == "synthetic-different-case");
+        assert!(one.inactive_profiles["incoming"] == "synthetic-active");
+        assert!(saved.providers["two"].api_key == "synthetic-second");
+        assert_eq!(
+            dest.preview_backup_if_current(
+                &catalog,
+                &bytes,
+                PASS,
+                &dest.backup_revisions().unwrap()
+            )
+            .unwrap(),
+            (0, 4)
+        );
     }
 
     #[test]

@@ -464,6 +464,324 @@ fn login_ignores_a_stale_selection_or_changed_route_during_private_key_entry() {
 }
 
 #[test]
+fn profile_picker_identifies_the_operation_and_provider_before_any_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let store = paths.auth_store();
+    for provider in ["openai", "anthropic"] {
+        store.save_profile(provider, "Home", KEY).unwrap();
+        store
+            .save_profile(provider, "Work", "synthetic-work")
+            .unwrap();
+    }
+    let before = fs::read(&paths.auth_file).unwrap();
+    for (provider, other) in [("openai", "anthropic"), ("anthropic", "openai")] {
+        for (title, args) in [
+            ("Switch Profile", &["auth", "switch", provider][..]),
+            ("Sign Out", &["auth", "logout", provider][..]),
+            (
+                "Replace Key",
+                &["login", provider, "--answer", "action=replace"][..],
+            ),
+        ] {
+            let mut term = launch(root.path(), &paths, args);
+            let mut screen = WorkbenchScreen::new();
+            let label = format!("Provider {provider}");
+            screen.check(
+                &mut term,
+                &[
+                    title,
+                    &label,
+                    "Work (selected)",
+                    "2. Home",
+                    "Choose a profile number",
+                ],
+                &[other],
+            );
+            term.send(b"\r");
+            wait_for_export_exit(&mut term, 1);
+            assert_eq!(fs::read(&paths.auth_file).unwrap(), before);
+            let out = String::from_utf8_lossy(&term.bytes);
+            assert!(out.contains("Cancelled."));
+            assert!(!out.contains("Remove saved profile") && !out.contains("API key for provider"));
+            assert!(!Pty::primary(&term.bytes).contains(&label));
+            private_output(&term);
+        }
+    }
+}
+
+#[test]
+fn profile_picker_keeps_the_action_when_the_provider_is_private_or_ambiguous() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let catalog = root.path().join("catalog.toml");
+    fs::write(&catalog, CATALOG).unwrap();
+    let store = paths.auth_store();
+    store.save_profile("elsewhere", "Old", "Pine").unwrap();
+    store
+        .save_profile("elsewhere", "New", "synthetic-new")
+        .unwrap();
+    store.save_profile("TWIN", "Home", KEY).unwrap();
+    for id in [
+        "MirrorPine",
+        "MirrorBirch",
+        "twin",
+        "MCP: demo",
+        "bad/route",
+        "sk-private",
+        "test\u{202e}hidden",
+    ] {
+        store.save_profile(id, "Home", KEY).unwrap();
+        let before = fs::read(&paths.auth_file).unwrap();
+        let mut cmd = export_command(root.path(), &paths.workspace_root, &["auth", "switch", id]);
+        cmd.env("OPENCODE_RS_MODELS", &catalog)
+            .env("UNLISTED_API_KEY", "Birch");
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.check(
+            &mut term,
+            &[
+                "Switch Profile",
+                "Home (selected)",
+                "Choose a profile number",
+            ],
+            &["Provider ", id],
+        );
+        term.send(b"\x1b");
+        wait_for_export_exit(&mut term, 1);
+        assert_eq!(fs::read(&paths.auth_file).unwrap(), before);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains(id));
+        private_output(&term);
+    }
+}
+
+#[test]
+fn compact_profile_picker_distinguishes_replacement_and_removal_without_partial_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let store = paths.auth_store();
+    for id in ["openai", "anthropic"] {
+        store.save_profile(id, "Home", KEY).unwrap();
+        store.save_profile(id, "Work", "synthetic-work").unwrap();
+    }
+    let before = store.load().unwrap();
+    for (title, args, label) in [
+        (
+            "Replace Key",
+            &["login", "openai", "--answer", "action=replace"][..],
+            "Provider openai",
+        ),
+        (
+            "Sign Out",
+            &["auth", "logout", "anthropic"][..],
+            "Esc cancels",
+        ),
+    ] {
+        let (mut term, mut screen) = compact_picker(root.path(), &paths, CATALOG, args);
+        screen.check(
+            &mut term,
+            &[title, label, "Work", "(selected)"],
+            &["Provider ant"],
+        );
+        term.send(b"\x1b[B");
+        screen.check(
+            &mut term,
+            &[title, label, "2. Home", "Enter selects"],
+            &["Provider ant"],
+        );
+        term.send(b"\x1b");
+        wait_for_export_exit(&mut term, 1);
+        assert_eq!(store.load().unwrap(), before);
+        private_output(&term);
+    }
+}
+
+#[test]
+fn profile_overrides_are_visible_before_selection_and_survive_filtering() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let catalog = root.path().join("catalog.toml");
+    fs::write(&catalog, format!("{CATALOG}{META_BINDING}")).unwrap();
+    let store = paths.auth_store();
+    for id in ["meta", "openai", "retired"] {
+        store.save_profile(id, "Home", KEY).unwrap();
+        store.save_profile(id, "Work", "synthetic-work").unwrap();
+    }
+    let before = fs::read(&paths.auth_file).unwrap();
+    for (action, provider, title, overridden) in [
+        ("switch", "meta", "Switch Profile", true),
+        ("logout", "meta", "Sign Out", true),
+        ("login", "meta", "Replace Key", true),
+        ("switch", "openai", "Switch Profile", false),
+        ("switch", "retired", "Switch Profile", false),
+    ] {
+        let mut args = vec!["auth", action, provider];
+        if action == "login" {
+            args.extend(["--answer", "action=replace"]);
+        }
+        let mut cmd = export_command(root.path(), &paths.workspace_root, &args);
+        cmd.env("OPENCODE_RS_MODELS", &catalog)
+            .env("META_API_KEY", " ")
+            .env("META_MODEL_API_KEY", "synthetic-alias")
+            .env("RETIRED_API_KEY", "synthetic-unlisted");
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        let label = format!("Provider {provider}");
+        let mut visible = vec![title, &label, "Work (selected)"];
+        let mut absent = vec!["META_API_KEY", "META_MODEL_API_KEY", "RETIRED_API_KEY"];
+        if overridden {
+            visible.push("Env key in use");
+        } else {
+            absent.push("Env key in use");
+        }
+        screen.check(&mut term, &visible, &absent);
+        term.send(b"hom");
+        visible[2] = "2. Home";
+        visible.push("Filter");
+        screen.check(&mut term, &visible, &absent);
+        if action == "logout" {
+            term.send(b"\r");
+            term.wait("The environment key will remain in use.");
+            term.wait("Remove saved profile Home for meta? [y/N]");
+        }
+        term.send(b"\x1b");
+        wait_for_export_exit(&mut term, 1);
+        assert_eq!(fs::read(&paths.auth_file).unwrap(), before);
+        private_output(&term);
+    }
+}
+
+#[test]
+fn compact_profile_switch_warns_before_confirmation_and_receipts_keep_alias_priority() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let catalog = root.path().join("catalog.toml");
+    fs::write(&catalog, META_BINDING).unwrap();
+    let store = paths.auth_store();
+    for (primary, effective) in [
+        ("synthetic-primary", "META_API_KEY"),
+        (" ", "META_MODEL_API_KEY"),
+    ] {
+        store.save_profile("meta", "Home", KEY).unwrap();
+        store
+            .save_profile("meta", "Work", "synthetic-work")
+            .unwrap();
+        let mut cmd = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &["auth", "switch", "meta"],
+        );
+        cmd.env("OPENCODE_RS_MODELS", &catalog)
+            .env("META_API_KEY", primary)
+            .env("META_MODEL_API_KEY", "synthetic-alias");
+        let mut term = Pty::attach_with_size(cmd, false, geometry(14, 18));
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(14.try_into().unwrap(), 18.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        for row in ["(selected)", "Enter selects"] {
+            screen.check(
+                &mut term,
+                &["Switch Profile", "Provider meta", "Env key in use", row],
+                &["META_"],
+            );
+            if row == "(selected)" {
+                term.send(b"home");
+            }
+        }
+        assert_eq!(
+            store.load().unwrap().providers["meta"].active_profile(),
+            "Work"
+        );
+        term.send(b"\r");
+        wait_for_export_exit(&mut term, 0);
+        assert_eq!(
+            store.load().unwrap().providers["meta"].active_profile(),
+            "Home"
+        );
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(text.contains(&format!(
+            "Environment variable {effective} still takes precedence."
+        )));
+        assert!(!Pty::primary(&term.bytes).contains("Env key in use"));
+        private_output(&term);
+    }
+}
+
+#[test]
+fn single_profile_logout_warns_about_the_override_without_changing_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let store = paths.auth_store();
+    store.save_profile("openai", "Home", KEY).unwrap();
+    let before = store.load().unwrap();
+    let catalog = root.path().join("catalog.toml");
+    fs::write(&catalog, CATALOG).unwrap();
+    let mut cmd = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["auth", "logout", "openai"],
+    );
+    cmd.env("OPENCODE_RS_MODELS", catalog)
+        .env("TEST_CATALOG_KEY", "synthetic-override");
+    let mut term = Pty::attach(cmd, false);
+    term.wait("The environment key will remain in use.");
+    term.wait("Remove saved profile Home for openai? [y/N]");
+    term.wait("Choice: No");
+    term.send(b"\r");
+    wait_for_export_exit(&mut term, 1);
+    assert_eq!(store.load().unwrap(), before);
+    private_output(&term);
+}
+
+#[test]
+fn switch_profile_guards_hidden_invalid_choices_but_keeps_removal_available() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let source = r#"
+[providers.openai]
+active_profile = "Home"
+api_key = "synthetic-\tbroken"
+[providers.openai.inactive_profiles]
+Away = "synthetic-\ninvalid"
+Good = "synthetic-valid"
+"#;
+    fs::create_dir_all(paths.auth_file.parent().unwrap()).unwrap();
+    fs::write(&paths.auth_file, source).unwrap();
+    let mut term = launch(root.path(), &paths, &["auth", "switch", "openai"]);
+    let mut screen = WorkbenchScreen::new();
+    screen.check(
+        &mut term,
+        &["Switch Profile", "3. Good", "1 / 1"],
+        &["Home", "Away", "(selected)"],
+    );
+    term.send(b"Away\r");
+    screen.check(
+        &mut term,
+        &["No profiles found", "Try another search"],
+        &["Away", "Home"],
+    );
+    assert!(fs::read_to_string(&paths.auth_file).unwrap() == source);
+    term.send(b"\x153");
+    screen.wait(&mut term, &["3. Good", "Enter Choose"]);
+    term.send(b"\r");
+    wait_for_export_exit(&mut term, 0);
+    private_output(&term);
+    let store = paths.auth_store();
+    let recovered = store.load().unwrap();
+    assert_eq!(recovered.providers["openai"].active_profile(), "Good");
+    let mut term = launch(root.path(), &paths, &["auth", "logout", "openai"]);
+    term.wait("2. Away");
+    term.wait("Choose a profile number");
+    term.send(b"2\r");
+    term.wait("Remove saved profile Away for openai? [y/N]");
+    term.send(b"\x1b");
+    wait_for_export_exit(&mut term, 1);
+    assert_eq!(store.load().unwrap(), recovered);
+    private_output(&term);
+}
+
+#[test]
 fn switch_and_logout_filter_both_menus_and_keep_numbered_choices_stable() {
     let root = tempfile::tempdir().unwrap();
     let paths = export_workspace(root.path());

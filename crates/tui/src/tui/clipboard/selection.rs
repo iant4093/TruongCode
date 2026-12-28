@@ -115,8 +115,11 @@ pub(in crate::tui) struct Projection {
 
 impl AppState {
     pub(in crate::tui) fn selectable_chat(&self) -> bool {
-        self.view.mouse_capture
-            && self.tab_idle()
+        self.view.mouse_capture && self.chat_frame_ready()
+    }
+
+    pub(in crate::tui) fn chat_frame_ready(&self) -> bool {
+        self.tab_idle()
             && self.overlay.is_none()
             && self.stream_assistant.is_none()
             && !self.leader_pending()
@@ -144,7 +147,8 @@ impl Projection {
     ) -> Option<Self> {
         // A new chat can have only a staged preview. Keep its viewport
         // identity even with no transcript rows to select or copy.
-        if !state.selectable_chat()
+        if !state.chat_frame_ready()
+            || (!state.view.mouse_capture && state.completed_reply.is_none())
             || area.width < 4
             || starts.is_empty()
                 && state
@@ -169,11 +173,20 @@ impl Projection {
             };
             let reply = match state.transcript.get(index) {
                 Some(TranscriptEntry::User { .. })
-                    if !state.prompt_folded(index) && !state.media_history.contains(index) =>
+                    if state.view.mouse_capture
+                        && !state.prompt_folded(index)
+                        && !state.media_history.contains(index) =>
                 {
                     None
                 }
-                Some(TranscriptEntry::Assistant { message_id, .. }) => Some(*message_id),
+                Some(TranscriptEntry::Assistant { message_id, .. })
+                    if state.view.mouse_capture
+                        || state
+                            .completed_reply
+                            .is_some_and(|(id, _)| id == *message_id) =>
+                {
+                    Some(*message_id)
+                }
                 _ => continue,
             };
             let header = usize::from(mini.is_none());
@@ -244,7 +257,11 @@ impl Projection {
     }
 
     fn current(&self, state: &AppState) -> bool {
-        state.selectable_chat()
+        state.view.mouse_capture && self.same_frame(state)
+    }
+
+    fn same_frame(&self, state: &AppState) -> bool {
+        state.chat_frame_ready()
             && state.session_id == Some(self.session)
             && self.workspace == state.workspace_root
             && self.epoch == state.transcript_epoch
@@ -455,7 +472,79 @@ fn source<'a>(state: &'a AppState, row: &Row) -> Option<&'a str> {
         .map(|(_, text)| text)
 }
 
+pub(in crate::tui) struct ReplyReferences {
+    pub index: usize,
+    pub message: Uuid,
+    pub created: i64,
+    pub targets: Vec<Uuid>,
+}
+
 impl Selection {
+    // Keyboard review uses exactly the same hit and wrap checks as a click.
+    // Search the rendered fragments only after a gesture, never on paint.
+    pub(in crate::tui) fn reply_references(&self, state: &AppState) -> Option<ReplyReferences> {
+        let map = self.map.as_ref()?;
+        if self.gesture.is_some()
+            || self.image_press.is_some()
+            || !map.same_frame(state)
+            || state.directory_blurred
+        {
+            return None;
+        }
+        let (message, created) = state.completed_reply?;
+        let mut rows = map
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.reply == Some(message))
+            .peekable();
+        let (_, first) = *rows.peek()?;
+        let index = first.entry;
+        let text = source(state, first)?;
+        let tokens = crate::tui::tabs::reply_targets(text, state.view.markdown_source)?;
+        let mut painted = Zeroizing::new(String::new());
+        let mut offsets = Vec::new();
+        for (n, row) in rows {
+            if row.entry != index || row.reply_time != Some(created) {
+                return None;
+            }
+            offsets.push((painted.len(), n));
+            painted.push_str(&row.text);
+        }
+        let shown = Zeroizing::new(text.replace('`', ""));
+        let mut targets = Vec::new();
+        for token in tokens {
+            let literal = shown.get(token.visible)?;
+            let Some(offset) = painted.find(literal) else {
+                continue;
+            };
+            let Some(&(start, n)) = offsets.iter().rev().find(|(at, _)| *at <= offset) else {
+                continue;
+            };
+            // The token starts on ASCII. reply_target checks the full source
+            // alignment and refuses missing intermediate rows and code blocks.
+            let from = offset - start;
+            let row = map.rows.get(n)?;
+            let prefix = row.text.get(..from)?;
+            let x = row
+                .x
+                .checked_add(Span::raw(prefix).width().try_into().ok()?)?;
+            let Some(hit) = row.hit(n, x) else { continue };
+            if hit.from == from
+                && matches!(map.reply_target(state,hit,Some(text)),
+                Some(Action::ReplyLink{target,..}) if target==token.id)
+            {
+                targets.push(token.id);
+            }
+        }
+        (!targets.is_empty()).then_some(ReplyReferences {
+            index,
+            message,
+            created,
+            targets,
+        })
+    }
+
     pub(in crate::tui) fn clear(&mut self) {
         *self = Self::default();
     }
