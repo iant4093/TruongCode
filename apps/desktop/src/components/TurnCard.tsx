@@ -205,6 +205,14 @@ function SessionChip({
   );
 }
 
+function focusPromptToggle(bubble: Element | null) {
+  const toggle = bubble?.nextElementSibling;
+  if (toggle instanceof HTMLButtonElement && toggle.matches('.turn-fold-toggle') &&
+      !toggle.closest('[hidden],[inert],[aria-hidden="true"]') && document.hasFocus()) {
+    toggle.focus({ preventScroll: true });
+  }
+}
+
 /**
  * User prompts remain literal text. A web link has no href, alternate
  * label or browser navigation. Copy/export read the raw request.
@@ -250,10 +258,7 @@ function UserMessageText({
       const next = new Set<PromptLink>();
       for (const [item, node] of nodes) {
         if (completePromptLink(node)) next.add(item);
-        else if (document.activeElement === node && document.hasFocus()) {
-          const toggle = bubble.nextElementSibling;
-          if (toggle instanceof HTMLButtonElement && toggle.matches('.turn-fold-toggle')) toggle.focus({ preventScroll: true });
-        }
+        else if (document.activeElement === node) focusPromptToggle(bubble);
       }
       setVisible(before => before?.size === next.size && [...next].every(link => before.has(link)) ? before : next);
     };
@@ -281,6 +286,17 @@ function UserMessageText({
           } : undefined}
           className={enabled ? 'turn-prompt-link' : undefined}
           role={enabled ? 'link' : undefined} tabIndex={enabled ? 0 : undefined}
+          onBlur={event => {
+            // The browser can evict focus before either observer runs. Preserve a
+            // keyboard destination only if focus fell back to the document.
+            const node = event.currentTarget;
+            if (!enabled || !measure || event.relatedTarget !== null || !node.closest('[hidden],[inert]')) return;
+            queueMicrotask(() => {
+              if (node.isConnected && document.activeElement === document.body && node.closest('[hidden],[inert]')) {
+                focusPromptToggle(node.closest('.turn-bubble-text'));
+              }
+            });
+          }}
           onAuxClick={event => { if (enabled) event.preventDefault(); }}
           onClick={event => {
             if (!enabled || event.defaultPrevented || event.button !== 0 || event.detail > 1 || event.ctrlKey ||

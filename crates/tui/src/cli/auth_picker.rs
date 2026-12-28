@@ -39,7 +39,9 @@ fn unsafe_char(c: char) -> bool {
         || matches!(c, '\u{00ad}' | '\u{2060}'..='\u{206f}' | '\u{fffd}')
 }
 
-pub(super) fn public_name(name: &str) -> bool {
+/// Reject unsafe terminal text and common credential markers in a label.
+/// Callers must also check actual secrets and the account identity.
+pub fn public_name(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
         && !name.chars().any(unsafe_char)

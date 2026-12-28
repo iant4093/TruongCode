@@ -41,6 +41,8 @@ pub struct InteractiveArgs {
     #[arg(value_parser = directory)]
     pub directory: Option<PathBuf>,
     /// Open the latest unarchived top-level session, or an unsent draft if none exists.
+    ///
+    /// If there is no active chat, the draft skips default_agent and waits for your input.
     #[arg(short = 'c', long = "continue")]
     pub resume: bool,
     /// Show a command to reopen the starting chat after confirming quit.
@@ -60,15 +62,16 @@ pub struct InteractiveArgs {
     #[arg(short = 'p', long, value_name = "TEXT", value_parser = prompt)]
     pub prompt: Option<String>,
     /// Catalog ID or provider/model, optionally with a #reasoning variant.
+    ///
     /// A new interactive chat can review a missing ID before starting.
+    /// A custom agent's configured model takes priority for its turns when available.
     #[arg(short = 'm', long, value_name = "ID")]
     pub model: Option<String>,
-    /// Select build, read-only plan (including a custom plan.md) or a custom primary.
-    /// Use --mode plan to keep the current primary in read-only mode.
-    #[arg(long, value_name = "NAME")]
+    /// Select build, read-only plan or a custom primary.
+    #[arg(long, value_name = "NAME", long_help = super::PRIMARY_HELP)]
     pub agent: Option<String>,
-    /// Override the selected session's mode.
-    #[arg(long, value_enum)]
+    /// Choose build or read-only plan for this chat.
+    #[arg(long, value_enum, long_help = super::LAUNCH_MODE_HELP)]
     pub mode: Option<CliMode>,
 }
 

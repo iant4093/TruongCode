@@ -175,6 +175,8 @@ import {
   type QueueTarget,
   sendPromptToSession,
   setAgent,
+  setDefaultAgent,
+  switchProviderProfile,
   setAutoResume,
   setFormatOnEdit,
   setLocalArtifacts,
@@ -226,6 +228,8 @@ import {
   type ComposerSkill,
   type CustomAgentInput,
   type CustomAgentScope,
+  type NewChatAgentSettings,
+  type ProviderProfileGroup,
   type CustomCommandInput,
   type CustomCommandScope,
   type CustomSkillInput,
@@ -747,6 +751,11 @@ import {
   permissionRevision,
   type PermissionChange,
   permissionLabel,
+  defaultAgentReview,
+  type DefaultAgentFailure,
+  providerProfileGroups,
+  updatedRouteReviews,
+  type ProfileSwitchFailure,
   subagentModelLabel,
   titleModelLabel,
   validateGeneralModel,
@@ -1378,6 +1387,8 @@ interface AppState {
   /** Subagent (Explore) model change in flight + inline error (T41). */
   subagentModelPending: boolean;
   subagentModelError: string | null;
+  defaultAgentPending: boolean;
+  profileSwitchPending: string | null;
   /** General subagent model change in flight + inline error (T47). */
   generalModelPending: boolean;
   generalModelError: string | null;
@@ -2400,6 +2411,8 @@ function initialAppState(): AppState {
     websearchProviderError: null,
     subagentModelPending: false,
     subagentModelError: null,
+    defaultAgentPending: false,
+    profileSwitchPending: null,
     generalModelPending: false,
     generalModelError: null,
     preferences,
@@ -7871,7 +7884,8 @@ export function App() {
   }
 
   function settingsChangeLocked(s: AppState): boolean {
-    return !s.board.workspacePath || settingsActionLocked(s) || s.titleModelPending || s.subagentModelPending ||
+    return !s.board.workspacePath || settingsActionLocked(s) || s.defaultAgentPending || s.profileSwitchPending !== null ||
+      s.titleModelPending || s.subagentModelPending ||
       s.generalModelPending || s.toolOptInPending || s.artifactsPending || s.formatPending ||
       !!s.sendingTurnId || s.board.cancelling;
   }
@@ -8271,6 +8285,101 @@ export function App() {
       const message = describeError(reason);
       pushToast('error', `Could not delete the command: ${message}`);
       return message;
+    }
+  }
+
+  function routeSettingsLocked(s: AppState): boolean {
+    return settingsChangeLocked(s) || !!s.permissionPending || !!s.openCodeImport || s.compactionPending ||
+      s.autoResumePending || s.websearchProviderPending || s.settingsLoading || s.settingsError !== null;
+  }
+
+  async function saveDefaultAgent(review: NewChatAgentSettings, agent: string): Promise<DefaultAgentFailure | null> {
+    const cur = ref.current;
+    const workspace = cur.board.workspacePath;
+    const previous = cur.settingsOverview;
+    if (cur.view !== 'settings' || cur.settingsTab !== 'agents' || cur.settingsWorkspace !== workspace ||
+        !previous || previous !== state.settingsOverview ||
+        review !== defaultAgentReview(previous.new_chat_agent, workspace) ||
+        agent === review.selected || !review.choices.some(choice => choice.id === agent)) return 'changed';
+    if (routeSettingsLocked(cur) || cur.board.busy || runningSessionIdsOf(cur.board).length) return 'busy';
+
+    const sequence = ++settingsSeqRef.current;
+    const current = () => sequence === settingsSeqRef.current && ref.current.phase === 'ready' &&
+      ref.current.settingsOverview === previous && ref.current.settingsWorkspace === workspace &&
+      ref.current.board.workspacePath === workspace;
+    update(s => ({ ...s, defaultAgentPending: true }));
+    try {
+      const overview = await setDefaultAgent(review, agent);
+      const next = defaultAgentReview(overview?.new_chat_agent, workspace);
+      if (!current() || !next || next.selected !== agent || next.revision === review.revision ||
+          overview.config_path !== previous.config_path) return 'changed';
+      // Only future new sessions inherit this preference. Keep the current
+      // display, model, agent, mode and draft exactly as they were.
+      update(s => ({ ...s, settingsOverview: updatedRouteReviews(previous, overview, workspace) }));
+      if (ref.current.view === 'settings' && ref.current.settingsTab === 'agents') {
+        pushToast('success', 'Default agent saved for new chats.');
+      }
+      return null;
+    } catch (reason) {
+      if (!current() || reason === 'The new chat choices changed. Refresh Settings and choose the agent again.') {
+        return 'changed';
+      }
+      if (reason === 'Choose a configured model for this mode before changing the default agent.') return 'model';
+      if (reason === 'Wait for running chats to finish before changing the default agent.') return 'busy';
+      return 'failed';
+    } finally {
+      update(s => ({ ...s, defaultAgentPending: false }));
+    }
+  }
+
+  async function applyProviderProfile(
+    group: ProviderProfileGroup, profile: string,
+  ): Promise<ProfileSwitchFailure | null> {
+    const cur = ref.current;
+    const workspace = cur.board.workspacePath;
+    const previous = cur.settingsOverview;
+    const setup = cur.settingsSetup;
+    const review = previous?.provider_profiles;
+    const id = group.provider_id;
+    if (cur.view !== 'settings' || cur.settingsTab !== 'providers' || cur.settingsWorkspace !== workspace ||
+        !review || previous !== state.settingsOverview || !setup || setup !== state.settingsSetup ||
+        cur.settingsSetupLoading || cur.settingsSetupError || group.active === profile ||
+        providerProfileGroups(review, setup, workspace).get(id) !== group || !group.choices.includes(profile)) {
+      return 'changed';
+    }
+    if (routeSettingsLocked(cur) || providerSetupBusy(cur)) return 'busy';
+    const sequence = ++settingsSeqRef.current;
+    const current = () => sequence === settingsSeqRef.current && ref.current.phase === 'ready' &&
+      ref.current.profileSwitchPending === id && ref.current.settingsOverview === previous &&
+      ref.current.settingsSetup === setup && ref.current.settingsWorkspace === workspace &&
+      ref.current.board.workspacePath === workspace && !ref.current.settingsSetupLoading && !ref.current.settingsSetupError;
+    update(s => ({ ...s, profileSwitchPending: id }));
+    try {
+      const overview = await switchProviderProfile(review, id, profile);
+      const next = overview?.provider_profiles;
+      if (!current() || !next || next.revision === review.revision ||
+          overview.config_path !== previous.config_path) return 'changed';
+      const switched = providerProfileGroups(next, setup, workspace).get(id);
+      if (!switched || switched.active !== profile || switched.environment_override !== group.environment_override ||
+          switched.choices.length !== group.choices.length) return 'changed';
+      const choices = new Set(group.choices);
+      if (!switched.choices.every(name => choices.has(name))) return 'changed';
+      update(s => ({ ...s, settingsOverview: updatedRouteReviews(previous, overview, workspace) }));
+      if (ref.current.view === 'settings' && ref.current.settingsTab === 'providers') {
+        pushToast('success', group.environment_override
+          ? 'Saved account changed. The environment key still takes precedence.'
+          : 'Saved account changed for this provider.');
+      }
+      return null;
+    } catch (reason) {
+      if (!current() || reason === 'Saved accounts changed. Refresh Settings and choose the account again.' ||
+          reason === 'The saved account changed during the switch. Refresh Settings before trying again.') return 'changed';
+      if (reason === 'Wait for running chats to finish before switching accounts.') return 'busy';
+      if (reason === 'The previous account is still selected. Check the provider and try again.') return 'failed';
+      if (reason === 'The account switched. Refresh Settings to see the current selection.') return 'reload';
+      return 'unknown';
+    } finally {
+      update(s => ({ ...s, profileSwitchPending: null }));
     }
   }
 
@@ -19868,7 +19977,8 @@ export function App() {
   }
 
   function settingsWindowLocked(cur: AppState) {
-    return !!cur.openCodeImport || settingsActionLocked(cur) || !!cur.permissionPending || cur.fast?.status === 'confirming' ||
+    return cur.profileSwitchPending !== null || !!cur.openCodeImport || settingsActionLocked(cur) ||
+      !!cur.permissionPending || cur.fast?.status === 'confirming' ||
       cur.renameOpen || !!cur.rewindTarget || !!cur.deleteTarget || !!cur.moveTarget;
   }
 
@@ -24065,6 +24175,10 @@ export function App() {
   useEffect(() => {
     if (state.phase !== 'ready') return;
     void refreshSettingsOverview();
+    // A foreground refresh can replace the owner with Settings still open.
+    // Reconcile its provider inventory with the new account review.
+    if (state.view === 'settings' && state.settingsSetup &&
+        setupWorkspaceKey(state.settingsSetup) !== board.workspacePath) void refreshSettingsSetup();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.phase, board.workspacePath]);
 
@@ -25162,10 +25276,32 @@ export function App() {
         onSaveCustomCommand={handleSaveCustomCommand}
         onDeleteCustomCommand={handleDeleteCustomCommand}
         onSaveCustomAgent={handleSaveCustomAgent}
+        defaultAgent={state.view === 'settings' && state.settingsTab === 'agents' &&
+          state.settingsOverview?.new_chat_agent !== undefined ? {
+            review: state.settingsWorkspace === board.workspacePath
+              ? defaultAgentReview(state.settingsOverview.new_chat_agent, board.workspacePath) : null,
+            pending: state.defaultAgentPending,
+            busy: board.busy || runningSessionIds.length > 0,
+            locked: routeSettingsLocked(state),
+            save: saveDefaultAgent,
+          } : undefined}
         onDeleteCustomAgent={handleDeleteCustomAgent}
         onSaveCustomSkill={handleSaveCustomSkill}
         onDeleteCustomSkill={handleDeleteCustomSkill}
-        setupInfo={state.settingsSetup}
+        setupInfo={state.settingsSetup && setupWorkspaceKey(state.settingsSetup) === board.workspacePath
+          ? state.settingsSetup : null}
+        switchingProfile={state.profileSwitchPending !== null}
+        profiles={state.view === 'settings' && state.settingsTab === 'providers' &&
+          state.settingsWorkspace === board.workspacePath && state.settingsOverview?.provider_profiles &&
+          !state.settingsLoading && !state.settingsError && !state.settingsSetupLoading && !state.settingsSetupError ? {
+            revision: state.settingsOverview.provider_profiles.revision,
+            groups: providerProfileGroups(state.settingsOverview.provider_profiles, state.settingsSetup, board.workspacePath),
+            pending: state.profileSwitchPending,
+            busy: board.busy || runningSessionIds.length > 0,
+            locked: routeSettingsLocked(state),
+            apply: applyProviderProfile,
+            refresh: () => { void refreshSettingsOverview(); void refreshSettingsSetup(); },
+          } : undefined}
         setupReturn={state.setupReturn}
         setupBlocked={state.view === 'settings' && (settingsWindowLocked(state) || providerSetupBusy(state))}
         setupLoading={state.settingsSetupLoading}

@@ -34,30 +34,108 @@ fn name<'a>(raw: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn is_chat(id: &str, info: &Value) -> bool {
+    chat_route(info).unwrap_or_else(|| !non_chat_id(id))
+}
+
+// A catalog can expose the same ID through multiple APIs. Prefer declared
+// language support over spelling, but never offer a route that cannot
+// return text. A transcription or vector endpoint is not a chat API even
+// when it consumes or returns text.
+fn chat_route(info: &Value) -> Option<bool> {
+    let mut language = false;
     if let Some(mode) = info["mode"].as_str() {
-        return matches!(mode, "chat" | "responses");
+        if !matches!(mode, "chat" | "responses") {
+            return Some(false);
+        }
+        language = true;
     }
-    let outputs = &info["architecture"]["output_modalities"];
-    if let Some(outputs) = outputs.as_array() {
-        return outputs.iter().any(|v| v == "text");
+    for field in ["object", "type", "task"] {
+        if matches!(
+            info[field].as_str(),
+            Some(
+                "embedding"
+                    | "embeddings"
+                    | "feature-extraction"
+                    | "image"
+                    | "audio"
+                    | "rerank"
+                    | "reranker"
+                    | "speech"
+                    | "transcription"
+                    | "audio_transcription"
+                    | "automatic-speech-recognition"
+                    | "text-to-speech"
+                    | "image_generation"
+                    | "audio_generation"
+                    | "video_generation"
+                    | "text-to-image"
+                    | "text-to-video"
+                    | "moderation"
+                    | "video"
+            )
+        ) {
+            return Some(false);
+        }
     }
+    for outputs in [
+        &info["architecture"]["output_modalities"],
+        &info["output_modalities"],
+        &info["modalities"]["output"],
+    ] {
+        if let Some(items) = outputs.as_array() {
+            if !items.iter().any(|item| item == "text") {
+                return Some(false);
+            }
+            language = true;
+        }
+    }
+    language.then_some(true)
+}
+
+// OpenAI-style /models often supplies only an ID. Keep unknown aliases,
+// including multimodal language models. Match specialized families only
+// on the last path component, ignoring a gateway routing tag.
+fn non_chat_id(id: &str) -> bool {
+    let leaf = id.rsplit('/').next().unwrap_or(id);
+    let raw = leaf
+        .split_once(':')
+        .map_or(leaf, |(base, _)| base)
+        .to_ascii_lowercase();
     if matches!(
-        info["object"].as_str(),
-        Some(
-            "embedding"
-                | "image"
-                | "audio"
-                | "rerank"
-                | "image_generation"
-                | "audio_generation"
-                | "moderation"
-                | "video"
-        )
-    ) {
-        return false;
+        raw.as_str(),
+        "bge-m3"
+            | "codestral-embed"
+            | "mistral-embed"
+            | "voyage-4"
+            | "voyage-code-4"
+            | "kokoro-82m"
+            | "sonic-3"
+            | "gemini-omni-1.2-flash"
+            | "minimax-h3-image"
+            | "minimax-h3-video"
+            | "minimax-h3-highspeed"
+            | "minimax-h3-lite"
+    ) || (raw.starts_with("gemini-") && raw.ends_with("-tts"))
+    {
+        return true;
     }
-    let raw = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
-    ![
+    [
+        "cohere-embed-",
+        "gemini-embedding-",
+        "qwen3-embedding-",
+        "gemini-transcribe-",
+        "gpt-transcribe",
+        "grok-voice-transcribe-",
+        "grok-voice-tts-",
+        "voxtral-mini-transcribe-",
+        "voxtral-small-transcribe-",
+        "voxtral-tts-",
+        "grok-imagine-image-",
+        "grok-imagine-video-",
+        "muse-image-",
+        "muse-video-",
+        "seedance-",
+        "seedream-",
         "embedding",
         "text-embedding",
         "textembedding",
@@ -219,7 +297,13 @@ impl Collector {
         let model = if source == Source::LmStudio {
             super::local::lmstudio_model(id, info)
         } else {
-            is_chat(id, info).then(|| project(id, &row, info, key))
+            is_chat(id, info)
+                .then(|| project(id, &row, info, key))
+                .filter(|model| {
+                    source != Source::ModelInfo
+                        || !model.upstream.as_deref().is_some_and(non_chat_id)
+                        || chat_route(info) == Some(true)
+                })
         };
         // One non-chat deployment makes the entire alias unsuitable for
         // this coding harness. Later duplicates cannot re-enable it.

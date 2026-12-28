@@ -568,3 +568,127 @@ async fn openai_reasoning_effort_parameter_counts_without_overriding_explicit_un
     );
     assert!(result.models[0].efforts.is_none());
 }
+
+#[tokio::test]
+async fn discovery_keeps_language_routes_and_omits_other_catalog_tasks_on_bare_ids() {
+    let language = [
+        "gpt-6-luna",
+        "gpt-audio-mini",
+        "gemini-nano-banana-3",
+        "mimo-v2-omni-free",
+        "minimax-m3",
+        "muse-ember-1.0",
+        "grok-code",
+        "org/code-embedding-aware-v1",
+    ];
+    let other = [
+        "gpt-transcribe",
+        "vendor/GROK-VOICE-TRANSCRIBE-2.0",
+        "voxtral-small-transcribe-3",
+        "gemini-transcribe-1",
+        "gemini-3.8-flash-lite-tts",
+        "grok-voice-tts-1.0",
+        "voxtral-tts-3",
+        "kokoro-82m",
+        "sonic-3",
+        "muse-image-2.0",
+        "muse-video-2.0",
+        "grok-imagine-image-2.0",
+        "grok-imagine-video-1.5-lite",
+        "minimax-h3-image",
+        "minimax-h3-video",
+        "minimax-h3-highspeed",
+        "minimax-h3-lite",
+        "gemini-omni-1.2-flash",
+        "seedream-5.5",
+        "seedance-2.5-flash",
+        "bge-m3",
+        "codestral-embed",
+        "cohere-embed-v5-fast",
+        "gemini-embedding-001",
+        "mistral-embed",
+        "qwen3-embedding-8b",
+        "voyage-code-4",
+        "voyage-4",
+        "org/qwen3-embedding-8b:free",
+    ];
+    let rows = language
+        .iter()
+        .chain(&other)
+        .map(|id| json!({"id":id}))
+        .collect::<Vec<_>>();
+    let (base, task) = mock(vec![reply(200, json!({"data":rows}))]).await;
+    let result = discover(&base, Format::OpenAi, None).await.unwrap();
+    assert_eq!(task.await.unwrap().len(), 1);
+    let visible = result
+        .models
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect::<Vec<_>>();
+    let mut expected = language;
+    expected.sort_unstable();
+    assert_eq!(visible, expected);
+    assert_eq!(result.omitted, other.len());
+}
+
+#[tokio::test]
+async fn explicit_chat_routes_override_id_hints_but_cannot_override_nontext_outputs() {
+    let rows = json!({"data":[
+        {"id":"voice","type":"speech"},
+        {"id":"unrelated","object":"video_generation"},
+        {"id":"asr","object":"transcription","architecture":{"output_modalities":["text"]}},
+        {"id":"direct","output_modalities":["audio"]},
+        {"id":"sparse","mode":"responses","modalities":{"output":["image"]}},
+        {"id":"mixed","mode":"chat"},
+        {"id":"mixed","mode":"chat","architecture":{"output_modalities":["image"]}},
+        {"id":"gpt-transcribe","mode":"chat"},
+        {"id":"muse-video-2.0","architecture":{"output_modalities":["text","audio"]}},
+        {"id":"multimodal","modalities":{"input":["audio","image"],"output":["text"]}},
+        {"id":"agent","object":"model","mode":"responses"},
+        {"id":"generic","task":"text-to-speech"},
+        {"id":"vision","object":"model","input_modalities":["image"],"output_modalities":["text"]},
+        {"id":"broken","output_modalities":["text"],"architecture":{"output_modalities":["video"]}}
+    ]});
+    let (base, task) = mock(vec![reply(200, rows)]).await;
+    let result = discover(&base, Format::OpenAi, None).await.unwrap();
+    assert_eq!(task.await.unwrap().len(), 1);
+    assert_eq!(
+        result
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "agent",
+            "gpt-transcribe",
+            "multimodal",
+            "muse-video-2.0",
+            "vision"
+        ]
+    );
+    assert_eq!(result.omitted, 9);
+}
+
+#[tokio::test]
+async fn gateway_discovery_never_infers_chat_from_a_non_chat_deployment_alias() {
+    let rows = json!({"data":[
+        {"model_name":"balanced","litellm_params":{"model":"vendor/gpt-transcribe"}},
+        {"model_name":"balanced","model_info":{"mode":"chat"}},
+        {"model_name":"embed","model_info":{"base_model":"qwen3-embedding-8b"}},
+        {"model_name":"fast","model_info":{"mode":"responses"},"litellm_params":{"model":"vendor/muse-video-2.0"}},
+        {"model_name":"text-route","litellm_params":{"model":"vendor/ordinary"}},
+        {"model_name":"images","model_info":{"mode":"chat","output_modalities":["image"]}}
+    ]});
+    let (base, task) = mock(vec![reply(200, rows)]).await;
+    let result = discover(&base, Format::LiteLlm, None).await.unwrap();
+    assert_eq!(task.await.unwrap().len(), 1);
+    assert_eq!(
+        result
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["fast", "text-route"]
+    );
+    assert_eq!(result.omitted, 4);
+}

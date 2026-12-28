@@ -53,7 +53,7 @@ import type {
   WorktreeSettings,
 } from '../contract';
 import type { WorktreeStartupReport } from '../lib/worktrees';
-import type { McpDiscoveryReview } from '../lib/settings';
+import type { DefaultAgentControl, McpDiscoveryReview, ProviderProfileControl } from '../lib/settings';
 import type { WorkbenchState } from '../lib/workbench';
 import { isUpdateInFlight, versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
@@ -178,6 +178,9 @@ export function SettingsView({
   onSaveCustomCommand,
   onDeleteCustomCommand,
   onSaveCustomAgent,
+  defaultAgent,
+  profiles,
+  switchingProfile,
   onDeleteCustomAgent,
   compatibleSkills,
   onSaveCustomSkill,
@@ -324,6 +327,9 @@ export function SettingsView({
   ) => Promise<string | null>;
   /** T82: save (create/edit) one custom agent; resolves with the host error or null. */
   onSaveCustomAgent: (input: CustomAgentInput) => Promise<string | null>;
+  defaultAgent?: DefaultAgentControl;
+  profiles?: ProviderProfileControl;
+  switchingProfile?: boolean;
   /** T82: delete one project/global custom agent; resolves with the host error or null. */
   onDeleteCustomAgent: (name: string, scope: CustomAgentScope) => Promise<string | null>;
   compatibleSkills?: CompatibleSkillControls;
@@ -642,8 +648,12 @@ export function SettingsView({
           </p>
         </header>
 
+        {switchingProfile && activeTab !== 'providers' && (
+          <p className="settings-loading" role="status"><Spinner size={13} /> Switching saved account…</p>
+        )}
         <div
           className="settings-tab-panel"
+          inert={switchingProfile && activeTab !== 'providers'}
           role="tabpanel"
           id={`settings-panel-${activeTab}`}
           aria-labelledby={`settings-tab-${activeTab}`}
@@ -749,6 +759,7 @@ export function SettingsView({
           {activeTab === 'providers' && (
             <ProvidersPanel
               key={board.workspacePath}
+              profiles={profiles}
               modelLinks={links}
               onViewModels={openProviderModels}
               initialSearch={destination?.search ?? returnSearch}
@@ -837,6 +848,7 @@ export function SettingsView({
 
           {activeTab === 'agents' && (
             <AgentsPanel
+              defaultAgent={defaultAgent}
               phase={phase}
               locked={inFlight}
               overview={overview}

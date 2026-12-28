@@ -2501,8 +2501,35 @@ export interface LanguageServerRoute {
   disabled: boolean;
 }
 
+/** Public, selectable defaults for this workspace, reviewed by the native host. */
+export interface NewChatAgentSettings {
+  workspace_path: string;
+  revision: string;
+  /** Unavailable saved names stay private. */
+  selected: string | null;
+  choices: { id: string; model_id: string | null }[];
+}
+
+/** Public labels only. The host keeps the underlying account state private. */
+export interface ProviderProfileGroup {
+  provider_id: string;
+  active: string;
+  choices: string[];
+  environment_override: boolean;
+}
+
+export interface ProviderProfiles {
+  workspace_path: string;
+  revision: string;
+  providers: ProviderProfileGroup[];
+}
+
 /** Settings overview returned by `get_settings_overview` / `set_permission` / MCP mutations. */
 export interface SettingsOverview {
+  /** Older hosts and unavailable runtimes omit this preference. */
+  new_chat_agent?: NewChatAgentSettings;
+  /** Absent on older hosts and when no saved accounts can be switched. */
+  provider_profiles?: ProviderProfiles;
   /** Opaque native revision of the global permissions. Absent on older hosts. */
   permission_revision?: string | null;
   /** Absent on older hosts. Never infer editable defaults from missing state. */
@@ -2929,6 +2956,20 @@ export function deleteCustomCommand(
  */
 export function saveCustomAgent(input: CustomAgentInput): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('save_custom_agent', { input });
+}
+
+export function setDefaultAgent(review: NewChatAgentSettings, agent: string): Promise<SettingsOverview> {
+  const { workspace_path, revision } = review;
+  return invoke<SettingsOverview>('set_default_agent', { request: { workspace_path, revision, agent } });
+}
+
+export function switchProviderProfile(
+  review: ProviderProfiles, provider_id: string, profile: string,
+): Promise<SettingsOverview> {
+  const { workspace_path, revision } = review;
+  return invoke<SettingsOverview>('switch_provider_profile', {
+    request: { workspace_path, revision, provider_id, profile },
+  });
 }
 
 /**

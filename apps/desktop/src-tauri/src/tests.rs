@@ -7013,6 +7013,30 @@ async fn workspace_relative_path_resolves_workspace_files_and_rejects_escapes() 
 // Settings: permissions + MCP overview (T6.3)
 // ---------------------------------------------------------------------------
 
+// A live single-account overview includes the reviewed choices for new
+// chats alongside the 48 existing fields. Check the complete extra record.
+fn assert_live_settings_keys(value: &Value, workspace: &str) {
+    let mut fields = value.as_object().unwrap().clone();
+    assert_eq!(fields.len(), 49, "exact overview keys: {:?}", fields.keys());
+    assert!(!fields.contains_key("provider_profiles"));
+    let agent = fields.remove("new_chat_agent").unwrap();
+    assert_eq!(fields.len(), 48);
+    let revision = Uuid::parse_str(agent["revision"].as_str().unwrap()).unwrap();
+    assert_eq!(revision.get_version_num(), 4);
+    assert_eq!(
+        agent,
+        json!({
+            "workspace_path":workspace,
+            "revision":revision,
+            "selected":"build",
+            "choices":[
+                {"id":"build","model_id":TEST_MODEL},
+                {"id":"plan","model_id":TEST_MODEL}
+            ]
+        })
+    );
+}
+
 fn seed_settings_global_config(fixture: &WorkspaceFixture) {
     std::fs::create_dir_all(
         fixture
@@ -13318,7 +13342,7 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 48, "exact overview keys: {object:?}");
+    assert_live_settings_keys(&overview, &workspace_key(&fixture.workspace));
     assert_eq!(overview["mcp_timeout_defaults"], json!({}));
     assert_eq!(
         overview["lsp_navigation"],
@@ -38039,6 +38063,7 @@ async fn context_policy_follows_the_selected_runner_without_creating_one_for_a_d
     runtime.shutdown().await;
 }
 
+mod account_settings;
 mod active_order;
 mod activity;
 mod agent_labels;
@@ -38051,6 +38076,7 @@ mod chat_window;
 mod closed_tabs;
 mod compaction;
 mod default_agent;
+mod default_agent_settings;
 mod directory_owner;
 mod draft_picks;
 mod empty_sessions;
@@ -38081,6 +38107,7 @@ mod opencode_settings;
 mod permission_feedback;
 mod permission_settings;
 mod project_approvals;
+mod provider_profiles;
 mod recordings;
 mod references;
 mod reload;

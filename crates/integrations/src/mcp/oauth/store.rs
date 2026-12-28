@@ -129,6 +129,13 @@ impl OAuthTokenStore {
         Ok(self.load()?.servers)
     }
 
+    /// A bounded, read-only credential snapshot for local label checks.
+    /// No server, OAuth or keychain interaction. Never serialize the result.
+    pub fn inspect_servers(&self) -> Option<BTreeMap<String, StoredServerAuth>> {
+        let text = crate::config::inspection_text(&self.path, 1024 * 1024).ok()?;
+        Some(StoreFile::parse(text).ok()?.servers)
+    }
+
     /// Names of every server with a stored entry.
     pub fn servers(&self) -> Result<Vec<String>, OAuthError> {
         Ok(self.read_all_servers()?.into_keys().collect())

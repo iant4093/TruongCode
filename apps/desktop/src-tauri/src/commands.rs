@@ -930,6 +930,33 @@ pub(crate) async fn forget_project_approvals<R: tauri::Runtime>(
     state.inner().forget_project_approvals(request).await
 }
 
+/// Switch a previously reviewed local account. The WebView can select
+/// a label, never an endpoint, key or a different authentication source.
+#[tauri::command]
+pub(crate) async fn switch_provider_profile<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::account_settings::Selection,
+) -> Result<SettingsOverview, String> {
+    if webview.label() != "main" || webview.window().label() != "main" {
+        return Err(crate::app::account_settings::CHANGED.into());
+    }
+    state.inner().switch_provider_profile(request).await
+}
+
+/// Update the global primary for new chats without changing the active one.
+#[tauri::command]
+pub(crate) async fn set_default_agent<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::default_agent::Selection,
+) -> Result<SettingsOverview, String> {
+    if webview.label() != "main" || webview.window().label() != "main" {
+        return Err(crate::app::default_agent::CHANGED.into());
+    }
+    state.inner().set_default_agent(request).await
+}
+
 /// Review only recognized preferences in one manually chosen config file.
 #[tauri::command]
 pub(crate) async fn preview_opencode_settings(

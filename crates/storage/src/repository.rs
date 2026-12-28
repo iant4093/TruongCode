@@ -268,10 +268,45 @@ impl SqliteRepository {
     /// during open. This is not read-only. SQLite can rebuild a WAL index and
     /// the usual migrations run after the native schema is recognized.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Option<Self>, StorageError> {
+        Self::admit_history(path.as_ref(), None, |db, _| Self::from_connection(db))
+    }
+
+    /// A snapshot writer must not reopen a redirected file or accidentally
+    /// create a second history after the original moves. A standalone manager
+    /// may make the first database, just like an ordinary fresh chat.
+    pub(crate) fn snapshot_connection(
+        path: &Path,
+        owner: &std::sync::OnceLock<(u64, u64)>,
+    ) -> Result<Connection, StorageError> {
+        let connect = |mut db: Connection, id| {
+            if *owner.get_or_init(|| id) != id {
+                return Err(invalid_history());
+            }
+            configure_connection(&db)?;
+            apply_migrations(&mut db)?;
+            Ok(db)
+        };
+        if let Some(db) = Self::admit_history(path, owner.get().copied(), connect)? {
+            return Ok(db);
+        }
+        if owner.get().is_some() {
+            return Err(invalid_history());
+        }
+        // Publish only a closed, migrated native file with the same
+        // no-clobber protocol as normal runtime startup.
+        let _fresh = Self::open_history(path)?;
+        Self::admit_history(path, owner.get().copied(), connect)?.ok_or_else(invalid_history)
+    }
+
+    fn admit_history<T>(
+        path: &Path,
+        expected: Option<(u64, u64)>,
+        configure: impl FnOnce(Connection, (u64, u64)) -> Result<T, StorageError>,
+    ) -> Result<Option<T>, StorageError> {
         use approvals::readonly::{entry, parent_id};
         use rusqlite::OpenFlags;
 
-        let path = existing_database_path(path.as_ref())?;
+        let path = existing_database_path(path)?;
         let parent = path.parent().ok_or_else(invalid_history)?;
         let directory = parent_id(parent).map_err(|_| invalid_history())?;
         let files = |suffix: &str| {
@@ -296,7 +331,8 @@ impl SqliteRepository {
         };
         // A missing SHM is recoverable. Do not touch detached, linked or
         // incomplete sidecars, or attempt to recover a hot rollback journal.
-        if directory.is_none()
+        if expected.is_some_and(|id| id != database)
+            || directory.is_none()
             || metadata.len() < 100
             || journal.is_some_and(|(_, f)| f.len() != 0 || wal.is_some())
             || wal
@@ -327,9 +363,9 @@ impl SqliteRepository {
         verify()?;
         validate_history(&connection)?;
         verify()?;
-        let repo = Self::from_connection(connection)?;
+        let result = configure(connection, database)?;
         verify()?;
-        Ok(Some(repo))
+        Ok(Some(result))
     }
 
     /// Open a private in-memory SQLite database and apply migrations.

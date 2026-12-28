@@ -1072,3 +1072,102 @@ async fn undo_replaces_a_hard_link_and_leaves_the_other_name_unchanged() {
     assert_eq!(fixture.read("file"), "original");
     assert_eq!(std::fs::read(outside).unwrap(), b"kept");
 }
+
+#[tokio::test]
+async fn snapshot_manager_never_recreates_a_moved_history_or_adopts_another_native_file() {
+    let profile = fixture().await;
+    let saved = profile.db_path.with_extension("first");
+    std::fs::rename(&profile.db_path, &saved).unwrap();
+    assert!(matches!(
+        profile.manager.latest(profile.session_id).await,
+        Err(SnapshotError::Storage(_))
+    ));
+    assert!(!profile.db_path.exists());
+    let other =
+        opencode_storage::repository::SqliteRepository::open_history(&profile.db_path).unwrap();
+    drop(other);
+    let before = std::fs::read(&profile.db_path).unwrap();
+    assert!(matches!(
+        profile.manager.latest(profile.session_id).await,
+        Err(SnapshotError::Storage(_))
+    ));
+    assert_eq!(std::fs::read(&profile.db_path).unwrap(), before);
+    std::fs::remove_file(&profile.db_path).unwrap();
+    std::fs::rename(saved, &profile.db_path).unwrap();
+    assert!(profile
+        .manager
+        .latest(profile.session_id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn snapshot_first_open_refuses_foreign_history_and_detached_sidecars_without_migrating() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    let path = root.path().join("foreign.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE unrelated(data TEXT); INSERT INTO unrelated VALUES ('keep');")
+        .unwrap();
+    drop(db);
+    let prior = std::fs::read(&path).unwrap();
+    let manager =
+        GitSnapshotManager::new(workspace.clone(), root.path().join("state"), path.clone())
+            .unwrap();
+    let id = Uuid::new_v4();
+    let error = manager.latest(id).await.unwrap_err();
+    assert!(matches!(error, SnapshotError::Storage(_)));
+    assert!(!error.to_string().contains("foreign.db"));
+    assert_eq!(std::fs::read(&path).unwrap(), prior);
+    assert!(!root.path().join("foreign.db-wal").exists());
+    for suffix in ["wal", "shm", "journal"] {
+        let main = root.path().join("missing.db");
+        let side = root.path().join(format!("missing.db-{suffix}"));
+        std::fs::write(&side, b"untouched").unwrap();
+        let fresh =
+            GitSnapshotManager::new(workspace.clone(), root.path().join("state"), main.clone())
+                .unwrap();
+        assert!(fresh.latest(id).await.is_err());
+        assert!(!main.exists());
+        assert_eq!(std::fs::read(&side).unwrap(), b"untouched");
+        std::fs::remove_file(side).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_writes_refuse_a_linked_database_or_companion_on_a_live_manager() {
+    let profile = fixture().await;
+    let original = profile.db_path.with_extension("original");
+    let id = profile.session_id;
+    let target = profile.write("sample.txt", "original contents");
+    std::fs::rename(&profile.db_path, &original).unwrap();
+    std::os::unix::fs::symlink(&original, &profile.db_path).unwrap();
+    let capture = || {
+        profile
+            .manager
+            .snapshot(id, Uuid::new_v4(), std::slice::from_ref(&target))
+    };
+    assert!(matches!(capture().await, Err(SnapshotError::Storage(_))));
+    std::fs::remove_file(&profile.db_path).unwrap();
+    std::fs::rename(&original, &profile.db_path).unwrap();
+    for suffix in ["wal", "shm", "journal"] {
+        let other = profile.root.path().join(format!("other-{suffix}"));
+        let linked = profile
+            .db_path
+            .with_file_name(format!("opencode.db-{suffix}"));
+        std::fs::write(&other, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&other, &linked).unwrap();
+        assert!(matches!(capture().await, Err(SnapshotError::Storage(_))));
+        assert_eq!(std::fs::read(&other).unwrap(), b"unchanged");
+        std::fs::remove_file(linked).unwrap();
+    }
+    assert_eq!(profile.manager.latest(id).await.unwrap(), None);
+    let recorded = capture().await.unwrap();
+    assert_eq!(
+        profile.manager.latest(id).await.unwrap().unwrap().id,
+        recorded.id
+    );
+}

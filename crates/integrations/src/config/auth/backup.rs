@@ -201,7 +201,11 @@ impl AuthStore {
         Ok((LessSafeKey::new(key), nonce))
     }
 
-    fn check_profiles(&self, id: &str, profiles: &AuthProvider) -> Result<(), ConfigError> {
+    pub(super) fn check_profiles(
+        &self,
+        id: &str,
+        profiles: &AuthProvider,
+    ) -> Result<(), ConfigError> {
         if profiles
             .inactive_profiles
             .contains_key(profiles.active_profile())

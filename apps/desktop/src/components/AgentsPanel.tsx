@@ -66,6 +66,8 @@ import { modelDisplayLabel, providerLabel } from '../lib/view';
 import { modelName, modelRoutes } from '../lib/modelLabel';
 import type { ShellPhase } from './Sidebar';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
+import type { DefaultAgentControl } from '../lib/settings';
+import { DefaultAgentSetting } from './DefaultAgentSetting';
 import { Badge, SectionTitle, Spinner } from './ui';
 
 function FieldError({ id, message }: { id: string; message: string | null | undefined }) {
@@ -979,6 +981,7 @@ export function CustomAgentDeleteModal({
  * locks the controls.
  */
 export function AgentsPanel({
+  defaultAgent,
   phase,
   locked,
   overview,
@@ -999,6 +1002,7 @@ export function AgentsPanel({
   onRetry: () => void;
   onSave: (input: CustomAgentInput) => Promise<string | null>;
   onDelete: (name: string, scope: CustomAgentScope) => Promise<string | null>;
+  defaultAgent?: DefaultAgentControl;
 }) {
   const [editor, setEditor] = useState<CustomAgentRow | 'new' | null>(null);
   const [pendingDelete, setPendingDelete] = useState<CustomAgentRow | null>(null);
@@ -1049,6 +1053,10 @@ export function AgentsPanel({
       <SectionTitle>
         <span id="settings-agents-title">Agents</span>
       </SectionTitle>
+      {phase === 'ready' && defaultAgent && (
+        <DefaultAgentSetting key={defaultAgent.review?.workspace_path}
+          control={defaultAgent} models={models} onRetry={onRetry} />
+      )}
       <p className="settings-note">
         Custom agents are Markdown files in the active workspace&apos;s{' '}
         <code>.opencode/agents/</code> folder (Project) or the global <code>agents/</code> folder.

@@ -44,7 +44,7 @@ pub(super) fn command(command: ArtifactCommand) -> Result<i32, CliError> {
     let id = match &command {
         ArtifactCommand::List { session, .. } | ArtifactCommand::Show { session, .. } => *session,
     };
-    let path = super::session::history_directory(&paths)?.join(runtime::DB_FILENAME);
+    let path = super::session::history_path(&paths)?;
     let key = opencode_core::normalize_path(&workspace);
     if std::path::Path::new(&key) != workspace {
         return Err(super::session::history_unavailable());

@@ -74,17 +74,17 @@ struct Candidates {
 impl Candidates {
     fn read(paths: &ConfigPaths, workspace: &str, mode: Mode) -> Result<Option<Self>, CliError> {
         let unavailable = || CliError::Message(UNAVAILABLE.into());
-        let data = super::session::history_directory(paths)?;
+        let path = super::session::history_path(paths)?;
+        let data = path.parent().ok_or_else(unavailable)?;
         // try_exists follows links. The console must still check the
         // ancestors of an apparently absent database for dangling links.
         let directory = if data.try_exists().map_err(|_| unavailable())? {
-            Some(crate::worktrees::WorkspaceDirectory::open(&data).map_err(|_| unavailable())?)
+            Some(crate::worktrees::WorkspaceDirectory::open(data).map_err(|_| unavailable())?)
         } else if mode == Mode::Required {
             return Ok(None);
         } else {
             None
         };
-        let path = data.join(runtime::DB_FILENAME);
         let selection = ExportCandidates::read(&path, workspace).map_err(|_| unavailable())?;
         let Some(directory) = directory else {
             if selection.is_some() || data.try_exists().map_err(|_| unavailable())? {

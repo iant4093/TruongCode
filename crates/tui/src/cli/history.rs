@@ -50,7 +50,7 @@ use opencode_storage::repository::{SessionRecord, SqliteRepository, StorageError
 use opencode_storage::snapshots::{workspace_hash, GitSnapshotManager};
 
 use crate::local_context::file;
-use crate::runtime::{canonicalize_workspace, config_paths, RuntimeError, DB_FILENAME};
+use crate::runtime::{canonicalize_workspace, config_paths, RuntimeError};
 
 /// Version of the CLI history sidecar format. Files with another version are
 /// treated as empty (the redo stack is in-memory elsewhere, so nothing durable
@@ -444,9 +444,7 @@ impl Scope {
             return Err(unavailable());
         }
         let paths = config_paths(&root)?;
-        let db = super::session::history_directory(&paths)
-            .map_err(|_| unavailable())?
-            .join(DB_FILENAME);
+        let db = super::session::history_path(&paths).map_err(|_| unavailable())?;
         let before = file::stamp(&db, false).ok();
         let Some(repository) = SqliteRepository::open_existing(&db).map_err(|_| unavailable())?
         else {

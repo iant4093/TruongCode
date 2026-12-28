@@ -694,6 +694,32 @@ pub struct CompactionOverview {
     pub model_available: bool,
 }
 
+/// A selectable global primary, with the model override visible to this
+/// workspace. Only public labels reach the settings page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewChatAgentChoice {
+    pub id: String,
+    pub model_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewChatAgentSettings {
+    pub workspace_path: String,
+    pub revision: String,
+    /// None when the saved declaration is unavailable or private.
+    pub selected: Option<String>,
+    pub choices: Vec<NewChatAgentChoice>,
+}
+
+/// Locally saved accounts, bound to this review. Credential revisions and
+/// credential material stay in the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderProfiles {
+    pub workspace_path: String,
+    pub revision: String,
+    pub providers: Vec<crate::app::provider_profiles::ProfileGroup>,
+}
+
 /// Settings overview returned by `get_settings_overview` / `set_permission` (T6.3).
 /// (T82 adds the `custom_agent_rows` list whose optional `temperature` is an
 /// `f32`, so the overview is `PartialEq` rather than `Eq`.)
@@ -703,6 +729,11 @@ pub struct SettingsOverview {
     /// Offline and superseded overviews cannot authorize an edit.
     #[serde(default)]
     pub permission_revision: Option<String>,
+    /// Live choices for future chats. Never reselect the displayed chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_chat_agent: Option<NewChatAgentSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_profiles: Option<ProviderProfiles>,
     /// Populated from a live, authenticated runtime. Offline snapshots
     /// must not imply that a particular provider or context is available.
     #[serde(default, skip_serializing_if = "Option::is_none")]

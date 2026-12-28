@@ -2382,6 +2382,39 @@ it.each([15, 5000])('keeps a complete visible URL actionable in a folded %i-line
     expect(window.open).not.toHaveBeenCalled();
   }));
 
+it('keeps a keyboard destination when a hidden prompt link blurs before the resize observer', async () => {
+  const { anchor, resize } = await foldedLinks(promptPage + '\n' + 'line\n'.repeat(5000));
+  await act(async () => anchor.focus());
+  expect(document.activeElement).toBe(anchor);
+  // A rendering update can remove focus before the next geometry measurement.
+  anchor.hidden = true;
+  await act(async () => { await new Promise<void>(done => requestAnimationFrame(() => done())); });
+  expect(document.activeElement).not.toBe(anchor);
+  resize();
+  expect(container.querySelector(promptUrl)).toBeNull();
+  expect(anchor.hasAttribute('tabindex')).toBe(false);
+  expect(document.activeElement).toBe(container.querySelector('.turn-fold-toggle'));
+  expect(bridge.external).not.toHaveBeenCalled();
+});
+
+it('does not steal focus when the user moves away from a disappearing link', async () => {
+  const { anchor, resize } = await foldedLinks(promptPage + '\n' + 'line\n'.repeat(5000));
+  const other = document.createElement('button');
+  const receivedFocus = vi.fn();
+  container.querySelector('.turn-fold-toggle')!.addEventListener('focus', receivedFocus);
+  container.appendChild(other);
+  await act(async () => {
+    anchor.focus();
+    anchor.hidden = true;
+    other.focus();
+  });
+  resize();
+  expect(document.activeElement).toBe(other);
+  expect(receivedFocus).not.toHaveBeenCalled();
+  expect(container.querySelector(promptUrl)).toBeNull();
+  expect(bridge.external).not.toHaveBeenCalled();
+});
+
 it.each(['fade', 'clipped', 'viewport', 'hidden', 'inert', 'changed', 'duplicate'])(
   'rechecks a folded URL at activation and drops a newly hidden tab stop (%s)', async reason => {
     const { bubble, anchor, resize } = await foldedLinks(promptPage + '\n' + 'line\n'.repeat(5000), reason === 'duplicate');

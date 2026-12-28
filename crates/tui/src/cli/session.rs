@@ -184,20 +184,24 @@ pub(super) fn history_unavailable() -> CliError {
     )
 }
 
-pub(super) fn history_directory(
+/// Bind the file and the directory used by the export picker to the same
+/// runtime path. Only the parent may expand a platform alias or short name.
+pub(super) fn history_path(
     paths: &opencode_integrations::config::ConfigPaths,
 ) -> Result<std::path::PathBuf, CliError> {
-    crate::worktrees::checked_user_directory(
-        &std::path::absolute(&paths.data_dir).map_err(|_| history_unavailable())?,
-    )
-    .map_err(|_| history_unavailable())
+    let selected = runtime::database_path(paths);
+    let directory = selected.parent().ok_or_else(history_unavailable)?;
+    let name = selected.file_name().ok_or_else(history_unavailable)?;
+    let absolute = std::path::absolute(directory).map_err(|_| history_unavailable())?;
+    let checked =
+        crate::worktrees::checked_user_directory(&absolute).map_err(|_| history_unavailable())?;
+    Ok(checked.join(name))
 }
 
 pub(super) fn existing_repository(
     paths: &opencode_integrations::config::ConfigPaths,
 ) -> Result<Option<SqliteRepository>, CliError> {
-    SqliteRepository::open_existing(history_directory(paths)?.join(runtime::DB_FILENAME))
-        .map_err(|_| history_unavailable())
+    SqliteRepository::open_existing(history_path(paths)?).map_err(|_| history_unavailable())
 }
 
 // Derive the local project ID from the same normalized path as snapshots.
@@ -479,6 +483,34 @@ mod tests {
     use super::*;
     use opencode_core::AgentMode;
     use opencode_storage::repository::NewSession;
+
+    #[test]
+    fn guarded_cli_history_uses_the_injected_runtime_path_without_creating_a_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let paths = opencode_integrations::config::ConfigPaths::from_roots(
+            root.join("config"),
+            root.join("separate data"),
+            root.join("workspace"),
+        );
+        let selected = history_path(&paths).unwrap();
+        let expected = crate::worktrees::checked_user_directory(
+            &std::path::absolute(&paths.data_dir).unwrap(),
+        )
+        .unwrap()
+        .join(runtime::DB_FILENAME);
+        assert_eq!(selected, expected);
+        assert!(existing_repository(&paths).unwrap().is_none());
+        assert!(!paths.data_dir.exists());
+        let repo = SqliteRepository::open_history(&selected).unwrap();
+        let row = repo
+            .create_session(&NewSession::new("here", "model"))
+            .unwrap();
+        let opened = existing_repository(&paths).unwrap().unwrap();
+        assert_eq!(opened.get_session(row.id).unwrap().unwrap().id, row.id);
+        assert!(!paths.workspace_root.exists());
+        assert!(!paths.global_config_dir.exists());
+    }
 
     #[test]
     fn reviewed_cli_rename_refuses_a_changed_owner_title_mode_model_or_archive_decision() {

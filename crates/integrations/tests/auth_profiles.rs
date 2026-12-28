@@ -77,6 +77,211 @@ fn profile_name_alone_does_not_authorize_a_changed_inactive_key() {
 }
 
 #[test]
+fn reviewed_switch_returns_the_saved_revision_and_can_restore_only_that_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let store = AuthStore::new(root.path().join("auth.toml"));
+    let peer = AuthStore::new(store.path());
+    store.save_api_key("first", "synthetic-original").unwrap();
+    store
+        .save_profile("first", "Team", "synthetic-team")
+        .unwrap();
+    store
+        .save_profile("first", "third", "synthetic-third")
+        .unwrap();
+    let original = store.load().unwrap().providers["first"].clone();
+    let before = original.revision();
+    peer.save_api_key("other", "synthetic-other").unwrap();
+    peer.save_profile("other", "work", "synthetic-work")
+        .unwrap();
+    let other = peer.load().unwrap().providers["other"].clone();
+
+    let saved = store
+        .switch_profile_reviewed("first", "default", &before)
+        .unwrap();
+    let current = peer.load().unwrap();
+    assert_ne!(saved, before);
+    assert_eq!(saved, current.providers["first"].revision());
+    assert_eq!(format!("{saved:?}"), "AuthRevision(<redacted>)");
+    assert_eq!(
+        current.providers["first"].profile_names(),
+        ["default", "Team", "third"]
+    );
+    assert_eq!(current.providers["first"].api_key, "synthetic-original");
+    assert_eq!(current.providers["other"], other);
+    assert!(store
+        .switch_profile_reviewed("first", "default", &before)
+        .is_err());
+
+    // Changes elsewhere must survive a rollback of this provider.
+    peer.save_api_key("other", "synthetic-rotated").unwrap();
+    let other = peer.load().unwrap().providers["other"].clone();
+    let restored = store
+        .switch_profile_reviewed("first", original.active_profile(), &saved)
+        .unwrap();
+    assert_eq!(restored, before);
+    let current = store.load().unwrap();
+    assert_eq!(current.providers["first"], original);
+    assert_eq!(current.providers["other"], other);
+
+    // A changed inactive key invalidates rollback even with identical names and selection.
+    let saved = store
+        .switch_profile_reviewed("first", "Team", &restored)
+        .unwrap();
+    peer.save_profile("first", "default", "synthetic-replacement")
+        .unwrap();
+    peer.switch_profile("first", "Team").unwrap();
+    let bytes = fs::read(store.path()).unwrap();
+    let error = store
+        .switch_profile_reviewed("first", original.active_profile(), &saved)
+        .unwrap_err();
+    assert!(error.to_string().contains("changed"));
+    assert!(!format!("{error} {error:?}").contains("synthetic-"));
+    assert_eq!(fs::read(store.path()).unwrap(), bytes);
+}
+
+#[test]
+fn reviewed_switch_validates_exact_input_and_preserves_noop_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = AuthStore::new(root.path().join("auth.toml"));
+    let source = "# preserve\n[providers.first]\napi_key='synthetic-original'\ninactive_profiles={ Team='synthetic-team' }\n";
+    fs::write(store.path(), source).unwrap();
+    let review = store.load().unwrap().providers["first"].revision();
+    assert_eq!(
+        store
+            .switch_profile_reviewed("first", "default", &review)
+            .unwrap(),
+        review
+    );
+    assert_eq!(fs::read_to_string(store.path()).unwrap(), source);
+    for (provider, name) in [
+        (" first ", "Team"),
+        ("", "Team"),
+        ("first", "team"),
+        ("first", ""),
+        ("first", "synthetic-team"),
+        ("first", "synthetic-\ninvalid"),
+        ("missing", "Team"),
+    ] {
+        let error = store
+            .switch_profile_reviewed(provider, name, &review)
+            .unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("synthetic-"));
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), source);
+    }
+    let malformed = "[providers.first]\napi_key='synthetic-broken";
+    fs::write(store.path(), malformed).unwrap();
+    let error = store
+        .switch_profile_reviewed("first", "Team", &review)
+        .unwrap_err();
+    assert!(matches!(error, ConfigError::Parse { .. }));
+    assert!(!format!("{error} {error:?}").contains("synthetic-"));
+    assert_eq!(fs::read_to_string(store.path()).unwrap(), malformed);
+    fs::remove_file(store.path()).unwrap();
+    assert!(store
+        .switch_profile_reviewed("first", "default", &review)
+        .is_err());
+    assert!(!store.path().exists());
+}
+
+#[test]
+fn reviewed_switch_rejects_irreversible_state_even_on_noop() {
+    let root = tempfile::tempdir().unwrap();
+    let store = AuthStore::new(root.path().join("auth.toml"));
+    for (active, key, extra) in [
+        ("default", "", ""),
+        ("default", "   ", ""),
+        ("bad label", "synthetic-first", ""),
+        ("", "synthetic-first", ""),
+        (
+            "default",
+            "synthetic-first",
+            "default='synthetic-duplicate'",
+        ),
+        ("default", "synthetic-first", "'bad label'='synthetic-bad'"),
+        ("default", "synthetic-first", "blank='  '"),
+        (
+            "default",
+            "synthetic-first",
+            "controls=\"synthetic-\\tkey\"",
+        ),
+    ] {
+        let source = format!(
+            "[providers.first]\nactive_profile='{active}'\napi_key='{key}'\n\
+             [providers.first.inactive_profiles]\nTeam='synthetic-team'\n{extra}\n"
+        );
+        fs::write(store.path(), &source).unwrap();
+        let review = store.load().unwrap().providers["first"].revision();
+        for target in [active, "Team"] {
+            let error = store
+                .switch_profile_reviewed("first", target, &review)
+                .unwrap_err();
+            assert!(!format!("{error} {error:?}").contains("synthetic-"));
+            assert_eq!(fs::read_to_string(store.path()).unwrap(), source);
+        }
+        if key.is_empty() {
+            // Ordinary CLI selection still permits recovery from a blank
+            // current key. Only the reversible operation requires both keys.
+            store
+                .switch_profile_if_current("first", "Team", &review)
+                .unwrap();
+            assert_eq!(
+                store.load().unwrap().providers["first"].active_profile(),
+                "Team"
+            );
+        }
+    }
+}
+
+#[test]
+fn reviewed_switch_serializes_with_rotations_and_preserves_independent_writers() {
+    let root = tempfile::tempdir().unwrap();
+    let store = AuthStore::new(root.path().join("auth.toml"));
+    store.save_api_key("first", "synthetic-default").unwrap();
+    store
+        .save_profile("first", "work", "synthetic-work")
+        .unwrap();
+    store.save_api_key("other", "synthetic-original").unwrap();
+    let review = store.load().unwrap().providers["first"].revision();
+    let start = Barrier::new(3);
+    let (selection, rotation) = std::thread::scope(|threads| {
+        let select = threads.spawn(|| {
+            start.wait();
+            store.switch_profile_reviewed("first", "default", &review)
+        });
+        let rotate = threads.spawn(|| {
+            start.wait();
+            store.save_api_key_if_current("first", "synthetic-rotated", Some(&review))
+        });
+        start.wait();
+        store
+            .save_profile("other", "work", "synthetic-independent")
+            .unwrap();
+        (select.join().unwrap(), rotate.join().unwrap())
+    });
+    let file = store.load().unwrap();
+    let first = &file.providers["first"];
+    match selection {
+        Ok(revision) => {
+            assert!(rotation.is_err());
+            assert_eq!(first.active_profile(), "default");
+            assert_eq!(first.revision(), revision);
+        }
+        Err(error) => {
+            assert!(error.to_string().contains("changed"));
+            rotation.unwrap();
+            assert_eq!(first.active_profile(), "work");
+            assert_eq!(first.api_key, "synthetic-rotated");
+        }
+    }
+    assert_eq!(file.providers["other"].api_key, "synthetic-independent");
+    store.switch_profile("other", "default").unwrap();
+    assert_eq!(
+        store.load().unwrap().providers["other"].api_key,
+        "synthetic-original"
+    );
+}
+
+#[test]
 fn concurrent_writers_preserve_every_provider_and_require_a_fresh_review() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("auth.toml");
@@ -130,6 +335,7 @@ fn credential_mutations_refuse_linked_files_and_parent_directories() {
     fs::create_dir(&other).unwrap();
     let target = other.join("auth.toml");
     save_api_key(&target, "first", "untouched").unwrap();
+    let review = AuthStore::new(&target).load().unwrap().providers["first"].revision();
     let before = fs::read(&target).unwrap();
     let link = root.path().join("auth.toml");
     symlink(&target, &link).unwrap();
@@ -140,6 +346,9 @@ fn credential_mutations_refuse_linked_files_and_parent_directories() {
         assert!(store.save_api_key("first", "another").is_err());
         assert!(store.remove_api_key("first").is_err());
         assert!(store.save_profile("first", "work", "key").is_err());
+        assert!(store
+            .switch_profile_reviewed("first", "default", &review)
+            .is_err());
     }
     assert_eq!(fs::read(target).unwrap(), before);
 }

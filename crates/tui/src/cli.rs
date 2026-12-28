@@ -121,6 +121,8 @@ pub(crate) mod attachments;
 pub mod auth;
 mod auth_backup;
 mod auth_picker;
+/// Shared syntax check for local sign-in and saved account labels.
+pub use auth_picker::public_name as public_auth_name;
 pub mod committed;
 pub mod config;
 mod confirm;
@@ -172,6 +174,25 @@ pub mod worktree;
 
 /// Binary name used by Clap help/version output.
 pub const BIN_NAME: &str = "opencode-rs";
+
+const PRIMARY_HELP: &str = "\
+Choose build, plan or a custom primary. See agents list.\n\n\
+New chats use the trusted global default_agent unless you pass\n\
+--agent or --mode. A custom default must be an active global primary\n\
+with no project override and no Allow or Ask rules. Missing or\n\
+ineligible defaults use Build. Unsafe names or model IDs stop startup.\n\n\
+A plan default uses the built-in agent in read-only mode.\n\
+--agent plan runs read-only and selects plan.md if present.\n\
+That file must define an active primary. To skip it, use\n\
+--agent build --mode plan.";
+
+const LAUNCH_MODE_HELP: &str = "\
+Choose build or read-only plan. For a new chat, --mode alone\n\
+uses the built-in primary. --agent plan conflicts with --mode build.\n\n\
+Resuming or forking keeps the saved mode and agent unless overridden.\n\
+Changes are saved to the selected chat or just the fork.\n\
+Use --mode plan to keep the saved agent and work read-only.\n\
+If the saved agent is gone, the built-in primary takes its place.";
 
 /// CI assigns the same version to the desktop and both standalone CLI archives.
 pub const CLI_VERSION: &str = match option_env!("TRUONGCODE_CLI_VERSION") {
@@ -345,6 +366,8 @@ pub struct RunArgs {
           conflicts_with_all = ["run_source", "fork", "archived", "title", "worktree"])]
     pub ephemeral: bool,
     /// Start a new Build chat in a fresh Git worktree based on HEAD.
+    ///
+    /// Worktrees skip default_agent and reject --agent plan and --mode plan.
     /// Use --worktree=name or let the CLI generate a name. Files supplied as
     /// arguments are read from the invoking directory. The new branch and
     /// checkout are retained. Project startup scripts are skipped.
@@ -439,26 +462,15 @@ pub struct RunArgs {
     /// For a continued session, omitting `--model` keeps the model recorded on
     /// the session (falling back to the configured mode model when it is no
     /// longer in the catalog). An explicit `--model` is persisted to the
-    /// session for later continuations.
+    /// session for later continuations. A custom agent's configured model
+    /// takes priority for its turns when available.
     #[arg(short = 'm', long, value_name = "ID")]
     pub model: Option<String>,
-    /// Agent mode: `build` (default for new sessions) or `plan` (read-only).
-    ///
-    /// For a continued session, omitting `--mode` keeps the session's recorded
-    /// mode unless --agent plan is provided. An explicit --mode switches
-    /// and persists the mode.
-    #[arg(long, value_enum)]
+    /// Choose build or read-only plan for this chat.
+    #[arg(long, value_enum, long_help = LAUNCH_MODE_HELP)]
     pub mode: Option<CliMode>,
-    /// Select build (default primary), plan (read-only), or a custom primary.
-    ///
-    /// A custom plan.md, if present, must be a selectable primary and also
-    /// runs read-only. Use --mode plan to keep the current primary instead.
-    ///
-    /// For a continued session, omitting `--agent` reuses the agent persisted
-    /// in the session sidecar (falling back to `build` when it is gone). An
-    /// explicit `--agent` is persisted to the sidecar. A custom agent's own
-    /// `model` override wins over `--model`, matching desktop semantics.
-    #[arg(long, value_name = "NAME")]
+    /// Select build, read-only plan or a custom primary.
+    #[arg(long, value_name = "NAME", long_help = PRIMARY_HELP)]
     pub agent: Option<String>,
     /// Limit this parent turn to N model steps, including the final response.
     ///
@@ -1116,7 +1128,7 @@ pub enum SecretsCommand {
 /// CLI spelling of the runnable agent modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliMode {
-    /// Full tool access; mutating tools require permission.
+    /// Allow changes within the selected agent's permissions.
     Build,
     /// Read-only planning mode.
     Plan,
@@ -1924,7 +1936,8 @@ fn primary_agent<'a>(
     let requested = requested.trim();
     if requested.is_empty() {
         return Err(CliError::Message(
-            "agent name must not be empty (use `--agent build` for the default agent)".to_owned(),
+            "agent name must not be empty (use `--agent build` for the built-in primary)"
+                .to_owned(),
         ));
     }
     if requested == "build" {
@@ -2027,6 +2040,43 @@ impl<F: FnMut(LaunchNotice)> LaunchDisplay<F> {
             .into_inner()
             .unwrap_or_else(|| runtime::reference_text_check(&self.paths))
     }
+}
+
+/// Check one public provider and all its profile labels against a fresh
+/// local snapshot. Return the effective environment override only when the
+/// entire group can be displayed. Never retain this check after a review.
+pub fn auth_label_check<'a>(
+    loaded: &'a LoadedConfig,
+    accounts: &'a opencode_integrations::config::AuthFile,
+) -> Option<impl Fn(&str, &[&str]) -> Option<bool> + 'a> {
+    // Every label is compared with all stored keys, including accounts
+    // absent from the current catalog. Bound the entire review together.
+    accounts
+        .providers
+        .values()
+        .try_fold(auth_picker::MAX_CHOICES, |remaining, account| {
+            remaining.checked_sub(account.profile_names().len())
+        })?;
+    if runtime::offline_catalog(&loaded.paths)? != loaded.catalog {
+        return None;
+    }
+    let labels = loaded.paths.profile_label_check(accounts)?;
+    let env = auth::Environment::capture(&loaded.catalog).ok()?;
+    let oauth = opencode_integrations::mcp::OAuthTokenStore::for_paths(&loaded.paths)
+        .ok()?
+        .inspect_servers()?;
+    Some(move |id: &str, profiles: &[&str]| {
+        let public = |value: &str| {
+            public_auth_name(value)
+                && labels(value)
+                && !env.private(accounts, value)
+                && !auth::browse::private(value, &loaded.config.mcp_servers, &oauth)
+        };
+        (profiles.len() <= auth_picker::MAX_CHOICES
+            && public(id)
+            && profiles.iter().copied().all(public))
+        .then(|| env.active(&loaded.catalog, id))
+    })
 }
 
 fn public_launch_name(value: &str, check: Option<&TaskTextCheck>) -> bool {
@@ -3882,7 +3932,7 @@ fn explicit_or_latest_export(
     // An explicit ID can also refer to archived chats, workers and other
     // workspaces. It must never initialize a database just to look up a row.
     let missing = || CliError::Message(format!("session `{id}` was not found"));
-    let path = session::history_directory(paths)?.join(runtime::DB_FILENAME);
+    let path = session::history_path(paths)?;
     opencode_storage::repository::ExportReader::by_id(&path, id)
         .map_err(|_| session::history_unavailable())?
         .ok_or_else(missing)
@@ -4100,7 +4150,7 @@ async fn import_command(
     let paths = runtime::config_paths(&workspace_root)?;
     let loaded = ConfigLoader::new(paths).load()?;
     let prepared = input.prepare(&workspace_key, &loaded)?;
-    let path = session::history_directory(&loaded.paths)?.join(runtime::DB_FILENAME);
+    let path = session::history_path(&loaded.paths)?;
     let repository =
         SqliteRepository::open_history(path).map_err(|_| session::history_unavailable())?;
     let outcome = prepared.commit(&repository, current || args.skip_existing)?;
@@ -4229,7 +4279,7 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
             .map_err(|message| CliError::Message(message.into()))?
         }
         CliReviewSource::Session => {
-            let db_path = session::history_directory(&paths)?.join(runtime::DB_FILENAME);
+            let db_path = session::history_path(&paths)?;
             let manager = GitSnapshotManager::with_default_state_dir(workspace_root, db_path)
                 .map_err(|error| {
                     clean_snapshot_error("failed to open the snapshot store", error)

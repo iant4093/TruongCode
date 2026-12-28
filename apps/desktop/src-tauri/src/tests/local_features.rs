@@ -174,7 +174,7 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
         let preserved = std::fs::read_to_string(path).unwrap();
         for enabled in [true, false] {
             let saved = invoke_ipc(&view, "set_local_feature", args(socket, enabled)).unwrap();
-            assert_eq!(saved.as_object().unwrap().len(), 48);
+            assert_live_settings_keys(&saved, &here);
             assert_eq!(saved[updates], false);
             assert_eq!(saved["thinking_updates_blocked"], false);
             assert_eq!(saved[socket], enabled);

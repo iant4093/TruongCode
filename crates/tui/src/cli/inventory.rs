@@ -252,7 +252,7 @@ fn load_agent_inventory(paths: &ConfigPaths) -> Result<(AgentsList, PlanSelectio
     let mut agents = vec![
         AgentRow {
             name: "build".to_owned(),
-            description: "Default main chat agent: full tool access on the selected chat model."
+            description: "Built-in primary for the selected chat model. Access depends on mode and permissions."
                 .to_owned(),
             mode: "primary".to_owned(),
             scope: "builtin".to_owned(),
@@ -263,7 +263,7 @@ fn load_agent_inventory(paths: &ConfigPaths) -> Result<(AgentsList, PlanSelectio
         AgentRow {
             name: "explore".to_owned(),
             description:
-                "Read-only research subagent used by the `subagent` tool (the default agent)."
+                "Read-only research agent selected by the `subagent` tool when no role is specified."
                     .to_owned(),
             mode: "subagent".to_owned(),
             scope: "builtin".to_owned(),

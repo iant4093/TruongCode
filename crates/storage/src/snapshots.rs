@@ -55,7 +55,7 @@ use opencode_core::now_millis;
 use opencode_core::path_util::{normalize_lexical, normalize_path};
 use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 
-use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
+use crate::repository::SqliteRepository;
 
 mod inspection;
 mod rewind;
@@ -1057,41 +1057,19 @@ impl Inner {
         Ok(entries)
     }
 
-    /// Open the snapshot database, creating it and applying the frozen Phase 0
-    /// migrations when needed.
+    /// Use the same guarded local database admission as the chat runtime.
     fn open_database(&self) -> Result<Connection, SnapshotError> {
-        if let Some(parent) = self.db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|error| {
-                    SnapshotError::Storage(format!(
-                        "create database directory {}: {error}",
-                        parent.display()
-                    ))
-                })?;
-            }
-        }
-        let connection = Connection::open(&self.db_path).map_err(|error| {
-            SnapshotError::Storage(format!("open database {}: {error}", self.db_path.display()))
+        let db = SqliteRepository::snapshot_connection(&self.db_path, &self.history_file).map_err(
+            |_| {
+                SnapshotError::Storage(
+                    "The local snapshot database is unavailable or changed.".into(),
+                )
+            },
+        )?;
+        db.busy_timeout(Duration::from_secs(10)).map_err(|error| {
+            SnapshotError::Storage(format!("configure sqlite busy timeout: {error}"))
         })?;
-        connection
-            .busy_timeout(Duration::from_secs(10))
-            .map_err(|error| {
-                SnapshotError::Storage(format!("configure sqlite busy timeout: {error}"))
-            })?;
-        connection
-            .execute_batch("PRAGMA foreign_keys = ON;")
-            .map_err(|error| {
-                SnapshotError::Storage(format!("enable sqlite foreign keys: {error}"))
-            })?;
-        // Best-effort WAL: the snapshot connection shares the database with the
-        // repository (which enables WAL centrally). In-memory, temporary or
-        // read-only databases keep their existing journal mode and the open
-        // still succeeds. NORMAL drops the per-commit fsyncs that made short
-        // snapshot writes ~4x slower on the rollback journal.
-        let _ = connection.execute_batch("PRAGMA journal_mode = WAL;");
-        let _ = connection.execute_batch("PRAGMA synchronous = NORMAL;");
-        migrate_database(&connection)?;
-        Ok(connection)
+        Ok(db)
     }
 }
 
@@ -1393,32 +1371,6 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
-}
-
-/// Apply any frozen migrations the database has not seen yet.
-fn migrate_database(connection: &Connection) -> Result<(), SnapshotError> {
-    let current: i64 = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|error| SnapshotError::Storage(format!("read sqlite user_version: {error}")))?;
-    let current = u32::try_from(current)
-        .map_err(|_| SnapshotError::Storage(format!("invalid sqlite user_version {current}")))?;
-    if current > LATEST_SCHEMA_VERSION {
-        return Err(SnapshotError::Storage(format!(
-            "database schema version {current} is newer than supported version {LATEST_SCHEMA_VERSION}"
-        )));
-    }
-    for migration in MIGRATIONS {
-        if migration.version <= current {
-            continue;
-        }
-        connection.execute_batch(migration.sql).map_err(|error| {
-            SnapshotError::Storage(format!(
-                "apply migration `{}` to snapshot database: {error}",
-                migration.name
-            ))
-        })?;
-    }
-    Ok(())
 }
 
 /// Absolute, lexically normalized form of `path` without touching the

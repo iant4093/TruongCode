@@ -217,7 +217,7 @@ impl AuthFile {
 
 /// Read a single private snapshot without creating a directory, following a
 /// link, taking a writer lease, or tightening an existing file's permissions.
-fn inspection_text(path: &Path, limit: u64) -> Result<Option<Zeroizing<String>>, ()> {
+pub(crate) fn inspection_text(path: &Path, limit: u64) -> Result<Option<Zeroizing<String>>, ()> {
     // macOS exposes its temporary roots through these two system aliases.
     // Resolve just that first component, never any user-controlled directory.
     #[cfg(target_os = "macos")]
@@ -290,7 +290,7 @@ impl super::ConfigPaths {
         provider_keys: Vec<String>,
         diagnostic_names: Option<&[&str]>,
     ) -> Option<opencode_core::agent::TaskTextCheck> {
-        let mut values = Zeroizing::new(provider_keys);
+        let values = Zeroizing::new(provider_keys);
         let source = inspection_text(&self.auth_file, AuthStore::BACKUP_MAX_BYTES as u64).ok()?;
         let auth = match source.as_deref() {
             None => AuthFile::default(),
@@ -302,18 +302,38 @@ impl super::ConfigPaths {
                 Err(_) => return None,
             },
         };
+        Some(Box::new(
+            self.label_check(std::borrow::Cow::Owned(auth), values)?,
+        ))
+    }
+
+    /// Check labels against the same local account snapshot that supplied
+    /// the names and against the current workspace secrets. The calling
+    /// picker separately checks its own provider environment snapshot.
+    pub fn profile_label_check<'a>(
+        &self,
+        auth: &'a AuthFile,
+    ) -> Option<impl Fn(&str) -> bool + 'a> {
+        self.label_check(std::borrow::Cow::Borrowed(auth), Zeroizing::new(Vec::new()))
+    }
+
+    fn label_check<'a>(
+        &self,
+        auth: std::borrow::Cow<'a, AuthFile>,
+        mut values: Zeroizing<Vec<String>>,
+    ) -> Option<impl Fn(&str) -> bool + Send + Sync + 'a> {
         let store = crate::env_secrets::EnvSecretStore::from_paths(self);
         if let Some(text) = inspection_text(store.path(), 8 * 1024 * 1024).ok()? {
             values.extend(store.inspection_values(&self.workspace_root, &text).ok()?);
         }
         let redactor = auth.output_redactor(&values);
-        Some(Box::new(move |text| {
+        Some(move |text: &str| {
             !auth.contains_saved_key(text)
                 && values
                     .iter()
                     .all(|value| value.is_empty() || !text.contains(value.as_str()))
                 && (!redactor.is_active() || redactor.redact(text) == text)
-        }))
+        })
     }
 }
 
@@ -363,6 +383,20 @@ impl AuthStore {
     /// Read and parse the auth file; a missing file is an empty [`AuthFile`].
     pub fn load(&self) -> Result<AuthFile, ConfigError> {
         load_auth_file(&self.path)
+    }
+
+    /// Inspect one bounded, non-linked local account file without requesting
+    /// keychain access, acquiring a writer lease or creating any files.
+    /// Invalid or unreadable stores cannot authorize a profile chooser.
+    pub fn inspect(&self) -> Option<AuthFile> {
+        let source = inspection_text(&self.path, Self::BACKUP_MAX_BYTES as u64).ok()??;
+        parse_auth_file(&self.path, &source).ok()
+    }
+
+    /// Check all names and key slots of this snapshot, including inactive
+    /// profiles, without returning any alternative credentials.
+    pub fn valid_saved_profiles(&self, id: &str, profiles: &AuthProvider) -> bool {
+        self.check_profiles(id, profiles).is_ok()
     }
 
     /// Read the stored key for `provider_id` from `auth.toml` only, without
@@ -610,11 +644,50 @@ impl AuthStore {
         self.validate_profile(provider, name)?;
         let (writer, mut auth) = Writer::open(&self.path)?;
         expected.check(&self.path, auth.providers.get(provider.trim()))?;
+        self.select_saved_profile(&writer, &mut auth, provider.trim(), name)
+    }
+
+    /// Select an exact, reviewed profile and return the resulting provider revision.
+    /// To undo the selection, pass the previous name and this revision back to
+    /// this method. A concurrent edit to any profile for the provider prevents
+    /// that rollback. A validated no-op leaves the file intact.
+    pub fn switch_profile_reviewed(
+        &self,
+        provider: &str,
+        name: &str,
+        expected: &AuthRevision,
+    ) -> Result<AuthRevision, ConfigError> {
+        self.validate_profile(provider, name)?;
+        if provider != provider.trim() || provider.chars().any(char::is_control) {
+            return Err(self.invalid("Choose an exact saved provider."));
+        }
+        let (writer, mut auth) = Writer::open(&self.path)?;
+        let current = auth.providers.get(provider);
+        Expected::Reviewed(Some(expected)).check(&self.path, current)?;
+        let invalid =
+            || self.invalid("Cannot switch these saved profiles. Check the provider accounts.");
+        // A reversible selection needs a usable previous account and no
+        // duplicate active label that could overwrite an inactive key.
+        self.check_profiles(provider, current.ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        self.select_saved_profile(&writer, &mut auth, provider, name)?;
+        // Use the state just committed under this lease. Reopening the store
+        // could accidentally authorize rollback across someone else's update.
+        auth.providers
+            .get(provider)
+            .map(AuthProvider::revision)
+            .ok_or_else(invalid)
+    }
+
+    fn select_saved_profile(
+        &self,
+        writer: &Writer<'_>,
+        auth: &mut AuthFile,
+        provider: &str,
+        name: &str,
+    ) -> Result<(), ConfigError> {
         let missing = || self.invalid("No such saved profile. See auth list.");
-        let entry = auth
-            .providers
-            .get_mut(provider.trim())
-            .ok_or_else(missing)?;
+        let entry = auth.providers.get_mut(provider).ok_or_else(missing)?;
         if name == entry.active_profile() {
             return Ok(());
         }
@@ -624,7 +697,7 @@ impl AuthStore {
             .filter(|key| !key.trim().is_empty())
             .ok_or_else(missing)?;
         entry.activate(name, &key);
-        write_auth_file(&writer, &auth)
+        write_auth_file(writer, auth)
     }
 
     /// Never silently select a different account when signing out.

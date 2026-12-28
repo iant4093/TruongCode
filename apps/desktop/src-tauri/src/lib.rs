@@ -575,6 +575,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::preview_opencode_settings,
             commands::apply_opencode_settings,
             commands::set_compaction,
+            commands::set_default_agent,
+            commands::switch_provider_profile,
             commands::set_lsp_navigation,
             set_session_control,
             set_local_artifacts,

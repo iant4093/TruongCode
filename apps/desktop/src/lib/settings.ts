@@ -16,6 +16,9 @@ import type {
   McpServerSetting,
   McpTransport,
   ModelDto,
+  NewChatAgentSettings,
+  ProviderProfileGroup,
+  ProviderProfiles,
   PermissionEffect,
   PermissionSetting,
   SettingsOverview,
@@ -26,6 +29,115 @@ import { modelDisplayLabel, providerLabel } from './view';
 import { providerBrowser, setupWorkspaceKey } from './onboarding';
 import { firstModelChoices, matchModels } from './modelSearch';
 import { modelCost, type ModelCost } from './modelPicker';
+import { validateAgentName } from './agents';
+import { validAccessWorkspace } from './workspaceAccess';
+
+export type DefaultAgentFailure = 'changed' | 'model' | 'busy' | 'failed';
+export interface DefaultAgentControl {
+  review: NewChatAgentSettings | null;
+  busy: boolean;
+  locked: boolean;
+  pending: boolean;
+  save: (review: NewChatAgentSettings, agent: string) => Promise<DefaultAgentFailure | null>;
+}
+
+function settingsReceipt(review: { revision: string; workspace_path: string }, workspace: string) {
+  return review.workspace_path === workspace && validAccessWorkspace(workspace) &&
+    typeof review.revision === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(review.revision);
+}
+
+/** Only the host's reviewed list can supply defaults. The regular composer
+ * and the agent editor may also list local, shadowed or secondary agents. */
+export function defaultAgentReview(
+  review: NewChatAgentSettings | undefined, workspace: string,
+): NewChatAgentSettings | null {
+  if (!review || !settingsReceipt(review, workspace) ||
+      !Array.isArray(review.choices) || review.choices[0]?.id !== 'build' ||
+      review.choices[1]?.id !== 'plan') return null;
+  const names = new Set<string>();
+  for (const choice of review.choices) {
+    const id = choice?.id;
+    if (typeof id !== 'string' || id !== id.trim() || names.has(id) ||
+        (id !== 'build' && id !== 'plan' && validateAgentName(id))) return null;
+    const model = choice.model_id;
+    if (model !== null && (typeof model !== 'string' || !model || /[\p{C}\p{Z}]/u.test(model))) return null;
+    names.add(id);
+  }
+  return review.selected === null || names.has(review.selected) ? review : null;
+}
+
+export type ProfileSwitchFailure = 'busy' | 'changed' | 'failed' | 'reload' | 'unknown';
+export interface ProviderProfileControl {
+  revision: string;
+  groups: ReadonlyMap<string, ProviderProfileGroup>;
+  pending: string | null;
+  busy: boolean;
+  locked: boolean;
+  apply: (group: ProviderProfileGroup, profile: string) => Promise<ProfileSwitchFailure | null>;
+  refresh: () => void;
+}
+
+// Mirrored public label syntax. Only the host can compare names with
+// credential values and authorize the switch against the current store.
+function publicProfileName(value: string): boolean {
+  return typeof value === 'string' && /^[a-z0-9._-]{1,64}$/i.test(value) &&
+    !/authorization|api[_-]?key|password|passwd|secret|cookie|token|sk-|ghp_|github_pat_/i.test(value);
+}
+
+function usableProfiles(group: ProviderProfileGroup) {
+  if (!group || !publicProfileName(group.provider_id) || !/^[a-z0-9]/i.test(group.provider_id) ||
+      typeof group.environment_override !== 'boolean' || !Array.isArray(group.choices) ||
+      group.choices.length < 2 || group.choices.length > 4096 || group.active !== group.choices[0]) return false;
+  const names = new Set<string>();
+  for (const name of group.choices) {
+    if (!publicProfileName(name) || names.has(name.toLowerCase())) return false;
+    names.add(name.toLowerCase());
+  }
+  return true;
+}
+
+/** Match against the whole setup inventory before applying any view filters.
+ * A differently cased, padded or disconnected neighbour cannot authorize a row. */
+export function providerProfileGroups(
+  review: ProviderProfiles | undefined, setup: SetupInfo | null, workspace: string,
+): ReadonlyMap<string, ProviderProfileGroup> {
+  const rows = new Map<string, ProviderProfileGroup>();
+  if (!review || !settingsReceipt(review, workspace) || !setup || setupWorkspaceKey(setup) !== workspace ||
+      !Array.isArray(review.providers) || review.providers.length > 4096 || !Array.isArray(setup.providers)) return rows;
+  const providers = new Map<string, SetupProvider | null>();
+  for (const provider of setup.providers) {
+    if (typeof provider?.id !== 'string') continue;
+    const key = provider.id.trim().toLowerCase();
+    providers.set(key, providers.has(key) ? null : provider);
+  }
+  const seen = new Map<string, string>();
+  for (const group of review.providers) {
+    if (typeof group?.provider_id !== 'string') continue;
+    const key = group.provider_id.trim().toLowerCase();
+    if (seen.has(key)) {
+      rows.delete(seen.get(key)!);
+      continue;
+    }
+    seen.set(key, group.provider_id);
+    const provider = providers.get(key);
+    if (!provider || provider.id !== group.provider_id || !usableProfiles(group)) continue;
+    if (provider.key_source !== (group.environment_override ? 'environment' : 'stored')) continue;
+    rows.set(group.provider_id, group);
+  }
+  return rows;
+}
+
+/** Both settings rebuild the displayed runtime, so both reviews can rotate.
+ * Never carry a prior receipt forward when it is absent from a new reply. */
+export function updatedRouteReviews(previous: SettingsOverview, next: SettingsOverview, workspace: string) {
+  return {
+    ...previous,
+    new_chat_agent: defaultAgentReview(next.new_chat_agent, workspace) ?? undefined,
+    provider_profiles: next.provider_profiles && settingsReceipt(next.provider_profiles, workspace)
+      ? next.provider_profiles : undefined,
+  };
+}
 
 export type SettingsTabId =
   | 'preferences'

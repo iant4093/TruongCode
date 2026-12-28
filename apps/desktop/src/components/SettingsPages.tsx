@@ -6,6 +6,7 @@
 // get_setup_info and opens the existing guided setup, About hosts the existing
 // Updates card and external links.
 import { ProjectIcon } from './ProjectIcon';
+import { ProviderProfiles } from './ProviderProfiles';
 import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { PROVIDER_SEARCH_LIMIT, providerBlurb, type ProviderAction } from '../lib/onboarding';
 import type { ProjectNames } from '../lib/projectNames';
@@ -139,6 +140,7 @@ import {
   type ModelGroupReview,
   type ModelPriceFilter,
   providerKeySourceLabel,
+  type ProviderProfileControl,
   providerModelCount,
   splitProvidersByConnection,
   validateGeneralModel,
@@ -2452,6 +2454,7 @@ function ProviderMark({ provider }: { provider: SetupProvider }) {
 }
 
 export function ProvidersPanel({
+  profiles,
   modelLinks,
   onViewModels,
   initialSearch = '',
@@ -2464,6 +2467,7 @@ export function ProvidersPanel({
   canChangeSetup,
 }: {
   modelLinks?: ReadonlyMap<string, readonly string[]>;
+  profiles?: ProviderProfileControl;
   onViewModels?: (id: string, search: string) => void;
   initialSearch?: string;
   phase: ShellPhase;
@@ -2583,7 +2587,7 @@ export function ProvidersPanel({
                     clear();
                   } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !event.repeat) {
                     const rows = event.currentTarget.closest('section')?.querySelectorAll<HTMLButtonElement>(
-                      '.settings-provider-row button:not([data-provider-models]):enabled');
+                      '.settings-provider-row button:not([data-provider-models], [data-profile-action]):enabled');
                     if (!rows?.length) return;
                     event.preventDefault();
                     event.stopPropagation();
@@ -2629,6 +2633,11 @@ export function ProvidersPanel({
               <h4 className="settings-section-heading">
                 Connected providers <span className="muted">({sections.connected.length})</span>
               </h4>
+              {profiles?.busy && sections.connected.some(provider => profiles.groups.has(provider.id)) && (
+                <p className="settings-busy-note" role="status">
+                  Wait for running chats to finish before switching accounts.
+                </p>
+              )}
               {sections.connected.length === 0 ? (
                 <p className="muted settings-inline-empty">None connected yet.</p>
               ) : (
@@ -2679,6 +2688,14 @@ export function ProvidersPanel({
                           </button>
                         )}
                       </div>
+                      {profiles?.groups.has(provider.id) && (
+                        <ProviderProfiles control={profiles} provider={provider} name={name(provider)}
+                          visible={() => search.current?.value === query}
+                          onRefresh={() => {
+                            search.current?.focus();
+                            profiles.refresh();
+                          }} />
+                      )}
                     </div>
                   ))}
                 </div>

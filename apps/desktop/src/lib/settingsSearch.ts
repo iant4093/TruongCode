@@ -72,7 +72,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Shortcuts', 'keyboard keybindings chords remap reset hotkeys find by key filter'],
     ['Terminal leader', 'prefix shortcut key shell terminal sequence keyboard'],
   ],
-  providers: [['Providers', 'connect credentials api key setup anthropic openai']],
+  providers: [['Providers', 'connect credentials api key setup anthropic openai switch saved accounts profiles environment override']],
   models: [
     ['Models', 'visibility hide show all model picker'],
     ['Choose OpenCode config', 'import open code settings global model preferences JSON JSONC compaction summaries default agent build plan'],
@@ -83,7 +83,10 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Custom agents', 'definitions roles'],
   ],
   commands: [['Commands', 'custom slash prompt templates markdown']],
-  agents: [['Agents', 'custom definitions tools temperature steps primary subagent roles']],
+  agents: [
+    ['Agents', 'custom definitions tools temperature steps primary subagent roles'],
+    ['Default agent for new chats', 'build plan read only global primary starting mode default_agent'],
+  ],
   skills: [
     ['Skills', 'custom instructions markdown skill.md'],
     ['Compatible project skills', 'read only .agents/skills .claude/skills .opencode/skills nested standalone'],

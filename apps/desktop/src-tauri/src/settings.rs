@@ -21,6 +21,44 @@
 //! * none of these writes ever touch project config.
 
 pub(crate) mod compaction;
+
+/// Preserve comments and unrelated settings, including on Windows. A
+/// malformed table may own additional data. Don't replace it with a string.
+pub(crate) fn edit_default_agent(
+    source: &str,
+    mut expected: toml::Table,
+    agent: &str,
+) -> Option<String> {
+    const KEY: &str = "default_agent";
+    if expected
+        .get(KEY)
+        .is_some_and(|v| v.is_table() || v.is_array())
+    {
+        return None;
+    }
+    let body = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut doc = body.parse::<toml_edit::DocumentMut>().ok()?;
+    compaction::put(
+        doc.as_table_mut(),
+        &[],
+        KEY,
+        Some(toml_edit::Value::from(agent)),
+    )
+    .ok()?;
+    let mut output = doc.to_string();
+    if body.contains("\r\n") && !body.replace("\r\n", "").contains('\n') {
+        output = output.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    expected.insert(KEY.into(), toml::Value::String(agent.to_owned()));
+    if output.parse::<toml::Table>().ok()? != expected {
+        return None;
+    }
+    if source.len() != body.len() {
+        output.insert(0, '\u{feff}');
+    }
+    Some(output)
+}
+
 pub(crate) mod language_servers;
 pub(crate) mod references;
 
@@ -1714,6 +1752,8 @@ impl LocalFeature {
 pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> SettingsOverview {
     SettingsOverview {
         permission_revision: None,
+        new_chat_agent: None,
+        provider_profiles: None,
         compaction: None,
         lsp_navigation: None,
         lsp_navigation_workspace: None,

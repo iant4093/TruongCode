@@ -18,14 +18,20 @@ pub(super) struct NewArgs {
     #[arg(long, value_name = "TEXT")]
     title: Option<String>,
     /// Model ID or provider/ID. A supported #variant is saved for this chat.
+    ///
+    /// If the selected primary specifies a model, omit --model or choose
+    /// that same model. Conflicting choices leave the chat unsaved.
     #[arg(long, short = 'm', value_name = "ID")]
     model: Option<String>,
-    /// Use Build or read-only Plan instead of the global default agent.
+    /// Choose build or read-only plan for this chat.
+    ///
+    /// With --mode alone, use the built-in primary. --agent plan conflicts
+    /// with --mode build. The new chat saves the mode and agent for a later
+    /// run --session or interactive launch.
     #[arg(long, value_enum)]
     mode: Option<CliMode>,
-    /// Select build, read-only plan (including a custom plan.md) or a custom primary.
-    /// A custom primary's fixed model takes priority.
-    #[arg(long, value_name = "NAME")]
+    /// Select build, read-only plan or a custom primary.
+    #[arg(long, value_name = "NAME", long_help = super::super::PRIMARY_HELP)]
     agent: Option<String>,
     /// Print a JSON object containing session_id instead of the bare UUID.
     #[arg(long)]
@@ -181,7 +187,7 @@ pub(super) fn command(args: NewArgs) -> Result<i32, CliError> {
     if !workspace.is_current() {
         return Err(changed());
     }
-    let path = super::history_directory(&paths)?.join(runtime::DB_FILENAME);
+    let path = super::history_path(&paths)?;
     let repo = SqliteRepository::open_history(path).map_err(|_| super::history_unavailable())?;
     if !workspace.is_current() {
         return Err(changed());

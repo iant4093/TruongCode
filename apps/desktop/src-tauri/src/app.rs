@@ -91,6 +91,7 @@ use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
 
+pub(crate) mod account_settings;
 mod agent_labels;
 mod agent_model;
 #[cfg(test)]
@@ -100,6 +101,7 @@ mod chat_image;
 pub(crate) mod chat_recording;
 pub(crate) mod chat_window;
 mod compaction;
+pub(crate) mod default_agent;
 mod draft_picks;
 mod file_copy;
 pub(crate) mod file_outline;
@@ -128,6 +130,7 @@ pub(crate) mod mcp_skills;
 pub(crate) mod mention_context;
 pub(crate) mod model_setup;
 mod move_review;
+pub(crate) mod provider_profiles;
 pub(crate) mod request_draft;
 pub(crate) mod review_export;
 pub(crate) mod rewind;
@@ -784,6 +787,8 @@ struct Inner {
     mcp_skill_reviews: BTreeMap<String, mcp_skills::Review>,
     mcp_mention_review: Option<mcp_mentions::Review>,
     permission_review: Option<permission_settings::Review>,
+    primary_review: Option<default_agent::Review>,
+    profile_review: Option<account_settings::Review>,
     project_approvals: project_approvals::Slot,
     pending_import: Option<session_imports::Review>,
     aside: Option<aside::Slot>,
@@ -901,6 +906,8 @@ impl Inner {
     fn replace_runtime(&mut self, runtime: Arc<Runtime>) -> Option<Arc<Runtime>> {
         self.worktree_review = None;
         self.worktree_creation = None;
+        self.primary_review = None;
+        self.profile_review = None;
         self.mcp_auth_reviews.clear();
         self.mcp_auth_overrides.clear();
         self.mcp_skill_reviews.clear();
@@ -949,6 +956,8 @@ impl Inner {
             mcp_skill_reviews: BTreeMap::new(),
             mcp_mention_review: None,
             permission_review: None,
+            primary_review: None,
+            profile_review: None,
             project_approvals: Default::default(),
             pending_import: None,
             aside: None,
@@ -6905,6 +6914,10 @@ impl AppRuntime {
         raw: &toml::Table,
         overview: &mut SettingsOverview,
     ) {
+        // Read local labels before taking the display lock. A navigation
+        // in the meantime invalidates this result, including a reload in place.
+        let document = self.review_window.load(Ordering::Acquire);
+        let profiles = provider_profiles::read(runtime);
         let mut state = self.inner.lock().await;
         if !state
             .runtime
@@ -6934,6 +6947,16 @@ impl AppRuntime {
             self.review_window.load(Ordering::Acquire),
             raw,
             &mut overview.mcp_servers,
+        );
+        if !state.retired && document == self.review_window.load(Ordering::Acquire) {
+            overview.provider_profiles =
+                account_settings::issue(&mut state.profile_review, runtime, document, profiles);
+        }
+        overview.new_chat_agent = default_agent::issue(
+            &mut state.primary_review,
+            runtime,
+            self.review_window.load(Ordering::Acquire),
+            raw,
         );
         overview.permission_revision = permission_settings::issue(
             &mut state.permission_review,
@@ -7610,14 +7633,37 @@ impl AppRuntime {
                 return Err(format!("failed to apply the {change_label}: {error}"));
             }
         };
+        let result = self
+            .install_settings_runtime(runtime, new_runtime, None)
+            .await;
+        if result.is_err() {
+            rollback();
+        }
+        result
+    }
+
+    /// A settings change can rebuild the live provider without owning any
+    /// of the current chat's state. Check ownership again after startup.
+    async fn install_settings_runtime(
+        &self,
+        prior: &Runtime,
+        new_runtime: Runtime,
+        document: Option<u64>,
+    ) -> Result<(), String> {
         let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
         let (old_runtime, old_bridge) = {
             let mut state = self.inner.lock().await;
-            if state.retired {
+            if state.retired
+                || !state
+                    .runtime
+                    .as_deref()
+                    .is_some_and(|current| std::ptr::eq(current, prior))
+                || document
+                    .is_some_and(|expected| self.review_window.load(Ordering::Acquire) != expected)
+            {
                 drop(state);
                 retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                rollback();
-                return Err("the TruongCode runtime has been shut down".to_owned());
+                return Err("The current workspace changed during the settings update.".to_owned());
             }
             let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
             let old_bridge = state.bridge.replace(new_bridge);
