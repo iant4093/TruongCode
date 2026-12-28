@@ -2615,19 +2615,41 @@ impl AppState {
         {
             return self.switch_activity();
         }
-        if super::find::active(self)
-            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
-            && (key.code == KeyCode::F(3)
-                || (key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT))
-        {
-            self.move_overlay_selection(if key.modifiers == KeyModifiers::SHIFT {
-                -1
-            } else {
-                1
-            });
-            return Vec::new();
+        if super::find::active(self) {
+            if let Some(step) = self.keymap.find_step(key) {
+                if !self.directory_blurred
+                    && (key.kind == KeyEventKind::Press
+                        || key.code != KeyCode::Enter
+                        || key.modifiers == KeyModifiers::SHIFT)
+                {
+                    self.move_overlay_selection(step);
+                }
+                return Vec::new();
+            }
+            if key.code == KeyCode::Enter
+                || (key.code == KeyCode::Tab && self.keymap.find_enter_cycles())
+            {
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers.is_empty()
+                    && !self.directory_blurred
+                    && (key.code != KeyCode::Tab
+                        || self.navigation_page.is_some() && !self.awaiting_navigation_page())
+                {
+                    self.suppress_repeat = true;
+                    return self.accept_overlay_selection();
+                }
+                return Vec::new();
+            }
         }
         if self.timeline_review_key(key) {
+            return Vec::new();
+        }
+        if matches!(self.overlay, Overlay::Navigation { .. })
+            && key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('u' | 'U'))
+        {
+            self.clear_navigation_filter();
             return Vec::new();
         }
         if matches!(self.overlay, Overlay::DirectoryCopy(_)) {

@@ -3589,6 +3589,8 @@ export interface SessionRewindPreview {
   ticket: string;
   removed_messages: number;
   files: { path: string; action: RewindAction }[];
+  /** A distinct reviewed mode even if the file-aware result would be empty. */
+  keeps_files?: true;
 }
 
 /** A Redo receipt contains only the inverse file list and saved message
@@ -3597,6 +3599,7 @@ export interface TurnRedoPreview {
   ticket: string;
   restored_messages: number;
   files: SessionRewindPreview['files'];
+  keeps_files?: true;
 }
 
 export interface TurnUndoResult {
@@ -3606,18 +3609,27 @@ export interface TurnUndoResult {
 
 export function prepareSessionTurnUndo(
   sessionId: string, messageId: string, expectedWorkspace: string,
+  keep?: { sessionCreatedAt: number; messageCreatedAt: number; sha256: string },
 ): Promise<SessionRewindPreview> {
-  return invoke<SessionRewindPreview>('prepare_session_turn_undo', { sessionId, messageId, expectedWorkspace });
+  // Leave out the ordinary required field entirely in the new mode.
+  // A client running against a legacy host must fail before file review.
+  return invoke<SessionRewindPreview>('prepare_session_turn_undo', {
+    sessionId, messageId, ...(keep ? { keepFiles: { expectedWorkspace, ...keep } } : { expectedWorkspace }),
+  });
 }
 
 export function undoSessionTurn(
-  sessionId: string, messageId: string, ticket: string,
+  sessionId: string, messageId: string, ticket: string, keepFiles = false,
 ): Promise<TurnUndoResult> {
-  return invoke<TurnUndoResult>('undo_session_turn', { sessionId, messageId, ticket });
+  return invoke<TurnUndoResult>('undo_session_turn', {
+    sessionId, messageId, ...(keepFiles ? { keepFiles: { ticket } } : { ticket }),
+  });
 }
 
-export function redoSessionTurn(sessionId: string, ticket: string): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('redo_session_turn', { sessionId, ticket });
+export function redoSessionTurn(sessionId: string, ticket: string, keepFiles = false): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('redo_session_turn', {
+    sessionId, ...(keepFiles ? { keepFiles: { ticket } } : { ticket }),
+  });
 }
 
 export function discardTurnRedo(ticket: string): Promise<void> {

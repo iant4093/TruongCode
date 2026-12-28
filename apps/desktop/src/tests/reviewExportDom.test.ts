@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ReviewPanel, type ReviewPanelProps } from '../components/ReviewPanel';
 import { reviewChanges, type SessionReview } from '../contract';
 import { subscribeToasts } from '../lib/toastBus';
+import * as clipboard from '../lib/clipboard';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn<(name: string, args: Record<string, unknown>) => Promise<unknown>>(),
@@ -246,6 +247,79 @@ function enableContext(body: () => Promise<unknown>, change: Partial<SessionRevi
 
 const contexts = () => native.invoke.mock.calls.filter(([name]) => name === 'read_review_context');
 const diffText = () => container.querySelector('.review-diff-view')?.textContent ?? '';
+
+it.each([
+  ['open', '.review-open-file'], ['copy', '.review-copy-file-patch'], ['export', fileExport],
+  ['context', contextButton], ['collapse', '.review-collapse-file'], ['mark', '.review-mark-file input'],
+])('requires a fresh %s press after changing the selected file, including a round trip', async (action, selector) => {
+  enableContext(async () => response);
+  const open = vi.fn();
+  const copy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
+  try {
+    await render({ navigation: { workspace, open } });
+    const button = container.querySelector<HTMLButtonElement | HTMLInputElement>(selector)!;
+    const file = () => container.querySelector<HTMLElement>('.review-diff-pane')!.dataset.reviewPath;
+    const key = (type: string, key: string) => new KeyboardEvent(type, { bubbles: true, cancelable: true, key });
+    button.focus();
+    for (const input of ['Space', 'mouse', 'touch']) {
+      for (const roundTrip of [false, true]) {
+        const pointer = (type: string) => new PointerEvent(type, {
+          bubbles: true, cancelable: true, pointerType: input, pointerId: 4, isPrimary: true,
+          button: 0, detail: type === 'click' ? 1 : 0,
+        });
+        const before = file();
+        const down = input === 'Space' ? key('keydown', ' ') : pointer('pointerdown');
+        act(() => { button.dispatchEvent(down); });
+        const change = async () => {
+          // The checkbox keeps its native arrows. Another input can
+          // still change rows while its press is held.
+          if (action === 'mark') await click('#review-file-' + (file() === 'a.txt' ? 1 : 0));
+          else act(() => { button.dispatchEvent(key('keydown', 'ArrowDown')); });
+        };
+        await change();
+        expect(file()).not.toBe(before);
+        if (roundTrip) {
+          await change();
+          expect(file()).toBe(before);
+        }
+        expect(document.activeElement).toBe(button);
+        await act(async () => {
+          if (input === 'Space') {
+            const repeat = new KeyboardEvent('keydown', { key: ' ', repeat: true, bubbles: true, cancelable: true });
+            button.dispatchEvent(repeat);
+            expect(repeat.defaultPrevented).toBe(true);
+          }
+          const up = input === 'Space' ? key('keyup', ' ') : pointer('pointerup');
+          button.dispatchEvent(up);
+          if (input === 'touch') button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+          if (input !== 'Space') button.dispatchEvent(pointer('click'));
+          else if (!down.defaultPrevented && !up.defaultPrevented) button.click();
+        });
+        expect(document.activeElement).toBe(button);
+        expect(open).not.toHaveBeenCalled();
+        expect(copy).not.toHaveBeenCalled();
+        expect(approvals()).toEqual([]);
+        expect(contexts()).toEqual([]);
+        expect(native.save).not.toHaveBeenCalled();
+        expect(container.querySelector('.review-collapse-file')?.getAttribute('aria-expanded')).toBe('true');
+        expect(container.querySelector<HTMLInputElement>('.review-mark-file input')?.checked).toBe(false);
+      }
+    }
+    // Assistive activation needs no preceding pointer or keyboard event.
+    const current = file();
+    await click(selector);
+    if (action === 'open') expect(open).toHaveBeenCalledWith(expect.objectContaining({ path: current }), button);
+    if (action === 'copy') expect(copy).toHaveBeenCalledWith(expect.stringContaining('+++ b/' + current));
+    if (action === 'context') expect(contexts()).toEqual([['read_review_context', { reviewTicket, path: current }]]);
+    if (action === 'export') expect(approvals()).toEqual([['prepare_review_export', {
+      reviewTicket, scope: { kind: 'file', path: current },
+    }]]);
+    if (action === 'collapse') expect(button.getAttribute('aria-expanded')).toBe('false');
+    if (action === 'mark') expect((button as HTMLInputElement).checked).toBe(true);
+  } finally {
+    copy.mockRestore();
+  }
+});
 
 it('exports only the committed display receipt without making a working-tree context request', async () => {
   const ticket = '44444444-2222-4111-8111-111111111111';

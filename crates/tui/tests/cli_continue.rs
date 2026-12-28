@@ -3845,12 +3845,83 @@ async fn opencode_startup_reporting_does_not_replace_native_diagnostics_or_parse
         assert!(out.stdout.is_empty());
         assert!(stderr_of(&out).contains("requires a prompt or attachment"));
     }
-    let out = env
-        .run_cli(&["run", "--format=opencode", "--fork", "x"], None, None)
-        .await;
-    assert_exit(&out, 2, "missing fork source");
-    assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+    for options in [
+        &["--fork", "x"][..],
+        &["--json", "--fork", "x"],
+        &["--format=json", "--fork", "x"],
+        &["--fork", "--", "--format=opencode"],
+        &["--fork", "--format=opencode"],
+        &["--fork", "--format=opencode", "--unknown", "x"],
+        &["--fork", "--format=opencode", "--ephemeral", "x"],
+        &["--fork", "--format=opencode", "--json", "x"],
+        &["--fork", "--format=opencode", "--session", "bad", "x"],
+        &["--fork", "--format=opencode", "--wizard", "x"],
+    ] {
+        let args = [&["run"][..], options].concat();
+        let out = env.run_cli(&args, None, None).await;
+        assert_exit(&out, 2, "invalid invocation");
+        assert!(
+            out.stdout.is_empty() && !out.stderr.is_empty(),
+            "{options:?}"
+        );
+    }
     assert!(!env.db_path().exists());
+}
+
+#[tokio::test]
+async fn opencode_missing_fork_source_emits_one_error_before_io_or_private_diagnostics() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    std::fs::write(&env.config_path, "default_model = 'private-marker").unwrap();
+    for options in [
+        &["--format=opencode", "--fork", "x"][..],
+        &["--fork", "--format", "opencode", "private-message"],
+        &["--format", "opencode-json", "--fork", "--stdin"],
+        &[
+            "--fork",
+            "-f",
+            "private-file",
+            "--format=opencode",
+            "-o",
+            "unused.txt",
+            "--",
+            "--continue",
+        ],
+    ] {
+        let args = [&["run"][..], options].concat();
+        let mut child = env
+            .command_in(&env.workspace, &args)
+            .env("ANTHROPIC_API_KEY", TEST_API_KEY)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A missing source is decisive even with an open, silent pipe.
+        let input = child.stdin.take().unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(input);
+        assert_exit(&out, 1, "missing fork source");
+        assert!(out.stderr.is_empty(), "{options:?}");
+        let text = stdout_of(&out);
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.ends_with('\n'));
+        let event: Value = serde_json::from_str(&text).unwrap();
+        assert!(event["timestamp"].as_i64().unwrap() > 0);
+        assert_eq!(
+            event,
+            json!({
+                "type":"error", "sessionID":"", "timestamp":event["timestamp"],
+                "error":{"type":"unknown","message":"--fork requires --continue or --session"}
+            })
+        );
+        assert!(!env.workspace.join("unused.txt").exists());
+        assert!(!env.data_home.join("opencode-rs").exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
 }
 
 #[tokio::test]
@@ -4571,6 +4642,84 @@ async fn run_title_is_persisted_and_announced_for_new_and_forked_sessions() {
     assert_eq!(db.load_messages(ids[0]).unwrap().len(), 2);
     assert_eq!(db.load_messages(ids[1]).unwrap().len(), 4);
     assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_titled_fork_targets_the_requested_older_session_and_preserves_both_sources() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "fork-title", "ok")).await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), CHEAP_MODEL).with_title("Original"),
+        )
+        .unwrap();
+    let user = Message::text(source.id, Role::User, "specific context", 1);
+    let reply = Message::text(source.id, Role::Assistant, "specific reply", 2);
+    db.append_message(&user).unwrap();
+    db.append_message(&reply).unwrap();
+    let other = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Newest"),
+        )
+        .unwrap();
+    let private = Message::text(other.id, Role::User, "unrelated context", 3);
+    db.append_message(&private).unwrap();
+    // Give the unselected session a clear lead even on coarse clocks.
+    let id = source.id.to_string();
+    let newest = session_record(&env, other.id);
+    rusqlite::Connection::open(env.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![newest.updated_at - 1, id],
+        )
+        .unwrap();
+    let before = session_record(&env, source.id);
+    assert_eq!(db.list_sessions().unwrap()[0].id, other.id);
+
+    let out = env
+        .run_cli(
+            &[
+                "run", "-s", &id, "--fork", "--title", "Review", "--format", "json", "again",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "titled fork");
+    let events = parse_events(&stdout_of(&out));
+    assert!(
+        matches!(events.first(),Some(AgentEvent::SessionCreated { title, .. }) if title == "Review")
+    );
+    let branch = first_session_id(&events);
+    assert_ne!(branch, source.id);
+    assert_ne!(branch, other.id);
+    let saved = session_record(&env, branch);
+    assert_eq!(saved.title, "Review");
+    assert_eq!(saved.model_id, CHEAP_MODEL);
+    let history = db.load_messages(branch).unwrap();
+    assert_eq!(
+        history.iter().map(message_text).collect::<Vec<_>>(),
+        ["specific context", "specific reply", "again", "ok"]
+    );
+    assert_eq!(session_record(&env, source.id), before);
+    assert_eq!(session_record(&env, other.id), newest);
+    assert_eq!(db.load_messages(source.id).unwrap(), [user, reply]);
+    assert_eq!(db.load_messages(other.id).unwrap(), [private]);
+    assert_eq!(server.request_count(), 1);
+    let request = server.recorded_requests()[0].json();
+    assert_eq!(request["model"], CHEAP_MODEL);
+    let wire = request["messages"].to_string();
+    assert!(
+        wire.contains("specific context")
+            && wire.contains("specific reply")
+            && wire.contains("again")
+    );
+    assert!(!wire.contains("unrelated context"));
     server.shutdown().await;
 }
 

@@ -78,6 +78,7 @@ export type PaletteCommandId =
   | 'fork-prompt'
   | 'delete-session'
   | 'undo-turn'
+  | 'undo-turn-keep-files'
   | 'redo-turn'
   | 'undo'
   | 'redo'
@@ -198,7 +199,7 @@ export interface PaletteCommandInput {
   hasOtherTabs?: boolean;
   canReopenTab?: boolean;
   snoozedCount?: number;
-  turnHistory?: { undoBlocked?: string; redoBlocked?: string };
+  turnHistory?: { undoBlocked?: string; redoBlocked?: string; keepFiles?: boolean; redoMessages?: boolean };
   sectionHistory?: { undo: boolean; redo: boolean };
   closedSearchShortcut?: string;
   canCycleAgent?: boolean;
@@ -508,10 +509,19 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
         disabled: !!undoTurnBlocked,
         disabledReason: undoTurnBlocked,
       },
+      ...(input.turnHistory.keepFiles ? [{
+        id: 'undo-turn-keep-files' as const,
+        label: 'Undo last turn, keep files…',
+        description: 'Review removing messages and returning the last request to your draft',
+        keywords: ['undo turn', 'keep files', 'messages only', 'chat', 'rewind'],
+        disabled: !!undoTurnBlocked,
+        disabledReason: undoTurnBlocked,
+      }] : []),
       {
         id: 'redo-turn' as const,
         label: 'Redo turn…',
-        description: 'Review the messages and files from the last Undo',
+        description: input.turnHistory.redoMessages
+          ? 'Review restoring messages without changing files' : 'Review the messages and files from the last Undo',
         keywords: ['redo turn', '/redo turn', 'restore', 'chat', 'message'],
         disabled: !!redoTurnBlocked,
         disabledReason: redoTurnBlocked,

@@ -155,7 +155,7 @@ export function missingClosedTabs(s: Scope, now = Date.now()) {
   const tabs = s.closedTabs.filter((tab) => {
     const saved = tab.restored;
     return validClosedReceipt(saved, now) && tab.id === saved.id && tab.sessionId === saved.sessionId &&
-      tab.sessionId !== s.board.activeSessionId && !excluded(s, tab.sessionId) &&
+      tab.sessionId !== s.board.activeSessionId && !historyExcluded(s, tab.sessionId) &&
       !s.preferences.openTabs.some((open) => open.id === tab.id) && ownerForView(s, tab) === undefined;
   });
   const sessionIds = [...new Set(tabs.map((tab) => tab.sessionId))];
@@ -179,6 +179,25 @@ export function parseClosedOwners(ids: readonly string[], rows: unknown) {
     found.set(row.id, { workspace: row.workspace_path, createdAt: row.created_at });
   }
   return found;
+}
+
+/** A changed project listing retires a pending batch. Its old reply can
+ * only narrow a fresh check to the same views in still-listed projects.
+ * No owner from that reply is used for display or navigation. */
+export function retryClosedLookup(
+  s: Scope, previous: LookupRequest, rows: unknown, now = Date.now(),
+): LookupRequest | undefined {
+  const fresh = missingClosedTabs(s, now);
+  if (!fresh || fresh.overview.workspace_path !== previous.overview.workspace_path ||
+      fresh.overview.projects === previous.overview.projects) return;
+  const prior = parseClosedOwners(previous.sessionIds, rows);
+  if (!prior) return;
+  const tabs = fresh.tabs.filter(tab => {
+    const owner = prior.get(tab.sessionId);
+    return previous.tabs.includes(tab) && owner && owner.createdAt === tab.restored?.createdAt &&
+      listed(previous.overview, owner.workspace) && listed(fresh.overview, owner.workspace);
+  });
+  if (tabs.length) return { overview: fresh.overview, tabs, sessionIds: [...new Set(tabs.map(tab => tab.sessionId))] };
 }
 
 /** Check the response against the original batch and the exact still-closed
@@ -249,15 +268,18 @@ export function closedWorkspacePaths(s: Scope) {
   return paths;
 }
 
-function excluded(s: Scope, id: string) {
+/** Keep unavailable live views on the undo stack, but do not offer or
+ * reopen them. At activation a newer saved exclusion also takes priority. */
+export function historyExcluded(s: Scope, id: string, latest?: Scope['sessionUi'] | null) {
   return s.sessionUi.hidden.includes(id) || s.sessionUi.archived.includes(id) ||
-    s.emptySessionIds.includes(id) || s.pendingDelete?.hiddenIds.includes(id);
+    s.emptySessionIds.includes(id) || !!s.pendingDelete?.hiddenIds.includes(id) ||
+    !!latest?.hidden.includes(id) || !!latest?.archived.includes(id);
 }
 
 function candidateOwner(s: Scope, tab: ClosedTab, now: number): Owner | undefined {
   const saved = tab.restored;
   if (!s.closedMetadataReady || !validClosedReceipt(saved, now) || saved.id !== tab.id || saved.sessionId !== tab.sessionId ||
-      excluded(s, tab.sessionId) || s.preferences.openTabs.some((open) => open.id === tab.id)) return;
+      historyExcluded(s, tab.sessionId) || s.preferences.openTabs.some((open) => open.id === tab.id)) return;
   const owner = ownerForView(s, tab);
   if (owner && saved.createdAt === owner.createdAt) return owner;
 }
@@ -276,7 +298,7 @@ export function restoredOwner(s: Scope, tab: ClosedTab, now = Date.now()): Owner
 
 export function availableClosedTabs(s: Scope, now = Date.now()) {
   return s.closedTabs.filter((tab) => !s.preferences.snoozedTabs?.some((away) => away.id === tab.id) &&
-    (!tab.restored || restoredOwner(s, tab, now)));
+    (tab.restored ? restoredOwner(s, tab, now) : !historyExcluded(s, tab.sessionId)));
 }
 
 export function matchesRestoredSnapshot(snapshot: WorkspaceSnapshot, id: string, owner: Owner) {
@@ -311,7 +333,7 @@ export function saveClosedTabs(s: Scope, now = Date.now()) {
       rows.push(tab.restored);
       continue;
     }
-    if (tab.worker || !tab.owner || excluded(s, tab.sessionId) ||
+    if (tab.worker || !tab.owner || historyExcluded(s, tab.sessionId) ||
         s.preferences.openTabs.some((open) => open.id === tab.id)) continue;
     const workspaceId = s.closedWorkspaceIds.get(tab.owner.workspace);
     if (workspaceId === undefined) return; // Wait for provenance before replacing the prior list.

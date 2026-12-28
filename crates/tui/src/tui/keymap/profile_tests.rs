@@ -105,13 +105,12 @@ fn queued_prompt_profile_scopes_shortcuts_to_the_picker_and_keeps_legacy_names()
 fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
     assert!(Stroke::parse("enter").is_none());
     assert!(Stroke::parse("return").is_none());
-    let enter = Stroke::BUSY_ENTER;
+    let enter = Stroke::PLAIN_ENTER;
     for action in Action::ALL {
-        assert_eq!(enter.accepted_by(*action), *action == Action::BusySteer);
-        assert_eq!(
-            action.parse("enter").is_some(),
-            *action == Action::BusySteer
-        );
+        let scoped = matches!(action, Action::BusySteer | Action::FindNext);
+        assert_eq!(enter.accepted_by(*action), scoped);
+        assert_eq!(action.parse("enter").is_some(), scoped);
+        assert!(!scoped || action.scope() != Scope::Prompt);
     }
     for raw in [
         r#"{"prompt.steer.busy":"enter"}"#,
@@ -144,6 +143,64 @@ fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
         r#"{"prompt.steer.busy":"enter","session.new":"return"}"#,
     ] {
         assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn find_match_keys_are_reserved_to_search_and_preserve_other_owners_and_profiles() {
+    use crossterm::event::{KeyCode, KeyModifiers as Mods};
+    let plain = KeyEvent::from(KeyCode::Enter);
+    let f3 = KeyEvent::from(KeyCode::F(3));
+    let back = KeyEvent::new(KeyCode::F(3), Mods::SHIFT);
+    let ordinary = Keymap::default();
+    assert_eq!(ordinary.find_step(f3), Some(1));
+    assert_eq!(ordinary.find_step(back), Some(-1));
+    assert_eq!(ordinary.find_step(plain), None);
+    assert!(!ordinary.find_enter_cycles());
+    let map:Keymap=serde_json::from_str(r#"{"keybinds":{"session.find.next":["return",{"name":"G","ctrl":true}],"session.find.previous":"f3","settings.open":"f3","prompt.steer.busy":"enter","queued_prompt.undo":"f3"}}"#).unwrap();
+    assert_eq!(map.find_step(plain), Some(1));
+    assert!(map.find_enter_cycles() && map.busy_enter_steers());
+    assert_eq!(map.find_step(f3), Some(-1));
+    assert_eq!(map.find_step(back), None);
+    assert_eq!(map.queued_action(f3), Some(Action::QueueUndo));
+    assert_eq!(
+        map.bound(Stroke::pressed(f3, false)),
+        Some(Action::Settings)
+    );
+    assert_eq!(map.bound(Stroke::pressed(plain, false)), None);
+    let reset = map.revised(Action::FindNext, None).unwrap();
+    assert_eq!(reset.find_step(plain), None);
+    assert!(reset.busy_enter_steers());
+    assert_eq!(reset.find_step(f3), Some(-1));
+    assert!(reset.active(Action::FindNext).is_empty());
+    let disabled = reset.revised(Action::FindPrevious, Some(&[])).unwrap();
+    assert_eq!(disabled.find_step(f3), Some(1));
+    assert_eq!(disabled.find_step(back), None);
+    assert_eq!(
+        disabled.find_step(KeyEvent::new(KeyCode::Enter, Mods::SHIFT)),
+        Some(-1)
+    );
+    for invalid in [
+        r#"{"session.find.previous":"enter"}"#,
+        r#"{"session.find.next":"enter,return"}"#,
+        r#"{"session.find.next":"enter","session.find.next":"none"}"#,
+        r#"{"session.find.next":"<leader>return"}"#,
+        r#"{"session.find.next":"shift+enter"}"#,
+        r#"{"session.find.next":"f4","session.find.previous":"f4"}"#,
+        r#"{"session.find.next":"tab"}"#,
+        r#"{"session.find.next":"ctrl+s"}"#,
+        r#"{"session.find.next":"f8"}"#,
+        r#"{"session.find.next":"ctrl+q"}"#,
+        r#"{"session.find.next":"home"}"#,
+        r#"{"session.find.previous":"ctrl+alt+g"}"#,
+        r#"{"session.find.next":"f11"}"#,
+        r#"{"session.find.next":"g"}"#,
+        r#"{"session.find.next":"enter","prompt.queue":"enter"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(invalid).is_err(),
+            "{invalid}"
+        );
     }
 }
 

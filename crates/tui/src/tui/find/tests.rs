@@ -293,6 +293,260 @@ fn repeated_hits_cycle_in_the_same_reply_and_cancel_restores_the_old_anchor() {
 }
 
 #[test]
+fn find_match_keys_cycle_only_session_text_and_tab_commits_one_fresh_hit() {
+    use crossterm::event::KeyEventKind;
+    let none = KeyModifiers::NONE;
+    for mini in [false, true] {
+        let mut state = state();
+        state.mini_replay = mini.then_some(20);
+        state.keymap = serde_json::from_str(r#"{"session.find.next":"enter,f6","session.find.previous":"ctrl+g","prompt.steer.busy":"enter"}"#).unwrap();
+        state.composer.set_text("private draft");
+        state.transcript.push(TranscriptEntry::Assistant {
+            message_id: Uuid::new_v4(),
+            text: "**Needle** and needle\n\n~~~ts\nconst NEEDLE = 1\n~~~".to_owned(),
+        });
+        state.open_navigation(false, "needle");
+        press(&mut state, KeyCode::Tab, none);
+        assert!(active(&state) && state.find_focus.is_none());
+        let first = screen(&draw(&mut state, 132, 22));
+        for expected in [
+            "1/3",
+            "Enter  next",
+            "Tab  jump",
+            "F6  next",
+            "Ctrl+G  previous",
+            "Shift+Enter  previous",
+        ] {
+            assert!(first.contains(expected), "{expected} {first}");
+        }
+        assert!(!first.contains("F3") && !first.contains("Enter  jump"));
+        for (code, modifiers) in [
+            (KeyCode::F(3), none),
+            (KeyCode::F(3), KeyModifiers::SHIFT),
+            (KeyCode::Tab, KeyModifiers::SHIFT),
+            (KeyCode::Enter, KeyModifiers::SUPER),
+        ] {
+            press(&mut state, code, modifiers);
+            assert!(screen(&draw(&mut state, 100, 22)).contains("1/3"));
+        }
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            for code in [KeyCode::Tab, KeyCode::Enter] {
+                let key = KeyEvent::new_with_kind(code, none, kind);
+                assert!(state.handle_key(key, Instant::now()).is_empty());
+                assert!(screen(&draw(&mut state, 100, 22)).contains("1/3"));
+            }
+        }
+        for (key, mods, target) in [
+            (KeyCode::Enter, none, "2/3"),
+            (KeyCode::F(6), none, "3/3"),
+            (KeyCode::Enter, none, "1/3"),
+            (KeyCode::Char('g'), KeyModifiers::CONTROL, "3/3"),
+            (KeyCode::Enter, KeyModifiers::SHIFT, "2/3"),
+        ] {
+            press(&mut state, key, mods);
+            // The next occurrence has not yet been painted.
+            press(&mut state, KeyCode::Tab, none);
+            assert!(active(&state) && state.find_focus.is_none());
+            let shown = screen(&draw(&mut state, 108, 22));
+            assert!(shown.contains(target), "{target} {shown}");
+        }
+        state.directory_blurred = true;
+        press(&mut state, KeyCode::Enter, none);
+        press(&mut state, KeyCode::Tab, none);
+        state.directory_blurred = false;
+        assert!(screen(&draw(&mut state, 108, 22)).contains("2/3"));
+        state.check_navigation_screen(ratatui::layout::Size::new(64, 17));
+        press(&mut state, KeyCode::Tab, none);
+        assert!(active(&state) && state.find_focus.is_none());
+        let _ = draw(&mut state, 64, 17);
+        let TranscriptEntry::Assistant { text, .. } = &mut state.transcript[0] else {
+            unreachable!()
+        };
+        text.push_str("\nNEEDLE");
+        press(&mut state, KeyCode::Tab, none);
+        assert!(active(&state) && state.find_focus.is_none());
+        assert!(screen(&draw(&mut state, 73, 18)).contains("2/4"));
+        press(&mut state, KeyCode::Tab, none);
+        assert!(state.overlay.is_none() && state.find_focus.is_some());
+        assert_eq!(marked(&draw(&mut state, 74, 18), 0), "needle");
+        assert_eq!(state.composer.text(), "private draft");
+    }
+}
+
+#[test]
+fn find_match_keys_hide_disabled_or_clipped_shortcuts_and_preserve_escape_and_editing() {
+    let mut state = state();
+    state.keymap =
+        serde_json::from_str(r#"{"session.find.next":"none","session.find.previous":"shift+f6"}"#)
+            .unwrap();
+    state.composer.set_text("never submitted");
+    state.transcript.push(TranscriptEntry::User {
+        text: "yes and yes".into(),
+    });
+    state.open_navigation(false, "ye");
+    press(&mut state, KeyCode::Char('s'), KeyModifiers::NONE);
+    for width in 24..128 {
+        let view = screen(&draw(&mut state, width, 18));
+        assert!(
+            view.contains("1/2") && view.contains("Enter  jump"),
+            "{width} {view}"
+        );
+        assert!(!view.contains("F3") && !view.contains("Tab  jump"));
+        let mut footer = view
+            .lines()
+            .find(|line| line.contains("Enter  jump"))
+            .unwrap();
+        while let Some((_, tail)) = footer.split_once("Shift") {
+            assert!(
+                tail.starts_with("+F6  previous") || tail.starts_with("+Enter  previous"),
+                "{width} {footer}"
+            );
+            footer = tail;
+        }
+    }
+    for key in [KeyCode::F(3), KeyCode::Tab] {
+        press(&mut state, key, KeyModifiers::NONE);
+        assert!(screen(&draw(&mut state, 110, 18)).contains("1/2"));
+    }
+    press(&mut state, KeyCode::F(6), KeyModifiers::SHIFT);
+    assert!(screen(&draw(&mut state, 110, 18)).contains("2/2"));
+    press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(state.overlay.is_none() && state.find_focus.is_none());
+    assert_eq!(state.composer.text(), "never submitted");
+}
+
+#[test]
+fn navigation_overflow_cannot_match_a_clipped_query_or_a_filtered_control() {
+    for mini in [false, true] {
+        for timeline in [false, true] {
+            let mut state = state();
+            state.mini_replay = mini.then_some(8);
+            state.view.fold_prompts = false;
+            let prefix = "🦊".repeat(256);
+            state.transcript.push(TranscriptEntry::User {
+                text: format!("entry {prefix}X"),
+            });
+            state.composer.set_text("unchanged draft");
+            state.open_navigation(timeline, &prefix);
+            assert_eq!(entries(&state), [0]);
+            for query in [
+                format!("{prefix}Y"),
+                "ent\u{202e}ry".into(),
+                "en\ntry".into(),
+                "en\u{1b}try".into(),
+            ] {
+                state.open_navigation(timeline, &query);
+                assert!(entries(&state).is_empty());
+                let body = screen(&draw(&mut state, 52, 14));
+                assert!(
+                    body.contains("Filter rejected") && body.contains("Ctrl+U"),
+                    "{body}"
+                );
+                assert!(!body.contains("Tab Preview") && !body.contains("1 result"));
+                assert!(entries(&state).is_empty());
+                assert!(Preview::new(&state, 50).is_none());
+                for code in [
+                    KeyCode::Home,
+                    KeyCode::PageDown,
+                    KeyCode::Down,
+                    KeyCode::Tab,
+                    KeyCode::Enter,
+                ] {
+                    press(&mut state, code, KeyModifiers::NONE);
+                }
+                assert!(state.pending_jump.is_none() && state.find_focus.is_none());
+                assert!(entries(&state).is_empty());
+                press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+                assert!(state.overlay.is_none() && state.composer.text() == "unchanged draft");
+            }
+        }
+    }
+}
+
+#[test]
+fn navigation_overflow_checks_the_whole_command_and_clear_cannot_transfer_ownership() {
+    for name in ["find", "timeline"] {
+        let mut state = state();
+        state.transcript.push(TranscriptEntry::User {
+            text: "entry".into(),
+        });
+        for invalid in [
+            "\nentry".to_owned(),
+            " entry\r".into(),
+            format!(" entry{}", " ".repeat(252)),
+        ] {
+            state.composer.set_text(&format!("/{name}{invalid}"));
+            assert_eq!(state.typed_navigation(), Some(Vec::new()));
+            assert!(state.composer.is_empty());
+            assert!(entries(&state).is_empty());
+            let page = screen(&draw(&mut state, 24, 10));
+            assert!(
+                page.contains("Ctrl+U") && page.contains("Filter rejected"),
+                "{page}"
+            );
+            state.transcript_epoch = state.transcript_epoch.wrapping_add(1);
+            press(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            assert!(state.overlay.is_none() && state.pending_jump.is_none());
+        }
+        state.composer.set_text(&format!("/{name}  entry "));
+        assert_eq!(state.typed_navigation(), Some(Vec::new()));
+        assert_eq!(entries(&state), [0]);
+    }
+}
+
+#[test]
+fn navigation_overflow_requires_deliberate_clear_and_repaint_before_enter() {
+    use crossterm::event::KeyEventKind;
+    for timeline in [false, true] {
+        let mut state = state();
+        let full = format!("{}e\u{301}", "東".repeat(254));
+        state
+            .transcript
+            .push(TranscriptEntry::User { text: full.clone() });
+        for overflow in [
+            "z".repeat(crate::tui::paste::MAX_PASTE_BYTES + 1),
+            String::from("z"),
+            "z\u{2066}".into(),
+        ] {
+            let too_large = overflow.len() > crate::tui::paste::MAX_PASTE_BYTES;
+            state.open_navigation(timeline, "");
+            state.handle_paste(if too_large { "東" } else { &full });
+            draw(&mut state, 80, 15);
+            assert_eq!(entries(&state), [0]);
+            if overflow == "z" {
+                press(&mut state, KeyCode::Char('z'), KeyModifiers::NONE);
+            } else {
+                state.handle_paste(&overflow);
+            }
+            press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(
+                state.pending_jump.is_none(),
+                "jumped to {:?} after {} input bytes",
+                state.pending_jump,
+                overflow.len()
+            );
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let key = KeyEvent::new_with_kind(KeyCode::Char('u'), KeyModifiers::CONTROL, kind);
+                assert!(state.handle_key(key, Instant::now()).is_empty());
+            }
+            press(&mut state, KeyCode::Backspace, KeyModifiers::NONE);
+            state.handle_paste("東");
+            let text = screen(&draw(&mut state, 40, 12));
+            assert!(text.contains("Filter rejected"), "{text}");
+            assert!(entries(&state).is_empty());
+            press(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(state.pending_jump.is_none());
+            state.handle_paste(&full);
+            draw(&mut state, 74, 19);
+            assert_eq!(entries(&state), [0]);
+        }
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(state.pending_jump, Some(0));
+    }
+}
+
+#[test]
 fn enter_keeps_exact_utf8_hit_across_reflow_and_manual_scrolling_releases_it() {
     for mini in [false, true] {
         let mut state = state();

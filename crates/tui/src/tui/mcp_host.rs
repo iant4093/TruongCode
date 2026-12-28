@@ -45,17 +45,15 @@ impl Host {
         if menu.rows == next.rows && menu.route == next.route {
             return changed;
         }
-        if let Some(row) = menu.selection() {
+        if menu.filter_rejected {
+            next.reject_filter();
+        } else if let Some(row) = menu.selection() {
             if let Some(index) = next
                 .matches
                 .iter()
                 .position(|&i| next.rows[i].name == row.name)
             {
                 next.selected = index;
-                if !menu.status_only() && next.selection() == Some(row) {
-                    next.ticket = menu.ticket;
-                    next.visible = menu.visible;
-                }
             }
         }
         self.state.overlay = Overlay::Mcp(Box::new(next));
@@ -297,7 +295,19 @@ impl Host {
         let Overlay::Mcp(menu) = &self.state.overlay else {
             return;
         };
-        if menu.status_only() || menu.ticket != Some(ticket) || !menu.visible || menu.working {
+        if menu.ticket != Some(ticket) || menu.working {
+            return;
+        }
+        let authorized = menu.reviewed(ticket, true)
+            && !self.state.directory_blurred
+            && menu.same_status_owner(&self.state);
+        // Consume the frame on the first attempt, even if the identity is
+        // stale. A later return to the same row cannot renew this request.
+        let Overlay::Mcp(menu) = &mut self.state.overlay else {
+            return;
+        };
+        menu.disarm_help();
+        if !authorized {
             return;
         }
         let Some(row) = menu.selection().filter(|row| !row.ambiguous).cloned() else {
@@ -309,7 +319,8 @@ impl Host {
             self.state.push_notice(NoticeKind::Warning, reason);
             return;
         }
-        let matches = self.mcp_picker(session, "").rows.contains(&row);
+        let fresh = self.mcp_picker(session, "");
+        let matches = matches!(&old, Overlay::Mcp(menu) if fresh.route == menu.route && fresh.rows == menu.rows);
         let Some(mut config) = self
             .runtime
             .loaded
@@ -328,7 +339,6 @@ impl Host {
         self.state.overlay = old;
         if let Overlay::Mcp(menu) = &mut self.state.overlay {
             menu.working = true;
-            menu.visible = false;
         }
         let mcp = self.runtime.mcp.clone();
         let sender = self.bg_tx.clone();

@@ -90,16 +90,20 @@ impl RunStage {
                 Self::Streaming => return Ok(()),
             },
         };
-        write_line(
-            out,
-            &json!({
-                "type": "error",
-                "timestamp": now_millis(),
-                "sessionID": "",
-                "error": {"type": "unknown", "message": message}
-            }),
-        )
+        startup_failure(out, message)
     }
+}
+
+pub(super) fn startup_failure(out: &mut impl Write, message: &'static str) -> io::Result<()> {
+    write_line(
+        out,
+        &json!({
+            "type": "error",
+            "timestamp": now_millis(),
+            "sessionID": "",
+            "error": {"type": "unknown", "message": message}
+        }),
+    )
 }
 
 impl Stream {

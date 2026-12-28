@@ -409,19 +409,27 @@ pub fn resolve_model<'a>(
     if models.next().is_some() {
         return Err(ConfigError::AmbiguousModel);
     }
+    let provider = resolve_provider(catalog, &model.provider)?;
+    Ok(ResolvedModel { model, provider })
+}
+
+pub(super) fn resolve_provider<'a>(
+    catalog: &'a ModelCatalog,
+    id: &str,
+) -> Result<&'a ProviderSpec, ConfigError> {
     let mut providers = catalog
         .providers
         .iter()
-        .filter(|provider| provider.id == model.provider);
+        .filter(|provider| provider.id == id);
     let provider = providers
         .next()
         .ok_or_else(|| ConfigError::UnknownProvider {
-            provider: model.provider.clone(),
+            provider: id.to_owned(),
         })?;
     if providers.next().is_some() {
         return Err(ConfigError::AmbiguousProvider);
     }
-    Ok(ResolvedModel { model, provider })
+    Ok(provider)
 }
 
 #[cfg(test)]

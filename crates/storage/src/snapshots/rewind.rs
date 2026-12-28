@@ -60,9 +60,27 @@ pub enum RewindAction {
 pub struct RewindPreview {
     review: RewindReview,
     files: Vec<ReviewedFile>,
+    keep_files: bool,
 }
 
 impl RewindPreview {
+    /// A reversible turn undo that leaves the workspace alone. This choice
+    /// never resolves recorded paths or reads file contents, even for redo.
+    /// It cannot be used for a permanent rewind. The normal session, checkout,
+    /// database, policy and bounded recovery checks still apply at commit.
+    pub fn messages_only(review: RewindReview) -> Self {
+        Self {
+            review,
+            files: Vec::new(),
+            keep_files: true,
+        }
+    }
+
+    /// Explicit scope, distinct from a file review with no affected paths.
+    pub fn keeps_files(&self) -> bool {
+        self.keep_files
+    }
+
     /// Exact transcript review used for the displayed scope.
     pub fn review(&self) -> &RewindReview {
         &self.review
@@ -151,7 +169,11 @@ impl GitSnapshotManager {
                     ReviewedFile::read(&inner.canonical_workspace_root, target, &mut remaining)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(RewindPreview { review, files })
+            Ok(RewindPreview {
+                review,
+                files,
+                keep_files: false,
+            })
         })
         .await
     }
@@ -166,6 +188,9 @@ impl GitSnapshotManager {
         preview: Arc<RewindPreview>,
         still_allowed: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<RewindOutcome, SnapshotError> {
+        if preview.keeps_files() {
+            return Err(storage("message-only undo requires a redo point"));
+        }
         let repo = repo.clone();
         let inner = self.inner.clone();
         run_blocking(move || {
@@ -253,11 +278,11 @@ impl Inner {
         Ok(())
     }
 
-    fn checked_targets(
+    fn checked_owner(
         &self,
         repo: &SqliteRepository,
         review: &RewindReview,
-    ) -> Result<Vec<RestoreTarget>, SnapshotError> {
+    ) -> Result<PathBuf, SnapshotError> {
         let root = &self.canonical_workspace_root;
         if (review.source.workspace_path != normalize_path(root)
             && review.source.workspace_path != normalize_path(&self.git_work_tree))
@@ -279,7 +304,15 @@ impl Inner {
         {
             return Err(storage("rewind database changed"));
         }
+        Ok(db_path)
+    }
 
+    fn checked_targets(
+        &self,
+        repo: &SqliteRepository,
+        review: &RewindReview,
+    ) -> Result<Vec<RestoreTarget>, SnapshotError> {
+        let db_path = self.checked_owner(repo, review)?;
         if review.records.is_empty() {
             return Ok(Vec::new());
         }

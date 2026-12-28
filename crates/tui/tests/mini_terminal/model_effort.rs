@@ -54,8 +54,15 @@ fn model_picker_keeps_conflicting_choices_out_of_both_layouts_after_switching() 
                 term.send(b"\r");
                 screen.wait(&mut term, &["Model switched to granite"]);
             } else {
+                // The transcript can still be visible behind the picker.
+                // Wait for dismissal before sending Ctrl+C, or the terminal
+                // can combine it with Escape into one modified key.
                 term.send(b"\x1b");
-                screen.wait(&mut term, &["RECENT_REPLY"]);
+                screen.check(
+                    &mut term,
+                    &["RECENT_REPLY"],
+                    &["switch model · current", "hidden▌", "No matching models"],
+                );
             }
         }
         term.shutdown();

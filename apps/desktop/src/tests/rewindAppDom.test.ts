@@ -809,3 +809,261 @@ it.each([
   expect(redo).not.toHaveBeenCalled();
   expect(get(modal)).toBeNull();
 });
+
+const keepItem = '[data-menu-item="undo-message-keep-files"]';
+const keepSwitch = '.rewind-dialog [title="Review removing messages without changing your files"]';
+const keepReview = (n = 5): SessionRewindPreview => ({ ...review(n), files: [], keeps_files: true });
+const keepResponse = () => ({ snapshot: snapshot(), redo: { ...inverse(6), files: [], keeps_files: true } });
+const showPromptMenu = () => act(async () => {
+  get('.turn-bubble-text')!.dispatchEvent(new MouseEvent('contextmenu',
+    { bubbles: true, cancelable: true, clientX: 14, clientY: 14 }));
+});
+
+function messageOnly() {
+  const digest = vi.fn(async (_name: string, _bytes: Uint8Array) => new Uint8Array(32).fill(0x3e).buffer);
+  // Only delay or count this request. The closed-tab store can independently
+  // derive its workspace key on mount.
+  const native = crypto;
+  vi.stubGlobal('crypto', { getRandomValues: native.getRandomValues.bind(native), subtle: {
+    digest: (name: string, bytes: Uint8Array<ArrayBuffer>) =>
+      new TextDecoder().decode(bytes) === 'What should I change?'
+        ? digest(name, bytes) : native.subtle.digest(name, bytes),
+  } });
+  const frames = new Map<number, FrameRequestCallback>();
+  let serial = 0;
+  vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => {
+    frames.set(++serial, fn);
+    return serial;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+  const frame = () => act(async () => {
+    for (const [id, fn] of [...frames]) if (frames.delete(id)) fn(performance.now());
+  });
+  checkUndo.mockResolvedValue(keepReview());
+  undo.mockResolvedValue(keepResponse());
+  return { frame, digest };
+}
+
+it('directly reviews just the saved messages and waits for a fresh paint on both Undo and Redo', async () => {
+  const { frame, digest } = messageOnly();
+  await mount();
+  await showPromptMenu();
+  expect(get(keepItem)?.textContent).toContain('Undo, keep files…');
+  expect(digest).not.toHaveBeenCalled();
+  await click(keepItem);
+  expect(digest).toHaveBeenCalledExactlyOnceWith('SHA-256', new TextEncoder().encode('What should I change?'));
+  expect(checkUndo).toHaveBeenCalledExactlyOnceWith({
+    sessionId: SESSION_ID, messageId, keepFiles: {
+      sessionCreatedAt: board.session!.created_at, messageCreatedAt: board.messages[0].created_at,
+      expectedWorkspace: board.workspace_path, sha256: '3e'.repeat(32),
+    },
+  });
+  expect(get(modal)?.textContent).toContain('Undo messages and keep files?');
+  expect(get(modal)?.textContent).toContain('Removes 2 saved messages. No files will change.');
+  expect(get(modal)?.textContent).not.toContain('What should I change?');
+  expect(document.activeElement?.textContent).toBe('Cancel');
+  expect(composer().value).toBe('');
+  await click(confirm);
+  await frame();
+  await click(confirm);
+  expect(undo).not.toHaveBeenCalled();
+  await frame();
+  await key('Tab');
+  expect(document.activeElement).toBe(get(confirm));
+  let finish!: () => void;
+  undo.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(keepResponse()); }));
+  const button = get(confirm)!;
+  await act(async () => { button.click(); button.click(); });
+  expect(undo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, messageId, keepFiles: { ticket: keepReview().ticket } });
+  expect(composer().value).toBe('');
+  await act(async () => finish());
+  expect(get(bar)?.textContent).toContain('Files kept.');
+  expect(composer().value).toBe('What should I change?');
+  expect(get(reuse)).toBeNull();
+  expect(JSON.stringify(localStorage)).not.toContain(composer().value);
+  await draft('My edited request');
+  await click(redoAction);
+  expect(get(modal)?.textContent).toContain('Redo messages and keep files?');
+  await frame();
+  await click(confirm);
+  expect(redo).not.toHaveBeenCalled();
+  await frame();
+  await click(confirm);
+  expect(redo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, keepFiles: { ticket: inverse(6).ticket } });
+  expect(get(bar)).toBeNull();
+  expect(composer().value).toBe('My edited request');
+  expect(get('.turn-bubble-text')?.textContent).toBe('What should I change?');
+  expect(prepare).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+  expect(changeFileSnapshot).not.toHaveBeenCalled();
+});
+
+it('uses a disjoint ticket when switching from file-aware review, with no immediate confirmation', async () => {
+  const { frame } = messageOnly();
+  checkUndo.mockResolvedValueOnce(review());
+  await mount();
+  await open('undo');
+  const previous = get(confirm)!;
+  await click(keepSwitch);
+  expect(discarded()).toEqual([{ ticket: review().ticket }]);
+  expect(checkUndo).toHaveBeenCalledTimes(2);
+  expect(get('.rewind-files')).toBeNull();
+  expect(previous.isConnected).toBe(false);
+  await frame();
+  await frame();
+  await act(async () => previous.click());
+  expect(undo).not.toHaveBeenCalled();
+  expect(document.activeElement?.textContent).toBe('Cancel');
+  await key('Escape');
+  expect(discarded()).toEqual([{ ticket: review().ticket }, { ticket: keepReview().ticket }]);
+  expect(undo).not.toHaveBeenCalled();
+  expect(composer().value).toBe('');
+});
+
+it('can explicitly keep files after a refusal and consumes only the exact typed command on success', async () => {
+  const { frame } = messageOnly();
+  checkUndo.mockRejectedValueOnce('This selection is too large for Undo. Choose fewer turns and try again.');
+  await mount();
+  await draft('/undo turn');
+  await key('Enter', composer());
+  expect(get(modal)?.textContent).toContain('too large for Undo');
+  await click(keepSwitch);
+  expect(composer().value).toBe('/undo turn');
+  await frame();
+  await frame();
+  await click(confirm);
+  expect(undo).toHaveBeenCalledOnce();
+  expect(composer().value).toBe('What should I change?');
+  expect(JSON.stringify(localStorage)).not.toMatch(/What should I change|\/undo turn/);
+});
+
+it('offers Keep files in the command palette only for an eligible, empty and current draft', async () => {
+  const { frame } = messageOnly();
+  await mount();
+  await palette('Undo last turn, keep files…');
+  expect(checkUndo).toHaveBeenCalledOnce();
+  expect(checkUndo.mock.calls[0][0]).toHaveProperty('keepFiles');
+  expect(checkUndo.mock.calls[0][0]).not.toHaveProperty('expectedWorkspace');
+  await frame();
+  await frame();
+  saveDrafts({ [draftStorageKey(SESSION_ID)]: 'New in another client' });
+  await click(confirm);
+  expect(undo).not.toHaveBeenCalled();
+  expect(get(modal)?.textContent).toContain(REWIND_CHANGED);
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe('New in another client');
+  expect(discarded()).toEqual([{ ticket: keepReview().ticket }]);
+  await key('Escape');
+  await draft('Current draft');
+  await showPromptMenu();
+  expect(get(keepItem)).toBeNull();
+  await click('[data-menu-item="undo-message"]');
+  expect(get(keepSwitch)).toBeNull();
+});
+
+it('keeps an intervening persisted draft and provides an explicit recovery after a successful native Undo', async () => {
+  const { frame } = messageOnly();
+  let finish!: () => void;
+  undo.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(keepResponse()); }));
+  await mount();
+  await showPromptMenu();
+  await click(keepItem);
+  await frame();
+  await frame();
+  await click(confirm);
+  expect(undo).toHaveBeenCalledOnce();
+  saveDrafts({ [draftStorageKey(SESSION_ID)]: 'Keep my new text' });
+  await act(async () => finish());
+  expect(get(reuse)).not.toBeNull();
+  await click(reuse);
+  expect(composer().value).toBe('');
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe('Keep my new text');
+});
+
+it.each(['menu', 'digest', 'preview'])('ignores stale owners across the %s boundary', async stage => {
+  const { digest } = messageOnly();
+  let finish!: () => void;
+  if (stage === 'digest') digest.mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve(new Uint8Array(32).buffer);
+  }));
+  if (stage === 'preview') checkUndo.mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve(keepReview());
+  }));
+  await mount();
+  await showPromptMenu();
+  const item = get(keepItem)!;
+  if (stage !== 'menu') await click(keepItem);
+  await external();
+  if (stage === 'menu') await act(async () => item.click());
+  else await act(async () => finish());
+  expect(get(modal)).toBeNull();
+  expect(checkUndo).toHaveBeenCalledTimes(stage === 'preview' ? 1 : 0);
+  expect(discarded()).toEqual(stage === 'preview' ? [{ ticket: keepReview().ticket }] : []);
+  expect(undo).not.toHaveBeenCalled();
+});
+
+it.each([review(), { ...review(), files: [] }, { ...review(), keeps_files: true }])(
+  'refuses a missing or conflicting history-only proof %#', async result => {
+    messageOnly();
+    checkUndo.mockResolvedValueOnce(result);
+    await mount();
+    await showPromptMenu();
+    await click(keepItem);
+    expect(get(modal)?.textContent).toContain(REWIND_CHANGED);
+    expect(get(modal)?.textContent).not.toContain('src/old.ts');
+    expect(discarded()).toEqual([{ ticket: review().ticket }]);
+    await click(confirm);
+    expect(undo).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+it.each(['queue', 'admission'])('a palette row cannot begin Keep files after a newer %s', async change => {
+  const { digest } = messageOnly();
+  await mount();
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+    }));
+  });
+  const entry = get('.palette-command-row[aria-label="Undo last turn, keep files…"]')!;
+  expect(entry.hasAttribute('aria-disabled')).toBe(false);
+  if (change === 'queue') saveQueueStore(queue());
+  else await external();
+  await act(async () => entry.click());
+  expect(digest).not.toHaveBeenCalled();
+  expect(get(modal)).toBeNull();
+  expect(checkUndo).not.toHaveBeenCalled();
+  expect(loadQueueStore()).toEqual(change === 'queue' ? queue() : {});
+});
+
+it('rechecks other clients’ queued prompts before applying a Keep files receipt', async () => {
+  const { frame } = messageOnly();
+  await mount();
+  await showPromptMenu();
+  await click(keepItem);
+  await frame();
+  await frame();
+  saveQueueStore(queue());
+  await click(confirm);
+  expect(get(modal)?.textContent).toContain(REWIND_QUEUE);
+  expect(discarded()).toEqual([{ ticket: keepReview().ticket }]);
+  expect(undo).not.toHaveBeenCalled();
+  expect(composer().value).toBe('');
+  expect(loadQueueStore()).toEqual(queue());
+});
+
+it('preserves a pending Redo even with a different saved request and empty draft', async () => {
+  const earlier = userMessage('earlier', 'An earlier request');
+  board = { ...board, messages: [earlier, ...board.messages] };
+  undo.mockResolvedValueOnce({ snapshot: snapshot({ messages: [earlier] }), redo: inverse() });
+  await mount();
+  await palette('Undo last turn…');
+  await click(confirm);
+  expect(get(bar)).not.toBeNull();
+  expect(get('.turn-bubble-text')?.textContent).toBe('An earlier request');
+  await showPromptMenu();
+  expect(get(keepItem)).toBeNull();
+  await click('[data-menu-item="undo-message"]');
+  expect(get(keepSwitch)).toBeNull();
+  await key('Escape');
+  expect(redoRelease).not.toHaveBeenCalled();
+});

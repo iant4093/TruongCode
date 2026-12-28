@@ -155,6 +155,7 @@ impl Source {
     fn visible(state: &AppState) -> Option<(usize, &str)> {
         let Overlay::Navigation {
             prompts_only: true,
+            filter_rejected: false,
             timeline: Some(menu),
             matches,
             selected,
@@ -365,6 +366,7 @@ impl AppState {
     pub(in crate::tui) fn select_timeline_prompt(&mut self, source: &Source) -> bool {
         let Overlay::Navigation {
             prompts_only: true,
+            filter_rejected: false,
             matches,
             selected,
             ..

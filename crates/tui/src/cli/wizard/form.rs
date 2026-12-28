@@ -250,5 +250,8 @@ pub(super) fn review(path: &[&Command], fields: &[Field<'_>]) -> Result<Cli, Str
     if parsed.wizard {
         return Err("Nested wizards are unavailable.".into());
     }
+    if let Some(super::super::Command::Stats(stats)) = &parsed.command {
+        stats.validate_scope()?;
+    }
     Ok(parsed)
 }

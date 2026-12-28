@@ -1067,12 +1067,27 @@ pub enum CliError {
     Message(String),
 }
 
+const FORK_SOURCE_REQUIRED: &str = "--fork requires --continue or --session";
+
+impl Cli {
+    fn missing_fork_source(&self) -> bool {
+        matches!(&self.command, Some(Command::Run(args))
+            if args.format == Some(RunFormat::OpenCode)
+                && args.fork && args.session.is_none() && !args.continue_session)
+    }
+}
+
 /// Run the parsed CLI, printing errors to stderr, and return the process exit code.
 pub async fn run(cli: Cli) -> i32 {
     // The command builder consumes this bit before dispatch. An embedder
     // passing an unreviewed parse must never execute a partial invocation.
     if cli.wizard {
         eprintln!("Use the interactive command wizard before running this command.");
+        return EXIT_ERROR;
+    }
+    if cli.missing_fork_source() {
+        // A closed consumer must not turn this startup error into a success.
+        let _ = print_listing(|out| opencode_json::startup_failure(out, FORK_SOURCE_REQUIRED));
         return EXIT_ERROR;
     }
     if let Some(path) = cli.check_ui {
@@ -1097,6 +1112,12 @@ pub async fn run(cli: Cli) -> i32 {
     if matches!(&command, Command::Session(args) if args.incompatible_search_format()) {
         eprintln!("error: --format opencode cannot be used with --search. Use --format json for search results.");
         return EXIT_ERROR;
+    }
+    if let Command::Stats(args) = &command {
+        if let Err(message) = args.validate_scope() {
+            eprintln!("{message}");
+            return EXIT_ERROR;
+        }
     }
     let login = match &command {
         Command::Login(args)
@@ -1627,9 +1648,7 @@ fn resolve_continued_session(
         };
     }
     if fork {
-        return Err(CliError::Message(
-            "--fork requires --continue or --session".into(),
-        ));
+        return Err(CliError::Message(FORK_SOURCE_REQUIRED.into()));
     }
     Ok(None)
 }

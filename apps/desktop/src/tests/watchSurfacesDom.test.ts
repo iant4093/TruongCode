@@ -260,6 +260,105 @@ describe('FilesPanel workspace filter', () => {
   });
   afterEach(() => { hideContextMenu(); });
 
+  it('reveals an offscreen source once at fractional zoom without taking focus or moving another scroller', async () => {
+    render();
+    await settle();
+    const view = q('[data-files-tree]');
+    Object.defineProperty(view, 'clientHeight', { value: 200 });
+    Object.defineProperty(view, 'currentCSSZoom', { value: 1.25 });
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === view) return new DOMRect(40, 90, 250, 250);
+      return new DOMRect(40, 90 + (600 - view.scrollTop) * 1.25, 250, 25);
+    });
+    const editor = document.createElement('textarea');
+    document.body.append(editor);
+    editor.focus();
+    view.scrollLeft = 21;
+    render(0, '/work/demo', true, 'lib/nested/path.ts');
+    await settle();
+    const row = q('[data-tree-path="lib/nested/path.ts"]');
+    expect(row.getAttribute('aria-selected')).toBe('true');
+    expect(view.scrollTop).toBe(500);
+    expect(view.scrollLeft).toBe(21);
+    expect(row.tabIndex).toBe(0);
+    expect(document.activeElement).toBe(editor);
+    expect(Element.prototype.scrollIntoView).not.toHaveBeenCalled();
+    view.scrollTop = 12;
+    render(1, '/work/demo', true, 'lib/nested/path.ts');
+    await settle();
+    expect(view.scrollTop).toBe(12);
+    view.scrollTop = 455;
+    render(1, '/work/demo', true, 'src/active.ts');
+    await settle();
+    expect(view.scrollTop).toBe(455);
+    expect(document.activeElement).toBe(editor);
+    expect(opened).not.toHaveBeenCalled();
+    expect(listWorkspaceTree).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['watch', 'filter', 'close', 'absent', 'duplicate', 'hidden', 'choice'])(
+    'retires a pending source reveal after %s and never replays it on refresh', async reason => {
+      const pending = deferred<WorkspaceTreeListing>();
+      const path = 'lib/nested/path.ts';
+      vi.mocked(listWorkspaceTree).mockReturnValueOnce(pending.promise);
+      render(0, '/work/demo', true, path);
+      const hidden = vi.spyOn(document, 'hidden', 'get');
+      if (reason === 'watch') render(1, '/work/demo', true, path);
+      if (reason === 'filter') inputValue(input(), 'src');
+      if (reason === 'close') render(0, '/work/demo', false, path);
+      if (reason === 'hidden') hidden.mockReturnValue(true);
+      if (reason === 'choice') press(input(), 'ArrowDown');
+      const files = reason === 'absent' ? ['src/active.ts', 'lib/sibling.ts'] :
+        reason === 'duplicate' ? [path, path] : ['src/active.ts', path];
+      pending.resolve(listing(files));
+      await settle();
+      if (reason === 'filter') {
+        expect(input().value).toBe('src');
+        inputValue(input(), '');
+      }
+      if (reason === 'hidden') hidden.mockRestore();
+      render(2, '/work/demo', true, path);
+      await settle();
+      expect(q('[data-tree-path="lib"]').getAttribute('aria-expanded')).toBe('false');
+      expect(maybe('[data-tree-path="lib/nested/path.ts"]')).toBeNull();
+    },
+  );
+
+  it('waits for the current listing and follows only the new source', async () => {
+    const pending = deferred<WorkspaceTreeListing>();
+    vi.mocked(listWorkspaceTree).mockReturnValueOnce(pending.promise);
+    render(0, '/work/demo', true, 'src/active.ts');
+    render(0, '/work/demo', true, 'lib/nested/path.ts');
+    pending.resolve(listing(['src/active.ts', 'lib/nested/path.ts']));
+    await settle();
+    expect(q('[data-tree-path="src"]').getAttribute('aria-expanded')).toBe('false');
+    expect(q('[data-tree-path="lib/nested/path.ts"]').tabIndex).toBe(0);
+  });
+
+  it('keeps the local click position and a later deliberate folder collapse', async () => {
+    render();
+    await settle();
+    await click(q('[data-tree-path="src"]'));
+    const view = q('[data-files-tree]');
+    Object.defineProperty(view, 'clientHeight', { value: 200 });
+    view.getBoundingClientRect = () => new DOMRect(0, 0, 300, 200);
+    const row = q('[data-tree-path="src/active.ts"]');
+    row.getBoundingClientRect = () => new DOMRect(0, 195, 280, 28);
+    view.scrollTop = 17;
+    await click(row);
+    expect(opened).toHaveBeenCalledWith('src/active.ts');
+    input().focus();
+    render(0, '/work/demo', true, 'src/active.ts');
+    await settle();
+    expect(view.scrollTop).toBe(17);
+    expect(row.getAttribute('aria-selected')).toBe('true');
+    await click(q('[data-tree-path="src"]'));
+    render(1, '/work/demo', true, 'src/active.ts');
+    await settle();
+    expect(q('[data-tree-path="src"]').getAttribute('aria-expanded')).toBe('false');
+    expect(view.scrollTop).toBe(17);
+  });
+
   it('uses the ranked native index beyond the capped tree and restores expansion, scroll and focus', async () => {
     vi.mocked(listWorkspaceTree).mockResolvedValueOnce({ ...listing(['src/active.ts', 'lib/nested/path.ts']), truncated: true });
     vi.mocked(searchWorkspaceFiles).mockResolvedValue([file('outside-cap/active.ts'), file('src/active.ts')]);

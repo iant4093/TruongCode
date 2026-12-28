@@ -635,8 +635,8 @@ export function enqueuePrompt(
   return { ok: true, store: setBucket(store, key, items), item };
 }
 
-/** Pause an untouched sibling after moving a row back to the editor. Use
- * the existing hold bit so older clients also wait for an explicit send. */
+/** Pause a draft after a refused send or moving a sibling back to the
+ * editor. Older clients also wait for an explicit send on this hold bit. */
 export function pauseForDraft(item: QueuedPrompt): QueuedPrompt {
   return item.heldOnRestore ? item : changeQueueHold(item, true);
 }

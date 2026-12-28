@@ -429,6 +429,43 @@ fn wizard_wraps_only_selectable_lists_and_scrolls_by_the_visible_page_size() {
 }
 
 #[test]
+fn wizard_rejects_mixed_stats_ranges_and_global_session_lookups_before_review() {
+    let root = root();
+    for (args, reason) in [
+        (
+            &["stats", "--days", "3", "--all"][..],
+            "--days, --year, and --all",
+        ),
+        (
+            &[
+                "stats",
+                "--project=",
+                "--session",
+                "00000000-0000-0000-0000-000000000001",
+            ],
+            "--session requires a single project",
+        ),
+    ] {
+        let mut wizard = Wizard::new(&root, &words(args)).unwrap();
+        key(&mut wizard, KeyCode::F(10));
+        assert!(wizard.approved.is_none());
+        assert!(
+            wizard
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(reason)),
+            "{:?}",
+            wizard.error
+        );
+    }
+    let mut wizard = Wizard::new(&root, &words(&["stats", "--year", "2000"])).unwrap();
+    assert_eq!(
+        confirm(&mut wizard),
+        Cli::try_parse_from(["tc", "stats", "--year", "2000"]).unwrap()
+    );
+}
+
+#[test]
 fn wizard_checks_max_count_in_the_editor_and_keeps_real_flag_conflicts_at_review() {
     let root = root();
     for value in ["0", "4294967296", "not-a-number"] {

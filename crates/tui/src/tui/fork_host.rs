@@ -314,19 +314,20 @@ impl Host {
                 if menu.undo.is_none() && menu.preview.as_ref() == Some(&preview) => {}
             _ => return Err(STALE),
         }
+        self.check_fork_route(&source)?;
         let (fork, copied) = self
             .runtime
             .repository
             .fork_session_copy_before(&menu.review, preview.before, run_fork_title(&source.title))
             .map_err(history_error)?;
-        self.state.remember_fork(&fork.session, &copied);
-        if menu.command.is_some() {
-            self.state.composer.clear();
-        }
         // The normal tab transition parks any source draft, its cursor and
         // its attachments. Install the selected prompt only in the new tab.
-        self.runtime.announce_session(&fork.session);
-        self.activate_session(fork.session, &copied).await;
+        if !self
+            .open_saved_fork(&source, fork.session, &copied, menu.command.is_some())
+            .await
+        {
+            return Ok(true);
+        }
         if preview.before.is_some() {
             if menu.command.as_deref() == Some("") {
                 self.unsent_rewind_prompt(&preview.text);

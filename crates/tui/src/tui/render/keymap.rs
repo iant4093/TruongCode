@@ -23,6 +23,7 @@ pub(super) fn content(
             prefix,
             chord,
             busy,
+            find_hint,
         } => {
             lines.extend(wrap(operation, accent));
             lines.extend(wrap(name, theme.base()));
@@ -32,6 +33,12 @@ pub(super) fn content(
                     "Press Enter to review steering during a turn.",
                     accent,
                 ));
+            } else if let Some(hint) = find_hint {
+                lines.extend(wrap(
+                    "Press F2–F7, F10 or Ctrl+G, with or without Shift.",
+                    accent,
+                ));
+                lines.extend(wrap(hint, muted));
             } else if chord {
                 lines.extend(wrap(&format!("{prefix} · press the next key"), accent));
             } else {

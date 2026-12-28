@@ -2129,6 +2129,51 @@ fn ambiguous_routes_are_order_independent_and_never_read_credentials() {
 }
 
 #[test]
+fn direct_provider_lookup_checks_uniqueness_before_reading_credentials() {
+    let fixture = Fixture::new();
+    let mut loaded = fixture.load();
+    let mut shadow = loaded.catalog.provider("anthropic").unwrap().clone();
+    shadow.api_key_env = "PRIVATE_SHADOW_ENV".into();
+    shadow.base_url = "http://127.0.0.1:9/private".into();
+    loaded.catalog.providers.push(shadow);
+    for _ in 0..2 {
+        for id in ["anthropic", "unknown"] {
+            let error = loaded
+                .resolve_api_key_for_provider_with_env(id, |_| {
+                    panic!("an unresolvable provider cannot request a credential")
+                })
+                .unwrap_err();
+            if id == "anthropic" {
+                assert!(matches!(error, ConfigError::AmbiguousProvider));
+                assert_eq!(error.to_string(), "Ambiguous provider ID in the catalog. Choose a unique provider or correct the catalog.");
+            } else {
+                assert!(
+                    matches!(error, ConfigError::UnknownProvider { provider } if provider == id)
+                );
+            }
+        }
+        assert_eq!(
+            loaded
+                .resolve_api_key_for_provider_with_env("openai", |name| {
+                    assert_eq!(name, "OPENAI_API_KEY");
+                    Some("test-key".to_owned())
+                })
+                .unwrap(),
+            "test-key"
+        );
+        assert_eq!(
+            loaded
+                .resolve_api_key_for_provider_with_env("google", |name| {
+                    (name == "GOOGLE_API_KEY").then(|| "synthetic-alias".to_owned())
+                })
+                .unwrap(),
+            "synthetic-alias"
+        );
+        loaded.catalog.providers.reverse();
+    }
+}
+
+#[test]
 fn model_referencing_a_missing_provider_reports_unknown_provider() {
     let fixture = Fixture::new();
     let catalog_path = fixture.dir.path().join("orphan-models.toml");

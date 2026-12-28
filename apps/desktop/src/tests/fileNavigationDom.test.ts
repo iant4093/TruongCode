@@ -1383,6 +1383,35 @@ async function openReview() {
   expect(container.querySelector('.review-diff-pane')).toBeTruthy();
 }
 
+it.each(['denied', 'pending refresh', 'different path', 'success'])(
+  'follows a reply link in Files only after the same read succeeds (%s)', async outcome => {
+    const original = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (cmd: string, args: unknown) =>
+      cmd === 'list_workspace_tree' ? treeListing(['src/file.rs', 'src/other.rs']) : original(cmd, args));
+    let finish!: (file: WorkspaceFileContent) => void;
+    let fail!: (error: Error) => void;
+    bridge.read.mockImplementationOnce(() => new Promise<WorkspaceFileContent>((resolve, reject) => {
+      finish = resolve;
+      fail = reject;
+    }));
+    await mount('[source](src/file.rs)');
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await activate(link);
+    const expanded = () => container.querySelector(dockCell('src'))?.getAttribute('aria-expanded');
+    expect(bridge.read).toHaveBeenCalledTimes(1);
+    expect(expanded()).toBe('false');
+    if (outcome === 'pending refresh') await activate('[aria-label="Refresh files"]');
+    await act(async () => {
+      if (outcome === 'denied') fail(new Error('Denied'));
+      else finish(source(outcome === 'different path' ? 'src/other.rs' : 'src/file.rs'));
+    });
+    expect(expanded()).toBe(outcome === 'success' ? 'true' : 'false');
+    expect(container.querySelector('[data-files-tree]')?.contains(document.activeElement)).toBe(false);
+    expect(bridge.read).toHaveBeenCalledTimes(1);
+  },
+);
+
 it('opens encoded Markdown only on activation through the guarded viewer and restores the link focus', async () => {
   await mount('[**source**](file:///work/demo/src/file%20name.rs#L2-L3)');
   expect(container.querySelector(link)?.getAttribute('title')).toBe('Open src/file name.rs at line 2');

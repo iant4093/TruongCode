@@ -3195,6 +3195,120 @@ fn timeline_previews_keep_chat_privacy_and_filter_on_both_terminals() {
 }
 
 #[test]
+fn timeline_keep_files_uses_its_own_painted_confirmation_in_both_terminal_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "2"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"/undo turn\r");
+        screen.wait(&mut term, &["Timeline", "Tab Preview"]);
+        term.send(b"\t");
+        screen.wait(
+            &mut term,
+            &["private_followup", "K Keep files", "/ Actions"],
+        );
+        if mini {
+            term.send(b"/");
+            screen.wait(&mut term, &["Search actions", "Undo messages (keep files)"]);
+            term.send(b"keep files");
+            screen.check(
+                &mut term,
+                &["keep files", "Undo messages (keep files)"],
+                &["Review permanent rewind", "Review turn undo"],
+            );
+            term.send(b"\r\x0b");
+        } else {
+            term.send(b"k\x0b");
+        }
+        screen.check(
+            &mut term,
+            &[
+                "Undo messages and keep files?",
+                "Undo 2 messages",
+                "No workspace files will change.",
+                "draft [on]",
+                "Ctrl+K Undo messages",
+            ],
+            &[
+                "private_followup",
+                "RECENT_REPLY",
+                "Ctrl+U Undo",
+                "Ctrl+R Rewind",
+            ],
+        );
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.send(b"\x15\x12d\x0b");
+        screen.wait(&mut term, &["draft [off]", "Ctrl+K Undo messages"]);
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.send(b"\x0b");
+        screen.check(
+            &mut term,
+            &["Turn undone", "2 messages reverted", "0 file paths"],
+            &["RECENT_REPLY", "Restored prompt"],
+        );
+        assert_eq!(db.load_messages(id).unwrap(), before[..2]);
+        if mini {
+            term.send(F12);
+            screen.check(
+                &mut term,
+                &["Scrollback on"],
+                &["messages reverted", "Ctrl+K Undo messages"],
+            );
+        }
+        term.send(b"/redo turn\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Redo the undone turn?",
+                "No workspace files will change.",
+                "Ctrl+Y Redo",
+            ],
+        );
+        term.send(b"\x19");
+        screen.wait(
+            &mut term,
+            &[
+                "RECENT_REPLY",
+                if mini {
+                    "Scrollback on"
+                } else {
+                    "Turn restored"
+                },
+            ],
+        );
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "Ctrl+K Undo messages",
+            "private_followup",
+            "Undo messages and keep files?",
+            "2 messages reverted",
+            "/redo turn",
+        ] {
+            assert!(!public.contains(hidden), "released {hidden}");
+        }
+    }
+}
+
+#[test]
 fn timeline_turn_undo_and_redo_separate_fresh_scopes_and_keep_removed_content_private() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -9790,6 +9904,97 @@ fn terminal_project_worktrees_require_visible_selection_and_return_to_the_same_p
         );
         assert_eq!(db.list_sessions().unwrap(), sessions);
         assert!(branch.join("greeting.txt").is_file());
+    }
+}
+
+#[test]
+fn mcp_selection_guard_rejects_split_filters_and_paste_at_a_private_connection_review() {
+    for mode in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, session) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        cmd.args(["-s", &session.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        let config = format!(
+            "[mcp.servers.PRIVATE_SERVICE]\ntransport='stdio'\nenabled=false\ncommand={}\n",
+            serde_json::json!(root.join("NEVER_RUN_MCP_PATH")),
+        );
+        fs::write(&paths.global_config, &config).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/mcps\r");
+        screen.wait(
+            &mut term,
+            &["MCP servers", "PRIVATE_SERVICE", "Disabled by default"],
+        );
+        let extra = format!("\x1b[200~{}東\x1b[201~\r", " ".repeat(128));
+        term.send(extra.as_bytes());
+        screen.check(
+            &mut term,
+            &["Filter rejected", "Ctrl+U"],
+            &["PRIVATE_SERVICE", "Ctrl+Y"],
+        );
+        term.send(b"\x15service");
+        screen.check(
+            &mut term,
+            &["Filter · service", "PRIVATE_SERVICE"],
+            &["Filter rejected"],
+        );
+        term.send(b"\r\x19");
+        screen.wait(
+            &mut term,
+            &[
+                "MCP connection",
+                "Start process · PRIVATE_SERVICE",
+                "Ctrl+Y Confirm",
+            ],
+        );
+        term.send(b"\x1b[200~untrusted_change\x1b[201~\x19");
+        screen.check(
+            &mut term,
+            &["Paste ignored", "Esc"],
+            &["Ctrl+Y", "Connecting", "untrusted_change"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["MCP servers", "Filter · service", "Disabled by default"],
+            &["MCP connection"],
+        );
+        term.send(b"\r");
+        screen.wait(&mut term, &["MCP connection", "Ctrl+Y Confirm"]);
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["MCP servers", "Disabled by default"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["ready", "RECENT_REPLY"], &["MCP servers"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        assert_eq!(fs::read_to_string(&paths.global_config).unwrap(), config);
+        let all = String::from_utf8_lossy(&term.bytes);
+        for private in [
+            "NEVER_RUN_MCP_PATH",
+            "untrusted_change",
+            "Connecting…",
+            "Connection failed",
+            "\x1b]52;",
+        ] {
+            assert!(!all.contains(private), "{private}");
+        }
+        let primary = Pty::primary(&term.bytes);
+        for private in [
+            "PRIVATE_SERVICE",
+            "MCP connection",
+            "Filter rejected",
+            "Paste ignored",
+        ] {
+            assert!(!primary.contains(private), "{private}");
+        }
     }
 }
 

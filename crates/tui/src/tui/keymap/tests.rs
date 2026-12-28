@@ -1189,6 +1189,96 @@ fn queued_prompt_bindings_leave_editor_and_diff_defaults_alone_and_explain_the_s
 }
 
 #[test]
+fn find_match_keys_have_contextual_review_and_do_not_cut_across_ordinary_input() {
+    use super::editor::{Decision, Editor, Page};
+    use crate::tui::state::TranscriptEntry;
+    let mut s =
+        state(r#"{"session.find.next":"ctrl+g","settings.open":"f3","session.tab.next":"tab"}"#);
+    let mut editor = Editor::new(&s.keymap, s.view, s.session_id);
+    for ch in "session.find.next".chars() {
+        editor.input(KeyEvent::from(KeyCode::Char(ch)), true);
+    }
+    let enter = KeyEvent::from(KeyCode::Enter);
+    editor.input(enter, true);
+    assert!(matches!(
+        editor.page(),
+        Page::Record {
+            find_hint: Some(_),
+            ..
+        }
+    ));
+    editor.input(enter, true);
+    let Page::Review {
+        lines,
+        opt_in: false,
+        ..
+    } = editor.page()
+    else {
+        panic!("Find-only review missing")
+    };
+    let body = lines.join(" ");
+    for text in [
+        "Current · Ctrl+G",
+        "New · Enter",
+        "Only in session Find",
+        "Tab jumps",
+        "Shift+Enter",
+    ] {
+        assert!(body.contains(text), "{text} {body}");
+    }
+    assert!(!body.contains("priority over") && !body.contains("steer"));
+    assert!(matches!(editor.input(enter, false), Decision::Stay));
+    assert!(matches!(editor.input(enter, true), Decision::Save));
+    s.keymap = serde_json::from_str(
+        r#"{"session.find.next":"enter,ctrl+g","settings.open":"f3","session.tab.next":"tab"}"#,
+    )
+    .unwrap();
+    let rows = s.keymap.rows(s.view, false);
+    assert!(rows
+        .iter()
+        .any(|(keys, title)| keys == "Enter / Ctrl+G" && title.contains("Next match")));
+    s.composer.set_text("keep draft");
+    s.transcript.push(TranscriptEntry::User {
+        text: "word word".to_owned(),
+    });
+    s.open_navigation(false, "word");
+    assert!(visible_hint_frame(&mut s).contains("1/2"));
+    let id = s.session_id.take();
+    assert!(press(&mut s, KeyCode::Tab, NONE).is_empty());
+    assert!(press(&mut s, KeyCode::Char('g'), CTRL).is_empty());
+    assert!(s.find_focus.is_none());
+    s.session_id = id;
+    s.close_overlay();
+    s.open_navigation(true, "word");
+    assert!(press(&mut s, KeyCode::Char('g'), CTRL).is_empty());
+    assert!(matches!(
+        s.overlay,
+        Overlay::Navigation {
+            prompts_only: true,
+            ..
+        }
+    ));
+    s.close_overlay();
+    assert!(s.picker_barrier);
+    assert!(press(&mut s, KeyCode::Tab, NONE).is_empty());
+    visible_hint_frame(&mut s);
+    assert!(!s.picker_barrier);
+    assert!(matches!(
+        press(&mut s, KeyCode::Tab, NONE).as_slice(),
+        [Effect::Tab {
+            action: TabAction::Cycle {
+                reverse: false,
+                unread: false
+            },
+            ..
+        }]
+    ));
+    assert!(press(&mut s, KeyCode::F(3), NONE).is_empty());
+    assert!(matches!(s.overlay, Overlay::Transcript { selected: 0 }));
+    assert_eq!(s.composer.text(), "keep draft");
+}
+
+#[test]
 fn busy_steer_enter_needs_a_separate_confirmation_and_an_active_host() {
     use super::editor::{Decision, Editor, Page};
     let mut s = state("{}");

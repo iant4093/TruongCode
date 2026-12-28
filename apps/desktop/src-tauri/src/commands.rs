@@ -1334,10 +1334,16 @@ pub(crate) async fn prepare_session_turn_undo(
     state: State<'_, Arc<AppRuntime>>,
     session_id: String,
     message_id: String,
-    expected_workspace: String,
+    expected_workspace: Option<String>,
+    keep_files: Option<crate::app::rewind::KeepFiles>,
 ) -> Result<crate::app::rewind::Preview, String> {
     state
-        .prepare_session_turn_undo(&session_id, &message_id, &expected_workspace)
+        .prepare_session_turn_undo(
+            &session_id,
+            &message_id,
+            expected_workspace.as_deref(),
+            keep_files,
+        )
         .await
 }
 
@@ -1346,10 +1352,12 @@ pub(crate) async fn undo_session_turn(
     state: State<'_, Arc<AppRuntime>>,
     session_id: String,
     message_id: String,
-    ticket: uuid::Uuid,
+    ticket: Option<uuid::Uuid>,
+    keep_files: Option<crate::app::rewind::KeepTicket>,
 ) -> Result<crate::app::rewind::Undone, String> {
+    let (ticket, keep_files) = crate::app::rewind::turn_ticket(ticket, keep_files)?;
     state
-        .undo_session_turn(&session_id, &message_id, ticket)
+        .undo_session_turn(&session_id, &message_id, ticket, keep_files)
         .await
 }
 
@@ -1357,9 +1365,13 @@ pub(crate) async fn undo_session_turn(
 pub(crate) async fn redo_session_turn(
     state: State<'_, Arc<AppRuntime>>,
     session_id: String,
-    ticket: uuid::Uuid,
+    ticket: Option<uuid::Uuid>,
+    keep_files: Option<crate::app::rewind::KeepTicket>,
 ) -> Result<WorkspaceSnapshot, String> {
-    state.redo_session_turn(&session_id, ticket).await
+    let (ticket, keep_files) = crate::app::rewind::turn_ticket(ticket, keep_files)?;
+    state
+        .redo_session_turn(&session_id, ticket, keep_files)
+        .await
 }
 
 #[tauri::command]

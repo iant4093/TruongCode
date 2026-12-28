@@ -68,7 +68,7 @@ use opencode_integrations::config::{
     save_custom_command as save_custom_command_file, save_custom_skill as save_custom_skill_file,
     validate_command_agent, validate_command_model, ConfigError, ConfigPaths, ConfigScope,
     CustomAgentDefinition, CustomAgentInput, CustomAgentToolPolicy, CustomCommandInput,
-    CustomSkillInput, WebsearchProviderSetting,
+    CustomSkillInput, ResolvedModel, WebsearchProviderSetting,
 };
 use opencode_integrations::env_secrets::{
     EnvSecretScope, EnvSecretStore, MAX_ENV_SECRETS_PER_SCOPE,
@@ -83,9 +83,9 @@ use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::review::SessionReview;
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::runtime::{
-    canonicalize_workspace, config_paths, test_websearch as run_websearch_test, Runtime,
-    RuntimeError, RuntimeOptions, WebsearchPreference, WEBSEARCH_EXA_API_KEY_ENV,
-    WEBSEARCH_TAVILY_API_KEY_ENV,
+    canonicalize_workspace, catalog_route_current, config_paths,
+    test_websearch as run_websearch_test, Runtime, RuntimeError, RuntimeOptions,
+    WebsearchPreference, WEBSEARCH_EXA_API_KEY_ENV, WEBSEARCH_TAVILY_API_KEY_ENV,
 };
 use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX_WORKSPACE_FILES};
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
@@ -1972,6 +1972,38 @@ fn command_scope(scope: &str) -> Result<ConfigScope, String> {
     }
 }
 
+const ROUTE_CHANGED: &str =
+    "The selected model or its provider changed. Reload the workspace and choose the model again.";
+
+/// A choice belongs to the displayed catalog. Match the entire route against
+/// the current file before consulting a key or changing persistent state.
+fn checked_model_route<'a>(
+    runtime: &'a Runtime,
+    id: &str,
+    unavailable: impl FnOnce(ConfigError) -> String,
+) -> Result<ResolvedModel<'a>, String> {
+    let route = runtime
+        .loaded
+        .resolve_model(id)
+        .map_err(|error| match error {
+            ConfigError::AmbiguousModel | ConfigError::AmbiguousProvider => error.to_string(),
+            ConfigError::UnknownProvider { .. } => {
+                "The selected model has no provider in the model catalog.".to_owned()
+            }
+            _ => unavailable(error),
+        })?;
+    if !catalog_route_current(&runtime.loaded.paths, route) {
+        return Err(ROUTE_CHANGED.to_owned());
+    }
+    Ok(route)
+}
+
+fn switch_route<'a>(runtime: &'a Runtime, id: &str) -> Result<ResolvedModel<'a>, String> {
+    checked_model_route(runtime, id, |error| {
+        format!("failed to switch to model `{id}`: {error}")
+    })
+}
+
 /// T91: resolve a custom command's `agent` / `model` against the live
 /// workspace configuration at save time. Format/caps are enforced by the
 /// integrations manager; this adds the catalog and loaded-custom-agent checks
@@ -1985,11 +2017,11 @@ fn validate_command_references(
     subtask: bool,
 ) -> Result<(), String> {
     if let Some(model) = model {
-        if runtime.loaded.catalog.model(model).is_none() {
-            return Err(format!(
+        checked_model_route(runtime, model, |_| {
+            format!(
                 "Model `{model}` is not in the model catalog. Choose a catalog model or Session model."
-            ));
-        }
+            )
+        })?;
     }
     let Some(agent) = agent else {
         return Ok(());
@@ -3088,7 +3120,7 @@ impl AppRuntime {
         }
 
         // Phase 1: validate, check the per-session busy state + cap, reserve.
-        let (plan, directory) = {
+        let (plan, directory, command_route) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -3103,23 +3135,26 @@ impl AppRuntime {
             // T91: validate an explicit command model against the catalog before
             // anything is reserved; `build_preferred` would otherwise silently fall
             // back to another model.
-            if let Some(model) = &command.model {
-                let Some(spec) = runtime.loaded.catalog.model(model) else {
-                    return Err(format!(
+            let command_route = if let Some(model) = &command.model {
+                let route = checked_model_route(&runtime, model, |_| {
+                    format!(
                         "Model `{model}` is not in the model catalog. Choose a catalog model in the command settings or clear Model to use the session model."
-                    ));
-                };
+                    )
+                })?;
                 if runtime
                     .loaded
-                    .resolve_api_key_for_provider(&spec.provider)
+                    .resolve_api_key_for_provider(&route.provider.id)
                     .is_err()
                 {
                     return Err(format!(
                         "Model `{model}` is unavailable: no API key is configured for provider `{}`.",
-                        spec.provider
+                        route.provider.id
                     ));
                 }
-            }
+                Some((route.model.clone(), route.provider.clone()))
+            } else {
+                None
+            };
             let existing = match target {
                 Some(id) => Some(state.selected_target(&runtime, id)?),
                 None => {
@@ -3257,7 +3292,7 @@ impl AppRuntime {
                 }
             };
             state.sync_running_summary();
-            (plan, directory)
+            (plan, directory, command_route)
         };
 
         // Cleanup helper for early exits: release the reservation and sync.
@@ -3354,6 +3389,25 @@ impl AppRuntime {
                 return Err(format!(
                     "Model `{model}` is unavailable in this workspace; the command was not run."
                 ));
+            }
+            // An ID can survive a provider change while the turn runtime
+            // is being built. Require the reviewed pair before any send.
+            let matches = command_route.as_ref().is_some_and(|(spec, provider)| {
+                let reviewed = ResolvedModel {
+                    model: spec,
+                    provider,
+                };
+                &turn_runtime.model == spec
+                    && turn_runtime
+                        .loaded
+                        .resolve_model(model)
+                        .is_ok_and(|route| route == reviewed)
+                    && catalog_route_current(&turn_runtime.loaded.paths, reviewed)
+            });
+            if !matches {
+                release_reservation(&self.inner, reserved_id, pending_new).await;
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(ROUTE_CHANGED.into());
             }
         }
         // T91: resolve/validate the command agent against this fresh runtime
@@ -8293,6 +8347,7 @@ impl AppRuntime {
                     && runtime.model.id == model_id
                     && state.agent == DEFAULT_AGENT_ID
                 {
+                    switch_route(runtime, model_id)?;
                     drop(state);
                     return self.snapshot().await;
                 }
@@ -8312,6 +8367,10 @@ impl AppRuntime {
                     .as_deref()
                     .ok_or_else(|| state.unavailable_error())?;
                 state.check_display_owner(runtime)?;
+                // A refused selection must leave an active turn running.
+                if let Some(message) = switch_route(runtime, model_id)?.model.retirement_notice() {
+                    return Err(message);
+                }
                 Ok(((), true))
             })
             .await?;
@@ -8320,7 +8379,7 @@ impl AppRuntime {
         let mut key_receipt = None;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
-            let mode = {
+            let (mode, reviewed) = {
                 let state = self.inner.lock().await;
                 require_primary(state.session.as_ref())?;
                 state.check_display_owner(&runtime)?;
@@ -8329,7 +8388,8 @@ impl AppRuntime {
                     expected.ensure_idle(&state)
                         .map_err(|_| "Finish the running turn before switching models.".to_owned())?;
                 }
-                if let Some(message) = runtime.loaded.catalog.model(model_id).and_then(ModelSpec::retirement_notice) {
+                let reviewed = switch_route(&runtime, model_id)?;
+                if let Some(message) = reviewed.model.retirement_notice() {
                     return Err(message);
                 }
                 if let Some(input) = &preset {
@@ -8342,20 +8402,8 @@ impl AppRuntime {
                         return Err("Finish the running turn before applying a model preset.".to_owned());
                     }
                 }
-                state.mode
+                (state.mode, reviewed)
             };
-            let reviewed = runtime.loaded.resolve_model(model_id)
-                .map_err(|error| format!("failed to switch to model `{model_id}`: {error}"))?;
-            const ROUTE_CHANGED:&str="The selected model or its provider changed. Reload the workspace and choose the model again.";
-            let matches_route=|catalog:&opencode_core::ModelCatalog| {
-                catalog.model(model_id)==Some(reviewed.model)
-                    && catalog.provider(&reviewed.model.provider)==Some(reviewed.provider)
-            };
-            // Do not edit a preference, start a new provider, or reveal a
-            // stale endpoint in an error when the catalog changed on disk.
-            if !catalog_for(&runtime.loaded.paths).is_ok_and(|current|matches_route(&current)){
-                return Err(ROUTE_CHANGED.to_owned());
-            }
             if let Some(setup) = approval {
                 {
                     let state = self.inner.lock().await;
@@ -8381,18 +8429,26 @@ impl AppRuntime {
                 self.shared_snapshot_for(&runtime.workspace_root),
             )
             .await
-            .map_err(|error| format!("failed to switch to model `{model_id}`: {error}"))?;
-            if let Some(message) = new_runtime.model.retirement_notice() {
-                new_runtime.shutdown().await;
-                return Err(message);
-            }
+            .map_err(|error| {
+                if matches!(&error, RuntimeError::Config(
+                    ConfigError::AmbiguousModel | ConfigError::AmbiguousProvider
+                )) || !catalog_route_current(&runtime.loaded.paths, reviewed) {
+                    ROUTE_CHANGED.to_owned()
+                } else {
+                    format!("failed to switch to model `{model_id}`: {error}")
+                }
+            })?;
             // A model ID alone is insufficient. A custom endpoint or key
             // source can change while the display runtime is being built.
             if &new_runtime.model != reviewed.model
-                || !matches_route(&new_runtime.loaded.catalog)
-                || !catalog_for(&new_runtime.loaded.paths).is_ok_and(|current|matches_route(&current)) {
+                || !new_runtime.loaded.resolve_model(model_id).is_ok_and(|current| current == reviewed)
+                || !catalog_route_current(&new_runtime.loaded.paths, reviewed) {
                 new_runtime.shutdown().await;
                 return Err(ROUTE_CHANGED.to_owned());
+            }
+            if let Some(message) = new_runtime.model.retirement_notice() {
+                new_runtime.shutdown().await;
+                return Err(message);
             }
             if let Some(input) = &preset {
                 if new_runtime.model.id != model_id

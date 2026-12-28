@@ -107,6 +107,7 @@ const MESSAGE_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'use-as-draft': SquarePen,
   'fork-message': GitFork,
   'undo-message': Undo2,
+  'undo-message-keep-files': Undo2,
   'rewind-message': RotateCcw,
 };
 
@@ -470,6 +471,7 @@ function TurnCardImpl({
   onInspectRecorded,
   onForkHere,
   onUndoHere,
+  onKeepFiles,
   onRewindHere,
   onReviewDraft,
   sessionLinks,
@@ -499,6 +501,7 @@ function TurnCardImpl({
   /** T36: fork the conversation through the end of this turn into a new session. */
   onForkHere: (messageId: string) => void;
   onUndoHere?: (messageId: string) => void;
+  onKeepFiles?: (request: TurnRequest) => (() => void) | undefined;
   /** T36: ask to rewind to the start of this turn (opens the confirm modal). */
   onRewindHere: (messageId: string) => void;
   onReviewDraft?: (request: TurnRequest) => DraftAction | undefined;
@@ -721,13 +724,14 @@ function TurnCardImpl({
             messageId: selectedQuote.messageId,
           };
     const reuse = isRequest && turn.request ? onReviewDraft?.(turn.request) : undefined;
+    const keep = isRequest && turn.request ? onKeepFiles?.(turn.request) : undefined;
     const specs = messageMenuSections({
       reuse,
       messageText,
       selectionText,
       codeText,
       hasContent,
-      history: { messageId: anchorMessageId, undo: !!onUndoHere },
+      history: { messageId: anchorMessageId, undo: !!onUndoHere, keepFiles: !!keep },
       quote: {
         messageText: messageQuote?.text ?? '',
         selectionText: selectionQuote?.text ?? '',
@@ -788,6 +792,7 @@ function TurnCardImpl({
           if (anchorMessageId !== null) onUndoHere?.(anchorMessageId);
         },
       },
+      'undo-message-keep-files': { onSelect: () => keep?.() },
       'rewind-message': {
         onSelect: () => {
           if (anchorMessageId !== null) onRewindHere(anchorMessageId);

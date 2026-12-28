@@ -9646,6 +9646,108 @@ fn preparation_tool(id: &str, name: &str, measured: u32) -> Script {
 }
 
 #[tokio::test]
+async fn early_summary_releases_its_transport_when_the_parent_stops() {
+    // Observe the lifetime of the request itself, not just the parent's verdict.
+    struct PendingSummary {
+        opening: bool,
+        live: Arc<Notify>,
+        closed: CancellationToken,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl Provider for PendingSummary {
+        fn name(&self) -> &str {
+            "summarizer"
+        }
+
+        async fn stream(&self, _: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let transport = self.closed.clone().drop_guard();
+            if self.opening {
+                self.live.notify_one();
+                return std::future::pending().await;
+            }
+            let live = self.live.clone();
+            let mut billed = Some(Ok(usage(39, 6)));
+            Ok(Box::pin(futures::stream::poll_fn(move |_| {
+                let _hold = &transport;
+                if let Some(chunk) = billed.take() {
+                    return std::task::Poll::Ready(Some(chunk));
+                }
+                live.notify_one();
+                std::task::Poll::Pending
+            })))
+        }
+    }
+
+    for (opening, interrupt) in [(true, true), (false, true), (false, false)] {
+        let summary = Arc::new(PendingSummary {
+            opening,
+            live: Arc::new(Notify::new()),
+            closed: CancellationToken::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let tool = Arc::new(CompactionRendezvous {
+            started: tokio::sync::Barrier::new(2),
+            requests: Mutex::default(),
+            oversized: false,
+        });
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![text("past"), usage(1000, 5), done()]),
+                preparation_tool("pending", "slow_probe", 110_000),
+                Script::ok(vec![text("finished"), usage(130_000, 1), done()]),
+            ])
+            .with_subagent(SubagentConfig::new(summary.clone(), cheap_model()))
+            .with_tools(vec![tool.clone()]),
+        );
+        h.runner = h.runner.with_background_compaction(true);
+        h.run("old instructions").await.unwrap();
+        let runner = h.runner.clone();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            let parent = h.run("current instructions");
+            tokio::pin!(parent);
+            // A cancelled tool may return without ever reaching its barrier.
+            let result = tokio::select! {
+                result=&mut parent=>result,
+                _=async {
+                    summary.live.notified().await;
+                    if interrupt {
+                        runner.cancel();
+                    }
+                    tool.started.wait().await;
+                }=>parent.await,
+            };
+            summary.closed.cancelled().await;
+            result.unwrap()
+        })
+        .await
+        .expect("speculative summary must stop with its parent");
+        h.drain_events();
+        if interrupt {
+            assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+            assert_eq!(h.requests().len(), 2);
+        } else {
+            assert_eq!(outcome.reason, TurnStopReason::Completed);
+            assert_eq!(h.requests().len(), 3);
+        }
+        assert_eq!(summary.calls.load(Ordering::SeqCst), 1);
+        assert!(context_compacted(h.events()).is_empty());
+        assert!(errors(h.events()).is_empty());
+        assert!(!h
+            .messages(h.session_id)
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|part| matches!(part, MessagePart::Compaction { .. })));
+        let state = h.store.state.lock().unwrap();
+        assert_eq!(state.auxiliary.len(), usize::from(!opening));
+        if !opening {
+            assert_eq!(state.auxiliary[0].usage.input_tokens, 39);
+        }
+    }
+}
+
+#[tokio::test]
 async fn early_summary_overlaps_a_tool_before_the_threshold_and_bounds_the_committed_tail() {
     for (oversized, due) in [(false, false), (false, true), (true, true)] {
         let gate = Arc::new(CompactionRendezvous {

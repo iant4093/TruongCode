@@ -18,14 +18,30 @@ mod targets;
 /// Milliseconds in a UTC calendar day.
 pub const DAY: i64 = 86_400_000;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Project {
+    All,
+    Directory(std::path::PathBuf),
+}
+
+fn project(raw: &str) -> Result<Project, String> {
+    if raw.is_empty() {
+        Ok(Project::All)
+    } else if raw.trim().is_empty() {
+        Err("Use a project directory or --all-projects.".into())
+    } else {
+        super::interactive::directory(raw).map(Project::Directory)
+    }
+}
+
 /// Select a time range, project scope and detail level for a usage report.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct StatsArgs {
     /// Include the last N calendar days, counting today. Defaults to UTC.
-    #[arg(long,conflicts_with_all=["year","all"],value_parser=clap::value_parser!(u32).range(1..))]
+    #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
     days: Option<u32>,
     /// Select a calendar year. Defaults to the current UTC year.
-    #[arg(long,conflicts_with="all",value_parser=clap::value_parser!(u16).range(1970..=9999))]
+    #[arg(long,value_parser=clap::value_parser!(u16).range(1970..=9999))]
     year: Option<u16>,
     /// Include all retained history for the selected scope.
     #[arg(long)]
@@ -42,9 +58,10 @@ pub struct StatsArgs {
     /// 2024-02-29T12:30:00.123-05:00. With --since alone the report ends now.
     #[arg(long, value_name = "DATE", conflicts_with_all = ["days", "year", "all"])]
     until: Option<String>,
-    /// Filter by a local project directory. Use . for the current workspace.
-    #[arg(long, value_name = "DIRECTORY", conflicts_with = "all_projects", value_parser = super::interactive::directory)]
-    project: Option<std::path::PathBuf>,
+    /// Filter by a local directory. Defaults to the current workspace.
+    /// Use . for this workspace or an empty string for all projects.
+    #[arg(long, value_name = "DIRECTORY", conflicts_with = "all_projects", value_parser = project)]
+    project: Option<Project>,
     /// Include every workspace in the local database.
     #[arg(long)]
     all_projects: bool,
@@ -89,6 +106,29 @@ pub struct StatsArgs {
 }
 
 impl StatsArgs {
+    // Keep the same errors in the CLI and the wizard, before any database
+    // or calendar lookup. An explicitly empty project is a global report.
+    pub(super) fn validate_scope(&self) -> Result<(), &'static str> {
+        if [self.days.is_some(), self.year.is_some(), self.all]
+            .into_iter()
+            .filter(|set| *set)
+            .count()
+            > 1
+        {
+            return Err("--days, --year, and --all cannot be combined");
+        }
+        if self.session.is_some() && self.global() {
+            return Err(
+                "--session requires a single project. Choose a directory or omit --project.",
+            );
+        }
+        Ok(())
+    }
+
+    fn global(&self) -> bool {
+        self.all_projects || matches!(self.project, Some(Project::All))
+    }
+
     fn models_only(&self) -> bool {
         (self.models || self.cost) && !self.full && !self.tools && !self.json
     }
@@ -260,18 +300,21 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
     };
     let workspace = runtime::current_workspace_root()?;
     let path = runtime::database_path(&runtime::config_paths(&workspace)?);
-    let selected = args.project.as_deref().unwrap_or(&workspace);
+    let selected: &std::path::Path = match &args.project {
+        Some(Project::Directory(path)) => path,
+        Some(Project::All) | None => &workspace,
+    };
     let key = normalize_path(selected);
     let scope = if args.session.is_some() {
         "session and workers"
-    } else if args.all_projects {
+    } else if args.global() {
         "all projects"
     } else if selected != workspace {
         "selected workspace"
     } else {
         "current workspace"
     };
-    let project = (!args.all_projects).then_some(key.as_str());
+    let project = (!args.global()).then_some(key.as_str());
     let compare = args.cost_target.is_some() || args.token_target.is_some();
     let (stats, checks) = scan
         .read_checked(&path, project, args.session, from, to)

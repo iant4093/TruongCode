@@ -100,6 +100,7 @@ impl Host {
             prompts_only: true,
             timeline: None,
             query,
+            filter_rejected,
             ..
         } = &self.state.overlay
         else {
@@ -113,11 +114,15 @@ impl Host {
             return;
         }
         let query = query.clone();
+        let rejected = *filter_rejected;
         let revision = self.timeline_revision();
         let guard = Guard::new(&self.runtime, &self.secret_store).ok();
         let menu = Menu::new(&self.state, revision, guard.as_ref());
         if let Overlay::Navigation { timeline, .. } = &mut self.state.overlay {
             *timeline = Some(Box::new(menu));
+        }
+        if rejected {
+            return;
         }
         let hits = find::search(&self.state, true, &query, self.state.transcript_width);
         find::Selection::new(&hits, None).apply(&mut self.state);
@@ -200,7 +205,7 @@ impl Host {
             review.rewind.is_some()
                 || review.fork.is_none()
                     && review.source.message.is_some()
-                    && matches!(key.code, KeyCode::Char('r' | 'R' | 'u' | 'U'))
+                    && matches!(key.code, KeyCode::Char('r' | 'R' | 'u' | 'U' | 'k' | 'K'))
         }) {
             return Box::pin(self.rewind_key(key)).await;
         }
@@ -221,12 +226,17 @@ impl Host {
                     .as_ref()
                     .is_some_and(|r| r.fork.is_none() && r.source.message.is_some());
         let confirm = menu.review.is_some() && DirectoryCopy::confirms(key);
-        let rewind = matches!(choice, Some(MessageAction::Undo | MessageAction::Rewind));
+        let rewind = choice.filter(|action| {
+            matches!(
+                action,
+                MessageAction::Undo | MessageAction::KeepFiles | MessageAction::Rewind
+            )
+        });
         if !open
             && !jump
             && !fork
             && !confirm
-            && !rewind
+            && rewind.is_none()
             && !matches!(choice, Some(MessageAction::Restore { .. }))
         {
             return false;
@@ -276,9 +286,8 @@ impl Host {
             }
             return true;
         }
-        if rewind {
-            let result =
-                self.start_rewind_preview(source.clone(), choice == Some(MessageAction::Undo));
+        if let Some(action) = rewind {
+            let result = self.start_rewind_preview(source.clone(), action);
             self.state.suppress_repeat = true;
             if let Err(message) = result {
                 self.state.close_overlay();

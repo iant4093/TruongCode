@@ -347,12 +347,7 @@ impl AuthStore {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let provider =
-            catalog
-                .provider(provider_id)
-                .ok_or_else(|| ConfigError::UnknownProvider {
-                    provider: provider_id.to_owned(),
-                })?;
+        let provider = super::model::resolve_provider(catalog, provider_id)?;
         self.resolve_api_key_with_env(provider, env)
     }
 

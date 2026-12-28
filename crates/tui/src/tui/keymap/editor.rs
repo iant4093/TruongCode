@@ -63,6 +63,7 @@ pub(in crate::tui) enum Page<'a> {
         prefix: String,
         chord: bool,
         busy: bool,
+        find_hint: Option<&'static str>,
     },
     Review {
         operation: &'static str,
@@ -153,6 +154,13 @@ impl Editor {
                 operation: operation.title(),
                 chord: *chord,
                 busy: action == Action::BusySteer,
+                find_hint: match action {
+                    Action::FindNext => {
+                        Some("Enter can cycle matches instead of jumping. Tab will jump.")
+                    }
+                    Action::FindPrevious => Some("Shift+Enter always selects the previous match."),
+                    _ => None,
+                },
                 prefix: if action == Action::Leader || action.scope() == super::Scope::Queue {
                     String::new()
                 } else {
@@ -191,6 +199,15 @@ impl Editor {
                     } else {
                         "Enter keeps your draft during a turn. Use Ctrl+S to steer explicitly."
                     }.to_owned());
+                } else if action.scope() == super::Scope::Find {
+                    let behavior = if next.find_enter_cycles() {
+                        "Enter selects the next match. Tab jumps to it."
+                    } else {
+                        "Enter jumps to the selected match."
+                    };
+                    lines.push(format!(
+                        "Only in session Find. {behavior} Shift+Enter selects the previous match."
+                    ));
                 } else if action == Action::QueueUndo {
                     lines.push("Queue only. Restore the selection or append it to a draft. Enter still restores to an empty draft.".to_owned());
                 } else if action == Action::QueueDelete {

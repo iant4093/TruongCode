@@ -1,6 +1,78 @@
 use super::*;
 
 #[tokio::test]
+async fn saved_session_destination_is_checked_before_deleting_the_active_owner() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let repo = host.runtime.repository.clone();
+    let active = host.session_id;
+    repo.update_session_title(active, "Active source").unwrap();
+    let other = repo
+        .create_session(
+            &NewSession::new(&host.runtime.workspace_key, "test-cheap").with_title("Other chat"),
+        )
+        .unwrap();
+    let before = repo.list_sessions().unwrap();
+    host.state.composer.set_text("unsent draft");
+    host.open_sessions();
+    host_type(&mut host, "Active source").await;
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    assert_eq!(host.delete_review.as_ref().unwrap().root().id, active);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let original = std::fs::read_to_string(path).unwrap();
+    let changed = format!("{original}\n[[models]]\nid='test-cheap'\nprovider='anthropic'\ncontext_window=4096\nmax_output=512\n");
+    std::fs::write(path, changed).unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(repo.list_sessions().unwrap(), before);
+    assert_eq!(host.session_id, active);
+    assert_eq!(host.state.composer.text(), "unsent draft");
+    assert_eq!(host.runtime.model.id, "test-model");
+    std::fs::write(path, original).unwrap();
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(repo.get_session(active).unwrap().is_none());
+    assert_eq!(host.session_id, other.id);
+    assert_eq!(host.runner.config().model.id, "test-cheap");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_session_destination_keeps_the_only_chat_if_its_replacement_model_is_ambiguous() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let repo = host.runtime.repository.clone();
+    let original = repo
+        .update_session_title(host.session_id, "Only chat")
+        .unwrap();
+    host.state.composer.set_text("keep this");
+    host.open_sessions();
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    assert_eq!(host.delete_review.as_ref().unwrap().root().id, original.id);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let catalog = std::fs::read_to_string(path).unwrap();
+    let duplicate = format!("{catalog}\n[[models]]\nid='test-model'\nprovider='anthropic'\ncontext_window=4096\nmax_output=512\n");
+    std::fs::write(path, duplicate).unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, original.id);
+    assert_eq!(
+        repo.list_sessions().unwrap().as_slice(),
+        std::slice::from_ref(&original)
+    );
+    assert_eq!(host.state.composer.text(), "keep this");
+    std::fs::write(path, catalog).unwrap();
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_ne!(host.session_id, original.id);
+    assert!(repo.get_session(original.id).unwrap().is_none());
+    assert_eq!(repo.list_sessions().unwrap().len(), 1);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn session_delete_review_binds_parent_worker_and_unseen_transcript_until_explicit_refresh() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

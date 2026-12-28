@@ -133,6 +133,8 @@ actions! {
     Worktrees => ("worktree.list","Browse worktrees","<leader>w"),
     Timeline => ("session.timeline","Session timeline","none"),
     Find => ("session.find","Find messages","ctrl+f"),
+    FindNext => ("session.find.next","Find · Next match","f3"),
+    FindPrevious => ("session.find.previous","Find · Previous match","shift+f3"),
     Diff => ("diff.open","Review session edits","none"),
     Aside => ("session.aside","Review a side question","none"),
     Queue => ("session.queued_prompts","Inspect queued prompts","<leader>q"),
@@ -218,6 +220,7 @@ enum Scope {
     Diff,
     Queue,
     Busy,
+    Find,
 }
 
 impl Action {
@@ -234,6 +237,7 @@ impl Action {
         match self {
             Self::QueueUndo | Self::QueueDelete => Scope::Queue,
             Self::BusySteer => Scope::Busy,
+            Self::FindNext | Self::FindPrevious => Scope::Find,
             _ if self.review() => Scope::Diff,
             _ => Scope::Prompt,
         }
@@ -292,14 +296,18 @@ impl Action {
         if raw.trim().eq_ignore_ascii_case("none") {
             return Some(Vec::new());
         }
-        // This is a dedicated opt-in, never a general Enter binding.
+        // Opt-in to steering admits exactly one stroke, never a general
+        // Enter binding. Find's own optional Enter only cycles search hits.
         if self == Self::BusySteer {
-            return (raw.eq_ignore_ascii_case("enter") || raw.eq_ignore_ascii_case("return"))
-                .then(|| vec![Stroke::BUSY_ENTER]);
+            return Stroke::plain_enter(raw).map(|key| vec![key]);
         }
         let mut keys: Vec<Stroke> = Vec::new();
         for key in raw.split(',') {
-            let key = Stroke::parse(key)?;
+            let key = if self == Self::FindNext {
+                Stroke::plain_enter(key).or_else(|| Stroke::parse(key))?
+            } else {
+                Stroke::parse(key)?
+            };
             if keys.len() >= 4
                 || self == Self::Leader && key.leader
                 || !key.accepted_by(self)
@@ -374,6 +382,25 @@ impl Keymap {
 
     pub(super) fn queue_undo_enabled(&self) -> bool {
         self.0.is_empty() || !self.active(Action::QueueUndo).is_empty()
+    }
+
+    /// Only the focused, nonempty session Find bar calls this. Replacing
+    /// F3 in this scope does not change Settings or a diff's own search.
+    pub(super) fn find_step(&self, key: KeyEvent) -> Option<isize> {
+        use crossterm::event::{KeyCode, KeyModifiers as Mods};
+        if key.code == KeyCode::Enter && key.modifiers == Mods::SHIFT {
+            return Some(-1);
+        }
+        match self.bound_in(Stroke::pressed(key, false), Scope::Find) {
+            Some(Action::FindNext) => Some(1),
+            Some(Action::FindPrevious) => Some(-1),
+            None if key.code == KeyCode::F(3) => match key.modifiers {
+                Mods::NONE if self.get(Action::FindNext).is_none() => Some(1),
+                Mods::SHIFT if self.get(Action::FindPrevious).is_none() => Some(-1),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn replaced(&self, stroke: Stroke) -> bool {

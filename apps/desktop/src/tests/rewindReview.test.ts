@@ -65,3 +65,18 @@ it('enforces all 512 paths and the combined 64 KiB UTF-8 byte limit without spli
   expect(parse(files.map((item, i) => i ? item : { ...item, path: item.path + 'x' }))).toBeNull();
   expect(parse([])).toEqual({ ...preview, files: [] });
 });
+
+it('distinguishes a messages-only receipt from an ordinary review without file changes', () => {
+  const ordinary = { ...preview, files: [] };
+  const messages = { ...ordinary, keeps_files: true as const };
+  expect(rewindPreview(ordinary, '/project')).toEqual(ordinary);
+  expect(rewindPreview(ordinary, '/project', true)).toBeNull();
+  expect(rewindPreview(messages, '/project')).toBeNull();
+  expect(rewindPreview(messages, '/project', true)).toEqual(messages);
+  expect(rewindPreview({ ...preview, keeps_files: true }, '/project', true)).toBeNull();
+  for (const value of [null, 'true', 1, false]) {
+    const wrong = { ...ordinary, keeps_files: value } as unknown as SessionRewindPreview;
+    expect(rewindPreview(wrong, '/project')).toBeNull();
+    expect(rewindPreview(wrong, '/project', true)).toBeNull();
+  }
+});

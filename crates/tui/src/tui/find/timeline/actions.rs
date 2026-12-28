@@ -12,6 +12,7 @@ pub(in crate::tui) enum Action {
     Copy,
     Fork,
     Undo,
+    KeepFiles,
     Rewind,
     Restore { message: uuid::Uuid, created: i64 },
 }
@@ -23,6 +24,7 @@ impl Action {
             Self::Copy => "Review prompt for copying",
             Self::Fork => "Fork before prompt",
             Self::Undo => "Review turn undo",
+            Self::KeepFiles => "Undo messages (keep files)",
             Self::Rewind => "Review permanent rewind",
             Self::Restore { .. } => "Restore as draft",
         }
@@ -49,6 +51,7 @@ impl Menu {
         ]
         .into_iter()
         .chain(self.restore)
+        .chain([Action::KeepFiles])
         .filter(move |action| {
             !self.rejected && action.label().to_ascii_lowercase().contains(&query)
         })

@@ -108,6 +108,152 @@ async fn undo(host: &mut Host, reuse: bool) {
     assert_eq!(host.state.composer.text(), if reuse { PROMPT } else { "" });
 }
 
+async fn keep_files_preview(host: &mut Host, search: bool) {
+    host.state.open_navigation(true, "edit two");
+    host.bind_timeline();
+    assert!(draw(host, 98, 21).contains("Tab Preview"));
+    plain(host, KeyCode::Tab).await;
+    let prompt = draw(host, 98, 21);
+    assert!(prompt.contains("K Keep files"), "{prompt}");
+    if search {
+        plain(host, KeyCode::Char('/')).await;
+        assert!(draw(host, 98, 21).contains("Undo messages (keep files)"));
+        plain(host, KeyCode::Esc).await;
+        assert!(draw(host, 44, 8).contains("/ Actions"));
+        plain(host, KeyCode::Char('/')).await;
+        assert!(draw(host, 44, 8).contains("Search actions"));
+        typed(host, "keep files").await;
+        plain(host, KeyCode::Enter).await;
+        assert!(host
+            .state
+            .visible_timeline_review()
+            .unwrap()
+            .actions
+            .is_some());
+        let filtered = draw(host, 44, 8);
+        assert!(
+            filtered.contains("› Undo messages (keep files)"),
+            "{filtered}"
+        );
+        plain(host, KeyCode::Enter).await;
+    } else {
+        plain(host, KeyCode::Char('k')).await;
+    }
+    let response = reply(host).await;
+    host.handle_background(response).await;
+}
+
+#[tokio::test]
+async fn timeline_keep_files_undo_and_redo_never_change_or_display_the_project_edits() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (f, mut host, rows) = fixture(&provider, mini, true).await;
+        keep_files_preview(&mut host, mini).await;
+        assert!(host.awaiting_confirmation_frame());
+        control(&mut host, 'k').await;
+        assert_eq!(stored(&host), rows);
+        let page = draw(&mut host, 98, 21);
+        for hint in [
+            "Undo messages and keep files?",
+            "Undo 2 messages",
+            "0 file paths",
+            "No workspace files will change.",
+            "draft [on]",
+            "Ctrl+K Undo messages",
+        ] {
+            assert!(page.contains(hint), "{hint} missing in {page}");
+        }
+        for hidden in [PATH, "new.txt", "Ctrl+U Undo", "Ctrl+R Rewind", CELLS] {
+            assert!(!page.contains(hidden), "{hidden} in {page}");
+        }
+        control(&mut host, 'u').await;
+        control(&mut host, 'r').await;
+        assert!(host.state.composer.is_empty() && host.turn_redo.is_none());
+        assert_eq!(stored(&host), rows);
+        if mini {
+            plain(&mut host, KeyCode::Char('d')).await;
+            control(&mut host, 'k').await;
+            assert_eq!(stored(&host), rows);
+            assert!(draw(&mut host, 98, 21).contains("draft [off]"));
+        }
+        f.write_workspace_file(PATH, "edits since review");
+        control(&mut host, 'k').await;
+        assert_eq!(stored(&host), rows[..2]);
+        assert_eq!(host.state.composer.text(), if mini { "" } else { PROMPT });
+        assert!(host.turn_redo.is_some());
+        assert_eq!(f.read_workspace_file(PATH), "edits since review");
+        assert_eq!(f.read_workspace_file("new.txt"), "created");
+        let page = draw(&mut host, 98, 21);
+        assert!(page.contains("Turn undone"), "{page}");
+        f.write_workspace_file("new.txt", "changed after undo");
+        palette(&mut host, "redo turn").await;
+        let redo = draw(&mut host, 98, 21);
+        assert!(
+            redo.contains("Ctrl+Y Redo") && redo.contains("No workspace files will change."),
+            "{redo}"
+        );
+        assert!(!redo.contains(PATH));
+        control(&mut host, 'y').await;
+        assert_eq!(stored(&host), rows);
+        assert!(host.state.composer.is_empty());
+        assert_eq!(f.read_workspace_file(PATH), "edits since review");
+        assert_eq!(f.read_workspace_file("new.txt"), "changed after undo");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn timeline_keep_files_rechecks_the_review_and_preserves_a_new_draft_or_changed_history() {
+    let provider = MockAnthropic::start().await;
+    for changed in ["draft", "history", "paste", "resize", "repeat", "escape"] {
+        let (f, mut host, rows) = fixture(&provider, false, true).await;
+        keep_files_preview(&mut host, false).await;
+        assert!(draw(&mut host, 98, 21).contains("Ctrl+K Undo messages"));
+        match changed {
+            "draft" => host.state.composer.set_text("new draft"),
+            "history" => {
+                host.runtime
+                    .repository
+                    .append_message(&Message::text(
+                        host.session_id,
+                        Role::Assistant,
+                        "later",
+                        20,
+                    ))
+                    .unwrap();
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("k".into())).await;
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(72, 15)).await;
+            }
+            "escape" => plain(&mut host, KeyCode::Esc).await,
+            _ => {}
+        }
+        if changed == "repeat" {
+            let mut repeat = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+            repeat.kind = KeyEventKind::Repeat;
+            host.handle_terminal_event(Event::Key(repeat)).await;
+        } else {
+            control(&mut host, 'k').await;
+        }
+        assert!(host.turn_redo.is_none(), "{changed}");
+        let saved = stored(&host);
+        assert_eq!(&saved[..rows.len()], rows, "{changed}");
+        assert_eq!(saved.len(), rows.len() + usize::from(changed == "history"));
+        assert_eq!(
+            host.state.composer.text(),
+            if changed == "draft" { "new draft" } else { "" }
+        );
+        assert_eq!(f.read_workspace_file(PATH), "edited");
+        assert_eq!(f.read_workspace_file("new.txt"), "created");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn turn_boundary_shows_counts_only_and_the_owned_palette_path_keeps_review() {
     let provider = MockAnthropic::start().await;

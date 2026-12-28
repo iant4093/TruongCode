@@ -66,27 +66,38 @@ export function turnRedoReceipt(
 ): TurnRedo | null {
   const { sessionId, messageId, createdAt, workspace, owner, tab, preview } = target;
   if (target.mode !== 'undo' || !preview || !redo || redo.ticket === preview.ticket ||
+      !!target.keepFiles !== !!preview.keeps_files ||
       redo.restored_messages !== preview.removed_messages) return null;
   const review = rewindPreview({
     ticket: redo.ticket, removed_messages: redo.restored_messages, files: redo.files,
-  }, workspace);
+    keeps_files: redo.keeps_files,
+  }, workspace, target.keepFiles);
   if (!review || review.files.length !== preview.files.length) return null;
   const expected = new Map(preview.files.map(file => [file.path, inverse[file.action]]));
   if (review.files.some(file => expected.get(file.path) !== file.action)) return null;
   const receipt: TurnRedo = { sessionId, messageId, createdAt, workspace, owner, tab, preview: review };
   if (!ownsTurnRedo(display, receipt) || display.board.turns !== target.turns) return null;
+  const request = turnUndoRequest(display, target);
+  if (request) receipt.request = request.text;
+  else if (target.keepFiles) return null;
+  return receipt;
+}
 
+export function turnUndoRequest(display: RewindDisplay, target: RewindTarget) {
   // Only a proved, ordinary user message selected directly in this transcript.
   // Never turn a response, command, steer, file body or clipped prompt into input.
+  const { messageId, sessionId, workspace, createdAt } = target;
+  if (display.board.turns !== target.turns) return;
   const row = target.turns.find(turn => turn.request?.id === messageId);
   const chat = display.board.activeSession;
   const request = row?.request;
   if (chat?.id === sessionId && chat.created_at === createdAt && request && !row.steerPending &&
       !request.steered && !request.images?.length && !request.attachments?.length &&
       request.text.length <= MAX_DRAFT_LENGTH && plainSteerText(request.text) &&
-      !isPrivateCommand(request.text) && !isPrivatePrefix(request.text) &&
-      draftTarget(request, chat, workspace)) receipt.request = request.text;
-  return receipt;
+      !isPrivateCommand(request.text) && !isPrivatePrefix(request.text)) {
+    const proof = draftTarget(request, chat, workspace);
+    if (proof) return { text: request.text, messageCreatedAt: proof.message_created_at };
+  }
 }
 
 export function ownsTurnRedo(state: RewindDisplay, redo: TurnRedo) {
@@ -104,6 +115,7 @@ export function turnRedoTarget(state: RewindDisplay, redo: TurnRedo): RewindTarg
   const { sessionId, messageId, createdAt, workspace, owner, tab, preview } = redo;
   return {
     sessionId, messageId, createdAt, workspace, owner, tab, preview, mode: 'redo',
+    ...(preview.keeps_files ? { keepFiles: true } : {}),
     revision: state.composerRevision, turns: state.board.turns,
   };
 }

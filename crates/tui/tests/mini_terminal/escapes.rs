@@ -98,6 +98,142 @@ async fn fence_heading_is_not_a_find_hit_before_or_after_a_streamed_match() {
 }
 
 #[test]
+fn navigation_overflow_cannot_accept_a_partial_find_or_timeline_filter() {
+    for mode in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        cmd.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/timeline followup\r");
+        screen.wait(&mut term, &["Timeline", "Tab Preview"]);
+        // The suffix no longer matches, but taking only the first 256
+        // characters would leave the previous selection intact after trim.
+        let excess = format!("\x1b[200~{}東\x1b[201~\t\r", " ".repeat(256));
+        term.send(excess.as_bytes());
+        screen.check(
+            &mut term,
+            &["Filter rejected", "Ctrl+U"],
+            &["Tab Preview", "Ctrl+Y Copy"],
+        );
+        term.send(b"\x15question");
+        screen.check(
+            &mut term,
+            &["1 results", "Tab Preview", "private_question"],
+            &["Filter rejected"],
+        );
+        term.send(b"\t");
+        screen.wait(
+            &mut term,
+            &["Timeline · Prompt", "private_question", "Ctrl+Y Copy"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["Tab Preview"], &["Ctrl+Y Copy"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["ready", "RECENT_REPLY"], &["Tab Preview"]);
+        term.send(b"overflow_draft\x06reply");
+        screen.wait(&mut term, &["1/2", "Enter  jump"]);
+        term.send(excess.as_bytes());
+        screen.check(
+            &mut term,
+            &["Filter rejected", "Ctrl+U"],
+            &["1/2", "Tab Preview"],
+        );
+        term.send(b"\x15reply");
+        screen.check(&mut term, &["1/2", "Enter  jump"], &["Filter rejected"]);
+        term.send(b"\x1b[B");
+        screen.wait(&mut term, &["2/2", "Enter  jump"]);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["ready", "overflow_draft"],
+            &["2/2", "Filter rejected"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert!(!term.bytes.windows(5).any(|w| w == b"\x1b]52;"));
+        let primary = Pty::primary(&term.bytes);
+        for hidden in [
+            "overflow_draft",
+            "private_question",
+            "Ctrl+Y Copy",
+            "Filter rejected",
+        ] {
+            assert!(!primary.contains(hidden), "{hidden}");
+        }
+    }
+}
+
+#[test]
+fn find_match_keys_wrap_highlight_and_jump_without_editing_the_private_draft() {
+    for mode in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        cmd.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let profile = r#"{"session.find.next":"enter,f6","session.find.previous":"ctrl+g","prompt.steer.busy":"enter"}"#;
+        let file = paths.data_dir.join("tui-keys.json");
+        fs::write(&file, profile).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"UNSENT_FIND\x06reply");
+        screen.check(
+            &mut term,
+            &[
+                "1/2",
+                "Enter  next",
+                "Tab  jump",
+                "F6  next",
+                "Ctrl+G  previous",
+            ],
+            &["F3 / Shift+F3"],
+        );
+        for (bytes, progress) in [
+            (b"\r".as_slice(), "2/2"),
+            (b"\x1b[17~".as_slice(), "1/2"),
+            (b"\x07".as_slice(), "2/2"),
+            (b"\x1b[13;2u".as_slice(), "1/2"),
+            (b"\r".as_slice(), "2/2"),
+        ] {
+            term.send(bytes);
+            screen.wait(&mut term, &[progress, "Tab  jump"]);
+        }
+        term.send(b"\t");
+        screen.check(
+            &mut term,
+            &["UNSENT_FIND", "older_reply"],
+            &["Tab  jump", "2/2"],
+        );
+        term.send(b"\x06reply");
+        screen.wait(&mut term, &["1/2", "Enter  next"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["UNSENT_FIND"], &["Tab  jump", "1/2"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(fs::read_to_string(file).unwrap(), profile);
+        let primary = Pty::primary(&term.bytes);
+        assert!(
+            !primary.contains("UNSENT_FIND")
+                && !primary.contains("older_reply")
+                && !primary.contains("Tab  jump")
+        );
+    }
+}
+
+#[test]
 fn enhanced_find_opens_only_for_its_current_physical_binding_in_both_layouts() {
     for mode in ["tui", "mini"] {
         for binding in [None, Some("none"), Some("f4")] {

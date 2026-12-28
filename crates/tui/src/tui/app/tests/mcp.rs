@@ -217,6 +217,187 @@ async fn mcp_picker_requires_a_visible_review_and_guards_the_same_session() {
     assert!(provider.turn_requests().is_empty());
 }
 
+fn mcp_confirm_effects(host: &mut Host) -> Vec<Effect> {
+    // Inspect effects without ever connecting a peer for an invalid action.
+    host.state.handle_key(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        Instant::now(),
+    )
+}
+
+#[tokio::test]
+async fn mcp_selection_guard_drops_incomplete_filters_and_never_refreshes_an_old_choice() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(&(entry("demo", false) + &entry("other", false)));
+    let mut host = test_host(&fixture).await;
+    for command in ["/mcps", "/status mcp"] {
+        submit_draft(&mut host, command).await;
+        let health = menu(&host).status_only();
+        for bad in [
+            "x".repeat(crate::tui::paste::MAX_PASTE_BYTES + 1),
+            format!("{}東", " ".repeat(124)),
+            "\n".into(),
+            "\u{2067}".into(),
+        ] {
+            host.state.handle_paste("demo");
+            assert_eq!(menu(&host).selection().unwrap().name, "demo");
+            assert!(draw(&mut host).contains("Disabled by default"));
+            host.handle_terminal_event(Event::Paste(bad)).await;
+            assert!(menu(&host).selection().is_none());
+            if let Overlay::Mcp(picker) = &mut host.state.overlay {
+                picker.rows[1].status = "updated".into();
+            }
+            assert!(host.sync_mcp_picker());
+            let view = fork_picker::draw(&mut host, 42, 12);
+            assert!(
+                view.contains("Filter rejected") && view.contains("Ctrl+U"),
+                "{view}"
+            );
+            assert!(!view.contains("demo") && !view.contains("Confirm"));
+            assert!(menu(&host).query.is_empty());
+            for code in [
+                KeyCode::Enter,
+                KeyCode::Tab,
+                KeyCode::F(5),
+                KeyCode::Backspace,
+            ] {
+                host_key_plain(&mut host, code).await;
+            }
+            let repeat = KeyEvent::new_with_kind(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Repeat,
+            );
+            assert!(host.state.handle_key(repeat, Instant::now()).is_empty());
+            host.state.handle_paste("demo");
+            assert!(menu(&host).selection().is_none());
+            assert!(menu(&host).ticket.is_none());
+            assert_eq!(menu(&host).status_only(), health);
+            host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+            assert_eq!(menu(&host).matches.len(), 2);
+            let query = "🦊".repeat(128);
+            host.state.handle_paste(&query);
+            assert_eq!(menu(&host).query, query);
+            host_key_plain(&mut host, KeyCode::Char('a')).await;
+            assert!(draw(&mut host).contains("Filter rejected"));
+            host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        }
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    submit_draft(&mut host, &format!("/mcps demo{}X", " ".repeat(124))).await;
+    assert!(draw(&mut host).contains("Filter rejected"));
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    host.state.handle_paste("demo");
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert_eq!(menu(&host).selection().unwrap().name, "demo");
+    assert!(host.runtime.mcp.servers().is_empty() && provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_selection_guard_requires_a_new_review_if_pasted_at_confirmation() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(&(entry("demo", false) + &entry("other", false)));
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("private unchanged");
+    host.show_mcp(host.session_id, "demo".into());
+    for paste in [
+        "other".into(),
+        String::new(),
+        "x".repeat(crate::tui::paste::MAX_PASTE_BYTES + 1),
+    ] {
+        assert!(draw(&mut host).contains("demo"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(draw(&mut host).contains("Ctrl+Y Confirm"));
+        host.handle_terminal_event(Event::Paste(paste)).await;
+        assert!(mcp_confirm_effects(&mut host).is_empty());
+        let blocked = draw(&mut host);
+        assert!(
+            blocked.contains("Paste ignored") && !blocked.contains("Ctrl+Y"),
+            "{blocked}"
+        );
+        assert!(mcp_confirm_effects(&mut host).is_empty());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(menu(&host).selection().unwrap().name, "demo");
+        assert_eq!(host.state.composer.text(), "private unchanged");
+    }
+    assert!(host.runtime.mcp.servers().is_empty() && provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_selection_guard_disarms_on_resize_focus_and_changed_route() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(&entry("demo", false));
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/mcps demo").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(draw(&mut host).contains("Ctrl+Y Confirm"));
+    host.handle_terminal_event(Event::Resize(80, 17)).await;
+    assert!(mcp_confirm_effects(&mut host).is_empty());
+    assert!(host.awaiting_confirmation_frame());
+    assert!(draw(&mut host).contains("Ctrl+Y Confirm"));
+    host.handle_terminal_event(Event::FocusLost).await;
+    assert!(mcp_confirm_effects(&mut host).is_empty());
+    assert!(!draw(&mut host).contains("Ctrl+Y"));
+    host.handle_terminal_event(Event::FocusGained).await;
+    assert!(mcp_confirm_effects(&mut host).is_empty());
+    assert!(draw(&mut host).contains("Ctrl+Y Confirm"));
+    let old = menu(&host).ticket.unwrap();
+    host.state.transcript_epoch = host.state.transcript_epoch.wrapping_add(1);
+    assert!(mcp_confirm_effects(&mut host).is_empty());
+    assert!(host.sync_mcp_picker());
+    assert!(menu(&host).ticket.is_none());
+    host.execute_effect(Effect::ToggleMcp(old)).await;
+    assert!(!menu(&host).working && host.runtime.mcp.servers().is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_selection_guard_binds_physical_confirmation_to_one_screen_and_row() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(&(entry("demo", false) + &entry("other", false)));
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/mcps").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let ticket = menu(&host).ticket.unwrap();
+    let effect = Effect::ToggleMcp(ticket);
+    assert!(host.awaiting_confirmation_frame());
+    assert!(draw(&mut host).contains("Ctrl+Y Confirm"));
+    host.execute_effect(effect.clone()).await;
+    assert!(!menu(&host).working);
+    draw(&mut host);
+    if let Overlay::Mcp(picker) = &mut host.state.overlay {
+        // The new size can be observed before its Resize event.
+        picker.check_screen(ratatui::layout::Size::new(99, 22));
+    }
+    assert!(mcp_confirm_effects(&mut host).is_empty());
+    draw(&mut host);
+    assert_eq!(mcp_confirm_effects(&mut host), [Effect::ToggleMcp(ticket)]);
+    assert!(mcp_confirm_effects(&mut host).is_empty());
+    for index in [1, 0] {
+        if let Overlay::Mcp(picker) = &mut host.state.overlay {
+            picker.selected = index;
+        }
+        host.execute_effect(effect.clone()).await;
+        assert!(!menu(&host).working);
+    }
+    draw(&mut host);
+    assert_eq!(mcp_confirm_effects(&mut host), [Effect::ToggleMcp(ticket)]);
+    if let Overlay::Mcp(picker) = &mut host.state.overlay {
+        picker.rows[1].status = "changed".into();
+    }
+    host.execute_effect(effect).await;
+    assert!(host.state.overlay.is_none());
+    assert!(host.runtime.mcp.servers().is_empty() && provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn mcp_picker_never_reassigns_a_disconnected_tools_permission_namespace() {
     let provider = MockAnthropic::start().await;

@@ -11,11 +11,16 @@ pub(super) struct Stroke {
 }
 
 impl Stroke {
-    pub(super) const BUSY_ENTER: Self = Self {
+    pub(super) const PLAIN_ENTER: Self = Self {
         code: KeyCode::Enter,
         mods: Mods::NONE,
         leader: false,
     };
+
+    pub(super) fn plain_enter(raw: &str) -> Option<Self> {
+        (raw.eq_ignore_ascii_case("enter") || raw.eq_ignore_ascii_case("return"))
+            .then_some(Self::PLAIN_ENTER)
+    }
 
     pub(super) fn pressed(key: KeyEvent, leader: bool) -> Self {
         let mut mods = key.modifiers;
@@ -155,7 +160,7 @@ impl Stroke {
     // Labels are for display. Only round-trip exact, representable
     // physical strokes through the same parser used at startup.
     pub(super) fn token(self) -> Option<String> {
-        if self == Self::BUSY_ENTER {
+        if self == Self::PLAIN_ENTER {
             return Some("enter".into());
         }
         let mut token = self.label("").trim().to_ascii_lowercase();
@@ -172,8 +177,19 @@ impl Stroke {
     // Permit plain editing keys only within the editor. They must never
     // switch chats, move focus out of the prompt or become a prefix.
     pub(super) fn accepted_by(self, action: Action) -> bool {
-        if action == Action::BusySteer || self == Self::BUSY_ENTER {
-            return action == Action::BusySteer && self == Self::BUSY_ENTER;
+        if action == Action::BusySteer || self == Self::PLAIN_ENTER {
+            return matches!(action, Action::BusySteer | Action::FindNext)
+                && self == Self::PLAIN_ENTER;
+        }
+        if action.scope() == super::Scope::Find {
+            // Keep printable input, IME chords, page keys, Tab, Escape,
+            // Shift+Enter, interruption and all queue controls untouched.
+            return !self.leader
+                && match self.code {
+                    KeyCode::F(2..=7 | 10) => (self.mods - Mods::SHIFT).is_empty(),
+                    KeyCode::Char('g') => self.mods - Mods::SHIFT == Mods::CONTROL,
+                    _ => false,
+                };
         }
         if action.scope() == super::Scope::Queue {
             // Preserve filter text, motion and the fixed review controls.

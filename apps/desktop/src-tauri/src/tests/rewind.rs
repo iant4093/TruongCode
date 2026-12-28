@@ -347,7 +347,8 @@ impl ReviewHost {
             .prepare_session_turn_undo(
                 &self.session.to_string(),
                 &self.prompt.to_string(),
-                &self.workspace,
+                Some(&self.workspace),
+                None,
             )
             .await
             .unwrap();
@@ -356,7 +357,12 @@ impl ReviewHost {
     }
     async fn undo_turn(&self, ticket: Uuid) -> Result<Value, String> {
         self.app
-            .undo_session_turn(&self.session.to_string(), &self.prompt.to_string(), ticket)
+            .undo_session_turn(
+                &self.session.to_string(),
+                &self.prompt.to_string(),
+                ticket,
+                false,
+            )
             .await
             .map(|v| serde_json::to_value(v).unwrap())
     }
@@ -488,7 +494,7 @@ async fn turn_undo_redo_fails_closed_on_owner_discard_project_archive_or_message
         let messages = f.repository.load_messages(f.session).unwrap();
         assert!(
             f.app
-                .redo_session_turn(&f.session.to_string(), ticket)
+                .redo_session_turn(&f.session.to_string(), ticket, false)
                 .await
                 .is_err(),
             "case {change}"
@@ -517,14 +523,14 @@ async fn turn_undo_redo_keeps_a_busy_job_safe_and_revokes_the_receipt_when_leavi
         .unwrap();
     assert_eq!(
         f.app
-            .redo_session_turn(&f.session.to_string(), ticket)
+            .redo_session_turn(&f.session.to_string(), ticket, false)
             .await
             .unwrap_err(),
         "Close running terminals and jobs in this workspace before rewinding files."
     );
     drop(claim);
     f.app
-        .redo_session_turn(&f.session.to_string(), ticket)
+        .redo_session_turn(&f.session.to_string(), ticket, false)
         .await
         .unwrap();
     f.unchanged("after\n", 2);
@@ -536,7 +542,7 @@ async fn turn_undo_redo_keeps_a_busy_job_safe_and_revokes_the_receipt_when_leavi
         .unwrap();
     assert!(f
         .app
-        .redo_session_turn(&f.session.to_string(), ticket)
+        .redo_session_turn(&f.session.to_string(), ticket, false)
         .await
         .is_err());
     assert_eq!(f.fixture.read_workspace_file("edited.txt"), "before\n");
@@ -560,7 +566,12 @@ async fn turn_undo_oversized_file_has_actionable_failure_and_no_ticket() {
         .unwrap();
     let result = f
         .app
-        .prepare_session_turn_undo(&f.session.to_string(), &f.prompt.to_string(), &f.workspace)
+        .prepare_session_turn_undo(
+            &f.session.to_string(),
+            &f.prompt.to_string(),
+            Some(&f.workspace),
+            None,
+        )
         .await;
     assert_eq!(
         result.err().as_deref(),
@@ -571,5 +582,182 @@ async fn turn_undo_oversized_file_has_actionable_failure_and_no_ticket() {
     std::fs::rename(&saved, &path).unwrap();
     assert!(f.undo_turn(earlier).await.is_err());
     f.unchanged("after\n", 2);
+    f.stop().await;
+}
+
+impl ReviewHost {
+    fn keep_args(&self) -> Value {
+        use sha2::{Digest, Sha256};
+        let row = self.repository.get_session(self.session).unwrap().unwrap();
+        json!({
+            "sessionId":self.session,
+            "messageId":self.prompt,
+            "keepFiles":{
+                "expectedWorkspace":self.workspace,
+                "sessionCreatedAt":row.created_at,
+                "messageCreatedAt":1,
+                "sha256":format!("{:x}",Sha256::digest(b"change the project"))
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_files_undo_and_redo_require_their_own_confirmations_and_never_revisit_edits() {
+    use opencode_core::background_shells::BackgroundShells;
+    const PREPARE: &str = "prepare_session_turn_undo";
+    const UNDO: &str = "undo_session_turn";
+    const REDO: &str = "redo_session_turn";
+    let f = ReviewHost::start(SPAN).await;
+    let prior = f.repository.load_messages(f.session).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&f.app));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let args = f.keep_args();
+    for (key, value) in [
+        ("sessionCreatedAt", json!(0)),
+        ("messageCreatedAt", json!(2)),
+        ("sha256", json!("0".repeat(64))),
+        ("expectedWorkspace", json!("another project")),
+    ] {
+        let mut invalid = args.clone();
+        invalid["keepFiles"][key] = value;
+        assert!(invoke_ipc(&main, PREPARE, invalid).is_err());
+    }
+    let mut ambiguous = args.clone();
+    ambiguous["expectedWorkspace"] = json!(f.workspace);
+    assert!(invoke_ipc(&main, PREPARE, ambiguous).is_err());
+    let file_ticket = f.turn_preview().await;
+    let confirm = |ticket: &Value| json!({"sessionId":f.session,"messageId":f.prompt,"keepFiles":{"ticket":ticket}});
+    assert!(invoke_ipc(&main, UNDO, confirm(&json!(file_ticket))).is_err());
+    let plan = invoke_ipc(&main, PREPARE, args.clone()).unwrap();
+    let first = plan["ticket"].as_str().unwrap().parse().unwrap();
+    assert!(f.undo_turn(first).await.is_err());
+    let plan = invoke_ipc(&main, PREPARE, args.clone()).unwrap();
+    let second = plan["ticket"].as_str().unwrap().parse().unwrap();
+    assert!(f.apply(second).await.is_err());
+    f.unchanged("after\n", 2);
+    let claim = BackgroundShells::global()
+        .claim_workdir(&f.fixture.workspace)
+        .unwrap();
+    assert!(invoke_ipc(&main, PREPARE, args.clone()).is_err());
+    drop(claim);
+    // The normal review cannot treat this directory as the original file.
+    let edited = f.fixture.workspace.join("edited.txt");
+    std::fs::remove_file(&edited).unwrap();
+    std::fs::create_dir(&edited).unwrap();
+    assert!(f.preview().await.is_err());
+    let plan = invoke_ipc(&main, PREPARE, args.clone()).unwrap();
+    let ticket = &plan["ticket"];
+    assert_eq!(
+        plan,
+        json!({"ticket":ticket,"removed_messages":2,"files":[],"keeps_files":true})
+    );
+    let mut ambiguous = confirm(ticket);
+    ambiguous["ticket"] = ticket.clone();
+    assert!(invoke_ipc(&main, UNDO, ambiguous).is_err());
+    f.fixture
+        .write_workspace_file("new.txt", "changed after preview");
+    let undone = invoke_ipc(&main, UNDO, confirm(ticket)).unwrap();
+    assert_eq!(undone["snapshot"]["messages"], json!([]));
+    assert!(!undone.to_string().contains("change the project"));
+    assert!(!undone.to_string().contains("edited.txt"));
+    let redo = &undone["redo"]["ticket"];
+    assert_eq!(
+        undone["redo"],
+        json!({"ticket":redo,"restored_messages":2,"files":[],"keeps_files":true})
+    );
+    assert_ne!(ticket, redo);
+    assert!(edited.is_dir());
+    assert_eq!(
+        f.fixture.read_workspace_file("new.txt"),
+        "changed after preview"
+    );
+    assert!(invoke_ipc(&main, UNDO, confirm(ticket)).is_err());
+    assert!(invoke_ipc(&main, PREPARE, args).is_err());
+    assert!(invoke_ipc(&main, REDO, json!({"sessionId":f.session,"ticket":redo})).is_err());
+    let confirm = json!({"sessionId":f.session,"keepFiles":{"ticket":redo}});
+    let claim = BackgroundShells::global()
+        .claim_workdir(&f.fixture.workspace)
+        .unwrap();
+    assert!(invoke_ipc(&main, REDO, confirm.clone()).is_err());
+    drop(claim);
+    f.fixture
+        .write_workspace_file("deleted.txt", "rewritten after undo");
+    invoke_ipc(&main, REDO, confirm.clone()).unwrap();
+    assert!(invoke_ipc(&main, REDO, confirm).is_err());
+    assert_eq!(f.repository.load_messages(f.session).unwrap(), prior);
+    assert_eq!(f.repository.list_snapshots(f.session).unwrap().len(), 1);
+    assert!(edited.is_dir());
+    assert_eq!(
+        f.fixture.read_workspace_file("new.txt"),
+        "changed after preview"
+    );
+    assert_eq!(
+        f.fixture.read_workspace_file("deleted.txt"),
+        "rewritten after undo"
+    );
+    assert_eq!(f.provider.request_count(), 0);
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_files_invalidates_after_document_replacement_or_a_pending_redo() {
+    let f = ReviewHost::start(SPAN).await;
+    let session = f.session.to_string();
+    let message = f.prompt.to_string();
+    let review = || {
+        f.app.prepare_session_turn_undo(
+            &session,
+            &message,
+            None,
+            Some(serde_json::from_value(f.keep_args()["keepFiles"].clone()).unwrap()),
+        )
+    };
+    let plan = serde_json::to_value(review().await.unwrap()).unwrap();
+    f.app.disconnect_reviews(false);
+    let ticket = plan["ticket"].as_str().unwrap().parse().unwrap();
+    assert!(f
+        .app
+        .undo_session_turn(&session, &message, ticket, true)
+        .await
+        .is_err());
+    f.unchanged("after\n", 2);
+    // Undo a later request. The original prompt still exists and would
+    // otherwise be eligible, but its undo would replace the pending redo.
+    let later = test_message(f.session, Role::User, vec![MessagePart::text("next")], 3);
+    f.repository.append_message(&later).unwrap();
+    let id = later.id.to_string();
+    let review_later = f
+        .app
+        .prepare_session_turn_undo(&session, &id, Some(&f.workspace), None)
+        .await
+        .unwrap();
+    let ticket = serde_json::to_value(review_later).unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let reply = f
+        .app
+        .undo_session_turn(&session, &id, ticket, false)
+        .await
+        .unwrap();
+    let ticket = serde_json::to_value(reply).unwrap()["redo"]["ticket"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    f.unchanged("after\n", 2);
+    assert!(review().await.is_err());
+    f.app
+        .redo_session_turn(&session, ticket, false)
+        .await
+        .unwrap();
+    f.unchanged("after\n", 3);
     f.stop().await;
 }

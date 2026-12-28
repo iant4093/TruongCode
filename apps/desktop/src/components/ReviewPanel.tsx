@@ -226,6 +226,7 @@ import type { TurnView } from '../lib/ledger';
 import { MAX_REVIEW_PATH_QUERY, reviewPaths } from '../lib/reviewPaths';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
 import { reviewFileKeys, stepReviewFile, stepReviewHunk } from '../lib/reviewKeys';
+import { useReviewActivation } from '../lib/reviewActivation';
 import type { HunkStep } from '../lib/reviewHunks';
 import { ReviewHunks } from './ReviewHunks';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
@@ -920,6 +921,11 @@ export function ReviewPanel({
     view,
   );
   const displayDiff = context.view?.diff ?? selected?.diff ?? '';
+  // A → B → A also retires an in-progress press, without replacing the
+  // focused button when the user browses the file list.
+  const fileRevision = useMemo(() => Symbol(), [view, review, selected, canOpenFile, fileRequest,
+    native, change, refreshKey, reloadKey, selectedCollapsed, context.view, context.pending, markScope, checked]);
+  const fileActivation = useReviewActivation(fileRevision);
   const imageReady = !!imageCurrent && native && canOpenFile && inList && !fileRequest && !patchBusy &&
     !pinnedComment && !selectionQuote && loadedFor.current?.refreshKey === refreshKey &&
     loadedFor.current?.reloadKey === reloadKey && commentProject?.workspace === workspace;
@@ -3388,10 +3394,11 @@ export function ReviewPanel({
                         <span className="diff-stat-del">−{selected.deletions}</span>
                       </span>
                       {markScope && inList && (
-                        <label className="review-mark-file tabular" title={progress + ' · Resets on refresh'}>
+                        <label {...fileActivation} className="review-mark-file tabular" title={progress + ' · Resets on refresh'}>
                           <input type="checkbox" checked={!!reviewed?.has(activeIndex)}
                             aria-label="Mark file reviewed" aria-description={progress}
-                            onChange={() => {
+                            onChange={(event) => {
+                              if (event.nativeEvent.defaultPrevented) return;
                               const next = new Set(reviewed);
                               if (!next.delete(activeIndex)) next.add(activeIndex);
                               setChecked({ scope: markScope, indices: next });
@@ -3417,7 +3424,7 @@ export function ReviewPanel({
                         aria-label="File diff actions"
                       >
                         {canOpenFile && fileTarget && navigation && (
-                          <button type="button" className="icon-button review-diff-action review-open-file"
+                          <button {...fileActivation} type="button" className="icon-button review-diff-action review-open-file"
                             data-review-source-path={fileTarget.path}
                             title={fileTargetLabel(fileTarget)} aria-label={fileTargetLabel(fileTarget)}
                             onClick={(event) => navigation.open(fileTarget, event.currentTarget)}>
@@ -3425,7 +3432,7 @@ export function ReviewPanel({
                           </button>
                         )}
                         {context.available && (
-                          <button type="button"
+                          <button {...fileActivation} type="button"
                             className={'icon-button review-diff-action ' + (historical ? 'review-commit-context' : 'review-context')}
                             aria-label={context.pending ? context.title : historical ? 'Commit context' : 'Show unchanged lines'}
                             aria-pressed={!!context.view} aria-disabled={context.blocked || undefined}
@@ -3477,6 +3484,7 @@ export function ReviewPanel({
                         )}
                         {selectedCollapsible && (
                           <button
+                            {...fileActivation}
                             type="button"
                             className="icon-button review-diff-action review-collapse-file"
                             aria-label={selectedCollapsed ? 'Expand file' : 'Collapse file'}
@@ -3498,6 +3506,7 @@ export function ReviewPanel({
                           </button>
                         )}
                         <button
+                          {...fileActivation}
                           type="button"
                           className="icon-button review-diff-action review-copy-file-patch"
                           aria-label="Copy file patch"
@@ -3513,6 +3522,7 @@ export function ReviewPanel({
                           <Copy size={13} strokeWidth={1.9} aria-hidden="true" />
                         </button>
                         <button
+                          {...fileActivation}
                           type="button"
                           className="icon-button review-diff-action review-export-file-patch"
                           aria-label="Export file patch"

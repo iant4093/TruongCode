@@ -130,6 +130,19 @@ pub(crate) mod interrupt;
 mod language_tools;
 mod live_provider;
 pub(crate) use live_provider::offline_catalog;
+
+/// Recheck an already reviewed model and provider against the same bounded,
+/// regular catalog source used by live selections, without reading a key.
+pub fn catalog_route_current(
+    paths: &ConfigPaths,
+    reviewed: opencode_integrations::config::ResolvedModel<'_>,
+) -> bool {
+    offline_catalog(paths).is_some_and(|catalog| {
+        opencode_integrations::config::resolve_model(&catalog, &reviewed.model.id)
+            .is_ok_and(|current| current == reviewed)
+    })
+}
+
 pub(crate) mod model_choice;
 mod model_directory;
 pub use model_choice::NewChatModel;
@@ -3259,6 +3272,47 @@ fn build_provider(
             .with_model_aliases(&provider.model_aliases)
             .with_cache_workspace(workspace_root),
         ),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_route_current_requires_one_unchanged_route_from_a_regular_source() {
+    use opencode_integrations::config::{catalog_for, resolve_model, BUNDLED_MODELS_TOML};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let paths =
+        ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+    let catalog = catalog_for(&paths).unwrap();
+    let selected = resolve_model(&catalog, "gpt-4.1").unwrap();
+    assert!(catalog_route_current(&paths, selected));
+    assert!(!paths.user_model_catalog().exists());
+    let optional = paths.user_model_catalog();
+    std::fs::create_dir_all(optional.parent().unwrap()).unwrap();
+    std::fs::write(&optional, "").unwrap();
+    assert!(catalog_route_current(&paths, selected));
+    std::fs::write(&optional, "invalid [").unwrap();
+    assert!(!catalog_route_current(&paths, selected));
+
+    let file = root.join("explicit.toml");
+    let explicit = paths.with_model_catalog(&file);
+    assert!(!catalog_route_current(&explicit, selected));
+    std::fs::write(&file, BUNDLED_MODELS_TOML).unwrap();
+    let own = catalog_for(&explicit).unwrap();
+    let choice = resolve_model(&own, "gpt-4.1").unwrap();
+    assert!(catalog_route_current(&explicit, choice));
+    let changed = format!("{BUNDLED_MODELS_TOML}\n[[models]]\nid='gpt-4.1'\nprovider='openai'\ncontext_window=4096\nmax_output=256\n");
+    std::fs::write(&file, changed).unwrap();
+    assert!(!catalog_route_current(&explicit, choice));
+    std::fs::write(&file, BUNDLED_MODELS_TOML).unwrap();
+    let other = root.join("another.toml");
+    std::fs::hard_link(&file, &other).unwrap();
+    assert!(!catalog_route_current(&explicit, choice));
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&other, &file).unwrap();
+        assert!(!catalog_route_current(&explicit, choice));
     }
 }
 

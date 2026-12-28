@@ -50,7 +50,7 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let count = menu.matches().count();
-        let rows = usize::from(inner.height.saturating_sub(1)).min(6);
+        let rows = usize::from(inner.height.saturating_sub(1)).min(7);
         let start = super::visible_window(menu.index, count, rows);
         let mut lines = Vec::with_capacity(rows + 1);
         for (i, action) in menu.matches().enumerate().skip(start).take(rows) {
@@ -138,7 +138,9 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         if review.paste_blocked {
             "Paste ignored"
         } else if review.fork.is_none() && review.source.message.is_some() && page.complete() {
-            if width >= 50 {
+            if width >= 65 {
+                "⇥ Tab · ↵ Line break · U Undo · R Rewind · J Jump · K Keep files"
+            } else if width >= 50 {
                 "⇥ Tab · ↵ Line break · U Undo · R Rewind · J Jump"
             } else {
                 "⇥ Tab ↵ Line break  U Undo R Rewind J Jump"
@@ -232,21 +234,33 @@ fn draw_scope<'a>(
         changes.push_str("No workspace files will change.")
     }
     let (previous, blocked, title, verb, option, warning, confirm) = match scope {
-        Scope::Undo(review) if review.reuse.is_some() => (
-            &review.page,
-            review.paste_blocked,
-            "Undo from this prompt?",
-            "Undo",
-            if !review.source.reusable_prompt() {
-                "Attached or forwarded data stays out of drafts."
-            } else if review.reuse == Some(true) {
-                "D Reuse prompt as unsent draft [on]"
-            } else {
-                "D Reuse prompt as unsent draft [off]"
-            },
-            "Redo until new work, scope change or exit",
-            "Ctrl+U Undo · PgUp/Dn Review · Esc Back",
-        ),
+        Scope::Undo(review) if review.reuse.is_some() => {
+            let keep_files =
+                matches!(&review.rewind, Some(Rewind::Ready(preview)) if preview.keeps_files());
+            (
+                &review.page,
+                review.paste_blocked,
+                if keep_files {
+                    "Undo messages and keep files?"
+                } else {
+                    "Undo from this prompt?"
+                },
+                "Undo",
+                if !review.source.reusable_prompt() {
+                    "Attached or forwarded data stays out of drafts."
+                } else if review.reuse == Some(true) {
+                    "D Reuse prompt as unsent draft [on]"
+                } else {
+                    "D Reuse prompt as unsent draft [off]"
+                },
+                "Redo until new work, scope change or exit",
+                if keep_files {
+                    "Ctrl+K Undo messages · Esc Back"
+                } else {
+                    "Ctrl+U Undo · PgUp/Dn Review · Esc Back"
+                },
+            )
+        }
         Scope::Undo(review) => (
             &review.page,
             review.paste_blocked,

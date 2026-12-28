@@ -14,6 +14,8 @@ export type RewindDisplay = {
 
 export type RewindTarget = {
   mode?: 'undo' | 'redo';
+  keepFiles?: boolean;
+  typedCommand?: boolean;
   sessionId: string;
   createdAt: number;
   workspace: string;
@@ -82,10 +84,11 @@ const actions = new Set(['restore', 'recreate', 'remove', 'absent']);
 
 /** Never silently omit a path from the confirmation, even if other rows
  * were valid. Clone the bounded projection, ignoring any extra fields. */
-export function rewindPreview(reply: SessionRewindPreview, workspace: string): SessionRewindPreview | null {
+export function rewindPreview(reply: SessionRewindPreview, workspace: string, keepFiles = false): SessionRewindPreview | null {
   if (!validRewindTicket(reply?.ticket) || !validAccessWorkspace(workspace) ||
       !Number.isSafeInteger(reply.removed_messages) || reply.removed_messages < 1 ||
-      !Array.isArray(reply.files) || reply.files.length > 512) return null;
+      !Array.isArray(reply.files) || reply.files.length > 512 ||
+      (keepFiles ? reply.keeps_files !== true || reply.files.length !== 0 : reply.keeps_files !== undefined)) return null;
   const encoder = new TextEncoder();
   const seen = new Set<string>();
   const files: SessionRewindPreview['files'] = [];
@@ -99,5 +102,6 @@ export function rewindPreview(reply: SessionRewindPreview, workspace: string): S
     seen.add(key);
     files.push({ path: item.path, action: item.action });
   }
-  return { ticket: reply.ticket, removed_messages: reply.removed_messages, files };
+  return { ticket: reply.ticket, removed_messages: reply.removed_messages, files,
+    ...(keepFiles ? { keeps_files: true } : {}) };
 }

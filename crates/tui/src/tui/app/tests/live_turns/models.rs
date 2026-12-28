@@ -49,6 +49,152 @@ fn another(host: &Host, model: &str) -> Uuid {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_session_destination_refuses_ambiguous_models_and_providers_without_losing_drafts() {
+    let left = MockAnthropic::start().await;
+    let right = MockAnthropic::start().await;
+    for duplicate_provider in [false, true] {
+        let fixture = TuiFixture::new(&left.base_url);
+        add_provider(&fixture, &right, true);
+        let path = fixture.paths.model_catalog.as_ref().unwrap();
+        let mut catalog = std::fs::read_to_string(path).unwrap();
+        if duplicate_provider {
+            catalog.push_str(&format!(
+                "\n[[providers]]\nid='{PROVIDER}'\nkind='anthropic'\nbase_url='{}'\napi_key_env='PRIVATE_CONFLICT_ENV'\n",
+                left.base_url
+            ));
+        } else {
+            catalog.push_str(&format!("\n[[models]]\nid='{MODEL}'\nprovider='anthropic'\ncontext_window=4096\nmax_output=512\n"));
+        }
+        std::fs::write(path, catalog).unwrap();
+        let mut host = test_host(&fixture).await;
+        let db = host.runtime.repository.clone();
+        let first = host.session_id;
+        let next = another(&host, MODEL);
+        // Even automatic repair of a stale agent is a write to the rejected chat.
+        db.set_session_agent(next, Some("unavailable-agent"))
+            .unwrap();
+        let owner = db.get_session(first).unwrap().unwrap();
+        let destination = db.get_session(next).unwrap().unwrap();
+        let broker = host.questions.clone();
+        let runner = host.runner.config().provider.clone();
+        let tabs = host.state.tabs.open.len();
+        host.state.composer.set_text("private unsent draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        for from_tab in [false, true, false] {
+            if from_tab {
+                assert!(host.visit_tab(&owner, &destination).await.is_err());
+            } else {
+                host.execute_effect(Effect::LoadSession(next)).await;
+            }
+            assert_eq!(host.session_id, first);
+            assert_eq!(host.state.session_id, Some(first));
+            assert_eq!(host.state.tabs.open.len(), tabs);
+            assert_eq!(host.state.composer.text(), "private unsent draft");
+            assert_eq!(host.state.composer.cursor(), cursor);
+            assert_eq!(host.runner.config().session_id, first);
+            assert!(Arc::ptr_eq(&runner, &host.runner.config().provider));
+            assert!(Arc::ptr_eq(&broker, &host.questions));
+            assert_eq!(db.get_session(first).unwrap().as_ref(), Some(&owner));
+            assert_eq!(db.get_session(next).unwrap().as_ref(), Some(&destination));
+            assert_eq!(
+                db.get_session_agent(next).unwrap().as_deref(),
+                Some("unavailable-agent")
+            );
+            let screen = rendered_screen(&host.state);
+            assert!(!screen.contains("PRIVATE_CONFLICT_ENV") && !screen.contains(PROVIDER));
+        }
+        let cheap = another(&host, "test-cheap");
+        host.execute_effect(Effect::LoadSession(cheap)).await;
+        assert_eq!(host.session_id, cheap);
+        assert_eq!(host.runtime.model.id, "test-cheap");
+        host.load_session(first).await;
+        assert_eq!(host.state.composer.text(), "private unsent draft");
+    }
+    assert!(left.turn_requests().is_empty() && right.turn_requests().is_empty());
+    left.shutdown();
+    right.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_session_destination_requires_the_original_provider_and_a_working_key_before_switching(
+) {
+    let left = MockAnthropic::start().await;
+    let right = MockAnthropic::start_scripted(vec![text_sse("right provider")]).await;
+    let fixture = TuiFixture::new(&left.base_url);
+    add_provider(&fixture, &right, false);
+    let mut host = test_host(&fixture).await;
+    let owner = host.session_id;
+    let other = another(&host, MODEL);
+    let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+    let original = std::fs::read_to_string(catalog).unwrap();
+    let changed = original.replace(
+        right.base_url.trim_end_matches('/'),
+        left.base_url.trim_end_matches('/'),
+    );
+    assert_ne!(original, changed);
+    host.state.composer.set_text("hold this draft");
+    host.load_session(other).await;
+    assert_eq!(host.session_id, owner);
+    assert_eq!(host.state.composer.text(), "hold this draft");
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key(PROVIDER, "restored-synthetic-key")
+        .unwrap();
+    std::fs::write(catalog, changed).unwrap();
+    host.load_session(other).await;
+    assert_eq!(host.session_id, owner);
+    assert_eq!(host.state.composer.text(), "hold this draft");
+    assert!(left.turn_requests().is_empty() && right.turn_requests().is_empty());
+    std::fs::write(catalog, original).unwrap();
+    host.load_session(other).await;
+    assert_eq!(host.session_id, other);
+    assert_eq!(host.runner.config().model.id, MODEL);
+    assert_eq!(host.runtime.model.provider, PROVIDER);
+    submit_draft(&mut host, "destination message").await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    host.load_session(owner).await;
+    assert_eq!(host.state.composer.text(), "hold this draft");
+    let requests = right.turn_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("destination message"));
+    assert!(!requests[0].contains("hold this draft"));
+    assert!(left.turn_requests().is_empty());
+    left.shutdown();
+    right.shutdown();
+}
+
+#[tokio::test]
+async fn saved_session_destination_recovers_a_missing_model_without_rewriting_it() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let other = another(&host, "unknown-legacy-model");
+    let db = host.runtime.repository.clone();
+    let saved = db.get_session(other).unwrap().unwrap();
+    host.state.composer.set_text("still here");
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let original = std::fs::read_to_string(path).unwrap();
+    let changed = format!("{original}\n[[models]]\nid='test-model'\nprovider='anthropic'\ncontext_window=4096\nmax_output=512\n");
+    std::fs::write(path, changed).unwrap();
+    host.load_session(other).await;
+    assert_eq!(host.session_id, source);
+    assert_eq!(host.state.composer.text(), "still here");
+    std::fs::write(path, original).unwrap();
+    host.load_session(other).await;
+    assert_eq!(host.session_id, other);
+    assert_eq!(host.runner.config().model.id, "test-model");
+    assert!(rendered_screen(&host.state).contains("Saved model unavailable"));
+    assert_eq!(db.get_session(other).unwrap().unwrap(), saved);
+    host.load_session(source).await;
+    assert_eq!(host.state.composer.text(), "still here");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn switching_between_live_provider_tabs_keeps_routes_questions_and_drafts_separate() {
     let left = MockAnthropic::start_scripted(vec![
         tool_use_sse("provider-one", "question", &question_args_one()),

@@ -5,7 +5,7 @@ mod form;
 pub(super) mod screen;
 
 use super::{Cli, BIN_NAME};
-use clap::{Command, CommandFactory, Parser};
+use clap::{Command, CommandFactory, FromArgMatches, Parser};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use form::{children, Field};
 use std::ffi::OsString;
@@ -18,7 +18,15 @@ pub fn parse() -> Result<Option<Cli>, &'static str> {
     let wizard = requested(&mut args)?;
     super::logging::position_level(&mut args);
     if !wizard {
-        return Ok(Some(Cli::parse_from(args)));
+        let cli = Cli::try_parse_from(&args).unwrap_or_else(|error| {
+            if error.kind() == clap::error::ErrorKind::MissingRequiredArgument {
+                if let Some(cli) = missing_fork_source(&args) {
+                    return cli;
+                }
+            }
+            error.exit()
+        });
+        return Ok(Some(cli));
     }
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err("--wizard needs interactive stdin and stderr. No command was run.");
@@ -38,6 +46,21 @@ pub fn parse() -> Result<Option<Cli>, &'static str> {
         let _ = writeln!(io::stderr(), "Wizard cancelled.");
     }
     Ok(result)
+}
+
+// Only this specific OpenCode startup error has a wire representation.
+// Ask Clap again with the one requirement removed. Other missing arguments,
+// conflicts, aliases and literal flags following -- keep their usual meaning.
+// The dispatch guard reports this before logging or starting the run.
+fn missing_fork_source(args: &[OsString]) -> Option<Cli> {
+    let matches = Cli::command()
+        .mut_subcommand("run", |run| {
+            run.mut_arg("fork", |arg| arg.requires(clap::builder::Resettable::Reset))
+        })
+        .try_get_matches_from(args)
+        .ok()?;
+    let cli = Cli::from_arg_matches(&matches).ok()?;
+    cli.missing_fork_source().then_some(cli)
 }
 
 fn requested(args: &mut Vec<OsString>) -> Result<bool, &'static str> {

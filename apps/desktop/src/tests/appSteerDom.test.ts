@@ -6,7 +6,10 @@ import { App } from '../App';
 import type { AgentEvent, ComposerCommand, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
-import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS, queueForSession } from '../lib/followups';
+import {
+  allSessionPrompts, enqueuePrompt, FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS,
+  pauseForDraft, queueForSession, saveQueueStore,
+} from '../lib/followups';
 import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, loadPromptHistory, saveDrafts } from '../lib/drafts';
 import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
@@ -257,6 +260,148 @@ const finishRun = async () => {
   displayed = idle();
   await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 2 });
 };
+
+const pendingChat = (sessionId = SESSION_ID) => ({
+  kind: 'chat' as const, workspace: owner.workspace_path, sessionId, createdAt: owner.created_at,
+});
+function restoreQueue(...texts: string[]) {
+  let store = loadQueueStore();
+  for (const text of texts) store = enqueuePrompt(store, SESSION_ID, text, { target: pendingChat() }).store;
+  saveQueueStore(store);
+  return queued();
+}
+const sendNext = () => click(get('[aria-label="Send next queued prompt"]'));
+
+it.each(['idle', 'other', 'inconsistent'])('does not let an %s display drain on an unowned finish', async state => {
+  const rows = restoreQueue('Waiting for a real turn');
+  const source = state === 'idle' ? idle() : busy({
+    busy: state === 'inconsistent', running_session_ids: [SESSION_ID_2], running_session_id: SESSION_ID_2,
+  });
+  await mount(source);
+  await finishRun();
+  await finishRun();
+  expect(sends()).toEqual([]);
+  expect(queued()).toEqual(rows);
+  await sendNext();
+  expect(sends()).toEqual([['send_prompt', { prompt: rows[0].text, queueTarget: pendingChat() }]]);
+  expect(queued()).toEqual([]);
+});
+
+it.each(['manual', 'automatic', 'restart'])('pauses a refused %s attempt until explicitly resumed', async how => {
+  const rows = restoreQueue('Refused first', 'Next remains queued');
+  bridge.run.mockRejectedValueOnce('A denied attempt');
+  await mount(how === 'manual' ? idle() : busy());
+  if (how === 'manual') await sendNext();
+  else await finishRun();
+  expect(get('.followup-queue-note').textContent).toBe('Queue paused');
+  expect(get('.turn-bubble-text')).toBeNull();
+  const attempt = ['send_prompt', { prompt: rows[0].text, queueTarget: pendingChat() }];
+  await finishRun();
+  if (how === 'restart') {
+    act(() => root.unmount());
+    root = createRoot(host);
+    await mount(idle());
+    expect(get('.followup-queue-note').textContent).toBe('Queue paused');
+  }
+  await emit({ type: 'steer_injected', session_id: SESSION_ID, message_id: MESSAGE_ID, text: 'Other run' });
+  await finishRun();
+  expect(sends()).toEqual([attempt]);
+  expect(queued()).toEqual([pauseForDraft(rows[0]), rows[1]]);
+  expect(queued()[0].heldOnRestore).toBe(true);
+  await sendNext();
+  expect(sends()).toEqual([attempt, attempt]);
+  expect(queued()).toEqual([rows[1]]);
+  await finishRun();
+  expect(sends()).toEqual([attempt, attempt, ['send_prompt', { prompt: rows[1].text, queueTarget: pendingChat() }]]);
+  expect(queued()).toEqual([]);
+});
+
+it('sends the displayed run’s exact head once and retires stale removal actions during admission', async () => {
+  const rows = restoreQueue('Visible turn follow-up', 'Wait for the next turn');
+  let accept!: (result: { session_id: string; turn_id: string }) => void;
+  bridge.run.mockReturnValueOnce(new Promise(resolve => { accept = resolve; }));
+  await mount();
+  const remove = get('[aria-label="Remove queued prompt 1"]');
+  await finishRun();
+  await click(remove);
+  await finishRun();
+  expect(allSessionPrompts(loadQueueStore(), SESSION_ID)[0].delivery?.destination).toEqual(pendingChat());
+  await act(async () => accept({ session_id: SESSION_ID, turn_id: run }));
+  // An unowned finish must not have armed a drain on the next resync.
+  await act(async () => { await new Promise<void>(resolve => window.setTimeout(resolve, 0)); });
+  await click(remove);
+  expect(sends()).toEqual([['send_prompt', { prompt: rows[0].text, queueTarget: pendingChat() }]]);
+  expect(queued()).toEqual([rows[1]]);
+});
+
+it('drains an early finish only after the first send adopts its verified chat', async () => {
+  let accept!: () => void;
+  bridge.run.mockReturnValueOnce(new Promise(resolve => {
+    accept = () => resolve({
+      session_id: SESSION_ID, turn_id: run,
+      created_workspace: owner.workspace_path, created_session_at: owner.created_at,
+    });
+  }));
+  await mount({ ...idle(), session: null, sessions: [] });
+  await edit('Create this chat');
+  await submit();
+  await take('After adoption');
+  await finishRun();
+  expect(sends()).toHaveLength(1);
+  expect(queued()).toEqual([]);
+  await act(async () => accept());
+  await act(async () => { await new Promise<void>(resolve => window.setTimeout(resolve, 0)); });
+  expect(sends()).toHaveLength(2);
+  expect(sends()[1]).toEqual(['send_prompt', { prompt: 'After adoption', queueTarget: pendingChat() }]);
+  expect(queued()).toEqual([]);
+});
+
+it('drains only the genuine hidden owner when the displayed chat has a restored queue too', async () => {
+  const visible = restoreQueue('Visible and idle');
+  const target = pendingChat(SESSION_ID_2);
+  const other = session({ id: SESSION_ID_2, title: 'Hidden' });
+  const sessions = [session(), other];
+  saveQueueStore(enqueuePrompt(loadQueueStore(), SESSION_ID_2, 'Hidden follow-up', { target }).store);
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => name === 'send_prompt_to_session'
+    ? { session_id: SESSION_ID_2, turn_id: run } : invoke(name, args));
+  await mount(snapshot({ sessions, running_session_id: SESSION_ID_2, running_session_ids: [SESSION_ID_2] }));
+  displayed = snapshot({ sessions });
+  await emit({ type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 2 });
+  await finishRun();
+  expect(sends()).toHaveLength(1);
+  expect(sends()[0]).toMatchObject(['send_prompt_to_session', {
+    sessionId: SESSION_ID_2, prompt: 'Hidden follow-up', queueTarget: target,
+  }]);
+  expect(queued()).toEqual(visible);
+  expect(queueForSession(loadQueueStore(), SESSION_ID_2)).toEqual([]);
+});
+
+it('holds a refused background row without holding the displayed chat', async () => {
+  const visible = restoreQueue('Visible follow-up');
+  const target = pendingChat(SESSION_ID_2);
+  const other = session({ id: SESSION_ID_2, title: 'Hidden' });
+  const sessions = [session(), other];
+  saveQueueStore(enqueuePrompt(loadQueueStore(), SESSION_ID_2, 'Hidden follow-up', { target }).store);
+  const hidden = queueForSession(loadQueueStore(), SESSION_ID_2)[0];
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'send_prompt_to_session') throw new Error('Too many turns are running');
+    return invoke(name, args);
+  });
+  await mount(busy({ sessions, running_session_ids: [SESSION_ID, SESSION_ID_2] }));
+  displayed = busy({ sessions });
+  await emit({ type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 2 });
+  expect(queued()).toEqual(visible);
+  await finishRun();
+  expect(sends().map(([name, args]) => [name, args.prompt])).toEqual([
+    ['send_prompt_to_session', 'Hidden follow-up'], ['send_prompt', 'Visible follow-up'],
+  ]);
+  const waiting = queueForSession(loadQueueStore(), SESSION_ID_2);
+  expect(waiting).toEqual([pauseForDraft(hidden)]);
+  expect(waiting[0].heldOnRestore).toBe(true);
+  expect(queued()).toEqual([]);
+});
 
 const returnToDraft = (index = 0) =>
   get('[data-queue-index="' + index + '"] .followup-queue-draft') as HTMLButtonElement;

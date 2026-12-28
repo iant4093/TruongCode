@@ -1,6 +1,7 @@
 //! Connection names and live counts only. The overlay must never be given a
 //! command, URL, environment, credential, header, or raw transport error.
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Size;
 use std::fmt;
 use uuid::Uuid;
 
@@ -283,6 +284,14 @@ pub(super) fn connections<'a>(
 }
 
 #[derive(Clone, PartialEq)]
+struct Review {
+    screen: Size,
+    ticket: Uuid,
+    row: Row,
+    confirmed: bool,
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Picker {
     pub(super) view: View,
     pub(super) session: Uuid,
@@ -292,6 +301,9 @@ pub struct Picker {
     pub(super) selected: usize,
     pub(super) ticket: Option<Uuid>,
     pub(super) visible: bool,
+    pub(super) filter_rejected: bool,
+    pub(super) paste_blocked: bool,
+    review: Option<Review>,
     pub(super) working: bool,
     pub(super) route: Route,
     pub(super) painted: Option<usize>,
@@ -325,6 +337,9 @@ impl Picker {
             selected: 0,
             ticket: None,
             visible: false,
+            filter_rejected: false,
+            paste_blocked: false,
+            review: None,
             working: false,
             route,
             painted: None,
@@ -357,11 +372,49 @@ impl Picker {
     }
 
     pub(super) fn disarm_help(&mut self) {
+        self.review = None;
+        self.visible = false;
         self.pending = None;
         self.painted = None;
         if let Some(review) = &mut self.diagnosis {
             *review = Diagnosis::new(review.row, review.issue);
         }
+    }
+
+    pub(super) fn mark_review(&mut self, screen: Size) {
+        if let (Some(ticket), Some(row)) = (self.ticket, self.selection()) {
+            self.review = Some(Review {
+                screen,
+                ticket,
+                row: row.clone(),
+                confirmed: false,
+            });
+            self.visible = true;
+        }
+    }
+
+    pub(super) fn check_screen(&mut self, screen: Size) {
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|review| review.screen != screen)
+        {
+            self.disarm_help();
+        }
+    }
+
+    pub(super) fn reviewed(&self, ticket: Uuid, confirmed: bool) -> bool {
+        self.visible
+            && !self.working
+            && !self.filter_rejected
+            && !self.paste_blocked
+            && !self.status_only()
+            && self.ticket == Some(ticket)
+            && self.review.as_ref().is_some_and(|review| {
+                review.ticket == ticket
+                    && review.confirmed == confirmed
+                    && self.selection() == Some(&review.row)
+            })
     }
 
     fn help_request(&mut self, action: HelpAction) -> Vec<Effect> {
@@ -383,15 +436,29 @@ impl Picker {
         }
     }
 
+    pub(super) fn reject_filter(&mut self) {
+        self.disarm_help();
+        self.filter_rejected = true;
+        self.selected = 0;
+        self.query.clear();
+        self.matches.clear();
+    }
+
     pub(super) fn edit(&mut self, text: Option<&str>) {
         self.disarm_help();
-        if self.ticket.is_some() || self.diagnosis.is_some() {
+        if self.ticket.is_some() || self.diagnosis.is_some() || self.filter_rejected {
             return;
         }
         if let Some(text) = text {
             let room = 128usize.saturating_sub(self.query.chars().count());
-            self.query
-                .extend(text.chars().filter(|c| !c.is_control()).take(room));
+            if text.len() > 4 * room
+                || text.chars().count() > room
+                || text.chars().any(super::palette::unsafe_character)
+            {
+                self.reject_filter();
+                return;
+            }
+            self.query.push_str(text);
         } else {
             self.query.pop();
         }
@@ -476,6 +543,9 @@ impl AppState {
     }
 
     pub(super) fn mcp_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let current = !self.directory_blurred
+            && matches!(&self.overlay, Overlay::Mcp(menu)
+            if menu.same_status_owner(self) && (menu.status_only() || !self.busy));
         let Overlay::Mcp(menu) = &mut self.overlay else {
             return vec![];
         };
@@ -485,6 +555,23 @@ impl AppState {
         let press = key.kind == KeyEventKind::Press;
         let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if menu.ticket.is_none() && menu.diagnosis.is_none() {
+            if current
+                && press
+                && ctrl
+                && matches!(key.code, KeyCode::Char('u' | 'U'))
+                && (menu.filter_rejected || !menu.query.is_empty())
+            {
+                self.suppress_repeat = true;
+                menu.filter_rejected = false;
+                menu.query.clear();
+                menu.edit(None);
+                return vec![];
+            }
+            if menu.filter_rejected && key.code != KeyCode::Esc {
+                return vec![];
+            }
+        }
         if menu.status_only() {
             match key.code {
                 KeyCode::Esc if press && plain => {
@@ -494,7 +581,7 @@ impl AppState {
                 KeyCode::Up if plain => self.move_overlay_selection(-1),
                 KeyCode::Down if plain => self.move_overlay_selection(1),
                 KeyCode::Backspace if plain => menu.edit(None),
-                KeyCode::Char(ch) if plain && !ch.is_control() => menu.edit(Some(&ch.to_string())),
+                KeyCode::Char(ch) if plain => menu.edit(Some(&ch.to_string())),
                 _ => {}
             }
             return vec![];
@@ -502,10 +589,18 @@ impl AppState {
         if let Some(ticket) = menu.ticket {
             if press && plain && key.code == KeyCode::Esc {
                 menu.ticket = None;
-                menu.visible = false;
+                menu.paste_blocked = false;
+                menu.disarm_help();
                 self.suppress_repeat = true;
-            } else if press && ctrl && matches!(key.code, KeyCode::Char('y' | 'Y')) && menu.visible
+            } else if current
+                && press
+                && ctrl
+                && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                && menu.reviewed(ticket, false)
             {
+                if let Some(review) = &mut menu.review {
+                    review.confirmed = true;
+                }
                 self.suppress_repeat = true;
                 return vec![Effect::ToggleMcp(ticket)];
             }
@@ -566,7 +661,6 @@ impl AppState {
                 if menu.selection().is_some_and(|row| !row.ambiguous) {
                     menu.disarm_help();
                     menu.ticket = Some(Uuid::new_v4());
-                    menu.visible = false;
                     self.suppress_repeat = true;
                 }
             }
@@ -579,7 +673,7 @@ impl AppState {
                 return vec![effect];
             }
             KeyCode::Backspace if plain => menu.edit(None),
-            KeyCode::Char(ch) if plain && !ch.is_control() => menu.edit(Some(&ch.to_string())),
+            KeyCode::Char(ch) if plain => menu.edit(Some(&ch.to_string())),
             _ => {}
         }
         vec![]

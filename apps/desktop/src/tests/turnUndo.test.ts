@@ -146,3 +146,25 @@ it('cannot cross a missing, foreign, duplicate or live boundary, even with a pla
   }
   expect(latestUndoChoice({ ...board, turns: [...board.turns, tail] })).toBeNull();
 });
+
+it('rejects unauthenticated drafts, file scope swaps and mismatched inverse confirmations in Keep files', () => {
+  const proof = { ...preview, files: [], keeps_files: true as const };
+  const choice = { ...target(), preview: proof, keepFiles: true };
+  const inverse = { ...redo, files: [], keeps_files: true as const };
+  const receipt = turnRedoReceipt(before, choice, inverse)!;
+  expect(receipt.request).toBe('Selected prompt');
+  expect(receipt.preview.keeps_files).toBe(true);
+  expect(turnRedoTarget(after, receipt)?.keepFiles).toBe(true);
+  expect(turnRedoReceipt(before, choice, { ...redo, files: [] })).toBeNull();
+  expect(turnRedoReceipt(before, choice, { ...inverse, files: redo.files })).toBeNull();
+  expect(turnRedoReceipt(before, { ...choice, keepFiles: false }, inverse)).toBeNull();
+  expect(turnRedoReceipt(before, { ...choice, preview: { ...preview, files: [] } }, inverse)).toBeNull();
+  for (const row of [
+    userMessage(messageId, '/undo turn'),
+    userMessage(messageId, 'A'.repeat(MAX_DRAFT_LENGTH + 1)),
+    { ...messages[0], parts: [textPart('attachment'), imagePart()] },
+  ]) {
+    const state = from([row]);
+    expect(turnRedoReceipt(state, { ...target(state), preview: proof, keepFiles: true }, inverse)).toBeNull();
+  }
+});

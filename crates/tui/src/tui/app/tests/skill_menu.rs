@@ -318,9 +318,12 @@ async fn terminal_skill_menu_rejects_invisible_filters_and_pending_permission_ke
         "visible\n".to_owned(),
         "vis\u{202e}ible".into(),
         " ".repeat(257),
+        "v".repeat(crate::tui::paste::MAX_PASTE_BYTES + 1),
     ] {
         host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert!(fork_picker::draw(&mut host, 94, 16).contains("@visible"));
         host.state.handle_paste(&invalid);
+        assert!(fork_picker::draw(&mut host, 94, 16).contains("No matching skills"));
         host_key_plain(&mut host, KeyCode::Enter).await;
         assert!(rendered_screen(&host.state).contains("No matching skills"));
         assert_eq!(host.state.composer.text(), "my draft");

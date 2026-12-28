@@ -1,6 +1,74 @@
 use super::*;
 
 #[test]
+fn find_match_keys_saved_disabled_and_reset_in_both_private_layouts() {
+    for mode in ["mini", "tui"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut term = Pty::launch_mode(root, "http://127.0.0.1:1", &[mode], None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&keys).unwrap()).unwrap();
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"FIND_UNSENT\x1bOR\x0b");
+        screen.wait(&mut term, &["Keyboard shortcuts"]);
+        term.send(b"session.find.next");
+        screen.wait(&mut term, &["Default · Find · Next match · F3"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["Enter can cycle matches", "Tab will jump"]);
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &[
+                "New · Enter",
+                "Only in session Find",
+                "Tab jumps",
+                "Enter save",
+            ],
+        );
+        assert!(!keys.exists());
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &["Saved for this user", "Custom · Find · Next match · Enter"],
+        );
+        assert_eq!(read()["session.find.next"], "enter");
+        term.send(b"\x1b[3~");
+        screen.wait(&mut term, &["New · Unbound", "Enter jumps", "Enter save"]);
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Saved for this user",
+                "Custom · Find · Next match · Unbound",
+            ],
+        );
+        assert_eq!(read()["session.find.next"], "none");
+        term.send(b"\x12");
+        screen.wait(&mut term, &["Restore defaults", "New · F3", "Enter save"]);
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &["Saved for this user", "Default · Find · Next match · F3"],
+        );
+        assert!(read().get("session.find.next").is_none());
+        term.send(b"\x1b");
+        screen.check(&mut term, &["FIND_UNSENT"], &["Keyboard shortcuts"]);
+        term.send(b"\x06reply");
+        screen.wait(&mut term, &["1/2", "Enter  jump", "F3 / Shift+F3"]);
+        term.send(b"\x1bOR");
+        screen.wait(&mut term, &["2/2"]);
+        term.send(b"\r");
+        screen.check(&mut term, &["FIND_UNSENT"], &["2/2"]);
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("FIND_UNSENT"));
+    }
+}
+
+#[test]
 fn sidebar_folds_follow_the_user_across_relaunch_and_the_legacy_sidebar_chord() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

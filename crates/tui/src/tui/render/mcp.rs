@@ -30,7 +30,7 @@ fn review(row: &Row) -> Vec<String> {
     ]
 }
 
-pub(super) fn fits(area: Rect, menu: &Picker) -> bool {
+fn fits(area: Rect, menu: &Picker) -> bool {
     !menu.status_only()
         && !menu.working
         && area.height >= 9
@@ -74,6 +74,13 @@ pub(super) fn prepare(area: Rect, menu: &mut Picker, idle: bool) {
     if menu.status_only() {
         return;
     }
+    if menu.ticket.is_some() {
+        menu.disarm_help();
+        if idle && !menu.paste_blocked && fits(area, menu) {
+            menu.mark_review(area.as_size());
+        }
+        return;
+    }
     let Some(index) = menu.index() else {
         menu.disarm_help();
         return;
@@ -81,7 +88,7 @@ pub(super) fn prepare(area: Rect, menu: &mut Picker, idle: bool) {
     let Some(row) = menu
         .rows
         .get(index)
-        .filter(|row| idle && row.issue.is_some() && menu.ticket.is_none() && !menu.working)
+        .filter(|row| idle && row.issue.is_some() && !menu.working)
     else {
         menu.disarm_help();
         return;
@@ -208,6 +215,19 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, 
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     let accent = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+    if menu.filter_rejected || menu.paste_blocked {
+        let (message, key) = if menu.filter_rejected {
+            ("Filter rejected", "Ctrl+U clear filter")
+        } else {
+            ("Paste ignored", "Esc cancel and review again")
+        };
+        let mut lines = vec![Line::styled(message, Style::new().fg(theme.warning))];
+        if Line::raw(key).width() <= usize::from(inner.width) {
+            lines.push(Line::styled(key, accent));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
     if review_open {
         if let Some(row) = menu.selection() {
             let lines = if menu.working {
@@ -222,7 +242,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, 
                     ),
                     Line::raw(row.label()),
                 ]
-            } else if fits(area, menu) {
+            } else if menu.visible && fits(area, menu) {
                 review(row)
                     .into_iter()
                     .enumerate()
@@ -239,7 +259,14 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, 
                     .collect()
             } else {
                 vec![
-                    Line::styled("Enlarge to review", accent),
+                    Line::styled(
+                        if fits(area, menu) {
+                            "Focus to review"
+                        } else {
+                            "Enlarge to review"
+                        },
+                        accent,
+                    ),
                     Line::raw("Esc cancel"),
                 ]
             };

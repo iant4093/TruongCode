@@ -78,6 +78,91 @@ fn arm(host: &mut Host) -> Effect {
 }
 
 #[tokio::test]
+async fn saved_session_destination_keeps_the_draft_if_a_committed_fork_has_changed() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let original = two_prompts(&mut host);
+    let db = host.runtime.repository.clone();
+    let source = db.get_session(host.session_id).unwrap().unwrap();
+    let fork = db
+        .fork_session_copy_through(&source, None, "Saved fork", None, false)
+        .unwrap()
+        .session;
+    let messages = db.load_messages(fork.id).unwrap();
+    let changed = db
+        .update_session_title(fork.id, "changed after copy")
+        .unwrap();
+    host.state.composer.set_text("kept after copy");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    assert!(!host.open_saved_fork(&source, fork, &messages, true).await);
+    assert_eq!(host.session_id, source.id);
+    assert_eq!(host.state.composer.text(), "kept after copy");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert!(draw(&mut host, 112, 26).contains("The fork was saved"));
+    assert_eq!(db.list_sessions().unwrap().len(), 2);
+    assert_eq!(db.load_messages(source.id).unwrap(), original);
+    assert_eq!(db.get_session(changed.id).unwrap().unwrap(), changed);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_session_destination_rechecks_the_route_before_numbered_and_reviewed_forks() {
+    let provider = MockAnthropic::start().await;
+    for numbered in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let original = two_prompts(&mut host);
+        let source = host.session_id;
+        let db = host.runtime.repository.clone();
+        let draft = if numbered {
+            "/fork 1"
+        } else {
+            "original draft"
+        };
+        host.state.composer.set_text(draft);
+        let cursor = host.state.composer.cursor();
+        let action = if numbered {
+            press_key(&mut host.state, KeyCode::Enter).pop().unwrap()
+        } else {
+            workspace_shortcut(&mut host, 'b').await;
+            preview(&mut host, 2).await;
+            arm(&mut host)
+        };
+        let path = fixture.paths.model_catalog.as_ref().unwrap();
+        let catalog = std::fs::read_to_string(path).unwrap();
+        let changed = format!("{catalog}\n[[providers]]\nid='anthropic'\nkind='anthropic'\nbase_url='http://127.0.0.1:1/private'\napi_key_env='PRIVATE_ENV'\n");
+        std::fs::write(path, changed).unwrap();
+        host.execute_effect(action).await;
+        assert_eq!(host.session_id, source);
+        assert_eq!(host.state.composer.text(), draft);
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert_eq!(db.load_messages(source).unwrap(), original);
+        std::fs::write(path, catalog).unwrap();
+        if numbered {
+            host_key_plain(&mut host, KeyCode::Enter).await;
+        } else {
+            assert!(menu(&host).preview.is_none());
+            preview(&mut host, 2).await;
+            let fresh = arm(&mut host);
+            host.execute_effect(fresh).await;
+        }
+        assert_ne!(host.session_id, source);
+        assert_eq!(db.list_sessions().unwrap().len(), 2);
+        if !numbered {
+            assert_eq!(host.state.composer.text(), "second prompt");
+            host.load_session(source).await;
+            assert_eq!(host.state.composer.text(), draft);
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn first_prompt_becomes_an_unsent_editable_draft_in_a_new_empty_tab() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

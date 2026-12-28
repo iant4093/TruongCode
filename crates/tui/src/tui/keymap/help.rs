@@ -3,7 +3,26 @@ use crate::tui::{display::TranscriptDisplay, state::AppState};
 
 impl Keymap {
     pub(in crate::tui) fn busy_enter_steers(&self) -> bool {
-        self.bound_in(Stroke::BUSY_ENTER, super::Scope::Busy) == Some(Action::BusySteer)
+        self.bound_in(Stroke::PLAIN_ENTER, super::Scope::Busy) == Some(Action::BusySteer)
+    }
+
+    pub(in crate::tui) fn find_enter_cycles(&self) -> bool {
+        self.bound_in(Stroke::PLAIN_ENTER, super::Scope::Find) == Some(Action::FindNext)
+    }
+
+    pub(in crate::tui) fn find_shortcuts(&self) -> Option<(String, String)> {
+        if self.get(Action::FindNext).is_none() && self.get(Action::FindPrevious).is_none() {
+            return None;
+        }
+        let label = |action| {
+            self.active(action)
+                .into_iter()
+                .filter(|key| *key != Stroke::PLAIN_ENTER)
+                .map(|key| key.label(""))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+        Some((label(Action::FindNext), label(Action::FindPrevious)))
     }
 
     /// Only plain function keys for the two visibility rows carry into

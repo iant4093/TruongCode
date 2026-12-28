@@ -1,11 +1,11 @@
 //! A timeline rewind is independent of the single-file undo/redo shortcuts.
 //! Only a painted saved prompt can propose a review. The final gesture has
-//! a distinct key and must follow the last page of a fresh file review.
+//! a distinct key and must follow the last page of a fresh scope review.
 #[path = "rewind_host/turns.rs"]
 pub(super) mod turns;
 use super::{git_diff_host::Access, Background, Host, NoticeKind, SessionRecord};
 use crate::tui::{
-    find::timeline::{reusable_prompt_text, Rewind, Source},
+    find::timeline::{actions::Action, reusable_prompt_text, Rewind, Source},
     state::{Overlay, RestoredSteer},
 };
 use crate::tui::{fork_picker, state::TranscriptEntry};
@@ -71,11 +71,13 @@ impl Host {
     }
 
     pub(super) async fn rewind_key(&mut self, key: KeyEvent) -> bool {
-        let undo = matches!(key.code, KeyCode::Char('u' | 'U'));
-        let draft = matches!(key.code, KeyCode::Char('d' | 'D'));
-        if !undo && !draft && !matches!(key.code, KeyCode::Char('r' | 'R')) {
-            return false;
-        }
+        let choice = match key.code {
+            KeyCode::Char('u' | 'U') => Some(Action::Undo),
+            KeyCode::Char('k' | 'K') => Some(Action::KeepFiles),
+            KeyCode::Char('r' | 'R') => Some(Action::Rewind),
+            KeyCode::Char('d' | 'D') => None,
+            _ => return false,
+        };
         if key.kind != KeyEventKind::Press {
             return true;
         }
@@ -88,11 +90,12 @@ impl Host {
         };
         let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
         let result = match &review.rewind {
-            None if !draft && !review.paste_blocked && plain => {
-                self.start_rewind_preview(review.source.clone(), undo)
+            None if !review.paste_blocked && plain => {
+                let Some(action) = choice else { return true };
+                self.start_rewind_preview(review.source.clone(), action)
             }
             Some(Rewind::Ready(_))
-                if draft
+                if choice.is_none()
                     && plain
                     && review.reuse.is_some()
                     && review.source.reusable_prompt()
@@ -109,8 +112,14 @@ impl Host {
                 Ok(())
             }
             Some(Rewind::Ready(preview))
-                if !draft
-                    && undo == review.reuse.is_some()
+                if choice
+                    == Some(if preview.keeps_files() {
+                        Action::KeepFiles
+                    } else if review.reuse.is_some() {
+                        Action::Undo
+                    } else {
+                        Action::Rewind
+                    })
                     && (review.reuse != Some(true) || review.source.reusable_prompt())
                     && key.modifiers == KeyModifiers::CONTROL
                     && !review.paste_blocked =>
@@ -135,8 +144,14 @@ impl Host {
     pub(super) fn start_rewind_preview(
         &mut self,
         source: Source,
-        undo: bool,
+        action: Action,
     ) -> Result<(), &'static str> {
+        let keep_files = action == Action::KeepFiles;
+        let undo = match action {
+            Action::KeepFiles | Action::Undo => true,
+            Action::Rewind => false,
+            _ => return Err(STALE),
+        };
         let row = self.rewind_owner(&source)?;
         let id = source.message.ok_or(STALE)?;
         let permit = self
@@ -144,7 +159,11 @@ impl Host {
             .clone()
             .try_acquire_owned()
             .map_err(|_| BUSY)?;
-        let access = self.rewind_access();
+        let access = if keep_files {
+            None
+        } else {
+            self.rewind_access()
+        };
         let policy = self.directory_policy();
         let repo = self.runtime.repository.clone();
         let snapshots = self.runtime.snapshot_manager.clone();
@@ -158,7 +177,7 @@ impl Host {
             .timeline_menu_mut()
             .and_then(|menu| menu.review.as_mut())
             .ok_or(STALE)?;
-        review.reuse = undo.then_some(false);
+        review.reuse = undo.then_some(keep_files && source.reusable_prompt());
         review.rewind = Some(Rewind::Checking(token));
         review.reset();
         review.paste_blocked = false;
@@ -169,13 +188,16 @@ impl Host {
                 let (review, _) = read
                     .review_prompt_rewind(&row, id, &source.text, &window)
                     .ok()?;
-                (policy() && allowed(access, &review)).then_some(review)
+                (policy() && (keep_files || allowed(access, &review))).then_some(review)
             })
             .await;
             if active.upgrade().is_none() {
                 return;
             }
             let preview = match job {
+                Ok(Some(review)) if keep_files => {
+                    Ok(Arc::new(RewindPreview::messages_only(review)))
+                }
                 Ok(Some(review)) => snapshots
                     .preview_rewind(&repo, review)
                     .await
@@ -208,7 +230,7 @@ impl Host {
             .map_err(|_| STALE)
             .and(reply.preview)
             .and_then(|preview| {
-                allowed(self.rewind_access(), preview.review())
+                (preview.keeps_files() || allowed(self.rewind_access(), preview.review()))
                     .then_some(preview)
                     .ok_or(STALE)
             });
@@ -251,7 +273,10 @@ impl Host {
         .map_err(|_| STALE)?
         .map_err(|_| STALE)?;
         self.rewind_owner(&source)?;
-        if &review != preview.review() || !allowed(self.rewind_access(), &review) {
+        if &review != preview.review()
+            || (preview.keeps_files() && reuse.is_none())
+            || (!preview.keeps_files() && !allowed(self.rewind_access(), &review))
+        {
             return Err(STALE);
         }
         if let Some(keep) = reuse {

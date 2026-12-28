@@ -122,6 +122,8 @@ mod saved_search_host;
 mod search_host;
 #[path = "session_control.rs"]
 mod session_control;
+mod session_model;
+use session_model::SessionModel;
 #[path = "session_settings.rs"]
 pub(in crate::tui) mod session_settings;
 #[path = "stash_host.rs"]
@@ -1519,6 +1521,9 @@ impl Host {
                         || menu.saved.is_some())
             }
             Overlay::Handoffs(menu) => !menu.visible,
+            Overlay::Mcp(menu) => {
+                menu.ticket.is_some() && !menu.working && !menu.visible && !menu.paste_blocked
+            }
             Overlay::Goal(menu) => {
                 !menu.paint.visible && !matches!(menu.phase, super::goal::Phase::Edit)
             }
@@ -1967,6 +1972,11 @@ impl Host {
                             }
                             if let Overlay::Jobs(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
+                            }
+                            if let Overlay::Mcp(menu) = &mut self.state.overlay {
+                                if menu.visible {
+                                    menu.check_screen(terminal.size()?);
+                                }
                             }
                             if let Overlay::Workers(menu) = &mut self.state.overlay {
                                 menu.check_terminal_screen(terminal.size()?);
@@ -3156,6 +3166,9 @@ impl Host {
             self.suspend_directory_view();
         } else if matches!(event, Event::FocusGained) {
             self.state.invalidate_navigation_page();
+            if let Overlay::Mcp(menu) = &mut self.state.overlay {
+                menu.disarm_help();
+            }
             self.state.question_page = None;
             self.state.composer.invalidate_steer();
             self.state.painted_tool = None;
@@ -3470,7 +3483,10 @@ impl Host {
                 if self.state.navigation_page.is_some()
                     && self.state.prompt_available()
                     && matches!(&self.state.overlay,Overlay::Navigation{timeline,..} if timeline.as_ref().is_none_or(|m|m.review.is_none()))
-                    && key.code == crossterm::event::KeyCode::Enter
+                    && (key.code == crossterm::event::KeyCode::Enter
+                        || key.code == crossterm::event::KeyCode::Tab
+                            && self.state.keymap.find_enter_cycles()
+                            && super::find::active(&self.state))
                     && key.kind == crossterm::event::KeyEventKind::Press
                     && key.modifiers.is_empty()
                     && !self.state.awaiting_navigation_page()
@@ -4695,12 +4711,15 @@ impl Host {
                 let Some(source) = self.current_session_record() else {
                     return;
                 };
+                if let Err(error) = self.check_fork_route(&source) {
+                    self.state.push_notice(NoticeKind::Warning, error);
+                    return;
+                }
                 match self.state.copy_session(&self.runtime, &source, through) {
                     Ok((fork, messages)) => {
-                        self.state.remember_fork(&fork, &messages);
-                        self.state.composer.clear();
-                        self.runtime.announce_session(&fork);
-                        self.activate_session(fork, &messages).await;
+                        if !self.open_saved_fork(&source, fork, &messages, true).await {
+                            return;
+                        }
                         self.state.push_notice(
                             NoticeKind::Success,
                             "Fork opened. The original chat is unchanged.",
@@ -5914,11 +5933,23 @@ impl Host {
     }
 
     async fn activate_session(&mut self, session: SessionRecord, messages: &[Message]) {
-        if !self.live_tabs.is_empty() && !self.idle_tab_target(&session) {
-            self.state
-                .push_notice(NoticeKind::Warning, live_tabs::BLOCKED);
-            return;
-        }
+        let model = match Box::pin(self.prepare_session_model(&session)).await {
+            Ok(model) => model,
+            Err(error) => {
+                self.state.push_notice(NoticeKind::Warning, error);
+                return;
+            }
+        };
+        self.activate_prepared_session(session, messages, model)
+            .await;
+    }
+
+    async fn activate_prepared_session(
+        &mut self,
+        session: SessionRecord,
+        messages: &[Message],
+        model: SessionModel,
+    ) {
         self.remember_tab_update();
         self.cancel_active_work();
         self.active_job = None;
@@ -5936,29 +5967,10 @@ impl Host {
             return;
         }
 
-        // Restore the model recorded on the session when the catalog still has
-        // it; otherwise keep the current runtime model.
-        if session.model_id != self.runtime.model.id
-            && self
-                .runtime
-                .loaded
-                .catalog
-                .model(&session.model_id)
-                .is_some()
-        {
-            // Construct the large runtime future only for a real switch.
-            // Otherwise every tab, fork and key handler must reserve it.
-            if let Err(error) =
-                Box::pin(self.switch_model_runtime(&session.model_id, None, None)).await
-            {
-                self.state.push_notice(
-                    NoticeKind::Warning,
-                    format!(
-                        "Could not restore session model `{}` ({error}); keeping {}",
-                        session.model_id, self.runtime.model.id
-                    ),
-                );
-            }
+        let missing = matches!(model, SessionModel::Missing);
+        if let SessionModel::Switch(prepared) = model {
+            let (options, runtime) = *prepared;
+            Box::pin(self.install_model_runtime(options, runtime)).await;
         }
         // T98: restore the session's persisted primary agent sidecar
         // (`session_agents`, same semantics as CLI `run --continue`). A deleted
@@ -5988,6 +6000,12 @@ impl Host {
             None => None,
         };
         self.adopt_primary_chat(&session, messages, active_agent);
+        if missing {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Saved model unavailable. This chat is using the current model.",
+            );
+        }
         for warning in agent_warnings {
             self.state.push_notice(NoticeKind::Warning, warning);
         }
@@ -6177,6 +6195,7 @@ impl Host {
         )
         .with_mode(self.state.mode);
         let mut messages = Vec::new();
+        let mut prepared = SessionModel::Current;
         let replacement = if !removes_active {
             None
         } else if let Some(next) = remaining.iter().find(|row| row.parent_id.is_none()) {
@@ -6190,13 +6209,29 @@ impl Host {
                     return;
                 }
             };
+            prepared = match Box::pin(self.prepare_session_model(next)).await {
+                Ok(model) => model,
+                Err(error) => {
+                    self.state
+                        .session_delete_failed(id, format!("Chat kept. {error}"));
+                    return;
+                }
+            };
             Some(DeleteReplacement::Existing(next))
         } else {
+            if !self.current_session_route() {
+                self.state.session_delete_failed(
+                    id,
+                    "Chat kept. Check the current model and provider, then reload.".to_owned(),
+                );
+                return;
+            }
             Some(DeleteReplacement::New(&new))
         };
         let replacement = match repo.delete_session_if_current(review, replacement) {
             Ok(next) => next,
             Err(error) => {
+                prepared.discard().await;
                 self.delete_review = None;
                 self.state.session_delete_failed(
                     id,
@@ -6219,8 +6254,10 @@ impl Host {
             if !remaining.iter().any(|row| row.id == next.id) {
                 self.runtime.announce_session(&next);
             }
-            self.activate_session(next, &messages).await;
+            self.activate_prepared_session(next, &messages, prepared)
+                .await;
         } else {
+            prepared.discard().await;
             self.state.cancel_session_action();
             self.state.apply_sessions_refresh(remaining);
         }
@@ -6333,7 +6370,7 @@ impl Host {
     ) -> Result<(), String> {
         let options = self.options.clone().with_model(model_id.to_owned());
         let runtime_options = options.runtime_options();
-        let mut new_runtime = Runtime::build(runtime_options)
+        let new_runtime = Runtime::build(runtime_options)
             .await
             .map_err(|error| error.to_string())?;
         if let Some(session) = persist {
@@ -6386,6 +6423,11 @@ impl Host {
                 );
             }
         }
+        self.install_model_runtime(options, new_runtime).await;
+        Ok(())
+    }
+
+    async fn install_model_runtime(&mut self, options: TuiOptions, mut new_runtime: Runtime) {
         // T101: the rebuilt runtime must keep the ask-user tool bound to the
         // host's long-lived broker (the old runtime is dropped below).
         new_runtime.attach_question_tool(Arc::clone(&self.questions));
@@ -6412,7 +6454,6 @@ impl Host {
         self.state
             .load_favorites(&self.runtime.loaded.paths.data_dir);
         old_runtime.shutdown().await;
-        Ok(())
     }
 
     /// Rebuild the runner for the current session (fresh cancellation token,

@@ -211,6 +211,11 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
         return true;
     }
     if matches!(state.overlay, Overlay::Navigation { .. }) {
+        if super::find::active(state) && state.keymap.find_enter_cycles() {
+            // Tab is a new way to commit a search result. Bind it to
+            // this exact painted hit and screen, as with paged results.
+            state.navigation_page.get_or_insert_with(Default::default);
+        }
         if let Some(page) = &mut state.navigation_page {
             page.reset();
         }
@@ -647,17 +652,11 @@ fn draw_chat(
     if let Overlay::McpPrompt(menu) = &mut state.overlay {
         mcp_prompt::prepare(frame.area(), menu, prompt_idle);
     }
+    let mcp_ready = prompt_idle
+        && !state.directory_blurred
+        && matches!(&state.overlay, Overlay::Mcp(menu) if menu.same_status_owner(state));
     if let Overlay::Mcp(menu) = &mut state.overlay {
-        mcp::prepare(
-            frame.area(),
-            menu,
-            prompt_idle && state.session_id == Some(menu.session),
-        );
-        menu.visible = menu.ticket.is_some()
-            && mcp::fits(frame.area(), menu)
-            && state.pending_permission.is_none()
-            && state.pending_question.is_none()
-            && state.pending_secret.is_none();
+        mcp::prepare(area, menu, mcp_ready);
     }
     if let Overlay::Lineage(menu) = &mut state.overlay {
         menu.prepare(
@@ -4253,7 +4252,13 @@ fn render_footer(
         return (None, None);
     }
     let (mut background, mut goal) = (None, None);
-    let line = footer_with_hint(state, theme, &mut background, &mut goal);
+    let line = footer_with_hint(
+        state,
+        theme,
+        &mut background,
+        &mut goal,
+        usize::from(area.width),
+    );
     frame.render_widget(Paragraph::new(line), area);
     let painted = |(start, width): (usize, usize)| {
         (start + width <= usize::from(area.width))
@@ -4265,7 +4270,7 @@ fn render_footer(
 /// Concise key hints for the current state (modal hints replace the normal
 /// keymap; a busy turn shows cancel/scroll hints instead of send).
 pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
-    footer_with_hint(state, theme, &mut None, &mut None)
+    footer_with_hint(state, theme, &mut None, &mut None, usize::MAX)
 }
 
 fn footer_with_hint(
@@ -4273,6 +4278,7 @@ fn footer_with_hint(
     theme: &Theme,
     background: &mut Option<(usize, usize)>,
     goal: &mut Option<(usize, usize)>,
+    width: usize,
 ) -> Line<'static> {
     if !show_footer(state) {
         return Line::default();
@@ -4931,6 +4937,10 @@ fn footer_with_hint(
         Overlay::Fast(_) => {
             add_key_hint(&mut spans, "Esc", "keep draft", theme);
         }
+        Overlay::Mcp(menu) if menu.filter_rejected => {
+            add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Mcp(menu) if menu.status_only() => {
             add_key_hint(&mut spans, "↑↓", "browse", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
@@ -5079,14 +5089,49 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
+        Overlay::Navigation {
+            filter_rejected: true,
+            ..
+        } => {
+            add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Navigation { .. } if super::find::active(state) => {
-            add_key_hint(&mut spans, "↑↓", "match", theme);
-            add_key_hint(&mut spans, "Enter", "jump", theme);
-            add_key_hint(&mut spans, "Esc", "cancel", theme);
-            add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
-            add_key_hint(&mut spans, "Home/End", "first/last", theme);
-            add_key_hint(&mut spans, "F3 / Shift+F3", "next / previous", theme);
-            add_key_hint(&mut spans, "Shift+Enter", "previous", theme);
+            // A clipped modifier can describe a different key. Admit
+            // whole controls only, including the current route to jump.
+            let mut hint = |key: &str, label: &str| {
+                if !key.is_empty() {
+                    let before = spans.len();
+                    add_key_hint(&mut spans, key, label, theme);
+                    if spans.iter().map(Span::width).sum::<usize>() > width {
+                        spans.truncate(before);
+                    }
+                }
+            };
+            let arrows = if state.ascii_mini() { "^v" } else { "↑↓" };
+            if let Some((next, previous)) = state.keymap.find_shortcuts() {
+                if state.keymap.find_enter_cycles() {
+                    hint("Enter", "next");
+                    hint("Tab", "jump");
+                } else {
+                    hint("Enter", "jump");
+                }
+                hint("Esc", "cancel");
+                hint(&next, "next");
+                hint(&previous, "previous");
+                hint("Shift+Enter", "previous");
+                hint(arrows, "match");
+                hint("PgUp/Dn", "page");
+                hint("Home/End", "first/last");
+            } else {
+                hint(arrows, "match");
+                hint("Enter", "jump");
+                hint("Esc", "cancel");
+                hint("PgUp/Dn", "page");
+                hint("Home/End", "first/last");
+                hint("F3 / Shift+F3", "next / previous");
+                hint("Shift+Enter", "previous");
+            }
         }
         Overlay::Navigation { .. } | Overlay::Skills { .. } => {
             let action = if matches!(state.overlay, Overlay::Skills { .. }) {
@@ -8461,6 +8506,7 @@ fn render_navigation(
             owner,
             prompts_only,
             query,
+            filter_rejected,
             matches,
             selected,
             ..
@@ -8469,6 +8515,28 @@ fn render_navigation(
                 return None;
             }
             let name = if *prompts_only { "Timeline" } else { "Find" };
+            if *filter_rejected {
+                let rect = centered_rect(
+                    area,
+                    area.width.saturating_sub(2).min(52),
+                    area.height.saturating_sub(2).min(5),
+                );
+                let block = modal_block(name.into(), theme.accent, theme);
+                let inner = block.inner(rect);
+                frame.render_widget(Clear, rect);
+                frame.render_widget(block, rect);
+                let mut lines = vec![
+                    Line::styled("Filter rejected", Style::new().fg(theme.warning)),
+                    Line::styled("Ctrl+U clear filter", Style::new().fg(theme.accent)),
+                ];
+                let hint =
+                    Line::styled("Use one line of up to 256 characters.", theme.muted_style());
+                if hint.width() <= usize::from(inner.width) {
+                    lines.push(hint);
+                }
+                frame.render_widget(Paragraph::new(lines), inner);
+                return None;
+            }
             hits = super::find::search(state, *prompts_only, query, transcript_width);
             let current = projection.insert(super::find::Selection::new(
                 &hits,

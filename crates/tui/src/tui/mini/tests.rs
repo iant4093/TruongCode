@@ -43,6 +43,40 @@ fn paint(view: &mut Surface, state: &AppState, width: u16) -> String {
 }
 
 #[test]
+fn an_undo_receipt_stays_private_until_f12_and_only_for_its_exact_turn() {
+    let mut state = demo();
+    let row = opencode_storage::repository::SessionRecord {
+        id: state.session_id.unwrap(),
+        parent_id: None,
+        title: "sample".into(),
+        workspace_path: "/start".into(),
+        mode: state.mode,
+        model_id: "sample".into(),
+        created_at: 4,
+        updated_at: 7,
+    };
+    state.begin_session(&row, &[]);
+    state.set_model(&row.model_id);
+    let mut view = Surface::new(&state, true).unwrap();
+    let size = Size::new(112, 30);
+    view.size = Some(size);
+    assert!(view.eligible(&state, size));
+    let first = state.record_undo_boundary(&row, None, 2, 0, true);
+    assert!(state.reviewable_turn().is_some());
+    assert!(!view.eligible(&state, size));
+    let f12 = Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+    assert!(view.toggle(&mut state, &f12));
+    assert!(view.eligible(&state, size));
+    assert!(!paint(&mut view, &state, 112).contains("messages reverted"));
+    let next = state.record_undo_boundary(&row, None, 2, 0, true);
+    assert!(!view.eligible(&state, size));
+    drop(first);
+    assert!(!view.eligible(&state, size));
+    drop(next);
+    assert!(view.eligible(&state, size));
+}
+
+#[test]
 fn scrollback_is_opt_in_and_only_for_the_original_idle_prompt() {
     let mut state = demo();
     assert!(Surface::new(&state, false).is_none());

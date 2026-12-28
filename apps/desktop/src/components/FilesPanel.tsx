@@ -35,7 +35,7 @@ import { useFileMention } from './FileMention';
 import { DockFileTabs, type DockFiles } from './DockFileTabs';
 import { canPreviewSource } from '../lib/fileSnapshot';
 import { validTabPath } from '../lib/fileTabs';
-import { windowVisible } from '../lib/visibility';
+import { watchVisibility, windowVisible } from '../lib/visibility';
 import { FileTreeFilter } from './FileTreeFilter';
 import { changedFolder, fileActionKeys, fileActionsKey, gitTicket, treeGitStatus, type FileGitBadge, type TreeGitStatus } from '../lib/fileTreeGit';
 import {
@@ -125,6 +125,8 @@ interface FilesPanelProps {
   statusScope?: string;
   /** Workspace-relative path currently shown in the file viewer (if any). */
   activePath: string | null;
+  /** Bind a pending source read to this listing without selecting any rows. */
+  pendingPath?: string | null;
   /**
    * T105: bumped by App after a debounced `workspace-files-changed` batch while
    * this tab is open. Refetches the tree in place; the expanded-dir set, active
@@ -157,11 +159,12 @@ function WorkspaceFiles({
   workspacePath,
   statusScope,
   activePath,
+  pendingPath,
   watchTick = 0,
   editors,
   revealLabel,
   onClose,
-  onOpenFile,
+  onOpenFile: openSource,
   canCopyPath,
   onReviewFile,
   prepareMention,
@@ -366,11 +369,53 @@ function WorkspaceFiles({
     };
   }, [open, workspacePath, scope, request, showGit]);
 
-  // Keep ancestors of the file open in the viewer expanded so its row shows.
-  useEffect(() => {
-    if (!open || !activePath) return;
-    setExpanded((previous) => expandAncestors(previous, activePath));
-  }, [open, activePath]);
+  // A viewer read and a tree listing can settle in either order. Follow
+  // the initial listing once, never a later refresh or an interrupted read.
+  const source = pendingPath ?? activePath;
+  const follow = useRef<{ path: string | null; listing: object | null }>({ path: null, listing: null });
+  const localOpen = useRef<string | null>(null);
+  const stopFollowing = useCallback(() => { follow.current.listing = null; }, []);
+  useLayoutEffect(() => watchVisibility(stopFollowing), [stopFollowing]);
+  const onOpenFile = useCallback((path: string) => {
+    // A tree activation already has a local scroll position.
+    localOpen.current = path;
+    stopFollowing();
+    openSource(path);
+  }, [openSource, stopFollowing]);
+
+  useLayoutEffect(() => {
+    if (follow.current.path !== source) {
+      follow.current = { path: source, listing: localOpen.current === source ? null : request };
+    }
+    localOpen.current = null;
+    if (!follow.current.listing) return;
+    if (!source || follow.current.listing !== request || !open || filter || returnPosition ||
+        !windowVisible() || (answer?.request === request && error !== null)) {
+      stopFollowing();
+      return;
+    }
+    if (source !== activePath || loading || answer?.request !== request) return;
+    const view = viewport.current;
+    const target: TreePosition = { path: source, expanded: [], offset: null, jump: { kind: 'file', tick: watchTick } };
+    if (!view || view.closest('[hidden],[inert]') || view.contains(document.activeElement) ||
+        !listedTreeTarget(target, workspacePath, { files, limit })) {
+      stopFollowing();
+      return;
+    }
+    const next = expandAncestors(expanded, source);
+    if (next !== expanded) {
+      setExpanded(next);
+      return;
+    }
+    stopFollowing();
+    const row = rowRefs.current.get(source);
+    if (!row || !view.contains(row) || row.dataset.treeKind !== 'file') return;
+    selectTreePath(source);
+    const box = view.getBoundingClientRect();
+    const rect = row.getBoundingClientRect();
+    if (rect.top < box.top || rect.bottom > box.bottom) revealRow(view, row, null);
+  }, [source, activePath, request, answer, open, filter, returnPosition, loading, error, watchTick,
+    workspacePath, files, limit, expanded, selectTreePath, stopFollowing]);
 
   // Active row follows: current row → open viewer file → first row, so the
   // roving tabindex always has a reachable row. T72: the dock tab strip keeps
@@ -378,7 +423,7 @@ function WorkspaceFiles({
   // steals focus into the tree; Tab enters the tree on the active row and the
   // tree's own ↑/↓/←/→/Home/End/Enter/Space handling is unchanged.
   useEffect(() => {
-    if (!open || loading || error !== null || returnPosition) return;
+    if (!open || loading || error !== null || returnPosition || activeTreePathRef.current !== activeTreePath) return;
     const preferred = pickTreeFocus(rows, [activeTreePath, activePath]);
     if (preferred === null) return;
     if (preferred !== activeTreePathRef.current) {
@@ -596,6 +641,9 @@ function WorkspaceFiles({
       data-dock-panel="files"
       data-files-panel={open ? 'open' : 'closed'}
       data-files-workspace={workspacePath}
+      onKeyDownCapture={stopFollowing}
+      onPointerDownCapture={stopFollowing}
+      onWheelCapture={stopFollowing}
       onKeyDown={(event) => {
         if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
           return;

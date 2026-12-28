@@ -36,6 +36,9 @@ pub(super) struct Surface {
     primary: bool,
     clear_epoch: Option<u64>,
     review: bool,
+    // A message undo cannot retract an answer already printed in the
+    // primary terminal. Keep its receipt private until F12 returns there.
+    dismissed_undo: Option<Uuid>,
     editing: bool,
 }
 
@@ -70,6 +73,7 @@ impl Surface {
             primary: false,
             clear_epoch: None,
             review: false,
+            dismissed_undo: None,
             editing: false,
         })
     }
@@ -170,6 +174,9 @@ impl Surface {
             state.suppress_repeat = true;
         }
         state.reset_interrupt();
+        if !self.primary && !closing_shell {
+            self.dismissed_undo = state.reviewable_turn().map(|(id, _)| id);
+        }
         self.review = self.primary && !closing_shell;
         state.mini_inspect = state.mini_quiet && self.review;
         if !self.review {
@@ -193,6 +200,9 @@ impl Surface {
             && !state.terminals.visible()
             && state.pip.is_none()
             && !self.review
+            && state
+                .reviewable_turn()
+                .is_none_or(|(id, _)| self.dismissed_undo == Some(id))
             && !state.mini_inspect
             && !state.mini_shell_review
             && state.status_location().is_none()

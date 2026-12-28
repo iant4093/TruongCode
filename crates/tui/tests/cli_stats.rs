@@ -1071,6 +1071,68 @@ fn cost_orders_by_recorded_spend_before_text_limits_without_losing_json_rows() {
 }
 
 #[test]
+fn stats_explicit_empty_project_matches_all_projects_and_never_expands_a_session_lookup() {
+    let lab = Lab::new();
+    lab.seed();
+    let path = database_path(&lab.paths);
+    let original = std::fs::read(&path).unwrap();
+    let args = ["--year", "2000"];
+    let all = lab.json(&["--year", "2000", "--all-projects"]);
+    assert_eq!(all["scope"], "all projects");
+    assert_eq!(lab.json(&["--year", "2000", "--project", ""]), all);
+    assert_eq!(lab.json(&["--year", "2000", "--project="]), all);
+    assert_eq!(lab.json(&args)["scope"], "current workspace");
+    assert_eq!(
+        lab.json(&["--project", ".", "--year", "2000"]),
+        lab.json(&args)
+    );
+    let output = lab.run(&["--year", "2000", "--project", ""]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("all projects"));
+    assert!(!text.contains("private-") && !text.contains("another-project"));
+    assert_eq!(lab.json(&["--project=", "--days", "2"])["sessions"], 2);
+    assert_eq!(lab.json(&["--days", "2"])["sessions"], 1);
+    for bad in [
+        &["--project"][..],
+        &["--project", "   "],
+        &["--project=", "--all-projects"],
+        &[
+            "--project=",
+            "--session",
+            "00000000-0000-0000-0000-000000000001",
+        ],
+    ] {
+        let out = lab.run(bad);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{bad:?}");
+        assert!(!out.stderr.is_empty());
+    }
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn stats_conflicting_ranges_report_one_bare_error_before_storage() {
+    let lab = Lab::new();
+    for args in [
+        &["--days", "3", "--all"][..],
+        &["--all", "--days", "3"],
+        &["--year", "2000", "--days", "2", "--local-time"],
+        &["--all", "--year", "2000", "--json"],
+        &["--all", "--year", "2000", "--days", "3"],
+    ] {
+        let out = lab.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap().replace("\r\n", "\n"),
+            "--days, --year, and --all cannot be combined\n"
+        );
+    }
+    assert!(!database_path(&lab.paths).exists());
+    assert!(!lab.root.path().join("state").exists());
+}
+
+#[test]
 fn stats_missing_database_stays_missing_and_bad_ranges_fail_cleanly() {
     let lab = Lab::new();
     assert_eq!(lab.json(&[])["sessions"], 0);

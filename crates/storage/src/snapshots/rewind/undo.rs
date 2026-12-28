@@ -164,10 +164,16 @@ impl GitSnapshotManager {
             if preview.files.len() > MAX_FILES {
                 return Err(too_large());
             }
-            let files =
+            let files = if preview.keeps_files() {
+                // Keep all history checks. No workspace path or Git tree is
+                // required to save the exact transcript and snapshot rows.
+                inner.checked_owner(&repo, &preview.review)?;
+                None
+            } else {
                 inner.prepare_rewind(&repo, &preview.review, Some(&preview.files), |inner| {
                     check_blob_budget(inner, &preview)
-                })?;
+                })?
+            };
             let digests = proposed_digests(files.as_ref())?;
             let mut db = repo.lock().map_err(storage)?;
             let tx = db

@@ -235,6 +235,86 @@ it('blocks switching away with local-only files while leaving the prompt intact'
 });
 
 const reopen = () => key('t', window, { ctrlKey: true, shiftKey: true, code: 'KeyT' });
+
+it.each(['archived', 'empty'])('skips a newly %s live chat until the next confirmed restore', async change => {
+  const call = bridge.invoke;
+  let excluded = false;
+  bridge.invoke = async (name, args) => {
+    if (name === 'get_session_archives') return { [local.id]: change === 'archived' && excluded };
+    if (name === 'list_empty_sessions') return change === 'empty' && excluded ? [local.id] : [];
+    return call(name, args);
+  };
+  await mount();
+  await close('local-1');
+  await close('local-2');
+  excluded = true;
+  await history();
+  expect(closed()).toHaveLength(0);
+  await key('Escape', query());
+  await reopen();
+  expect(bridge.open).not.toHaveBeenCalled();
+  expect(tab('root').getAttribute('aria-selected')).toBe('true');
+  excluded = false;
+  await history();
+  expect(closed()).toHaveLength(2);
+  await key('Escape', query());
+  await reopen();
+  expect(tab('local-2').getAttribute('aria-selected')).toBe('true');
+  await reopen();
+  expect(tab('local-1').getAttribute('aria-selected')).toBe('true');
+  expect(bridge.open).toHaveBeenCalledExactlyOnceWith(local.id);
+});
+
+it.each(['hidden', 'archived'])('rechecks a newly %s chat before reopening the focused history item', async flag => {
+  await mount();
+  await close('local-1');
+  await history();
+  expect(closed()).toHaveLength(1);
+  const stored = localStorage.getItem(SESSION_STATE_STORAGE_KEY)!;
+  const next = JSON.parse(stored);
+  next[flag] = [...(next[flag] ?? []), local.id];
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify(next));
+  await key('Enter', query());
+  if (query()) await key('Escape', query());
+  await reopen();
+  expect(bridge.open).not.toHaveBeenCalled();
+  expect(tab('root').getAttribute('aria-selected')).toBe('true');
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, stored);
+  await reopen();
+  expect(tab('local-1').getAttribute('aria-selected')).toBe('true');
+});
+
+it('retains the draft and closed view if archiving wins a pending history open', async () => {
+  await mount();
+  await type(get('.composer-input'), 'Private draft');
+  await close('local-1');
+  let finish!: (reply: ReturnType<typeof displayed>) => void;
+  bridge.open.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await reopen();
+  expect(bridge.open).toHaveBeenCalledExactlyOnceWith(local.id);
+  const stored = localStorage.getItem(SESSION_STATE_STORAGE_KEY)!;
+  const next = JSON.parse(stored);
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ ...next, archived: [...next.archived, local.id] }));
+  await act(async () => finish(displayed(local.id)));
+  expect(tab('root').getAttribute('aria-selected')).toBe('true');
+  expect(tab('local-1')).toBeNull();
+  expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Private draft');
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, stored);
+  await reopen();
+  expect(tab('local-1').getAttribute('aria-selected')).toBe('true');
+});
+
+it('still reopens a live worker view by shortcut without promoting it to a root history row', async () => {
+  await mount();
+  await close('worker');
+  await history();
+  expect(closed()).toHaveLength(0);
+  await key('Escape', query());
+  await reopen();
+  expect(bridge.open).toHaveBeenCalledExactlyOnceWith(worker.id);
+  expect(tab('worker').getAttribute('aria-selected')).toBe('true');
+});
+
 const liveTab = 'tab:' + main.id;
 const localTab = 'tab:' + local.id;
 const otherTab = 'tab:' + other.id;
@@ -471,6 +551,66 @@ it('keeps the original draft and retries the bounded lookup after an older-host 
   await reopen();
   expect(opens).toEqual([{ sessionId: other.id, expectedWorkspace: remote, expectedCreatedAt: other.created_at }]);
 });
+
+it.each(['active changed', 'owner changed', 'waiting for visibility', 'withdrawn', 'two changes', 'absent'] as const)(
+  'rechecks only the affected older chat after refreshing the project selector (%s)', async (change) => {
+    const { restart, opens, lookup, settleIdentities } = await olderChat(true);
+    const local = { path: workspace, name: 'demo', session_count: 2, updated_at: NOW };
+    const away = { path: remote, name: 'workspace-two', session_count: 300, updated_at: NOW };
+    const spare = { ...local, name: 'Other', path: '/work/unrelated' };
+    let listed = [local, away, spare];
+    const prior = bridge.invoke;
+    let release!: (value: string[]) => void;
+    const visibility = new Promise<string[]>(resolve => { release = resolve; });
+    bridge.invoke = async (name, args) => {
+      if (name === 'list_projects') return listed;
+      if (name === 'get_home_overview') return { ...await prior(name, args) as object, projects: listed };
+      if (name === 'list_empty_sessions' && change === 'waiting for visibility') return visibility;
+      return prior(name, args);
+    };
+    let first!: (value: unknown[]) => void;
+    let second!: (value: unknown[]) => void;
+    lookup.mockReturnValueOnce(new Promise(resolve => { first = resolve; }));
+    lookup.mockReturnValueOnce(new Promise(resolve => { second = resolve; }));
+    const refresh = async () => {
+      await click(get('.sidebar-project-switcher'));
+      await key('Escape', document.activeElement!);
+    };
+    await restart();
+    expect(lookup).toHaveBeenCalledTimes(change === 'waiting for visibility' ? 0 : 1);
+    listed = change === 'withdrawn' ? [local, spare] : change === 'owner changed'
+      ? [local, { ...away, session_count: 301 }, spare]
+      : [{ ...local, updated_at: NOW + 1 }, away, spare];
+    await refresh();
+    await act(async () => release([]));
+    expect(lookup).toHaveBeenCalledTimes(1);
+    await act(async () => first([olderOwner]));
+    const retry = change !== 'waiting for visibility' && change !== 'withdrawn';
+    expect(lookup.mock.calls).toEqual(Array(retry ? 2 : 1).fill([{ sessionIds: [other.id] }]));
+    if (retry) {
+      await settleIdentities();
+      await reopen();
+      expect(opens).toEqual([]);
+      if (change === 'two changes') {
+        listed = [{ ...local, updated_at: NOW + 2 }, away, spare];
+        await refresh();
+      }
+      await act(async () => second(change === 'absent' ? [] : [olderOwner]));
+    }
+    await settleIdentities();
+    expect(lookup).toHaveBeenCalledTimes(retry ? 2 : 1);
+    expect(opens).toEqual([]);
+    expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Private draft');
+    await reopen();
+    if (change === 'withdrawn' || change === 'two changes' || change === 'absent') {
+      expect(opens).toEqual([]);
+      expect(loadClosedTabs()).toHaveLength(2);
+    } else {
+      expect(opens).toEqual([{ sessionId: other.id, expectedWorkspace: remote, expectedCreatedAt: other.created_at }]);
+      expect(loadClosedTabs().map(tab => tab.id)).toEqual([otherTab]);
+    }
+  },
+);
 
 it('ignores a late older-chat result after a project disappears while the lookup is pending', async () => {
   const { restart, lookup, hideProject } = await olderChat();

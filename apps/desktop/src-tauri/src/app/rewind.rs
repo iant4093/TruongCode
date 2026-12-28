@@ -38,12 +38,13 @@ const MAX_AGE: Duration = Duration::from_secs(300);
 mod turn;
 use turn::RedoPreview;
 pub(super) use turn::TurnSlot;
-pub(crate) use turn::Undone;
+pub(crate) use turn::{turn_ticket, KeepFiles, KeepTicket, Undone};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Permanent,
     Undo,
+    KeepFiles,
 }
 
 #[derive(Debug, Serialize)]
@@ -51,6 +52,8 @@ pub(crate) struct Preview {
     ticket: Uuid,
     removed_messages: usize,
     files: Vec<FileEffect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keeps_files: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,6 +78,7 @@ impl FileEffect {
 
 struct Owner {
     action: Action,
+    prompt: Option<turn::KeepPrompt>,
     ticket: Uuid,
     session: SessionOwner,
     message: Uuid,
@@ -148,6 +152,9 @@ impl Owner {
         {
             return Err(CHANGED.into());
         }
+        if let Some(prompt) = &self.prompt {
+            prompt.check(runtime, self.message)?;
+        }
         Ok(result)
     }
 
@@ -163,7 +170,7 @@ impl Owner {
         if !self.active(app, rt) {
             return Err(CHANGED.into());
         }
-        if review.recorded_paths().next().is_none() {
+        if self.action != Action::KeepFiles && review.recorded_paths().next().is_none() {
             return Ok(());
         }
         let paths = &rt.loaded.paths;
@@ -177,6 +184,11 @@ impl Owner {
         let fresh = load_config(paths).map_err(|_| PROTECTED)?;
         if fresh.permission_rules() != rt.loaded.config.permission_rules() {
             return Err(CHANGED.into());
+        }
+        // The checkout and permission policy still bind this transaction.
+        // No recorded filename, Git tree or file content is needed.
+        if self.action == Action::KeepFiles {
+            return Ok(());
         }
         let guard = Guard::new(rt, &EnvSecretStore::from_paths(paths)).map_err(|_| PROTECTED)?;
         let mut bytes = 0usize;
@@ -265,20 +277,23 @@ impl Owner {
         })
         .await
         .map_err(|_| CHANGED)??;
-        let _claim = reserve(rt, &review)?;
-        let preview = rt
-            .snapshot_manager
-            .preview_rewind(&rt.repository, review)
-            .await
-            .map_err(|e| {
-                if self.action == Action::Undo
-                    && opencode_storage::snapshots::turn_undo_too_large(&e)
-                {
-                    TOO_LARGE
-                } else {
-                    RESTORE
-                }
-            })?;
+        let _claim = reserve(rt, &review, self.action)?;
+        let preview = if self.action == Action::KeepFiles {
+            RewindPreview::messages_only(review)
+        } else {
+            rt.snapshot_manager
+                .preview_rewind(&rt.repository, review)
+                .await
+                .map_err(|e| {
+                    if self.action == Action::Undo
+                        && opencode_storage::snapshots::turn_undo_too_large(&e)
+                    {
+                        TOO_LARGE
+                    } else {
+                        RESTORE
+                    }
+                })?
+        };
         let plan = self.clone();
         let host = app.handle.upgrade().ok_or(CHANGED)?;
         let runtime = rt.clone();
@@ -296,8 +311,12 @@ impl Owner {
 
 // Use the same directory claim as checkout replacement. It also covers a
 // local shell or terminal that has reserved the directory but has no PID yet.
-fn reserve(rt: &Runtime, review: &RewindReview) -> Result<Option<Arc<std::path::PathBuf>>, String> {
-    if review.recorded_paths().next().is_none() {
+fn reserve(
+    rt: &Runtime,
+    review: &RewindReview,
+    action: Action,
+) -> Result<Option<Arc<std::path::PathBuf>>, String> {
+    if action != Action::KeepFiles && review.recorded_paths().next().is_none() {
         return Ok(None);
     }
     BackgroundShells::global()
@@ -325,7 +344,7 @@ impl AppRuntime {
         message_id: &str,
         workspace: Option<&str>,
     ) -> Result<Preview, String> {
-        self.prepare_history_change(session_id, message_id, workspace, Action::Permanent)
+        self.prepare_history_change(session_id, message_id, workspace, Action::Permanent, None)
             .await
     }
 
@@ -335,6 +354,7 @@ impl AppRuntime {
         message_id: &str,
         workspace: Option<&str>,
         action: Action,
+        keep_files: Option<&KeepFiles>,
     ) -> Result<Preview, String> {
         let session = parse_session_id(session_id)?;
         let message = parse_message_id(message_id)?;
@@ -376,6 +396,9 @@ impl AppRuntime {
             }
             let owner = Arc::new(Owner {
                 action,
+                prompt: keep_files
+                    .map(|request| turn::KeepPrompt::capture(self, &state, session, request))
+                    .transpose()?,
                 session: SessionOwner::capture(row),
                 message,
                 ticket: Uuid::new_v4(),
@@ -403,10 +426,12 @@ impl AppRuntime {
             ticket: owner.ticket,
             removed_messages: checked.review().removed_messages(),
             files: checked.files().map(FileEffect::from_change).collect(),
+            keeps_files: checked.keeps_files().then_some(true),
         };
         let mut state = self.inner.lock().await;
         if state.transitioning
             || state.workspace_turn_busy(&runtime, &runtime.workspace_key)
+            || (action == Action::KeepFiles && state.turn_redo.is_some())
             || !owner.active(self, &runtime)
             || !state
                 .rewind
@@ -504,16 +529,24 @@ impl AppRuntime {
                 return Err(CHANGED.into());
             }
             let (at, preview) = slot.ready.ok_or(CHANGED)?;
+            if preview.keeps_files() != (action == Action::KeepFiles)
+                || (preview.keeps_files() && state.turn_redo.is_some())
+            {
+                return Err(CHANGED.into());
+            }
             let rt = state.runtime.clone().ok_or(CHANGED)?;
             (rt, slot.owner, at, preview)
         };
-        let _claim = reserve(&runtime, preview.review())?;
+        let _claim = reserve(&runtime, preview.review(), action)?;
         let host = self.handle.upgrade().ok_or(CHANGED)?;
         let plan = owner.clone();
         let checked = preview.clone();
         let rt = runtime.clone();
         tokio::task::spawn_blocking(move || {
             plan.session.read(&rt)?;
+            if let Some(prompt) = &plan.prompt {
+                prompt.check(&rt, plan.message)?;
+            }
             plan.allowed(&host, &rt, checked.review())
         })
         .await
@@ -530,13 +563,15 @@ impl AppRuntime {
                 .confirm_rewind(&runtime.repository, preview.clone(), allowed)
                 .await
                 .map(|o| (o, None)),
-            Action::Undo => manager
+            Action::Undo | Action::KeepFiles => manager
                 .undo_turn(&runtime.repository, preview.clone(), allowed)
                 .await
                 .map(|(o, redo)| (o, Some(redo))),
         };
         // Failed installs can change freshness even after compensation.
-        runtime.file_tracker.clear();
+        if !preview.keeps_files() {
+            runtime.file_tracker.clear();
+        }
         let (outcome, redo) = result.map_err(restore_error)?;
         let mut state = self
             .refresh_restored_chat(&runtime, outcome.session)

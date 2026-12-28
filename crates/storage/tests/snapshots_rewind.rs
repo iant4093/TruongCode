@@ -827,8 +827,150 @@ async fn rewind_deleted_script_recovers_owner_execute_without_changing_live_perm
 
 mod turn_undo {
     use super::*;
-    use opencode_storage::snapshots::{RewindAction, TurnRedo};
+    use opencode_storage::snapshots::{RewindAction, RewindPreview, TurnRedo};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn message_only_undo_and_redo_preserve_edits_and_restore_exact_snapshot_history() {
+        let case = Case::new();
+        let id = case.session.id;
+        let earlier = case.message(Role::User, "keep");
+        case.snapshot(earlier, &["prior"]).await;
+        let before = case.repo.list_snapshots(id).unwrap();
+        let selected = case.message(Role::User, "change source");
+        case.write("existing", "before");
+        case.write("deleted", "removed later");
+        case.snapshot(selected, &["existing", "new", "deleted"])
+            .await;
+        case.message(Role::Assistant, "done");
+        let messages = case.repo.load_messages(id).unwrap();
+        let snapshots = case.repo.list_snapshots(id).unwrap();
+        let preview = Arc::new(RewindPreview::messages_only(case.review(selected)));
+        assert!(preview.keeps_files());
+        assert_eq!(preview.files().len(), 0);
+        case.write("new", "created");
+        case.write("existing", "local edits after review");
+        fs::remove_file(case.project.join("deleted")).unwrap();
+        let (outcome, redo) = case
+            .manager
+            .undo_turn(&case.repo, preview, || true)
+            .await
+            .unwrap();
+        assert_eq!(outcome.removed_messages, 2);
+        assert!(outcome.restored_files.is_empty());
+        assert_eq!(redo.files().len(), 0);
+        assert_eq!(case.repo.list_snapshots(id).unwrap(), before);
+        assert_eq!(case.repo.load_messages(id).unwrap(), messages[..1]);
+        assert_eq!(case.read("existing"), "local edits after review");
+        assert_eq!(case.read("new"), "created");
+        assert!(!case.project.join("deleted").exists());
+        case.write("existing", "newer edit");
+        case.write("deleted", "recreated");
+        fs::remove_file(case.project.join("new")).unwrap();
+        let point = Arc::new(redo);
+        assert!(case
+            .manager
+            .redo_turn(&case.repo, point.clone(), || false)
+            .await
+            .is_err());
+        assert_eq!(case.repo.load_messages(id).unwrap(), messages[..1]);
+        case.manager
+            .redo_turn(&case.repo, point, || true)
+            .await
+            .unwrap();
+        assert_eq!(case.repo.load_messages(id).unwrap(), messages);
+        assert_eq!(case.repo.list_snapshots(id).unwrap(), snapshots);
+        assert_eq!(case.read("existing"), "newer edit");
+        assert_eq!(case.read("deleted"), "recreated");
+        assert!(!case.project.join("new").exists());
+        case.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn message_only_turn_undo_still_requires_the_reviewed_database_policy_and_fresh_history()
+    {
+        let case = Case::new();
+        let other = Case::new();
+        let id = case.session.id;
+        let selected = case.message(Role::User, "only");
+        let preview = Arc::new(RewindPreview::messages_only(case.review(selected)));
+        let normal = case
+            .manager
+            .preview_rewind(&case.repo, case.review(selected))
+            .await
+            .unwrap();
+        assert!(!normal.keeps_files());
+        assert_eq!(normal.files().len(), 0);
+        assert!(normal != *preview);
+        assert!(case
+            .manager
+            .confirm_rewind(&case.repo, preview.clone(), || true)
+            .await
+            .is_err());
+        assert!(other
+            .manager
+            .undo_turn(&case.repo, preview.clone(), || true)
+            .await
+            .is_err());
+        assert!(case
+            .manager
+            .undo_turn(&other.repo, preview.clone(), || true)
+            .await
+            .is_err());
+        assert!(case
+            .manager
+            .undo_turn(&case.repo, preview.clone(), || false)
+            .await
+            .is_err());
+        assert_eq!(case.repo.load_messages(id).unwrap()[0].id, selected);
+        case.snapshot(selected, &["file"]).await;
+        assert!(case
+            .manager
+            .undo_turn(&case.repo, preview, || true)
+            .await
+            .is_err());
+        let preview = Arc::new(RewindPreview::messages_only(case.review(selected)));
+        case.message(Role::Assistant, "new answer");
+        assert!(case
+            .manager
+            .undo_turn(&case.repo, preview, || true)
+            .await
+            .is_err());
+        assert_eq!(case.repo.load_messages(id).unwrap().len(), 2);
+        assert_eq!(case.repo.list_snapshots(id).unwrap().len(), 1);
+        case.assert_clean();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn message_only_undo_never_follows_or_replaces_a_recorded_link() {
+        let case = Case::new();
+        let selected = case.message(Role::User, "edit");
+        case.snapshot(selected, &["linked"]).await;
+        let outside = case._temp.path().join("other");
+        fs::write(&outside, "outside").unwrap();
+        let path = case.project.join("linked");
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert!(case
+            .manager
+            .preview_rewind(&case.repo, case.review(selected))
+            .await
+            .is_err());
+        let preview = Arc::new(RewindPreview::messages_only(case.review(selected)));
+        let (_, redo) = case
+            .manager
+            .undo_turn(&case.repo, preview, || true)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_link(&path).unwrap(), outside);
+        case.manager
+            .redo_turn(&case.repo, Arc::new(redo), || true)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_link(&path).unwrap(), outside);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+        case.assert_clean();
+    }
 
     #[tokio::test]
     async fn oversize_git_blobs_are_refused_before_any_restore_or_transaction() {

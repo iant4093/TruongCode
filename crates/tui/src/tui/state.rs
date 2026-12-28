@@ -2479,6 +2479,8 @@ pub enum Overlay {
         prompts_only: bool,
         /// Single-line literal query.
         query: String,
+        /// A failed edit must not turn into a different search on redraw.
+        filter_rejected: bool,
         /// Entry offsets in the transcript.
         matches: Vec<usize>,
         /// Active host's local approval for previewing one sent prompt.
@@ -7353,6 +7355,7 @@ impl AppState {
                 owner,
                 prompts_only,
                 query,
+                filter_rejected,
                 selected,
                 matches,
                 occurrence,
@@ -7360,6 +7363,8 @@ impl AppState {
             } => {
                 if owner != (self.session_id, self.transcript_epoch) {
                     self.close_overlay();
+                } else if filter_rejected {
+                    return Vec::new();
                 } else if let Some(&index) = matches.get(selected) {
                     if self.awaiting_navigation_page() {
                         return Vec::new();

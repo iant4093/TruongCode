@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import {
   CLOSED_TABS_KEY, CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths,
   loadClosedTabs, matchesRestoredSnapshot, missingClosedTabs, resolveClosedLookup, restoredOwner,
-  retainClosedLookup, retainedClosedTabs, saveClosedTabs, type ClosedTab,
+  retainClosedLookup, retainedClosedTabs, retryClosedLookup, saveClosedTabs, type ClosedTab,
 } from '../lib/closedTabHistory';
 import { closedSearchRows } from '../lib/closedTabs';
 import { MESSAGE_ID, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
@@ -112,6 +112,22 @@ it('keeps unresolved rows private until a visible project and a matching current
   expect(availableClosedTabs({ ...resolved, closedWorkspaceIds: new Map() }, NOW)).toEqual([]);
   expect(availableClosedTabs({ ...resolved, pendingDelete: { hiddenIds: [chat.id] } }, NOW)).toEqual([]);
   expect(retainedClosedTabs({ ...resolved, pendingDelete: { hiddenIds: [chat.id] } }, NOW)).toEqual([restored]);
+});
+
+it('filters in-memory closed views by visibility without discarding history on a reversible change', () => {
+  const s = scope([live]);
+  for (const hidden of [
+    { ...s, sessionUi: { hidden: [chat.id], archived: [] } },
+    { ...s, sessionUi: { hidden: [], archived: [chat.id] } },
+    { ...s, emptySessionIds: [chat.id] },
+    { ...s, pendingDelete: { hiddenIds: [chat.id] } },
+  ]) {
+    expect(availableClosedTabs(hidden, NOW)).toEqual([]);
+    expect(retainedClosedTabs(hidden, NOW)).toEqual([live]);
+    saveClosedTabs(hidden, NOW);
+    expect(loadClosedTabs()).toEqual([]);
+  }
+  expect(availableClosedTabs(s, NOW)).toEqual([live]);
 });
 
 it('drops workers, conflicting or moved projects, replaced chats, already open, archived, empty or hidden views', () => {
@@ -238,6 +254,28 @@ it('binds fallback results to live receipts, project visibility, generation, cre
     expect(availableClosedTabs({ ...stale, closedLookup }, NOW)).toEqual([]);
   }
   expect(resolveClosedLookup(s, request, [row], NOW + CLOSED_TAB_AGE + 1)).toBeNull();
+});
+
+it('narrows a new lookup to the same missing views in projects present in both lists', () => {
+  const before = remoteBoard();
+  const previous = missingClosedTabs(before, NOW)!;
+  const projects = before.overview.projects.map(p => ({ ...p, updated_at: NOW + 1 }));
+  const after = { ...before, overview: { ...before.overview, projects } };
+  const newer = { id: 'tab:' + SESSION_ID_2, sessionId: SESSION_ID_2,
+    restored: { ...receipt, id: 'tab:' + SESSION_ID_2, sessionId: SESSION_ID_2 } };
+  const current = { ...after, closedTabs: [newer, restored] };
+  const retry = retryClosedLookup(current, previous, [row], NOW)!;
+  expect(retry.tabs).toEqual([restored]);
+  expect(retry.sessionIds).toEqual([chat.id]);
+  expect(retry.overview).toBe(current.overview);
+  expect(resolveClosedLookup(current, previous, [row], NOW)).toBeNull();
+  expect(availableClosedTabs(current, NOW)).toEqual([]);
+  expect(retryClosedLookup(before, previous, [row], NOW)).toBeUndefined();
+  expect(retryClosedLookup({ ...after, closedTabs: [{ ...restored }] }, previous, [row], NOW)).toBeUndefined();
+  expect(retryClosedLookup(after, previous, [row], NOW + CLOSED_TAB_AGE + 1)).toBeUndefined();
+  for (const invalid of [[], [row, row], [{ ...row, workspace_path: '/gone' }], [{ ...row, created_at: NOW }]]) {
+    expect(retryClosedLookup(current, previous, invalid, NOW)).toBeUndefined();
+  }
 });
 
 it('keeps verified owners through unchanged project refreshes only, without reading again', () => {

@@ -35634,6 +35634,200 @@ fn t91_overrides(
     }
 }
 
+async fn assert_desktop_route_refusal(runtime: &AppRuntime, model: &str, expected: &str) {
+    let mut input = custom_command_input("ambiguousroute", "project");
+    input.model = Some(model.to_owned());
+    for error in [
+        runtime.save_custom_command(input).await.unwrap_err(),
+        runtime
+            .send_prompt_command(
+                "PRIVATE_BODY",
+                Vec::new(),
+                Some(t91_overrides(None, Some(model), false)),
+            )
+            .await
+            .unwrap_err(),
+        runtime.set_model(model).await.unwrap_err(),
+    ] {
+        assert_eq!(error, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_command_routes_refuse_duplicate_ids_in_either_order_without_saving_or_sending() {
+    let main = MockProvider::start(Vec::new()).await;
+    let other = MockProvider::start(Vec::new()).await;
+    for reversed in [false, true] {
+        let fixture = WorkspaceFixture::new(&main.base_url);
+        let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+        let mut raw = std::fs::read_to_string(catalog).unwrap();
+        let mut endpoints = [&main.base_url, &other.base_url];
+        if reversed {
+            endpoints.reverse();
+        }
+        for endpoint in endpoints {
+            raw.push_str(&format!(
+                "[[providers]]\nid='private-provider'\nkind='anthropic'\nbase_url='{endpoint}'\napi_key_env='PRIVATE_ROUTE_KEY'\n"
+            ));
+        }
+        for retired in [reversed, !reversed] {
+            raw.push_str("[[models]]\nid='private-model'\nprovider='anthropic'\ncontext_window=8192\nmax_output=1024\n");
+            if retired {
+                raw.push_str("retired_replacement='private-retirement-name'\n");
+            }
+        }
+        raw.push_str("[[models]]\nid='provider-choice'\nprovider='private-provider'\ncontext_window=8192\nmax_output=1024\n");
+        std::fs::write(catalog, raw).unwrap();
+        fixture
+            .paths
+            .auth_store()
+            .save_api_key("private-provider", "synthetic-key")
+            .unwrap();
+        let (runtime, _sink) = start_runtime(&fixture).await;
+        let owner = runtime.new_session().await.unwrap().session.id;
+        let config = &fixture.paths.global_config;
+        let before = std::fs::read(config).ok();
+        assert_desktop_route_refusal(
+            &runtime,
+            "private-model",
+            "Ambiguous model ID in the catalog. Choose a unique model or correct the catalog.",
+        )
+        .await;
+        assert_desktop_route_refusal(
+            &runtime, "provider-choice",
+            "Ambiguous provider ID in the catalog. Choose a unique provider or correct the catalog.",
+        ).await;
+        assert_eq!(std::fs::read(config).ok(), before);
+        assert!(!fixture
+            .workspace
+            .join(".opencode/commands/ambiguousroute.md")
+            .exists());
+        let snapshot = runtime.bootstrap().await.unwrap();
+        assert_eq!(snapshot.session.unwrap().id, owner);
+        assert_eq!(snapshot.model_id, TEST_MODEL);
+        assert!(snapshot.messages.is_empty() && !snapshot.busy);
+        assert_eq!(
+            runtime.set_model(CHEAP_MODEL).await.unwrap().model_id,
+            CHEAP_MODEL
+        );
+        assert_eq!(main.request_count(), 0);
+        assert_eq!(other.request_count(), 0);
+        runtime.shutdown().await;
+    }
+    other.shutdown().await;
+    main.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_command_routes_recheck_the_provider_after_build_and_release_the_reservation() {
+    let alternate = MockProvider::start(Vec::new()).await;
+    for existing in [false, true] {
+        let primary =
+            MockProvider::start(vec![ScriptedTurn::new(text_turn("VALID_FOLLOW_UP"))]).await;
+        let fixture = WorkspaceFixture::new(&primary.base_url);
+        let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+        let original = std::fs::read_to_string(catalog).unwrap();
+        let (runtime, _) = start_runtime(&fixture).await;
+        if existing {
+            runtime.new_session().await.unwrap();
+        }
+        let before = runtime.bootstrap().await.unwrap();
+        assert_eq!(before.session.is_some(), existing);
+        let redirected = original.replace(
+            primary.base_url.trim_end_matches('/'),
+            alternate.base_url.trim_end_matches('/'),
+        );
+        assert_ne!(redirected, original);
+        let duplicated = format!("{original}\n[[providers]]\nid='anthropic'\nkind='anthropic'\nbase_url='{}'\napi_key_env='PRIVATE_ENV'\n", alternate.base_url);
+        for changed in [redirected, duplicated] {
+            let file = catalog.clone();
+            runtime
+                .after_next_turn_build(move || std::fs::write(file, changed).unwrap())
+                .await;
+            let result = runtime
+                .send_prompt_command(
+                    "PRIVATE_COMMAND",
+                    Vec::new(),
+                    Some(t91_overrides(None, Some(CHEAP_MODEL), false)),
+                )
+                .await;
+            assert_eq!(result.unwrap_err(), "The selected model or its provider changed. Reload the workspace and choose the model again.");
+            std::fs::write(catalog, &original).unwrap();
+            let after = runtime.bootstrap().await.unwrap();
+            assert_eq!(after.session, before.session);
+            assert_eq!(after.sessions, before.sessions);
+            assert!(
+                after.messages.is_empty() && after.running_session_ids.is_empty() && !after.busy
+            );
+            assert_eq!(primary.request_count(), 0);
+            assert_eq!(alternate.request_count(), 0);
+        }
+        runtime
+            .send_prompt_command(
+                "confirmed follow up",
+                Vec::new(),
+                Some(t91_overrides(None, Some(CHEAP_MODEL), false)),
+            )
+            .await
+            .unwrap();
+        let after = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+        assert!(t91_has_text(&after.messages, "VALID_FOLLOW_UP"));
+        assert_eq!(t91_turn_requests(&primary).len(), 1);
+        assert_eq!(alternate.request_count(), 0);
+        runtime.shutdown().await;
+        primary.shutdown().await;
+    }
+    alternate.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_command_routes_recheck_the_displayed_catalog_before_stopping_a_live_turn() {
+    let (turn, release) = ScriptedTurn::gated(text_turn("LIVE_REPLY"));
+    let provider = MockProvider::start(vec![turn]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+    let original = std::fs::read_to_string(catalog).unwrap();
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let owner = runtime.new_session().await.unwrap().session.id;
+    let changed = format!("{original}\n[[models]]\nid='{CHEAP_MODEL}'\nprovider='anthropic'\ncontext_window=8192\nmax_output=1024\n");
+    let reason = "The selected model or its provider changed. Reload the workspace and choose the model again.";
+    std::fs::write(catalog, &changed).unwrap();
+    assert_desktop_route_refusal(&runtime, CHEAP_MODEL, reason).await;
+    assert_eq!(provider.request_count(), 0);
+    assert!(!fixture
+        .workspace
+        .join(".opencode/commands/ambiguousroute.md")
+        .exists());
+    std::fs::write(catalog, &original).unwrap();
+    // Keep automatic titling out of the held-turn request barrier.
+    runtime
+        .rename_session("Existing titled session")
+        .await
+        .unwrap();
+    runtime.send_prompt("existing turn").await.unwrap();
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+    assert_eq!(t91_turn_requests(&provider).len(), 1);
+    std::fs::write(catalog, &changed).unwrap();
+    assert_eq!(runtime.set_model(CHEAP_MODEL).await.unwrap_err(), reason);
+    let held = runtime.bootstrap().await.unwrap();
+    assert!(held.busy);
+    assert_eq!(held.session.unwrap().id, owner);
+    assert_eq!(held.model_id, TEST_MODEL);
+    assert_eq!(provider.request_count(), 1);
+    std::fs::write(catalog, &original).unwrap();
+    release.send(()).unwrap();
+    wait_for_turn_finished(&sink, owner, EVENT_TIMEOUT).await;
+    let after = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(t91_has_text(&after.messages, "LIVE_REPLY"));
+    assert_eq!(
+        runtime.set_model(CHEAP_MODEL).await.unwrap().model_id,
+        CHEAP_MODEL
+    );
+    assert_eq!(provider.request_count(), 1);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
 async fn t91_wait_for_parent_messages(
     runtime: &AppRuntime,
     expected: usize,

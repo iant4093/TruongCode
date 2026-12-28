@@ -299,6 +299,14 @@ pub(super) fn skill_label(skill: &SkillDefinition) -> String {
 
 const QUERY_LIMIT: usize = 256;
 
+// Count Unicode scalar values like the search engine does. The byte check
+// keeps an oversized paste out of both the query and the transcript scan.
+fn valid_query(text: &str, remaining: usize) -> bool {
+    text.len() <= remaining * 4
+        && text.chars().count() <= remaining
+        && text.chars().all(super::find::safe_character)
+}
+
 fn directory_path(raw: &str) -> Option<&str> {
     if let Some(quote @ ('\'' | '"')) = raw.chars().next() {
         raw[1..].strip_suffix(quote)
@@ -552,7 +560,15 @@ impl AppState {
             }
             "find" | "timeline" => {
                 self.composer.clear();
-                self.open_navigation(name.eq_ignore_ascii_case("timeline"), args.trim());
+                let complete = valid_query(args, QUERY_LIMIT)
+                    && body
+                        .chars()
+                        .find(|ch| ch.is_whitespace())
+                        .is_none_or(super::find::safe_character);
+                self.set_navigation(
+                    name.eq_ignore_ascii_case("timeline"),
+                    complete.then(|| args.trim()),
+                );
             }
             "cd" | "variants" if self.worker_parent.is_some() => self.worker_notice(),
             "cd" | "variants" if self.busy || self.cancelling => {
@@ -649,18 +665,24 @@ impl AppState {
     }
 
     pub(super) fn open_navigation(&mut self, prompts_only: bool, query: &str) {
+        self.set_navigation(
+            prompts_only,
+            valid_query(query, QUERY_LIMIT).then_some(query),
+        );
+    }
+
+    // None means a rejected filter. The empty string is a normal request
+    // to browse the conversation and must never stand in for a rejection.
+    fn set_navigation(&mut self, prompts_only: bool, query: Option<&str>) {
         if matches!(&self.overlay, Overlay::Navigation { owner, .. } if *owner==(self.session_id,self.transcript_epoch))
         {
             self.invalidate_navigation_page();
         } else {
             self.navigation_page = None;
         }
-        let query: String = query
-            .chars()
-            .filter(|&ch| super::find::safe_character(ch))
-            .take(QUERY_LIMIT)
-            .collect();
-        let hits = super::find::search(self, prompts_only, &query, self.transcript_width);
+        let hits = query.map_or_else(Vec::new, |query| {
+            super::find::search(self, prompts_only, query, self.transcript_width)
+        });
         let previous = match &self.overlay {
             Overlay::Navigation {
                 owner,
@@ -695,7 +717,8 @@ impl AppState {
             owner: (self.session_id, self.transcript_epoch),
             prompts_only,
             timeline,
-            query,
+            filter_rejected: query.is_none(),
+            query: query.unwrap_or_default().to_owned(),
             matches,
             counts,
             occurrence: 0,
@@ -703,11 +726,49 @@ impl AppState {
         };
     }
 
-    pub(super) fn edit_navigation(&mut self, input: Option<&str>) {
-        if matches!(&self.overlay, Overlay::Navigation{owner,..} if *owner!=(self.session_id,self.transcript_epoch))
-        {
-            self.close_overlay();
+    pub(super) fn clear_navigation_filter(&mut self) {
+        let Overlay::Navigation {
+            owner,
+            prompts_only,
+            query,
+            filter_rejected,
+            ..
+        } = &self.overlay
+        else {
             return;
+        };
+        if *owner != (self.session_id, self.transcript_epoch) {
+            self.close_overlay();
+        } else if !self.directory_blurred && (*filter_rejected || !query.is_empty()) {
+            self.suppress_repeat = true;
+            self.navigation_page = Some(Default::default());
+            self.open_navigation(*prompts_only, "");
+        }
+    }
+
+    pub(super) fn edit_navigation(&mut self, input: Option<&str>) {
+        if let Overlay::Navigation {
+            owner,
+            prompts_only,
+            query,
+            filter_rejected,
+            ..
+        } = &self.overlay
+        {
+            if *owner != (self.session_id, self.transcript_epoch) {
+                self.close_overlay();
+                return;
+            }
+            if *filter_rejected {
+                return;
+            }
+            if input.is_some_and(|text| {
+                !valid_query(text, QUERY_LIMIT.saturating_sub(query.chars().count()))
+            }) {
+                self.set_navigation(*prompts_only, None);
+                self.suppress_repeat = true;
+                return;
+            }
         }
         let skill = matches!(self.overlay, Overlay::Skills { .. });
         if let Some(menu) = &mut self.skill_menu {
@@ -727,21 +788,18 @@ impl AppState {
         let before = query.trim().to_owned();
         if let Some(text) = input {
             let remaining = QUERY_LIMIT.saturating_sub(query.chars().count());
-            if skill {
-                if text.len() > remaining * 4
+            if skill
+                && (text.len() > remaining * 4
                     || text.chars().count() > remaining
-                    || !text.chars().all(safe_skill_filter)
-                {
-                    if let Overlay::Skills { matches, .. } = &mut self.overlay {
-                        matches.clear();
-                    }
-                    self.suppress_repeat = true;
-                    return;
+                    || !text.chars().all(safe_skill_filter))
+            {
+                if let Overlay::Skills { matches, .. } = &mut self.overlay {
+                    matches.clear();
                 }
-                query.push_str(text);
-            } else {
-                query.extend(text.chars().filter(|ch| !ch.is_control()).take(remaining));
+                self.suppress_repeat = true;
+                return;
             }
+            query.push_str(text);
         } else {
             query.pop();
         }

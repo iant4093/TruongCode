@@ -38,6 +38,119 @@ async fn filter(host: &mut Host, phrase: &str) {
 }
 
 #[tokio::test]
+async fn navigation_overflow_removes_timeline_preview_and_cannot_rearm_by_paste_or_resize() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, row) = source(&provider, "ORIGINAL 東京").await;
+        host.state.mini_replay = mini.then_some(8);
+        host.state.composer.set_text("never submit");
+        // The host captures the current permission marker on first open,
+        // including when a typed "/timeline QUERY" is rejected immediately.
+        seek(&mut host, &"東".repeat(257));
+        assert!(host.state.timeline_menu().is_some());
+        assert!(
+            matches!(&host.state.overlay,Overlay::Navigation{matches,..} if matches.is_empty())
+        );
+        assert!(draw(&mut host, 72, 19).contains("Filter rejected"));
+        physical(&mut host, KeyCode::Tab).await;
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(
+            host.state.pending_jump.is_none() && host.state.visible_timeline_review().is_none()
+        );
+        physical(&mut host, KeyCode::Esc).await;
+        for fail in [
+            "x".repeat(257),
+            "x".repeat(crate::tui::paste::MAX_PASTE_BYTES + 1),
+            "\u{202e}".to_owned(),
+            " \n".to_owned(),
+        ] {
+            seek(&mut host, "original");
+            assert!(draw(&mut host, 82, 17).contains("Tab Preview"));
+            host.handle_terminal_event(Event::Paste(fail)).await;
+            physical(&mut host, KeyCode::Tab).await;
+            assert!(host.state.visible_timeline_review().is_none());
+            assert!(host.state.timeline_menu().unwrap().painted.is_none());
+            assert_eq!(gesture(&mut host, confirm()).await, None);
+            host.handle_terminal_event(Event::Resize(60, 13)).await;
+            let blocked = draw(&mut host, 60, 13);
+            assert!(
+                blocked.contains("Filter rejected") && !blocked.contains("Tab Preview"),
+                "{blocked}"
+            );
+            for code in [KeyCode::Tab, KeyCode::PageDown, KeyCode::Enter] {
+                physical(&mut host, code).await;
+            }
+            assert!(host.state.visible_timeline_review().is_none());
+            assert!(host.state.pending_jump.is_none());
+            host.handle_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+            )))
+            .await;
+            host.handle_terminal_event(Event::Paste("東京".into()))
+                .await;
+            physical(&mut host, KeyCode::Tab).await;
+            physical(&mut host, KeyCode::Enter).await;
+            assert!(host.state.visible_timeline_review().is_none());
+            assert!(host.state.pending_jump.is_none());
+            preview(&mut host).await;
+            physical(&mut host, KeyCode::Esc).await;
+            assert!(draw(&mut host, 96, 21).contains("Tab Preview"));
+            physical(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.composer.text(), "never submit");
+        }
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap(),
+            vec![row]
+        );
+        assert!(host.active_job.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn find_match_keys_require_the_painted_workspace_before_opt_in_tab_jumps() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        for stale in [false, true] {
+            let (f, mut host, row) = source(&provider, "hit hit").await;
+            host.state.mini_replay = mini.then_some(8);
+            host.state.keymap = serde_json::from_str(r#"{"session.find.next":"enter"}"#).unwrap();
+            host.state.composer.set_text("keep these words");
+            host.state.open_navigation(false, "hit");
+            assert!(draw(&mut host, 96, 20).contains("1/2"));
+            physical(&mut host, KeyCode::Enter).await;
+            physical(&mut host, KeyCode::Tab).await;
+            assert!(host.state.pending_jump.is_none());
+            assert!(draw(&mut host, 96, 20).contains("2/2"));
+            if stale {
+                host.state.workspace_root = f.workspace.join("other");
+            }
+            physical(&mut host, KeyCode::Tab).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.pending_jump, (!stale).then_some(0));
+            assert_eq!(host.state.find_focus.is_some(), !stale);
+            assert!(host.state.picker_barrier);
+            physical(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.state.composer.text(), "keep these words");
+            assert_eq!(
+                host.runtime
+                    .repository
+                    .load_messages(host.session_id)
+                    .unwrap(),
+                vec![row]
+            );
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn restore_one_fully_read_prompt_into_the_current_empty_composer_without_sending() {
     let provider = MockAnthropic::start().await;
     let prompt = "ORIGINAL 東京 e\u{301}  content";

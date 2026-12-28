@@ -4,8 +4,9 @@ import { X } from 'lucide-react';
 /** The saved messages themselves remain off the page. This control lives
  * only as long as the active chat owns the native receipt. */
 export function TurnUndoBar({
-  disabled, reusable, canReuse, onReview, onReuse, onDiscard,
+  disabled, reusable, canReuse, onReview, onReuse, onDiscard, keepFiles,
 }: {
+  keepFiles?: boolean;
   disabled: boolean;
   reusable: boolean;
   canReuse: boolean;
@@ -50,12 +51,13 @@ export function TurnUndoBar({
         </>
       ) : (
         <>
-          <div role="status"><strong>Undo complete</strong>
+          <div role="status"><strong>{keepFiles ? 'Messages undone. Files kept.' : 'Undo complete'}</strong>
             <span className="muted">Redo before sending or leaving this chat.</span>
           </div>
           <span className="turn-undo-actions">
             <button type="button" className="button" disabled={disabled} onClick={onReview}
-              title="Review the messages and files to restore">Redo…</button>
+              title={keepFiles ? 'Review the messages to restore without changing files'
+                : 'Review the messages and files to restore'}>Redo…</button>
             {reusable && <button type="button" className="button button-quiet"
               title={canReuse ? 'Place the original request in the composer without sending' : 'Clear your draft before reusing this request'}
               disabled={disabled || !canReuse} onClick={onReuse}>Use as draft</button>}

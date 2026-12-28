@@ -218,6 +218,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'fork-prompt': GitFork,
   'delete-session': Trash2,
   'undo-turn': Undo2,
+  'undo-turn-keep-files': Undo2,
   'redo-turn': Redo2,
   undo: Undo2,
   redo: Redo2,

@@ -222,6 +222,7 @@ impl Page {
             owner,
             prompts_only,
             query,
+            filter_rejected: false,
             ..
         } = &state.overlay
         else {
@@ -285,7 +286,7 @@ impl AppState {
     }
 
     pub(super) fn awaiting_navigation_page(&self) -> bool {
-        matches!(&self.overlay, Overlay::Navigation { timeline, .. } if timeline.as_ref().is_none_or(|menu|menu.review.is_none()))
+        matches!(&self.overlay, Overlay::Navigation { filter_rejected: false, timeline, .. } if timeline.as_ref().is_none_or(|menu|menu.review.is_none()))
             && self
                 .navigation_page
                 .as_ref()
@@ -392,7 +393,7 @@ impl Hit<'_> {
 }
 
 pub(super) fn active(state: &AppState) -> bool {
-    matches!(&state.overlay, Overlay::Navigation{owner,prompts_only:false,query,..}
+    matches!(&state.overlay, Overlay::Navigation{owner,prompts_only:false,query,filter_rejected:false,..}
         if *owner==(state.session_id,state.transcript_epoch)
         && !query.trim().is_empty() && state.prompt_available())
 }
