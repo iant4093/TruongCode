@@ -1,8 +1,9 @@
+import { historyKey } from './historyNamespace';
 import type { HomeOverview, SessionDto, WorkspaceSnapshot } from '../contract';
 import { HARD_MAX_OPEN_TABS, type OpenTab } from './tabs';
 import { validAccessWorkspace } from './workspaceAccess';
 
-export const CLOSED_TABS_KEY = 'truongcode.closed-tabs.v1';
+export const CLOSED_TABS_KEY = historyKey('truongcode.closed-tabs.v1');
 export const CLOSED_TAB_AGE = 7 * 24 * 60 * 60 * 1000;
 const KEEP = 10;
 const MAX_LENGTH = 16_384;

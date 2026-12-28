@@ -1251,16 +1251,15 @@ fn git_error_detail(stderr: &str) -> String {
 /// These processes communicate via pipes and never need a console window,
 /// including the timeout cleanup subprocess.
 fn noninteractive_process(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    opencode_integrations::config::scrub_history_env(&mut command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut command = Command::new(program);
         command.creation_flags(CREATE_NO_WINDOW);
-        command
     }
-    #[cfg(not(windows))]
-    Command::new(program)
+    command
 }
 
 fn git_command(dir: &Path) -> Command {
@@ -1766,6 +1765,19 @@ mod tests {
     mod create_review;
     mod removal_guards;
     mod reviewed;
+
+    #[test]
+    fn history_selector_is_removed_from_git_and_worktree_startup() {
+        let root = TempDir::new().unwrap();
+        for command in [git_command(root.path()), startup_command("exit 0")] {
+            assert!(command.get_envs().any(|(name, value)| {
+                name.eq_ignore_ascii_case("OPENCODE_RS_DB") && value.is_none()
+            }));
+            assert!(!command
+                .get_envs()
+                .any(|(name, value)| { name.eq_ignore_ascii_case("HOME") && value.is_none() }));
+        }
+    }
 
     struct Repo {
         root: TempDir,

@@ -24,7 +24,7 @@ struct Store {
 impl Store {
     fn open(runtime: &Runtime) -> io::Result<Self> {
         let root = &runtime.workspace_root;
-        let directory = preference_store::private_directory(runtime).ok_or_else(invalid)?;
+        let directory = preference_store::history_directory(runtime).ok_or_else(invalid)?;
         let id = directory_id(root).map_err(|_| invalid())?;
         let name = format!(
             "tui-recent-models-{}-{:x}-{:x}.json",

@@ -209,3 +209,24 @@ it('keeps unavailable, older, invalid and equal versions out of startup notices'
   expect(startupOffer('2.9.9', { ...feed, available: false })).toBeNull();
   expect(startupOffer('2.9.9', feed)?.feed).toEqual(feed);
 });
+
+it('shares only the device update choice and per-window launch check across histories', async () => {
+  vi.resetModules();
+  const { bindHistoryStorage, historyKey } = await import('../lib/historyNamespace');
+  await bindHistoryStorage(async () => 'abc0'.repeat(16));
+  const named = await import('../lib/appVersionCheck');
+  expect(named.STARTUP_UPDATE_CHECK).toBe(STARTUP_UPDATE_CHECK);
+  expect(historyKey(STARTUP_UPDATE_CHECK)).not.toBe(STARTUP_UPDATE_CHECK);
+  expect(named.startupCheckEnabled()).toBe(true);
+  function NamedLaunch() {
+    named.useStartupUpdate(version, idle, () => idle, publish);
+    return null;
+  }
+  await act(async () => { root.render(createElement(NamedLaunch)); });
+  expect(check).toHaveBeenCalledOnce();
+  expect(sessionStorage.getItem('truongcode.ui.startupUpdateCheck.v1.attempted')).toBe(version);
+  expect(sessionStorage.getItem(historyKey(STARTUP_UPDATE_CHECK + '.attempted'))).toBeNull();
+  localStorage.removeItem(STARTUP_UPDATE_CHECK);
+  localStorage.setItem(historyKey(STARTUP_UPDATE_CHECK), 'on');
+  expect(named.startupCheckEnabled()).toBe(false);
+});

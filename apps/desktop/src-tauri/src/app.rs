@@ -1575,6 +1575,9 @@ fn apply_display(
 
 /// In-process desktop runtime managed as `Arc<AppRuntime>` in Tauri state.
 pub struct AppRuntime {
+    // Bound once before creating the first window. Reopening Settings or a
+    // detached chat can never select a different profile during a rebuild.
+    pub(crate) history_namespace: Result<Option<String>, &'static str>,
     activity: crate::activity::Activity,
     review_window: std::sync::atomic::AtomicU64,
     copy_dialog: Arc<tokio::sync::Semaphore>,
@@ -2640,6 +2643,11 @@ impl AppRuntime {
         });
         let mcp_auth_sink = options.mcp_auth_sink.clone();
         let oauth_opener = options.oauth_opener.clone();
+        let history_namespace = crate::history_namespace::startup(
+            inner.runtime.as_ref().map(|runtime| &runtime.loaded.paths),
+            &options,
+            &workspace,
+        );
         let initial_repository = inner
             .runtime
             .as_ref()
@@ -2659,6 +2667,7 @@ impl AppRuntime {
             .collect();
         let workspace_watch_sink = options.workspace_watch_sink.clone();
         let app = Arc::new_cyclic(|handle| Self {
+            history_namespace,
             activity,
             review_window: std::sync::atomic::AtomicU64::new(0),
             copy_dialog: Arc::new(tokio::sync::Semaphore::new(1)),

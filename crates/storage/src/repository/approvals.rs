@@ -17,6 +17,9 @@ pub use readonly::ReadOnlyApprovals;
 #[derive(PartialEq, Eq)]
 pub struct ApprovalReview {
     workspace: String,
+    // Identical rows in an imported or cloned chat store cannot grant
+    // authority to revoke the original rules.
+    authority: Option<(u64, u64)>,
     fingerprint: blake3::Hash,
     counts: BTreeMap<String, usize>,
 }
@@ -41,6 +44,7 @@ fn scan(
     conn: &Connection,
     workspace: &str,
     select: Option<&str>,
+    authority: Option<(u64, u64)>,
 ) -> Result<(ApprovalReview, Vec<String>), StorageError> {
     if workspace.trim().is_empty() {
         return Err(StorageError::InvalidWorkspacePath);
@@ -73,6 +77,7 @@ fn scan(
     Ok((
         ApprovalReview {
             workspace: workspace.to_owned(),
+            authority,
             fingerprint: digest.finalize(),
             counts,
         },
@@ -84,8 +89,7 @@ impl SqliteRepository {
     /// Review saved allows for a normalized workspace. No command text,
     /// file paths or glob patterns appear in the returned counts.
     pub fn review_approvals(&self, workspace: &str) -> Result<ApprovalReview, StorageError> {
-        let conn = self.lock()?;
-        Ok(scan(&conn, workspace, None)?.0)
+        self.with_approvals(|conn| Ok(scan(conn, workspace, None, self.approval_source())?.0))
     }
 
     /// Forget one reviewed group of saved allows. A stale or mismatched
@@ -114,28 +118,31 @@ impl SqliteRepository {
         if workspace != review.workspace || !review.counts.contains_key(group) {
             return Ok(None);
         }
-        let mut conn = self.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (current, ids) = scan(&tx, workspace, Some(group))?;
-        if &current != review || ids.is_empty() {
-            return Ok(None);
-        }
-        {
-            let mut delete = tx.prepare(
-                "DELETE FROM permission_approvals
-                 WHERE workspace_path = ?1 AND id = ?2 AND effect = 'allow'",
-            )?;
-            for id in &ids {
-                if delete.execute(params![workspace, id])? != 1 {
-                    return Ok(None);
+        self.with_approvals(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            self.verify_approval_source()?;
+            let (current, ids) = scan(&tx, workspace, Some(group), self.approval_source())?;
+            if &current != review || ids.is_empty() {
+                return Ok(None);
+            }
+            {
+                let mut delete = tx.prepare(
+                    "DELETE FROM permission_approvals
+                     WHERE workspace_path = ?1 AND id = ?2 AND effect = 'allow'",
+                )?;
+                for id in &ids {
+                    if delete.execute(params![workspace, id])? != 1 {
+                        return Ok(None);
+                    }
                 }
             }
-        }
-        let Some(_owner) = guard() else {
-            return Ok(None);
-        };
-        tx.commit()?;
-        Ok(Some(ids.len()))
+            let Some(_owner) = guard() else {
+                return Ok(None);
+            };
+            self.verify_approval_source()?;
+            tx.commit()?;
+            Ok(Some(ids.len()))
+        })
     }
 
     /// Revalidate a cached deliberate grant before using it. Query the
@@ -146,16 +153,17 @@ impl SqliteRepository {
         action: PermissionAction,
         pattern: &str,
     ) -> Result<Option<PermissionEffect>, StorageError> {
-        let conn = self.lock()?;
-        let mut query = conn.prepare_cached(
-            "SELECT effect FROM permission_approvals
-             WHERE workspace_path = ?1 AND action = ?2 AND pattern = ?3",
-        )?;
-        let effect: Option<String> = query
-            .query_row(params![workspace, action.as_str(), pattern], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        effect.as_deref().map(super::effect_from_key).transpose()
+        self.with_approvals(|conn| {
+            let mut query = conn.prepare_cached(
+                "SELECT effect FROM permission_approvals
+                 WHERE workspace_path = ?1 AND action = ?2 AND pattern = ?3",
+            )?;
+            let effect: Option<String> = query
+                .query_row(params![workspace, action.as_str(), pattern], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            effect.as_deref().map(super::effect_from_key).transpose()
+        })
     }
 }

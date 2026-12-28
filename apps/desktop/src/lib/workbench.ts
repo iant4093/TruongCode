@@ -46,6 +46,7 @@ import {
   addUsage,
   buildTurnsFromMessages,
   requestAttachments,
+  savedTailOwner,
   savedTurnRequest,
   collectToolExtras,
   createTurn,
@@ -344,6 +345,10 @@ function ensureStreamingTurn(
   };
 }
 
+// A shorter snapshot is not evidence that the missing blocks were live.
+// Only the reducer can mark a block, without retaining a copy of its text.
+const liveBlocks = new WeakSet<LedgerBlock>();
+
 /** Append text/reasoning deltas to the trailing block of the same kind/message. */
 function appendDelta(
   turn: TurnView,
@@ -354,7 +359,9 @@ function appendDelta(
   const last = turn.blocks[turn.blocks.length - 1];
   if (last && last.kind === kind && last.messageId === messageId) {
     const blocks = turn.blocks.slice();
-    blocks[blocks.length - 1] = appendLiveText(last, delta);
+    const next = appendLiveText(last, delta);
+    if (liveBlocks.has(last)) liveBlocks.add(next);
+    blocks[blocks.length - 1] = next;
     return { ...turn, blocks };
   }
   const seq = turn.sequence;
@@ -374,6 +381,7 @@ function appendDelta(
           messageId,
           text: delta,
         };
+  liveBlocks.add(block);
   return {
     ...turn,
     blocks: [...turn.blocks, block],
@@ -849,21 +857,75 @@ function sameRows<T extends object>(old?: readonly T[], next?: readonly T[]) {
   }));
 }
 
+function sameRequest(before: TurnRequest, after: TurnRequest) {
+  return before.id === after.id && before.createdAt === after.createdAt &&
+    before.text === after.text && before.steered === after.steered &&
+    before.report?.label === after.report?.label && before.report?.shellId === after.report?.shellId &&
+    sameRows(before.images, after.images) && sameRows(before.attachments, after.attachments);
+}
+
+function sameCall(tool: ToolStepView, row: ToolStepView) {
+  return tool.messageId === row.messageId && tool.callId === row.callId &&
+    tool.name === row.name && tool.argumentsText === row.argumentsText && tool.output === row.output &&
+    tool.isError === row.isError && tool.exitCode === row.exitCode && tool.truncated === row.truncated &&
+    tool.status === row.status && sameRows(tool.images, row.images);
+}
+
 function sameSavedTurn(old: TurnView, next: TurnView, session: string) {
   const before = savedTurnRequest(old, session);
   const after = savedTurnRequest(next, session);
-  return !!before && !!after && before.id === after.id && before.createdAt === after.createdAt &&
-    before.text === after.text && before.steered === after.steered &&
-    before.report?.label === after.report?.label && before.report?.shellId === after.report?.shellId &&
-    sameRows(before.images, after.images) && sameRows(before.attachments, after.attachments) &&
+  return !!before && !!after && sameRequest(before, after) &&
     sameRows(old.blocks, next.blocks) && old.tools.length === next.tools.length &&
-    old.tools.every((tool, i) => {
-      const row = next.tools[i];
-      return tool.messageId === row.messageId && tool.callId === row.callId && tool.resultId === row.resultId &&
-        tool.name === row.name && tool.argumentsText === row.argumentsText && tool.output === row.output &&
-        tool.isError === row.isError && tool.exitCode === row.exitCode && tool.truncated === row.truncated &&
-        tool.status === row.status && sameRows(tool.images, row.images);
-    });
+    old.tools.every((tool, i) => tool.resultId === next.tools[i].resultId && sameCall(tool, next.tools[i]));
+}
+
+/** A background completion can refresh this chat in the middle of a later
+ * assistant step. Retain only that step's uncommitted blocks. All tools,
+ * saved content and their permissions must come from the new projection. */
+function continuesLiveStep(
+  source: WorkspaceSnapshot, board: WorkbenchState, old: TurnView, saved: TurnView, admitted: boolean,
+) {
+  const owner = source.session;
+  const run = activeSteer(board);
+  if (!owner || owner.parent_id !== null || !run || source.steer_turn_id !== run.turn.turn_id ||
+      !source.busy || source.running_session_ids?.filter(id => id === owner.id).length !== 1 ||
+      owner.model_id !== board.activeSession?.model_id || owner.mode !== board.activeSession.mode ||
+      board.streamingTurnId !== old.id || old.steerPending || !old.request ||
+      board.modelId !== source.model_id || board.mode !== source.mode || board.agent !== (source.agent ?? 'build') ||
+      board.reasoningEffort !== (source.reasoning_effort ?? null) ||
+      old.tools.length !== saved.tools.length || old.blocks.length <= saved.blocks.length) return false;
+  const listed = source.sessions.filter(row => row.id === owner.id);
+  if (listed.length > 1 || listed.some(row => row.parent_id !== null || row.created_at !== owner.created_at) ||
+      board.sessions.filter(row => row.id === owner.id).length > 1) return false;
+  const request = savedTurnRequest(saved, owner.id);
+  if (!request?.id || request.report || !progressId(request.id) || (!admitted &&
+      (savedTailOwner(old.request) !== owner.id || old.id !== saved.id || !sameRequest(old.request, request)))) {
+    return false;
+  }
+
+  const start = saved.blocks.length;
+  const first = old.blocks[start];
+  if (first.kind === 'compaction' || !progressId(first.messageId) ||
+      !openPrimaryStep(board, owner.id, first.messageId) ||
+      source.messages.some(row => !progressId(row.id) || row.id === first.messageId) ||
+      old.sequence !== saved.sequence + old.blocks.length - start ||
+      !sameRows(old.blocks.slice(0, start), saved.blocks)) return false;
+  for (let i = start; i < old.blocks.length; i++) {
+    const block = old.blocks[i];
+    if (!liveBlocks.has(block) || block.kind === 'compaction' || block.messageId !== first.messageId ||
+        block.seq !== saved.sequence + i - start) return false;
+  }
+  // A live tool may acquire a result id once. Never carry it across a
+  // different result, or past unseen steps at the end of the snapshot.
+  const end = source.messages.at(-1)?.id;
+  const last = saved.blocks.at(-1);
+  if (!(last && last.kind !== 'compaction' && last.messageId === end) &&
+      !saved.tools.some(row => row.resultId === end)) return false;
+  return old.tools.every((tool, i) => {
+    const row = saved.tools[i];
+    return !!row.resultId && (!tool.resultId || tool.resultId === row.resultId) &&
+      !!row.messageId && !!row.callId && row.seq === tool.seq && sameCall(tool, row);
+  });
 }
 
 /** Carry at most one unsaved tail. A replacement, rewind, ambiguous
@@ -1025,14 +1087,17 @@ export function stateFromSnapshot(
       // turn is still streaming (another session finished hidden). When the
       // persisted transcript only has the user message so far (no assistant
       // blocks/tools yet), keep the live turn view so in-flight text/tools are
-      // not wiped until the turn ends. If persisted content exists, the
-      // rebuilt turn wins (existing mid-turn resync behavior).
+      // not wiped until the turn ends. A rollback to a bare prompt cannot
+      // revive a previously persisted step.
       if (
         old.status === 'streaming' &&
         viewingRunning &&
         turn.blocks.length === 0 &&
         turn.tools.length === 0
       ) {
+        if (previous.steering?.kind === 'active' &&
+            (previous.steering.turn.turn_id !== snapshot.steer_turn_id ||
+             old.tools.some(tool => tool.resultId) || old.blocks.some(block => !liveBlocks.has(block)))) return turn;
         // Persistence can beat the injection event. A saved user message
         // must never be requeued when the turn subsequently finishes.
         const live = old.tools.some((tool) => tool.changeChecked)
@@ -1044,6 +1109,10 @@ export function stateFromSnapshot(
         }
         return live.steerPending && turn.request?.id && live.request?.id === turn.request.id
           ? { ...live, steerPending: false } : live;
+      }
+      if (old.status === 'streaming' && viewingRunning && !options.resetTodos && index === turns.length - 1 &&
+          continuesLiveStep(snapshot, previous, old, turn, submission?.replacement === turn)) {
+        return { ...turn, blocks: old.blocks, sequence: old.sequence, renderKey: old.renderKey ?? old.id };
       }
       if (sameRenderedReply(old, turn)) {
         turn = { ...turn, renderKey: old.renderKey ?? old.id };

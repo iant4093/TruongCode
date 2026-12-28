@@ -57,6 +57,7 @@ use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 
 use crate::repository::SqliteRepository;
 
+mod history_state;
 mod inspection;
 mod rewind;
 pub use rewind::{turn_undo_too_large, RewindAction, RewindPreview, TurnRedo};
@@ -89,6 +90,7 @@ struct Inner {
     db_path: PathBuf,
     /// Pin the native file if it exists. A manager may predate its profile.
     history_file: std::sync::OnceLock<(u64, u64)>,
+    profile: Option<history_state::Profile>,
     /// Bare Git directory hidden under the injected state root.
     git_dir: PathBuf,
     /// Serializes Git invocations and database access within this manager.
@@ -207,8 +209,12 @@ impl GitSnapshotManager {
         }
         let state_root = strip_verbatim_prefix(&absolute_lexical(&state_root)?);
         let db_path = strip_verbatim_prefix(&absolute_lexical(&db_path)?);
-        let git_dir = state_root
-            .join("opencode-rs")
+        let app_state = state_root.join("opencode-rs");
+        let profile =
+            history_state::Profile::resolve(&db_path, &app_state, &canonical_workspace_root)?;
+        let git_dir = profile
+            .as_ref()
+            .map_or(app_state.as_path(), history_state::Profile::state)
             .join("snapshots")
             .join(workspace_hash(&canonical_workspace_root));
         let git_work_tree = strip_verbatim_prefix(&canonical_workspace_root);
@@ -226,6 +232,7 @@ impl GitSnapshotManager {
                 git_work_tree,
                 history_file,
                 db_path,
+                profile,
                 git_dir,
                 git_lock: Mutex::new(()),
                 ephemeral: Mutex::new(HashMap::new()),
@@ -253,6 +260,31 @@ impl GitSnapshotManager {
         &self.inner.git_dir
     }
 
+    /// Prepare private output roots for an admitted named runtime. Read-only
+    /// discovery does not call this and never creates missing directories.
+    pub fn prepare_history_state(&self) -> Result<(), SnapshotError> {
+        if let Some(profile) = &self.inner.profile {
+            self.inner.check_profile()?;
+            profile.prepare()?;
+            self.inner.check_profile()?;
+        }
+        Ok(())
+    }
+
+    /// Named history state containing hidden snapshots and CLI rollback data.
+    /// The ordinary manager continues to use the legacy directories.
+    pub fn named_state_directory(&self) -> Option<&Path> {
+        self.inner
+            .profile
+            .as_ref()
+            .map(history_state::Profile::state)
+    }
+
+    /// Check the original state identities without creating or repairing files.
+    pub fn verify_history_state(&self) -> Result<(), SnapshotError> {
+        self.inner.check_profile()
+    }
+
     /// Canonical workspace root the manager operates on.
     pub fn canonical_workspace_root(&self) -> &Path {
         &self.inner.canonical_workspace_root
@@ -270,6 +302,7 @@ impl GitSnapshotManager {
             return false;
         };
         self.inner.verify_root().is_ok()
+            && self.inner.check_profile().is_ok()
             && db.path().and_then(|path| file_identity(Path::new(path))) == Some(id)
             && *self.inner.history_file.get_or_init(|| id) == id
     }
@@ -446,10 +479,24 @@ where
 }
 
 impl Inner {
+    fn check_profile(&self) -> Result<(), SnapshotError> {
+        if let Some(profile) = &self.profile {
+            profile.check(&self.git_dir)?;
+            if let Some(id) = self.history_file.get() {
+                if file_identity(&self.db_path) != Some(*id) {
+                    return Err(history_state::unavailable());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn acquire_lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, SnapshotError> {
-        self.git_lock.lock().map_err(|_| {
+        let lock = self.git_lock.lock().map_err(|_| {
             SnapshotError::Other("snapshot git lock was poisoned by a previous panic".to_owned())
-        })
+        })?;
+        self.check_profile()?;
+        Ok(lock)
     }
 
     fn snapshot_blocking(
@@ -873,6 +920,13 @@ impl Inner {
 
     /// Create the hidden bare repository when it does not exist yet.
     fn ensure_git_dir(&self) -> Result<(), SnapshotError> {
+        if let Some(profile) = &self.profile {
+            // A direct manager may predate the database. Admit or reject the
+            // selected file before touching a previously unseen hidden tree.
+            drop(self.open_database()?);
+            profile.prepare()?;
+            self.check_profile()?;
+        }
         if !self.git_dir.join("HEAD").is_file() {
             if let Some(parent) = self.git_dir.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| {
@@ -1267,6 +1321,14 @@ fn mount_point_buffer(target: &[u16]) -> std::io::Result<Vec<u8>> {
 /// of them before the subcommand, including when initializing a bare repo.
 pub(crate) fn git_process(workspace: Option<&Path>) -> Command {
     let mut command = Command::new("git");
+    // Hidden repositories and workspace Git helpers have no reason to
+    // select the parent application's conversation store.
+    command.env_remove("OPENCODE_RS_DB");
+    for (key, _) in std::env::vars_os() {
+        if key.eq_ignore_ascii_case("OPENCODE_RS_DB") {
+            command.env_remove(key);
+        }
+    }
     command
         .args(["-c", "core.longpaths=true"])
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -1837,6 +1899,7 @@ mod platform_tests {
             Some(&Some(std::ffi::OsStr::new(".")))
         );
         for name in [
+            "OPENCODE_RS_DB",
             "GIT_INDEX_FILE",
             "GIT_COMMON_DIR",
             "GIT_CONFIG_COUNT",

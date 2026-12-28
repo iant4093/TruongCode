@@ -1,3 +1,4 @@
+import { historyKey } from './historyNamespace';
 import {
   decodeReviewComments, MAX_REVIEW_RECORD_CHARS, nextReviewCommentId,
   REVIEW_COMMENTS_LEGACY_STORAGE_KEY as LEGACY, REVIEW_COMMENTS_STORAGE_KEY as KEY,
@@ -5,7 +6,7 @@ import {
 } from './reviewComments';
 import type { ReviewRevision } from './reviewCommentRevision';
 
-export const REVIEW_BACKUP_KEY = 'truongcode.ui.reviewCommentBackups.v1';
+export const REVIEW_BACKUP_KEY = historyKey('truongcode.ui.reviewCommentBackups.v1');
 type Entry = { key: typeof KEY | typeof LEGACY; raw: string };
 const MAX_BACKUPS = 32;
 const pack = (records: Entry[]) => JSON.stringify({ version: 1, records });

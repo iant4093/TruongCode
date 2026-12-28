@@ -2850,6 +2850,7 @@ pub fn system_browser_opener() -> OAuthBrowserOpener {
             command.arg(target);
             command
         };
+        crate::child_command::scrub_history_env(&mut command);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

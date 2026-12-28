@@ -1,7 +1,8 @@
+import { historyKey } from './historyNamespace';
 import type { DraftCheckout, WorktreeList } from '../contract';
 import { worktreesForWorkspace } from './worktrees';
 
-export const CHECKOUT_CHOICES_KEY = 'truongcode.worktrees.last.v1';
+export const CHECKOUT_CHOICES_KEY = historyKey('truongcode.worktrees.last.v1');
 const MAX_PROJECTS = 128;
 
 export type CheckoutMode = 'current' | 'last' | 'new';

@@ -687,6 +687,7 @@ fn project_plan(
 
 fn skip_launcher_env(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case("ELECTRON_RUN_AS_NODE")
+        || name.eq_ignore_ascii_case("OPENCODE_RS_DB")
         || name
             .to_string_lossy()
             .to_ascii_uppercase()
@@ -1127,6 +1128,8 @@ mod tests {
                 .get_envs()
                 .all(|(key, value)| !skip_launcher_env(key) || value.is_none()));
             assert!(skip_launcher_env(OsStr::new("SYNTHETIC_api_key")));
+            assert!(skip_launcher_env(OsStr::new("Opencode_RS_dB")));
+            assert!(!skip_launcher_env(OsStr::new("OPENCODE_RS_DB_OTHER")));
         }
         for raw in [
             "file:///tmp/x",

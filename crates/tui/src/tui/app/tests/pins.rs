@@ -874,3 +874,32 @@ async fn session_literal_stays_primary_only_and_preserves_ordinary_title_and_bar
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn session_pins_follow_the_selected_history_instead_of_the_shared_user_directory() {
+    let provider = MockAnthropic::start().await;
+    let mut fixture = TuiFixture::new(&provider.base_url);
+    let base = fixture.paths.clone();
+    fixture.paths = base
+        .clone()
+        .with_history_database("history/work.db".as_ref())
+        .unwrap();
+    let mut host = test_host(&fixture).await;
+    let row = saved_session(&host, "Work only", None);
+    pin_saved(&mut host, &row).await;
+    let (path, lock) = files(&host);
+    assert!(!path.exists() && !lock.exists());
+    let selected = base
+        .data_dir
+        .join("history-state/work")
+        .join(path.file_name().unwrap());
+    let saved = fs::read(&selected).unwrap();
+    fixture.paths = base;
+    let mut ordinary = test_host(&fixture).await;
+    let other = saved_session(&ordinary, "Default", None);
+    pin_saved(&mut ordinary, &other).await;
+    assert!(path.exists());
+    assert_eq!(fs::read(&selected).unwrap(), saved);
+    assert!(!ordinary.state.session_pinned(&row));
+    assert!(!host.state.session_pinned(&other));
+}

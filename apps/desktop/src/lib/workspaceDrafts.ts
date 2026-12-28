@@ -1,3 +1,4 @@
+import { historyKey } from './historyNamespace';
 import { isPrivateCommand } from './secretCommands';
 import type { ReasoningVariantId } from '../contract';
 import { isAccessMode, loadAccessModes, saveAccessModes, type AccessMode } from './accessMode';
@@ -9,7 +10,7 @@ import {
 import { deliveryAttemptId } from './queueDelivery';
 import { clearNewThreadDraftMeta } from './newThreadDraft';
 
-export const WORKSPACE_DRAFTS_KEY = 'truongcode.ui.workspaceDrafts.v1';
+export const WORKSPACE_DRAFTS_KEY = historyKey('truongcode.ui.workspaceDrafts.v1');
 
 export interface DraftChoice {
   modelId: string;

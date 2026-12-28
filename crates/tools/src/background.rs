@@ -98,7 +98,7 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::bash::{decode_output, is_provider_api_key, ShellCommand};
+use crate::bash::{decode_output, is_history_selector, is_provider_api_key, ShellCommand};
 
 /// Default trailing bytes returned by `bash_output` (16 KiB).
 pub const DEFAULT_OUTPUT_MAX_BYTES: usize = 16 * 1024;
@@ -174,7 +174,9 @@ pub(crate) fn pipe_command(
     // T107: inject the resolved env secrets after provider API-key scrubbing
     // so a user-defined `*_API_KEY`/token is available to the shell.
     for (name, value) in env {
-        command_builder.env(name, value);
+        if !is_history_selector(name) {
+            command_builder.env(name, value);
+        }
     }
     // Own process group (and thus its own kill target) so termination reaches
     // the shell and every child it started.
@@ -495,8 +497,10 @@ fn create_shell_log(
 /// Remove provider API-key variables from a background shell's inherited
 /// environment, exactly like the foreground PTY builder.
 fn scrub_command_env(command: &mut Command) {
+    command.env_remove("OPENCODE_RS_DB");
     for (name, _value) in std::env::vars_os() {
-        if is_provider_api_key(&name.to_string_lossy()) {
+        let text = name.to_string_lossy();
+        if is_provider_api_key(&text) || is_history_selector(&text) {
             command.env_remove(&name);
         }
     }

@@ -116,6 +116,7 @@ pub(crate) mod onboarding;
 mod palette;
 mod paste;
 mod preference_store;
+pub(crate) use preference_store::read_private as read_private_preference;
 mod queue;
 mod sidebar;
 mod stats;

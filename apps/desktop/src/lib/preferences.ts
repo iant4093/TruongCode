@@ -18,6 +18,7 @@
 // Storage is defensive: a missing/corrupt/partial value falls back field by
 // field, and a failing storage backend never breaks the app.
 
+import { historyKey } from './historyNamespace';
 import { COMPACT, timelineDetail, type TimelineDetail } from './timelineDetail';
 import type { TurnTokenMode } from './turnTokens';
 import type { ModelDto } from '../contract';
@@ -225,9 +226,9 @@ export interface UiPreferences extends TimelineDetail {
  * blob into v2 (legacy toggles → `soundByEvent`) and writes the migrated blob
  * to the v2 key. Every other field keeps its existing validation/defaults.
  */
-export const PREFS_STORAGE_KEY = 'truongcode.ui.preferences.v2';
+export const PREFS_STORAGE_KEY = historyKey('truongcode.ui.preferences.v2');
 /** Read-only migration source for T9–T98 preferences (never written). */
-export const LEGACY_PREFS_STORAGE_KEY = 'truongcode.ui.preferences.v1';
+export const LEGACY_PREFS_STORAGE_KEY = historyKey('truongcode.ui.preferences.v1');
 
 export const DEFAULT_PREFERENCES: UiPreferences = {
   spellcheck: true,

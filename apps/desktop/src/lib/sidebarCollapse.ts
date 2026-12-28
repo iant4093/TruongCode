@@ -1,3 +1,5 @@
+import { historyKey } from './historyNamespace';
+
 // T71: remembered sidebar tree collapse state (project groups + Inbox groups).
 //
 // T62 kept collapse state in component memory (per mount, active groups could
@@ -33,7 +35,7 @@ export interface CollapsedGroups {
 export type SidebarCollapseKind = 'projects' | 'inbox';
 
 /** Storage key for the remembered tree collapse state. */
-export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'truongcode.ui.sidebarCollapsed.v1';
+export const SIDEBAR_COLLAPSED_STORAGE_KEY = historyKey('truongcode.ui.sidebarCollapsed.v1');
 
 /** Inbox sections in display order; also the valid persisted inbox ids. */
 export const INBOX_GROUP_IDS = [

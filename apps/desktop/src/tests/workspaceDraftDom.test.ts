@@ -1279,6 +1279,27 @@ describe('Git draft workspace commands', () => {
     expectNoSideEffects();
   });
 
+  it('preserves an explicit draft choice only across writes belonging to another history', async () => {
+    git();
+    await mount();
+    await type(plain);
+    await prepare();
+    await act(async () => optIn()!.click());
+    expect(optIn()?.checked).toBe(true);
+    const storage = async (key: string | null) => {
+      await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key })); });
+    };
+    await storage('truongcode.history.v1.' + 'f'.repeat(64) + '.' + WORKSPACE_DRAFTS_KEY);
+    expect(optIn()?.checked).toBe(true);
+    await storage(WORKSPACE_DRAFTS_KEY);
+    expect(optIn()?.checked).toBe(false);
+    await act(async () => optIn()!.click());
+    expect(optIn()?.checked).toBe(true);
+    await storage(null);
+    expect(optIn()?.checked).toBe(false);
+    noWrites();
+  });
+
   it('invalidates the optional draft choice on name and branch changes', async () => {
     git();
     await mount();

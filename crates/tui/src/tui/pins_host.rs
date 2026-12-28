@@ -52,7 +52,7 @@ impl Store {
             return Err(STALE);
         }
         let root = &host.runtime.workspace_root;
-        let directory = preference_store::private_directory(&host.runtime).ok_or(INVALID)?;
+        let directory = preference_store::history_directory(&host.runtime).ok_or(INVALID)?;
         let workspace = workspace_hash(root);
         Ok(Self {
             folder: WorkspaceDirectory::open(&directory).map_err(|_| INVALID)?,
@@ -72,7 +72,7 @@ impl Store {
             && self.project.is_current()
             && directory_id(&self.directory).ok() == Some(self.scope.store)
             && directory_id(&host.runtime.workspace_root).ok() == Some(self.scope.project)
-            && preference_store::private_directory(&host.runtime).as_ref() == Some(&self.directory)
+            && preference_store::history_directory(&host.runtime).as_ref() == Some(&self.directory)
     }
 
     fn read(&self) -> Result<FileData> {

@@ -224,7 +224,9 @@ fn read_capped(mut reader: impl Read) -> Result<String, String> {
 /// Run one clipboard helper (argv only, no shell) and capture its stdout.
 #[cfg(not(windows))]
 fn read_from_command(command: &ClipboardCommand) -> Result<String, String> {
-    let mut child = Command::new(command.program)
+    let mut launch = Command::new(command.program);
+    opencode_integrations::config::scrub_history_env(&mut launch);
+    let mut child = launch
         .args(command.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

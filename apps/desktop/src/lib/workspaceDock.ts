@@ -7,6 +7,7 @@
 // is showing?". Everything here is pure so the App shell, `WorkspaceDock` and
 // the unit tests share the exact same transitions, clamping and persistence.
 
+import { historyKey } from './historyNamespace';
 import { SIDEBAR_MIN_WORKBENCH_WIDTH } from './sidebarLayout';
 
 /** Tabs in their fixed visual order (top-right triggers and the dock strip). */
@@ -52,9 +53,9 @@ export const CLOSED_WORKSPACE_DOCK: WorkspaceDockState = {
 // --- width preference -------------------------------------------------------
 
 /** Persisted width preference (px), shared across all workspaces. */
-export const WORKSPACE_DOCK_WIDTH_STORAGE_KEY = 'truongcode.ui.workspaceDockWidth.v1';
+export const WORKSPACE_DOCK_WIDTH_STORAGE_KEY = historyKey('truongcode.ui.workspaceDockWidth.v1');
 /** Last shown tab, remembered so the dock toggle reopens where the user left off. */
-export const WORKSPACE_DOCK_TAB_STORAGE_KEY = 'truongcode.ui.workspaceDockTab.v1';
+export const WORKSPACE_DOCK_TAB_STORAGE_KEY = historyKey('truongcode.ui.workspaceDockTab.v1');
 
 export const DEFAULT_WORKSPACE_DOCK_WIDTH = 520;
 export const MIN_WORKSPACE_DOCK_WIDTH = 360;
@@ -248,7 +249,7 @@ export function initialWorkspaceDockState(
 
 // Optional per-chat state. Only Files and the session's own Review can be
 // recalled. Explicitly omit browser, inspector, selections and expanded state.
-export const CHAT_DOCKS_KEY = 'truongcode.ui.chatDocks.v1';
+export const CHAT_DOCKS_KEY = historyKey('truongcode.ui.chatDocks.v1');
 export const CHAT_DOCK_LIMIT = 48;
 type ChatDockOwner = { workspace: string; session: string | null };
 export type ChatDock = ChatDockOwner & { tab: 'files' | 'review'; open: boolean };

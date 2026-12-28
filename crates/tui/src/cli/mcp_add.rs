@@ -277,7 +277,7 @@ fn check_bindings(paths: &ConfigPaths, name: &str) -> Result<(), CliError> {
             "Sign out of this MCP server before replacing it or use a new name.",
         ));
     }
-    if ReadOnlyApprovals::has_mcp_allow(&runtime::database_path(paths), name)
+    if ReadOnlyApprovals::has_mcp_allow(&paths.approval_database_path(), name)
         .map_err(|_| error("Could not verify saved project permissions."))?
     {
         return Err(error("A saved project permission could apply to this server. Review permissions or use a new name."));

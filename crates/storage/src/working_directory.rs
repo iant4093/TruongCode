@@ -10,6 +10,8 @@ use crate::repository::{
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
+mod history;
+
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS session_cwd (
         session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -254,32 +256,32 @@ impl SqliteRepository {
         directory: &str,
         check: impl FnOnce(&[ApprovalRecord]) -> bool,
     ) -> Result<bool, StorageError> {
-        let mut db = self.lock()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = owner.id;
-        let Some(row) = select_session(&tx, id)? else {
-            return Ok(false);
-        };
-        if owner.parent_id.is_some()
-            || row.parent_id.is_some()
-            || row.created_at != owner.created_at
-            || row.workspace_path != owner.workspace_path
-            || row.mode != owner.mode
-            || row.model_id != owner.model_id
-            || crate::session_agents::get_agent(&tx, id)?.as_deref() != agent
-            || effective_directory(&tx, id, &owner.workspace_path)?.as_deref() != prior
-            || tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
-                [id.to_string()],
-                |r| r.get::<_, bool>(0),
-            )?
-            || !check(&read_approvals(&tx, &owner.workspace_path)?)
-        {
-            return Ok(false);
-        }
-        let written = write_manual_directory(&tx, id, &owner.workspace_path, directory)?;
-        tx.commit()?;
-        Ok(written)
+        self.with_directory_approvals(|tx, rules| {
+            let id = owner.id;
+            let Some(row) = select_session(tx, id)? else {
+                return Ok(false);
+            };
+            if owner.parent_id.is_some()
+                || row.parent_id.is_some()
+                || row.created_at != owner.created_at
+                || row.workspace_path != owner.workspace_path
+                || row.mode != owner.mode
+                || row.model_id != owner.model_id
+                || crate::session_agents::get_agent(tx, id)?.as_deref() != agent
+                || effective_directory(tx, id, &owner.workspace_path)?.as_deref() != prior
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_archives \
+                     WHERE session_id=?1 AND archived=1)",
+                    [id.to_string()],
+                    |r| r.get::<_, bool>(0),
+                )?
+                || !check(&read_approvals(rules, &owner.workspace_path)?)
+            {
+                return Ok(false);
+            }
+            self.verify_approval_source()?;
+            write_manual_directory(tx, id, &owner.workspace_path, directory)
+        })
     }
 
     /// Bind a change to its invoking assistant in the same workspace. Return
@@ -358,6 +360,9 @@ fn references_checkout(
 impl SqliteRepository {
     /// Does a saved workspace or working directory depend on this checkout?
     pub fn worktree_has_sessions(&self, checkout: &Path) -> Result<bool, StorageError> {
+        if let Some(group) = self.worktree_histories()? {
+            return history::in_use(&group, checkout);
+        }
         let locations = saved_locations(&*self.lock()?)?;
         references_checkout(&locations, checkout)
     }
@@ -371,6 +376,9 @@ impl SqliteRepository {
         checkout: &Path,
         remove: impl FnOnce() -> T,
     ) -> Result<Option<T>, StorageError> {
+        if let Some(group) = self.worktree_histories()? {
+            return history::if_unused(self, &group, checkout, remove);
+        }
         let before = saved_locations(&*self.lock()?)?;
         if references_checkout(&before, checkout)? {
             return Ok(None);

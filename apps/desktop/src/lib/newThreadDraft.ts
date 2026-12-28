@@ -23,12 +23,13 @@
 //
 // Pure module: no React/DOM/Tauri.
 
+import { historyKey } from './historyNamespace';
 import { isAccessMode, type AccessMode } from './accessMode';
 
 /** Default primary agent for every new chat (T65). */
 export const NEW_THREAD_DEFAULT_AGENT = 'build';
 /** localStorage key for the persisted new-thread draft intent record. */
-export const NEW_THREAD_DRAFT_STORAGE_KEY = 'truongcode.ui.newThreadDraft.v1';
+export const NEW_THREAD_DRAFT_STORAGE_KEY = historyKey('truongcode.ui.newThreadDraft.v1');
 /** Longest draft preview snippet shown on the rail draft row. */
 export const NEW_THREAD_DRAFT_SNIPPET_LENGTH = 72;
 /** Fallback title when only staged images / quotes / a choice started the draft. */

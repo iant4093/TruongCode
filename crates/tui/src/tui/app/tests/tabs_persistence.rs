@@ -425,3 +425,43 @@ async fn tab_memory_changes_project_with_the_tabs_and_survives_reload_without_co
     assert!(host.state.view.remember_tabs);
     assert!(provider.turn_requests().is_empty());
 }
+
+#[tokio::test]
+async fn tab_memory_keeps_separate_generations_for_local_histories() {
+    let provider = MockAnthropic::start().await;
+    let mut fixture = TuiFixture::new(&provider.base_url);
+    let base = fixture.paths.clone();
+    fixture.paths = base
+        .clone()
+        .with_history_database("history/alpha.db".as_ref())
+        .unwrap();
+    let mut host = launch(&fixture, None).await;
+    let first = host.session_id;
+    host.new_session();
+    let second = host.session_id;
+    toggle(&mut host).await;
+    let ordinary = file(&host);
+    assert!(!ordinary.exists());
+    let alpha = base
+        .data_dir
+        .join("history-state/alpha")
+        .join(ordinary.file_name().unwrap());
+    assert!(alpha.is_file());
+    let receipt = fs::read(&alpha).unwrap();
+    fixture.paths = base
+        .clone()
+        .with_history_database("history/beta.db".as_ref())
+        .unwrap();
+    let mut next = launch(&fixture, None).await;
+    assert!(!next.state.view.remember_tabs);
+    assert_eq!(ids(&next), [next.session_id]);
+    toggle(&mut next).await;
+    assert_eq!(fs::read(&alpha).unwrap(), receipt);
+    fixture.paths = base
+        .with_history_database("history/alpha.db".as_ref())
+        .unwrap();
+    let restored = launch(&fixture, Some(second)).await;
+    assert!(restored.state.view.remember_tabs);
+    assert_eq!(ids(&restored), [first, second]);
+    assert!(!ordinary.exists());
+}

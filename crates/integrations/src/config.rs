@@ -203,6 +203,7 @@ mod skills;
 pub(crate) mod store_guard;
 mod worktree;
 
+pub use crate::child_command::scrub_history_env;
 pub use crate::mcp::{McpProtocol, McpServerConfig, McpTransport};
 pub use agents::{
     agent_prompt_byte_len, delete_custom_agent, load_custom_agent_manager, load_custom_agents,
@@ -250,7 +251,7 @@ pub use opencode_import::{
     sanitize_url_for_display, strip_jsonc, summarize_imported_server, ImportOutcome,
     ImportedMcpServer, LoadedOpenCodeImport, OpenCodeImportError, OPENCODE_MCP_IMPORT_MAX_BYTES,
 };
-pub use paths::{ConfigPaths, APP_DIR};
+pub use paths::{ConfigPaths, HistoryProfile, APP_DIR};
 pub use prompt::{
     bundled_system_prompt, load_system_prompt, SystemPrompt, SystemPromptSource,
     BUNDLED_SYSTEM_PROMPT,

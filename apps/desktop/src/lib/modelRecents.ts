@@ -1,10 +1,12 @@
+import { historyKey } from './historyNamespace';
+
 /** Profile-local shortcuts, never a default model or a source of route metadata. */
 export interface RecentModel {
   id: string;
   provider: string;
 }
 
-export const RECENT_MODELS_KEY = 'truongcode.ui.recentModels.v1';
+export const RECENT_MODELS_KEY = historyKey('truongcode.ui.recentModels.v1');
 const LIMIT = 5;
 
 function identifier(value: unknown): value is string {

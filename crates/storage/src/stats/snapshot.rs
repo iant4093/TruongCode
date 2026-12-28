@@ -79,6 +79,18 @@ fn local_path(path: &Path) -> Result<PathBuf, StorageError> {
 }
 
 impl Snapshot {
+    /// Pin the identities of a live database and its sidecars without
+    /// opening additional descriptors or treating a checkpoint as a change.
+    pub(crate) fn live(path: &Path) -> Result<Self, StorageError> {
+        Self::inspect(&local_path(path)?)?
+            .filter(|snapshot| matches!(snapshot.mode, Mode::Wal { .. }))
+            .ok_or_else(unavailable)
+    }
+
+    pub(crate) fn database_id(&self) -> Id {
+        self.database
+    }
+
     /// Two independent reads can span journal creation or a checkpoint.
     /// Only the owner of the main database must match across those reads.
     pub(crate) fn same_database(&self, other: &Self) -> bool {
@@ -154,6 +166,7 @@ impl Snapshot {
             )?,
         };
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        crate::repository::history_profile::verify(&snapshot.path, &db)?;
         Ok(Some((snapshot, db)))
     }
 

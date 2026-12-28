@@ -19,6 +19,7 @@
 // quote draft are unit-testable without React/DOM/Tauri. The DOM mapping lives
 // in `ReviewDiff.tsx` / `ReviewPanel.tsx`.
 
+import { historyKey } from './historyNamespace';
 import type { ReviewSource } from '../contract';
 import {
   parseUnifiedDiff,
@@ -39,9 +40,9 @@ import { indexReviewRanges, MAX_REVIEW_COMMENT_LINE_TEXT, validReviewRange } fro
  * T97: current localStorage key holding every workspace's review comments
  * (roots + replies + resolve state). T77 wrote the same record at `…v1`.
  */
-export const REVIEW_COMMENTS_STORAGE_KEY = 'truongcode.ui.reviewComments.v2';
+export const REVIEW_COMMENTS_STORAGE_KEY = historyKey('truongcode.ui.reviewComments.v2');
 /** T77 key, kept readable for a one-time migration on the next save. */
-export const REVIEW_COMMENTS_LEGACY_STORAGE_KEY = 'truongcode.ui.reviewComments.v1';
+export const REVIEW_COMMENTS_LEGACY_STORAGE_KEY = historyKey('truongcode.ui.reviewComments.v1');
 /** Stored schema version written by this build. T77 wrote version 1. */
 export const REVIEW_COMMENTS_VERSION = 2;
 /** Legacy schema version still accepted by the loader (migrated on save). */

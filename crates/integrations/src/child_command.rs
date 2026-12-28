@@ -7,6 +7,27 @@ use std::process::{Command, Stdio};
 #[cfg(windows)]
 use opencode_core::background_shells::WindowsJob;
 
+/// Keep a host conversation-store selector out of an external command.
+/// Run this after applying explicit environment overrides. A project or
+/// server must not be able to select a local history for a nested CLI.
+pub fn scrub_history_env(command: &mut Command) {
+    const SETTING: &str = "OPENCODE_RS_DB";
+    let overrides: Vec<_> = command
+        .get_envs()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(SETTING))
+        .map(|(key, _)| key.to_owned())
+        .collect();
+    command.env_remove(SETTING);
+    for key in overrides {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.eq_ignore_ascii_case(SETTING) {
+            command.env_remove(key);
+        }
+    }
+}
+
 /// Retain the Windows job for as long as the stdio transport owns the
 /// launcher. An npm shim may have a Node process behind cmd.exe.
 pub(crate) struct ServerChild {
@@ -67,6 +88,7 @@ pub(crate) fn spawn(
         }
     }
     command.envs(env).args(args);
+    scrub_history_env(&mut command);
     if let Some(path) = cwd {
         command.current_dir(path);
     }
@@ -88,6 +110,52 @@ pub(crate) fn spawn(
         #[cfg(windows)]
         job,
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn history_selector_is_not_forwarded_by_stdio() {
+    const STAGE: &str = "TC_HISTORY_STDIO_TEST";
+    const TEST: &str = "child_command::history_selector_is_not_forwarded_by_stdio";
+    let program = std::env::current_exe().unwrap();
+    let args = ["--exact".to_owned(), TEST.to_owned()];
+    match std::env::var(STAGE).as_deref() {
+        Ok("server") => {
+            assert!(!std::env::vars_os().any(|(key, _)| key.eq_ignore_ascii_case("OPENCODE_RS_DB")));
+            assert_eq!(std::env::var("OPENCODE_RS_DB_OTHER").unwrap(), "unchanged");
+            assert_eq!(std::env::var("STDIO_API_KEY").unwrap(), "explicit");
+        }
+        Ok("host") => {
+            let env = BTreeMap::from([
+                (STAGE.into(), "server".into()),
+                ("OPENCODE_RS_DB".into(), "history/unwanted.db".into()),
+                ("opencode_rs_DB".into(), "history/second.db".into()),
+                ("STDIO_API_KEY".into(), "explicit".into()),
+            ]);
+            let folder = tempfile::tempdir().unwrap();
+            let server =
+                spawn(program.to_str().unwrap(), &args, &env, Some(folder.path())).unwrap();
+            let result = server.process.wait_with_output().await.unwrap();
+            assert!(result.status.success());
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            assert_eq!(std::env::var("OpenCode_RS_db").unwrap(), "history/host.db");
+        }
+        _ => {
+            let result = Command::new(program)
+                .args(args)
+                .env(STAGE, "host")
+                .env("OpenCode_RS_db", "history/host.db")
+                .env("OPENCODE_RS_DB_OTHER", "unchanged")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+    }
 }
 
 #[cfg(any(windows, test))]

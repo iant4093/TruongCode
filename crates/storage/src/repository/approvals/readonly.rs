@@ -174,6 +174,8 @@ impl ReadOnlyApprovals {
         }
         let repo = SqliteRepository {
             connection: Arc::new(Mutex::new(db)),
+            approval_authority: None,
+            admission_id: None,
         };
         let result = query(&repo)?;
         if before != self.inspect()? {

@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use super::auth::AuthStore;
 use super::error::ConfigError;
 
+mod history;
+pub use history::HistoryProfile;
+
 /// Application directory name appended below the platform config/data roots.
 pub const APP_DIR: &str = "opencode-rs";
 
@@ -47,6 +50,9 @@ pub struct ConfigPaths {
     pub global_system_prompt: PathBuf,
     /// Data directory (`.../opencode-rs`), holding `auth.toml`.
     pub data_dir: PathBuf,
+    /// Explicitly selected local conversation history, if any. Approvals
+    /// always belong to the original database in the data directory.
+    pub history_profile: Option<HistoryProfile>,
     /// Auth credentials file: `<data_dir>/auth.toml`.
     pub auth_file: PathBuf,
     /// Workspace/project root.
@@ -115,6 +121,7 @@ impl ConfigPaths {
             project_system_prompt: project_opencode_dir.join("system_prompt.md"),
             global_config_dir,
             data_dir,
+            history_profile: None,
             workspace_root,
             project_opencode_dir,
             model_catalog: None,
@@ -125,13 +132,31 @@ impl ConfigPaths {
     ///
     /// On Unix `XDG_CONFIG_HOME` / `XDG_DATA_HOME` are honoured (defaults
     /// `~/.config` / `~/.local/share`); on Windows `APPDATA` / `LOCALAPPDATA`
-    /// are used. See [`ConfigPaths::from_env_lookup`] for the injectable form.
+    /// are used. See [`ConfigPaths::from_host_env_lookup`] for the injectable form.
     pub fn from_env(workspace_root: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        Self::from_env_lookup(workspace_root, |name| std::env::var_os(name))
+        Self::from_host_env_lookup(workspace_root, |name| std::env::var_os(name))
     }
 
-    /// Environment-injected variant of [`ConfigPaths::from_env`] for tests and
-    /// deterministic embedders.
+    /// Resolve the trusted host's directories and optional named native history.
+    /// Never open an upstream OpenCode database from `OPENCODE_DB`. Supplied
+    /// selectors must validate even when empty. Invalid input cannot fall back
+    /// to the default history.
+    pub fn from_host_env_lookup<F>(
+        workspace_root: impl AsRef<Path>,
+        lookup: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let paths = Self::from_env_lookup(workspace_root, &lookup)?;
+        match lookup("OPENCODE_RS_DB") {
+            Some(value) => paths.with_history_database(&value),
+            None => Ok(paths),
+        }
+    }
+
+    /// Resolve directories only, for deterministic embedders. To opt into a
+    /// named history use [`Self::with_history_database`] on the result.
     ///
     /// `lookup` returns the raw value of an environment variable:
     ///

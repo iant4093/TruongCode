@@ -1,3 +1,5 @@
+import { historyKey } from './historyNamespace';
+
 // T71: resizable sidebar geometry + persisted width.
 //
 // The sidebar used to be a fixed 208px template column. This module keeps the
@@ -17,7 +19,7 @@
 // separator ARIA state.
 
 /** localStorage key for the persisted sidebar width. */
-export const SIDEBAR_WIDTH_STORAGE_KEY = 'truongcode.ui.sidebarWidth.v1';
+export const SIDEBAR_WIDTH_STORAGE_KEY = historyKey('truongcode.ui.sidebarWidth.v1');
 /** Template default width (TruongTemplate Codex Dark 208px sidebar). */
 export const SIDEBAR_DEFAULT_WIDTH = 208;
 /** Narrowest usable rail (labels truncate, rows/actions still fit). */

@@ -19,6 +19,43 @@ use crate::path_guard::{DenyFilter, GuardedPath};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg(test)]
+#[tokio::test]
+async fn history_selector_cannot_be_injected_into_a_formatter() {
+    const STAGE: &str = "TRUONGCODE_FORMAT_HISTORY_TEST";
+    if std::env::var_os(STAGE).is_some() {
+        assert!(!std::env::vars_os().any(|(name, _)| name.eq_ignore_ascii_case("OPENCODE_RS_DB")));
+        assert_eq!(std::env::var("OPENCODE_RS_DB_OTHER").unwrap(), "kept");
+        return;
+    }
+    let formatter = Formatter {
+        name: "synthetic".into(),
+        command: vec![
+            "fixture".into(),
+            "--exact".into(),
+            "formatter::history_selector_cannot_be_injected_into_a_formatter".into(),
+        ],
+        extensions: vec!["txt".into()],
+        environment: BTreeMap::from([
+            (STAGE.into(), "probe".into()),
+            ("OPENCODE_RS_DB".into(), "history/rejected.db".into()),
+            ("Opencode_rs_DB".into(), "history/rejected.db".into()),
+            ("OPENCODE_RS_DB_OTHER".into(), "kept".into()),
+        ]),
+        timeout: Duration::from_secs(5),
+    };
+    let output = formatter
+        .run(
+            &std::env::current_exe().unwrap(),
+            OsString::new(),
+            "txt",
+            "",
+        )
+        .await
+        .unwrap();
+    assert!(output.contains("1 passed"));
+}
+
 /// One global, trusted command in preference order, with no shell expansion.
 /// If an argument contains `$FILE` the program rewrites a temporary copy.
 /// Otherwise it receives the proposal on stdin and returns text on stdout.
@@ -302,7 +339,9 @@ impl Formatter {
             }
         }
         for (key, value) in &self.environment {
-            if !key.to_ascii_uppercase().ends_with("_API_KEY") && !key.eq_ignore_ascii_case("PATH")
+            if !key.to_ascii_uppercase().ends_with("_API_KEY")
+                && !key.eq_ignore_ascii_case("PATH")
+                && !crate::bash::is_history_selector(key)
             {
                 command.env(key, value);
             }

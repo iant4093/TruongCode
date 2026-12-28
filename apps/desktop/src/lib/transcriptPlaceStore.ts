@@ -1,9 +1,10 @@
+import { historyKey } from './historyNamespace';
 import { closedWorkspaceId } from './closedTabHistory';
 import { PREFS_STORAGE_KEY } from './preferences';
 import { normalizeSessionId } from './sessionMentions';
 import { readSessionState } from './sessionState';
 
-export const TRANSCRIPT_PLACES_KEY = 'truongcode.ui.readingPositions.v1';
+export const TRANSCRIPT_PLACES_KEY = historyKey('truongcode.ui.readingPositions.v1');
 const LIMIT = 64;
 const MAX_LENGTH = 32_768;
 

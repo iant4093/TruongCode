@@ -3,7 +3,7 @@
 //! requested workspace to appear in a query.
 use std::{collections::BTreeMap, path::Path};
 
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -261,17 +261,17 @@ pub fn read_session_lineage(
     id: Uuid,
     workspace: &str,
 ) -> Result<Option<SessionLineage>, StorageError> {
-    if !path.try_exists()? {
+    let Some((snapshot, mut db)) = crate::stats::snapshot::Snapshot::open(path)? else {
         return Ok(None);
-    }
-    let mut db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    if !db.table_exists(None, "sessions")? {
-        return Ok(None);
-    }
-    lineage(&mut db, id, workspace)
+    };
+    snapshot.verify(&db)?;
+    let result = if db.table_exists(None, "sessions")? {
+        lineage(&mut db, id, workspace)?
+    } else {
+        None
+    };
+    snapshot.verify(&db)?;
+    Ok(result)
 }
 
 fn lineage(

@@ -1,7 +1,7 @@
 //! SQLite repository for sessions, messages, permission approvals and snapshots.
 //!
 //! [`SqliteRepository`] is the single persistence surface used by the agent
-//! runtime and the TUI. It owns one [`rusqlite::Connection`] behind an
+//! runtime and the TUI. It owns a chat [`rusqlite::Connection`] behind an
 //! `Arc<Mutex<_>>` (so clones share the same database), applies the frozen
 //! migrations from [`crate::migrations::MIGRATIONS`] using `PRAGMA user_version`,
 //! and stores all timestamps as Unix epoch milliseconds (UTC).
@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
+mod approval_authority;
 pub(crate) mod approvals;
 mod chat_image;
 pub use chat_image::ChatImageSource;
@@ -49,8 +50,10 @@ mod export_pick;
 pub use export_pick::{ExportCandidates, ExportReader};
 mod export_shape;
 mod goals;
+pub(crate) mod history_guard;
 mod import;
 pub use import::CheckedImport;
+pub(crate) mod history_profile;
 mod import_open;
 mod move_session;
 mod prompt_failure;
@@ -174,11 +177,13 @@ pub enum StorageError {
 
 /// Thread-safe SQLite repository for sessions, messages, approvals and snapshots.
 ///
-/// The repository owns a single [`rusqlite::Connection`] behind an
+/// The repository owns a chat [`rusqlite::Connection`] behind an
 /// `Arc<Mutex<_>>`: cloning is cheap, every clone talks to the same connection,
 /// and `SqliteRepository` is `Clone + Send + Sync`. Each call is synchronous and
 /// internally serialized; async callers should invoke it from a blocking task or
 /// dedicated thread when latency matters.
+/// [`Self::with_approval_authority`] can bind a separate shared approval store
+/// before cloning a repository for an alternate chat history.
 ///
 /// Opening configures `PRAGMA foreign_keys = ON`, a five-second busy timeout, and
 /// applies pending migrations transactionally. `PRAGMA user_version` is the
@@ -186,6 +191,10 @@ pub enum StorageError {
 #[derive(Clone)]
 pub struct SqliteRepository {
     connection: Arc<Mutex<Connection>>,
+    approval_authority: Option<Arc<approval_authority::Authority>>,
+    // Retain the checked file identity for worktree removal. A managed
+    // store displaced after admission must not stand for its replacement.
+    admission_id: Option<(u64, u64)>,
 }
 
 /// One metadata-only page, before display filtering and pin reordering.
@@ -252,6 +261,9 @@ impl SqliteRepository {
     /// [`StorageError::UnsupportedSchema`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref();
+        if history_guard::data_root(path)?.is_some() {
+            return Self::open_history(path);
+        }
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -268,7 +280,11 @@ impl SqliteRepository {
     /// during open. This is not read-only. SQLite can rebuild a WAL index and
     /// the usual migrations run after the native schema is recognized.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Option<Self>, StorageError> {
-        Self::admit_history(path.as_ref(), None, |db, _| Self::from_connection(db))
+        Self::admit_history(path.as_ref(), None, |db, id| {
+            let mut repo = Self::from_connection(db)?;
+            repo.admission_id = Some(id);
+            Ok(repo)
+        })
     }
 
     /// A snapshot writer must not reopen a redirected file or accidentally
@@ -354,6 +370,15 @@ impl SqliteRepository {
             Ok(())
         };
         verify()?;
+        // Require an intact, previously published profile *before*
+        // opening a writable handle or recovering a WAL index.
+        if history_profile::name(&path)?.is_some() {
+            let (snapshot, reader) =
+                crate::stats::snapshot::Snapshot::open(&path)?.ok_or_else(invalid_history)?;
+            validate_history(&reader)?;
+            snapshot.verify(&reader)?;
+            verify()?;
+        }
         let connection = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -361,6 +386,7 @@ impl SqliteRepository {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         verify()?;
+        history_profile::verify(&path, &connection)?;
         validate_history(&connection)?;
         verify()?;
         let result = configure(connection, database)?;
@@ -405,6 +431,8 @@ impl SqliteRepository {
         chat_window::revision::ensure_table(&connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
+            approval_authority: None,
+            admission_id: None,
         })
     }
 
@@ -417,9 +445,14 @@ impl SqliteRepository {
     }
 
     pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
-        self.connection
+        let db = self
+            .connection
             .lock()
-            .map_err(|_| StorageError::LockPoisoned)
+            .map_err(|_| StorageError::LockPoisoned)?;
+        // Verify after any wait for a previous chat operation. This only
+        // inspects file identity and never takes the approval mutex.
+        self.verify_approval_source()?;
+        Ok(db)
     }
 }
 
@@ -945,6 +978,7 @@ impl SqliteRepository {
             TryLockError::WouldBlock => StorageError::Io(ErrorKind::WouldBlock.into()),
             TryLockError::Poisoned(_) => StorageError::LockPoisoned,
         })?;
+        self.verify_approval_source()?;
         if db.is_readonly(rusqlite::MAIN_DB)? {
             return Err(StorageError::Io(ErrorKind::PermissionDenied.into()));
         }
@@ -1696,31 +1730,45 @@ impl SqliteRepository {
         pattern: &str,
         effect: PermissionEffect,
     ) -> Result<ApprovalRecord, StorageError> {
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction()?;
-        transaction.execute(
-            "INSERT INTO permission_approvals \
-                 (id, workspace_path, action, pattern, effect, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(workspace_path, action, pattern) DO UPDATE SET effect = excluded.effect",
-            params![
-                Uuid::new_v4().to_string(),
-                workspace_path,
-                action.as_str(),
-                pattern,
-                effect_key(effect),
-                now_millis(),
-            ],
-        )?;
-        let raw = transaction.query_row(
-            "SELECT id, workspace_path, action, pattern, effect, created_at \
-             FROM permission_approvals \
-             WHERE workspace_path = ?1 AND action = ?2 AND pattern = ?3",
-            params![workspace_path, action.as_str(), pattern],
-            raw_approval,
-        )?;
-        transaction.commit()?;
-        raw.into_record()
+        self.with_approvals(|connection| {
+            let transaction = if self.approval_authority.is_some() {
+                let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                self.verify_approval_source()?;
+                tx
+            } else {
+                connection.transaction()?
+            };
+            transaction.execute(
+                "INSERT INTO permission_approvals \
+                     (id, workspace_path, action, pattern, effect, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(workspace_path, action, pattern) DO UPDATE SET effect = excluded.effect",
+                params![
+                    Uuid::new_v4().to_string(),
+                    workspace_path,
+                    action.as_str(),
+                    pattern,
+                    effect_key(effect),
+                    now_millis(),
+                ],
+            )?;
+            let raw = transaction.query_row(
+                "SELECT id, workspace_path, action, pattern, effect, created_at \
+                 FROM permission_approvals \
+                 WHERE workspace_path = ?1 AND action = ?2 AND pattern = ?3",
+                params![workspace_path, action.as_str(), pattern],
+                raw_approval,
+            )?;
+            if self.approval_authority.is_some() {
+                let record = raw.into_record()?;
+                self.verify_approval_source()?;
+                transaction.commit()?;
+                Ok(record)
+            } else {
+                transaction.commit()?;
+                raw.into_record()
+            }
+        })
     }
 
     /// List every approval saved for `workspace_path`, oldest first.
@@ -1728,8 +1776,7 @@ impl SqliteRepository {
         &self,
         workspace_path: &str,
     ) -> Result<Vec<ApprovalRecord>, StorageError> {
-        let connection = self.lock()?;
-        read_approvals(&connection, workspace_path)
+        self.with_approvals(|connection| read_approvals(connection, workspace_path))
     }
 
     /// Delete the approval keyed by `(workspace_path, action, pattern)`.
@@ -1741,23 +1788,19 @@ impl SqliteRepository {
         action: PermissionAction,
         pattern: &str,
     ) -> Result<bool, StorageError> {
-        let connection = self.lock()?;
-        let deleted = connection.execute(
+        self.delete_approval_rows(
             "DELETE FROM permission_approvals \
              WHERE workspace_path = ?1 AND action = ?2 AND pattern = ?3",
             params![workspace_path, action.as_str(), pattern],
-        )?;
-        Ok(deleted > 0)
+        )
     }
 
     /// Delete an approval by its row id; returns `true` when a row was removed.
     pub fn delete_approval_by_id(&self, id: Uuid) -> Result<bool, StorageError> {
-        let connection = self.lock()?;
-        let deleted = connection.execute(
+        self.delete_approval_rows(
             "DELETE FROM permission_approvals WHERE id = ?1",
             params![id.to_string()],
-        )?;
-        Ok(deleted > 0)
+        )
     }
 }
 
@@ -2058,6 +2101,10 @@ fn validate_wal_header(path: &Path) -> Result<(), StorageError> {
 // installation or migration. A valid SQLite file alone is not a chat store.
 fn validate_history(db: &Connection) -> Result<(), StorageError> {
     db.busy_timeout(BUSY_TIMEOUT)?;
+    validate_native_schema(db)
+}
+
+fn validate_native_schema(db: &Connection) -> Result<(), StorageError> {
     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
     let version = read_user_version(db)?;
     if version > LATEST_SCHEMA_VERSION {
@@ -2864,6 +2911,8 @@ mod tests {
         borrowed.busy_timeout(Duration::from_millis(17)).unwrap();
         let reader = SqliteRepository {
             connection: Arc::new(Mutex::new(borrowed)),
+            approval_authority: None,
+            admission_id: None,
         };
         assert!(reader.try_primary_chat_pair(id, None, id).is_err());
         assert!(reader.primary_chat_page(1, "/project", &keys).is_err());

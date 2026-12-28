@@ -1,3 +1,4 @@
+import { historyKey } from './historyNamespace';
 import { normalizeProjectPath } from './projects';
 
 // Local presentation only. A session stays in its section after the last
@@ -26,7 +27,7 @@ export interface TabSelection {
   ids: string[];
 }
 
-export const TAB_SECTIONS_KEY = 'truongcode.tab-sections.v1';
+export const TAB_SECTIONS_KEY = historyKey('truongcode.tab-sections.v1');
 export const SECTION_NAME_LIMIT = 60;
 const MAX_SECTIONS = 100;
 const MAX_MEMBERS = 2000;

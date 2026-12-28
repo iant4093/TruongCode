@@ -1,8 +1,9 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { isTauri } from './lib/tauri';
-import { loadSidebarWidth } from './lib/sidebarLayout';
+import { bindHistoryStorage } from './lib/historyNamespace';
 import './styles/theme.css';
 import './styles/workbench.css';
 // Keep terminal styles bundled with the shell so a retried local import
@@ -14,8 +15,17 @@ const root = ReactDOM.createRoot(document.getElementById('root')!);
 async function mount() {
   // The native label alone selects a surface. A URL or another local WebView
   // must never start a second workbench or load its saved drafts and settings.
-  const label = isTauri() ? getCurrentWebview().label : 'main';
-  if (/^chat-[0-9a-f]{32}$/.test(label)) {
+  const native = isTauri();
+  const label = native ? getCurrentWebview().label : 'main';
+  const chat = /^chat-[0-9a-f]{32}$/.test(label);
+  if (!chat && label !== 'settings' && label !== 'main') throw new Error('Unknown desktop window');
+  if (!native && (location.protocol === 'tauri:' || location.hostname === 'tauri.localhost')) {
+    throw new Error('Missing desktop bridge');
+  }
+  // contract.ts transitively imports state modules. This one startup call
+  // must finish first, even when opening a detached view.
+  await bindHistoryStorage(() => native ? invoke('history_namespace') : Promise.resolve(null));
+  if (chat) {
     const { ChatWindow } = await import('./components/ChatWindow');
     root.render(<React.StrictMode><ChatWindow /></React.StrictMode>);
     return;
@@ -25,13 +35,11 @@ async function mount() {
     root.render(<React.StrictMode><SettingsWindow /></React.StrictMode>);
     return;
   }
-  if (label !== 'main') throw new Error('Unknown desktop window');
-
   // Apply the persisted width before the first React paint.
+  const [{ loadSidebarWidth }, { App }] = await Promise.all([import('./lib/sidebarLayout'), import('./App')]);
   document.documentElement.style.setProperty(
     '--sidebar-width', loadSidebarWidth(undefined, window.innerWidth) + 'px',
   );
-  const { App } = await import('./App');
   root.render(<React.StrictMode><App /></React.StrictMode>);
 }
 

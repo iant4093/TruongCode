@@ -2,8 +2,8 @@
 //! output need a real filesystem, scoped to the lifetime of the run.
 
 use super::{
-    database_path, ApprovalRecord, ConfigPaths, GitSnapshotManager, PermissionError, Runtime,
-    RuntimeError, SnapshotError, SnapshotManager, SnapshotRecord, TOOL_OUTPUT_DIRNAME,
+    ApprovalRecord, ConfigPaths, GitSnapshotManager, PermissionError, Runtime, RuntimeError,
+    SnapshotError, SnapshotManager, SnapshotRecord, TOOL_OUTPUT_DIRNAME,
 };
 use crate::worktrees::{checked_user_directory, WorkspaceDirectory};
 use async_trait::async_trait;
@@ -132,7 +132,7 @@ impl Session {
         {
             return Err(unavailable());
         }
-        let (approvals, rules) = ReadOnlyApprovals::open(&database_path(paths), key)?;
+        let (approvals, rules) = ReadOnlyApprovals::open(&paths.approval_database_path(), key)?;
         let mut protected = vec![root, &paths.data_dir, &paths.global_config_dir];
         let state = state
             .map(Path::to_owned)

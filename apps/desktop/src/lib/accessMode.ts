@@ -28,6 +28,7 @@
 //
 // Everything here is pure (no React/Tauri) so Vitest can lock the behavior.
 
+import { historyKey } from './historyNamespace';
 import type { PermissionRequest, SessionDto } from '../contract';
 import { classificationRoute } from './permission';
 import { sessionRoots } from './sessionTree';
@@ -45,7 +46,7 @@ export interface AccessModeOption {
 }
 
 /** Storage key for the per-chat map (separate from the UI preferences blob, `truongcode.ui.preferences.v2`). */
-export const ACCESS_MODE_STORAGE_KEY = 'truongcode.ui.accessModes.v1';
+export const ACCESS_MODE_STORAGE_KEY = historyKey('truongcode.ui.accessModes.v1');
 
 /** Bucket used while the composer is on a brand-new thread (no session id yet). */
 export const NEW_CHAT_ACCESS_KEY = 'new';

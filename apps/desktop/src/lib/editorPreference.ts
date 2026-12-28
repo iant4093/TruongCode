@@ -1,10 +1,11 @@
+import { historyKey } from './historyNamespace';
 import type { OpenInEditor } from '../contract';
 import {
   EDITOR_NAMES, FALLBACK_OPEN_IN_EDITORS, isExternalEditor, isExternalTerminal,
   type EditorOption, type ExternalEditorId,
 } from './openIn';
 
-export const EXTERNAL_EDITOR_KEY = 'truongcode.ui.externalEditor.v1';
+export const EXTERNAL_EDITOR_KEY = historyKey('truongcode.ui.externalEditor.v1');
 
 export interface EditorPreference {
   editors: readonly OpenInEditor[];

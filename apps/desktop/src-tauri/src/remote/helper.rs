@@ -21,6 +21,7 @@ fn command(program: &str, args: &[&str]) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     scrub(&mut command, std::env::vars_os().map(|(key, _)| key));
+    opencode_integrations::config::scrub_history_env(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -158,7 +159,7 @@ mod tests {
             &mut cmd,
             ["USER_API_KEY".into(), "mixed_Api_Key".into(), "PATH".into()],
         );
-        for key in ["USER_API_KEY", "mixed_Api_Key"] {
+        for key in ["USER_API_KEY", "mixed_Api_Key", "OPENCODE_RS_DB"] {
             assert!(cmd
                 .get_envs()
                 .any(|(name, value)| name == key && value.is_none()));

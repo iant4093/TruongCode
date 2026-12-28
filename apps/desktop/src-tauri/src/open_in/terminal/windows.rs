@@ -230,6 +230,8 @@ mod tests {
         let vars = [
             ("Z", "1"),
             ("my_api_KEY", "fake"),
+            ("OPENCODE_RS_DB", "history/one.db"),
+            ("openCode_rs_db", "history/two.db"),
             ("Path", "Ω"),
             ("ELECTRON_RUN_AS_NODE", "1"),
         ];

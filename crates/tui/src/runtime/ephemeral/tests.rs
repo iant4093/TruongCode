@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::{PermissionMode, RuntimeOptions, SqliteRepository};
+use crate::runtime::{database_path, PermissionMode, RuntimeOptions, SqliteRepository};
 use opencode_core::{
     agent::WorkerSnapshots,
     PermissionAction::Shell,
@@ -231,4 +231,27 @@ fn scratch_rejects_aliases_and_never_cleans_a_replacement() {
     assert!(!guard.current());
     drop(guard);
     assert_eq!(fs::read_to_string(marker).unwrap(), "do not remove");
+}
+
+#[tokio::test]
+async fn temporary_chat_keeps_default_approvals_without_creating_the_selected_history() {
+    let (_home, options, paths) = setup();
+    let paths = paths
+        .with_history_database("history/local.db".as_ref())
+        .unwrap();
+    let ordinary = SqliteRepository::open_history(paths.approval_database_path()).unwrap();
+    let key = opencode_core::normalize_path(&options.workspace_root);
+    ordinary.upsert_approval(&key, Shell, "*", Deny).unwrap();
+    let opts = options.with_paths(paths.clone());
+    let runtime = Runtime::build(opts.clone()).await.unwrap();
+    assert_eq!(runtime.permission_engine.evaluate(Shell, "list"), Deny);
+    assert!(!database_path(&paths).exists());
+    runtime.shutdown().await;
+    let selected = SqliteRepository::open_history(database_path(&paths)).unwrap();
+    selected.upsert_approval(&key, Shell, "*", Allow).unwrap();
+    let runtime = Runtime::build(opts).await.unwrap();
+    assert_eq!(runtime.permission_engine.evaluate(Shell, "list"), Deny);
+    runtime.shutdown().await;
+    assert!(selected.list_sessions().unwrap().is_empty());
+    assert!(ordinary.list_sessions().unwrap().is_empty());
 }

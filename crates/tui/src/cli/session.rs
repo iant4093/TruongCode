@@ -189,6 +189,7 @@ pub(super) fn history_unavailable() -> CliError {
 pub(super) fn history_path(
     paths: &opencode_integrations::config::ConfigPaths,
 ) -> Result<std::path::PathBuf, CliError> {
+    runtime::validate_history(paths).map_err(|_| history_unavailable())?;
     let selected = runtime::database_path(paths);
     let directory = selected.parent().ok_or_else(history_unavailable)?;
     let name = selected.file_name().ok_or_else(history_unavailable)?;

@@ -234,3 +234,45 @@ fn a_last_moment_ignored_write_or_branch_change_revokes_approval() {
         }
     }
 }
+
+#[test]
+fn reviewed_git_removal_rechecks_owners_published_in_other_histories_after_review() {
+    let mut repo = init_repo();
+    repo.data = repo.data.join("opencode-rs");
+    fs::create_dir_all(&repo.data).unwrap();
+    let default = repo.data.join("opencode.db");
+    let name = "cross";
+    let checkout = checkout(&repo, name);
+    let head = git_ok(&repo.repo, &["rev-parse", "refs/heads/truongcode/cross"]);
+    let current = SqliteRepository::open_history(repo.data.join("history/current.db"))
+        .unwrap()
+        .with_approval_authority(&default)
+        .unwrap();
+    assert!(!current.worktree_has_sessions(&checkout).unwrap());
+    for path in [default.clone(), repo.data.join("history/elsewhere.db")] {
+        let draft = removal(&repo, name);
+        let sibling = SqliteRepository::open_history(&path).unwrap();
+        let row = sibling
+            .create_session(&NewSession::new(
+                normalize_path(&checkout.join("nested")),
+                "model",
+            ))
+            .unwrap();
+        assert_eq!(
+            draft.remove(&current, || true, || true),
+            Err(WorktreeError::WorktreeInUse)
+        );
+        assert!(checkout.join("README.md").is_file());
+        assert!(current.worktree_has_sessions(&checkout).unwrap());
+        assert!(sibling.delete_session(row.id).unwrap());
+        assert!(!current.worktree_has_sessions(&checkout).unwrap());
+    }
+    removal(&repo, name)
+        .remove(&current, || true, || true)
+        .unwrap();
+    assert!(!checkout.exists());
+    assert_eq!(
+        git_ok(&repo.repo, &["rev-parse", "refs/heads/truongcode/cross"]),
+        head
+    );
+}

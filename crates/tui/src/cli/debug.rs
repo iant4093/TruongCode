@@ -37,6 +37,11 @@ pub enum DebugFormat {
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum DebugCommand {
     /// Show local storage paths. Supply a name for just that path.
+    ///
+    /// Set OPENCODE_RS_DB=history/work.db to keep a separate local chat
+    /// history. Settings, accounts and project approvals stay shared.
+    /// Use a short lowercase name. Clear the variable to return to the
+    /// default history. The db path is shown even before the first chat.
     Paths {
         /// Path to print. The log is the debug log file and repos is the worktree root.
         #[arg(value_parser = PATH_NAMES)]
@@ -87,7 +92,10 @@ pub(super) async fn command(args: DebugCommand) -> Result<i32, CliError> {
     let root = runtime::current_workspace_root()
         .map_err(|_| CliError::Message("Could not resolve the workspace directory.".into()))?;
     let paths = runtime::config_paths(&root).map_err(|_| {
-        CliError::Message("Could not resolve the local configuration directories.".into())
+        let hint=if std::env::var_os("OPENCODE_RS_DB").is_some(){
+            "Could not resolve the local configuration directories. Check OPENCODE_RS_DB (history/<name>.db) and the workspace location."
+        }else{"Could not resolve the local configuration directories."};
+        CliError::Message(hint.into())
     })?;
     let (report, compact) = match args {
         DebugCommand::Paths { name, json } => return show_paths(&paths, name.as_deref(), json),

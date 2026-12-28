@@ -959,6 +959,7 @@ pub fn download_reveal_plan(path: &Path, linux: bool, windows: bool) -> (String,
 #[cfg(not(windows))]
 fn spawn_launcher(program: &str, args: &[OsString], context: &str) -> Result<(), String> {
     let mut command = Command::new(program);
+    opencode_integrations::config::scrub_history_env(&mut command);
     command
         .args(args)
         .stdin(Stdio::null())

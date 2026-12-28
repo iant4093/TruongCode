@@ -97,6 +97,7 @@ fn launch_key() -> Option<String> {
     ))
     .ok()?;
     let paths = ConfigPaths::from_env(&workspace).ok()?;
+    let history = crate::history_namespace::resolve(&paths).ok()?;
     let webview = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").unwrap_or_default();
     let models = std::env::var_os("OPENCODE_RS_MODELS").unwrap_or_default();
     let mut parts = vec![
@@ -110,8 +111,9 @@ fn launch_key() -> Option<String> {
     for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
         parts.push(std::env::var_os(key).unwrap_or_default());
     }
-    Some(super::name(
+    Some(super::scoped_name(
         &parts.iter().map(OsString::as_os_str).collect::<Vec<_>>(),
+        history.as_deref(),
     ))
 }
 

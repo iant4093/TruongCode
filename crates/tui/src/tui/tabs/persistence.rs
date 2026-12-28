@@ -45,8 +45,9 @@ pub(in crate::tui) struct Store {
 
 impl Store {
     fn trusted(runtime: &Runtime) -> Option<PathBuf> {
-        let path = checked_user_directory(&runtime.loaded.paths.data_dir).ok()?;
-        (preference_store::private_directory(runtime)? == path).then_some(path)
+        let data = crate::runtime::history_data(&runtime.loaded.paths);
+        let path = checked_user_directory(&data).ok()?;
+        (preference_store::history_directory(runtime)? == path).then_some(path)
     }
 
     pub(in crate::tui) fn open(runtime: &Runtime) -> Option<Self> {

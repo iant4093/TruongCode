@@ -1,5 +1,6 @@
 // Saved notes keep a file fingerprint and line numbers. The source itself is
 // only read from the displayed file when the user adds a note to the prompt.
+import { historyKey } from './historyNamespace';
 import type { WorkspaceFileContent } from '../contract';
 import type { CommentProject } from './commentFiles';
 import { validTabPath } from './fileTabs';
@@ -11,8 +12,8 @@ import { diagnosticFile } from './lspDiagnostic';
 import { splitFileLines } from './files';
 import { MAX_REVIEW_COMMENTS, validateReviewCommentBody } from './reviewComments';
 
-export const LEGACY_SOURCE_COMMENTS_KEY = 'truongcode.ui.sourceComments.v1';
-export const SOURCE_COMMENTS_KEY = 'truongcode.ui.sourceComments.v2';
+export const LEGACY_SOURCE_COMMENTS_KEY = historyKey('truongcode.ui.sourceComments.v1');
+export const SOURCE_COMMENTS_KEY = historyKey('truongcode.ui.sourceComments.v2');
 export const MAX_SOURCE_RECORD = 1024 * 1024;
 const MAX_SESSION_LENGTH = 128;
 const MAX_LINES = 512 * 1024 + 1;

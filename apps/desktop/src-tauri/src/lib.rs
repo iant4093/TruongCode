@@ -45,6 +45,7 @@ mod dictation;
 pub mod dto;
 pub mod export_file;
 mod file_identity;
+mod history_namespace;
 pub mod mcp_auth;
 pub mod mcp_import;
 mod mcp_view;
@@ -442,6 +443,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .invoke_handler(settings_window::scoped(tauri::generate_handler![
             dictation::begin_dictation,
             dictation::end_dictation,
+            history_namespace::history_namespace,
             chat_window::open_chat_window,
             chat_window::reopen_chat_window,
             chat_window::subscribe_chat_window,

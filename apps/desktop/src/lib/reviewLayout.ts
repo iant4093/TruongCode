@@ -1,7 +1,8 @@
+import { historyKey } from './historyNamespace';
 import { alignHunk, type DiffHunk } from './diff';
 
-export const REVIEW_LAYOUT_KEY = 'truongcode.ui.reviewLayout.v1';
-export const REVIEW_WRAP_KEY = 'truongcode.ui.reviewWrap.v1';
+export const REVIEW_LAYOUT_KEY = historyKey('truongcode.ui.reviewLayout.v1');
+export const REVIEW_WRAP_KEY = historyKey('truongcode.ui.reviewWrap.v1');
 export type ReviewLayout = 'unified' | 'split';
 export type ReviewWidth = 'unknown' | 'compact' | 'wide';
 

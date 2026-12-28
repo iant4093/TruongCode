@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { restoreCachedSession } from '../lib/backgroundSessions';
 import type { AgentEvent, PermissionRequest, TodoItem } from '../contract';
 import {
   addNotice,
@@ -593,6 +594,110 @@ describe('tool call timeline', () => {
     expect(feed.tools.map((tool) => tool.name)).toEqual(['read', 'edit']);
     expect(feed.tools.map((tool) => tool.seq)).toEqual([1, 3]);
     expect(feed.blocks.map((block) => block.seq)).toEqual([0, 2, 4]);
+  });
+});
+
+describe('a foreground stream across another session’s refresh', () => {
+  const request = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const result = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const run = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const step = assistantMessage(MESSAGE_ID, [
+    textPart('Same words'), toolCallPart('a', 'read', { path: 'src/a.ts' }),
+    toolCallPart('b', 'read', { path: 'src/b.ts' }), stepMetaPart({ cost_usd: 0.01 }),
+  ]);
+  const prompt = userMessage(request, 'Check these');
+  const results = toolMessage(result, [toolResultPart('a', 'read', 'One'), toolResultPart('b', 'read', 'Two')]);
+  const messages = [prompt, step, results];
+  const current = snapshot({ busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID],
+    steer_turn_id: run, messages });
+  const initial = () => stateFromSnapshot({ ...current, running_session_ids: [SESSION_ID, SESSION_ID_2] });
+  const live = () => apply(initial(), textDelta('Same words', MESSAGE_ID_2));
+
+  it('keeps the exact missing step over repeated refreshes and uses the authoritative result once saved', () => {
+    let board = apply(initial(), reasoningDelta('Inspecting', MESSAGE_ID_2));
+    board = apply(board, textDelta('Same words', MESSAGE_ID_2));
+    const tail = board.turns[0].blocks.at(-1);
+    board = stateFromSnapshot(current, board);
+    board = stateFromSnapshot(current, board);
+    expect(board.runningSessionIds).toEqual([SESSION_ID]);
+    expect(board.turns[0].blocks.at(-1)).toBe(tail);
+    board = apply(board, textDelta(' continued', MESSAGE_ID_2));
+    expect(board.turns[0].blocks.map(block => [block.kind, 'text' in block && block.text, block.seq])).toEqual([
+      ['text', 'Same words', 0], ['reasoning', 'Inspecting', 3], ['text', 'Same words continued', 4],
+    ]);
+    expect(board.turns[0].tools.map(tool => [tool.resultId, tool.callId, tool.seq])).toEqual([
+      [result, 'a', 1], [result, 'b', 2],
+    ]);
+    expect(board.turns[0].sequence).toBe(5);
+    const saved = { ...current, messages: [...messages, assistantMessage(MESSAGE_ID_2, [textPart('Server text')])] };
+    const authoritative = stateFromSnapshot(saved, board);
+    expect(authoritative.turns[0].blocks.map(block => 'text' in block && block.text)).toEqual(['Same words', 'Server text']);
+    expect(stateFromSnapshot(current, authoritative).turns[0].blocks).toHaveLength(1);
+    expect(stateFromSnapshot({ ...current, busy: false, running_session_ids: [] }, board).turns[0].blocks).toHaveLength(1);
+  });
+
+  it('retains the original live step after a tab round trip without borrowing a hidden chat’s text', () => {
+    const board = live();
+    const reopened = restoreCachedSession(initial(), messages, board);
+    const refreshed = stateFromSnapshot(current, reopened);
+    expect(refreshed.turns[0].blocks.at(-1)).toBe(board.turns[0].blocks.at(-1));
+    const other = stateFromSnapshot({ ...current, workspace_path: '/another' });
+    expect(restoreCachedSession(other, messages, board)).toBe(other);
+    expect(stateFromSnapshot(current, other).turns[0].blocks).toHaveLength(1);
+  });
+
+  it('carries a confirmed optimistic prompt into its exact stored step and never doubles its tools', () => {
+    const base = stateFromSnapshot(snapshot({ steer_turn_id: null }));
+    let board = beginOptimisticTurn(base, 'Check these', NOW);
+    board = { ...board, steering: initial().steering };
+    board = apply(board, textDelta('Same words'));
+    for (const [id, text] of [['a', 'One'], ['b', 'Two']]) {
+      board = apply(board, started(id, 'read', { path: 'src/' + id + '.ts' }));
+      board = apply(board, completed(id, 'read', text));
+    }
+    board = apply(board, stepFinished(1));
+    board = apply(board, textDelta('Uncommitted', MESSAGE_ID_2));
+    const optimistic = { request: board.turns[0].request!, sending: false };
+    const restored = stateFromSnapshot(current, board, { optimistic });
+    expect(restored.turns[0].request?.id).toBe(request);
+    expect(restored.turns[0].blocks[1]).toMatchObject({ messageId: MESSAGE_ID_2, text: 'Uncommitted' });
+    expect(restored.turns[0].tools.map(tool => tool.resultId)).toEqual([result, result]);
+    expect(stateFromSnapshot(current, board).turns[0].blocks).toHaveLength(1);
+  });
+
+  it('never recovers a suffix after replacement, ambiguity, stale delivery or a change in the stored prefix', () => {
+    const board = live();
+    const invalid = [
+      { workspace_path: '/another' }, { session: session({ created_at: NOW + 1 }) },
+      { agent: 'alternate' }, { mode: 'plan' as const }, { sessions: [session(), session()] },
+      { session: session({ model_id: 'different' }) }, { running_session_ids: [SESSION_ID, SESSION_ID] },
+      { session: session({ parent_id: SESSION_ID_2 }) }, { running_session_ids: [SESSION_ID_2] },
+      { steer_turn_id: SESSION_ID_2 }, { steer_turn_id: null }, { steer_turn_id: undefined },
+      { messages: [userMessage(request, 'A replacement'), step, results] },
+      { messages: [userMessage(request, 'Check these', NOW + 5), step, results] },
+      { messages: [prompt, { ...step, id: '' }, results] },
+      { messages: [prompt, step, { ...results, id: MESSAGE_ID }] },
+      { messages: [prompt, step, { ...results, id: MESSAGE_ID_2 }] },
+      { messages: [prompt, step, { ...results, session_id: SESSION_ID_2 }] },
+      { messages: [prompt, { ...step, parts: [textPart('Changed'), ...step.parts.slice(1)] }, results] },
+      { messages: [prompt, step, toolMessage(result, [toolResultPart('a', 'read', 'Changed'), results.parts[1]])] },
+      { messages: [prompt] }, { messages: [...messages, userMessage(SESSION_ID_2, 'Check these')] },
+    ];
+    for (const change of invalid) {
+      const restored = stateFromSnapshot({ ...current, ...change }, board);
+      expect(restored.turns.flatMap(turn => turn.blocks), JSON.stringify(change)).not.toContainEqual(
+        expect.objectContaining({ messageId: MESSAGE_ID_2 }),
+      );
+    }
+    for (const options of [{ fresh: true }, { resetTodos: true }]) {
+      expect(stateFromSnapshot(current, board, options).turns[0].blocks).toHaveLength(1);
+    }
+    for (const stale of [
+      apply(board, stepFinished(2, USAGE, 0.01, MESSAGE_ID_2)),
+      apply(board, finished('cancelled')), { ...board, cancelling: true },
+      apply(initial(), textDelta('Missing', '')), apply(initial(), textDelta('Reused', result)),
+      apply(board, textDelta('Unrelated', SESSION_ID_2)),
+    ]) expect(stateFromSnapshot(current, stale).turns[0].blocks).toHaveLength(1);
   });
 });
 

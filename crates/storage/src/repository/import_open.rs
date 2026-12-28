@@ -19,10 +19,16 @@ impl SqliteRepository {
             return Ok(repository);
         }
         let parent = path.parent().ok_or_else(invalid_history)?;
-        if parent_id(parent)?.is_none() {
+        let profile = super::history_profile::name(&path)?;
+        // Only new stores need the publication lease. Independent
+        // publishers can proceed together, but not during final removal.
+        let _publication = super::history_guard::publish(&path)?;
+        if profile.is_some() {
+            super::history_profile::prepare_directory(parent)?;
+        } else if parent_id(parent)?.is_none() {
             fs::create_dir_all(parent)?;
         }
-        FreshHistory::prepare(parent)?.publish(&path)
+        FreshHistory::prepare(parent, profile)?.publish(&path)
     }
 }
 
@@ -40,7 +46,7 @@ struct FreshHistory {
 }
 
 impl FreshHistory {
-    fn prepare(parent: &Path) -> Result<Self, StorageError> {
+    fn prepare(parent: &Path, profile: Option<&str>) -> Result<Self, StorageError> {
         let directory = parent_id(parent)?.ok_or_else(invalid_history)?;
         #[cfg(unix)]
         let pin = {
@@ -90,7 +96,10 @@ impl FreshHistory {
         )?;
         fresh.verify(true)?;
         // Leave WAL setup and runtime tables to the ordinary native open.
-        let migrated = apply_migrations(&mut connection);
+        let migrated = apply_migrations(&mut connection).and_then(|()| match profile {
+            Some(name) => super::history_profile::initialize(&mut connection, name),
+            None => Ok(()),
+        });
         connection.close().map_err(|(_, error)| error)?;
         fresh.verify(false)?;
         migrated?;
@@ -172,7 +181,7 @@ mod tests {
         let parent = temp.path().canonicalize().unwrap().join("Profile #50%");
         fs::create_dir(&parent).unwrap();
         let path = parent.join("chat.db");
-        let pending = FreshHistory::prepare(&parent).unwrap();
+        let pending = FreshHistory::prepare(&parent, None).unwrap();
         let staged = pending.path.to_path_buf();
         let name = staged.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("history-") && name.ends_with(".db"));
@@ -198,7 +207,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let parent = temp.path().canonicalize().unwrap();
             let path = parent.join("chat.db");
-            let pending = FreshHistory::prepare(&parent).unwrap();
+            let pending = FreshHistory::prepare(&parent, None).unwrap();
             let raced = parent.join(format!("chat.db{suffix}"));
             if suffix.is_empty() {
                 let other = Connection::open(&raced).unwrap();
@@ -221,7 +230,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path().canonicalize().unwrap();
         let path = parent.join("chat.db");
-        let pending = FreshHistory::prepare(&parent).unwrap();
+        let pending = FreshHistory::prepare(&parent, None).unwrap();
         let staged = pending.path.to_path_buf();
         fs::rename(&staged, parent.join("moved.db")).unwrap();
         fs::write(&staged, b"other data").unwrap();
@@ -237,7 +246,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let parent = temp.path().canonicalize().unwrap();
             let path = parent.join("chat.db");
-            let pending = FreshHistory::prepare(&parent).unwrap();
+            let pending = FreshHistory::prepare(&parent, None).unwrap();
             let staged = pending.path.to_path_buf();
             if truncate {
                 fs::write(&staged, b"changed").unwrap();
@@ -264,7 +273,7 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let parent = root.join("profile");
         fs::create_dir(&parent).unwrap();
-        let pending = FreshHistory::prepare(&parent).unwrap();
+        let pending = FreshHistory::prepare(&parent, None).unwrap();
         let staged = pending.path.to_path_buf();
         fs::rename(&parent, root.join("moved")).unwrap();
         fs::create_dir(&parent).unwrap();

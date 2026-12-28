@@ -23,6 +23,7 @@
 //
 // No React/DOM/Tauri here so the logic is unit-testable in isolation.
 
+import { historyKey } from './historyNamespace';
 import { isPrivateCommand } from './secretCommands';
 import { ordinaryPrompt, recallablePrompt } from './promptHistory';
 import type { CommandOverrides, QueueTarget, SessionDto, SteerOwner } from '../contract';
@@ -70,7 +71,7 @@ export interface QueuedPrompt {
 /** Bucket key (`new` or `session:<id>`) → ordered prompts, oldest first. */
 export type QueueStore = Record<string, QueuedPrompt[]>;
 
-export const FOLLOWUPS_STORAGE_KEY = 'truongcode.composer.queue.v1';
+export const FOLLOWUPS_STORAGE_KEY = historyKey('truongcode.composer.queue.v1');
 /** Bucket key for the composer shown before any session exists. */
 export const NEW_THREAD_QUEUE_KEY = 'new';
 /** Most queued prompts kept per session (oldest are kept; new enqueues fail). */

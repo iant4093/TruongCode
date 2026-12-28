@@ -795,8 +795,16 @@ pub fn windows_shell_directory(workdir: &Path) -> std::io::Result<PathBuf> {
 /// because the user explicitly stored it as a secret).
 fn inject_env(builder: &mut CommandBuilder, env: &BTreeMap<String, String>) {
     for (name, value) in env {
-        builder.env(name, value);
+        if !is_history_selector(name) {
+            builder.env(name, value);
+        }
     }
+}
+
+/// This selector belongs to the host, even when a workspace secret or
+/// formatter setting uses the same spelling with a different case.
+pub(crate) fn is_history_selector(name: &str) -> bool {
+    name.eq_ignore_ascii_case("OPENCODE_RS_DB")
 }
 
 /// Filter the inherited environment of a workbench or tool PTY before
@@ -805,6 +813,7 @@ pub fn scrub_inherited_pty_env(builder: &mut CommandBuilder) {
     // A shell running inside TruongCode isn't connected to the outer VTE
     // emulator. Direct removal also handles non-UTF-8 and registry values.
     builder.env_remove("VTE_VERSION");
+    builder.env_remove("OPENCODE_RS_DB");
     scrub_provider_env(builder);
 }
 
@@ -815,19 +824,19 @@ pub fn scrub_inherited_pty_env(builder: &mut CommandBuilder) {
 pub fn scrub_provider_env(builder: &mut CommandBuilder) {
     // portable-pty also imports registry variables on Windows, including
     // variables deliberately absent from our own process environment.
-    #[cfg(windows)]
-    {
-        let keys: Vec<_> = builder
-            .iter_full_env_as_str()
-            .filter(|(name, _)| is_provider_api_key(name))
-            .map(|(name, _)| name.to_owned())
-            .collect();
-        for name in keys {
-            builder.env_remove(name);
-        }
+    let keys: Vec<_> = builder
+        .iter_full_env_as_str()
+        .filter(|(name, _)| {
+            is_history_selector(name) || (cfg!(windows) && is_provider_api_key(name))
+        })
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    for name in keys {
+        builder.env_remove(name);
     }
     for (name, _value) in std::env::vars_os() {
-        if is_provider_api_key(&name.to_string_lossy()) {
+        let text = name.to_string_lossy();
+        if is_provider_api_key(&text) || is_history_selector(&text) {
             builder.env_remove(&name);
         }
     }

@@ -1,6 +1,7 @@
+import { historyKey } from './historyNamespace';
 import { projectPreference } from './projectNames';
 
-export const PROJECT_ICONS_KEY = 'truongcode.project-icons.v1';
+export const PROJECT_ICONS_KEY = historyKey('truongcode.project-icons.v1');
 export const iconNames = {
   mosaic: 'Project pattern',
   code: 'Code',

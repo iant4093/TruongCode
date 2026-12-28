@@ -24,6 +24,16 @@ fn name(parts: &[&OsStr]) -> String {
     format!(r"Local\TruongCode.Show.v1.{}", digest.finalize().to_hex())
 }
 
+// Retain the pre-profile event name for an ordinary launch.
+fn scoped_name(parts: &[&OsStr], history: Option<&str>) -> String {
+    let Some(scope) = history else {
+        return name(parts);
+    };
+    let mut parts = parts.to_vec();
+    parts.push(OsStr::new(scope));
+    name(&parts)
+}
+
 /// A toolkit show request can succeed while the native window remains
 /// hidden. Only the actual visible, non-iconic state acknowledges a launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +101,12 @@ mod tests {
         assert!(original.starts_with(r"Local\TruongCode.Show."));
         assert!(original.len() < 200);
         assert_eq!(original, key(fields));
+        let parts = fields.map(OsStr::new);
+        assert_eq!(scoped_name(&parts, None), original);
+        let selected = scoped_name(&parts, Some("private history"));
+        assert_ne!(selected, original);
+        assert_ne!(selected, scoped_name(&parts, Some("other history")));
+        assert!(!selected.contains("private history"));
         for i in 0..fields.len() {
             assert!(!original.contains(fields[i]));
             let mut other = fields;

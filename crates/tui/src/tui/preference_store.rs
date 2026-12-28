@@ -115,6 +115,18 @@ pub(super) fn private_directory(runtime: &crate::runtime::Runtime) -> Option<std
     trusted_directory(&runtime.loaded.paths.data_dir, &runtime.workspace_root)
 }
 
+/// Saved prompts and session references belong to the active history.
+/// Global appearance, key bindings and favorites remain device preferences.
+pub(super) fn history_directory(runtime: &crate::runtime::Runtime) -> Option<std::path::PathBuf> {
+    if runtime.loaded.paths.history_profile.is_some() {
+        runtime.snapshot_manager.verify_history_state().ok()?;
+    }
+    trusted_directory(
+        &crate::runtime::history_data(&runtime.loaded.paths),
+        &runtime.workspace_root,
+    )
+}
+
 pub(super) fn trusted_directory(configured: &Path, root: &Path) -> Option<std::path::PathBuf> {
     if !configured.is_absolute() || !fs::symlink_metadata(configured).ok()?.is_dir() {
         return None;
@@ -139,7 +151,7 @@ pub(super) fn read(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     read_checked(path, limit, |_| Ok(()))
 }
 
-pub(super) fn read_private(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_private(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     read_checked(path, limit, check_private)
 }
 

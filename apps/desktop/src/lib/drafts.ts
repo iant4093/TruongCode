@@ -12,6 +12,7 @@
 //
 // No React/DOM/Tauri here so the logic is unit-testable in isolation.
 
+import { historyKey } from './historyNamespace';
 import { isPrivateCommand } from './secretCommands';
 
 export interface ComposerStorage {
@@ -19,8 +20,8 @@ export interface ComposerStorage {
   setItem: (key: string, value: string) => void;
 }
 
-export const DRAFTS_STORAGE_KEY = 'truongcode.composer.drafts.v1';
-export const PROMPT_HISTORY_STORAGE_KEY = 'truongcode.composer.history.v1';
+export const DRAFTS_STORAGE_KEY = historyKey('truongcode.composer.drafts.v1');
+export const PROMPT_HISTORY_STORAGE_KEY = historyKey('truongcode.composer.history.v1');
 /** Storage key for the composer shown before any session exists. */
 export const NEW_THREAD_DRAFT_KEY = 'new';
 /** Longest single draft persisted (larger text stays in memory only). */

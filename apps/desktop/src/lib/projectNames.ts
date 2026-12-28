@@ -1,9 +1,10 @@
+import { historyKey } from './historyNamespace';
 import { validAccessWorkspace } from './workspaceAccess';
 
 // Only the presentation layer reads these local labels. Never add a project
 // from this map, or use a name as a workspace key or native command argument.
 export type ProjectNames = ReadonlyMap<string, string>;
-export const PROJECT_NAMES_KEY = 'truongcode.project-names.v1';
+export const PROJECT_NAMES_KEY = historyKey('truongcode.project-names.v1');
 export const NAME_LIMIT = 64;
 const MAX_PROJECTS = 256;
 const MAX_SIZE = 1_200_000;

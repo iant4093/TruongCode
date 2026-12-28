@@ -120,6 +120,8 @@ impl ExportReader {
                     snapshot: Box::new(snapshot),
                     repository: SqliteRepository {
                         connection: Arc::new(Mutex::new(db)),
+                        approval_authority: None,
+                        admission_id: None,
                     },
                 },
                 session,
@@ -176,33 +178,43 @@ impl ExportReader {
 
 impl SqliteRepository {
     fn export_snapshot(path: &Path) -> Result<Option<Self>, StorageError> {
-        if !path.try_exists()? || !fs::symlink_metadata(path)?.is_file() {
-            return Ok(None);
-        }
-        // Avoid applying migrations or creating an empty database on cancel.
-        // Plain read-only mode (not immutable) also sees committed WAL frames.
-        // Resolve platform aliases in the parent (such as macOS /var),
-        // leaving SQLite to reject any replacement link at the final name.
-        let Some(name) = path.file_name() else {
-            return Ok(None);
+        let db = if super::history_profile::name(path)?.is_some() {
+            let Some((_, db)) = verified_reader(path)? else {
+                return Ok(None);
+            };
+            db
+        } else {
+            if !path.try_exists()? || !fs::symlink_metadata(path)?.is_file() {
+                return Ok(None);
+            }
+            // Avoid applying migrations or creating an empty database on cancel.
+            // Plain read-only mode (not immutable) also sees committed WAL frames.
+            // Resolve platform aliases in the parent (such as macOS /var),
+            // leaving SQLite to reject any replacement link at the final name.
+            let Some(name) = path.file_name() else {
+                return Ok(None);
+            };
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let db = Connection::open_with_flags(
+                fs::canonicalize(parent)?.join(name),
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            db.busy_timeout(BUSY_TIMEOUT)?;
+            db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN DEFERRED")?;
+            if read_user_version(&db)? != LATEST_SCHEMA_VERSION {
+                return Ok(None);
+            }
+            db
         };
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let db = Connection::open_with_flags(
-            fs::canonicalize(parent)?.join(name),
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        db.busy_timeout(BUSY_TIMEOUT)?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN DEFERRED")?;
-        if read_user_version(&db)? != LATEST_SCHEMA_VERSION {
-            return Ok(None);
-        }
         Ok(Some(Self {
             connection: Arc::new(Mutex::new(db)),
+            approval_authority: None,
+            admission_id: None,
         }))
     }
 

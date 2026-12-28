@@ -5,6 +5,7 @@
 // guard and the terminal-tab state model are unit-testable in isolation and
 // shared by `TerminalPanel.tsx` and `App.tsx`.
 
+import { historyKey } from './historyNamespace';
 import type { SessionDto, TerminalChat, TerminalExitEvent, TerminalInfo } from '../contract';
 
 export function terminalChat(row: SessionDto | null): TerminalChat | null {
@@ -23,7 +24,7 @@ export function terminalLabel(value: string): string | null {
 }
 
 /** localStorage key for the persisted terminal panel height (px). */
-export const TERMINAL_HEIGHT_STORAGE_KEY = 'tc.terminal.panel.height';
+export const TERMINAL_HEIGHT_STORAGE_KEY = historyKey('tc.terminal.panel.height');
 /** Minimum panel height in CSS pixels. */
 export const TERMINAL_MIN_HEIGHT = 140;
 /** Default panel height when nothing (valid) is persisted. */

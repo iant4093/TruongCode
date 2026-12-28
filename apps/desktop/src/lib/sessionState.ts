@@ -1,3 +1,4 @@
+import { historyKey } from './historyNamespace';
 import { sessionDescendants } from './sessionTree';
 import { parsePinFolders, samePin, withoutUnpinned, type PinFolder, type PinOwner } from './pinFolders';
 import { readPinOrder, samePinOrder } from './pinOrder';
@@ -32,7 +33,7 @@ export interface SessionUiState {
   hidden: string[];
 }
 
-export const SESSION_STATE_STORAGE_KEY = 'truongcode.sessions.v1';
+export const SESSION_STATE_STORAGE_KEY = historyKey('truongcode.sessions.v1');
 
 /** Hard cap on each id list so a corrupt/hostile value cannot grow unbounded. */
 export const MAX_SESSION_STATE_IDS = 500;

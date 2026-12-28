@@ -1,5 +1,6 @@
 // Open files belong to the project + root chat. Keep only normalized relative
 // paths on disk. Every activation goes through read_workspace_file again.
+import { historyKey } from './historyNamespace';
 import type { KeyboardEvent, MouseEvent } from 'react';
 import type { WorkspaceFileMatch } from '../contract';
 import type { WorkbenchState } from './workbench';
@@ -7,7 +8,7 @@ import type { FileViewModeChoice } from './filePreview';
 import { rootSessionIdFor } from './accessMode';
 import { normalizeRelativeWatchPath } from './workspaceWatch';
 
-export const FILE_TABS_KEY = 'truongcode.ui.fileTabs.v1';
+export const FILE_TABS_KEY = historyKey('truongcode.ui.fileTabs.v1');
 export const FILE_TAB_LIMIT = 24;
 const CLOSED_LIMIT = 12;
 const SESSION_LIMIT = 32;

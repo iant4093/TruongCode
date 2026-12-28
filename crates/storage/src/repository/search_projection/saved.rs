@@ -80,6 +80,7 @@ impl SqliteRepository {
             TryLockError::Poisoned(_) => StorageError::LockPoisoned,
             TryLockError::WouldBlock => StorageError::Io(std::io::ErrorKind::WouldBlock.into()),
         })?;
+        self.verify_approval_source()?;
         if !db.is_autocommit() {
             return Err(std::io::Error::other("search revision requires a live connection").into());
         }

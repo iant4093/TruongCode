@@ -23,6 +23,7 @@ import type { WorktreeList, WorktreeSettings } from '../contract';
 import { checkoutRowText } from '../lib/paletteWorktrees';
 import { useProjectMenuNavigation } from '../lib/projectMenuNavigation';
 import { placePopover } from '../lib/popover';
+import { currentHistoryWrite } from '../lib/historyNamespace';
 import { watchVisibility } from '../lib/visibility';
 import {
   compactWorktreePath,
@@ -110,12 +111,15 @@ export function WorktreeMenu({
   useLayoutEffect(() => {
     if (!offerDraft) return;
     const forget = () => setOfferDraft(false);
+    const changed = (event: StorageEvent) => {
+      if (currentHistoryWrite(event.key)) forget();
+    };
     window.addEventListener('blur', forget);
-    window.addEventListener('storage', forget);
+    window.addEventListener('storage', changed);
     const unwatch = watchVisibility(forget);
     return () => {
       window.removeEventListener('blur', forget);
-      window.removeEventListener('storage', forget);
+      window.removeEventListener('storage', changed);
       unwatch();
     };
   }, [offerDraft]);

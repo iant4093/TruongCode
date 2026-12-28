@@ -173,6 +173,53 @@ async fn windows_echo_smoke() {
 }
 
 #[tokio::test]
+async fn history_selector_never_reaches_pty_or_pipe_even_with_explicit_overrides() {
+    use opencode_tools::env_secrets::StaticEnvSecrets;
+    const CHILD: &str = "TRUONGCODE_TEST_HISTORY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "history_selector_never_reaches_pty_or_pipe_even_with_explicit_overrides",
+            ])
+            .env(CHILD, "1")
+            .env_remove("TRUONGCODE_SHELL")
+            .env("OPENCODE_RS_DB", "history/parent.db")
+            .env("OpenCode_RS_dB", "history/alias.db")
+            .env("OPENCODE_RS_DB_OTHER", "keep")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allow_context(&temp);
+    let configured = BashTool::new().with_env_secrets(Arc::new(StaticEnvSecrets::from_pairs([
+        ("OPENCODE_RS_DB", "history/local.db"),
+        ("opencode_rs_db", "history/override.db"),
+        ("TC_HISTORY_ALLOWED", "visible"),
+    ])));
+    #[cfg(unix)]
+    let command = r#"test -z "${OPENCODE_RS_DB+x}" && test -z "${OpenCode_RS_dB+x}" && test -z "${opencode_rs_db+x}" && test "$OPENCODE_RS_DB_OTHER" = keep && test "$TC_HISTORY_ALLOWED" = visible"#;
+    #[cfg(windows)]
+    let command = "if defined OPENCODE_RS_DB exit /b 1 & if not x%OPENCODE_RS_DB_OTHER%==xkeep exit /b 2 & if not x%TC_HISTORY_ALLOWED%==xvisible exit /b 3 & exit /b 0";
+    for args in [
+        json!({"command":command,"timeout_ms":5000}),
+        json!({"command":command,"yield_ms":5000}),
+    ] {
+        let result = configured.execute(args, &ctx).await.unwrap();
+        assert_eq!(result.metadata["exit_code"], 0, "{}", result.content);
+        assert!(std::env::var_os("OPENCODE_RS_DB").is_some());
+        assert!(std::env::var_os("OpenCode_RS_dB").is_some());
+    }
+}
+
+#[tokio::test]
 async fn pty_drops_inherited_vte_and_api_keys_before_applying_user_settings() {
     use opencode_tools::env_secrets::StaticEnvSecrets;
 

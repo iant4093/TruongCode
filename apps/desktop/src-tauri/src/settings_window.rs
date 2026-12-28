@@ -189,6 +189,12 @@ fn permitted(view: &str, window: &str, command: &str) -> bool {
         command,
         "subscribe_settings_window" | "settings_window_action" | "settings_window_control"
     );
+    // All three local surfaces must choose the same history storage
+    // before reading any persisted UI state. No plugin access is shared.
+    if command == "history_namespace" {
+        return view == window
+            && (view == "main" || view == LABEL || crate::chat_window::is_label(view));
+    }
     let chat = crate::chat_window::child_command(command);
     view == window
         && ((view == "main" && !child && !chat)
@@ -468,6 +474,26 @@ pub(crate) fn workbench_target(target: &tauri::EventTarget) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_matched_workbench_windows_can_request_the_history_namespace() {
+        let chat = "chat-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for view in ["main", LABEL, chat] {
+            assert!(permitted(view, view, "history_namespace"));
+            assert!(!permitted(view, "browser", "history_namespace"));
+        }
+        for view in [
+            "browser",
+            "chat-abc",
+            "chat-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "remote",
+            "webview",
+        ] {
+            assert!(!permitted(view, view, "history_namespace"));
+        }
+        assert!(!permitted(chat, "main", "history_namespace"));
+        assert!(!permitted("main", LABEL, "history_namespace"));
+    }
+
     #[test]
     fn settings_window_rejects_remote_anchors_and_non_app_documents() {
         let accept = |s: &str| local_document(&tauri::Url::parse(s).unwrap());

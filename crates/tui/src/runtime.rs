@@ -29,7 +29,7 @@
 //!
 //! * configuration and auth paths come from [`opencode_integrations::config::ConfigPaths`]
 //!   (`XDG_CONFIG_HOME`, `XDG_DATA_HOME` and, on Windows, `APPDATA`/`LOCALAPPDATA`);
-//! * the SQLite database lives at `<data_dir>/opencode.db` ([`DB_FILENAME`]);
+//! * the default SQLite history and shared approvals live at `<data_dir>/opencode.db` ([`DB_FILENAME`]);
 //! * spilled tool output lives at `<data_dir>/tool-outputs`;
 //! * the hidden snapshot Git directory lives under
 //!   `<state_root>/opencode-rs/snapshots/<workspace-hash>` where `state_root`
@@ -125,6 +125,9 @@ mod compact_prompt;
 mod decisions;
 mod ephemeral;
 mod history;
+mod history_store;
+pub(crate) use artifacts::history_data;
+pub(crate) use history_store::validate_history;
 #[cfg(test)]
 mod inspection;
 pub mod interactive_terminal;
@@ -796,7 +799,7 @@ pub struct Runtime {
     /// Everything loaded from the two config layers, instructions, commands,
     /// skills and the system prompt.
     pub loaded: LoadedConfig,
-    /// SQLite database path (`<data_dir>/opencode.db`) for ordinary hosts.
+    /// Selected SQLite history path. User approvals always remain in the default database.
     /// Temporary runs reserve a private snapshot path and store chat in memory.
     pub db_path: PathBuf,
     /// Session and message repository, in memory for a temporary CLI turn.
@@ -1149,37 +1152,32 @@ impl Runtime {
                     rules,
                 )
             } else {
-                let db_path = database_path(&loaded.paths);
-                let repository = match options.repository.clone() {
-                    Some(repository) => repository,
-                    None => SqliteRepository::open_history(&db_path).map_err(history_open_error)?,
-                };
-                let snapshot_manager = match options.snapshot_manager.clone() {
-                    Some(snapshot_manager) => snapshot_manager,
-                    None => match &options.state_root {
-                        Some(state_root) => GitSnapshotManager::new(
-                            workspace_root.clone(),
-                            state_root.clone(),
-                            db_path.clone(),
-                        )?,
-                        None => GitSnapshotManager::with_default_state_dir(
-                            workspace_root.clone(),
-                            db_path.clone(),
-                        )?,
-                    },
-                };
+                let (db_path, repository, snapshot_manager) = history_store::open(
+                    &loaded.paths,
+                    &workspace_root,
+                    options.state_root.as_deref(),
+                    options.repository,
+                    options.snapshot_manager,
+                )?;
                 let approvals = repository.list_approvals(&workspace_key)?;
                 (None, db_path, repository, snapshot_manager, approvals)
             };
         // T90: background shells write full logs under the same explicit (or
         // environment-derived) state root as snapshots. `None` (no XDG/HOME)
         // simply disables full logs; shells still run.
-        let background_log_root = options
-            .state_root
-            .clone()
-            .or_else(opencode_storage::snapshots::default_state_root)
-            .filter(|_| temporary.is_none())
-            .map(|state_root| opencode_core::background_shells::background_log_root(&state_root));
+        let background_log_root = if temporary.is_some() {
+            None
+        } else if let Some(dir) = snapshot_manager.named_state_directory() {
+            Some(dir.join(opencode_core::background_shells::BACKGROUND_SHELL_LOG_DIR))
+        } else {
+            options
+                .state_root
+                .clone()
+                .or_else(opencode_storage::snapshots::default_state_root)
+                .map(|state_root| {
+                    opencode_core::background_shells::background_log_root(&state_root)
+                })
+        };
         // T107: env-secret store for this workspace (global + project scope).
         // The provider re-reads the store at every spawn/call so rotations apply
         // to the next command without a runtime rebuild.
@@ -1316,7 +1314,7 @@ impl Runtime {
         ];
         if temporary.is_none() && loaded.config.local_artifacts {
             let store = opencode_tools::artifact::ArtifactStore::new(
-                loaded.paths.data_dir.clone(),
+                history_data(&loaded.paths),
                 workspace_root.clone(),
             )
             .with_env_secrets(Arc::clone(&env_secret_provider));
@@ -1384,7 +1382,7 @@ impl Runtime {
         let tool_output_dir = temporary
             .as_ref()
             .map(ephemeral::Session::tool_outputs)
-            .unwrap_or_else(|| loaded.paths.data_dir.join(TOOL_OUTPUT_DIRNAME));
+            .unwrap_or_else(|| history_data(&loaded.paths).join(TOOL_OUTPUT_DIRNAME));
         let change_root = change_root.filter(|_| temporary.is_none());
         let title_generation = title_generation.filter(|_| temporary.is_none());
         Ok(Self {
@@ -3079,6 +3077,7 @@ pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 /// applying the [`MODELS_ENV_VAR`] model catalog override when it is set.
 pub fn config_paths(workspace_root: &Path) -> Result<ConfigPaths, ConfigError> {
     let paths = ConfigPaths::from_env(workspace_root)?;
+    validate_history(&paths)?;
     let paths = match std::env::var_os(MODELS_ENV_VAR) {
         Some(value) if !value.is_empty() => {
             let candidate = PathBuf::from(value);
@@ -3138,9 +3137,9 @@ pub fn load_workspace_config(workspace_root: &Path) -> Result<LoadedConfig, Runt
     Ok(ConfigLoader::new(paths).load()?)
 }
 
-/// The SQLite database path for resolved `paths`: `<data_dir>/opencode.db`.
+/// Resolved conversation history, independent of the shared approval store.
 pub fn database_path(paths: &ConfigPaths) -> PathBuf {
-    paths.data_dir.join(DB_FILENAME)
+    paths.history_database_path()
 }
 
 /// Keep storage errors typed for callers and machine output. Filesystem

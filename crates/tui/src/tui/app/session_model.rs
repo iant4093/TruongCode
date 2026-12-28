@@ -103,6 +103,7 @@ impl Host {
             || !catalog_route_current(&runtime.loaded.paths, reviewed)
             || runtime.workspace_root != self.runtime.workspace_root
             || runtime.loaded.paths.data_dir != self.runtime.loaded.paths.data_dir
+            || runtime.db_path != self.runtime.db_path
             || !self.workspace_identity_matches()
             || !self
                 .runtime

@@ -38085,6 +38085,7 @@ mod file_viewer;
 mod fork_origin;
 mod fork_prompt;
 mod goal;
+mod history_namespace;
 mod jobs;
 mod language_servers;
 mod local_context;

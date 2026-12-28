@@ -1116,3 +1116,31 @@ fn saved_drafts_abort_an_atomic_write_if_the_guard_changes_during_sync() {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn a_named_stash_does_not_display_or_replace_another_historys_saved_drafts() {
+    let provider = MockAnthropic::start().await;
+    let mut fixture = TuiFixture::new(&provider.base_url);
+    let base = fixture.paths.clone();
+    let mut ordinary = test_host(&fixture).await;
+    save(&mut ordinary, "ordinary only").await;
+    let legacy = store_path(&ordinary);
+    let before = std::fs::read(&legacy).unwrap();
+    fixture.paths = base
+        .clone()
+        .with_history_database("history/research.db".as_ref())
+        .unwrap();
+    let mut selected = test_host(&fixture).await;
+    assert!(!browse(&mut selected).await.contains("ordinary only"));
+    host_key_plain(&mut selected, KeyCode::Esc).await;
+    save(&mut selected, "research only").await;
+    assert_eq!(std::fs::read(&legacy).unwrap(), before);
+    let mut reopened = test_host(&fixture).await;
+    assert!(browse(&mut reopened).await.contains("research only"));
+    fixture.paths = base
+        .with_history_database("history/other.db".as_ref())
+        .unwrap();
+    let mut other = test_host(&fixture).await;
+    let display = browse(&mut other).await;
+    assert!(!display.contains("ordinary only") && !display.contains("research only"));
+}

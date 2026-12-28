@@ -395,7 +395,9 @@ function mergeTurn(
     }
     if (persistedMessageIds.has(block.messageId)) continue;
     if (blocks === persisted.blocks) blocks = blocks.slice();
-    blocks.push({ ...block, seq: sequence });
+    // Keep the immutable delta block's identity across a tab round trip.
+    // A different feed position invalidates its continuity with this step.
+    blocks.push(block.seq === sequence ? block : { ...block, seq: sequence });
     sequence += 1;
   }
 

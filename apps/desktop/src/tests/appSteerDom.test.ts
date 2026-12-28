@@ -11,7 +11,10 @@ import {
   pauseForDraft, queueForSession, queueStorageKey, saveQueueStore,
 } from '../lib/followups';
 import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, loadPromptHistory, saveDrafts } from '../lib/drafts';
-import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
+import {
+  MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, assistantMessage, session,
+  snapshot, textPart, toolCallPart, toolMessage, toolResultPart, userMessage,
+} from './fixtures';
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(), steer: vi.fn(), withdraw: vi.fn(), resolve: vi.fn(), run: vi.fn(), delivered: vi.fn(),
@@ -724,6 +727,36 @@ it('drains an early finish only after the first send adopts its verified chat', 
   expect(sends()).toHaveLength(2);
   expect(sends()[1]).toEqual(['send_prompt', { prompt: 'After adoption', queueTarget: pendingChat() }]);
   expect(queued()).toEqual([]);
+});
+
+it('keeps a partially streamed second step when a different running chat finishes', async () => {
+  const sessions = [session(), session({ id: SESSION_ID_2, title: 'Second chat' })];
+  const messages = [
+    userMessage(MESSAGE_ID, 'Check this'),
+    assistantMessage(MESSAGE_ID_2, [textPart('First step'), toolCallPart('r', 'read', { path: 'a.ts' })]),
+    toolMessage('cccccccc-cccc-4ccc-8ccc-cccccccccccc', [toolResultPart('r', 'read', 'Result')]),
+  ];
+  const message_id = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const stream = async (delta: string) => {
+    await emit({ type: 'text_delta', session_id: SESSION_ID, message_id, delta });
+    // Flush the coalescer deterministically, even on a throttled host.
+    await emit({ type: 'session_updated', session_id: SESSION_ID, updated_at: session().updated_at });
+  };
+  await mount(busy({ sessions, messages, running_session_ids: [SESSION_ID, SESSION_ID_2] }));
+  await edit('Unsent draft');
+  await emit({ type: 'text_delta', session_id: SESSION_ID_2, message_id, delta: 'Private second chat' });
+  await stream('Visible prefix');
+  expect(host.textContent).toContain('Visible prefix');
+  displayed = busy({ sessions, messages });
+  await emit({ type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 1 });
+  expect(bridge.invoke.mock.calls.filter(([name]) => name === 'bootstrap')).toHaveLength(2);
+  expect(host.textContent).toContain('Visible prefix');
+  await stream(' plus suffix');
+  expect(host.textContent?.match(/Visible prefix plus suffix/g)).toHaveLength(1);
+  expect(host.textContent?.match(/First step/g)).toHaveLength(1);
+  expect(host.textContent).not.toContain('Private second chat');
+  expect(field().value).toBe('Unsent draft');
+  expect(sends()).toHaveLength(0);
 });
 
 it('drains only the genuine hidden owner when the displayed chat has a restored queue too', async () => {

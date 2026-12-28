@@ -1,3 +1,5 @@
+import { historyKey } from './historyNamespace';
+
 // WebKit can deliver a localStorage update to another tab *after* that tab
 // acquires the writer's Web Lock. Gate the synchronous change on one shared
 // IndexedDB read/write transaction. Store only the opaque revision. The
@@ -15,7 +17,7 @@ export function withReviewRevision(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject();
-    const request = indexedDB.open('truongcode.' + scope + '-comments', 1);
+    const request = indexedDB.open(historyKey('truongcode.' + scope + '-comments'), 1);
     const pattern = scope === 'review' ? /^rc-[a-z0-9-]{1,64}$/i : /^sc-[a-f0-9]{32}$/;
     const cancel = () => reject();
     signal.addEventListener('abort', cancel, { once: true });

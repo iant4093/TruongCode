@@ -227,7 +227,7 @@ pub async fn undo(
         return Err(unavailable().into());
     }
     let state_path = history_path(&scope.manager)?;
-    let mut history = load_history(&state_path);
+    let mut history = load_history(&scope.manager, &state_path)?;
     let lookup = |id| snapshots.iter().find(|snapshot| snapshot.id == id);
 
     let key = session.id.to_string();
@@ -290,7 +290,7 @@ pub async fn undo(
 
     scope.verify_owner(&session)?;
     history.touch(session.id);
-    save_history(&state_path, &history)?;
+    save_history(&scope.manager, &state_path, &history)?;
     Ok(outcome)
 }
 
@@ -311,7 +311,7 @@ pub async fn redo(
         return Err(HistoryError::NothingToRedo);
     }
     let state_path = history_path(&scope.manager)?;
-    let mut history = load_history(&state_path);
+    let mut history = load_history(&scope.manager, &state_path)?;
     let mut eligible = Vec::new();
     let mut cleared = Vec::new();
     for session in sessions {
@@ -347,7 +347,7 @@ pub async fn redo(
         // An actual change to local snapshots clears stale redo. A failed
         // lookup, unknown owner or malformed inverse never writes a sidecar.
         if !cleared.is_empty() {
-            save_history(&state_path, &history)?;
+            save_history(&scope.manager, &state_path, &history)?;
         }
         return Err(missing());
     };
@@ -383,7 +383,7 @@ pub async fn redo(
     };
     scope.verify_owner(&session)?;
     history.touch(session.id);
-    save_history(&state_path, &history)?;
+    save_history(&scope.manager, &state_path, &history)?;
     Ok(outcome)
 }
 
@@ -463,6 +463,7 @@ impl Scope {
     }
 
     fn verify_paths(&self) -> Result<(), RuntimeError> {
+        self.manager.verify_history_state()?;
         let root = self.manager.canonical_workspace_root();
         if opencode_core::normalize_path(&canonicalize_workspace(root)?) != self.workspace
             || !file::stamp(root, true).is_ok_and(|stamp| stamp.same_object(self.root))
@@ -572,7 +573,7 @@ impl HistoryFile {
 
 fn history_path(manager: &GitSnapshotManager) -> Result<PathBuf, HistoryError> {
     let hash = workspace_hash(manager.canonical_workspace_root());
-    // git_dir = <state_root>/opencode-rs/snapshots/<hash>
+    // The manager chooses the profile-specific parent of snapshots/<hash>.
     let snapshots_dir = manager.git_dir();
     let state_dir = snapshots_dir
         .parent()
@@ -586,17 +587,51 @@ fn history_path(manager: &GitSnapshotManager) -> Result<PathBuf, HistoryError> {
     Ok(state_dir.join("cli-history").join(format!("{hash}.json")))
 }
 
-fn load_history(path: &Path) -> HistoryFile {
-    let Ok(bytes) = std::fs::read(path) else {
-        return HistoryFile::default();
+// Long-running installations may have legacy, best-effort sidecars.
+// New, private profiles never follow an alias or silently reset damaged
+// rollback state. All named reads must match the admitted manager.
+const MAX_PRIVATE_HISTORY: u64 = 32 * 1024 * 1024;
+
+fn read_private_history(
+    manager: &GitSnapshotManager,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, HistoryError> {
+    manager.verify_history_state()?;
+    if history_path(manager)? != path {
+        return Err(unavailable().into());
+    }
+    let bytes = crate::tui::read_private_preference(path, MAX_PRIVATE_HISTORY)
+        .map_err(|_| unavailable())?;
+    manager.verify_history_state()?;
+    Ok(bytes)
+}
+
+fn load_history(manager: &GitSnapshotManager, path: &Path) -> Result<HistoryFile, HistoryError> {
+    let named = manager.named_state_directory().is_some();
+    let source = if named {
+        read_private_history(manager, path)?
+    } else {
+        std::fs::read(path).ok()
+    };
+    let Some(bytes) = source else {
+        return Ok(HistoryFile::default());
     };
     match serde_json::from_slice::<HistoryFile>(&bytes) {
-        Ok(file) if file.version == HISTORY_VERSION => file,
-        _ => HistoryFile::default(),
+        Ok(file) if file.version == HISTORY_VERSION => Ok(file),
+        _ if named => Err(unavailable().into()),
+        _ => Ok(HistoryFile::default()),
     }
 }
 
-fn save_history(path: &Path, history: &HistoryFile) -> Result<(), HistoryError> {
+fn save_history(
+    manager: &GitSnapshotManager,
+    path: &Path,
+    history: &HistoryFile,
+) -> Result<(), HistoryError> {
+    let named = manager.named_state_directory().is_some();
+    if named {
+        read_private_history(manager, path)?;
+    }
     let parent = path.parent().ok_or_else(|| {
         HistoryError::HistoryFile(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -606,6 +641,9 @@ fn save_history(path: &Path, history: &HistoryFile) -> Result<(), HistoryError> 
     std::fs::create_dir_all(parent).map_err(HistoryError::HistoryFile)?;
     let mut payload = serde_json::to_vec_pretty(history)?;
     payload.push(b'\n');
+    if named && payload.len() as u64 > MAX_PRIVATE_HISTORY {
+        return Err(unavailable().into());
+    }
     let temp = parent.join(format!(
         ".{}.tmp-{}",
         path.file_name()
@@ -626,6 +664,9 @@ fn save_history(path: &Path, history: &HistoryFile) -> Result<(), HistoryError> 
         file.write_all(&payload)?;
         file.sync_all()?;
         drop(file);
+        if named && manager.verify_history_state().is_err() {
+            return Err(std::io::Error::other("The selected history changed."));
+        }
         std::fs::rename(&temp, path)
     })();
     if let Err(error) = write_result {
@@ -667,4 +708,57 @@ fn sync_state(state: &mut SessionState, snapshots: &[SnapshotRecord]) {
         }
     }
     state.known = db_ids;
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn private_rollback_sidecars_stay_separate_and_reject_redirects_or_damage() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        let manager = |profile: &str| {
+            let db = temp
+                .path()
+                .join("data/opencode-rs/history")
+                .join(format!("{profile}.db"));
+            let repo = SqliteRepository::open_history(&db).unwrap();
+            let manager =
+                GitSnapshotManager::new(workspace.clone(), temp.path().join("state"), db).unwrap();
+            assert!(manager.history_matches(&repo));
+            manager.prepare_history_state().unwrap();
+            manager
+        };
+        let a = manager("alpha");
+        let b = manager("beta");
+        let history = history_path(&a).unwrap();
+        let other = history_path(&b).unwrap();
+        assert_ne!(history, other);
+        let mut record = HistoryFile::default();
+        let id = Uuid::new_v4();
+        record.sessions.entry(id.to_string()).or_default();
+        save_history(&a, &history, &record).unwrap();
+        assert!(load_history(&a, &history)
+            .unwrap()
+            .sessions
+            .contains_key(&id.to_string()));
+        assert!(load_history(&b, &other).unwrap().sessions.is_empty());
+        assert!(load_history(&b, &history).is_err());
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::hard_link(&history, &other).unwrap();
+        assert!(load_history(&b, &other).is_err());
+        assert!(save_history(&b, &other, &record).is_err());
+        std::fs::remove_file(&other).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&history, &other).unwrap();
+            assert!(load_history(&b, &other).is_err());
+            assert!(save_history(&b, &other, &record).is_err());
+            std::fs::remove_file(&other).unwrap();
+        }
+        std::fs::write(&history, b"{incomplete").unwrap();
+        assert!(load_history(&a, &history).is_err());
+    }
 }

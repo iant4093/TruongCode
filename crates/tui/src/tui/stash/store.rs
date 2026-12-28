@@ -46,7 +46,7 @@ pub(in crate::tui::app) struct Store {
 impl Store {
     pub(in crate::tui::app) fn new(runtime: &Runtime) -> Option<Self> {
         let root = &runtime.workspace_root;
-        let directory = preference_store::private_directory(runtime)?;
+        let directory = preference_store::history_directory(runtime)?;
         let workspace = workspace_hash(root);
         Some(Self {
             identity: directory_id(&directory).ok()?,

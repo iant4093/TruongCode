@@ -1332,6 +1332,8 @@ mod identity_tests {
     use super::*;
 
     const PARENT: &[&str] = &[
+        "OPENCODE_RS_DB",
+        "OpenCode_Rs_Db",
         "TERM_PROGRAM_VERSION",
         "TERM_SESSION_ID",
         "LC_TERMINAL",
@@ -1353,6 +1355,7 @@ mod identity_tests {
         "VSCODE_NONCE",
     ];
     const USER: &[&str] = &[
+        "OPENCODE_RS_DB_EXTRA",
         "VSCODE_GIT_IPC_HANDLE",
         "VSCODE_GIT_ASKPASS_NODE",
         "GIT_ASKPASS",
@@ -1422,6 +1425,7 @@ mod identity_tests {
             test "$TERM" = xterm-256color &&
             test "$COLORTERM" = truecolor &&
             test -z "${VTE_VERSION+x}" &&
+            test -z "${OPENCODE_RS_DB+x}${Opencode_rs_db+x}" &&
             test -z "$TERM_PROGRAM_VERSION$LC_TERMINAL$KITTY_PID$VSCODE_INJECTION" &&
             test "$VSCODE_GIT_IPC_HANDLE" = keep-me
         "#,
@@ -1430,6 +1434,8 @@ mod identity_tests {
             "TERM_PROGRAM",
             "TERM_PROGRAM_VERSION",
             "VTE_VERSION",
+            "OPENCODE_RS_DB",
+            "Opencode_rs_db",
             "LC_TERMINAL",
             "KITTY_PID",
             "VSCODE_INJECTION",

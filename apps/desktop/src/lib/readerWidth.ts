@@ -1,6 +1,8 @@
+import { historyKey } from './historyNamespace';
+
 /** One display choice for every Markdown and HTML reader on this device.
  * Never store the file, mode, selection or reading position. */
-export const READER_WIDTH_KEY = 'truongcode.ui.readerWidth.v1';
+export const READER_WIDTH_KEY = historyKey('truongcode.ui.readerWidth.v1');
 
 export function savedReaderWidth(): boolean {
   try {
