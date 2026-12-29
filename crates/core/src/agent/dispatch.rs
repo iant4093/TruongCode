@@ -302,6 +302,21 @@ impl AgentRunner {
                 };
                 return self.error_outcome(call, message);
             }
+            // A withheld MCP tool can still be named by prior history.
+            // Record that particular denial just as an ordinary MCP call
+            // would. Never dispatch the hidden tool, even if policy changed.
+            let action = crate::PermissionAction::Mcp;
+            if self.denied_mcp.contains(&call.name)
+                && context
+                    .permission_requester
+                    .is_explicitly_denied(action, &call.name)
+            {
+                match context.check_permission(action, &call.name).await {
+                    Err(ToolError::Cancelled) => return CallOutcome::cancelled(call),
+                    Err(error) => return self.error_outcome(call, note.include(error.to_string())),
+                    Ok(()) => {}
+                }
+            }
             return self.error_outcome(call, format!("Unknown tool: {}", call.name));
         };
 

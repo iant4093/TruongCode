@@ -26,6 +26,7 @@ use support::MockCassetteServer;
 const MOCK_ENTRY_TEST: &str = "mcp_extras_stdio_entrypoint";
 const MOCK_MODE_ENV: &str = "OPENCODE_TUI_MCP_MODE";
 const MCP_INSTRUCTION: &str = "TUI demo MCP instruction marker: cite resources before answering.";
+const PARTNER_INSTRUCTION: &str = "ONLY THE PARTNER PROVIDES THIS INSTRUCTION.";
 const AGENTS_MARKER: &str = "AGENTS RULES MARKER: always confirm before editing.";
 const TEST_MODEL: &str = "test-model";
 const TEST_API_KEY: &str = "tui-mcp-extras-test-key";
@@ -116,6 +117,8 @@ fn mock_response(mode: &str, method: &str, id: &Value, params: &Value) -> Value 
             });
             if extras {
                 result["instructions"] = json!(MCP_INSTRUCTION);
+            } else if mode == "partner" {
+                result["instructions"] = json!(PARTNER_INSTRUCTION);
             }
             rpc_result(id, result)
         }
@@ -424,7 +427,7 @@ async fn harness(mode: &str, agent_mode: AgentMode, cassette_lines: Vec<String>)
     let base = mock.base_url().trim_end_matches('/').to_owned();
 
     let models_path = root.path().join("models.toml");
-    let catalog = format!(
+    let mut catalog = format!(
         "[[providers]]\n\
          id = \"anthropic\"\n\
          kind = \"anthropic\"\n\
@@ -440,13 +443,29 @@ async fn harness(mode: &str, agent_mode: AgentMode, cassette_lines: Vec<String>)
          input_cost_per_mtok = 1.0\n\
          output_cost_per_mtok = 2.0\n"
     );
+    if mode == "scoped" {
+        catalog.push_str(
+            r#"
+[[models]]
+id = "chat-only"
+provider = "anthropic"
+context_window = 200000
+max_output = 16384
+supports_tools = false
+input_cost_per_mtok = 1.0
+output_cost_per_mtok = 2.0
+"#,
+        );
+    }
     std::fs::write(&models_path, catalog).expect("write models.toml");
 
     let paths = ConfigPaths::from_roots(&config_home, &data_home, &workspace)
         .with_model_catalog(&models_path);
     std::fs::create_dir_all(&paths.global_config_dir).expect("create global config dir");
     let executable = std::env::current_exe().expect("current test executable");
-    let global_config = format!(
+    let scoped = mode == "scoped";
+    let mode = if scoped { "extras" } else { mode };
+    let mut global_config = format!(
         "default_model = \"{TEST_MODEL}\"\n\n\
          [agents.build]\n\
          model = \"{TEST_MODEL}\"\n\n\
@@ -469,6 +488,14 @@ async fn harness(mode: &str, agent_mode: AgentMode, cassette_lines: Vec<String>)
          {MOCK_MODE_ENV} = \"{mode}\"\n",
         escape_toml(&executable.display().to_string())
     );
+    if scoped {
+        global_config.push_str(&format!(
+            "\n[mcp.servers.demo_partner]\ntransport = \"stdio\"\ncommand = \"{}\"\n\
+            args = [\"--exact\", \"{MOCK_ENTRY_TEST}\", \"--nocapture\", \"--format\", \"terse\", \"--test-threads=1\"]\n\
+            [mcp.servers.demo_partner.env]\n{MOCK_MODE_ENV} = \"partner\"\n",
+            escape_toml(&executable.display().to_string())
+        ));
+    }
     std::fs::write(&paths.global_config, global_config).expect("write global config");
     std::fs::write(&paths.global_instructions, AGENTS_MARKER).expect("write global AGENTS.md");
     // Two custom subagents: one allowlists only `read` (no MCP tool -> no MCP
@@ -485,6 +512,27 @@ async fn harness(mode: &str, agent_mode: AgentMode, cassette_lines: Vec<String>)
         "---\ndescription: Full helper\n---\nCUSTOM FULL HELPER BODY.\n",
     )
     .expect("write full custom agent");
+    if scoped {
+        for (name, rules) in [
+            ("local-only", "tools: read"),
+            ("demo-only", "tools: demo_ping"),
+            ("other-only", "tools: demo_partner_ping"),
+            (
+                "blocked",
+                "tools: read, demo_ping\npermission:\n  mcp: deny",
+            ),
+            ("resources", "tools: read_mcp_resource"),
+            ("coordinator", "tools: demo_ping, subagent"),
+        ] {
+            std::fs::write(
+                agents_dir.join(format!("{name}.md")),
+                format!(
+                    "---\ndescription: Scoped agent\nmode: all\n{rules}\n---\nSCOPED {name}.\n"
+                ),
+            )
+            .unwrap();
+        }
+    }
     paths
         .auth_store()
         .save_api_key("anthropic", TEST_API_KEY)
@@ -787,6 +835,224 @@ async fn subagent_runners_receive_mcp_instructions_when_their_tools_allow_mcp() 
         );
     }
     harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_guidance_matches_exact_primary_and_command_tool_owners() {
+    let mut lines = filler_turns();
+    lines.extend(filler_turns());
+    let mut h = harness("scoped", AgentMode::Build, lines).await;
+    let session = h.runtime.create_session().unwrap();
+    for (agent, direct, demo, other) in [
+        ("local-only", None, false, false),
+        ("demo-only", Some("demo_ping"), true, false),
+        ("other-only", Some("demo_partner_ping"), false, true),
+        ("blocked", None, false, false),
+        ("resources", None, true, false),
+    ] {
+        let runner = h.runtime.runner_for_agent(&session, Some(agent));
+        runner.run_turn("Inspect the names.").await.unwrap();
+        let request = h
+            .mock
+            .recorded_requests()
+            .iter()
+            .rev()
+            .map(|request| request.json())
+            .find(|body| system_text(body).contains(AGENTS_MARKER))
+            .unwrap();
+        let text = system_text(&request);
+        assert!(text.contains(&format!("SCOPED {agent}.")), "{agent}");
+        assert!(text.trim_end().ends_with(AGENTS_MARKER));
+        assert_eq!(text.contains(MCP_INSTRUCTION), demo, "{agent}");
+        assert_eq!(text.contains(PARTNER_INSTRUCTION), other, "{agent}");
+        let actual: Vec<_> = request_tool_names(&request)
+            .into_iter()
+            .filter(|s| s.starts_with("demo_"))
+            .collect();
+        assert_eq!(actual, direct.into_iter().collect::<Vec<_>>(), "{agent}");
+
+        let worker = h
+            .runtime
+            .command_subtask_runner(&session, agent, false)
+            .unwrap();
+        assert_eq!(
+            worker.config().system_prompt.contains(MCP_INSTRUCTION),
+            demo,
+            "{agent}"
+        );
+        assert_eq!(
+            worker.config().system_prompt.contains(PARTNER_INSTRUCTION),
+            other,
+            "{agent}"
+        );
+        assert_eq!(
+            worker.mode(),
+            h.runtime
+                .command_subtask_target_for_model(agent, None)
+                .unwrap()
+                .1
+        );
+        assert_eq!(
+            worker
+                .config()
+                .tools
+                .iter()
+                .filter(|tool| tool.name().starts_with("demo_"))
+                .count(),
+            usize::from(direct.is_some())
+        );
+    }
+    // A model without tool support must not receive remote instructions,
+    // even when the same host had both peers available on the prior turn.
+    h.runtime.model.supports_tools = Some(false);
+    assert!(h.runtime.mcp_instructions_section().is_none());
+    let chat = h.runtime.runner_for(&session);
+    chat.run_turn("Answer directly.").await.unwrap();
+    let request = h
+        .mock
+        .recorded_requests()
+        .iter()
+        .rev()
+        .map(|request| request.json())
+        .find(|body| system_text(body).contains("chat-only"))
+        .unwrap();
+    assert!(request_tool_names(&request).is_empty());
+    assert!(!system_text(&request).contains("## MCP server: "));
+    assert!(system_text(&request).trim_end().ends_with(AGENTS_MARKER));
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_mcp_guidance_intersects_parent_policy_and_read_only_capabilities() {
+    let mut lines = vec![
+        tool_use_turn(
+            "scoped_peer",
+            "subagent",
+            &json!({"agent":"other-only","prompt":"Check."}),
+        ),
+        text_turn("child done"),
+        tool_use_turn(
+            "scoped_denied",
+            "subagent",
+            &json!({"agent":"blocked","prompt":"Check."}),
+        ),
+        text_turn("denied child done"),
+        tool_use_turn(
+            "scoped_explore",
+            "subagent",
+            &json!({"agent":"explore","prompt":"Check."}),
+        ),
+        text_turn("explore done"),
+        tool_use_turn(
+            "scoped_chat",
+            "subagent",
+            &json!({"agent":"other-only","model":"chat-only","prompt":"Answer without tools."}),
+        ),
+        text_turn("custom chat done"),
+        tool_use_turn(
+            "scoped_general_chat",
+            "subagent",
+            &json!({"agent":"general","model":"chat-only","prompt":"Answer without tools."}),
+        ),
+        text_turn("general chat done"),
+        text_turn("all done"),
+    ];
+    lines.extend(filler_turns());
+    let h = harness("scoped", AgentMode::Build, lines).await;
+    let session = h.runtime.create_session().unwrap();
+    let runner = h.runtime.runner_for(&session);
+    runner.run_turn("Inspect with helpers.").await.unwrap();
+    let requests = h.mock.recorded_requests();
+    for (index, demo, other) in [
+        (0, true, true),
+        (1, false, true),
+        (3, false, false),
+        (5, true, false),
+    ] {
+        let body = requests[index].json();
+        let text = system_text(&body);
+        assert_eq!(text.contains(MCP_INSTRUCTION), demo, "request {index}");
+        assert_eq!(text.contains(PARTNER_INSTRUCTION), other, "request {index}");
+        let names = request_tool_names(&body);
+        assert_eq!(names.iter().any(|name| name == "demo_ping"), index == 0);
+        assert_eq!(names.iter().any(|name| name == "demo_partner_ping"), other);
+    }
+    for index in [7, 9] {
+        let chat = requests[index].json();
+        assert_eq!(chat["model"], "chat-only", "request {index}");
+        assert!(request_tool_names(&chat).is_empty());
+        let system = system_text(&chat);
+        assert!(!system.contains("## MCP server: "));
+        if index == 7 {
+            assert!(system.contains("SCOPED other-only."));
+        }
+    }
+    let restricted = h.runtime.runner_for_agent(&session, Some("coordinator"));
+    let child = restricted
+        .config()
+        .custom_subagents
+        .iter()
+        .find(|agent| agent.name == "other-only")
+        .unwrap();
+    assert!(!child.system_prompt.contains("## MCP server: "));
+    let general = restricted
+        .config()
+        .general_subagent
+        .as_ref()
+        .unwrap()
+        .system_prompt
+        .as_ref()
+        .unwrap();
+    assert!(general.contains(MCP_INSTRUCTION) && !general.contains(PARTNER_INSTRUCTION));
+    let explore = restricted
+        .config()
+        .subagent
+        .as_ref()
+        .unwrap()
+        .system_prompt
+        .as_ref()
+        .unwrap();
+    assert!(!explore.contains("## MCP server: "));
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_inventory_is_coherent_across_disconnect_and_reconnect() {
+    let h = harness("scoped", AgentMode::Plan, filler_turns()).await;
+    let session = h.runtime.create_session().unwrap();
+    let runtime = &h.runtime;
+    let plan = runtime.runner_for(&session);
+    assert!(plan.config().system_prompt.contains(MCP_INSTRUCTION));
+    assert!(!plan.config().system_prompt.contains(PARTNER_INSTRUCTION));
+    let captured = runtime.mcp.tool_inventory(None);
+    let tools: Vec<_> = captured.tools().cloned().collect();
+    let policy = runtime.permission_requester.as_ref();
+    assert!(runtime.mcp.disconnect("demo_partner").await);
+    assert!(!runtime
+        .runner_for_agent(&session, Some("other-only"))
+        .config()
+        .system_prompt
+        .contains(PARTNER_INSTRUCTION));
+    // Retained catalogs keep their own instructions and retired handles,
+    // never an unrelated peer with a similar namespace.
+    assert!(captured
+        .instructions_for(&tools, AgentMode::Build, policy)
+        .unwrap()
+        .contains(PARTNER_INSTRUCTION));
+    let fresh = runtime.mcp.tool_inventory(None);
+    assert!(!fresh
+        .instructions_for(&tools, AgentMode::Build, policy)
+        .unwrap()
+        .contains(PARTNER_INSTRUCTION));
+    let config = runtime.loaded.config.mcp_server("demo_partner").unwrap();
+    runtime.mcp.connect(config).await.unwrap();
+    let fresh = runtime.mcp.tool_inventory(None);
+    let tools: Vec<_> = fresh.tools().cloned().collect();
+    assert!(fresh
+        .instructions_for(&tools, AgentMode::Build, policy)
+        .unwrap()
+        .contains(PARTNER_INSTRUCTION));
+    h.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

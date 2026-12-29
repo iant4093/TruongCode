@@ -21,6 +21,11 @@ fn picker_stdio_peer() {
         };
         let Some(id) = msg.get("id") else { continue };
         let result = match msg["method"].as_str() {
+            Some("initialize") if matches!(action.as_str(), "direct" | "quiet") => json!({
+                "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+                "serverInfo":{"name":"demo","version":"1"},
+                "instructions":if action=="direct" {"Only the direct tool is available."} else {""}
+            }),
             Some("initialize") => json!({
                 "protocolVersion":"2025-06-18", "capabilities":{"tools":{},"prompts":{},"resources":{}},
                 "serverInfo":{"name":"demo","version":"1"},"instructions":"Picker instruction"
@@ -952,4 +957,181 @@ fn mcp_help_splits_remote_failures_and_auth_without_exporting_actions() {
         Issue::Ambiguous.summary(),
         "MCP setup\nProblem · Ambiguous server name"
     );
+}
+
+#[tokio::test]
+async fn mcp_guidance_tracks_build_plan_and_back_without_a_catalog_event() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        &(entry("direct", true)
+            + "TRUONGCODE_MCP_PICKER_CHANGE='direct'\n"
+            + &entry("library", true)),
+    );
+    let mut host = test_host(&fixture).await;
+    let generation = host.runtime.mcp.tool_generation();
+    let build = host.runner.clone();
+    submit_draft(&mut host, "/plan").await;
+    assert_eq!(host.runner.mode(), AgentMode::Plan);
+    assert!(host.mcp_runner_stale());
+    submit_draft(&mut host, "Inspect the plan").await;
+    next_turn(&mut host).await;
+    let plan = request_json(&provider.turn_requests()[0]);
+    assert!(!tool_names(&plan).contains(&"direct_ping".to_owned()));
+    assert!(!system_text(&plan).contains("## MCP server: direct"));
+    assert!(system_text(&plan).contains("## MCP server: library"));
+    assert!(!host.mcp_runner_stale() && !build.is_cancelled());
+    submit_draft(&mut host, "/build").await;
+    assert_eq!(host.runner.mode(), AgentMode::Build);
+    submit_draft(&mut host, "Inspect the tools").await;
+    next_turn(&mut host).await;
+    let restored = request_json(&provider.turn_requests()[1]);
+    assert!(tool_names(&restored).contains(&"direct_ping".to_owned()));
+    assert!(system_text(&restored).contains("## MCP server: direct"));
+    assert!(system_text(&restored).contains("## MCP server: library"));
+    assert_eq!(generation, host.runtime.mcp.tool_generation());
+    assert!(!host.mcp_runner_stale());
+    host.runtime.mcp.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_mode_toggle_without_server_hints_needs_no_refresh() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(&(entry("quiet", true) + "TRUONGCODE_MCP_PICKER_CHANGE='quiet'\n"));
+    let mut host = test_host(&fixture).await;
+    assert!(host.runtime.mcp.instructions().is_empty());
+    submit_draft(&mut host, "/plan").await;
+    assert_eq!(host.runner.mode(), AgentMode::Plan);
+    assert!(!host.mcp_runner_stale());
+    submit_draft(&mut host, "/build").await;
+    assert_eq!(host.runner.mode(), AgentMode::Build);
+    assert!(!host.mcp_runner_stale());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.mcp.shutdown().await;
+    provider.shutdown();
+}
+
+mod rewind_inventory {
+    use super::*;
+    use opencode_core::permission::{
+        PermissionAction, PermissionDecision, PermissionError, PermissionRequest,
+        PermissionRequester,
+    };
+    use std::sync::{mpsc, Arc, Mutex};
+    use tokio::sync::Notify;
+
+    async fn key(host: &mut Host, code: KeyCode, modifiers: KeyModifiers) {
+        host.handle_terminal_event(Event::Key(KeyEvent::new(code, modifiers)))
+            .await;
+    }
+
+    // Pause the first ownership check after the runner has captured its
+    // inventory. Let a real MCP notification land before construction ends.
+    struct InventoryBarrier {
+        policy: Arc<dyn PermissionRequester>,
+        ready: Notify,
+        published: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PermissionRequester for InventoryBarrier {
+        fn is_explicitly_denied(&self, action: PermissionAction, target: &str) -> bool {
+            if action == PermissionAction::Mcp && target == "demo_ping" {
+                if let Some(reply) = self.published.lock().unwrap().take() {
+                    self.ready.notify_one();
+                    tokio::task::block_in_place(|| reply.recv_timeout(Duration::from_secs(10)))
+                        .unwrap();
+                }
+            }
+            self.policy.is_explicitly_denied(action, target)
+        }
+
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            self.policy.request(request).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rewind_never_marks_an_older_tool_inventory_as_current() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(
+            &(entry("demo", true) + "TRUONGCODE_MCP_PICKER_CHANGE='refresh'\n"),
+        );
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        let rows = [
+            Message::text(id, Role::User, "earlier", 10),
+            Message::text(id, Role::Assistant, "earlier reply", 11),
+            Message::text(id, Role::User, "saved tool request", 12),
+            Message::text(id, Role::Assistant, "discarded reply", 13),
+        ];
+        for row in &rows {
+            host.runtime.repository.append_message(row).unwrap();
+        }
+        let session = host.runtime.repository.get_session(id).unwrap().unwrap();
+        host.state.begin_session(&session, &rows);
+        host.state.open_navigation(true, "saved tool");
+        host.bind_timeline();
+        let screen = draw(&mut host);
+        assert!(screen.contains("Tab Preview"), "{screen}");
+        key(&mut host, KeyCode::Tab, KeyModifiers::NONE).await;
+        let screen = draw(&mut host);
+        assert!(screen.contains("R Rewind"), "{screen}");
+        key(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+        let review = tokio::time::timeout(Duration::from_secs(18), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(review, Background::Rewind(_)));
+        host.handle_background(review).await;
+        let screen = draw(&mut host);
+        assert!(screen.contains("Ctrl+R Rewind"), "{screen}");
+
+        let (published, reply) = mpsc::channel();
+        let barrier = Arc::new(InventoryBarrier {
+            ready: Notify::new(),
+            policy: host.runtime.permission_requester.clone(),
+            published: Mutex::new(Some(reply)),
+        });
+        host.runtime.permission_requester = barrier.clone();
+        let manager = host.runtime.mcp.clone();
+        let generation = manager.tool_generation();
+        let mut changes = manager.subscribe_changes();
+        let refresh = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), barrier.ready.notified())
+                .await
+                .unwrap();
+            manager
+                .get_prompt("demo", "review", &Default::default())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(8), changes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            published.send(()).unwrap();
+        });
+        key(&mut host, KeyCode::Char('r'), KeyModifiers::CONTROL).await;
+        refresh.await.unwrap();
+        assert_eq!(host.state.composer.text(), "saved tool request");
+        assert!(host.runtime.mcp.tool_generation() > generation);
+        assert_eq!(host.runner_mcp_generation, generation);
+        assert!(host.mcp_runner_stale());
+        let screen = draw(&mut host);
+        assert!(screen.contains("Restored prompt"), "{screen}");
+        key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        next_turn(&mut host).await;
+        let names = tool_names(&request_json(&provider.turn_requests()[0]));
+        assert!(names.contains(&"demo_replacement".to_owned()));
+        assert!(!names.contains(&"demo_ping".to_owned()));
+        assert!(!host.mcp_runner_stale());
+        host.runtime.mcp.shutdown().await;
+        provider.shutdown();
+    }
 }

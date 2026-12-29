@@ -53,7 +53,9 @@ impl McpTool {
             app_uri: descriptor
                 .app_uri
                 .as_ref()
-                .filter(|_| client.supports_app_view(client.session_generation()))
+                // Capability loss invalidates the view, not an otherwise
+                // identical tool. finish_call checks the current session.
+                .filter(|_| client.advertised_app_resources())
                 .cloned(),
             client,
             server: server.to_owned(),
@@ -74,6 +76,13 @@ impl McpTool {
             && self.parameters == other.parameters
             && self.plain == other.plain
             && self.app_uri == other.app_uri
+    }
+
+    /// Only a complete, unambiguous descriptor is eligible for the
+    /// single recovery of a rejected call. Extensions can hide additional
+    /// routing or an approval step not present in the model schema.
+    pub(super) fn renewable(&self) -> bool {
+        self.plain && self.app_uri.is_none() && !self.retired.is_cancelled()
     }
 
     pub(super) fn retire(&self) {
@@ -109,14 +118,14 @@ impl McpTool {
         const MAX_ROUNDS: usize = 3;
         for attempt in 0..=MAX_ROUNDS {
             self.ensure_active()?;
-            if attempt != 0 && self.client.session_generation() != generation {
+            if self.client.session_generation() != generation {
                 return Err(ToolError::Other(
                     "MCP connection changed. No form response sent.".into(),
                 ));
             }
             let start = tokio::time::Instant::now();
             let call = self.client.call_tool(
-                &self.original_name,
+                (&self.original_name, generation),
                 input,
                 &self.parameters,
                 handler,
@@ -334,6 +343,7 @@ impl McpTool {
     ) -> Result<ToolOutput, ToolError> {
         ctx.ensure_writable()?;
         self.ensure_active()?;
+        let generation = self.client.session_generation();
         // The MCP `arguments` field must be a JSON object; `serde_json` supplies the contract's
         // `Invalid arguments: <serde_error>` message for any other JSON shape.
         let arguments = serde_json::from_value::<serde_json::Map<String, Value>>(args)
@@ -356,7 +366,11 @@ impl McpTool {
         // A list change can remove a tool, change its arguments or
         // restrict it to an app while the approval prompt is open.
         self.ensure_active()?;
-        let generation = self.client.session_generation();
+        if self.client.session_generation() != generation {
+            return Err(ToolError::Other(
+                "MCP session changed. Review the tool again.".into(),
+            ));
+        }
         let input = Value::Object(arguments);
         let first = self
             .guarded_call(&input, ctx, generation, handler, self.request_timeout)

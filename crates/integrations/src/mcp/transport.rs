@@ -1,10 +1,11 @@
 //! Transport abstraction shared by the stdio and Streamable HTTP MCP transports.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use serde_json::Value;
 
+use super::client::{InitializeOutcome, McpClient};
 use super::protocol::McpNotification;
 use super::McpError;
 
@@ -15,12 +16,38 @@ use super::McpError;
 /// receives its handler at construction, before the first read.
 pub(crate) type NotificationHandler = Arc<dyn Fn(McpNotification) + Send + Sync>;
 
+/// Every route must start on its original connection. A reviewed
+/// destination can never resume. Only the first tools/list during startup
+/// can restart without an installed catalog to compare against.
+#[derive(Clone, Copy)]
+pub(crate) enum SessionBinding {
+    Reviewed(u64),
+    Catalog(u64),
+    Discovery(u64),
+}
+
+impl SessionBinding {
+    pub(super) fn check(self, generation: u64) -> Result<(), McpError> {
+        let (Self::Reviewed(expected) | Self::Catalog(expected) | Self::Discovery(expected)) = self;
+        if generation != expected {
+            return Err(McpError::Protocol(
+                "MCP session changed before dispatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A JSON-RPC 2.0 message exchange with one MCP server.
 ///
 /// Implementations own the framing details (newline-delimited stdio, HTTP JSON/SSE) and map
 /// JSON-RPC error objects onto [`McpError::Rpc`].
 #[async_trait]
 pub(crate) trait RpcTransport: Send + Sync {
+    /// Associate legacy session recovery with the same owner, without
+    /// keeping an idle manager or connection alive through its transport.
+    fn register(&self, _client: Weak<McpClient>, _initialized: InitializeOutcome) {}
+
     /// Changes whenever a stateful HTTP session is replaced, even if the
     /// peer reuses its session ID. Stdio gets a new transport on restart.
     fn session_generation(&self) -> u64 {
@@ -41,13 +68,16 @@ pub(crate) trait RpcTransport: Send + Sync {
         schema: Option<&Value>,
     ) -> Result<Value, McpError>;
 
-    /// Send a reviewed URI only on its original session. Stdio has no
-    /// transparent renewal. Stateful HTTP additionally guards the dispatch.
-    async fn read_resource_once(&self, params: Value, generation: u64) -> Result<Value, McpError> {
-        if self.session_generation() != generation {
-            return Err(McpError::Protocol("MCP resource session changed".into()));
-        }
-        self.request("resources/read", Some(params), None).await
+    /// Dispatch a request that captured its owner before permission or validation.
+    async fn request_bound(
+        &self,
+        method: &str,
+        params: Value,
+        schema: Option<&Value>,
+        binding: SessionBinding,
+    ) -> Result<Value, McpError> {
+        binding.check(self.session_generation())?;
+        self.request(method, Some(params), schema).await
     }
 
     /// Send a notification (no `id`, no response expected).

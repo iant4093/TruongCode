@@ -2,10 +2,9 @@
 //! Live terminal tabs share one workspace, MCP, LSP and snapshot manager, but
 //! the selected provider, defaults and prompts must follow each individual chat.
 use super::{
-    build_provider, render_instructions_section, resolve_agent_model_wiring,
-    resolve_auxiliary_model, resolve_explore_model, resolve_general_model, AgentMode,
-    CompactionRoute, LoadedConfig, ModelSpec, Provider, ProviderPreferences, ReasoningEffort,
-    ResolvedCustomAgent, Runtime, RuntimeError,
+    build_provider, resolve_agent_model_wiring, resolve_auxiliary_model, resolve_explore_model,
+    resolve_general_model, AgentMode, CompactionRoute, LoadedConfig, ModelSpec, Provider,
+    ProviderPreferences, ReasoningEffort, ResolvedCustomAgent, Runtime, RuntimeError,
 };
 use std::{path::Path, sync::Arc};
 
@@ -247,7 +246,7 @@ impl Runtime {
         if !self.handoff_settings_current() || models.model.id != id {
             return Err(STALE);
         }
-        let section = render_instructions_section(&self.mcp.instructions());
+        let section = self.mcp_instructions_for(&models.model);
         self.system_prompt = self.main_system_prompt_for_model(section.as_deref(), &models.model);
         self.provider = models.provider;
         self.model = models.model;

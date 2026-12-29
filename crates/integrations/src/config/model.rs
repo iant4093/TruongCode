@@ -12,7 +12,7 @@ use std::path::Path;
 
 use opencode_core::{ModelCatalog, ModelSpec, ProviderSpec};
 
-use super::error::ConfigError;
+use super::error::{ConfigError, Schema};
 use super::paths::ConfigPaths;
 
 /// The bundled `config/models.toml` catalog source.
@@ -77,7 +77,7 @@ pub fn parse_model_catalog(source: &str) -> Result<ModelCatalog, ConfigError> {
 // An untrusted TOML declaration cannot grant a relay recording access.
 fn parse_catalog_at(source: &str, path: &Path) -> Result<ModelCatalog, ConfigError> {
     let mut catalog = toml::from_str(source)
-        .map_err(|error| ConfigError::malformed_toml(path, source, &error))?;
+        .map_err(|error| ConfigError::malformed_toml(path, source, &error, Schema::Catalog))?;
     recording_routes(&mut catalog);
     Ok(catalog)
 }
@@ -212,7 +212,12 @@ pub fn catalog_from_source(
         let bundled = load_model_catalog(None)?;
         if let Some(text) = source {
             let overlay = toml::from_str(text).map_err(|error| {
-                ConfigError::malformed_toml(paths.user_model_catalog(), text, &error)
+                ConfigError::malformed_toml(
+                    paths.user_model_catalog(),
+                    text,
+                    &error,
+                    Schema::Catalog,
+                )
             })?;
             merge_model_catalogs(&bundled, &overlay)
         } else {

@@ -313,10 +313,13 @@ impl Host {
             .clear_session(&self.runtime.snapshot_manager, self.session_id);
         self.turn_children.clear();
         self.lagged_turn = None;
+        // Capture the generation before constructing the runner. A catalog
+        // change while we build must invalidate the restored turn's tools.
+        let generation = self.runtime.mcp.tool_generation();
         self.runner = self
             .runtime
             .runner_for_agent(session, self.active_agent.as_deref());
-        self.runner_mcp_generation = self.runtime.mcp.tool_generation();
+        self.runner_mcp_generation = generation;
         self.state.scroll_back = 0;
         self.state
             .begin_retained_replay(session, replay, &self.runtime.repository, || {

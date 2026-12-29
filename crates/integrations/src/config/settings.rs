@@ -101,7 +101,7 @@ use crate::mcp::{
     oauth_setting_from_value, McpOAuthSetting, McpServerConfig, McpTimeouts, McpTransport,
 };
 
-use super::error::ConfigError;
+use super::error::{ConfigError, Schema};
 use super::fs_util::{read_optional_text, read_project_text};
 use super::model::{resolve_model, ResolvedModel};
 use super::paths::ConfigPaths;
@@ -752,7 +752,7 @@ fn parse_layer(
     scope: PermissionScope,
 ) -> Result<ConfigLayer, ConfigError> {
     let raw: RawConfig = toml::from_str(source)
-        .map_err(|error| ConfigError::malformed_toml(path, source, &error))?;
+        .map_err(|error| ConfigError::malformed_toml(path, source, &error, Schema::Settings))?;
 
     let default_agent = if scope == PermissionScope::Global {
         raw.default_agent

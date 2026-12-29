@@ -3979,3 +3979,81 @@ max_output=2048
         "local-test-key"
     );
 }
+
+#[test]
+fn settings_errors_name_only_static_fields_even_inside_private_agent_tables() {
+    let fixture = Fixture::new();
+    for (source, field) in [
+        ("max_steps_per_turn='private-canary'", "max_steps_per_turn"),
+        (
+            "[compaction.keep]\ntokens='private-canary'",
+            "compaction.keep.tokens",
+        ),
+        ("[agents.private-canary]\nmodel=41", "agents.*.model"),
+        (
+            "agents = { private-canary = { model = 41 } }",
+            "agents.*.model",
+        ),
+    ] {
+        fixture.write_global(&format!("{source} # sibling-data\n"));
+        let error = fixture.load_result().unwrap_err();
+        for form in [error.to_string(), format!("{error:?}")] {
+            assert!(form.contains(&format!("for `{field}`")), "{form}");
+            assert!(form.contains(" at line "), "{form}");
+            assert!(
+                !form.contains("private-canary") && !form.contains("sibling-data"),
+                "{form}"
+            );
+        }
+    }
+    fixture.write_global("title_model='β' ; max_steps_per_turn='private-canary'\n");
+    let error = fixture.load_result().unwrap_err().to_string();
+    assert!(error.contains(" at line 1, column 17"), "{error}");
+    assert!(
+        !error.contains("title_model") && !error.contains("private-canary"),
+        "{error}"
+    );
+    let large = format!("title_model=42\n#{}", "a".repeat(1024 * 1024));
+    fixture.write_global(&large);
+    let error = fixture.load_result().unwrap_err().to_string();
+    assert!(
+        error.contains(" at line 1, column 13") && !error.contains("title_model"),
+        "{error}"
+    );
+}
+
+#[test]
+fn catalog_diagnostics_locate_nested_and_inline_fields_without_reprinting_a_row() {
+    for (source, field) in [
+        (
+            "[[providers]]\nid='private-canary'\nkind='sibling-data'",
+            "providers.kind",
+        ),
+        (
+            "providers=[{env_only='private-canary'}]",
+            "providers.env_only",
+        ),
+        (
+            "[[models]]\ncontext_window='private-canary'",
+            "models.context_window",
+        ),
+        (
+            "[[models]]\n[models.input_media]\nimages=['private-canary']",
+            "models.input_media.images",
+        ),
+        (
+            "models=[{input_media={max_images='private-canary'}}]",
+            "models.input_media.max_images",
+        ),
+        ("providers='private-canary'", "providers"),
+    ] {
+        let error = parse_model_catalog(source).unwrap_err();
+        for form in [error.to_string(), format!("{error:?}")] {
+            assert!(form.contains(&format!("for `{field}`")), "{form}");
+            assert!(
+                !form.contains("private-canary") && !form.contains("sibling-data"),
+                "{form}"
+            );
+        }
+    }
+}

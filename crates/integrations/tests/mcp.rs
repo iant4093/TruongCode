@@ -53,6 +53,8 @@ mod events;
 mod poll;
 #[path = "mcp/progress.rs"]
 mod progress;
+#[path = "mcp/renewal.rs"]
+mod renewal;
 #[path = "mcp/roots.rs"]
 mod roots;
 #[path = "mcp/skill_catalog.rs"]
@@ -1105,6 +1107,8 @@ enum HttpMode {
     SessionExpiredRead,
     /// The replacement reuses the ID but stops advertising resources.
     SessionDropsResources,
+    /// Change one binding during a legacy session recovery.
+    Renewal(renewal::Change),
     /// T87: `tools/call` answers with an SSE response that carries tools/prompts/resources
     /// `list_changed` notifications before the tool result; later list requests serve a grown
     /// catalog. The server advertises `listChanged` capabilities.
@@ -1127,6 +1131,7 @@ fn http_extras_mode(mode: HttpMode) -> bool {
             | HttpMode::Delayed(_)
             | HttpMode::AlternateResources
             | HttpMode::SessionExpiredPrompt
+            | HttpMode::Renewal(_)
             | HttpMode::SessionExpiredRead
             | HttpMode::SessionDropsResources
             | HttpMode::LiveSse
@@ -1414,6 +1419,9 @@ async fn handle_http_connection(
     if let Some(gate) = prompt_gate.filter(|_| {
         rpc_method == "prompts/get"
             || (mode == HttpMode::LostToolReply && rpc_method == "tools/call")
+            || (mode == HttpMode::Renewal(renewal::Change::Paused)
+                && initialize_count > 1
+                && rpc_method == "tools/list")
     }) {
         gate.arrived.notify_one();
         tokio::time::timeout(SMALL_TIMEOUT, gate.release.notified())
@@ -1578,6 +1586,7 @@ async fn handle_http_connection(
     if initialize_count == 1
         && ((mode == HttpMode::SessionExpiredList && rpc_method == "tools/list")
             || (mode == HttpMode::SessionExpiredCall && rpc_method == "tools/call")
+            || matches!(mode, HttpMode::Renewal(change) if change.expired()==rpc_method)
             || (mode == HttpMode::SessionExpiredPrompt && rpc_method == "prompts/get")
             || (matches!(
                 mode,
@@ -1702,6 +1711,9 @@ async fn handle_http_connection(
             )
         }
         "tools/call" => (http_tool_call_response(&id, &rpc_params), None),
+        "resources/subscribe" if matches!(mode, HttpMode::Renewal(_)) => {
+            (rpc_result(&id, json!({})), None)
+        }
         "prompts/list" if mode == HttpMode::LivePromptSignature => {
             let mut review = live_prompt("review");
             let mut prompts = vec![live_prompt("sibling")];
@@ -1769,6 +1781,15 @@ async fn handle_http_connection(
             None,
         ),
     };
+    if let HttpMode::Renewal(change) = mode {
+        if initialize_count > 1 {
+            if change == renewal::Change::RpcRejection && rpc_method == "tools/list" {
+                response = rpc_error(&id, -32001, "PRIVATE_DIAGNOSTIC");
+            } else {
+                change.apply(&rpc_method, &mut response["result"]);
+            }
+        }
+    }
     // T87: after any `tools/call`, the live HTTP mock serves the grown catalogs on the
     // follow-up list requests made by the notification refresh.
     if matches!(mode, HttpMode::LiveSse | HttpMode::LiveGet) && notified.load(Ordering::SeqCst) {

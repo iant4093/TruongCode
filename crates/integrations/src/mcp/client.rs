@@ -12,7 +12,7 @@ use super::limits::{
 use super::prompts::{self, McpPromptInfo, McpPromptResult};
 use super::protocol::{self, McpToolDescriptor};
 use super::resources::{self, McpResourceInfo, McpResourceTemplateInfo};
-use super::transport::RpcTransport;
+use super::transport::{RpcTransport, SessionBinding};
 use super::{modern, McpError, McpTransport, MCP_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION};
 
 const MAX_TOOL_PAGES: usize = 64;
@@ -30,6 +30,22 @@ fn negotiated_skills(enabled: bool, capabilities: &serde_json::Map<String, Value
             })
 }
 
+// Parsing normally collapses duplicate rows. HTTP session recovery must
+// distinguish a genuinely unique wire destination from a name collision.
+fn ambiguous<'a>(items: &'a [Value], field: &str) -> BTreeSet<&'a str> {
+    // Some servers repeat the same row on overlapping pages. Only
+    // conflicting declarations leave a wire target underdetermined.
+    let mut seen = BTreeMap::new();
+    items
+        .iter()
+        .filter_map(|row| {
+            let key = row.get(field)?.as_str()?;
+            let previous = seen.insert(key, row)?;
+            (previous != row).then_some(key)
+        })
+        .collect()
+}
+
 /// Prompt/resource capabilities advertised by the server in its `initialize` result.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ServerCapabilities {
@@ -44,6 +60,9 @@ pub(crate) struct ServerCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InitializeOutcome {
     pub(crate) protocol_version: String,
+    // Detect a changed gateway or server even if its exposed tools coincide.
+    pub(super) identity: Option<[u8; 32]>,
+    pub(super) advertised_tools: bool,
     pub(crate) instructions: Option<String>,
     pub(crate) capabilities: ServerCapabilities,
 }
@@ -82,6 +101,10 @@ impl McpClient {
 
     pub(super) fn supports_skills(&self, generation: u64) -> bool {
         self.skill_generation.get() == Some(&generation) && self.session_generation() == generation
+    }
+
+    pub(super) fn advertised_app_resources(&self) -> bool {
+        self.app_resources.get().is_some()
     }
 
     pub(super) fn supports_app_view(&self, generation: u64) -> bool {
@@ -142,7 +165,7 @@ impl McpClient {
         schema: Option<&Value>,
         forms: Option<(&dyn super::McpFormHandler, uuid::Uuid)>,
         progress: Option<super::progress::Lease<'_>>,
-        resource_generation: Option<u64>,
+        binding: Option<SessionBinding>,
     ) -> Result<Value, McpError> {
         let mut params = if self.modern {
             modern::params(params)
@@ -174,10 +197,10 @@ impl McpClient {
         if let Some(lease) = &progress {
             params["_meta"]["progressToken"] = Value::String(lease.token());
         }
-        let result = match resource_generation {
-            Some(generation) => {
+        let result = match binding {
+            Some(binding) => {
                 self.transport
-                    .read_resource_once(params, generation)
+                    .request_bound(method, params, schema, binding)
                     .await?
             }
             None => self.transport.request(method, Some(params), schema).await?,
@@ -209,7 +232,7 @@ impl McpClient {
     /// Captures the optional `instructions` string (trimmed, 8 KiB cap) and whether the
     /// server advertises the `prompts` / `resources` capabilities. Servers that omit
     /// `capabilities` are treated as tools-only.
-    pub(crate) async fn initialize(&self) -> Result<InitializeOutcome, McpError> {
+    pub(crate) async fn initialize(self: &Arc<Self>) -> Result<InitializeOutcome, McpError> {
         let result = if self.modern {
             let discovery = self.request("server/discover", json!({}), None).await?;
             modern::check_discovery(&discovery)?;
@@ -218,6 +241,36 @@ impl McpClient {
             self.request("initialize", protocol::initialize_params(), None)
                 .await?
         };
+        let initialized = self.parse_initialization(&result)?;
+        let capabilities = initialized.capabilities;
+        let generation = self.session_generation();
+        if !self.modern {
+            self.transport
+                .notify("notifications/initialized", None)
+                .await?;
+        }
+        if capabilities.skills {
+            if generation != self.session_generation() {
+                return Err(McpError::Protocol(
+                    "MCP Skills session changed during initialization".into(),
+                ));
+            }
+            let _ = self.skill_generation.set(generation);
+        }
+        if capabilities.resources {
+            let _ = self.app_resources.set(self.session_generation());
+        }
+        if !self.modern {
+            self.transport
+                .register(Arc::downgrade(self), initialized.clone());
+        }
+        Ok(initialized)
+    }
+
+    pub(super) fn parse_initialization(
+        &self,
+        result: &Value,
+    ) -> Result<InitializeOutcome, McpError> {
         let Some(object) = result.as_object() else {
             return Err(McpError::Protocol(format!(
                 "MCP server `{}` returned a non-object initialize result",
@@ -252,25 +305,16 @@ impl McpClient {
                 ..ServerCapabilities::default()
             },
         };
-        let generation = self.session_generation();
-        if !self.modern {
-            self.transport
-                .notify("notifications/initialized", None)
-                .await?;
-        }
-        if capabilities.skills {
-            if generation != self.session_generation() {
-                return Err(McpError::Protocol(
-                    "MCP Skills session changed during initialization".into(),
-                ));
-            }
-            let _ = self.skill_generation.set(generation);
-        }
-        if capabilities.resources {
-            let _ = self.app_resources.set(self.session_generation());
-        }
+        let identity = object.get("serverInfo").map(|info| {
+            use ring::digest::{digest, SHA256};
+            let mut bytes = [0; 32];
+            bytes.copy_from_slice(digest(&SHA256, info.to_string().as_bytes()).as_ref());
+            bytes
+        });
         Ok(InitializeOutcome {
             protocol_version: negotiated,
+            identity,
+            advertised_tools: result["capabilities"]["tools"].is_object(),
             instructions,
             capabilities,
         })
@@ -313,6 +357,19 @@ impl McpClient {
 
     /// Fetch every tool from `tools/list`, following `nextCursor` pagination.
     pub(crate) async fn list_tools(&self) -> Result<Vec<McpToolDescriptor>, McpError> {
+        self.collect_tools(SessionBinding::Catalog(self.session_generation()))
+            .await
+    }
+
+    pub(super) async fn discover_tools(&self) -> Result<Vec<McpToolDescriptor>, McpError> {
+        self.collect_tools(SessionBinding::Discovery(self.session_generation()))
+            .await
+    }
+
+    async fn collect_tools(
+        &self,
+        mut binding: SessionBinding,
+    ) -> Result<Vec<McpToolDescriptor>, McpError> {
         let mut tools = Vec::new();
         let mut hidden = BTreeSet::new();
         let mut cursor: Option<String> = None;
@@ -322,7 +379,14 @@ impl McpClient {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let result = self.request("tools/list", params, None).await?;
+            let result = self
+                .send("tools/list", params, None, None, None, Some(binding))
+                .await?;
+            if matches!(binding, SessionBinding::Discovery(_)) {
+                // Discovery can recover before page one, but no continuation
+                // may transfer an opaque cursor to another session.
+                binding = SessionBinding::Catalog(self.session_generation());
+            }
             let page = protocol::parse_tools_page(&result)?;
             hidden.extend(page.hidden);
             tools.extend(page.tools.into_iter().filter(|tool| {
@@ -397,12 +461,15 @@ impl McpClient {
         let mut items: Vec<Value> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors: Vec<String> = Vec::new();
+        let binding = SessionBinding::Catalog(self.session_generation());
         for page_index in 0..max_pages {
             let params = match &cursor {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let result = self.request(method, params, None).await?;
+            let result = self
+                .send(method, params, None, None, None, Some(binding))
+                .await?;
             let Some(object) = result.as_object() else {
                 return Err(McpError::Protocol(format!(
                     "{method} result was not a JSON object"
@@ -481,7 +548,12 @@ impl McpClient {
                 MAX_PROMPTS_PER_SERVER,
             )
             .await?;
-        Ok(prompts::parse_prompt_definitions(&self.server, &items))
+        let mut entries = prompts::parse_prompt_definitions(&self.server, &items);
+        if !self.modern && self.transport_kind == McpTransport::StreamableHttp {
+            let duplicates = ambiguous(&items, "name");
+            entries.retain(|entry| !duplicates.contains(entry.name.as_str()));
+        }
+        Ok(entries)
     }
 
     /// Call `prompts/get` and parse the returned messages.
@@ -489,12 +561,16 @@ impl McpClient {
         &self,
         name: &str,
         arguments: &BTreeMap<String, String>,
+        binding: SessionBinding,
     ) -> Result<McpPromptResult, McpError> {
         let result = self
-            .request(
+            .send(
                 "prompts/get",
                 json!({ "name": name, "arguments": arguments }),
                 None,
+                None,
+                None,
+                Some(binding),
             )
             .await?;
         prompts::parse_prompt_result(&self.server, name, &result)
@@ -510,7 +586,12 @@ impl McpClient {
                 MAX_RESOURCES_PER_SERVER,
             )
             .await?;
-        Ok(resources::parse_resource_definitions(&self.server, &items))
+        let mut entries = resources::parse_resource_definitions(&self.server, &items);
+        if !self.modern && self.transport_kind == McpTransport::StreamableHttp {
+            let duplicates = ambiguous(&items, "uri");
+            entries.retain(|entry| !duplicates.contains(entry.uri.as_str()));
+        }
+        Ok(entries)
     }
 
     /// Fetch every resource template from `resources/templates/list` (best-effort).
@@ -531,7 +612,7 @@ impl McpClient {
     /// One bounded wire response. The caller chooses the preview or tool
     /// projection before any blobs are truncated.
     pub(super) async fn read_resource(&self, uri: &str) -> Result<Value, McpError> {
-        self.request("resources/read", json!({ "uri": uri }), None)
+        self.read_resource_once(uri, self.session_generation())
             .await
     }
 
@@ -540,13 +621,22 @@ impl McpClient {
         uri: &str,
         generation: u64,
     ) -> Result<Value, McpError> {
+        self.read_resource_bound(uri, SessionBinding::Reviewed(generation))
+            .await
+    }
+
+    pub(super) async fn read_resource_bound(
+        &self,
+        uri: &str,
+        binding: SessionBinding,
+    ) -> Result<Value, McpError> {
         self.send(
             "resources/read",
             json!({"uri":uri}),
             None,
             None,
             None,
-            Some(generation),
+            Some(binding),
         )
         .await
     }
@@ -555,34 +645,57 @@ impl McpClient {
     ///
     /// The server acknowledges with an empty result; subsequent `notifications/resources/updated`
     /// messages arrive on the transport notification path.
-    pub(crate) async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+    pub(crate) async fn subscribe_resource(
+        &self,
+        uri: &str,
+        generation: u64,
+    ) -> Result<(), McpError> {
         if self.modern {
             return Err(McpError::Protocol(
                 "Resource subscriptions require a legacy MCP session".into(),
             ));
         }
-        self.request("resources/subscribe", json!({ "uri": uri }), None)
-            .await?;
+        self.send(
+            "resources/subscribe",
+            json!({ "uri": uri }),
+            None,
+            None,
+            None,
+            Some(SessionBinding::Catalog(generation)),
+        )
+        .await?;
         Ok(())
     }
 
     /// Stop change notifications for one resource URI (`resources/unsubscribe`, T87).
-    pub(crate) async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
-        self.request("resources/unsubscribe", json!({ "uri": uri }), None)
-            .await?;
+    pub(crate) async fn unsubscribe_resource(
+        &self,
+        uri: &str,
+        generation: u64,
+    ) -> Result<(), McpError> {
+        self.send(
+            "resources/unsubscribe",
+            json!({ "uri": uri }),
+            None,
+            None,
+            None,
+            Some(SessionBinding::Catalog(generation)),
+        )
+        .await?;
         Ok(())
     }
 
     /// Call one MCP tool by its original (un-namespaced) name.
     pub(super) async fn call_tool(
         &self,
-        tool: &str,
+        binding: (&str, u64),
         arguments: &Value,
         schema: &Value,
         handler: Option<&dyn super::McpFormHandler>,
         response: Option<super::forms::Reply>,
         ctx: &opencode_core::tool::ToolContext,
     ) -> Result<Value, McpError> {
+        let (tool, generation) = binding;
         let mut params = json!({ "name": tool, "arguments": arguments });
         let response_round = response.is_some();
         if let Some(response) = response {
@@ -590,8 +703,15 @@ impl McpClient {
         }
         let lease = self.progress.bind(ctx, response_round);
         let forms = handler.map(|host| (host, ctx.session_id));
-        self.send("tools/call", params, Some(schema), forms, Some(lease), None)
-            .await
+        self.send(
+            "tools/call",
+            params,
+            Some(schema),
+            forms,
+            Some(lease),
+            Some(SessionBinding::Catalog(generation)),
+        )
+        .await
     }
 
     pub(super) async fn app_resource(&self, uri: &str) -> Result<Value, McpError> {

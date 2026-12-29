@@ -192,7 +192,7 @@ pub use limits::{
 pub use manager::{
     render_instructions_section, McpCatalogChange, McpCatalogChangeKind, McpManager,
     McpResourceSubscription, McpServerInfo, McpServerInstructions, McpServerOutcome,
-    McpSkillBinding, McpSkillSource, DEFAULT_REQUEST_TIMEOUT,
+    McpSkillBinding, McpSkillSource, McpToolInventory, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use oauth::{
     revoke_stored_tokens, McpAuthState, McpAuthStatus, McpOAuthFlow, OAuthBrowserOpener,

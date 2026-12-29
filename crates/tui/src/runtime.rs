@@ -90,11 +90,8 @@ use opencode_integrations::config::{
 };
 use opencode_integrations::lsp::LspManager;
 use opencode_integrations::mcp::{
-    render_instructions_section, ListMcpEventsTool, ListMcpResourcesTool, McpFormHandler,
-    McpManager, McpServerConfig, McpServerOutcome, OAuthTokenStore, PollMcpEventsTool,
-    ReadMcpResourceTool, SubscribeMcpResourceTool, UnsubscribeMcpResourceTool,
-    LIST_MCP_EVENTS_TOOL, LIST_MCP_RESOURCES_TOOL, POLL_MCP_EVENTS_TOOL, READ_MCP_RESOURCE_TOOL,
-    SUBSCRIBE_MCP_RESOURCE_TOOL, UNSUBSCRIBE_MCP_RESOURCE_TOOL,
+    McpFormHandler, McpManager, McpServerConfig, McpServerOutcome, McpToolInventory,
+    OAuthTokenStore, ReadMcpResourceTool,
 };
 use opencode_providers::anthropic::{AnthropicConfig, AnthropicProvider};
 use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
@@ -126,6 +123,7 @@ mod decisions;
 mod ephemeral;
 mod history;
 mod history_store;
+mod mcp_guidance;
 pub(crate) use artifacts::history_data;
 pub(crate) use history_store::validate_history;
 #[cfg(test)]
@@ -1329,43 +1327,23 @@ impl Runtime {
         if skills.available(permission_requester.as_ref()) {
             tools.push(skills);
         }
-        // Keep the list and its exclusion set on the same snapshot even
-        // when a server replaces its tools during startup.
-        let initial_mcp_tools = mcp.tools();
-        let mut mcp_managed_tool_names: BTreeSet<String> = initial_mcp_tools
+        // Capture tool ownership and hints together. Even a catalog change
+        // during startup cannot leave an untracked tool in the base list.
+        let inventory = mcp.tool_inventory(None);
+        let initial_mcp_tools =
+            mcp_guidance::tools(&mcp, &inventory, &repository, permission_requester.as_ref());
+        let mcp_managed_tool_names = initial_mcp_tools
             .iter()
             .map(|tool| tool.name().to_owned())
             .collect();
+        let mcp_section = mcp_guidance::section(
+            &inventory,
+            &model,
+            &initial_mcp_tools,
+            options.mode,
+            permission_requester.as_ref(),
+        );
         tools.extend(initial_mcp_tools);
-        // T57: read-only MCP resource tools exist only when at least one server
-        // connected, so a workspace without MCP keeps the exact built-in tool
-        // list. They are read-only, so Plan/Explore keep them.
-        // T87: the subscription tools are mutating (non-read-only, `Mcp`
-        // permission), so Plan/Explore never advertise them.
-        if !mcp.servers().is_empty() {
-            if mcp.supports_events() {
-                tools.push(Arc::new(ListMcpEventsTool::new(mcp.clone())));
-                tools.push(Arc::new(PollMcpEventsTool::new(mcp.clone())));
-                mcp_managed_tool_names.insert(LIST_MCP_EVENTS_TOOL.to_owned());
-                mcp_managed_tool_names.insert(POLL_MCP_EVENTS_TOOL.to_owned());
-            }
-            tools.push(Arc::new(ListMcpResourcesTool::new(mcp.clone())));
-            tools.push(reviewed_resource_reader(mcp.clone(), repository.clone()));
-            tools.push(Arc::new(SubscribeMcpResourceTool::new(mcp.clone())));
-            tools.push(Arc::new(UnsubscribeMcpResourceTool::new(mcp.clone())));
-            for name in [
-                LIST_MCP_RESOURCES_TOOL,
-                READ_MCP_RESOURCE_TOOL,
-                SUBSCRIBE_MCP_RESOURCE_TOOL,
-                UNSUBSCRIBE_MCP_RESOURCE_TOOL,
-            ] {
-                mcp_managed_tool_names.insert(name.to_owned());
-            }
-        }
-        // T57: bounded server instructions go after skills and before layered
-        // AGENTS.md (which stays last). Sorted by server name; absent when no
-        // connected server supplied instructions.
-        let mcp_section = render_instructions_section(&mcp.instructions());
         let prompt_with_mcp = match &mcp_section {
             Some(section) => compose_system_prompt(&prompt_with_background, section),
             None => prompt_with_background,
@@ -1431,37 +1409,16 @@ impl Runtime {
         })
     }
 
-    /// The bounded MCP server instructions section for the currently connected
-    /// servers (T57), or `None` when no server supplied non-empty `initialize`
-    /// instructions.
+    /// The current default agent's reachable server instructions.
     pub fn mcp_instructions_section(&self) -> Option<String> {
-        render_instructions_section(&self.mcp.instructions())
+        self.mcp_instructions_for(&self.model)
     }
 
-    /// Both foreground and nested custom agents need MCP instructions when
-    /// their policy retains only an event tool.
-    fn live_mcp_tool_names(&self) -> BTreeSet<String> {
-        let mut names: BTreeSet<String> = self
-            .mcp
-            .tools()
-            .iter()
-            .map(|tool| tool.name().to_owned())
-            .collect();
-        if !self.mcp.servers().is_empty() {
-            names.extend(
-                [
-                    LIST_MCP_RESOURCES_TOOL,
-                    READ_MCP_RESOURCE_TOOL,
-                    SUBSCRIBE_MCP_RESOURCE_TOOL,
-                    UNSUBSCRIBE_MCP_RESOURCE_TOOL,
-                ]
-                .map(str::to_owned),
-            );
-            if self.mcp.supports_events() {
-                names.extend([LIST_MCP_EVENTS_TOOL, POLL_MCP_EVENTS_TOOL].map(str::to_owned));
-            }
-        }
-        names
+    fn mcp_instructions_for(&self, model: &ModelSpec) -> Option<String> {
+        let inventory = self.mcp.tool_inventory(None);
+        let policy = self.permission_requester.as_ref();
+        let tools = mcp_guidance::tools(&self.mcp, &inventory, &self.repository, policy);
+        mcp_guidance::section(&inventory, model, &tools, self.mode, policy)
     }
 
     /// Keep the public startup snapshot current after an explicit idle
@@ -1538,7 +1495,13 @@ impl Runtime {
     /// manager's cache; the next [`Runtime::runner_for`] call reads this method
     /// so the new tool list is effective on the next turn without a rebuild.
     pub fn live_tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.tool_inventory(None, self.turn_skills(), self.permission_requester.as_ref())
+        let inventory = self.mcp.tool_inventory(self.mcp_form_handler.as_ref());
+        self.tool_inventory(
+            None,
+            self.turn_skills(),
+            self.permission_requester.as_ref(),
+            &inventory,
+        )
     }
 
     /// Current listed remote IDs and their host-assigned server names for
@@ -1576,8 +1539,13 @@ impl Runtime {
 
     // Reopened workers and command subtasks cannot become fresh delegation
     // roots or gain access to paid classification and cross-chat handoffs.
-    fn worker_tools(&self) -> Vec<Arc<dyn Tool>> {
-        let mut tools = self.live_tools();
+    fn worker_tools(&self, inventory: &McpToolInventory) -> Vec<Arc<dyn Tool>> {
+        let mut tools = self.tool_inventory(
+            None,
+            self.turn_skills(),
+            self.permission_requester.as_ref(),
+            inventory,
+        );
         tools.retain(|tool| !AgentRunner::reserved_worker_tool(tool.as_ref()));
         tools
     }
@@ -1632,6 +1600,7 @@ impl Runtime {
         classifier: Option<Arc<opencode_tools::classify::ClassifyTool>>,
         skills: Arc<LiveSkillTool>,
         policy: &dyn PermissionRequester,
+        inventory: &McpToolInventory,
     ) -> Vec<Arc<dyn Tool>> {
         let mut tools: Vec<Arc<dyn Tool>> = self
             .tools
@@ -1665,23 +1634,12 @@ impl Runtime {
         } else if let Some(index) = previous {
             tools.remove(index);
         }
-        tools.extend(match &self.mcp_form_handler {
-            Some(handler) => self.mcp.tools_with_form_handler(Arc::clone(handler)),
-            None => self.mcp.tools(),
-        });
-        if !self.mcp.servers().is_empty() {
-            if self.mcp.supports_events() {
-                tools.push(Arc::new(ListMcpEventsTool::new(self.mcp.clone())));
-                tools.push(Arc::new(PollMcpEventsTool::new(self.mcp.clone())));
-            }
-            tools.push(Arc::new(ListMcpResourcesTool::new(self.mcp.clone())));
-            tools.push(reviewed_resource_reader(
-                self.mcp.clone(),
-                self.repository.clone(),
-            ));
-            tools.push(Arc::new(SubscribeMcpResourceTool::new(self.mcp.clone())));
-            tools.push(Arc::new(UnsubscribeMcpResourceTool::new(self.mcp.clone())));
-        }
+        tools.extend(mcp_guidance::tools(
+            &self.mcp,
+            inventory,
+            &self.repository,
+            policy,
+        ));
         // Classifications are optional paid requests. Resolve the actual
         // foreground model before registering a tool, never a default model
         // chosen for a title, another chat, or a worker.
@@ -2306,15 +2264,11 @@ impl Runtime {
             })
             .unwrap_or(session);
         let store = self.change_store(session, primary, Arc::clone(&permission_requester));
-        // T57: the same MCP instructions section is available to every runner
-        // that can reach MCP tools: the main turn, General, Explore (read-only
-        // resource and event tools) and custom subagents whose tool policy includes
-        // at least one MCP tool. Compaction and titling keep their own separate
-        // prompts and are never touched.
-        let mcp_section = self.mcp_instructions_section();
-        let mcp_tool_names = self.live_mcp_tool_names();
-        // T87: the next turn reads the manager's live MCP tools/caches; the
-        // current runner keeps the tool list it was built with.
+        let inventory = self.mcp.tool_inventory(self.mcp_form_handler.as_ref());
+        let denied_mcp = mcp_guidance::denied(&inventory, permission_requester.as_ref())
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let primary_chat = runtime_override.is_none().then_some(session);
         let active = runtime_override
             .as_ref()
@@ -2334,6 +2288,7 @@ impl Runtime {
             classifier.clone(),
             Arc::clone(&skills),
             permission_requester.as_ref(),
+            &inventory,
         );
         if root_mode.is_none() {
             live_tools.retain(|tool| !AgentRunner::reserved_worker_tool(tool.as_ref()));
@@ -2368,11 +2323,14 @@ impl Runtime {
                 live_tools.push(Arc::clone(tool));
             }
         }
-        let with_mcp = |prompt: String| -> String {
-            match &mcp_section {
-                Some(section) => compose_system_prompt(&prompt, section),
-                None => prompt,
-            }
+        let section = |tools: &[Arc<dyn Tool>], model: &ModelSpec| {
+            mcp_guidance::section(
+                &inventory,
+                model,
+                tools,
+                session.mode,
+                permission_requester.as_ref(),
+            )
         };
         let snapshots = self.runner_snapshots();
         let file_tracker: Arc<dyn FileTracker> =
@@ -2402,7 +2360,7 @@ impl Runtime {
                 };
                 let system_prompt = self.primary_prompt_before_instructions(
                     primary,
-                    mcp_section.as_deref(),
+                    section(&tools, &model).as_deref(),
                     &model,
                     skill_section(&tools, &model).as_deref(),
                 );
@@ -2429,7 +2387,7 @@ impl Runtime {
                 // AGENTS.md) but optimizes the base prompt for the effective
                 // model; the session runtime model is unchanged.
                 let system_prompt = self.main_prompt_before_instructions(
-                    mcp_section.as_deref(),
+                    section(&live_tools, &model).as_deref(),
                     &model,
                     skill_section(&live_tools, &model).as_deref(),
                 );
@@ -2455,6 +2413,13 @@ impl Runtime {
             .chat_effort(None, "build", &model)
             .filter(|effort| *effort != ReasoningEffort::Persistent);
         let system_prompt = compose_system_prompt(&prefix, &self.loaded.instructions.text);
+        // Built-in workers inherit the parent's tool list. Keep separate
+        // sections for read-only and full workers, including model overrides.
+        let explore_mcp =
+            inventory.instructions_for(&tools, AgentMode::Explore, permission_requester.as_ref());
+        let general_mcp =
+            inventory.instructions_for(&tools, AgentMode::Build, permission_requester.as_ref());
+        let mut worker_prompts = child_models::WorkerPrompts::new(explore_mcp, general_mcp);
         let mut config = AgentRunnerConfig::new(session.id, provider, model, system_prompt, store)
             .with_tools(tools)
             .with_workspace(self.workspace_root.clone(), self.workspace_root.clone())
@@ -2475,10 +2440,11 @@ impl Runtime {
                     Arc::clone(&self.explore_provider),
                     self.explore_model.clone(),
                 )
-                .with_system_prompt(with_mcp(optimize_system_prompt(
+                .with_system_prompt(child_models::worker_prompt(
                     DEFAULT_EXPLORE_SYSTEM_PROMPT,
-                    &self.explore_model.id,
-                ))),
+                    &self.explore_model,
+                    worker_prompts.explore.as_deref(),
+                )),
             )
             // T47: the write-capable General child gets its own provider/model and
             // the concise general prompt optimized for that model id, exactly like
@@ -2488,17 +2454,19 @@ impl Runtime {
                     Arc::clone(&self.general_provider),
                     self.general_model.clone(),
                 )
-                .with_system_prompt(with_mcp(optimize_system_prompt(
+                .with_system_prompt(child_models::worker_prompt(
                     DEFAULT_GENERAL_SYSTEM_PROMPT,
-                    &self.general_model.id,
-                ))),
+                    &self.general_model,
+                    worker_prompts.general.as_deref(),
+                )),
             );
         // T52: custom subagents use their loaded prompt body verbatim, the
         // resolved provider/model (definition `model` override or Automatic)
         // and the definition's tool/temperature/step policy. The body is not
         // model-optimized: a custom prompt is user-authored and sent as written.
         if !self.custom_agents.is_empty() {
-            let custom = self.custom_subagent_configs(mcp_section.as_deref(), &mcp_tool_names);
+            let custom =
+                self.custom_subagent_configs(&inventory, &config.tools, &mut worker_prompts);
             config = config.with_custom_subagents(custom);
         }
         // T65: a custom primary whose `tools` policy excludes `subagent` must
@@ -2522,7 +2490,11 @@ impl Runtime {
             config = config.with_title_model(Arc::clone(provider), model.clone());
         }
         let cwd_repository = self.repository.clone();
-        let models = Arc::new(child_models::CatalogModels::new(self, &config, mcp_section));
+        let models = Arc::new(child_models::CatalogModels::new(
+            self,
+            &config,
+            worker_prompts,
+        ));
         // Use the same exact routes as delegation, but advertise paid
         // decisions only if this primary actually has the classify tool.
         if root_mode.is_some()
@@ -2562,6 +2534,7 @@ impl Runtime {
                 Vec::new()
             }
         })
+        .with_denied_mcp_names(denied_mcp)
         .with_primary_mode_hint(root_mode.is_some())
         .with_context_estimates(self.context_estimates && root_mode.is_some())
         .with_primary_effort(reasoning_effort)
@@ -2659,8 +2632,9 @@ impl Runtime {
     /// are main-chat agents, not `subagent` tool targets.
     fn custom_subagent_configs(
         &self,
-        mcp_section: Option<&str>,
-        mcp_tool_names: &BTreeSet<String>,
+        inventory: &McpToolInventory,
+        parent: &[Arc<dyn Tool>],
+        worker_prompts: &mut child_models::WorkerPrompts,
     ) -> Vec<CustomSubagentConfig> {
         // The same list supplies the provider's schema and the tool's dispatch
         // targets. Check all labels against one snapshot before constructing
@@ -2675,33 +2649,18 @@ impl Runtime {
             // `subagent` and `all` remain subagent targets.
             .filter(|custom| custom.is_subagent_selectable() && allowed(&custom.definition.name))
             .map(|custom| {
-                let tools = match &custom.definition.tools {
-                    CustomAgentToolPolicy::Inherit => CustomSubagentTools::All,
-                    CustomAgentToolPolicy::Allow(names) => {
-                        CustomSubagentTools::Allow(names.clone())
-                    }
-                    CustomAgentToolPolicy::Disable(names) => {
-                        CustomSubagentTools::Except(names.clone())
-                    }
-                };
-                // T57: append the MCP instructions section only when this
-                // custom agent's tool policy leaves it with an MCP tool
-                // (normal server tools or the read-only resource tools).
-                let includes_mcp = match &custom.definition.tools {
-                    CustomAgentToolPolicy::Inherit => !mcp_tool_names.is_empty(),
-                    CustomAgentToolPolicy::Allow(names) => {
-                        names.iter().any(|name| mcp_tool_names.contains(name))
-                    }
-                    CustomAgentToolPolicy::Disable(names) => {
-                        mcp_tool_names.iter().any(|name| !names.contains(name))
-                    }
-                };
-                let system_prompt = match (includes_mcp, mcp_section) {
-                    (true, Some(section)) => {
-                        compose_system_prompt(&custom.definition.body, section)
-                    }
-                    _ => custom.definition.body.clone(),
-                };
+                let policy = self.agent_permission_requester(&custom.definition);
+                let denied = mcp_guidance::denied(inventory, policy.as_ref());
+                let tools = mcp_guidance::worker_policy(&custom.definition.tools, &denied);
+                let effective = filter_primary_tools(parent, &custom.definition.tools);
+                let section =
+                    inventory.instructions_for(&effective, AgentMode::Build, policy.as_ref());
+                let system_prompt = worker_prompts.custom(
+                    &custom.definition.name,
+                    &custom.definition.body,
+                    &custom.model,
+                    section,
+                );
                 let mut config = CustomSubagentConfig::new(
                     custom.definition.name.clone(),
                     // The parent sees tool descriptions even for agents it
@@ -2718,7 +2677,7 @@ impl Runtime {
                 .with_tools(tools)
                 // T85: the child applies its own `permission` map (built from
                 // the base engine), not the parent/selected primary's map.
-                .with_permission_requester(self.agent_permission_requester(&custom.definition));
+                .with_permission_requester(policy);
                 if let Some(max_steps_per_turn) = custom.definition.max_steps_per_turn {
                     config = config.with_max_steps_per_turn(max_steps_per_turn);
                 }
@@ -2831,13 +2790,16 @@ impl Runtime {
         agent: &str,
         runtime_override: Option<(Arc<dyn Provider>, ModelSpec)>,
     ) -> Result<AgentRunner, String> {
-        let live_tools = self.worker_tools();
-        let mcp_section = self.mcp_instructions_section();
-        let with_mcp = |prompt: String| -> String {
-            match &mcp_section {
-                Some(section) => compose_system_prompt(&prompt, section),
-                None => prompt,
-            }
+        let inventory = self.mcp.tool_inventory(self.mcp_form_handler.as_ref());
+        let live_tools = self.worker_tools(&inventory);
+        let section = |tools: &[Arc<dyn Tool>], model: &ModelSpec, mode| {
+            mcp_guidance::section(
+                &inventory,
+                model,
+                tools,
+                mode,
+                self.permission_requester.as_ref(),
+            )
         };
         let store: Arc<dyn MessageStore> =
             self.repository.runner_store(session, &self.workspace_key);
@@ -2871,10 +2833,11 @@ impl Runtime {
                 (
                     provider,
                     model.clone(),
-                    with_mcp(optimize_system_prompt(
+                    child_models::worker_prompt(
                         DEFAULT_EXPLORE_SYSTEM_PROMPT,
-                        &model.id,
-                    )),
+                        &model,
+                        section(&tools, &model, AgentMode::Explore).as_deref(),
+                    ),
                     tools,
                     AgentMode::Explore,
                     self.loaded.config.max_steps_per_turn,
@@ -2893,10 +2856,11 @@ impl Runtime {
                 (
                     provider,
                     model.clone(),
-                    with_mcp(optimize_system_prompt(
+                    child_models::worker_prompt(
                         DEFAULT_GENERAL_SYSTEM_PROMPT,
-                        &model.id,
-                    )),
+                        &model,
+                        section(&live_tools, &model, AgentMode::Build).as_deref(),
+                    ),
                     live_tools,
                     AgentMode::Build,
                     self.loaded.config.max_steps_per_turn,
@@ -2909,8 +2873,10 @@ impl Runtime {
                 // `subagent` tool) on the runtime's selected model, or the
                 // command's catalog model override (T98).
                 let (provider, model) = runtime_model();
-                let system_prompt =
-                    self.main_system_prompt_for_model(mcp_section.as_deref(), &model);
+                let system_prompt = self.main_system_prompt_for_model(
+                    section(&live_tools, &model, AgentMode::Build).as_deref(),
+                    &model,
+                );
                 (
                     provider,
                     model,
@@ -2936,20 +2902,21 @@ impl Runtime {
                     Some(override_wiring) => override_wiring,
                     None => (Arc::clone(&custom.provider), custom.model.clone()),
                 };
-                let tools = filter_primary_tools(&live_tools, &custom.definition.tools);
+                let policy = self.agent_permission_requester(&custom.definition);
+                let denied = mcp_guidance::denied(&inventory, policy.as_ref());
+                let mut tools = filter_primary_tools(&live_tools, &custom.definition.tools);
+                tools.retain(|tool| !denied.contains(tool.name()));
                 let read_only = tools.iter().all(|tool| tool.is_read_only());
-                // Same rule as `custom_subagent_configs`: append the MCP
-                // instructions section only when the policy leaves at
-                // least one live MCP tool.
-                let mcp_tool_names = self.live_mcp_tool_names();
-                let includes_mcp = tools
-                    .iter()
-                    .any(|tool| mcp_tool_names.contains(tool.name()));
-                let system_prompt = match (includes_mcp, mcp_section.as_deref()) {
-                    (true, Some(section)) => {
-                        compose_system_prompt(&custom.definition.body, section)
-                    }
-                    _ => custom.definition.body.clone(),
+                let section = mcp_guidance::section(
+                    &inventory,
+                    &model,
+                    &tools,
+                    AgentMode::Build,
+                    policy.as_ref(),
+                );
+                let system_prompt = match section {
+                    Some(section) => compose_system_prompt(&custom.definition.body, &section),
+                    None => custom.definition.body.clone(),
                 };
                 (
                     provider,
@@ -2966,7 +2933,7 @@ impl Runtime {
                         .max_steps_per_turn
                         .unwrap_or(self.loaded.config.max_steps_per_turn),
                     custom.definition.temperature,
-                    self.agent_permission_requester(&custom.definition),
+                    policy,
                 )
             }
         };
@@ -3095,7 +3062,12 @@ impl Runtime {
                     ));
                 };
                 let model = override_model.unwrap_or(&custom.model);
-                let tools = filter_primary_tools(&self.worker_tools(), &custom.definition.tools);
+                let inventory = self.mcp.tool_inventory(self.mcp_form_handler.as_ref());
+                let policy = self.agent_permission_requester(&custom.definition);
+                let denied = mcp_guidance::denied(&inventory, policy.as_ref());
+                let mut tools =
+                    filter_primary_tools(&self.worker_tools(&inventory), &custom.definition.tools);
+                tools.retain(|tool| !denied.contains(tool.name()));
                 let mode = if tools.iter().all(|tool| tool.is_read_only()) {
                     AgentMode::Explore
                 } else {

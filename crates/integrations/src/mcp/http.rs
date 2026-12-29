@@ -1,7 +1,7 @@
 //! Streamable HTTP transport: POST JSON-RPC and accept JSON or SSE responses.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,9 +13,10 @@ use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 
+use super::client::{InitializeOutcome, McpClient};
 use super::oauth::{HttpOAuth, OAuthError};
 use super::protocol::{self, SseDecoder};
-use super::transport::{NotificationHandler, RpcTransport};
+use super::transport::{NotificationHandler, RpcTransport, SessionBinding};
 use super::{McpError, McpServerConfig, MCP_PROTOCOL_VERSION};
 
 mod resume;
@@ -67,6 +68,30 @@ fn session_header(headers: &HeaderMap) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+// Only the task refreshing this transport may use the replacement
+// session while its catalog is being rebuilt. Keep authorization scoped
+// to this operation, never in manager state.
+struct Recovery {
+    client: Weak<McpClient>,
+    authorization: Option<HeaderValue>,
+}
+
+tokio::task_local! {
+    static RECOVERY: Recovery;
+}
+
+struct RecoveryLock<'a>(&'a AtomicU64);
+
+impl Drop for RecoveryLock<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
+fn session_changed() -> McpError {
+    McpError::Protocol("MCP session changed. Review the server catalog before retrying.".into())
+}
+
 /// Streamable HTTP JSON-RPC transport.
 pub(crate) struct HttpTransport {
     app_views: bool,
@@ -82,6 +107,8 @@ pub(crate) struct HttpTransport {
     auth_order: AtomicU64,
     session_id: StdMutex<Option<String>>,
     generation: AtomicU64,
+    owner: std::sync::OnceLock<(Weak<McpClient>, StdMutex<InitializeOutcome>)>,
+    renewing: AtomicU64,
     skills: bool,
     skill_generation: std::sync::OnceLock<u64>,
     renewed_app_resources: AtomicU64,
@@ -169,6 +196,8 @@ impl HttpTransport {
             auth_order: AtomicU64::new(0),
             session_id: StdMutex::new(None),
             generation: AtomicU64::new(0),
+            owner: std::sync::OnceLock::new(),
+            renewing: AtomicU64::new(0),
             skills: config.skills,
             skill_generation: std::sync::OnceLock::new(),
             renewed_app_resources: AtomicU64::new(0),
@@ -215,12 +244,25 @@ impl HttpTransport {
         Ok(())
     }
 
+    fn in_recovery(&self) -> bool {
+        self.owner.get().is_some_and(|(client, _)| {
+            RECOVERY
+                .try_with(|scope| scope.client.ptr_eq(client))
+                .unwrap_or(false)
+        })
+    }
+
     fn check_session(
         &self,
         method: &str,
         modern: bool,
         reviewed: Option<u64>,
     ) -> Result<(), McpError> {
+        if self.closed.load(Ordering::SeqCst)
+            || (self.renewing.load(Ordering::SeqCst) != 0 && !self.in_recovery())
+        {
+            return Err(session_changed());
+        }
         if reviewed.is_some_and(|generation| self.session_generation() != generation) {
             return Err(McpError::Protocol(
                 "MCP resource session changed. Review the destination again.".into(),
@@ -236,17 +278,27 @@ impl HttpTransport {
             .clone()
     }
 
+    #[cfg(test)]
     fn remember_session(&self, headers: &HeaderMap) {
+        self.accept_session(headers, self.session_generation())
+            .unwrap();
+    }
+
+    fn accept_session(&self, headers: &HeaderMap, expected: u64) -> Result<u64, McpError> {
+        let mut current = self
+            .session_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if expected != self.generation.load(Ordering::SeqCst) {
+            return Err(session_changed());
+        }
         if let Some(value) = session_header(headers) {
-            let mut current = self
-                .session_id
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
             if current.as_deref() != Some(value) {
                 self.generation.fetch_add(1, Ordering::SeqCst);
                 *current = Some(value.to_owned());
             }
         }
+        Ok(self.session_generation())
     }
 
     fn remember_protocol_version(&self, result: &Value) {
@@ -264,6 +316,14 @@ impl HttpTransport {
     /// Forget the current session so the next request is sent without `Mcp-Session-Id` and
     /// `MCP-Protocol-Version` headers (the 2025-06-18 re-initialization rule).
     fn clear_session(&self) {
+        if let Some(stream) = self
+            .event_stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            stream.abort();
+        }
         {
             let mut current = self
                 .session_id
@@ -284,22 +344,26 @@ impl HttpTransport {
     ///
     /// Only replayable requests retry on a replacement session. Skills require
     /// a fresh connection, even if the server reuses its previous session ID.
-    async fn reinitialize(&self) -> Result<(), McpError> {
+    async fn reinitialize(&self) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let mut params = protocol::initialize_params();
         if self.app_views {
             super::app_views::advertise(&mut params["capabilities"]);
         }
         let message = protocol::request_message(id, "initialize", Some(params));
-        let response = self.send_post(&message, "initialize", None, None).await?;
+        let before = self.session_generation();
+        let (response, _) = self
+            .send_post(&message, "initialize", None, None, before)
+            .await?;
         let status = response.status();
         if !status.is_success() {
-            let body = Self::read_error_body(response).await;
-            return Err(self.status_error("initialize", status, &body));
+            return Err(self.status_error("initialize", status, ""));
         }
-        self.remember_session(response.headers());
-        let generation = self.session_generation();
-        let result = self.read_response(response, id, "initialize", None).await?;
+        let generation = self.accept_session(response.headers(), before)?;
+        let result = self
+            .read_response(response, id, "initialize", None)
+            .await
+            .map_err(|e| self.recovery_error(e))?;
         self.remember_protocol_version(&result);
         if advertised_notification_stream(&result) {
             self.start_event_stream();
@@ -315,7 +379,10 @@ impl HttpTransport {
             self.renewed_app_resources
                 .store(generation, Ordering::SeqCst);
         }
-        Ok(())
+        if generation != self.session_generation() || self.session_id().is_none() {
+            return Err(session_changed());
+        }
+        Ok(result)
     }
 
     // A transport failure after posting a call says nothing about whether
@@ -325,6 +392,16 @@ impl HttpTransport {
             "The tool reply was lost. The tool may already have run. Check its effects before retrying."
                 .into(),
         )
+    }
+
+    fn recovery_error(&self, error: McpError) -> McpError {
+        match error {
+            McpError::Rpc { code, .. } if self.in_recovery() => McpError::Rpc {
+                code,
+                message: "MCP request rejected during session recovery.".into(),
+            },
+            error => error,
+        }
     }
 
     /// Read a successful response (JSON, JSON batch, SSE, or JSON body containing SSE events) into
@@ -417,14 +494,17 @@ impl HttpTransport {
         method: &str,
         schema: Option<&Value>,
         reviewed: Option<u64>,
-    ) -> Result<reqwest::Response, McpError> {
+        generation: u64,
+    ) -> Result<(reqwest::Response, Option<HeaderValue>), McpError> {
         let body = serde_json::to_vec(message).map_err(|error| {
             McpError::Protocol(format!("failed to encode `{method}` request: {error}"))
         })?;
         let mut probe = startup::Probe::new(message, method);
         let modern = super::modern::is_modern(message);
-        let single_attempt =
-            reviewed.is_some() || method == "events/poll" || self.skill_bound(method);
+        let single_attempt = reviewed.is_some()
+            || method == "events/poll"
+            || self.skill_bound(method)
+            || self.in_recovery();
         let mut forced_token: Option<String> = None;
         let mut refreshed_once = false;
         loop {
@@ -442,6 +522,9 @@ impl HttpTransport {
             // OAuth may have yielded while another request renewed this
             // session. Check again after capturing the actual session header.
             self.check_session(method, modern, reviewed)?;
+            if generation != self.session_generation() {
+                return Err(session_changed());
+            }
             if modern {
                 super::modern::route(&mut headers, message, method, schema)?;
             }
@@ -465,6 +548,10 @@ impl HttpTransport {
             } else {
                 None
             };
+            let authorization = headers.get(AUTHORIZATION).cloned();
+            if self.in_recovery() && RECOVERY.with(|scope| scope.authorization != authorization) {
+                return Err(session_changed());
+            }
             // Retry at the transport boundary while connection causes and
             // response headers are still available. This never retries
             // an established session or a refreshed credential.
@@ -489,7 +576,7 @@ impl HttpTransport {
                 .body(payload)
                 .send()
                 .await;
-            if first {
+            if first && !self.in_recovery() {
                 if let Some(delay) = probe.as_mut().and_then(|p| p.retry(&response)) {
                     drop(response);
                     tokio::time::sleep(delay).await;
@@ -521,17 +608,19 @@ impl HttpTransport {
                 }
             }
             if response.status() != StatusCode::UNAUTHORIZED {
-                return Ok(response);
+                return Ok((response, authorization));
             }
             let Some(oauth) = &self.oauth else {
                 // OAuth disabled: keep the pre-T67 plain HTTP error path.
-                return Ok(response);
+                return Ok((response, authorization));
             };
             if single_attempt {
                 // Expiry requires another user-initiated attempt. Never resend
                 // a private cursor or resource URI after authentication.
                 let message = if method == "events/poll" {
                     "MCP event polling requires authentication. Sign in again from Settings."
+                } else if self.in_recovery() {
+                    "MCP session recovery requires authentication. Sign in again from Settings."
                 } else if reviewed.is_some() {
                     "MCP resource access requires authentication. Sign in again from Settings."
                 } else {
@@ -920,12 +1009,148 @@ impl HttpTransport {
 }
 
 impl HttpTransport {
+    async fn confirm_expiry(
+        &self,
+        response: reqwest::Response,
+        id: u64,
+        method: &str,
+        generation: u64,
+        discovery: bool,
+    ) -> Result<(), McpError> {
+        let status = response.status();
+        // Legacy servers may map an unknown RPC method to HTTP 404.
+        // Keep the current session and never resend a rejected call,
+        // including after an earlier, genuine expiry.
+        let content_type = Self::response_content_type(&response);
+        let headers = response.headers();
+        let retry_allowed = !Self::retry_veto(headers)
+            && (!headers.contains_key(CONTENT_TYPE)
+                || (!content_type.trim().is_empty()
+                    && headers.get_all(CONTENT_TYPE).iter().count() == 1))
+            && (!headers.contains_key(SESSION_HEADER)
+                || (headers.get_all(SESSION_HEADER).iter().count() == 1
+                    && session_header(headers) == self.session_id().as_deref()));
+        let rejection = Self::bounded_rejection(response).await;
+        if rejection
+            .as_ref()
+            .is_some_and(|body| protocol::method_not_found(body, id))
+        {
+            return Err(McpError::Rpc {
+                code: -32601,
+                message: "Method not found.".into(),
+            });
+        }
+        // A malformed or unrelated JSON-RPC reply never justifies
+        // resending tool arguments to a new session.
+
+        if generation != self.session_generation()
+            || (!discovery
+                && (!retry_allowed
+                    || rejection
+                        .as_ref()
+                        .is_none_or(|body| !Self::explicit_expiry(&content_type, body))))
+        {
+            return Err(if method == "tools/call" {
+                Self::lost_tool_reply()
+            } else {
+                self.status_error(method, status, "")
+            });
+        }
+        if self.in_recovery() {
+            // A second expiry ends this owner. Never publish its
+            // catalog or trigger another attempt.
+            if let Some(client) = self.owner.get().and_then(|(client, _)| client.upgrade()) {
+                drop(client.catalog.begin_renewal(&client));
+            }
+            return Err(self.status_error(method, status, ""));
+        }
+        Ok(())
+    }
+
+    async fn recover(
+        &self,
+        method: &str,
+        message: &Value,
+        schema: Option<&Value>,
+        binding: Option<SessionBinding>,
+        generation: u64,
+        authorization: Option<HeaderValue>,
+    ) -> Result<Value, McpError> {
+        let (owner, previous) = self.owner.get().ok_or_else(session_changed)?;
+        let client = owner.upgrade().ok_or_else(session_changed)?;
+        // Session ids are only available after a nonzero generation.
+        // Publish that generation until the replacement is installed.
+        if generation == 0
+            || self
+                .renewing
+                .compare_exchange(0, generation, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return Err(session_changed());
+        }
+        let _lock = RecoveryLock(&self.renewing);
+        if generation != self.generation.load(Ordering::SeqCst)
+            || self.closed.load(Ordering::SeqCst)
+        {
+            return Err(session_changed());
+        }
+        let recovery = Recovery {
+            client: owner.clone(),
+            authorization,
+        };
+        RECOVERY
+            .scope(recovery, async {
+                let pending = client.catalog.begin_renewal(&client);
+                self.clear_session();
+                let discovery = matches!(binding, Some(SessionBinding::Discovery(_)));
+                if pending.is_none() && !discovery {
+                    // An unregistered or disconnected client cannot
+                    // be promoted to startup discovery by a 404.
+                    return Err(session_changed());
+                }
+                let mut handshake = client.parse_initialization(&self.reinitialize().await?)?;
+                let unchanged = {
+                    let mut previous = previous.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Legacy servers can omit capabilities entirely.
+                    // An explicit withdrawal after advertising tools
+                    // must not keep the previous tool list alive.
+                    if !handshake.advertised_tools
+                        && (previous.advertised_tools || !previous.capabilities.tools)
+                    {
+                        handshake.capabilities.tools = false;
+                    }
+                    let same = *previous == handshake;
+                    *previous = handshake.clone();
+                    same
+                };
+                let params = message.get("params");
+                let eligible = if let Some(pending) = pending {
+                    pending
+                        .refresh(&self.server, handshake, method, &message["params"])
+                        .await?
+                } else {
+                    // The first discovery page can expire before this
+                    // client has a public catalog. Never transfer a cursor.
+                    discovery
+                };
+                if matches!(binding, Some(SessionBinding::Reviewed(_))) {
+                    return Err(session_changed());
+                }
+                self.check_session(method, false, None)?;
+                if !eligible || !unchanged {
+                    return Err(session_changed());
+                }
+                Box::pin(self.request_in_session(method, params.cloned(), schema, None)).await
+            })
+            .await
+    }
+
     async fn request_in_session(
         &self,
         method: &str,
         params: Option<Value>,
         schema: Option<&Value>,
-        reviewed: Option<u64>,
+        binding: Option<SessionBinding>,
     ) -> Result<Value, McpError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(McpError::TransportClosed {
@@ -937,146 +1162,130 @@ impl HttpTransport {
         let message = protocol::request_message(id, method, params);
         let modern = super::modern::is_modern(&message);
         let owner = resume::Owner::capture(self, method, modern);
-        let mut reinitialized = false;
-        loop {
-            self.check_session(method, modern, reviewed)?;
-            let generation = self.session_generation();
-            let response = self.send_post(&message, method, schema, reviewed).await?;
-            self.check_session(method, modern, reviewed)?;
-            let status = response.status();
-            if status == StatusCode::NOT_FOUND
-                && !modern
-                && method != "initialize"
-                && self.session_id().is_some()
+        let generation = self.session_generation();
+        if let Some(binding) = binding {
+            binding.check(generation)?;
+        }
+        let reviewed = match binding {
+            Some(SessionBinding::Reviewed(generation)) => Some(generation),
+            _ => None,
+        };
+        self.check_session(method, modern, reviewed)?;
+        let (response, authorization) = self
+            .send_post(&message, method, schema, reviewed, generation)
+            .await?;
+        self.check_session(method, modern, reviewed)?;
+        if generation != self.session_generation() {
+            return Err(session_changed());
+        }
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND
+            && !modern
+            && method != "initialize"
+            && self.session_id().is_some()
+        {
+            self.confirm_expiry(
+                response,
+                id,
+                method,
+                generation,
+                matches!(binding, Some(SessionBinding::Discovery(_))),
+            )
+            .await?;
+            return self
+                .recover(method, &message, schema, binding, generation, authorization)
+                .await;
+        }
+        let accepted = if modern {
+            generation
+        } else {
+            self.accept_session(response.headers(), generation)?
+        };
+        self.check_session(method, modern, reviewed)?;
+        if !status.is_success() {
+            if self.in_recovery()
+                || reviewed.is_some()
+                || method == "events/poll"
+                || self.skill_bound(method)
             {
-                // Legacy servers may map an unknown RPC method to HTTP 404.
-                // Keep the current session and never resend a rejected call,
-                // including after an earlier, genuine expiry.
-                let content_type = Self::response_content_type(&response);
-                let headers = response.headers();
-                let retry_allowed = !Self::retry_veto(headers)
-                    && (!headers.contains_key(CONTENT_TYPE)
-                        || (!content_type.trim().is_empty()
-                            && headers.get_all(CONTENT_TYPE).iter().count() == 1))
-                    && (!headers.contains_key(SESSION_HEADER)
-                        || (headers.get_all(SESSION_HEADER).iter().count() == 1
-                            && session_header(headers) == self.session_id().as_deref()));
-                let rejection = Self::bounded_rejection(response).await;
-                if rejection
-                    .as_ref()
-                    .is_some_and(|body| protocol::method_not_found(body, id))
+                // A rejection can echo arguments, header values or a
+                // cursor. Do not read or return the error body.
+                return Err(self.status_error(method, status, ""));
+            }
+            if modern && method == "tools/call" && status == StatusCode::BAD_REQUEST {
+                let params = &message["params"];
+                if schema.is_some()
+                    && params.get("inputResponses").is_none()
+                    && params.get("requestState").is_none()
+                    && Self::header_mismatch(response, id).await
                 {
-                    return Err(McpError::Rpc {
-                        code: -32601,
-                        message: "Method not found.".into(),
+                    return Err(McpError::HeaderMismatch);
+                }
+                // A malformed error may echo private arguments, form
+                // answers or header values. Do not quote that body.
+                return Err(self.status_error(method, status, ""));
+            }
+            let body = Self::read_error_body(response).await;
+            if matches!(method, "server/discover" | "initialize")
+                && matches!(status.as_u16(), 400 | 404 | 405 | 406 | 415 | 500)
+            {
+                if let Ok(payload) = serde_json::from_str::<Value>(&body) {
+                    if let Some(Err(error)) = protocol::take_response(&payload, id) {
+                        return Err(error);
+                    }
+                    if payload["error"]["code"]
+                        .as_i64()
+                        .is_some_and(|code| (-32022..=-32020).contains(&code))
+                    {
+                        return Err(McpError::Protocol(
+                            "MCP negotiation error with a mismatched request id".into(),
+                        ));
+                    }
+                }
+                if method == "server/discover" {
+                    return Err(McpError::HandshakeRejected {
+                        method: "server/discover",
+                        status: status.as_u16(),
                     });
                 }
-                // A malformed or unrelated JSON-RPC reply never justifies
-                // resending tool arguments to a new session.
-                if method == "tools/call"
-                    && (!retry_allowed
-                        || generation != self.session_generation()
-                        || rejection
-                            .as_ref()
-                            .is_none_or(|body| !Self::explicit_expiry(&content_type, body)))
-                {
-                    return Err(Self::lost_tool_reply());
-                }
-                if reinitialized {
-                    return Err(self.status_error(method, status, ""));
-                }
-                // 2025-06-18 Streamable HTTP: a request after session expiry answers HTTP 404.
-                // Start a fresh session and retry only replayable requests.
-                tracing::debug!(
-                    target: "opencode_integrations::mcp",
-                    server = %self.server,
-                    method,
-                    "MCP session expired (HTTP 404); re-initializing once"
-                );
-                self.clear_session();
-                self.reinitialize().await?;
-                self.check_session(method, modern, reviewed)?;
-                // A view belongs to the original call. Never ask another
-                // session to resolve a private UI URI after a 404.
-                if method == "resources/read"
-                    && message["params"]["uri"]
-                        .as_str()
-                        .is_some_and(super::resources::app_uri)
-                {
-                    return Err(McpError::Protocol("MCP App session expired".into()));
-                }
-                reinitialized = true;
-                continue;
             }
-            if !modern {
-                self.remember_session(response.headers());
-                self.check_session(method, modern, reviewed)?;
-            }
-            if !status.is_success() {
-                if reviewed.is_some() || method == "events/poll" || self.skill_bound(method) {
-                    // A rejection can echo arguments, header values or a
-                    // cursor. Do not read or return the error body.
-                    return Err(self.status_error(method, status, ""));
-                }
-                if modern && method == "tools/call" && status == StatusCode::BAD_REQUEST {
-                    let params = &message["params"];
-                    if schema.is_some()
-                        && params.get("inputResponses").is_none()
-                        && params.get("requestState").is_none()
-                        && Self::header_mismatch(response, id).await
-                    {
-                        return Err(McpError::HeaderMismatch);
-                    }
-                    // A malformed error may echo private arguments, form
-                    // answers or header values. Do not quote that body.
-                    return Err(self.status_error(method, status, ""));
-                }
-                let body = Self::read_error_body(response).await;
-                if matches!(method, "server/discover" | "initialize")
-                    && matches!(status.as_u16(), 400 | 404 | 405 | 406 | 415 | 500)
-                {
-                    if let Ok(payload) = serde_json::from_str::<Value>(&body) {
-                        if let Some(Err(error)) = protocol::take_response(&payload, id) {
-                            return Err(error);
-                        }
-                        if payload["error"]["code"]
-                            .as_i64()
-                            .is_some_and(|code| (-32022..=-32020).contains(&code))
-                        {
-                            return Err(McpError::Protocol(
-                                "MCP negotiation error with a mismatched request id".into(),
-                            ));
-                        }
-                    }
-                    if method == "server/discover" {
-                        return Err(McpError::HandshakeRejected {
-                            method: "server/discover",
-                            status: status.as_u16(),
-                        });
-                    }
-                }
-                return Err(self.status_error(method, status, &body));
-            }
-            let result = self.read_response(response, id, method, owner).await?;
-            self.check_session(method, modern, reviewed)?;
-            if method == "initialize" {
-                if self.skills {
-                    let _ = self.skill_generation.set(self.session_generation());
-                }
-                self.remember_protocol_version(&result);
-                if advertised_notification_stream(&result) {
-                    self.start_event_stream();
-                }
-            }
-            return Ok(result);
+            return Err(self.status_error(method, status, &body));
         }
+        let result = self
+            .read_response(response, id, method, owner)
+            .await
+            .map_err(|e| self.recovery_error(e))?;
+        self.check_session(method, modern, reviewed)?;
+        if accepted != self.session_generation() {
+            return Err(session_changed());
+        }
+        if method == "initialize" {
+            if self.skills {
+                let _ = self.skill_generation.set(self.session_generation());
+            }
+            self.remember_protocol_version(&result);
+            if advertised_notification_stream(&result) {
+                self.start_event_stream();
+            }
+        }
+        Ok(result)
     }
 }
 
 #[async_trait]
 impl RpcTransport for HttpTransport {
+    fn register(&self, client: Weak<McpClient>, initialized: InitializeOutcome) {
+        let _ = self.owner.set((client, StdMutex::new(initialized)));
+    }
+
     fn session_generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+        let generation = self.generation.load(Ordering::SeqCst);
+        let pending = self.renewing.load(Ordering::SeqCst);
+        if pending != 0 && !self.in_recovery() {
+            pending
+        } else {
+            generation
+        }
     }
 
     fn renewed_app_resources(&self) -> Option<u64> {
@@ -1093,8 +1302,14 @@ impl RpcTransport for HttpTransport {
         self.request_in_session(method, params, schema, None).await
     }
 
-    async fn read_resource_once(&self, params: Value, generation: u64) -> Result<Value, McpError> {
-        self.request_in_session("resources/read", Some(params), None, Some(generation))
+    async fn request_bound(
+        &self,
+        method: &str,
+        params: Value,
+        schema: Option<&Value>,
+        binding: SessionBinding,
+    ) -> Result<Value, McpError> {
+        self.request_in_session(method, Some(params), schema, Some(binding))
             .await
     }
 
@@ -1106,10 +1321,16 @@ impl RpcTransport for HttpTransport {
             });
         }
         let message = protocol::notification_message(method, params);
-        let response = self.send_post(&message, method, None, None).await?;
-        self.remember_session(response.headers());
+        let generation = self.session_generation();
+        let (response, _) = self
+            .send_post(&message, method, None, None, generation)
+            .await?;
+        self.accept_session(response.headers(), generation)?;
         let status = response.status();
         if !status.is_success() {
+            if self.in_recovery() {
+                return Err(self.status_error(method, status, ""));
+            }
             let body = Self::read_error_body(response).await;
             return Err(self.status_error(method, status, &body));
         }

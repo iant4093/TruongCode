@@ -26,7 +26,7 @@ use super::resources::{
 };
 use super::stdio::StdioTransport;
 use super::tool::McpTool;
-use super::transport::{NotificationHandler, RpcTransport};
+use super::transport::{NotificationHandler, RpcTransport, SessionBinding};
 use super::{
     sanitize_server_name, McpError, McpServerConfig, McpTransport, DEFAULT_STARTUP_TIMEOUT,
 };
@@ -249,10 +249,13 @@ impl ServerEntry {
     }
 }
 
+mod guidance;
 mod names;
+pub(super) mod renewal;
 mod skills;
 mod views;
 
+pub use guidance::McpToolInventory;
 pub use skills::{McpSkillBinding, McpSkillSource};
 
 #[derive(Default)]
@@ -860,8 +863,20 @@ impl McpManager {
         connection: Uuid,
         arguments: &BTreeMap<String, String>,
     ) -> Result<McpPromptResult, McpError> {
-        let client = self.lock_state().prompt_client(expected, connection)?;
-        let result = self.fetch_prompt(client, expected, arguments).await?;
+        let (client, generation) = {
+            let state = self.lock_state();
+            let client = state.prompt_client(expected, connection)?;
+            let generation = client.session_generation();
+            (client, generation)
+        };
+        let result = self
+            .fetch_prompt(
+                client,
+                expected,
+                arguments,
+                SessionBinding::Reviewed(generation),
+            )
+            .await?;
         self.lock_state().prompt_client(expected, connection)?;
         Ok(result)
     }
@@ -887,7 +902,7 @@ impl McpManager {
                 message: "prompt name is empty, too long or contains control characters".to_owned(),
             });
         };
-        let (client, definition) = {
+        let (client, definition, generation) = {
             let state = self.lock_state();
             let Some(entry) = state.entries.iter().find(|entry| entry.info.name == server) else {
                 return Err(McpError::ServerNotConnected {
@@ -906,9 +921,31 @@ impl McpManager {
                     message: format!("prompt `{prompt_name}` is not offered by this server"),
                 });
             };
-            (Arc::clone(&entry.client), definition)
+            (
+                Arc::clone(&entry.client),
+                definition,
+                entry.client.session_generation(),
+            )
         };
-        self.fetch_prompt(client, &definition, arguments).await
+        let result = self
+            .fetch_prompt(
+                Arc::clone(&client),
+                &definition,
+                arguments,
+                SessionBinding::Catalog(generation),
+            )
+            .await?;
+        if !self
+            .lock_state()
+            .entries
+            .iter()
+            .any(|entry| Arc::ptr_eq(&entry.client, &client) && entry.prompts.contains(&definition))
+        {
+            return Err(McpError::Protocol(
+                "MCP prompt changed during the request".into(),
+            ));
+        }
+        Ok(result)
     }
 
     async fn fetch_prompt(
@@ -916,6 +953,7 @@ impl McpManager {
         client: Arc<McpClient>,
         definition: &McpPromptInfo,
         arguments: &BTreeMap<String, String>,
+        binding: SessionBinding,
     ) -> Result<McpPromptResult, McpError> {
         let server = definition.server.as_str();
         let prompt_name = definition.name.as_str();
@@ -931,7 +969,7 @@ impl McpManager {
             timeout,
             server,
             "prompts/get",
-            client.get_prompt(prompt_name, arguments),
+            client.get_prompt(prompt_name, arguments, binding),
         )
         .await
         .map_err(|error| contextualize(server, "prompts/get", error))?;
@@ -1011,6 +1049,11 @@ impl McpManager {
     ) -> Result<McpResourceRead, McpError> {
         let (uri, target) = self.resource_target(server, uri)?;
         let raw = self.read_from_target(&target, &uri).await?;
+        if !self.current_resource_target(&target) {
+            return Err(McpError::Protocol(
+                "MCP resource destination changed".into(),
+            ));
+        }
         super::resources::parse_read_result(&target.server, &uri, &raw)
     }
 
@@ -1027,13 +1070,26 @@ impl McpManager {
         target: &CatalogTarget,
         uri: &str,
     ) -> Result<serde_json::Value, McpError> {
+        // The ordinary unbound path can recover one equivalent resource,
+        // but must still start on the destination captured before consent.
+        // Reviewed routes use read_reviewed_resource and never transfer.
+        if !self
+            .lock_state()
+            .entries
+            .iter()
+            .any(|entry| target.current(entry))
+        {
+            return Err(McpError::Protocol("MCP resource session changed".into()));
+        }
         let server = target.server.as_str();
         let timeout = self.execution_timeout(&target.client);
         call_with_timeout(
             timeout,
             server,
             "resources/read",
-            target.client.read_resource(uri),
+            target
+                .client
+                .read_resource_bound(uri, SessionBinding::Catalog(target.generation)),
         )
         .await
         .map_err(|error| match error {
@@ -1068,19 +1124,18 @@ impl McpManager {
             timeout,
             &server,
             "resources/subscribe",
-            target.client.subscribe_resource(&uri),
+            target.client.subscribe_resource(&uri, target.generation),
         )
         .await
         .map_err(|error| subscription_error(&server, &uri, "resources/subscribe", error))?;
         {
             let mut state = self.lock_state();
-            if let Some(entry) = state
+            let entry = state
                 .entries
                 .iter_mut()
-                .find(|entry| entry.info.name == server)
-            {
-                entry.subscriptions.insert(uri.clone());
-            }
+                .find(|entry| target.current(entry))
+                .ok_or_else(|| McpError::Protocol("MCP subscription session changed".into()))?;
+            entry.subscriptions.insert(uri.clone());
         }
         self.publish_change(
             &server,
@@ -1104,19 +1159,18 @@ impl McpManager {
             timeout,
             &server,
             "resources/unsubscribe",
-            target.client.unsubscribe_resource(&uri),
+            target.client.unsubscribe_resource(&uri, target.generation),
         )
         .await
         .map_err(|error| subscription_error(&server, &uri, "resources/unsubscribe", error))?;
         {
             let mut state = self.lock_state();
-            if let Some(entry) = state
+            let entry = state
                 .entries
                 .iter_mut()
-                .find(|entry| entry.info.name == server)
-            {
-                entry.subscriptions.remove(&uri);
-            }
+                .find(|entry| target.current(entry))
+                .ok_or_else(|| McpError::Protocol("MCP subscription session changed".into()))?;
+            entry.subscriptions.remove(&uri);
         }
         self.publish_change(
             &server,
@@ -1331,6 +1385,16 @@ impl McpManager {
                 Vec::new()
             }
         };
+        if !self
+            .lock_state()
+            .entries
+            .iter()
+            .any(|entry| target.current(entry))
+        {
+            return Err(McpError::Protocol(
+                "MCP resource session changed during discovery".into(),
+            ));
+        }
         Ok((resources, templates))
     }
 
@@ -1503,11 +1567,17 @@ impl McpManager {
         // An explicit catalog budget starts after the handshake completes.
         let descriptors = if initialized.capabilities.tools {
             let discovery = if let Some(limit) = client.timeouts.catalog {
-                call_with_timeout(limit.duration(), name, "tools/list", client.list_tools()).await
+                call_with_timeout(
+                    limit.duration(),
+                    name,
+                    "tools/list",
+                    client.discover_tools(),
+                )
+                .await
             } else {
                 tokio::time::timeout(
                     timeout.saturating_sub(started.elapsed()),
-                    client.list_tools(),
+                    client.discover_tools(),
                 )
                 .await
                 .unwrap_or_else(|_| Err(timeout_error()))
@@ -1529,11 +1599,24 @@ impl McpManager {
             .catalog
             .or(client.timeouts.startup)
             .map_or(self.inner.startup_timeout, |limit| limit.duration());
+        let discovery_generation = client.session_generation();
         let (extras, skills) = tokio::join!(
-            self.fetch_extras(&client, name, initialized.capabilities),
+            Self::fetch_extras(
+                &client,
+                name,
+                initialized.capabilities,
+                self.catalog_timeout(&client),
+                skill_budget
+            ),
             skills::discover(&client, name, initialized.capabilities, skill_budget),
         );
 
+        if discovery_generation != client.session_generation() {
+            client.close().await;
+            return Err(McpError::Protocol(
+                "MCP session changed during discovery".into(),
+            ));
+        }
         if config.transport == McpTransport::Stdio && notification_rx.0.is_closed() {
             client.close().await;
             return Err(McpError::TransportClosed {
@@ -1602,15 +1685,15 @@ impl McpManager {
     /// Fetch prompts/resources after the tool handshake. Non-fatal: failures and timeouts leave
     /// the relevant cache empty and never prevent the server (and its tools) from connecting.
     async fn fetch_extras(
-        &self,
         client: &Arc<McpClient>,
         name: &str,
         capabilities: ServerCapabilities,
+        timeout: Duration,
+        budget: Duration,
     ) -> Extras {
         if !capabilities.prompts && !capabilities.resources {
             return Extras::default();
         }
-        let timeout = self.catalog_timeout(client);
         let future = async {
             let prompts_future = async {
                 if !capabilities.prompts {
@@ -1680,11 +1763,6 @@ impl McpManager {
         };
         // These optional catalogs run concurrently. Keep their startup cap
         // unless the server has a dedicated discovery policy.
-        let budget = client
-            .timeouts
-            .catalog
-            .or(client.timeouts.startup)
-            .map_or(self.inner.startup_timeout, |limit| limit.duration());
         match tokio::time::timeout(budget, future).await {
             Ok((prompts, resources, templates)) => Extras {
                 prompts,
@@ -1821,14 +1899,26 @@ struct Extras {
 }
 
 pub(super) struct CatalogTarget {
+    connection: Uuid,
+    generation: u64,
     pub(super) server: String,
     client: Arc<McpClient>,
     capabilities: ServerCapabilities,
 }
 
+impl CatalogTarget {
+    fn current(&self, entry: &ServerEntry) -> bool {
+        entry.connection == self.connection
+            && Arc::ptr_eq(&self.client, &entry.client)
+            && self.generation == entry.client.session_generation()
+    }
+}
+
 impl From<&ServerEntry> for CatalogTarget {
     fn from(entry: &ServerEntry) -> Self {
         Self {
+            connection: entry.connection,
+            generation: entry.client.session_generation(),
             server: entry.info.name.clone(),
             client: Arc::clone(&entry.client),
             capabilities: entry.capabilities,
@@ -2041,6 +2131,7 @@ fn spawn_notification_worker(
 
 /// Snapshot of the connection facts a refresh needs (never holds the state lock across awaits).
 struct RefreshTarget {
+    connection: Uuid,
     revision: u64,
     client: Arc<McpClient>,
     capabilities: ServerCapabilities,
@@ -2126,6 +2217,7 @@ impl McpManager {
             .iter()
             .find(|entry| std::ptr::eq(Arc::as_ptr(&entry.client), client.as_ptr()))
             .map(|entry| RefreshTarget {
+                connection: entry.connection,
                 revision: entry.tool_revision,
                 client: Arc::clone(&entry.client),
                 capabilities: entry.capabilities,
@@ -2153,12 +2245,9 @@ impl McpManager {
             self.refresh_resources(server, target).await;
         }
         for (uri, subscription_id) in pending.updated {
-            if !self
-                .lock_state()
-                .entries
-                .iter()
-                .any(|e| Arc::ptr_eq(&e.client, &target.client))
-            {
+            if !self.lock_state().entries.iter().any(|e| {
+                e.connection == target.connection && Arc::ptr_eq(&e.client, &target.client)
+            }) {
                 return;
             }
             self.publish_change(
@@ -2208,6 +2297,7 @@ impl McpManager {
             let index = state.entries.iter().position(|entry| {
                 entry.info.name == server
                     && Arc::ptr_eq(&entry.client, &target.client)
+                    && entry.connection == target.connection
                     && entry.tool_revision == target.revision
             })?;
             let tools = build_mcp_tools(
@@ -2253,7 +2343,9 @@ impl McpManager {
         let applied = {
             let mut state = self.lock_state();
             match state.entries.iter_mut().find(|entry| {
-                entry.info.name == server && Arc::ptr_eq(&entry.client, &target.client)
+                entry.info.name == server
+                    && entry.connection == target.connection
+                    && Arc::ptr_eq(&entry.client, &target.client)
             }) {
                 Some(entry) => {
                     entry.info.prompt_count = prompts.len();
@@ -2273,6 +2365,8 @@ impl McpManager {
             return;
         }
         let catalog_target = CatalogTarget {
+            connection: target.connection,
+            generation: target.client.session_generation(),
             server: server.to_owned(),
             client: Arc::clone(&target.client),
             capabilities: target.capabilities,
@@ -2301,7 +2395,9 @@ impl McpManager {
         let applied = {
             let mut state = self.lock_state();
             match state.entries.iter_mut().find(|entry| {
-                entry.info.name == server && Arc::ptr_eq(&entry.client, &target.client)
+                entry.info.name == server
+                    && entry.connection == target.connection
+                    && Arc::ptr_eq(&entry.client, &target.client)
             }) {
                 Some(entry) => {
                     entry.info.resource_count = resources.len();

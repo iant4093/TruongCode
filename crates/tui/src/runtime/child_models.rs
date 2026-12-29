@@ -19,6 +19,49 @@ use super::{
     build_provider, compose_system_prompt, optimize_system_prompt, ProviderPreferences, Runtime,
 };
 
+/// Keep guidance separate from authored text. A per-call model override
+/// can change tool support in either direction.
+#[derive(Default)]
+pub(super) struct WorkerPrompts {
+    pub explore: Option<String>,
+    pub general: Option<String>,
+    custom: BTreeMap<String, (String, String)>,
+}
+
+impl WorkerPrompts {
+    pub(super) fn new(explore: Option<String>, general: Option<String>) -> Self {
+        Self {
+            explore,
+            general,
+            custom: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn custom(
+        &mut self,
+        name: &str,
+        body: &str,
+        model: &ModelSpec,
+        section: Option<String>,
+    ) -> String {
+        let Some(section) = section else {
+            return body.to_owned();
+        };
+        let prompt = custom_prompt(body, &section, model);
+        self.custom
+            .insert(name.to_owned(), (body.to_owned(), section));
+        prompt
+    }
+}
+
+fn custom_prompt(body: &str, section: &str, model: &ModelSpec) -> String {
+    if model.supports_tools == Some(false) {
+        body.to_owned()
+    } else {
+        compose_system_prompt(body, section)
+    }
+}
+
 pub(super) struct CatalogModels {
     catalog: ModelCatalog,
     auth: AuthStore,
@@ -29,7 +72,7 @@ pub(super) struct CatalogModels {
     preferences: ProviderPreferences,
     main: (String, Arc<dyn Provider>),
     effort: Option<ReasoningEffort>,
-    mcp_section: Option<String>,
+    worker_prompts: WorkerPrompts,
     // None marks a collision. For example, meta/muse-ember-1.1 is both
     // an OpenRouter model ID and a qualified ID on the direct provider.
     routes: BTreeMap<String, Option<usize>>,
@@ -105,7 +148,7 @@ impl CatalogModels {
     pub(super) fn new(
         runtime: &Runtime,
         parent: &AgentRunnerConfig,
-        mcp_section: Option<String>,
+        worker_prompts: WorkerPrompts,
     ) -> Self {
         Self {
             routes: routes(&runtime.loaded.catalog),
@@ -120,7 +163,7 @@ impl CatalogModels {
             effort: runtime
                 .reasoning_effort
                 .or(runtime.loaded.config.reasoning_effort),
-            mcp_section,
+            worker_prompts,
         }
     }
 }
@@ -356,16 +399,34 @@ impl ChildModelResolver for CatalogModels {
     }
 
     fn system_prompt(&self, agent: &str, model: &ModelSpec) -> Option<String> {
-        let base = match agent {
-            "explore" => DEFAULT_EXPLORE_SYSTEM_PROMPT,
-            "general" => DEFAULT_GENERAL_SYSTEM_PROMPT,
-            _ => return None, // Keep the user-authored custom prompt.
+        let (base, section) = match agent {
+            "explore" => (
+                DEFAULT_EXPLORE_SYSTEM_PROMPT,
+                self.worker_prompts.explore.as_deref(),
+            ),
+            "general" => (
+                DEFAULT_GENERAL_SYSTEM_PROMPT,
+                self.worker_prompts.general.as_deref(),
+            ),
+            name => {
+                return self
+                    .worker_prompts
+                    .custom
+                    .get(name)
+                    .map(|(body, section)| custom_prompt(body, section, model))
+            }
         };
-        let prompt = optimize_system_prompt(base, &model.id);
-        Some(match &self.mcp_section {
-            Some(section) => compose_system_prompt(&prompt, section),
-            None => prompt,
-        })
+        Some(worker_prompt(base, model, section))
+    }
+}
+
+pub(super) fn worker_prompt(base: &str, model: &ModelSpec, section: Option<&str>) -> String {
+    let prompt = optimize_system_prompt(base, &model.id);
+    match section {
+        Some(section) if model.supports_tools != Some(false) => {
+            compose_system_prompt(&prompt, section)
+        }
+        _ => prompt,
     }
 }
 

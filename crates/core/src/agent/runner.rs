@@ -866,6 +866,8 @@ pub struct AgentRunner {
     pub(crate) title_attempted: Arc<AtomicBool>,
     turn_system_prompt: Option<Arc<TurnSystemPrompt>>,
     saved_message: Option<Arc<SavedMessage>>,
+    // Only names, never executable handles or schemas for denied tools.
+    pub(super) denied_mcp: Arc<HashSet<String>>,
     skill_mentions: Option<Arc<SkillMentions>>,
     one_shot_titles: bool,
     pub(super) job_wait: Option<super::foreground_wait::Policy>,
@@ -1407,6 +1409,7 @@ impl AgentRunner {
             title_attempted: Arc::new(AtomicBool::new(false)),
             turn_system_prompt: None,
             saved_message: None,
+            denied_mcp: Arc::default(),
             skill_mentions: None,
             one_shot_titles: false,
             job_wait: None,
@@ -1458,6 +1461,14 @@ impl AgentRunner {
     /// [`AgentRunner::mode`].
     pub fn config(&self) -> &AgentRunnerConfig {
         &self.config
+    }
+
+    /// Recognize denied MCP names in replayed or guessed calls without
+    /// offering the tools to the provider. The active policy still decides
+    /// whether an attempted call is a denial.
+    pub fn with_denied_mcp_names(mut self, names: HashSet<String>) -> Self {
+        self.denied_mcp = Arc::new(names);
+        self
     }
 
     /// The session id used for history and events.

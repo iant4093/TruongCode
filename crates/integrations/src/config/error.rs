@@ -5,6 +5,13 @@ use std::path::PathBuf;
 use opencode_core::AgentMode;
 use thiserror::Error;
 
+mod field;
+
+pub(super) enum Schema {
+    Settings,
+    Catalog,
+}
+
 /// Error returned by the config, auth and instructions loaders.
 ///
 /// Every I/O, parse and validation error embeds the offending path so CLI/TUI
@@ -99,6 +106,7 @@ impl ConfigError {
         path: impl Into<PathBuf>,
         source: &str,
         error: &toml::de::Error,
+        schema: Schema,
     ) -> Self {
         let location = error
             .span()
@@ -114,10 +122,15 @@ impl ConfigError {
                 format!(" at line {line}, column {column}")
             })
             .unwrap_or_default();
+        let field = error
+            .span()
+            .and_then(|span| field::name(source, span.start, schema))
+            .map(|field| format!(" for `{field}`"))
+            .unwrap_or_default();
         Self::Parse {
             path: path.into(),
             message: format!(
-                "Invalid TOML or unexpected value type{location}. Check the syntax and field types"
+                "Invalid TOML or unexpected value type{field}{location}. Check the syntax and field types"
             ),
         }
     }

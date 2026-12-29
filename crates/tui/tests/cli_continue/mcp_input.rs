@@ -327,3 +327,46 @@ async fn interruption_after_rejection_preserves_the_signal_status() {
     assert!(!env.workspace.join("answer.txt").exists());
     provider.shutdown().await;
 }
+
+#[tokio::test]
+async fn withheld_mcp_tools_stay_private_and_only_a_known_denial_changes_the_exit_status() {
+    for (name, expected) in [("calendar_blocked", 2), ("calendar_unknown", 0)] {
+        let (env, _) = setup("allow", false);
+        let turns = [
+            tool_use_turn("call_1", name, &json!({})),
+            text_turn("Final text"),
+        ];
+        let script = write_cassette(&env, "mcp-missing", &turns);
+        let provider = MockCassetteServer::start(script).await;
+        env.write_models(provider.base_url());
+        let out = env
+            .run_cli(
+                &["run", "Choose", "--format=opencode", "--yes"],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, expected, "denied and unknown MCP dispatch");
+        assert_no_answers(&env, &provider, &out, 0);
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            let body: Value = serde_json::from_str(&request.body).unwrap();
+            let tools = body["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|t| t["name"] == "calendar_choose"));
+            assert!(!tools.iter().any(|t| t["name"] == "calendar_blocked"));
+            assert!(!request.body.contains("Restricted"));
+        }
+        let body = stdout_of(&out);
+        if expected == 2 {
+            assert!(!body.contains("Unknown tool: calendar_blocked"));
+            assert!(body
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|event| event["error"]["type"] == "permission"));
+        } else {
+            assert!(body.contains("Unknown tool: calendar_unknown"));
+        }
+        provider.shutdown().await;
+    }
+}

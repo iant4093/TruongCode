@@ -14,7 +14,12 @@ fn count(n: usize, noun: &str) -> String {
 
 impl Host {
     pub(super) fn mcp_runner_stale(&self) -> bool {
+        // A live mode switch filters callable tools immediately. The
+        // server hints in the prepared prompt were rendered for its
+        // original mode. Refresh them when preparing the next turn.
         self.runner_mcp_generation != self.runtime.mcp.tool_generation()
+            || (self.runner.config().mode.is_read_only() != self.runner.mode().is_read_only()
+                && !self.runtime.mcp.instructions().is_empty())
     }
 
     /// Refresh slash commands and any visible picker. Running turns own their original
