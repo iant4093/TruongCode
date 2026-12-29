@@ -18,7 +18,8 @@
 //!
 //! Sign-out performs the T87 best-effort RFC 7009 revocation at the stored
 //! revocation endpoint and then deletes the reviewed local token entry even
-//! when revocation is unavailable, rejected or times out. A newer sign-in
+//! when revocation is unavailable, rejected or times out. With
+//! --require-revocation, only HTTP 200 permits local deletion. A newer sign-in
 //! survives. Output never contains tokens or client secrets.
 
 mod progress;
@@ -31,7 +32,9 @@ use std::time::Duration;
 use opencode_integrations::config::{
     load_config, ConfigError, ConfigPaths, McpLogin, McpServerConfig,
 };
-use opencode_integrations::mcp::oauth::{OAuthError, OAuthErrorKind};
+use opencode_integrations::mcp::oauth::{
+    revoke_stored_tokens_confirmed, OAuthError, OAuthErrorKind,
+};
 use opencode_integrations::mcp::{
     revoke_stored_tokens, McpOAuthFlow, McpTransport, OAuthBrowserOpener, OAuthTokenStore,
     StoredServerAuth, MCP_OAUTH_FILE_NAME, REVOCATION_TIMEOUT,
@@ -294,6 +297,7 @@ pub(super) async fn from_picker(
     store: OAuthTokenStore,
     server: &McpServerConfig,
     previous: Option<StoredServerAuth>,
+    no_browser: bool,
 ) -> Result<i32, CliError> {
     verify_registration(&paths, server)?;
     if store.read_server(&server.name).map_err(store_error)? != previous {
@@ -302,15 +306,18 @@ pub(super) async fn from_picker(
         ));
     }
     let [label] = mcp_label::receipt(&paths, &store, [&server.name]);
-    if previous.is_none()
-        && !super::confirm::ask(&format!("Open a browser to sign in to MCP server {label}?"))?
-    {
+    let question = if no_browser {
+        format!("Print a sign-in link for MCP server {label}?")
+    } else {
+        format!("Open a browser to sign in to MCP server {label}?")
+    };
+    if previous.is_none() && !super::confirm::ask(&question)? {
         eprintln!("Cancelled.");
         return Ok(EXIT_SUCCESS);
     }
     let args = McpAuthArgs {
         server: Some(server.name.clone()),
-        no_browser: false,
+        no_browser,
         timeout: 300,
     };
     authorize(
@@ -399,9 +406,14 @@ async fn authorize(
                 "The MCP sign-in changed. Review it again.".into(),
             ));
         }
+        let action = if args.no_browser {
+            "Print a sign-in link."
+        } else {
+            "Open a browser."
+        };
         if interactive
             && previous.is_none()
-            && !super::confirm::ask(&format!("Sign in to MCP server {label}?"))?
+            && !super::confirm::ask(&format!("Sign in to MCP server {label}? {action}"))?
         {
             eprintln!("Cancelled.");
             return Ok(EXIT_SUCCESS);
@@ -527,7 +539,15 @@ pub async fn logout_command(args: McpLogoutArgs) -> Result<i32, CliError> {
         return Err(CliError::Message(message));
     };
 
-    revoke_and_remove(&paths, &store, name, label, &stored).await
+    revoke_and_remove(
+        &paths,
+        &store,
+        name,
+        label,
+        &stored,
+        args.require_revocation,
+    )
+    .await
 }
 
 /// Selecting an item and approving its removal are separate gestures. A
@@ -565,7 +585,7 @@ pub(super) async fn logout_from_picker(
         return Err(CliError::Message("Cancelled.".into()));
     }
     verify()?;
-    revoke_and_remove(paths, store, name, name, reviewed).await
+    revoke_and_remove(paths, store, name, name, reviewed, false).await
 }
 
 async fn revoke_and_remove(
@@ -574,11 +594,26 @@ async fn revoke_and_remove(
     name: &str,
     label: &str,
     stored: &StoredServerAuth,
+    require_revocation: bool,
 ) -> Result<i32, CliError> {
     eprintln!("Signing out of MCP server `{label}`...");
-    let outcome = revoke_stored_tokens(name, stored, REVOCATION_TIMEOUT).await;
-    // A failed revocation still permits local sign-out. Another process
-    // replacing the reviewed sign-in while we waited does not.
+    let outcome = if require_revocation {
+        let result = revoke_stored_tokens_confirmed(name, stored, REVOCATION_TIMEOUT).await;
+        if !result.revoked {
+            let advice = if result.attempted {
+                "Review the account or retry."
+            } else {
+                "This sign-in has no usable revocation endpoint. Review the account on the server."
+            };
+            return Err(CliError::Message(format!(
+                "Remote revocation was not confirmed. No local sign-in was deleted. {advice}"
+            )));
+        }
+        result
+    } else {
+        revoke_stored_tokens(name, stored, REVOCATION_TIMEOUT).await
+    };
+    // Never delete a replacement that arrived during the remote request.
     store
         .remove_server_if_current(name, stored)
         .map_err(store_error)?;

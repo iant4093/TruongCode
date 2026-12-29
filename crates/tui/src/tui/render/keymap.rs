@@ -23,7 +23,7 @@ pub(super) fn content(
             prefix,
             chord,
             busy,
-            permission_keys,
+            modal_keys,
             find_hint,
         } => {
             lines.extend(wrap(operation, accent));
@@ -34,9 +34,9 @@ pub(super) fn content(
                     "Press Enter to review steering during a turn.",
                     accent,
                 ));
-            } else if let Some(keys) = permission_keys {
+            } else if let Some((keys, note)) = modal_keys {
                 lines.extend(wrap(&format!("Press one of {keys}"), accent));
-                lines.extend(wrap("Only changes the permission prompt layout.", muted));
+                lines.extend(wrap(note, muted));
             } else if let Some(hint) = find_hint {
                 lines.extend(wrap(
                     "Press F2–F7, F10 or Ctrl+G, with or without Shift.",

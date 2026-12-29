@@ -196,6 +196,26 @@ export function moveAttachmentMarks(
   });
 }
 
+/** A held editor can move a linked reference, but it must not unlink one
+ * or bind a manually typed duplicate. Without an exact input range, use
+ * the entire ambiguous region, including repeated equal text. */
+export function moveHeldMarks(files: Files, before: string, after: string) {
+  const moved = before === after ? files : moveAttachmentMarks(files, before, after, changedRange(before, after));
+  const seen = new Set<number>();
+  for (const [index, file] of moved.entries()) {
+    const marks = file.mentions ?? [];
+    if (marks.length !== (files[index].mentions?.length ?? 0)) return;
+    let previous = 0;
+    for (const mark of marks) {
+      if (!Number.isSafeInteger(mark.start) || mark.start < previous || seen.has(mark.start) ||
+          !mark.label || mark.label.includes('@') || !intact(after, mark)) return;
+      seen.add(mark.start);
+      previous = endOf(mark);
+    }
+  }
+  return moved;
+}
+
 /** Save offsets within a copied selection, never substrings of a mention.
  * File IDs refer only to this live tray. A name on its own is never a link. */
 export function selectedAttachmentMarks(value: string, files: Files, selection: Range): SavedMarks {

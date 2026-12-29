@@ -2051,7 +2051,7 @@ async fn closed_mcp_receipts_distinguish_local_and_remote_effects_without_repeat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_logout_preserves_replacement_during_revocation() {
-    for response in [200, 500] {
+    for (response, strict) in [(200, false), (500, false), (200, true)] {
         let env = TestEnv::new();
         let mock = MockServer::start().await;
         env.write_oauth_config(&mock.base);
@@ -2079,7 +2079,18 @@ async fn mcp_logout_preserves_replacement_during_revocation() {
             resume.send(()).unwrap();
             disk
         };
-        let (logout, before) = tokio::join!(env.run_cli(&["mcp", "logout", SERVER_NAME]), update);
+        let args: &[&str] = if strict {
+            &[
+                "auth",
+                "logout",
+                "--mcp",
+                SERVER_NAME,
+                "--require-revocation",
+            ]
+        } else {
+            &["mcp", "logout", SERVER_NAME]
+        };
+        let (logout, before) = tokio::join!(env.run_cli(args), update);
         assert_eq!(logout.status.code(), Some(1));
         assert!(logout.stdout.is_empty());
         let error = String::from_utf8_lossy(&logout.stderr);
@@ -2401,4 +2412,86 @@ async fn mcp_auth_ctrl_c_cancels_cleanly_exits_130_and_closes_loopback() {
         rebound.is_ok(),
         "the loopback callback listener must be closed after Ctrl-C (port {callback_port})"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn required_revocation_preserves_the_saved_account_until_the_server_confirms() {
+    let env = TestEnv::new();
+    let mock = MockServer::start().await;
+    env.write_oauth_config(&mock.base);
+    let (status, _, _) = login_with_browser(&env, 20).await;
+    assert!(status.success());
+    let store = opencode_integrations::mcp::OAuthTokenStore::new(env.auth_store_path());
+    let original = store.read_server(SERVER_NAME).unwrap().unwrap();
+    let secrets = [
+        original.tokens.access_token.as_str(),
+        original.tokens.refresh_token.as_deref().unwrap(),
+        &mock.base,
+    ];
+    let strict = ["mcp", "logout", SERVER_NAME, "--require-revocation"];
+    let alias = [
+        "auth",
+        "logout",
+        "--mcp",
+        SERVER_NAME,
+        "--require-revocation",
+    ];
+    let mut no_endpoint = original.clone();
+    no_endpoint.discovery = None;
+    store.write_server(SERVER_NAME, &no_endpoint).unwrap();
+    let mut expected_requests = 0;
+    for (args, response) in [
+        (&alias[..], None),
+        (&strict[..], Some(500)),
+        (&alias[..], Some(202)),
+    ] {
+        if let Some(code) = response {
+            store.write_server(SERVER_NAME, &original).unwrap();
+            mock.with(|state| state.revoke_status = code);
+            expected_requests += 1;
+        }
+        let disk = std::fs::read(store.path()).unwrap();
+        let logout = env.run_cli(args).await;
+        let stderr = String::from_utf8_lossy(&logout.stderr);
+        assert_eq!(logout.status.code(), Some(1), "{stderr}");
+        assert!(logout.stdout.is_empty());
+        assert!(
+            stderr.contains("Remote revocation was not confirmed")
+                && stderr.contains("No local sign-in was deleted"),
+            "{stderr}"
+        );
+        assert_no_tokens(&stderr, &secrets, "required remote revocation");
+        assert_eq!(std::fs::read(store.path()).unwrap(), disk);
+        assert_eq!(mock.with(|s| s.revoke_forms.len()), expected_requests);
+    }
+    // A removed registration must not prevent revoking its reviewed saved sign-in.
+    std::fs::remove_file(env.config_home.join("opencode-rs/config.toml")).unwrap();
+    mock.with(|state| state.revoke_status = 200);
+    let logout = env.run_cli(&alias).await;
+    let stdout = String::from_utf8_lossy(&logout.stdout);
+    let stderr = String::from_utf8_lossy(&logout.stderr);
+    assert!(logout.status.success(), "{stderr}");
+    assert!(stdout.contains("token revoked and local tokens deleted"));
+    assert_no_tokens(
+        &format!("{stdout}\n{stderr}"),
+        &secrets,
+        "successful remote revocation",
+    );
+    assert!(store.read_server(SERVER_NAME).unwrap().is_none());
+    assert_eq!(mock.with(|s| s.revoke_forms.len()), expected_requests + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_logout_mcp_without_strict_flag_keeps_local_removal_on_failure() {
+    let env = TestEnv::new();
+    let mock = MockServer::start().await;
+    env.write_oauth_config(&mock.base);
+    let (status, _, _) = login_with_browser(&env, 20).await;
+    assert!(status.success());
+    mock.with(|state| state.revoke_status = 500);
+    let logout = env.run_cli(&["auth", "logout", "--mcp", SERVER_NAME]).await;
+    assert!(logout.status.success());
+    assert!(String::from_utf8_lossy(&logout.stdout).contains("token revocation failed"));
+    assert!(!env.auth_store_path().exists());
+    assert_eq!(mock.with(|s| s.revoke_forms.len()), 1);
 }

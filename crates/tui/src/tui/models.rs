@@ -84,6 +84,7 @@ fn model_match(model: &ModelSpec, raw: &str, query: &str) -> Option<(Match, usiz
 pub(super) struct ModelMenu {
     pub(super) query: String,
     pub(super) notice: Option<&'static str>,
+    pub(super) show_favorite_tip: bool,
     pub(super) load_failed: bool,
     /// Historical rows can name a model no longer available in the catalog.
     /// Preserve the loaded id so an explicit selection can repair that row
@@ -113,6 +114,7 @@ impl ModelMenu {
     pub(super) fn invalidate(&mut self) {
         self.revision = Uuid::new_v4();
         self.notice = None;
+        self.show_favorite_tip = false;
         self.pending = None;
         self.effort = None;
         self.reviewed = None;
@@ -126,6 +128,7 @@ impl ModelMenu {
 pub(super) enum FavoriteAction {
     Refresh,
     Set {
+        shortcut: KeyEvent,
         provider: String,
         id: String,
         enabled: bool,
@@ -259,6 +262,9 @@ impl AppState {
     pub(super) fn consume_favorite_request(&mut self, request: &FavoriteRequest) -> bool {
         if !matches!(self.overlay, Overlay::Model { .. })
             || self.model_menu.revision != request.revision
+            || self.model_menu.effort.is_some()
+            || self.model_menu.pending.is_some()
+            || self.model_menu.connection.is_some()
             || self.session_id != Some(request.session)
         {
             return false;
@@ -267,11 +273,13 @@ impl AppState {
         match &request.action {
             FavoriteAction::Refresh => true,
             FavoriteAction::Set {
+                shortcut,
                 provider,
                 id,
                 enabled,
             } => self.selected_model().is_some_and(|model| {
-                &model.provider == provider
+                self.keymap.model_favorite_shortcut(*shortcut)
+                    && &model.provider == provider
                     && &model.id == id
                     && self.favorites.position(model).is_none() == *enabled
             }),
@@ -376,8 +384,7 @@ impl AppState {
         {
             return self.request_model_connection();
         }
-        let star =
-            key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('f' | 'F'));
+        let star = self.keymap.model_favorite_shortcut(key);
         if press && (star || (plain && key.code == KeyCode::F(5))) {
             let Some(session) = self.session_id else {
                 return Vec::new();
@@ -387,6 +394,7 @@ impl AppState {
                     return Vec::new();
                 };
                 FavoriteAction::Set {
+                    shortcut: key,
                     provider: model.provider.clone(),
                     id: model.id.clone(),
                     enabled: self.favorites.position(model).is_none(),

@@ -188,8 +188,18 @@ impl Host {
         self.directory_access = None;
         self.state.busy = false;
         self.state.cancelling = false;
+        let directory = self.state.user_shell == UserShell::ChangingDirectory;
         self.state.user_shell = UserShell::Off;
-        if self.runner.is_cancelled() {
+        if directory {
+            if self.runner.is_cancelled() {
+                let _ = self.directory_runner_owner();
+            }
+            if let Some(redo) = self.directory_redo.take() {
+                if kind != NoticeKind::Success {
+                    self.restore_turn_redo(*redo);
+                }
+            }
+        } else if self.runner.is_cancelled() {
             self.rebuild_runner();
         }
         self.state.push_notice(kind, text);

@@ -26,7 +26,8 @@
 //! opencode-rs review [session] [--source session|uncommitted|branch|committed] [--base <ref>] [--ignore-whitespace] [--json]
 //! opencode-rs mcp list [--json | --short]
 //! opencode-rs mcp auth <server> [--no-browser] [--timeout <seconds>]
-//! opencode-rs mcp logout <server>
+//! opencode-rs mcp logout <server> [--require-revocation]
+//! opencode-rs auth logout --mcp <server> [--require-revocation]
 //! opencode-rs agents list [--json]
 //! opencode-rs commands list [--json]
 //! opencode-rs doctor [--json]
@@ -56,7 +57,7 @@
 //! `--model`/`--mode` override the session's recorded model/mode. `mcp auth`
 //! runs the real T67 authorization-code + PKCE OAuth flow from the terminal
 //! (`--no-browser` prints the URL instead of opening the system browser) and
-//! `mcp logout` revokes best-effort then deletes the local tokens. `auth
+//! By default `mcp logout` tries revocation then deletes the local tokens. `auth
 //! list`/`auth remove` inspect and manage stored provider keys without ever
 //! printing key material.
 //!
@@ -745,8 +746,11 @@ pub struct McpAuthArgs {
 /// `opencode-rs mcp logout <server>`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct McpLogoutArgs {
-    /// Configured MCP server name to sign out of.
+    /// Name of the saved MCP sign-in to remove.
     pub server: String,
+    /// Keep the local sign-in unless the authorization server confirms revocation (HTTP 200).
+    #[arg(long)]
+    pub require_revocation: bool,
 }
 
 /// Output options for `opencode-rs mcp list`.
@@ -776,7 +780,7 @@ pub enum McpCommand {
     Auth(McpAuthArgs),
     /// Show, set or clear a local nickname for a current MCP sign-in, without connecting.
     Label(mcp_label::McpLabelArgs),
-    /// Sign out of an MCP server: best-effort token revocation, then delete local tokens.
+    /// Sign out of an MCP server. By default, delete local tokens even if revocation fails.
     Logout(McpLogoutArgs),
 }
 
@@ -911,8 +915,8 @@ pub struct LoginArgs {
     /// one. Choose an action and a profile before entering the key. Omit
     /// --profile and --answer for this guided login.
     ///
-    /// Use browse in a terminal to choose from global MCP sign-ins and
-    /// API providers together. Omit the provider, --profile and --answer.
+    /// Use browse in a terminal to choose from global MCP sign-ins,
+    /// MCP forms and API providers. Omit the provider, --profile and --answer.
     /// Selecting MCP requires a separate browser confirmation.
     ///
     /// Use mcp with a named sign-in group from global config.toml. Each set of
@@ -927,7 +931,8 @@ pub struct LoginArgs {
     #[arg(long, verbatim_doc_comment, value_parser = LoginMethod)]
     pub method: Option<String>,
     /// Print the MCP authorization link on stderr for manual sign-in.
-    /// Required for --method mcp without a terminal. Never share the link.
+    /// Required for --method mcp without a terminal. Also supported when
+    /// choosing MCP with --method browse. Never share the link.
     #[arg(long, requires = "method")]
     pub no_browser: bool,
 }
@@ -990,8 +995,8 @@ impl LoginArgs {
     }
 
     fn validate_browser(&self) -> Result<(), &'static str> {
-        if self.no_browser && !self.mcp_group() {
-            return Err("Use --no-browser only with --method mcp.");
+        if self.no_browser && !self.mcp_group() && self.method.as_deref() != Some("browse") {
+            return Err("Use --no-browser only with --method mcp or --method browse.");
         }
         if self.mcp_group() && (self.profile.is_some() || self.provider.is_none()) {
             return Err("Supply a global MCP login group name and omit --profile.");
@@ -1090,8 +1095,16 @@ pub enum AuthCommand {
     /// In an interactive terminal, run `auth logout` with no arguments to
     /// choose a provider or a current MCP OAuth sign-in. MCP sign-out asks
     /// for confirmation before requesting token revocation and removing
-    /// the local account. Named arguments select providers only.
+    /// the local account. Named arguments select providers only by default.
+    /// Use --mcp SERVER to sign out of a specific MCP server. By default,
+    /// this deletes the local sign-in even if revocation fails.
     Logout {
+        /// Sign out of this saved MCP server instead of a provider.
+        #[arg(long, value_name="SERVER", conflicts_with_all=["provider", "account", "profile"])]
+        mcp: Option<String>,
+        /// Keep the local sign-in unless the authorization server confirms revocation (HTTP 200).
+        #[arg(long, requires="mcp", conflicts_with_all=["provider", "account", "profile"])]
+        require_revocation: bool,
         /// Provider ID. Omit to choose in a terminal.
         provider: Option<String>,
         /// Profile name. Required for multiple profiles outside a terminal.
@@ -4705,14 +4718,20 @@ async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
                 "Use --method browse in an interactive terminal.".into(),
             ));
         }
-        SignIn::Browse { explicit: true }
+        SignIn::Browse {
+            explicit: true,
+            no_browser: args.no_browser,
+        }
     } else if args.method.is_none()
         && args.provider.is_none()
         && args.profile.is_none()
         && args.answer.is_empty()
         && auth::interactive()
     {
-        SignIn::Browse { explicit: false }
+        SignIn::Browse {
+            explicit: false,
+            no_browser: false,
+        }
     } else {
         SignIn::Login {
             explicit: args.method.is_some(),
@@ -4752,7 +4771,21 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
             provider,
             account,
             profile,
+            mcp,
+            require_revocation,
         } => {
+            if require_revocation && mcp.is_none() {
+                return Err(CliError::Message(
+                    "Use --require-revocation with --mcp SERVER.".into(),
+                ));
+            }
+            if let Some(server) = mcp {
+                return mcp_auth::logout_command(McpLogoutArgs {
+                    server,
+                    require_revocation,
+                })
+                .await;
+            }
             if account.is_some() && profile.is_some() {
                 return Err(CliError::Message(
                     "Supply the profile name only once.".into(),
@@ -4778,7 +4811,7 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
 enum SignIn {
     Set,
     Login { explicit: bool },
-    Browse { explicit: bool },
+    Browse { explicit: bool, no_browser: bool },
 }
 
 async fn auth_set(
@@ -4816,8 +4849,16 @@ async fn auth_set(
     let auth = auth_store.load()?;
     let preview = auth::Environment::capture(&catalog)?;
     let login = !matches!(method, SignIn::Set);
-    let chosen = if let SignIn::Browse { explicit } = method {
-        match Box::pin(auth::browse::pick(&catalog, &auth, &preview, explicit)).await? {
+    let chosen = if let SignIn::Browse {
+        explicit,
+        no_browser,
+    } = method
+    {
+        match Box::pin(auth::browse::pick(
+            &catalog, &auth, &preview, explicit, no_browser,
+        ))
+        .await?
+        {
             auth::browse::Pick::ProvidersOnly => None,
             auth::browse::Pick::Provider(id) => Some(id),
             auth::browse::Pick::Finished(status) => return Ok(status),

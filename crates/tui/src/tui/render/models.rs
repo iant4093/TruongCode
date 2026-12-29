@@ -166,6 +166,49 @@ fn draw_effort(frame: &mut Frame, area: Rect, state: &AppState, menu: &ModelEffo
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
+// Keep each shortcut and its meaning together. Model cycling is a
+// prompt command, so label the context even when it shares a picker key.
+fn picker_controls(
+    state: &AppState,
+    model: &opencode_core::model::ModelSpec,
+    width: usize,
+) -> String {
+    let mut text = String::new();
+    let mut add = |item: &str| {
+        let sep = if text.is_empty() { "" } else { " · " };
+        if Span::raw(&text).width() + Span::raw(sep).width() + Span::raw(item).width() <= width {
+            text.push_str(sep);
+            text.push_str(item);
+        }
+    };
+    if let Some(key) = state.keymap.model_favorite_hint() {
+        let favorite = state.favorites.position(model).is_some();
+        let action = if favorite {
+            "Remove favorite"
+        } else {
+            "Add favorite"
+        };
+        let hint = format!("{key} {action}");
+        if Span::raw(&hint).width() <= width {
+            add(&hint);
+        } else {
+            add(&format!("{key} {}★", if favorite { "-" } else { "+" }));
+        }
+    }
+    if !model.reasoning_efforts().is_empty() {
+        add("→ Effort");
+    }
+    add("Ctrl+A Connect");
+    let [next, previous] = state.favorite_cycle_keys();
+    match (next, previous) {
+        (Some(next), Some(prev)) => add(&format!("Chat ★ {next} next / {prev} prev")),
+        (Some(next), None) => add(&format!("In chat {next} next favorite")),
+        (None, Some(prev)) => add(&format!("In chat {prev} previous favorite")),
+        _ => {}
+    }
+    text
+}
+
 pub(super) fn render_picker(
     frame: &mut Frame,
     area: Rect,
@@ -301,26 +344,26 @@ pub(super) fn render_picker(
             .then_some("Could not read favorites. F5 to retry.")
     });
     let (action, color) = if let Some(warning) = hint {
+        (warning.to_owned(), theme.warning)
+    } else if state.model_menu.show_favorite_tip {
+        let detail = match state.keymap.model_favorite_hint() {
+            Some(key) => format!("Press {key} to add one."),
+            None => "Set a favorite shortcut in /settings keys.".to_owned(),
+        };
+        let mut warning = "No available favorites.".to_owned();
+        if Span::raw(&detail).width() + warning.len() < width {
+            warning.push(' ');
+            warning.push_str(&detail);
+        }
         (warning, theme.warning)
-    } else if focused.is_none() {
-        ("Edit the filter to find a model", theme.secondary)
-    } else if focused.is_some_and(|model| state.favorites.position(model).is_some()) {
-        (
-            "Ctrl+A Connect · Ctrl+F Remove favorite · Ctrl+X . / , Cycle favorites",
-            theme.secondary,
-        )
+    } else if let Some(row) = focused {
+        (picker_controls(state, row, width), theme.secondary)
     } else {
         (
-            "Ctrl+A Connect · Ctrl+F Add favorite · Ctrl+X . / , Cycle favorites",
+            "Edit the filter to find a model".to_owned(),
             theme.secondary,
         )
     };
-    let action =
-        if hint.is_none() && focused.is_some_and(|model| !model.reasoning_efforts().is_empty()) {
-            format!("→ Effort · {action}")
-        } else {
-            action.to_owned()
-        };
     lines.push(Line::styled(
         truncate_display(&action, width),
         Style::new().fg(color),

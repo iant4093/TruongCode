@@ -7,6 +7,7 @@ import { getContextMenuRequest, hideContextMenu } from '../components/ContextMen
 import * as recordings from '../lib/recordings';
 import type { AgentEvent, AsideTarget, QueuedFileRequest, WorkspaceSnapshot } from '../contract';
 import { DRAFTS_STORAGE_KEY, draftStorageKey, saveDrafts } from '../lib/drafts';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, model, session, snapshot, SESSION_ID_2,
   textPart, userMessage,
@@ -1410,4 +1411,359 @@ it('reviewing queued attachments leaves the displayed draft and previously sched
   ]);
   expect(editor().value).toBe('Another thought');
   expect(read).toEqual(['brief.pdf', photo]);
+});
+
+const editHeld = () => host.querySelector<HTMLButtonElement>('.held-edit-open')!;
+const heldText = () => host.querySelector<HTMLTextAreaElement>('.held-edit textarea')!;
+const saveHeld = () => host.querySelector<HTMLButtonElement>('.held-edit .button-primary')!;
+const cancelEdit = () => host.querySelector<HTMLButtonElement>('.held-edit .button-quiet')!;
+async function changeHeld(value: string) {
+  await act(async () => {
+    const area = heldText();
+    area.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, value);
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+it('edits only a manual hold, keeping comments, quoted sources, ordered files and linked offsets through explicit send', async () => {
+  const { requests, direct, settle } = await busyQuote();
+  await editQuoteComment(comment);
+  await attach();
+  await click(hold());
+  await settle();
+  await toggleDisclosure();
+  await click(editHeld());
+  await settle();
+  expect(document.activeElement).toBe(heldText());
+  expect(heldText().value).toBe('Inspect @brief.pdf ');
+  expect(disclosure().textContent).toContain(comment);
+  expect(returnHeld().disabled).toBe(true);
+  expect(discardHeld().disabled).toBe(true);
+  await changeHeld('Inspect @brief.pdf @brief.pdf ');
+  expect(saveHeld().disabled).toBe(true);
+  expect(heldText().getAttribute('aria-invalid')).toBe('true');
+  await changeHeld('Inspect @brief.pdf ');
+  const revised = '🦋 Please inspect @brief.pdf ';
+  await changeHeld(revised);
+  expect(saveHeld().disabled).toBe(false);
+  await click(saveHeld());
+  await settle();
+  expect(document.activeElement).toBe(editHeld());
+  expect(heldText()).toBeNull();
+  expect(disclosure().textContent).toContain(revised);
+  expect(editor().value).toBe('');
+  expect(tray()).toEqual([]);
+  expect(quoted()).toEqual([]);
+  expect(JSON.stringify(localStorage)).not.toContain(revised);
+  await completeFiles();
+  expect(direct).toEqual([]);
+  expect(requests).toEqual([]);
+  await click(returnHeld());
+  await settle();
+  expect(editor().value).toBe(revised);
+  expect(quoted()).toHaveLength(1);
+  expect(tray()).toHaveLength(2);
+  expect(direct).toEqual([]);
+  await click(host.querySelector('.composer-send')!);
+  await settle();
+  expect(direct).toHaveLength(1);
+  for (const piece of ['🦋 Please inspect', prompt, comment, '[attachment 1 of 2, PDF]']) {
+    expect(direct[0].prompt.split(piece)).toHaveLength(2);
+  }
+  expect(direct[0].attachments).toEqual([
+    { name: 'brief.pdf', media_type: 'application/pdf', data: pdf },
+    { name: photo, media_type: 'image/png', data: png },
+  ]);
+  expect(read).toEqual(['brief.pdf', photo]);
+  expect(requests).toEqual([]);
+});
+
+it('keeps files-only edits private through disclosure and chat changes, with a separate cancel and no command path', async () => {
+  const requests = await busyFiles();
+  await click(fileAction('Queue after turn')!);
+  await toggleDisclosure();
+  expect(editHeld()).toBeNull();
+  await click(fileAction('Hold instead')!);
+  await toggleDisclosure();
+  await click(editHeld());
+  expect(heldText().value).toBe('');
+  await changeHeld('   /compact');
+  expect(saveHeld().disabled).toBe(true);
+  await changeHeld('My private note');
+  await type('Keep this composer draft');
+  await toggleDisclosure();
+  expect(host.textContent).not.toContain('My private note');
+  expect(heldText()).toBeNull();
+  expect(discardHeld().disabled).toBe(true);
+  await pick(other.id);
+  expect(disclosure()).toBeNull();
+  await pick(first.id);
+  await completeFiles();
+  expect(disclosure().open).toBe(false);
+  await toggleDisclosure();
+  expect(heldText().value).toBe('My private note');
+  expect(appendHeld()).toBeUndefined();
+  expect(editor().value).toBe('Keep this composer draft');
+  expect(JSON.stringify(localStorage)).not.toContain('My private note');
+  await act(async () => {
+    heldText().focus();
+    for (const key of [{ key: 'Enter', ctrlKey: true }, { key: 'Escape', isComposing: true }]) {
+      heldText().dispatchEvent(new KeyboardEvent('keydown', { ...key, bubbles: true, cancelable: true }));
+    }
+  });
+  expect(heldText().value).toBe('My private note');
+  await act(async () => {
+    heldText().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  expect(heldText()).toBeNull();
+  expect(document.activeElement).toBe(editHeld());
+  // Returning from another chat does not authorize appending into a restored draft.
+  expect(editor().value).toBe('Keep this composer draft');
+  expect(appendHeld()).toBeUndefined();
+  await type('');
+  await type('Keep this composer draft');
+  await click(appendHeld()!);
+  expect(editor().value).toBe('Keep this composer draft');
+  expect(tray()).toHaveLength(1);
+  expect(requests).toEqual([]);
+  expect(sent()).toEqual([]);
+});
+
+it.each(['edited', 'cancelled', 'other chat', 'storage', 'source changed', 'blur', 'proof unavailable'])(
+  'refuses a late held text save after %s without replacing the original or touching the composer', async kind => {
+    const { requests, direct, proof, settle } = await busyQuote();
+    await click(hold());
+    await settle();
+    await toggleDisclosure();
+    await click(editHeld());
+    await settle();
+    const revised = 'Review @brief.pdf ';
+    await changeHeld(revised);
+    const answer = await proof.mock.results[0].value;
+    let done!: () => void;
+    proof.mockReturnValueOnce(new Promise(resolve => { done = () => resolve(kind === 'proof unavailable' ? null : answer); }));
+    await click(saveHeld());
+    expect(done).toBeTypeOf('function');
+    if (kind === 'edited') {
+      await changeHeld('Newer ' + revised);
+      await changeHeld(revised);
+    } else if (kind === 'cancelled') {
+      await click(cancelEdit());
+    } else if (kind === 'other chat') {
+      await pick(other.id);
+      await pick(first.id);
+      await toggleDisclosure();
+    } else if (kind === 'storage') {
+      saveDrafts({ [draftStorageKey(first.id)]: 'From another window' });
+    } else if (kind === 'source changed') {
+      await completeFiles({ messages: [userMessage(MESSAGE_ID, prompt + ' tomorrow'), ...displayed.messages.slice(1)] });
+    } else if (kind === 'blur') {
+      await act(async () => { window.dispatchEvent(new Event('blur')); });
+    }
+    done();
+    await settle();
+    if (kind !== 'cancelled') {
+      expect(heldText().value).toBe(revised);
+      await click(cancelEdit());
+    }
+    expect(heldText()).toBeNull();
+    expect(disclosure().textContent).toContain('Inspect @brief.pdf');
+    expect(editor().value).toBe('');
+    expect(quoted()).toEqual([]);
+    expect(tray()).toEqual([]);
+    if (kind === 'storage') expect(localStorage.getItem(DRAFTS_STORAGE_KEY)).toContain('From another window');
+    expect(requests).toEqual([]);
+    expect(direct).toEqual([]);
+  });
+
+it('still requires Restore, Keep and direct Send for a saved edit around a detached excerpt', async () => {
+  const { reads, direct } = await busyExcerpt(true);
+  await click(hold());
+  await toggleDisclosure();
+  await click(editHeld());
+  await changeHeld('Check the selection');
+  await click(saveHeld());
+  await completeFiles();
+  await click(returnHeld());
+  expect(editor().value).toBe('Check the selection');
+  expect(quoted()[0].textContent).toBe(snippet);
+  await click(host.querySelector('.composer-send')!);
+  expect(direct).toEqual([]);
+  await click(keepExcerpt()!);
+  expect(direct).toEqual([]);
+  await click(host.querySelector('.composer-send')!);
+  expect(direct).toHaveLength(1);
+  expect(direct[0].prompt).toContain('Check the selection');
+  expect(direct[0].prompt).toContain(annotation);
+  expect(reads).toEqual(['src/preview.ts']);
+});
+
+const undoHeld = () => button('Undo discarding held follow-up');
+
+it('undoes a discarded manual follow-up with comments, files and marks but leaves the composer and sending alone', async () => {
+  const { requests, proof, direct, settle } = await busyQuote();
+  await editQuoteComment(comment);
+  await click(hold());
+  await settle();
+  const checks = proof.mock.calls.length;
+  await click(discardHeld());
+  expect(returnHeld()).toBeNull();
+  expect(document.activeElement).toBe(undoHeld());
+  const notice = undoHeld().closest('.toast')!;
+  for (const piece of [prompt, comment, 'Inspect', 'brief.pdf', pdf]) expect(notice.textContent).not.toContain(piece);
+  await type('Keep my new draft');
+  await act(async () => {
+    window.dispatchEvent(new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY }));
+    window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY,
+      newValue: JSON.stringify({ version: 1, hidden: [other.id] }) }));
+  });
+  const action = undoHeld();
+  const persisted = JSON.stringify(localStorage);
+  await click(action);
+  expect(undoHeld()).toBeNull();
+  expect(document.activeElement).toBe(disclosure().querySelector('summary'));
+  expect(returnHeld().disabled).toBe(true);
+  expect(disclosure().open).toBe(false);
+  expect(editor().value).toBe('Keep my new draft');
+  expect(tray()).toEqual([]);
+  expect(quoted()).toEqual([]);
+  expect(proof.mock.calls.length).toBe(checks);
+  expect(JSON.stringify(localStorage)).toBe(persisted);
+  await click(action);
+  expect(host.querySelector('.unsent-picker select')).toBeNull();
+  await completeFiles();
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+  await type('');
+  await click(returnHeld());
+  await settle();
+  expect(editor().value).toBe('Inspect @brief.pdf ');
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+  expect(tray()).toHaveLength(1);
+  expect(read).toEqual(['brief.pdf']);
+  expect(direct).toEqual([]);
+  await click(host.querySelector('.composer-send')!);
+  await settle();
+  expect(direct).toHaveLength(1);
+  for (const piece of [prompt, comment, '[attachment 1 of 1, PDF]']) expect(direct[0].prompt.split(piece)).toHaveLength(2);
+  expect(direct[0].attachments).toEqual([{ name: 'brief.pdf', media_type: 'application/pdf', data: pdf }]);
+  expect(requests).toEqual([]);
+});
+
+it.each(['switch', 'replace', 'blur', 'hidden', 'tray', 'archive', 'external', 'dismiss', 'expiry', 'new hold', 'reload'])(
+  'retires a discarded held follow-up on %s and refuses stale controls', async kind => {
+    const requests = await busyFiles();
+    await click(hold());
+    await click(discardHeld());
+    const previous = undoHeld();
+    expect(previous).toBeTruthy();
+    if (kind === 'switch') {
+      await pick(other.id);
+      expect(undoHeld()).toBeNull();
+      await pick(first.id);
+    } else if (kind === 'replace') {
+      await finishHeld(true);
+    } else if (kind === 'blur' || kind === 'hidden') {
+      await act(async () => {
+        if (kind === 'blur') window.dispatchEvent(new Event('blur'));
+        else document.dispatchEvent(new Event('visibilitychange'));
+      });
+    } else if (kind === 'tray') {
+      await act(async () => { window.dispatchEvent(new Event('truongcode-tray-visibility')); });
+    } else if (kind === 'archive') {
+      await act(async () => {
+        window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY,
+          newValue: JSON.stringify({ version: 1, hidden: [first.id] }) }));
+      });
+    } else if (kind === 'external') {
+      await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: null })); });
+    } else if (kind === 'dismiss') {
+      await click(previous.closest('.toast')!.querySelector('.toast-close')!);
+    } else if (kind === 'expiry') {
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 8_001);
+      await click(previous);
+    } else if (kind === 'new hold') {
+      await attach();
+      await type('Another note');
+      await click(hold());
+    } else {
+      await remount(false);
+    }
+    expect(undoHeld()).toBeNull();
+    await click(previous);
+    if (kind === 'new hold') {
+      expect(host.querySelector('.unsent-picker select')).toBeNull();
+      await toggleDisclosure();
+      expect(disclosure().textContent).toContain('Another note');
+      expect(disclosure().textContent).not.toContain('@brief.pdf');
+    } else expect(returnHeld()).toBeNull();
+    expect(editor().value).toBe('');
+    expect(tray()).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(sent()).toEqual([]);
+  });
+
+it('undoes only the last discard of a matching manual row and never restores automatic authority', async () => {
+  const requests = await busyFiles();
+  await type('Same text');
+  await click(hold());
+  await attach();
+  await type('Same text');
+  await click(fileAction('Queue after turn')!);
+  expect(discardHeld()).toBeNull();
+  expect(undoHeld()).toBeNull();
+  await click(fileAction('Hold instead')!);
+  await click(discardHeld());
+  const retired = undoHeld();
+  await click(discardHeld());
+  expect(host.querySelectorAll('[data-held-undo]')).toHaveLength(1);
+  expect(retired.isConnected).toBe(false);
+  await click(retired);
+  expect(returnHeld()).toBeNull();
+  await click(undoHeld());
+  expect(host.querySelector('.unsent-picker select')).toBeNull();
+  await toggleDisclosure();
+  expect(attachmentLabels()).toEqual(['@brief.pdf']);
+  await completeFiles();
+  expect(returnHeld().disabled).toBe(false);
+  expect(editor().value).toBe('');
+  expect(requests).toEqual([]);
+  expect(sent()).toEqual([]);
+});
+
+it('never reopens a stale restore callback across a held discard and Undo', async () => {
+  const { requests, proof, settle, direct } = await busyQuote();
+  await click(hold());
+  await settle();
+  await completeFiles();
+  const answer = await proof.mock.results[0].value;
+  let release!: () => void;
+  proof.mockReturnValueOnce(new Promise(resolve => { release = () => resolve(answer); }));
+  await click(returnHeld());
+  await click(discardHeld());
+  await click(undoHeld());
+  release();
+  await settle();
+  expect(returnHeld()).toBeTruthy();
+  expect(editor().value).toBe('');
+  expect(tray()).toEqual([]);
+  expect(quoted()).toEqual([]);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});
+
+it('requires a separate Restore and Keep after undoing a discarded excerpt without reading it again', async () => {
+  const { reads, direct } = await busyExcerpt(false);
+  await click(hold());
+  await click(discardHeld());
+  await click(undoHeld());
+  await completeFiles();
+  await click(returnHeld());
+  expect(quoted()[0].textContent).toBe(snippet);
+  await click(host.querySelector('.composer-send')!);
+  expect(direct).toEqual([]);
+  await click(keepExcerpt()!);
+  expect(direct).toEqual([]);
+  expect(reads).toEqual(['src/preview.ts']);
 });

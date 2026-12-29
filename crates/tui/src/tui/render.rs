@@ -171,6 +171,11 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
 /// Returns whether to draw a terminal pane on top of this frame.
 fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
     state.sidebar.dock = None;
+    if let Overlay::Palette(menu) = &mut state.overlay {
+        if let Some(review) = &mut menu.review {
+            review.screen = None;
+        }
+    }
     // Keep only the invoking viewport while a palette is open. Its own
     // selected label must be fully painted again on every frame.
     if matches!(state.overlay, Overlay::Palette(_))
@@ -888,6 +893,11 @@ fn draw_chat(
         state.mark_delete_frame();
     }
     state.paint_drafts(frame.area().as_size(), modals.memory_visible);
+    if let Overlay::Palette(menu) = &mut state.overlay {
+        if let Some(review) = &mut menu.review {
+            review.screen = modals.compact_visible.then_some(frame.area().as_size());
+        }
+    }
     if let Some(target) = &mut state.transcript_palette {
         target.review(
             modals.visible_command,
@@ -1079,6 +1089,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    compact_visible: bool,
     visible_command: Option<super::tool_output::TranscriptCommand>,
     can_dock: Option<bool>,
     sidebar: Option<Box<super::sidebar::Panel>>,
@@ -1137,6 +1148,7 @@ fn draw_frame(
             None,
             ModalLayout {
                 visible_command: None,
+                compact_visible: false,
                 can_dock: None,
                 overview: sidebar::DrawerLayout::default(),
                 sidebar: None,
@@ -4658,15 +4670,21 @@ fn footer_with_hint(
         }
         Overlay::Model { .. } => {
             add_key_hint(&mut spans, "↑ ↓", "choose", theme);
-            if state
-                .selected_model()
-                .is_some_and(|row| !row.reasoning_efforts().is_empty())
-            {
-                add_key_hint(&mut spans, "→", "effort", theme);
+            if let Some(row) = state.selected_model() {
+                if let Some(key) = state.keymap.model_favorite_hint() {
+                    let action = if state.favorites.position(row).is_some() {
+                        "unfavorite"
+                    } else {
+                        "favorite"
+                    };
+                    add_key_hint(&mut spans, &key, action, theme);
+                }
+                if !row.reasoning_efforts().is_empty() {
+                    add_key_hint(&mut spans, "→", "effort", theme);
+                }
+                add_key_hint(&mut spans, "Ctrl+A", "connect", theme);
+                add_key_hint(&mut spans, "Enter", "switch", theme);
             }
-            add_key_hint(&mut spans, "Ctrl+F", "favorite", theme);
-            add_key_hint(&mut spans, "Ctrl+A", "connect", theme);
-            add_key_hint(&mut spans, "Enter", "switch", theme);
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
@@ -4701,6 +4719,23 @@ fn footer_with_hint(
             }
             SessionAction::Browse => {
                 add_key_hint(&mut spans, "Enter", "open", theme);
+                let primary = state
+                    .selected_session_record()
+                    .filter(|row| row.parent_id.is_none());
+                if let Some(row) = primary.filter(|row| {
+                    !state.session_is_archived(row.id)
+                        && state.worker_parent.is_none()
+                        && state.tab_idle()
+                }) {
+                    if let Some(key) = state.keymap.session_pin_hint() {
+                        let pin = if state.session_pinned(row) {
+                            "unpin"
+                        } else {
+                            "pin"
+                        };
+                        add_key_hint(&mut spans, &key, pin, theme);
+                    }
+                }
                 if state.can_change_session_scope() && state.mini_replay != Some(0) {
                     add_key_hint(&mut spans, "Ctrl+G", "messages", theme);
                 }
@@ -4708,27 +4743,13 @@ fn footer_with_hint(
                     add_key_hint(&mut spans, "Ctrl+A", "all projects", theme);
                 }
                 add_key_hint(&mut spans, "F2", "rename", theme);
-                if let Some(row) = state
-                    .selected_session_record()
-                    .filter(|row| row.parent_id.is_none())
-                {
+                if let Some(row) = primary {
                     let action = if state.session_is_archived(row.id) {
                         "restore"
                     } else {
                         "archive"
                     };
                     add_key_hint(&mut spans, "F3", action, theme);
-                    if !state.session_is_archived(row.id)
-                        && state.worker_parent.is_none()
-                        && state.tab_idle()
-                    {
-                        let pin = if state.session_pinned(row) {
-                            "unpin"
-                        } else {
-                            "pin"
-                        };
-                        add_key_hint(&mut spans, "Ctrl+F", pin, theme);
-                    }
                 }
                 add_key_hint(&mut spans, "Del", "delete", theme);
                 add_key_hint(&mut spans, "F5", "refresh", theme);
@@ -4819,6 +4840,9 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "↑↓", "choose effort", theme);
             add_key_hint(&mut spans, "Enter", "apply", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
+        }
+        Overlay::Palette(menu) if menu.review.is_some() => {
+            add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
         Overlay::Palette(menu) => {
             let action = if menu
@@ -6301,6 +6325,46 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(x, y, width, height)
 }
 
+fn render_compaction_review(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> bool {
+    let rect = centered_rect(area, area.width.saturating_sub(2).min(62), 7);
+    let block = modal_block("Compact this chat?".into(), theme.accent, theme);
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    if !state.compaction_target_current() {
+        frame.render_widget(Paragraph::new("Chat or draft changed · Esc closes"), inner);
+        return false;
+    }
+    if inner.width < 54 || inner.height < 5 {
+        frame.render_widget(Paragraph::new("Widen to review · Esc cancels"), inner);
+        return false;
+    }
+    let lines = vec![
+        Line::from("Send saved messages to a model for a summary."),
+        Line::from("Your draft and staged files stay here."),
+        Line::styled(
+            if state.turn_redo.is_some() {
+                "This may use credits and will clear your turn redo."
+            } else {
+                "This may use provider credits."
+            },
+            Style::new().fg(theme.warning),
+        ),
+        Line::default(),
+        Line::styled(
+            "Ctrl+Y Compact chat · Esc Cancel",
+            Style::new().fg(theme.accent),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+    true
+}
+
 fn render_modal_overlays(
     frame: &mut Frame,
     area: Rect,
@@ -6321,6 +6385,7 @@ fn render_modal_overlays(
     let mut delete_visible = false;
     let mut memory_visible = false;
     let mut visible_command = None;
+    let mut compact_visible = false;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => {
@@ -6373,6 +6438,9 @@ fn render_modal_overlays(
             stats::draw(frame, menu, theme, !state.monochrome());
         }
         Overlay::Diagnostics(menu) => diagnostics::draw(frame, area, menu, &state.problems, theme),
+        Overlay::Palette(menu) if menu.review.is_some() => {
+            compact_visible = render_compaction_review(frame, area, state, theme);
+        }
         Overlay::Palette(menu) => visible_command = palette::draw(frame, area, state, menu, theme),
         Overlay::Excerpt(review) if review.find.is_some() && !review.ticket.current(state) => {}
         Overlay::Excerpt(review) => excerpt::draw(frame, area, review, theme),
@@ -6459,6 +6527,7 @@ fn render_modal_overlays(
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
         can_dock: None,
+        compact_visible,
         visible_command,
         failure: None,
         sidebar: None,
@@ -9324,20 +9393,44 @@ fn render_help(
                 Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             )));
         }
-        let commands = state.commands.iter().map(|command| {
-            let description = state.command_description(command, None);
-            let description = match command.overrides_summary() {
-                Some(summary) => format!("{description} · {summary}"),
-                None => description.into_owned(),
-            };
-            Line::from(vec![
-                Span::styled(
-                    format!(" /{:<9} ", command.name),
-                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(description, Style::new().fg(theme.muted)),
-            ])
-        });
+        // Keep the mode, chat and attachment pairs together at the start of
+        // the help list. Keymap hints can grow, and commands such as /paste-image
+        // must not push /detach off the first page while /attach stays visible.
+        // Searching and the actual command palette retain their original order.
+        use super::completions::{BuiltinCommand as Builtin, SlashCommandKind};
+        let quick = |command: &super::completions::SlashCommand| {
+            filter.is_none()
+                && matches!(
+                    command.kind,
+                    SlashCommandKind::Builtin(
+                        Builtin::Plan
+                            | Builtin::Build
+                            | Builtin::Sessions
+                            | Builtin::Agent
+                            | Builtin::Attach
+                            | Builtin::Detach
+                    )
+                )
+        };
+        let commands = state
+            .commands
+            .iter()
+            .filter(|command| quick(command))
+            .chain(state.commands.iter().filter(|command| !quick(command)))
+            .map(|command| {
+                let description = state.command_description(command, None);
+                let description = match command.overrides_summary() {
+                    Some(summary) => format!("{description} · {summary}"),
+                    None => description.into_owned(),
+                };
+                Line::from(vec![
+                    Span::styled(
+                        format!(" /{:<9} ", command.name),
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(description, Style::new().fg(theme.muted)),
+                ])
+            });
         append_help_rows(&mut content, inner_width, commands.filter(include));
         append_help_rows(
             &mut content,

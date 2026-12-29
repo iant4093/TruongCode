@@ -122,9 +122,31 @@ export function heldFiles(s: Display) {
   return files;
 }
 
+export function originalHeldTray(row: UnsentMessage) {
+  return row.heldForReview && heldTrays.has(row.pendingAttachments) &&
+    (row.pendingAttachments.length > 0 || row.quotes.some(hasAddedExcerpt));
+}
+
+/** Always take the ordered files and bytes from the original tray. Only
+ * positions of the same intact named links can change in a held edit. */
+export function editedHeldFiles(row: UnsentMessage, draft: string, marks: SavedMarks) {
+  if (!originalHeldTray(row)) return;
+  if (!row.pendingAttachments.some(file => file.mentions?.length)) return row.pendingAttachments;
+  const shifted = restoreMarks(row.pendingAttachments, draft, marks);
+  if (shifted.some((file, index) => {
+    const before = row.pendingAttachments[index].mentions ?? [];
+    return before.length !== (file.mentions?.length ?? 0) ||
+      before.some((mark, i) => file.mentions?.[i].label !== mark.label);
+  })) return;
+  const files = checkedTray(shifted, draft);
+  if (!files) return;
+  Object.freeze(files);
+  heldTrays.add(files);
+  return files;
+}
+
 export function appendedFiles(row: UnsentMessage, draft: string) {
-  if (!row.heldForReview || !heldTrays.has(row.pendingAttachments) ||
-      (!row.pendingAttachments.length && !row.quotes.some(hasAddedExcerpt))) return;
+  if (!originalHeldTray(row)) return;
   const files = appendAttachmentMarks(row.pendingAttachments, row.draft, draft);
   return files && checkedTray(files, draft);
 }

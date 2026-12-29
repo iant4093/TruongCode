@@ -906,6 +906,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
         Some(CliCommand::Mcp(McpArgs {
             command: McpCommand::Logout(McpLogoutArgs {
                 server: "protected".to_owned(),
+                require_revocation: false,
             })
         }))
     );
@@ -5742,4 +5743,43 @@ async fn runtime_primary_and_standalone_command_stores_stop_after_move() {
     let stale = runtime.runner_for(&moved.session);
     assert!(stale.config().store.load_messages(primary.id).is_err());
     runtime.shutdown().await;
+}
+
+#[test]
+fn revocation_requirement_never_routes_a_provider_or_picker_to_an_mcp_server() {
+    for args in [
+        vec!["--require-revocation"],
+        vec!["openai", "--require-revocation"],
+        vec!["--profile", "work", "--require-revocation"],
+        vec!["openai", "work", "--require-revocation"],
+        vec!["openai", "--mcp", "openai"],
+        vec!["--mcp", "openai", "--profile", "work"],
+        vec!["openai", "work", "--mcp", "openai"],
+        vec!["--mcp", "one", "--mcp", "two"],
+        vec!["--mcp"],
+    ] {
+        let result = Cli::try_parse_from(
+            ["opencode-rs", "auth", "logout"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        );
+        assert!(result.is_err(), "{args:?}");
+    }
+    let strict = Cli::try_parse_from([
+        "opencode-rs",
+        "mcp",
+        "logout",
+        "protected",
+        "--require-revocation",
+    ])
+    .unwrap();
+    assert_eq!(
+        strict.command,
+        Some(CliCommand::Mcp(McpArgs {
+            command: McpCommand::Logout(McpLogoutArgs {
+                server: "protected".to_owned(),
+                require_revocation: true
+            })
+        }))
+    );
 }

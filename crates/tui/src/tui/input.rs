@@ -147,7 +147,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X D / U", "Close / reopen tab · /tabs closed to search"),
     ("Ctrl+X { / }", "Tab history · /tabs back or /tabs forward"),
     ("Ctrl+W / Alt+Backspace", "Delete previous word"),
-    ("Ctrl+L / Ctrl+R", "Sessions · Ctrl+F pin · Alt+1…9 open a pinned chat"),
+    ("Ctrl+L / Ctrl+R", "Sessions · Alt+1…9 open a pinned chat"),
+    ("Ctrl+F in Sessions", "Pin or unpin the selected chat"),
     ("Ctrl+U", "Undo the latest snapshot for this session"),
     ("Ctrl+O", "Toggle the selected (or latest) tool card"),
     ("Ctrl+X O", "Inspect visible tool output · / find"),
@@ -180,7 +181,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F5 or /skills", "Search and insert a skill at the cursor"),
     ("Mouse wheel", "Scroll · drag, Ctrl+Y to copy · click prompt"),
     ("F2 / Shift+F2", "Next / previous recent model"),
-    ("Ctrl+X M or /model", "Find a model · Ctrl+F favorite · Ctrl+A connect"),
+    ("Ctrl+X M or /model", "Find a model · Ctrl+A connect"),
+    ("Ctrl+F in Models", "Add or remove a favorite"),
     ("Ctrl+X I or /media", "Gallery · click a preview or use ← / →"),
     ("Ctrl+X Y or /paste-image", "Image only · /detach · Ctrl+V text or image"),
     ("Ctrl+X -", "Review one pasted or recalled project image or PDF path"),
@@ -3287,6 +3289,8 @@ impl AppState {
             }
         }
         let confirming = self.delete_confirmation_key(key);
+        let plain_press = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+        let pin = self.keymap.session_pin_shortcut(key);
         // During the return from an all-project search, the UUID and the
         // selected local row must have been shown together before acting.
         if let Some(view) = &self.local_scope {
@@ -3296,11 +3300,8 @@ impl AppState {
                     action: SessionAction::Browse,
                     ..
                 }
-            ) && (matches!(key.code, KeyCode::F(2) | KeyCode::F(3) | KeyCode::Delete)
-                || (key.modifiers == KeyModifiers::CONTROL
-                    && matches!(key.code, KeyCode::Char('f' | 'F'))))
-                && (key.kind != KeyEventKind::Press
-                    || !self.can_change_session_scope()
+            ) && (pin || matches!(key.code, KeyCode::F(2) | KeyCode::F(3) | KeyCode::Delete))
+                && (!self.can_change_session_scope()
                     || self
                         .selected_session_record()
                         .is_none_or(|row| Some(row.id) != view.painted))
@@ -3318,6 +3319,9 @@ impl AppState {
             return Vec::new();
         };
         pins.disarm();
+        if pin && action.is_browse() {
+            return self.request_session_pin();
+        }
         if matches!(key.code, KeyCode::Char('g' | 'G'))
             && key.modifiers == KeyModifiers::CONTROL
             && action.is_browse()
@@ -3345,18 +3349,11 @@ impl AppState {
             return Vec::new();
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.kind != KeyEventKind::Press || key.modifiers != KeyModifiers::CONTROL {
+                return Vec::new();
+            }
             return match key.code {
-                KeyCode::Char('f' | 'F')
-                    if key.kind == KeyEventKind::Press
-                        && key.modifiers == KeyModifiers::CONTROL
-                        && matches!(action, SessionAction::Browse) =>
-                {
-                    self.request_session_pin()
-                }
-                KeyCode::Char('u' | 'U')
-                    if key.kind == KeyEventKind::Press
-                        && key.modifiers == KeyModifiers::CONTROL =>
-                {
+                KeyCode::Char('u' | 'U') => {
                     self.clear_session_filter();
                     Vec::new()
                 }
@@ -3365,7 +3362,7 @@ impl AppState {
                 _ => Vec::new(),
             };
         }
-        if key.code == KeyCode::F(5) {
+        if key.code == KeyCode::F(5) && plain_press {
             return vec![Effect::RefreshSessions];
         }
         match action {
@@ -3373,15 +3370,13 @@ impl AppState {
                 KeyCode::Esc => self.close_overlay(),
                 KeyCode::Up => self.move_overlay_selection(-1),
                 KeyCode::Down => self.move_overlay_selection(1),
-                KeyCode::Enter | KeyCode::Tab
-                    if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
-                {
+                KeyCode::Enter | KeyCode::Tab if plain_press => {
                     return self.accept_overlay_selection()
                 }
-                KeyCode::F(2) => {
+                KeyCode::F(2) if plain_press => {
                     self.begin_session_rename();
                 }
-                KeyCode::F(3) => {
+                KeyCode::F(3) if plain_press => {
                     let Some(row) = self.selected_session_record() else {
                         return Vec::new();
                     };
@@ -3396,7 +3391,7 @@ impl AppState {
                         archived: !self.session_is_archived(row.id),
                     }];
                 }
-                KeyCode::Delete if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                KeyCode::Delete if plain_press => {
                     if self.begin_session_delete() {
                         return vec![Effect::PrepareSessionDelete];
                     }
@@ -3415,7 +3410,7 @@ impl AppState {
                         self.cancel_session_action();
                         return Vec::new();
                     }
-                    KeyCode::Enter => return self.confirm_session_rename(),
+                    KeyCode::Enter if plain_press => return self.confirm_session_rename(),
                     KeyCode::Left => editor.move_left(),
                     KeyCode::Right => editor.move_right(),
                     KeyCode::Home => editor.home(),

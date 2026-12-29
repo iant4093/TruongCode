@@ -7,7 +7,9 @@ import {
 } from '../lib/parkedAttachments';
 import { saveDrafts, DRAFTS_STORAGE_KEY, draftStorageKey } from '../lib/drafts';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
-import { saveMarks } from '../lib/attachmentMentions';
+import { moveHeldMarks, saveMarks } from '../lib/attachmentMentions';
+import { HeldEdits } from '../lib/heldEdit';
+import { removeHeldForUndo } from '../lib/heldUndo';
 import { recoveryFull, MAX_UNSENT_MEDIA_BYTES, type UnsentMessage } from '../lib/sendRecovery';
 import type { PendingAttachment, PendingImage } from '../lib/attachments';
 
@@ -212,4 +214,118 @@ it('appends only the exact held tray and checks its marks before moving any file
   expect(appendedFiles({ ...row, draft: 'Other' }, prefix + 'Other')).toBeUndefined();
   expect(appendedFiles({ ...row, heldForReview: undefined }, merged)).toBeUndefined();
   expect(put).not.toHaveBeenCalled();
+});
+
+const caret = { start: 0, end: 0, direction: 'none', top: 0 } as const;
+
+it('moves only existing linked spans through successive held edits, preserving order, bytes and append eligibility', () => {
+  const put = vi.spyOn(Storage.prototype, 'setItem');
+  const files = heldFiles(display(a, { pendingAttachments: [context, image()] }))!;
+  const row = Object.freeze({ ...held, pendingAttachments: files });
+  const edits = new HeldEdits();
+  expect(edits.open(row)).toBe(true);
+  expect(edits.open(row)).toBe(false);
+  const edit = edits.current(row)!;
+  expect(edits.current({ ...row })).toBeUndefined();
+  const first = '🐱 Query ' + note;
+  expect(edits.remember(row, edit, first, caret)).toBe(true);
+  const revised = first + ' in 🗼';
+  const selection = { start: 1, end: 6, direction: 'backward' as const, top: 5 };
+  expect(edits.remember(row, edit, revised, selection)).toBe(true);
+  expect(edit).toMatchObject({ revision: 2, ...selection });
+  expect(edits.replacement(row, edit, 1)).toBeUndefined();
+  expect(edits.close(row, edit, 1)).toBe(false);
+  const next = edits.replacement(row, edit, 2)!;
+  expect(next.draft).toBe(revised);
+  expect(next.quotes).toBe(row.quotes);
+  expect(next.pendingAttachments).toEqual([
+    context, { ...image(), mentions: [{ label: '猫.png', start: revised.indexOf('@猫.png') }] },
+  ]);
+  expect(Object.isFrozen(next.pendingAttachments)).toBe(true);
+  expect(Object.isFrozen(next.pendingAttachments[1].mentions)).toBe(true);
+  expect(appendedFiles(next, 'also\n\n' + revised)?.[1].mentions?.[0].start).toBe(6 + revised.indexOf('@猫.png'));
+  expect(row.draft).toBe(note);
+  expect(row.pendingAttachments[1]).toEqual(image());
+  expect(edits.close(row, edit, 2)).toBe(true);
+  expect(edits.remember(row, edit, 'Late', caret)).toBe(false);
+  expect(edits.replacement(row, edit, 2)).toBeUndefined();
+  expect(put).not.toHaveBeenCalled();
+});
+
+it('declines ambiguous or damaged links, preserving an invalid edit until corrected or cancelled', () => {
+  const original = heldFiles(display(a, { pendingAttachments: [image()] }))!;
+  const row = Object.freeze({ ...held, pendingAttachments: original });
+  const edits = new HeldEdits();
+  expect(edits.open(row)).toBe(true);
+  const edit = edits.current(row)!;
+  for (const text of ['Look @猫.png @猫.png', 'Look @猫.png-2', 'Look', 'Look @another.png', '']) {
+    expect(edits.remember(row, edit, text, caret)).toBe(true);
+    expect(edits.current(row)?.value).toBe(text);
+    expect(edits.replacement(row, edit, edit.revision)).toBeUndefined();
+  }
+  expect(edits.remember(row, edit, note, caret)).toBe(true);
+  expect(edits.replacement(row, edit, edit.revision)?.pendingAttachments).toEqual(original);
+  expect(moveHeldMarks([image(), { ...image(), id: 'other' }], note, note)).toBeUndefined();
+  expect(edits.open({ ...row, pendingAttachments: [...original] })).toBe(false);
+  expect(edits.open({ ...row, heldForReview: undefined })).toBe(false);
+});
+
+it('keeps a files-only edit local, bounded and separate from commands and protected text', () => {
+  const files = heldFiles(display(a, { draft: '', pendingAttachments: [context] }))!;
+  const row = Object.freeze({ ...held, draft: '', pendingAttachments: files });
+  const edits = new HeldEdits();
+  expect(edits.open(row)).toBe(true);
+  const edit = edits.current(row)!;
+  for (const text of ['/new', ' !shell', '\u200d/command', 'secret=sample', '[attachment 1]']) {
+    expect(edits.remember(row, edit, text, caret)).toBe(true);
+    expect(edits.replacement(row, edit, edit.revision)).toBeUndefined();
+  }
+  const ordinary = 'Read the literal @résumé.txt';
+  expect(edits.remember(row, edit, ordinary, caret)).toBe(true);
+  expect(edits.remember(row, edit, 'x'.repeat(50_001), caret)).toBe(false);
+  expect(edit.value).toBe(ordinary);
+  const next = edits.replacement(row, edit, edit.revision)!;
+  expect(next.pendingAttachments).toBe(files);
+  expect(next.pendingAttachments[0].mentions).toBeUndefined();
+  expect(edits.remember(row, edit, '', caret)).toBe(true);
+  expect(edits.replacement(row, edit, edit.revision)?.draft).toBe('');
+});
+
+it('undoes a single discarded hold once at the same index with exact in-memory attachments and marks', () => {
+  const put = vi.spyOn(Storage.prototype, 'setItem');
+  const files = heldFiles(display(a, { pendingAttachments: [context, image()] }))!;
+  const row = Object.freeze({ ...held, pendingAttachments: files });
+  const rows = [{ ...row, sequence: 9 }, row, { ...row, sequence: 7 }];
+  const removal = removeHeldForUndo(rows, row, 100)!;
+  expect(removal.next).toEqual([rows[0], rows[2]]);
+  expect(Object.isFrozen(removal.next)).toBe(true);
+  const restored = removal.restore(removal.next, 8_099)!;
+  expect(restored).not.toBe(rows);
+  for (const [i, item] of rows.entries()) expect(restored[i]).toBe(item);
+  expect(restored[1].pendingAttachments).toBe(files);
+  expect(removal.restore(removal.next, 8_099)).toBeUndefined();
+  expect(put).not.toHaveBeenCalled();
+});
+
+it('refuses expired, replaced, duplicated, oversized or reconstructed held undo records', () => {
+  const files = heldFiles(display(a, { pendingAttachments: [image()] }))!;
+  const row = Object.freeze({ ...held, pendingAttachments: files });
+  for (const time of [99, 8_100, NaN]) {
+    const removal = removeHeldForUndo([row], row, 100)!;
+    expect(removal.restore(removal.next, time)).toBeUndefined();
+    expect(removal.restore(removal.next, 101)).toBeUndefined();
+  }
+  const stale = removeHeldForUndo([row], row, 100)!;
+  expect(stale.restore([...stale.next], 101)).toBeUndefined();
+  expect(stale.restore(stale.next, 101)).toBeUndefined();
+  expect(removeHeldForUndo([row], held)).toBeUndefined();
+  expect(removeHeldForUndo([row, { ...row }], row)).toBeUndefined();
+  for (const invalid of [
+    { ...row, heldForReview: undefined }, { ...row, pendingAttachments: [...files] },
+  ]) {
+    Object.freeze(invalid);
+    expect(removeHeldForUndo([invalid], invalid)).toBeUndefined();
+  }
+  const pendingAttachments = [{ ...image(), size: MAX_UNSENT_MEDIA_BYTES }];
+  expect(removeHeldForUndo([row, { ...row, sequence: 9, pendingAttachments }], row)).toBeUndefined();
 });

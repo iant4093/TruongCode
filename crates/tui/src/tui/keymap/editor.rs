@@ -63,7 +63,7 @@ pub(in crate::tui) enum Page<'a> {
         prefix: String,
         chord: bool,
         busy: bool,
-        permission_keys: Option<String>,
+        modal_keys: Option<(String, &'static str)>,
         find_hint: Option<&'static str>,
     },
     Review {
@@ -155,11 +155,11 @@ impl Editor {
                 operation: operation.title(),
                 chord: *chord,
                 busy: action.enter_steer(),
-                permission_keys: (action == Action::PermissionFullscreen).then(|| {
-                    Stroke::permission_keys()
-                        .map(|key| key.label(""))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                modal_keys: Stroke::modal_keys(action).map(|(note, keys)| {
+                    (
+                        keys.map(|key| key.label("")).collect::<Vec<_>>().join(", "),
+                        note,
+                    )
                 }),
                 find_hint: match action {
                     Action::FindNext => {
@@ -171,7 +171,11 @@ impl Editor {
                 prefix: if action == Action::Leader
                     || matches!(
                         action.scope(),
-                        super::Scope::Queue | super::Scope::Autocomplete | super::Scope::Permission
+                        super::Scope::Queue
+                            | super::Scope::Autocomplete
+                            | super::Scope::Permission
+                            | super::Scope::Sessions
+                            | super::Scope::Models
                     ) {
                     String::new()
                 } else {
@@ -216,6 +220,13 @@ impl Editor {
                     } else {
                         "With an empty draft, Enter pauses and reviews the queue."
                     }.to_owned());
+                } else if action == Action::ModelFavorite {
+                    lines.push("Only in the model picker. Your current model stays selected. F5 refreshes favorites.".to_owned());
+                } else if action == Action::SessionPin {
+                    lines.push(
+                        "Only in Sessions. F2 renames, F3 archives or restores, and F5 refreshes."
+                            .to_owned(),
+                    );
                 } else if action == Action::PermissionFullscreen {
                     lines.push("Only in permission prompts. Changing the view leaves the request unanswered.".to_owned());
                 } else if action.scope() == super::Scope::Pip {

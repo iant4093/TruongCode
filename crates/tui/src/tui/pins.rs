@@ -29,6 +29,7 @@ pub(in crate::tui) struct ChatPins {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct Intent {
     ticket: Uuid,
+    pub lookup_ticket: Option<Uuid>,
     pub owner: Uuid,
     pub owner_created: i64,
     pub target: Uuid,
@@ -282,6 +283,7 @@ impl AppState {
         let ticket = Uuid::new_v4();
         pins.pending = Some(Intent {
             ticket,
+            lookup_ticket: self.local_scope.as_ref().map(|view| view.ticket),
             owner,
             owner_created,
             target: row.id,

@@ -2248,6 +2248,26 @@ pub async fn revoke_stored_tokens(
     auth: &StoredServerAuth,
     timeout: Duration,
 ) -> RevocationOutcome {
+    revoke_once(server, auth, timeout, false).await
+}
+
+/// As for [revoke_stored_tokens], but only acknowledge HTTP 200, per
+/// RFC 7009 section 2.2. In particular, HTTP 202 does not establish that
+/// the server finished processing the request.
+pub async fn revoke_stored_tokens_confirmed(
+    server: &str,
+    auth: &StoredServerAuth,
+    timeout: Duration,
+) -> RevocationOutcome {
+    revoke_once(server, auth, timeout, true).await
+}
+
+async fn revoke_once(
+    server: &str,
+    auth: &StoredServerAuth,
+    timeout: Duration,
+    require_ok: bool,
+) -> RevocationOutcome {
     let Some(endpoint) = auth
         .discovery
         .as_ref()
@@ -2346,9 +2366,9 @@ pub async fn revoke_stored_tokens(
         },
         Ok(Ok(response)) => {
             let status = response.status();
-            // Drain the body so the connection can be reused; never log or return it.
-            let _ = response.bytes().await;
-            if status.is_success() {
+            // This single-use client needs only the status (RFC 7009 §2.2).
+            // Reading the unused body could outlive the request timeout.
+            if status == StatusCode::OK || (!require_ok && status.is_success()) {
                 RevocationOutcome {
                     attempted: true,
                     revoked: true,

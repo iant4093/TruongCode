@@ -495,6 +495,197 @@ fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
 }
 
 #[test]
+fn model_favorite_profile_aliases_and_reset_keep_other_dialogs_independent() {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers as Mods};
+    let find = KeyEvent::new(KeyCode::Char('f'), Mods::CONTROL);
+    let f6 = KeyEvent::from(KeyCode::F(6));
+    let map: Keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "model_favorite_toggle":[{"name":"f6"},"f10"],
+        "session.pin.toggle":"f6","permission.prompt.fullscreen":"f6",
+        "settings.open":"f6","session.find.next":"f6"
+    }}"#,
+    )
+    .unwrap();
+    let action = Action::ModelFavorite;
+    assert_eq!(Action::from_id("model_favorite_toggle"), Some(action));
+    assert_eq!(map.label_for(action, ""), "F6 / F10");
+    assert_eq!(map.model_favorite_hint().as_deref(), Some("F6"));
+    assert!(
+        map.model_favorite_shortcut(f6)
+            && map.model_favorite_shortcut(KeyEvent::from(KeyCode::F(10)))
+    );
+    assert!(!map.model_favorite_shortcut(find));
+    assert!(!map.retain_help("Ctrl+F in Models"));
+    assert!(map.session_pin_shortcut(f6) && map.permission_shortcut(f6));
+    assert_eq!(
+        map.bound(Stroke::pressed(f6, false)),
+        Some(Action::Settings)
+    );
+    assert_eq!(map.find_step(f6), Some(1));
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        assert!(!map.model_favorite_shortcut(KeyEvent::new_with_kind(f6.code, Mods::NONE, kind)));
+    }
+    let off = map.revised(action, Some(&[])).unwrap();
+    assert!(off.model_favorite_hint().is_none());
+    assert!(!off.model_favorite_shortcut(f6) && !off.model_favorite_shortcut(find));
+    assert!(off.session_pin_shortcut(f6) && off.permission_shortcut(f6));
+    let bytes = off.1.as_ref().unwrap().encoded(None).unwrap();
+    assert_eq!(serde_json::from_slice::<Keymap>(&bytes).unwrap(), off);
+    let reset = off.revised(action, None).unwrap();
+    assert!(reset.model_favorite_shortcut(find) && !reset.model_favorite_shortcut(f6));
+    assert!(reset.retain_help("Ctrl+F in Models") && reset.default_find());
+    for key in [
+        "ctrl+f",
+        "f2",
+        "f3",
+        "f4",
+        "f6",
+        "f7",
+        "f10",
+        "ctrl+f,f4",
+        "none",
+    ] {
+        let raw = format!(r#"{{"model.dialog.favorite":"{key}"}}"#);
+        let custom: Keymap = serde_json::from_str(&raw).unwrap();
+        assert!(
+            custom.default_find()
+                && custom.permission_shortcut(find)
+                && custom.session_pin_shortcut(find)
+        );
+    }
+    for key in [
+        "f1",
+        "f5",
+        "f8",
+        "f9",
+        "f11",
+        "f12",
+        "f6,f6",
+        "ctrl+f2",
+        "shift+f2",
+        "alt+f4",
+        "ctrl+shift+f",
+        "ctrl+a",
+        "ctrl+c",
+        "ctrl+u",
+        "right",
+        "left",
+        "enter",
+        "return",
+        "tab",
+        "esc",
+        "delete",
+        "backspace",
+        "<leader>m",
+        ".",
+        "f",
+    ] {
+        let raw = format!(r#"{{"model.dialog.favorite":"{key}"}}"#);
+        assert!(serde_json::from_str::<Keymap>(&raw).is_err(), "{key}");
+    }
+    for raw in [
+        r#"{"model.dialog.favorite":"f6","model_favorite_toggle":"f7"}"#,
+        r#"{"keybinds":{"model.dialog.favorite":{"key":"f6","event":"release"}}}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(raw).is_err(), "{raw}");
+    }
+}
+
+#[test]
+fn session_pin_profile_aliases_roundtrip_without_stealing_keys_from_other_scopes() {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers as Mods};
+    let ctrl_f = KeyEvent::new(KeyCode::Char('f'), Mods::CONTROL);
+    let f6 = KeyEvent::from(KeyCode::F(6));
+    let action = Action::SessionPin;
+    let map: Keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "session_pin_toggle":[{"name":"f6"},"f10"],"permission.prompt.fullscreen":"f6",
+        "session.find.next":"f6","settings.open":"f6"
+    }}"#,
+    )
+    .unwrap();
+    assert_eq!(Action::from_id("session_pin_toggle"), Some(action));
+    assert_eq!(map.label_for(action, ""), "F6 / F10");
+    assert_eq!(map.session_pin_hint().as_deref(), Some("F6"));
+    assert!(
+        map.session_pin_shortcut(f6) && map.session_pin_shortcut(KeyEvent::from(KeyCode::F(10)))
+    );
+    assert!(!map.session_pin_shortcut(ctrl_f));
+    assert!(map.default_find() && map.permission_shortcut(f6));
+    assert_eq!(map.find_step(f6), Some(1));
+    assert_eq!(
+        map.bound(Stroke::pressed(f6, false)),
+        Some(Action::Settings)
+    );
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        assert!(!map.session_pin_shortcut(KeyEvent::new_with_kind(f6.code, Mods::NONE, kind)));
+    }
+    assert!(!map.retain_help("Ctrl+F in Sessions"));
+    let off = map.revised(action, Some(&[])).unwrap();
+    assert!(off.session_pin_hint().is_none());
+    assert!(!off.session_pin_shortcut(f6) && !off.session_pin_shortcut(ctrl_f));
+    assert!(off.permission_shortcut(f6));
+    let bytes = off.1.as_ref().unwrap().encoded(None).unwrap();
+    assert_eq!(serde_json::from_slice::<Keymap>(&bytes).unwrap(), off);
+    let reset = off.revised(action, None).unwrap();
+    assert!(reset.session_pin_shortcut(ctrl_f) && !reset.session_pin_shortcut(f6));
+    assert_eq!(reset.session_pin_hint().as_deref(), Some("Ctrl+F"));
+    assert!(reset.retain_help("Ctrl+F in Sessions"));
+    for key in ["ctrl+f", "f4", "f6", "f7", "f10", "ctrl+f,f7", "none"] {
+        let profile = format!(r#"{{"session.pin.toggle":"{key}"}}"#);
+        let custom: Keymap = serde_json::from_str(&profile).unwrap();
+        assert!(custom.default_find() && custom.permission_shortcut(ctrl_f));
+        assert!(
+            custom.retain_help("Ctrl+F / Super+F")
+                && custom.retain_help("Ctrl+F in a permission prompt")
+        );
+    }
+    for key in [
+        "f1",
+        "f2",
+        "f3",
+        "f5",
+        "f8",
+        "f9",
+        "f11",
+        "f12",
+        "f6,f6",
+        "alt+f4",
+        "shift+f7",
+        "ctrl+f6",
+        "ctrl+shift+f",
+        "ctrl+a",
+        "ctrl+g",
+        "ctrl+r",
+        "ctrl+u",
+        "ctrl+c",
+        "ctrl+n",
+        "alt+1",
+        "<leader>p",
+        "p",
+        "delete",
+        "enter",
+        "tab",
+        "esc",
+        "down",
+        "backspace",
+    ] {
+        let profile = format!(r#"{{"session.pin.toggle":"{key}"}}"#);
+        assert!(serde_json::from_str::<Keymap>(&profile).is_err(), "{key}");
+    }
+    for profile in [
+        r#"{"session.pin.toggle":"f6","session_pin_toggle":"f7"}"#,
+        r#"{"keybinds":{"session.pin.toggle":{"key":"f7","event":"release"}}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(profile).is_err(),
+            "{profile}"
+        );
+    }
+}
+
+#[test]
 fn permission_fullscreen_profile_is_local_to_the_modal_and_round_trips_safely() {
     use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers as Mods};
     let ctrl_f = KeyEvent::new(KeyCode::Char('f'), Mods::CONTROL);

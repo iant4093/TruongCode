@@ -319,7 +319,7 @@ import {
   type DirectSteer, type PendingSteer, type SteerRecovery,
 } from './lib/steerRecovery';
 import { PendingSteers, type SteerMove } from './components/PendingSteers';
-import { UnsentMessages } from './components/UnsentMessages';
+import { HeldControl, UnsentMessages } from './components/UnsentMessages';
 import { ParkedAttachments } from './components/ParkedAttachments';
 import { SourceCommentList } from './components/SourceCommentList';
 import { SteerDelivery, type DeliveryAction, type QueueSteer } from './lib/queueSteer';
@@ -954,6 +954,8 @@ import {
   appendedDraftText, changedInputs, composerEmpty, hasUnsent, keepRejectedDraft, ownsRejectedDraft, rejectedDraft, recoveryFull, sameSubmission,
   type AttachmentRead, type RejectedDraft, type UnsentMessage,
 } from './lib/sendRecovery';
+import { HeldEdits, type HeldEditor } from './lib/heldEdit';
+import { removeHeldForUndo, type HeldUndo } from './lib/heldUndo';
 import {
   eligibleFileTray, fileQueueAccepted, fileQueueRequest, finishFileTurn, keepFileQueue,
   queueFiles, type QueuedFiles,
@@ -1241,6 +1243,7 @@ interface ToastAction {
   terminalLink?: { anchor: HTMLElement; current: () => boolean };
   queueReview?: true;
   queueUndo?: { key: string; index: number };
+  heldUndo?: true;
   windowUndo?: boolean;
   archive?: boolean;
   label: string;
@@ -3606,9 +3609,10 @@ export function App() {
     if (next.retainedSubmission && (promptOwnerChanged || changedInputs(previous, next))) {
       next = { ...next, retainedSubmission: undefined };
     }
-    if (next.rejected.length && (promptOwnerChanged || previous.rejected !== next.rejected ||
-        previous.pendingDelete !== next.pendingDelete || previous.board.sessions !== next.board.sessions ||
-        previous.sessionUi !== next.sessionUi || previous.board.activeSession !== next.board.activeSession)) {
+    const reviewOwnersChanged = promptOwnerChanged || previous.pendingDelete !== next.pendingDelete ||
+      previous.board.sessions !== next.board.sessions || previous.sessionUi !== next.sessionUi ||
+      previous.board.activeSession !== next.board.activeSession;
+    if (next.rejected.length && (reviewOwnersChanged || previous.rejected !== next.rejected)) {
       const remaining = next.rejected.filter(row => {
         if (row.heldForReview) return ownsHeldFollowUp(next, row);
         const id = row.activeSessionId;
@@ -3619,6 +3623,21 @@ export function App() {
         return !session || (row.workspacePath === next.board.workspacePath && row.sessionCreatedAt === session.created_at);
       });
       if (remaining.length !== next.rejected.length) next = { ...next, rejected: remaining };
+    }
+    // Keep a single brief Undo within the old recovery budget. A new
+    // list or a change of owner retires it synchronously, even before paint.
+    const discarded = heldUndo.current;
+    if (discarded && (promptOwnerChanged || next.composerOwner !== previous.composerOwner ||
+        next.rejected !== discarded.removal.next || next.queuedFiles || next.phase !== 'ready' ||
+        next.view !== 'workbench' || next.pendingSessionId !== null || next.workspaceBusy || next.navigating ||
+        next.shellMode || next.workspaceOpen || next.openingChat || next.forkRequest || next.setupReconfigure ||
+        (reviewOwnersChanged && (!ownsRejectedDraft(next, discarded.removal.row) ||
+          !ownsHeldFollowUp(next, discarded.removal.row))) ||
+        !next.toasts.some(toast => toast.id === discarded.notice))) {
+      heldUndo.current = null;
+      window.clearTimeout(toastTimersRef.current.get(discarded.notice));
+      toastTimersRef.current.delete(discarded.notice);
+      next = { ...next, toasts: next.toasts.filter(toast => toast.id !== discarded.notice) };
     }
     const fileQueue = next.queuedFiles;
     if (fileQueue && (!keepFileQueue(next, fileQueue) || (fileQueue.phase !== 'sending' &&
@@ -4014,7 +4033,9 @@ export function App() {
       client.mounted = false;
     };
   }, []);
-  const queueFocus = useRef<{ controller: number; tab: string | null; index: number; notice?: number } | null>(null);
+  const queueFocus = useRef<{
+    controller: number; tab: string | null; index: number; notice?: number; held?: true;
+  } | null>(null);
   const commitQueues = useCallback((next: QueueStore, persist = true, quiet = false) => {
     if (next === queuesRef.current) return true;
     const previous = queuesRef.current;
@@ -4578,6 +4599,10 @@ export function App() {
   /** T63: synchronous guard so a double-click/double-Enter cannot start two sends. */
   const sendInFlightRef = useRef(false);
   const rejectionSequence = useRef(0);
+  const [heldEdits] = useState(() => new HeldEdits());
+  const heldUndo = useRef<{ notice: number; removal: HeldUndo } | null>(null);
+  const heldRevision = useRef(0);
+  const [heldVersion, setHeldVersion] = useState(0);
   const lastPermissionIdRef = useRef<string | null>(null);
   const toastStackRef = useRef<HTMLDivElement>(null);
   const toastSeqRef = useRef(0);
@@ -4699,6 +4724,10 @@ export function App() {
     const undo = cur.toasts.find(toast => toast.id === id)?.action?.queueUndo;
     if (undo && document.activeElement?.closest('.toast')?.querySelector('[data-queue-undo="' + id + '"]')) {
       queueFocus.current = { controller: cur.composerOwner, tab: cur.preferences.activeTabId, index: undo.index };
+    }
+    if (heldUndo.current?.notice === id && document.activeElement?.closest('.toast')?.querySelector('[data-held-undo]') &&
+        windowVisible() && document.hasFocus()) {
+      queueFocus.current = { controller: cur.composerOwner, tab: cur.preferences.activeTabId, index: 0, held: true };
     }
     const timer = toastTimersRef.current.get(id);
     if (timer !== undefined) {
@@ -10633,16 +10662,98 @@ export function App() {
     });
   }
 
+  function heldEditorAvailable(s: AppState) {
+    const id = s.board.activeSessionId;
+    return !!id && snapshotAllowed(s) && primaryComposerAvailable(s) && !queueControlsLocked(s) &&
+      !s.queuedFiles && !s.retainedSubmission && !s.fast && !s.mcpBinding && !s.sendingTurnId &&
+      s.historyCursor === null && !s.secretReview && !s.setupFromComposer && !s.shellMode &&
+      !currentParkedFiles(s) && runningSessionIdsOf(s.board).includes(id) === s.board.busy;
+  }
+
+  // A held edit changes only an existing manual record. Even the saved
+  // composer comparison below is read-only. No restore, expansion or send.
+  const actOnHeldEdit: HeldEditor['act'] = async (row, origin, action, edit, revision) => {
+    const id = row.activeSessionId;
+    if (!id || !row.heldForReview) return false;
+    const ticket = focusReturnTicket.current;
+    const current = () => {
+      const now = ref.current;
+      return ticket === focusReturnTicket.current && heldRevision.current === heldVersion &&
+        origin.isConnected && origin.closest('details')?.open && !origin.closest('[hidden],[inert],[aria-hidden="true"]') &&
+        now.rejected === state.rejected && now.rejected.includes(row) && heldEdits.current(row) === edit &&
+        now.board.busy === state.board.busy && now.board.streamingTurnId === state.board.streamingTurnId &&
+        now.board.steering === state.board.steering && now.board.agent === state.board.agent &&
+        now.board.mode === state.board.mode && now.board.modelId === state.board.modelId &&
+        heldEditorAvailable(now) && ownsHeldFollowUp(now, row) && ownsRejectedDraft(now, row) &&
+        currentHoldEditor(now) && canUseWorkbenchOverlay() && !pendingStop.current &&
+        !queueSteersRef.current.has(id) && !hiddenDrainInFlightRef.current.has(id) &&
+        drainingRef.current !== queueStorageKey(id) && visibleForHold(id) &&
+        // A cancelled local edit cannot touch a changed composer draft.
+        (action === 'cancel' || (draftForSession(id) === now.draft && !!replaceSavedDraft(id, now.draft, now.draft)));
+    };
+    if (!current()) return false;
+    if (action !== 'cancel' && row.quotes.length) {
+      const source = ref.current.board;
+      if (!await verifyHeldQuotes(row.quotes, source) || !current() ||
+          !sameQuoteSources(row.quotes, source, ref.current.board)) return false;
+    }
+    if (action === 'open') {
+      if (edit || !heldEdits.open(row)) return false;
+    } else {
+      if (!edit || revision === undefined) return false;
+      const replacement = action === 'save' ? heldEdits.replacement(row, edit, revision) : undefined;
+      if ((action === 'save' && !replacement) || !heldEdits.close(row, edit, revision)) return false;
+      if (replacement) update(s => ({
+        ...s, rejected: s.rejected.map(item => item === row ? replacement : item),
+      }));
+    }
+    setHeldVersion(++heldRevision.current);
+    return true;
+  };
+
+  function heldUndoAvailable(s: AppState) {
+    return !s.queuedFiles && !s.shellMode && !s.mcpBinding && !s.setupFromComposer &&
+      !s.secretReview && snapshotAllowed(s) && primaryComposerAvailable(s) && !queueControlsLocked(s);
+  }
+
+  function undoHeldDiscard(notice: number) {
+    const cur = ref.current;
+    const undo = heldUndo.current;
+    if (!undo || undo.notice !== notice || !queueClient.current.mounted || !heldUndoAvailable(cur) ||
+        !visibleHoldEditor(cur) || !canUseWorkbenchOverlay() || sendInFlightRef.current ||
+        mcpPromptBusyRef.current || pendingStop.current) return;
+    const { row, restore } = undo.removal;
+    const rejected = row.activeSessionId && ownsRejectedDraft(cur, row) && ownsHeldFollowUp(cur, row) &&
+      visibleForHold(row.activeSessionId) && restore(cur.rejected);
+    dismissToast(notice);
+    if (rejected) update(s => ({ ...s, rejected }));
+    else pushToast('warning', 'The held follow-up can no longer be restored.');
+  }
+
+  function offerHeldUndo(removal: HeldUndo) {
+    const notice = pushToast('info', 'Discarded held follow-up.', {
+      duration: null,
+      action: {
+        heldUndo: true, label: 'Undo', ariaLabel: 'Undo discarding held follow-up',
+        onClick: () => undoHeldDiscard(notice),
+      },
+    });
+    heldUndo.current = { notice, removal };
+    toastTimersRef.current.set(notice, window.setTimeout(() => dismissToast(notice), QUEUE_UNDO_MS));
+  }
+
   function resolveRejectedDraft(failed: UnsentMessage, restore: boolean | 'append', origin?: HTMLButtonElement) {
     const cur = ref.current;
     if (cur.rejected !== state.rejected || !cur.rejected.includes(failed) || !ownsRejectedDraft(cur, failed) ||
         cur.composerOwner !== state.composerOwner || cur.composerRevision !== state.composerRevision ||
         cur.preferences.activeTabId !== state.preferences.activeTabId || cur.shellMode ||
         !primaryComposerAvailable(cur) || getContextMenuRequest() || sendInFlightRef.current) return false;
-    if (cur.queuedFiles?.held === failed) return false;
+    if (cur.queuedFiles?.held === failed || heldEdits.current(failed)) return false;
     if (failed.heldForReview && (!ownsHeldFollowUp(cur, failed) || !currentHoldEditor(cur))) return false;
     if (!restore) {
-      update(s => ({ ...s, rejected: s.rejected.filter(row => row !== failed) }));
+      const removal = failed.heldForReview && !cur.queuedFiles ? removeHeldForUndo(cur.rejected, failed) : undefined;
+      update(s => ({ ...s, rejected: removal?.next ?? s.rejected.filter(row => row !== failed) }));
+      if (removal && ref.current.rejected === removal.next) offerHeldUndo(removal);
       return true;
     }
     const append = restore === 'append';
@@ -10656,7 +10767,7 @@ export function App() {
     if (!id) return false;
     const apply = (now: AppState) => {
       if (!snapshotAllowed(now) || queueControlsLocked(now) || now.historyCursor !== null ||
-          currentParkedFiles(now) || runningSessionIdsOf(now.board).includes(id)) return false;
+          heldEdits.current(failed) || currentParkedFiles(now) || runningSessionIdsOf(now.board).includes(id)) return false;
       let content = failed;
       if (append) {
         if (pendingDraft.current || document.querySelector(
@@ -24208,7 +24319,15 @@ export function App() {
   ]);
   const sectionsBlocked = !!sectionActionBlocked(state) || !!state.tabSectionDialog;
   useEffect(() => {
+    const retireHeldAction = (event?: Event) => {
+      const undo = heldUndo.current;
+      if (undo && (!(event instanceof StorageEvent) || event.key === null ||
+          !heldAfterExternalEdit([undo.removal.row], event).length)) dismissToast(undo.notice);
+      if (ref.current.rejected.some(row => row.heldForReview)) setHeldVersion(++heldRevision.current);
+    };
     const receive = (event: StorageEvent) => {
+      if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY ||
+          event.key === DRAFTS_STORAGE_KEY || event.key === ACCESS_MODE_STORAGE_KEY) retireHeldAction(event);
       if (ref.current.parkedAttachments.length || ref.current.rejected.length) update(s => {
         const parkedAttachments = afterExternalEdit(s.parkedAttachments, event);
         const rejected = heldAfterExternalEdit(s.rejected, event);
@@ -24221,7 +24340,16 @@ export function App() {
       }
     };
     window.addEventListener('storage', receive);
-    return () => window.removeEventListener('storage', receive);
+    window.addEventListener('blur', retireHeldAction);
+    window.addEventListener('pagehide', retireHeldAction);
+    const unwatch = watchVisibility(retireHeldAction);
+    return () => {
+      window.removeEventListener('storage', receive);
+      window.removeEventListener('blur', retireHeldAction);
+      window.removeEventListener('pagehide', retireHeldAction);
+      unwatch();
+      heldUndo.current = null;
+    };
   }, [update]);
   // Physical Ctrl+G remains Stop during a turn. Cmd+G is distinct on macOS.
   const groupKey = (IS_MAC_PLATFORM || !board.busy) && !state.findOpen;
@@ -24840,6 +24968,11 @@ export function App() {
     const cur = ref.current;
     if (modalOpen || cur.composerOwner !== request.controller || cur.preferences.activeTabId !== request.tab ||
         !primaryComposerAvailable(cur) || getContextMenuRequest() || document.activeElement !== document.body) return;
+    if (request.held) {
+      const nearby = document.querySelector<HTMLElement>('.unsent-card select, .unsent-card summary');
+      (nearby ?? composeInput.target.current?.field)?.focus({ preventScroll: true });
+      return;
+    }
     if (request.notice !== undefined) {
       toastStackRef.current?.querySelector<HTMLButtonElement>('[data-queue-undo="' + request.notice + '"]')?.focus();
       return;
@@ -26772,7 +26905,8 @@ export function App() {
                   messages={recoveries}
                   queued={state.queuedFiles}
                   keepForReview={keepForReview}
-                  holdKey={state.composerRevision + '/' + state.selectionRevision}
+                  holdKey={state.composerRevision + '/' + state.selectionRevision + '/' + heldVersion}
+                  editor={{ edits: heldEdits, available: heldEditorAvailable(state), act: actOnHeldEdit }}
                   busy={board.busy}
                   heldBlocked={!!parked || queueControlsLocked(state) || state.historyCursor !== null}
                   locked={!primaryAvailable || !!state.sendingTurnId}
@@ -28462,7 +28596,18 @@ export function App() {
             >
               <Icon size={15} aria-hidden="true" />
               <span className="toast-text">{toast.text}</span>
-              {toast.action && (
+              {toast.action?.heldUndo ? (
+                <HeldControl className="toast-action" data-held-undo={toast.id}
+                  aria-label={toast.action.ariaLabel} disabled={!heldUndoAvailable(state)}
+                  onKeyDownCapture={event => {
+                    if (event.key !== 'Escape') return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (!event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
+                        !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) dismissToast(toast.id);
+                  }}
+                  onClick={toast.action.onClick}>{toast.action.label}</HeldControl>
+              ) : toast.action && (
                 <button
                   type="button"
                   className="toast-action"

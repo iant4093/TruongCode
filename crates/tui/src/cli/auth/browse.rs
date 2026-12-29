@@ -7,7 +7,7 @@ use crate::cli::{
     mcp_add, mcp_auth,
 };
 use opencode_core::ProviderSpec;
-use opencode_integrations::config::{load_config, McpServerConfig};
+use opencode_integrations::config::{load_config, McpLogin, McpServerConfig};
 use opencode_integrations::mcp::{OAuthTokenStore, StoredServerAuth};
 use std::collections::BTreeMap;
 
@@ -34,6 +34,7 @@ const POPULAR: &[&str] = &[
 pub(super) enum Route<'a> {
     Provider(&'a str),
     Server(&'a McpServerConfig),
+    Form(&'a str, &'a McpLogin),
 }
 
 pub(super) struct Entry<'a> {
@@ -96,6 +97,7 @@ pub(in crate::cli) async fn pick(
     auth: &AuthFile,
     preview: &Environment<'_>,
     explicit: bool,
+    no_browser: bool,
 ) -> Result<Pick, CliError> {
     let paths = mcp_add::global_paths()?;
     let settings = load_config(&paths).map_err(|_| {
@@ -120,7 +122,26 @@ pub(in crate::cli) async fn pick(
     if !explicit && eligible.is_empty() && !paired_go {
         return Ok(Pick::ProvidersOnly);
     }
-    if eligible.len().saturating_add(providers.len()) > MAX_CHOICES {
+    let forms = if eligible.is_empty() {
+        BTreeMap::new()
+    } else {
+        // Invalid forms should not hide an independent API key or MCP server.
+        let forms = McpLogin::choices(&paths).unwrap_or_default();
+        if forms
+            .values()
+            .next()
+            .is_some_and(|form| form.servers() != servers)
+        {
+            return Err(super::unavailable());
+        }
+        forms
+    };
+    if eligible
+        .len()
+        .saturating_add(providers.len())
+        .saturating_add(forms.len())
+        > MAX_CHOICES
+    {
         return Err(CliError::Message(
             "Too many integrations. Supply an exact provider or MCP server name.".into(),
         ));
@@ -141,6 +162,16 @@ pub(in crate::cli) async fn pick(
             hint: mcp_auth::sign_in_hint(server, previous.get(&server.name)),
         })
         .collect();
+    entries.extend(
+        forms
+            .iter()
+            .filter(|(name, _)| visible(name))
+            .map(|(name, group)| Entry {
+                route: Route::Form(name, group),
+                label: format!("MCP form: {name}"),
+                hint: "choose a connection",
+            }),
+    );
     let mut services = Vec::new();
     for (id, spec) in providers {
         let Some(spec) = spec else { continue };
@@ -180,10 +211,15 @@ pub(in crate::cli) async fn pick(
     entries.extend(services.into_iter().map(|(_, entry)| entry));
     match choose(&entries, "Connect an integration")? {
         Route::Provider(id) => Ok(Pick::Provider(id.to_owned())),
+        Route::Form(name, group) => {
+            super::mcp_login::from_picker(name, group, previous, no_browser)
+                .await
+                .map(Pick::Finished)
+        }
         Route::Server(server) => {
             let original = previous.remove(&server.name);
             drop(previous);
-            mcp_auth::from_picker(paths, store, server, original)
+            mcp_auth::from_picker(paths, store, server, original, no_browser)
                 .await
                 .map(Pick::Finished)
         }

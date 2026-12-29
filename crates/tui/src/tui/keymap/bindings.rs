@@ -247,26 +247,42 @@ impl Stroke {
         self.token()
     }
 
-    // Approval, refusal, review navigation, help and text entry never
-    // become layout keys. The recorder displays this same allowlist.
-    pub(super) fn permission_keys() -> impl Iterator<Item = Self> {
+    // The recorder shares these allowlists with validation. Keep ordinary
+    // text, approval decisions and each picker's built-in operations reserved.
+    pub(super) fn modal_keys(action: Action) -> Option<(&'static str, impl Iterator<Item = Self>)> {
+        let (note, functions): (_, &[u8]) = match action {
+            Action::PermissionFullscreen => (
+                "Only changes the permission prompt layout.",
+                &[2, 3, 4, 5, 6, 7, 10],
+            ),
+            Action::ModelFavorite => (
+                "Only adds or removes a favorite in the model picker.",
+                &[2, 3, 4, 6, 7, 10],
+            ),
+            Action::SessionPin => (
+                "Only pins or unpins the selected chat in Sessions.",
+                &[4, 6, 7, 10],
+            ),
+            _ => return None,
+        };
         let find = Self {
             code: KeyCode::Char('f'),
             mods: Mods::CONTROL,
             leader: false,
         };
-        std::iter::once(find).chain((2..=7).chain([10]).map(|n| Self {
+        let keys = std::iter::once(find).chain(functions.iter().map(|&n| Self {
             code: KeyCode::F(n),
             mods: Mods::NONE,
             leader: false,
-        }))
+        }));
+        Some((note, keys))
     }
 
     // Permit plain editing keys only within the editor. They must never
     // switch chats, move focus out of the prompt or become a prefix.
     pub(super) fn accepted_by(self, action: Action) -> bool {
-        if action == Action::PermissionFullscreen {
-            return Self::permission_keys().any(|key| key == self);
+        if let Some((_, mut keys)) = Self::modal_keys(action) {
+            return keys.any(|key| key == self);
         }
         if self.mods.contains(Mods::CONTROL | Mods::ALT) {
             return action.scope() == super::Scope::KeyBrowser

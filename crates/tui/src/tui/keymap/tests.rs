@@ -1406,6 +1406,129 @@ fn live_attachment_hints_rank_the_current_session_draft_and_paste_shortcuts() {
 }
 
 #[test]
+fn model_favorite_profile_recorder_and_cycle_hints_follow_only_reachable_keys() {
+    use super::editor::{Decision, Editor, Page};
+    use KeyCode::*;
+    let s = state(
+        r#"{"keybinds":{
+        "model.dialog.favorite":"f3","settings.open":"f6",
+        "leader":["f11","ctrl+x"],"model.cycle_favorite":"<leader>n","model.cycle_favorite_reverse":"none"
+    }}"#,
+    );
+    assert_eq!(s.favorite_cycle_keys(), [Some("F11 N".into()), None]);
+    let plain = state(r#"{"leader":"none"}"#);
+    let rows = plain.keymap.rows(plain.view, false);
+    for (key, action) in [
+        ("Ctrl+F2", Action::Favorite),
+        ("Ctrl+Shift+F2", Action::FavoriteReverse),
+    ] {
+        assert!(rows
+            .iter()
+            .any(|(label, name)| label == key && *name == action.label()));
+    }
+    let mut editor = Editor::new(&s.keymap, s.view, s.session_id);
+    for c in "model_favorite_toggle".chars() {
+        editor.input(KeyEvent::from(Char(c)), true);
+    }
+    let enter = KeyEvent::from(Enter);
+    editor.input(enter, true);
+    let Page::Record {
+        modal_keys: Some((keys, note)),
+        prefix,
+        ..
+    } = editor.page()
+    else {
+        panic!("expected model favorite recorder")
+    };
+    assert!(prefix.is_empty() && note.contains("model picker"));
+    assert_eq!(keys, "Ctrl+F, F2, F3, F4, F6, F7, F10");
+    editor.input(KeyEvent::from(F(5)), true);
+    assert!(matches!(editor.page(), Page::Find { note: Some(_), .. }));
+    editor.input(enter, true);
+    editor.input(KeyEvent::from(F(6)), true);
+    let Page::Review {
+        lines,
+        opt_in: false,
+        ..
+    } = editor.page()
+    else {
+        panic!("expected model favorite review")
+    };
+    let review = lines.join(" ");
+    assert!(
+        review.contains("Only in the model picker")
+            && review.contains("F5 refreshes favorites")
+            && !review.contains("Takes priority")
+    );
+    assert!(review.contains("Current · F3") && review.contains("New · F6"));
+    assert!(matches!(editor.input(enter, false), Decision::Stay));
+    assert!(matches!(editor.input(enter, true), Decision::Save));
+    assert!(s
+        .keymap
+        .rows(s.view, false)
+        .iter()
+        .any(|(key, label)| key == "F3" && *label == Action::ModelFavorite.label()));
+    let disabled = state(
+        r#"{"leader":"none","model.cycle_favorite":"<leader>n","model.cycle_favorite_reverse":"f10"}"#,
+    );
+    assert_eq!(disabled.favorite_cycle_keys(), [None, Some("F10".into())]);
+}
+
+#[test]
+fn session_pin_profile_recorder_distinguishes_session_operations_from_chats() {
+    use super::editor::{Decision, Editor, Page};
+    use KeyCode::*;
+    let s = state(r#"{"session.pin.toggle":"f7","settings.open":"f6"}"#);
+    let mut editor = Editor::new(&s.keymap, s.view, s.session_id);
+    for c in Action::SessionPin.id().chars() {
+        editor.input(KeyEvent::from(Char(c)), true);
+    }
+    let enter = KeyEvent::from(Enter);
+    editor.input(enter, true);
+    let Page::Record {
+        modal_keys: Some((keys, note)),
+        prefix,
+        ..
+    } = editor.page()
+    else {
+        panic!("expected session pin recorder")
+    };
+    assert!(prefix.is_empty() && note.contains("selected chat in Sessions"));
+    assert_eq!(keys, "Ctrl+F, F4, F6, F7, F10");
+    editor.input(KeyEvent::from(F(3)), true);
+    assert!(matches!(editor.page(), Page::Find { note: Some(_), .. }));
+    editor.input(enter, true);
+    editor.input(KeyEvent::from(F(6)), true);
+    let Page::Review {
+        lines,
+        opt_in: false,
+        ..
+    } = editor.page()
+    else {
+        panic!("expected session pin review")
+    };
+    let review = lines.join(" ");
+    assert!(
+        review.contains("Only in Sessions")
+            && review.contains("F3 archives or restores")
+            && !review.contains("Takes priority")
+    );
+    assert!(review.contains("Current · F7") && review.contains("New · F6"));
+    assert!(matches!(editor.input(enter, false), Decision::Stay));
+    assert!(matches!(editor.input(enter, true), Decision::Save));
+    assert!(s
+        .keymap
+        .rows(s.view, false)
+        .iter()
+        .any(|(key, label)| key == "F7" && *label == Action::SessionPin.label()));
+    assert!(s
+        .keymap
+        .rows(s.view, true)
+        .iter()
+        .all(|(_, label)| *label != Action::SessionPin.label()));
+}
+
+#[test]
 fn permission_fullscreen_profile_shows_only_safe_modal_keys_in_the_recorder_and_help() {
     use super::editor::{Decision, Editor, Page};
     use KeyCode::*;
@@ -1431,7 +1554,7 @@ fn permission_fullscreen_profile_shows_only_safe_modal_keys_in_the_recorder_and_
     let enter = KeyEvent::from(Enter);
     editor.input(enter, true);
     let Page::Record {
-        permission_keys: Some(allowed),
+        modal_keys: Some((allowed, "Only changes the permission prompt layout.")),
         prefix,
         ..
     } = editor.page()

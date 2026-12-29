@@ -4344,6 +4344,55 @@ fn terminal_help_keeps_local_slash_actions_discoverable_with_safety_controls_fir
 }
 
 #[test]
+fn help_pairs_attachment_controls_before_extensions_without_reordering_completions() {
+    let mut state = dashboard_state();
+    for n in 0..12 {
+        state.commands.insert(
+            0,
+            SlashCommand::custom(format!("custom-{n}"), "Extension", "UNSENT_BODY"),
+        );
+    }
+    let before = state
+        .commands
+        .iter()
+        .map(|command| command.name.clone())
+        .collect::<Vec<_>>();
+    state.open_help();
+    let first = buffer_text(&render_at(&state, 150, 48));
+    let shortcuts = first.split_once("Slash commands").unwrap().1;
+    assert!(shortcuts.contains("/attach") && shortcuts.contains("/detach"));
+    assert!(shortcuts.find("/attach").unwrap() < shortcuts.find("/detach").unwrap());
+    assert!(first.find("Secret prompt").unwrap() < first.find("Slash commands").unwrap());
+    assert!(!first.contains("UNSENT_BODY"));
+    assert_eq!(
+        before,
+        state
+            .commands
+            .iter()
+            .map(|command| command.name.clone())
+            .collect::<Vec<_>>()
+    );
+    let mut pages = first;
+    for _ in 0..30 {
+        state.handle_key(press(KeyCode::PageDown), Instant::now());
+        pages.push_str(&buffer_text(&render_at(&state, 150, 48)));
+    }
+    assert_contains(
+        &pages,
+        &[
+            "/compact",
+            "/undo",
+            "/redo",
+            "/clear",
+            "/model",
+            "/custom-11",
+        ],
+        "remaining commands",
+    );
+    assert!(!pages.contains("UNSENT_BODY"));
+}
+
+#[test]
 fn terminal_help_filter_matches_one_visible_binding_or_command_even_after_resize() {
     let now = Instant::now();
     let mut state = dashboard_state();

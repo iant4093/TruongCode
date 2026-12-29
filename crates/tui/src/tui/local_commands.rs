@@ -514,6 +514,22 @@ impl Host {
         self.state.push_notice(NoticeKind::Info, message);
     }
 
+    // The session may have changed while a read prompt was waiting. Do
+    // not let cancellation recovery write the old mode back into that row.
+    pub(super) fn directory_runner_owner(&mut self) -> Option<super::SessionRecord> {
+        let row = self.prompt_owner(self.session_id)?;
+        if !self.directory_owner() || !self.directory_policy_current() {
+            return None;
+        }
+        if self.runner.is_cancelled() {
+            if self.prompt_owner(self.session_id)? != row {
+                return None;
+            }
+            self.refresh_reviewed_runner(&row);
+        }
+        self.local_owner().filter(|current| *current == row)
+    }
+
     pub(super) fn start_directory_change(&mut self, session: Uuid, path: Option<String>) {
         if self.state.busy
             || self.active_job.is_some()
@@ -534,10 +550,7 @@ impl Host {
             );
             return;
         }
-        if self.runner.is_cancelled() {
-            self.rebuild_runner();
-        }
-        let Some(row) = self.local_owner() else {
+        let Some(row) = self.directory_runner_owner() else {
             self.state.push_notice(
                 NoticeKind::Warning,
                 "The active chat changed. Reopen it before changing directory.",
@@ -574,6 +587,7 @@ impl Host {
             }
         };
         self.state.composer.clear();
+        self.directory_redo = self.reserve_turn_redo().map(Box::new);
         self.state.user_shell = UserShell::ChangingDirectory;
         self.state.followups.pause();
         self.state.busy = true;

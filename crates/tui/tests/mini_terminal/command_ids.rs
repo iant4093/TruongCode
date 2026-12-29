@@ -192,3 +192,86 @@ async fn terminal_active_rename_can_privately_suggest_then_edit_the_title() {
         provider.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_compact_chat_preserves_the_draft_and_rejects_confirming_typeahead() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let cassette = dir.join("compact.jsonl");
+        let reply = include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{reply}\n")).unwrap();
+        let provider = MockCassetteServer::start(cassette).await;
+        let (mut cmd, session) =
+            Pty::session_fixture(dir, provider.base_url(), &[mode], None, None, None, None);
+        cmd.args(["-s", &session.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let saved = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"PRIVATE_COMPACT_DRAFT");
+        screen.wait(&mut term, &["PRIVATE_COMPACT_DRAFT"]);
+        let open = b"\x10session.compact";
+        let prompt = "Ctrl+Y Compact chat";
+        for attempt in 0..3 {
+            term.send(open);
+            // Wait for the complete filter, not just the command ID already
+            // visible beside its title in an earlier unfiltered frame.
+            screen.wait(
+                &mut term,
+                &["› session.compact▌", "Compact this chat", "Commands ·"],
+            );
+            if attempt != 0 {
+                term.send(b"\r\x19");
+                screen.wait(
+                    &mut term,
+                    &[prompt, "Your draft and staged files stay here"],
+                );
+            }
+            assert_eq!(provider.request_count(), 0);
+            assert_eq!(db.load_messages(session).unwrap(), saved);
+            if attempt != 2 {
+                term.send(b"\x1b");
+                screen.check(
+                    &mut term,
+                    &["PRIVATE_COMPACT_DRAFT"],
+                    &[prompt, "Compact this chat", "Commands ·", "session.compact"],
+                );
+            }
+        }
+        term.send(b"\x19");
+        screen.check(
+            &mut term,
+            &["context compacted", "PRIVATE_COMPACT_DRAFT"],
+            &[prompt],
+        );
+        term.shutdown();
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].body.contains("private_question"));
+        assert!(!requests[0].body.contains("PRIVATE_COMPACT_DRAFT"));
+        let history = db.load_messages(session).unwrap();
+        assert_eq!(&history[..saved.len()], saved);
+        assert_eq!(history.len(), saved.len() + 1);
+        assert!(matches!(
+            history.last().unwrap().parts.as_slice(),
+            [opencode_core::MessagePart::Compaction { .. }]
+        ));
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "PRIVATE_COMPACT_DRAFT",
+            "session.compact",
+            "Compact this chat",
+            prompt,
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+        provider.shutdown().await;
+    }
+}

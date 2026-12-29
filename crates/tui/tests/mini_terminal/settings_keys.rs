@@ -1,6 +1,222 @@
 use super::*;
 
 #[test]
+fn model_favorite_profile_honors_active_model_and_effort_in_both_layouts() {
+    for mode in ["mini", "tui"] {
+        for disabled in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let (mut cmd, id) =
+                Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+            cmd.args(["-s", &id.to_string()]);
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("data"),
+                root.join("project"),
+            );
+            let catalog = root.join("models.toml");
+            let mut text = fs::read_to_string(&catalog).unwrap();
+            text.push_str(
+                r#"
+[[models]]
+id="granite"
+provider="anthropic"
+context_window=180000
+max_output=16384
+supports_thinking=true
+reasoning_efforts=["low","high"]
+"#,
+            );
+            fs::write(catalog, text).unwrap();
+            let profile = if disabled {
+                r#"{"keybinds":{"model_favorite_toggle":false,"settings.open":"f6","model.cycle_favorite":false,"model.cycle_favorite_reverse":false}}"#
+            } else {
+                r#"{"model.dialog.favorite":"f6","settings.open":"f6","model.cycle_favorite":"f4","model.cycle_favorite_reverse":"f7"}"#
+            };
+            let keys = paths.data_dir.join("tui-keys.json");
+            let favorites = paths.data_dir.join("tui-model-favorites.json");
+            fs::write(&keys, profile).unwrap();
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let original = db.load_messages(id).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            term.send(b"MY_MODEL_DRAFT\x18m");
+            screen.wait(
+                &mut term,
+                &["switch model · current fixture", "Type to filter"],
+            );
+            term.send(b"\x06gran");
+            screen.check(
+                &mut term,
+                &["gran▌", "granite", "→ Effort", "Ctrl+A Connect"],
+                &["Ctrl+F", "Ctrl+X .", "Transcript display"],
+            );
+            assert!(!favorites.exists());
+            if disabled {
+                term.send(b"\x1b[17~i");
+                screen.check(
+                    &mut term,
+                    &["grani▌"],
+                    &["F6 Add favorite", "F6  favorite", "★", "Transcript display"],
+                );
+                assert!(!favorites.exists());
+            } else {
+                screen.wait(
+                    &mut term,
+                    &["F6 Add favorite", "F6  favorite", "F4 next / F7 prev"],
+                );
+                term.send(b"\x1b[17~");
+                screen.wait(
+                    &mut term,
+                    &["F6 Remove favorite", "F6  unfavorite", "★ granite"],
+                );
+                assert!(fs::read_to_string(&favorites).unwrap().contains("granite"));
+            }
+            term.send(b"\x1b[C");
+            screen.check(
+                &mut term,
+                &["Reasoning effort", "▸ Default", "granite"],
+                &["F6  favorite", "F6  unfavorite"],
+            );
+            term.send(b"\x1b[17~\x1b[B");
+            screen.wait(&mut term, &["Reasoning effort", "▸ Low"]);
+            term.send(b"\x1b[D");
+            screen.check(&mut term, &["→ Effort", "granite"], &["Reasoning effort"]);
+            if disabled {
+                assert!(!favorites.exists());
+            } else {
+                screen.wait(&mut term, &["★ granite", "F6 Remove favorite"]);
+                term.send(b"\x1b[15~\x1b[17~");
+                screen.check(&mut term, &["F6 Add favorite", "gran▌"], &["★ granite"]);
+                assert!(!fs::read_to_string(&favorites).unwrap().contains("granite"));
+            }
+            term.send(b"\x1b");
+            screen.check(
+                &mut term,
+                &["MY_MODEL_DRAFT", "RECENT_REPLY"],
+                &["switch model · current"],
+            );
+            term.shutdown();
+            let row = db.get_session(id).unwrap().unwrap();
+            assert_eq!(row.model_id, "fixture");
+            assert_eq!(db.load_messages(id).unwrap(), original);
+            assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+            let public = Pty::primary(&term.bytes);
+            assert!(!public.contains("granite") && !public.contains("MY_MODEL_DRAFT"));
+        }
+    }
+}
+
+#[test]
+fn session_pin_profile_honors_filter_editor_and_disable_in_both_layouts() {
+    use opencode_storage::snapshots::workspace_hash;
+    for mode in ["mini", "tui"] {
+        for disabled in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let (mut cmd, id) =
+                Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+            let project = canonicalize_workspace(&root.join("project")).unwrap();
+            let paths =
+                ConfigPaths::from_roots(root.join("config"), root.join("data"), project.clone());
+            let keys = paths.data_dir.join("tui-keys.json");
+            let pins = paths
+                .data_dir
+                .join(format!("tui-pins-{}.json", workspace_hash(&project)));
+            let profile = if disabled {
+                r#"{"keybinds":{"session_pin_toggle":false}}"#
+            } else {
+                r#"{"keybinds":{"session.pin.toggle":"f6","settings.open":"f6"}}"#
+            };
+            fs::write(&keys, profile).unwrap();
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let target = db
+                .create_session(
+                    &NewSession::new(normalize_path(&project), "fixture")
+                        .with_title("PIN_ROW_PRIVATE"),
+                )
+                .unwrap();
+            let rows = db.list_sessions().unwrap();
+            let archives = db.session_archives().unwrap();
+            let messages = db.load_messages(id).unwrap();
+            cmd.args(["-s", &id.to_string()]);
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            term.send(b"MY_DRAFT\x12");
+            screen.check(
+                &mut term,
+                &["sessions · newest first", "PIN_ROW_PRIVATE"],
+                &["Ctrl+F"],
+            );
+            // The legacy shortcut and Shift+F3 must not pin or archive the
+            // selected chat. A new query proves both keys have been consumed.
+            term.send(b"\x06\x1b[13;2~PIN_ROW");
+            screen.check(
+                &mut term,
+                &["1 of 2 match", "PIN_ROW_PRIVATE"],
+                &["[pinned]", "[archived]", "Ctrl+F"],
+            );
+            assert!(!pins.exists());
+            assert_eq!(db.session_archives().unwrap(), archives);
+            if disabled {
+                term.send(b"\x1b[17~_PRIVATE");
+                screen.check(
+                    &mut term,
+                    &["PIN_ROW_PRIVATE", "1 of 2 match"],
+                    &["F6  pin", "Ctrl+F", "[pinned]"],
+                );
+            } else {
+                screen.wait(&mut term, &["F6  pin"]);
+                term.send(b"\x1b[17~");
+                screen.wait(&mut term, &["[pinned] Alt+1 PIN_ROW_PRIVATE", "F6  unpin"]);
+                assert!(fs::read_to_string(&pins)
+                    .unwrap()
+                    .contains(&target.id.to_string()));
+            }
+            term.send(b"\x1bOQ");
+            screen.wait(&mut term, &["sessions · rename"]);
+            term.send(b"\x1b[17~_EDIT");
+            screen.check(
+                &mut term,
+                &["sessions · rename", "PIN_ROW_PRIVATE_EDIT"],
+                &["F6  pin", "F6  unpin", "Transcript display"],
+            );
+            term.send(b"\x1b");
+            screen.check(
+                &mut term,
+                &["1 of 2 match"],
+                &["sessions · rename", "_EDIT"],
+            );
+            if disabled {
+                assert!(!pins.exists());
+            } else {
+                screen.wait(&mut term, &["[pinned] Alt+1 PIN_ROW_PRIVATE", "F6  unpin"]);
+                term.send(b"\x1b[17~");
+                screen.check(&mut term, &["F6  pin", "1 of 2 match"], &["[pinned]"]);
+                assert!(!fs::read_to_string(&pins)
+                    .unwrap()
+                    .contains(&target.id.to_string()));
+            }
+            term.send(b"\x1b");
+            screen.check(
+                &mut term,
+                &["MY_DRAFT", "RECENT_REPLY"],
+                &["PIN_ROW_PRIVATE"],
+            );
+            term.shutdown();
+            assert_eq!(db.list_sessions().unwrap(), rows);
+            assert_eq!(db.session_archives().unwrap(), archives);
+            assert_eq!(db.load_messages(id).unwrap(), messages);
+            assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+            let public = Pty::primary(&term.bytes);
+            assert!(!public.contains("PIN_ROW_PRIVATE") && !public.contains("MY_DRAFT"));
+        }
+    }
+}
+
+#[test]
 fn external_editor_profile_honors_remap_and_disable_in_both_layouts() {
     use std::os::unix::fs::PermissionsExt;
     for mode in ["mini", "tui"] {

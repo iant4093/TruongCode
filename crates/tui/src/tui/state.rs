@@ -2705,8 +2705,26 @@ struct VariantRequest {
 // The public effect has no arguments. Keep its exact source and draft
 // private until the host checks them, even if another modal intervenes.
 struct CompactionRequest {
+    target: Box<CompactionTarget>,
+    intent: CompactionIntent,
+}
+
+pub(super) enum CompactionIntent {
+    Slash(stash::Stamp),
+    Preview(stash::Stamp),
+    Confirmed(Uuid),
+}
+
+// Compare editor and attachment identities without copying or reopening
+// unsent content. Cursor and selection changes also retire the review.
+#[derive(Clone, PartialEq)]
+pub(super) struct CompactionTarget {
     owner: super::tabs::Row,
-    draft: stash::Stamp,
+    editor: super::app::ReviewDraft,
+    cursor: usize,
+    selection: Option<std::ops::Range<usize>>,
+    files: Uuid,
+    queue: Uuid,
     redo: Option<Uuid>,
 }
 
@@ -5265,17 +5283,38 @@ impl AppState {
         }
     }
 
-    pub(super) fn take_compaction_request(&mut self) -> bool {
-        self.compaction_request.take().is_some_and(|request| {
-            self.overlay.is_none()
-                && super::tabs::Row::active(self) == Some(request.owner)
-                && self.stash_stamp() == request.draft
-                && self.turn_redo == request.redo
-                && self
-                    .commands
-                    .iter()
-                    .any(|row| row.kind == SlashCommandKind::Builtin(BuiltinCommand::Compact))
-        })
+    pub(super) fn compaction_target(&self) -> Option<Box<CompactionTarget>> {
+        Some(Box::new(CompactionTarget {
+            owner: super::tabs::Row::active(self)?,
+            editor: super::app::ReviewDraft(self.composer.projection_revision()),
+            cursor: self.composer.cursor(),
+            selection: self.composer.selection(),
+            files: self.pending_files.batch_id(),
+            queue: self.followups.revision(),
+            redo: self.turn_redo,
+        }))
+    }
+
+    pub(super) fn request_compaction(&mut self, intent: CompactionIntent) -> Effect {
+        self.compaction_request = self
+            .compaction_target()
+            .map(|target| Box::new(CompactionRequest { target, intent }));
+        Effect::Compact
+    }
+
+    pub(super) fn take_compaction_request(&mut self) -> Option<CompactionIntent> {
+        let request = self.compaction_request.take()?;
+        if !self.overlay.is_none()
+            || self.compaction_target()? != request.target
+            || matches!(&request.intent, CompactionIntent::Slash(stamp) if *stamp != self.stash_stamp())
+            || !self
+                .commands
+                .iter()
+                .any(|row| row.kind == SlashCommandKind::Builtin(BuiltinCommand::Compact))
+        {
+            return None;
+        }
+        Some(request.intent)
     }
 
     /// Enter the busy state for an explicit `/compact` run.
@@ -8066,14 +8105,8 @@ impl AppState {
                             );
                             Vec::new()
                         } else {
-                            self.compaction_request = super::tabs::Row::active(self).map(|owner| {
-                                Box::new(CompactionRequest {
-                                    owner,
-                                    draft: self.stash_stamp(),
-                                    redo: self.turn_redo,
-                                })
-                            });
-                            vec![Effect::Compact]
+                            vec![self
+                                .request_compaction(CompactionIntent::Slash(self.stash_stamp()))]
                         }
                     }
                     BuiltinCommand::Undo => {

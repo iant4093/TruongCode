@@ -3941,3 +3941,60 @@ async fn issuer_guard_rejected_client_cannot_replace_a_concurrent_login() {
     assert!(error.message().contains("sign-in changed"));
     assert_eq!(store.read_server("remote").unwrap(), Some(next));
 }
+
+#[tokio::test]
+async fn required_revocation_accepts_only_http_ok_and_keeps_the_best_effort_policy_separate() {
+    for (status, legacy) in [
+        (200, true),
+        (202, true),
+        (204, true),
+        (302, false),
+        (500, false),
+    ] {
+        let remote = RevocationMock::start(status, None).await;
+        let auth = revocation_auth(Some(&remote.endpoint), Some("fixture-refresh"), None);
+        let timeout = Duration::from_secs(3);
+        let required = revoke_stored_tokens_confirmed("remote", &auth, timeout).await;
+        assert!(required.attempted);
+        assert_eq!(required.revoked, status == 200);
+        assert_eq!(required.message.is_some(), status != 200);
+        let usual = revoke_stored_tokens("remote", &auth, timeout).await;
+        assert!(usual.attempted);
+        assert_eq!(usual.revoked, legacy);
+        assert_eq!(remote.recorded().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn revocation_decides_from_headers_even_while_the_server_holds_the_body_open() {
+    for strict in [true, false] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("http://{}/revoke", listener.local_addr().unwrap());
+        let auth = revocation_auth(Some(&endpoint), Some("fixture-refresh"), None);
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let reply = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await.unwrap();
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.target, "/revoke");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 512\r\n\r\n")
+                .await
+                .unwrap();
+            wait.await.unwrap();
+        });
+        let timeout = Duration::from_secs(3);
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            if strict {
+                revoke_stored_tokens_confirmed("remote", &auth, timeout).await
+            } else {
+                revoke_stored_tokens("remote", &auth, timeout).await
+            }
+        })
+        .await;
+        release.send(()).unwrap();
+        reply.await.unwrap();
+        let outcome = result.unwrap();
+        assert!(outcome.attempted && outcome.revoked && outcome.message.is_none());
+    }
+}

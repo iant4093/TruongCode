@@ -36,6 +36,231 @@ async fn focus(host: &mut Host, row: &SessionRecord) {
 }
 
 #[tokio::test]
+async fn session_pin_profile_ordinary_picker_requires_fresh_unmodified_changes() {
+    use crate::tui::sessions::SessionAction;
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let row = saved_session(&host, "chosen chat", None);
+    focus(&mut host, &row).await;
+    assert!(host.state.local_scope.is_none());
+    let blocked = [
+        (KeyEventKind::Repeat, KeyModifiers::NONE),
+        (KeyEventKind::Release, KeyModifiers::NONE),
+        (KeyEventKind::Press, KeyModifiers::SHIFT),
+        (KeyEventKind::Press, KeyModifiers::SUPER),
+    ];
+    for code in [
+        KeyCode::F(3),
+        KeyCode::F(2),
+        KeyCode::F(5),
+        KeyCode::Char('r'),
+    ] {
+        for (kind, mut modifiers) in blocked {
+            if matches!(code, KeyCode::Char(_)) {
+                modifiers |= KeyModifiers::CONTROL;
+            }
+            let key = KeyEvent::new_with_kind(code, modifiers, kind);
+            assert!(
+                host.state.handle_key(key, Instant::now()).is_empty(),
+                "{key:?}"
+            );
+            assert!(
+                matches!(
+                    host.state.overlay,
+                    Overlay::Sessions {
+                        action: SessionAction::Browse,
+                        ..
+                    }
+                ),
+                "{key:?}"
+            );
+            assert_eq!(host.state.selected_session_record(), Some(&row));
+        }
+    }
+    assert!(
+        matches!(press_key(&mut host.state,KeyCode::F(3)).as_slice(),
+        [Effect::SetSessionArchived{id,archived:true}] if *id==row.id)
+    );
+    assert!(matches!(
+        press_key(&mut host.state, KeyCode::F(5)).as_slice(),
+        [Effect::RefreshSessions]
+    ));
+    host_key_plain(&mut host, KeyCode::F(2)).await;
+    host_type(&mut host, " edited").await;
+    for (kind, modifiers) in blocked {
+        let key = KeyEvent::new_with_kind(KeyCode::Enter, modifiers, kind);
+        assert!(
+            host.state.handle_key(key, Instant::now()).is_empty(),
+            "{key:?}"
+        );
+        assert!(
+            matches!(
+                host.state.overlay,
+                Overlay::Sessions {
+                    action: SessionAction::Rename { .. },
+                    ..
+                }
+            ),
+            "{key:?}"
+        );
+    }
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(
+        host.runtime
+            .repository
+            .get_session(row.id)
+            .unwrap()
+            .unwrap()
+            .title,
+        "chosen chat edited"
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_pin_profile_follows_live_owner_filter_and_picker_mode() {
+    use crate::tui::sessions::SessionAction;
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.options.mini_replay = mini.then_some(2);
+        host.state.mini_replay = host.options.mini_replay;
+        host.state.keymap = serde_json::from_str(
+            r#"{"keybinds":{"session.pin.toggle":["f6","f4"],"settings.open":"f6"}}"#,
+        )
+        .unwrap();
+        let owner = host.session_id;
+        open_pin_key(&mut host, '9').await;
+        assert!(
+            matches!(host.state.transcript.last(),Some(TranscriptEntry::Notice{text,..}) if text.contains("press F6 to pin a chat") && !text.contains("Ctrl+F"))
+        );
+        let row = saved_session(&host, "Review", None);
+        let (path, lock) = files(&host);
+        host.state.composer.set_text("unsent draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        focus(&mut host, &row).await;
+        let text = fork_picker::draw(&mut host, 68, 22);
+        assert!(
+            text.contains("F6  pin") && !text.contains("Ctrl+F"),
+            "{text}"
+        );
+        pin(&mut host).await;
+        for (kind, mods) in [
+            (KeyEventKind::Press, KeyModifiers::SHIFT),
+            (KeyEventKind::Press, KeyModifiers::CONTROL),
+            (KeyEventKind::Press, KeyModifiers::ALT),
+            (KeyEventKind::Repeat, KeyModifiers::NONE),
+            (KeyEventKind::Release, KeyModifiers::NONE),
+        ] {
+            let key = KeyEvent::new_with_kind(KeyCode::F(6), mods, kind);
+            assert!(
+                host.state.handle_key(key, Instant::now()).is_empty(),
+                "{key:?}"
+            );
+        }
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        host_type(&mut host, " work").await;
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Sessions{action:SessionAction::Rename{editor,..},..} if editor.text()=="Review work")
+        );
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host_key_plain(&mut host, KeyCode::Delete).await;
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert!(matches!(
+            host.state.overlay,
+            Overlay::Sessions {
+                action: SessionAction::ConfirmDelete { .. },
+                ..
+            }
+        ));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(!path.exists() && !lock.exists());
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert!(host.state.session_pinned(&row));
+        let text = fork_picker::draw(&mut host, 68, 22);
+        assert!(
+            text.contains("F6  unpin") && !text.contains("Ctrl+F"),
+            "{text}"
+        );
+        host_key_plain(&mut host, KeyCode::F(4)).await;
+        assert!(!host.state.session_pinned(&row));
+        let unpinned = fs::read(&path).unwrap();
+        host.state.keymap =
+            serde_json::from_str(r#"{"keybinds":{"session_pin_toggle":false}}"#).unwrap();
+        let text = fork_picker::draw(&mut host, 120, 24);
+        assert!(
+            !text.contains("Ctrl+F") && !text.contains("F6  pin"),
+            "{text}"
+        );
+        pin(&mut host).await;
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert_eq!(host.state.selected_session_record(), Some(&row));
+        assert_eq!(fs::read(&path).unwrap(), unpinned);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        open_pin_key(&mut host, '9').await;
+        assert!(
+            matches!(host.state.transcript.last(),Some(TranscriptEntry::Notice{text,..}) if text.contains("Set a pin shortcut") && !text.contains("Ctrl+F"))
+        );
+        assert_eq!(host.state.composer.text(), "unsent draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.session_id, owner);
+        assert_eq!(
+            host.runtime.repository.get_session(row.id).unwrap(),
+            Some(row)
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_pin_profile_exact_mention_requires_same_painted_row_and_ticket() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(r#"{"session.pin.toggle":"f7"}"#).unwrap();
+    let row = saved_session(&host, "Reviewed", None);
+    let (path, lock) = files(&host);
+    host.open_sessions();
+    host.state.handle_paste(&format!("@session:{}", row.id));
+    assert!(host.state.local_scope.is_some());
+    host_key_plain(&mut host, KeyCode::F(7)).await;
+    assert!(!path.exists() && !lock.exists());
+    let text = fork_picker::draw(&mut host, 116, 24);
+    assert!(
+        text.contains("Reviewed") && text.contains("F7  pin"),
+        "{text}"
+    );
+    let mut effects = press_key(&mut host.state, KeyCode::F(7));
+    assert!(matches!(effects.as_slice(), [Effect::SessionPin(_)]));
+    host.state.invalidate_local_scope();
+    let _ = fork_picker::draw(&mut host, 116, 24);
+    host.execute_effect(effects.pop().unwrap()).await;
+    assert!(!path.exists() && !lock.exists());
+    let _ = fork_picker::draw(&mut host, 116, 24);
+    host_key_plain(&mut host, KeyCode::F(7)).await;
+    assert!(host.state.session_pinned(&row));
+    let before = fs::read(&path).unwrap();
+    let mut effects = press_key(&mut host.state, KeyCode::F(7));
+    assert!(matches!(effects.as_slice(), [Effect::SessionPin(_)]));
+    host.runtime
+        .repository
+        .update_session_title(row.id, "Replaced")
+        .unwrap();
+    host.execute_effect(effects.pop().unwrap()).await;
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn session_pins_are_explicit_reversible_and_keep_keyboard_filter_and_draft() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

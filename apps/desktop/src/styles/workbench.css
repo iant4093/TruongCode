@@ -3030,6 +3030,29 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 .unsent-attachments bdi { overflow-wrap: anywhere; }
 .unsent-attachments .muted { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .unsent-actions { display: flex; align-items: center; gap: 2px; }
+.held-edit-open { margin-inline-start: 6px; }
+.held-edit { display: grid; gap: 4px; margin-block: 4px; }
+.held-edit textarea {
+  width: 100%;
+  min-height: 44px;
+  max-height: 84px;
+  padding: 5px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-input);
+  color: var(--text-primary);
+  resize: none;
+}
+.held-edit > div { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 4px; }
+.held-edit-error { display: block; color: var(--danger-text); overflow-wrap: anywhere; }
+
+@container workbench-shell (max-height: 420px) {
+  .unsent-messages[data-held]:has(.held-edit) { min-height: 60px; }
+  .held-edit { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .held-edit textarea { height: 56px; }
+  .held-edit > div { flex-direction: column; gap: 2px; }
+  .held-edit .button { min-height: 25px; height: 25px; padding: 2px 6px; font-size: 11px; }
+}
 .unsent-limit { padding: 5px 10px; font-size: 12px; overflow-wrap: anywhere; }
 .turn-undo-bar {
   flex-wrap: wrap;

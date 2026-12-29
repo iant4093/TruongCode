@@ -6,19 +6,68 @@ use std::io::{self, Write};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) fn read_masked_input(prompt: Option<&str>, max_bytes: usize) -> io::Result<String> {
+    read_checked_input(prompt, max_bytes, |_| Ok(()))
+}
+
+/// Keep validation and retries in one raw-mode scope. Only a rejected,
+/// nonempty answer is available for editing, only on this question, and
+/// never after a new answer starts. Validation messages must be public.
+pub(super) fn read_checked_input(
+    prompt: Option<&str>,
+    max_bytes: usize,
+    check: impl Fn(&str) -> Result<(), String>,
+) -> io::Result<String> {
     let mut answer = Prompt::run(
         || Ok(()),
         |input| {
-            // Disable echo before the prompt, including for fast pastes.
-            if let Some(prompt) = prompt {
-                write!(io::stderr(), "{prompt}")?;
-                io::stderr().flush()?;
-            }
-            let mut editor = Editor::new(max_bytes);
+            let mut retry: Option<Zeroizing<String>> = None;
             loop {
-                if let Event::Key(key) = input.read()? {
+                // Disable echo before the prompt, including for fast pastes.
+                if let Some(prompt) = prompt {
+                    write!(io::stderr(), "{prompt}")?;
+                    io::stderr().flush()?;
+                }
+                let mut editor = Editor::new(max_bytes);
+                let value = loop {
+                    let Event::Key(key) = input.read()? else {
+                        continue;
+                    };
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    if key.code == KeyCode::Up
+                        && key.kind == KeyEventKind::Press
+                        && key.modifiers.is_empty()
+                        && !editor.has_input()
+                    {
+                        if let Some(previous) = retry.take() {
+                            editor.left = previous;
+                            write!(io::stderr(), "Editing previous entry · Ctrl+U clears ")?;
+                            io::stderr().flush()?;
+                        }
+                        continue;
+                    }
                     if editor.handle(key)? {
-                        return editor.finish();
+                        break editor.finish()?;
+                    }
+                    if editor.has_input()
+                        || (key.modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(key.code, KeyCode::Char('u' | 'U')))
+                    {
+                        retry = None;
+                    }
+                };
+                match check(&value) {
+                    Ok(()) => return Ok(value),
+                    Err(reason) => {
+                        write!(io::stderr(), "\r\n{reason}\r\n")?;
+                        retry = (!value.is_empty()).then_some(value);
+                        if retry.is_some() {
+                            write!(
+                                io::stderr(),
+                                "↑ Edit previous entry or type a new answer\r\n"
+                            )?;
+                        }
                     }
                 }
             }
@@ -67,6 +116,12 @@ impl Editor {
             max_bytes,
             too_long: false,
         }
+    }
+
+    /// A choice shortcut must not replace any private input, including
+    /// an oversized answer which still needs to be drained.
+    pub(super) fn has_input(&self) -> bool {
+        self.too_long || !self.left.is_empty() || !self.right.is_empty()
     }
 
     pub(super) fn finish(mut self) -> io::Result<Zeroizing<String>> {

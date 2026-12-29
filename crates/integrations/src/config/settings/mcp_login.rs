@@ -7,6 +7,7 @@ use crate::{config::fs_util::definition::read_trust_file, mcp::safe_form_label};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 mod field;
 pub use field::McpLoginField;
@@ -56,12 +57,14 @@ struct Group {
     routes: Vec<Route>,
 }
 
+type Servers = Arc<BTreeMap<String, McpServerConfig>>;
+
 /// A snapshot of a trusted global login form and the corresponding server
 /// registry. Never derive a URL, authorization parameter or scope from input.
 #[derive(PartialEq)]
 pub struct McpLogin {
     group: Group,
-    servers: BTreeMap<String, McpServerConfig>,
+    servers: Servers,
 }
 
 fn identifier(value: &str) -> bool {
@@ -83,16 +86,37 @@ impl McpLogin {
         if !identifier(name) {
             return Err(Error::Configuration);
         }
+        let (mut forms, servers) = Self::registrations(paths)?;
+        Self::checked(forms.remove(name).ok_or(Error::Configuration)?, servers)
+    }
+
+    /// One bounded global snapshot for the local sign-in picker. A broken
+    /// entry stays unavailable without suppressing unrelated connections.
+    /// All forms share the same server settings, including inactive ones.
+    pub fn choices(paths: &ConfigPaths) -> Result<BTreeMap<String, Self>, Error> {
+        let (forms, servers) = Self::registrations(paths)?;
+        Ok(forms
+            .into_iter()
+            .filter_map(|(name, form)| {
+                if !identifier(&name) {
+                    return None;
+                }
+                let group = Self::checked(form, Arc::clone(&servers)).ok()?;
+                Some((name, group))
+            })
+            .collect())
+    }
+
+    fn registrations(paths: &ConfigPaths) -> Result<(toml::Table, Servers), Error> {
         let path = &paths.global_config;
         let (_, text) = read_trust_file(path, LIMIT).map_err(|_| Error::Configuration)?;
         let mut raw: toml::Table = toml::from_str(&text).map_err(|_| Error::Configuration)?;
-        let mut group: Group = raw
+        let forms = raw
             .get_mut("mcp")
             .and_then(|mcp| mcp.get_mut("logins"))
             .and_then(toml::Value::as_table_mut)
-            .and_then(|logins| logins.remove(name))
-            .and_then(|group| group.try_into().ok())
-            .ok_or(Error::Configuration)?;
+            .map(std::mem::take)
+            .unwrap_or_default();
         drop(raw);
         let global = load_layer(path, PermissionScope::Global, Some(text))
             .map_err(|_| Error::Configuration)?;
@@ -101,6 +125,11 @@ impl McpLogin {
         let servers = merge_layers(global, empty, path)
             .map_err(|_| Error::Configuration)?
             .mcp_servers;
+        Ok((forms, Arc::new(servers)))
+    }
+
+    fn checked(form: toml::Value, servers: Servers) -> Result<Self, Error> {
+        let mut group: Group = form.try_into().map_err(|_| Error::Configuration)?;
         if !(1..=12).contains(&group.fields.len()) || !(1..=32).contains(&group.routes.len()) {
             return Err(Error::Configuration);
         }

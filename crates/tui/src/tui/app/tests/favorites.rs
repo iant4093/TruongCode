@@ -60,6 +60,173 @@ async fn star(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn model_favorite_profile_delayed_action_cannot_replace_an_effort_review() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = variant_fixture(&provider.base_url);
+        let path = fixture.paths.data_dir.join(FILE);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.composer.set_text("unsent");
+        host.state.open_models();
+        host_type(&mut host, "test-cheap").await;
+        assert!(fork_picker::draw(&mut host, 110, 30).contains("→ Effort"));
+        let delayed = favorite_event(&mut host);
+        host_key_plain(&mut host, KeyCode::Right).await;
+        assert!(fork_picker::draw(&mut host, 110, 30).contains("Reasoning effort"));
+        host.execute_effect(delayed).await;
+        assert!(!path.exists() && ids(&host).is_empty());
+        assert!(fork_picker::draw(&mut host, 110, 30).contains("Reasoning effort"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.model_menu.query, "test-cheap");
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "unsent");
+        assert_eq!(host.runtime.model.id, "test-model");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn model_favorite_profile_live_picker_tracks_remap_reset_owner_and_route() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = variant_fixture(&provider.base_url);
+        let path = fixture.paths.data_dir.join(FILE);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        let profile = r#"{"keybinds":{"model.dialog.favorite":["f6","f3"],"settings.open":"f6","model.cycle_favorite":"f4","model.cycle_favorite_reverse":"f7"}}"#;
+        let disabled = r#"{"keybinds":{"model_favorite_toggle":false,"model.cycle_favorite":false,"model.cycle_favorite_reverse":false}}"#;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        let owner = host.session_id;
+        host.state.composer.set_text("pending model question");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        host_key_plain(&mut host, KeyCode::F(4)).await;
+        let text = fork_picker::draw(&mut host, 110, 30);
+        assert!(
+            text.contains("No available favorites. Press F6") && !text.contains("Ctrl+F"),
+            "{text}"
+        );
+        host_type(&mut host, "test-cheap").await;
+        let text = fork_picker::draw(&mut host, 110, 30);
+        for label in [
+            "F6 Add favorite",
+            "→ Effort",
+            "Ctrl+A Connect",
+            "F4 next / F7 prev",
+            "F6  favorite",
+        ] {
+            assert!(text.contains(label), "{label}: {text}");
+        }
+        assert!(!text.contains("Ctrl+X .") && !text.contains("Ctrl+F"));
+        let compact = fork_picker::draw(&mut host, 41, 14);
+        assert!(
+            compact.contains("F6 Add favorite") && !compact.contains("F4 next"),
+            "{compact}"
+        );
+        host.state.keymap = serde_json::from_str(
+            r#"{
+                "model.dialog.favorite":"f6",
+                "model.cycle_favorite":"none",
+                "model.cycle_favorite_reverse":"f7"
+            }"#,
+        )
+        .unwrap();
+        let text = fork_picker::draw(&mut host, 110, 30);
+        assert!(
+            text.contains("In chat F7 previous favorite") && !text.contains("F4 next"),
+            "{text}"
+        );
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        let tiny = fork_picker::draw(&mut host, 18, 14);
+        assert!(tiny.contains("F6 +★"), "{tiny}");
+        let _ = fork_picker::draw(&mut host, 110, 30);
+        star(&mut host).await;
+        for (kind, mods) in [
+            (KeyEventKind::Repeat, KeyModifiers::NONE),
+            (KeyEventKind::Release, KeyModifiers::NONE),
+            (KeyEventKind::Press, KeyModifiers::SHIFT),
+            (KeyEventKind::Press, KeyModifiers::CONTROL),
+            (KeyEventKind::Press, KeyModifiers::ALT),
+        ] {
+            let key = KeyEvent::new_with_kind(KeyCode::F(6), mods, kind);
+            assert!(
+                host.state.handle_key(key, Instant::now()).is_empty(),
+                "{key:?}"
+            );
+        }
+        let delayed = press_key(&mut host.state, KeyCode::F(6)).pop().unwrap();
+        host.state.keymap = serde_json::from_str(disabled).unwrap();
+        host.execute_effect(delayed.clone()).await;
+        let text = fork_picker::draw(&mut host, 110, 30);
+        for stale in [
+            "F6 Add favorite",
+            "Ctrl+F",
+            "F6  favorite",
+            "F4 next",
+            "F7 prev",
+            "Ctrl+X .",
+        ] {
+            assert!(!text.contains(stale), "{stale}: {text}");
+        }
+        star(&mut host).await;
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        host.execute_effect(delayed).await;
+        let stale = press_key(&mut host.state, KeyCode::F(6)).pop().unwrap();
+        host.state.session_id = Some(Uuid::new_v4());
+        host.execute_effect(stale).await;
+        host.state.session_id = Some(owner);
+        let stale = press_key(&mut host.state, KeyCode::F(6)).pop().unwrap();
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        host_key_plain(&mut host, KeyCode::Char('p')).await;
+        host.execute_effect(stale).await;
+        assert!(!path.exists() && ids(&host).is_empty());
+        assert_eq!(selected(&host), Some("test-cheap"));
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert_eq!(ids(&host), ["test-cheap"]);
+        let favorite = std::fs::read(&path).unwrap();
+        let text = fork_picker::draw(&mut host, 110, 30);
+        assert!(
+            text.contains("F6 Remove favorite") && text.contains("F6  unfavorite"),
+            "{text}"
+        );
+        host_key_plain(&mut host, KeyCode::Right).await;
+        let text = fork_picker::draw(&mut host, 110, 30);
+        assert!(
+            text.contains("Reasoning effort") && !text.contains("F6 Remove"),
+            "{text}"
+        );
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert!(host.state.model_menu.effort.is_some());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert_eq!(std::fs::read(&path).unwrap(), favorite);
+        host_key_plain(&mut host, KeyCode::F(3)).await;
+        assert!(ids(&host).is_empty());
+        host.state.keymap = Default::default();
+        let text = fork_picker::draw(&mut host, 110, 30);
+        assert!(
+            text.contains("Ctrl+F Add favorite") && !text.contains("F6  favorite"),
+            "{text}"
+        );
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert!(ids(&host).is_empty());
+        star(&mut host).await;
+        assert_eq!(ids(&host), ["test-cheap"]);
+        assert_eq!(selected(&host), Some("test-cheap"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.session_id, owner);
+        assert_eq!(host.state.composer.text(), "pending model question");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.runtime.model.id, "test-model");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn model_picker_keeps_independent_prompt_context_and_output_limits_distinct() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

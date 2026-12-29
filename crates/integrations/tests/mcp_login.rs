@@ -238,3 +238,73 @@ fn mcp_login_fails_closed_on_ambiguous_targets_unsafe_fields_and_over_limit_inpu
         .to_string()
         .contains("private"));
 }
+
+#[test]
+fn combined_login_forms_share_only_valid_global_registrations_and_compare_the_displayed_snapshot() {
+    let lab = Lab::new();
+    let configuration = format!("{SERVERS}\n[mcp.logins.team]\n{FUTURE}\n[mcp.logins.second]\n{FUTURE}\n[mcp.logins.invalid]\nfields=[]\nroutes=[]\n");
+    fs::write(&lab.paths.global_config, &configuration).unwrap();
+    fs::write(
+        &lab.paths.project_config,
+        format!("{SERVERS}\n[mcp.logins.local]\n{FUTURE}"),
+    )
+    .unwrap();
+    let forms = McpLogin::choices(&lab.paths).unwrap();
+    assert_eq!(
+        forms.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["second", "team"]
+    );
+    assert!(std::ptr::eq(
+        forms["second"].servers(),
+        forms["team"].servers()
+    ));
+    assert_eq!(pick(&forms["team"], &["region=[]"]), Ok("eu"));
+    assert!(forms["team"] == McpLogin::load(&lab.paths, "team").unwrap());
+    fs::write(
+        &lab.paths.global_config,
+        configuration.replace("eu.example.invalid", "changed.example.invalid"),
+    )
+    .unwrap();
+    assert!(forms["team"] != McpLogin::load(&lab.paths, "team").unwrap());
+    assert!(McpLogin::load(&lab.paths, "local").is_err());
+    assert!(forms["team"].servers()["eu"]
+        .url
+        .as_deref()
+        .is_some_and(|u| u.contains("eu.example.invalid")));
+}
+
+#[test]
+fn login_arrows_offer_only_visible_closed_values_and_leave_default_resolution_to_the_form() {
+    let lab = Lab::new();
+    for (field, expected) in [
+        (
+            r#"type="string",options=["west","east"],default="east""#,
+            vec!["west", "east"],
+        ),
+        (r#"type="boolean",default=true"#, vec!["false", "true"]),
+        (
+            r#"type="string",custom=true,options=["west"],default="east""#,
+            vec![],
+        ),
+        (r#"type="boolean",hidden=true,default=false"#, vec![]),
+        (r#"type="multiselect",options=["west"]"#, vec![]),
+        (r#"type="future-choice",custom=true"#, vec![]),
+    ] {
+        // Routes compare the effective answer, including private defaults.
+        let answer = field
+            .rsplit_once("default=")
+            .map(|(_, v)| format!("field={v}"))
+            .unwrap_or_default();
+        let login = lab.group(&format!("fields=[{{key=\"field\",{field}}}]\nroutes=[{{server=\"us\",answers={{{answer}}}}}]")).unwrap();
+        let mut prompted = false;
+        let route = login
+            .select(&[], |f| {
+                prompted = true;
+                assert_eq!(f.single_choices(), expected);
+                Ok(None)
+            })
+            .unwrap();
+        assert_eq!(route.name, "us");
+        assert_eq!(prompted, !field.contains("hidden=true"));
+    }
+}

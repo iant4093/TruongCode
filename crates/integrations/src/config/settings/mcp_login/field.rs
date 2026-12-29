@@ -47,6 +47,18 @@ impl McpLoginField {
     pub fn has_checklist(&self) -> bool {
         self.kind == "multiselect" && !self.custom && !self.options.is_empty()
     }
+    /// Visible single-choice fields may offer these public candidates
+    /// alongside the private text editor. Never include the saved default.
+    pub fn single_choices(&self) -> Vec<&str> {
+        if self.hidden || self.custom {
+            return Vec::new();
+        }
+        match self.kind.as_str() {
+            "boolean" => vec!["false", "true"],
+            "string" => self.options.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
     /// Whether submission needs a nonempty value.
     pub fn required(&self) -> bool {
         self.required

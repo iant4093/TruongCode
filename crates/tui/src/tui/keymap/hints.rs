@@ -133,6 +133,11 @@ impl AppState {
         Some(key.label(prefix))
     }
 
+    pub(in crate::tui) fn favorite_cycle_keys(&self) -> [Option<String>; 2] {
+        [Action::Favorite, Action::FavoriteReverse]
+            .map(|action| self.first_live_key(self.keymap.active(action)))
+    }
+
     pub(in crate::tui) fn fixed_leader_hint(&self, suffix: &str) -> Option<String> {
         let key = Stroke::parse(&format!("<leader>{suffix}"))?;
         if self.keymap.bound(key).is_some() || self.keymap.replaced(key) {

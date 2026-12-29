@@ -1,6 +1,6 @@
 //! The command palette opens local pickers without borrowing the composer.
 //! Actions that can launch a process, charge for a turn or change files are
-//! prepared as visible slash commands for separate review.
+//! prepared as visible slash commands or a dedicated confirmation screen.
 use std::fmt;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -15,7 +15,10 @@ use super::{
     input::{PromptGuard, TranscriptMotion},
     keymap::Action as Edit,
     queue::QueueAction,
-    state::{AppState, Effect, NoticeKind, Overlay, RelativeSession, TabAction},
+    state::{
+        AppState, CompactionIntent, CompactionTarget, Effect, NoticeKind, Overlay, RelativeSession,
+        TabAction,
+    },
     terminal_commands::{Control, Request as TerminalRequest},
     tool_output::TranscriptCommand,
     workspace::WorkspaceList,
@@ -29,6 +32,7 @@ pub(super) const INVALID: &str = "Use one line of up to 128 characters.";
 enum Action {
     Native(Builtin),
     RenameActive,
+    CompactActive,
     CycleVariant,
     Terminal(Control),
     GitDiff(ReviewSource),
@@ -222,6 +226,7 @@ impl Row {
     fn binding_id(&self) -> Option<&'static str> {
         let binding = match self.action {
             Action::RenameActive => return Some("session.rename"),
+            Action::CompactActive => return Some("session.compact"),
             Action::Native(Builtin::Workers) => Edit::WorkerList,
             Action::Native(Builtin::Status) => Edit::Status,
             Action::Native(Builtin::Stats) => Edit::Stats,
@@ -420,6 +425,7 @@ impl Row {
             ],
             Action::Native(Find) => &["find in session", "search messages"],
             Action::Native(Timeline) => &["session timeline"],
+            Action::CompactActive => &["compact session", "compact with draft"],
             Action::Native(View) => &["opencode.settings"],
             Action::Themes => &[
                 "theme list",
@@ -605,6 +611,15 @@ impl Row {
         // custom command can shadow that name while the palette is open.
         let owner = match self.action {
             Action::RenameActive => Action::Native(Rename),
+            Action::CompactActive => {
+                if state.composer.has_recall_draft() {
+                    return Some("Return to your draft before compacting.");
+                }
+                if !state.compaction_target_current() {
+                    return Some("Chat or draft changed. Reopen the palette.");
+                }
+                Action::Native(Compact)
+            }
             Action::CycleVariant => Action::Native(Variants),
             other => other,
         };
@@ -683,6 +698,7 @@ impl Row {
             Action::Editor(super::editor_context::Action::Review, _) => {
                 "Preview saved file lines before including them in this draft."
             }
+            Action::CompactActive => "Review a summary of the saved chat. Keep your draft and staged files.",
             Action::UndoTurn => "Tab previews a saved prompt. U reviews undo of the prompt and all later changes.",
             Action::RedoTurn(_) => "Review the last undone turn before restoring its chat and file changes.",
             Action::Output => "Page through the visible tool result. Press / to find text.",
@@ -743,8 +759,16 @@ impl Row {
 }
 
 #[derive(Clone, PartialEq)]
+pub(super) struct CompactionReview {
+    revision: Uuid,
+    pub(super) screen: Option<ratatui::layout::Size>,
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Palette {
     session: Uuid,
+    compact: Option<Box<CompactionTarget>>,
+    pub(super) review: Option<CompactionReview>,
     stash: super::state::stash::Stamp,
     pub(super) query: String,
     // UTF-8 offset at a grapheme boundary, independent of the draft.
@@ -919,6 +943,8 @@ impl AppState {
         self.suppress_repeat = true;
         self.overlay = Overlay::Palette(Palette {
             session,
+            compact: self.compaction_target(),
+            review: None,
             stash: self.stash_stamp(),
             query: String::new(),
             caret: 0,
@@ -930,6 +956,62 @@ impl AppState {
             completion,
         });
         self.filter_palette();
+    }
+
+    pub(super) fn open_compaction_review(
+        &mut self,
+        stash: super::state::stash::Stamp,
+        revision: Uuid,
+    ) -> bool {
+        let Some(session) = self.session_id else {
+            return false;
+        };
+        let Some(target) = self.compaction_target() else {
+            return false;
+        };
+        self.overlay = Overlay::Palette(Palette {
+            session,
+            compact: Some(target),
+            review: Some(CompactionReview {
+                revision,
+                screen: None,
+            }),
+            stash,
+            query: String::new(),
+            caret: 0,
+            rows: Vec::new(),
+            selected: 0,
+            page: 1,
+            invalid: false,
+            limited: false,
+            completion: None,
+        });
+        true
+    }
+
+    pub(super) fn compaction_review(&self) -> Option<&CompactionReview> {
+        match &self.overlay {
+            Overlay::Palette(menu) => menu.review.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn compaction_target_current(&self) -> bool {
+        matches!(&self.overlay, Overlay::Palette(menu) if !self.directory_blurred
+            && self.session_id == Some(menu.session)
+            && menu.compact.is_some() && self.compaction_target() == menu.compact)
+    }
+
+    pub(super) fn confirm_compaction(&mut self) -> Option<Effect> {
+        let review = self.compaction_review()?;
+        review.screen?;
+        let revision = review.revision;
+        if !self.compaction_target_current() {
+            self.close_palette();
+            return None;
+        }
+        self.close_palette();
+        Some(self.request_compaction(CompactionIntent::Confirmed(revision)))
     }
 
     fn filter_palette(&mut self) {
@@ -972,6 +1054,15 @@ impl AppState {
         };
         for (index, entry) in self.commands.iter().enumerate() {
             match entry.kind {
+                SlashCommandKind::Builtin(Builtin::Compact) => {
+                    add(Row::native(Builtin::Compact));
+                    add(Row::new(
+                        Action::CompactActive,
+                        "Compact this chat",
+                        "Session",
+                        "session.compact",
+                    ));
+                }
                 SlashCommandKind::Builtin(Builtin::Rename) => {
                     add(Row::new(
                         Action::RenameActive,
@@ -1288,6 +1379,9 @@ impl AppState {
     }
 
     pub(super) fn edit_palette_query(&mut self, text: Option<&str>) {
+        if self.compaction_review().is_some() {
+            return;
+        }
         let Overlay::Palette(menu) = &mut self.overlay else {
             return;
         };
@@ -1374,6 +1468,9 @@ impl AppState {
             || (press && shortcut(key))
         {
             self.close_palette();
+            return Vec::new();
+        }
+        if menu.review.is_some() {
             return Vec::new();
         }
         if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {
@@ -1662,6 +1759,7 @@ impl AppState {
                 return Vec::new();
             }
         }
+        let stamp = menu.stash.clone();
         let row = row.clone();
         let session = menu.session;
         self.close_overlay();
@@ -1715,6 +1813,9 @@ impl AppState {
             Action::GitDiff(source) => return self.request_diff_source(false, source),
             Action::LastDiff => return self.request_diff_scope(false, ReviewSource::Session, true),
             Action::Native(native) => return self.run_native(native),
+            Action::CompactActive => {
+                return vec![self.request_compaction(CompactionIntent::Preview(stamp))]
+            }
             Action::RenameActive => return self.request_active_rename(false),
             Action::CycleVariant => return self.cycle_primary_or_variant(false, true),
             Action::Terminal(control) => {

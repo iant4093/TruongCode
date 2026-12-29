@@ -202,7 +202,13 @@ impl Host {
     }
 
     fn pin_owner(&self, intent: &Intent, row: &SessionRecord) -> bool {
-        self.state.tab_idle()
+        self.state.can_change_session_scope()
+            && self.state.local_scope.as_ref().map(|view| view.ticket) == intent.lookup_ticket
+            && self
+                .state
+                .local_scope
+                .as_ref()
+                .is_none_or(|view| view.painted == Some(row.id))
             && self.active_job.is_none()
             && self.turn_runner.is_none()
             && self
@@ -232,13 +238,13 @@ impl Host {
         owner: Uuid,
         slot: usize,
         source: PinSource,
-    ) -> Result<(SessionRecord, SessionRecord)> {
+    ) -> std::result::Result<(SessionRecord, SessionRecord), String> {
         if slot >= 9
             || owner != self.session_id
             || self.state.session_id != Some(owner)
             || !self.state.tab_switch_ready()
         {
-            return Err(STALE);
+            return Err(STALE.into());
         }
         let pins = Store::load(self)?;
         let (rows, archives) = self.session_rows().map_err(|_| INVALID)?;
@@ -251,13 +257,18 @@ impl Host {
                 .find(owner)
                 .is_some_and(|tab| tab.owns(current))
         {
-            return Err(STALE);
+            return Err(STALE.into());
         }
         let id = pins
             .slots(&rows, &archives)
             .get(slot)
             .copied()
-            .ok_or("No chat at this pin. Open /sessions and press Ctrl+F to pin a chat.")?;
+            .ok_or_else(|| match self.state.keymap.session_pin_hint() {
+                Some(key) => {
+                    format!("No chat at this pin. Open /sessions and press {key} to pin a chat.")
+                }
+                None => "No chat at this pin. Set a pin shortcut in /settings keys.".to_owned(),
+            })?;
         let target = rows.iter().find(|row| row.id == id).ok_or(STALE)?;
         match (source, &self.state.overlay) {
             (PinSource::Shortcut, Overlay::None) => {}
@@ -275,7 +286,7 @@ impl Host {
                 && **shown == pins
                 && self.state.pin_slots().get(slot) == Some(&id)
                 && matches.iter().any(|&i| sessions.get(i) == Some(target)) => {}
-            _ => return Err(STALE),
+            _ => return Err(STALE.into()),
         }
         Ok((current.clone(), target.clone()))
     }
@@ -284,7 +295,7 @@ impl Host {
         let (current, target) = match self.pin_destination(owner, slot, source) {
             Ok(rows) => rows,
             Err(message) => {
-                self.state.sessions_refresh_failed(message.to_owned());
+                self.state.sessions_refresh_failed(message);
                 return;
             }
         };

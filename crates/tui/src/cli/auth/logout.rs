@@ -67,6 +67,8 @@ pub(super) async fn pick(auth: &AuthFile, environment: &Environment<'_>) -> Resu
     .map_err(|_| unavailable())?;
     match browse::choose(&entries, "Select integration to sign out")? {
         Route::Provider(id) => Ok(Pick::Provider(id.to_owned())),
+        // Only account rows are ever offered for removal.
+        Route::Form(..) => Err(unavailable()),
         Route::Server(server) => {
             let account = saved.remove(&server.name).ok_or_else(unavailable)?;
             drop(saved);

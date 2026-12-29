@@ -154,8 +154,7 @@ impl Host {
         } else {
             self.state.open_models();
             if favorite {
-                self.state.model_menu.notice =
-                    Some("No available favorites. Choose a model and press Ctrl+F.");
+                self.state.model_menu.show_favorite_tip = true;
             }
         }
     }

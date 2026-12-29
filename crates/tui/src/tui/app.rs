@@ -317,7 +317,8 @@ enum Background {
 
 // The weak identity cannot alias another edit while this receipt exists.
 // Avoid keeping prompt text or any of its attachments alive across redraws.
-struct ReviewDraft(std::sync::Weak<()>);
+#[derive(Clone)]
+pub(super) struct ReviewDraft(pub(super) std::sync::Weak<()>);
 
 impl PartialEq for ReviewDraft {
     fn eq(&self, other: &Self) -> bool {
@@ -712,9 +713,13 @@ impl ResumeHint {
 
 // A late refusal must not consume a reviewed undo. Keep its private
 // receipt inaccessible to all other actions while the runner is busy.
-struct CompactionRedo {
+struct ReservedRedo {
     id: Uuid,
     receipt: rewind_host::turns::Receipt,
+}
+
+struct CompactionRedo {
+    reserved: ReservedRedo,
     stale: Arc<AtomicBool>,
 }
 
@@ -768,6 +773,7 @@ pub(crate) struct Host {
     // Native-only, bounded and destroyed on the next send or scope change.
     turn_redo: Option<rewind_host::turns::Receipt>,
     compaction_redo: Option<Box<CompactionRedo>>,
+    directory_redo: Option<Box<ReservedRedo>>,
     lagged_turn: Option<(Uuid, u64, u64)>,
     active_job: Option<u64>,
     shell_access: Option<Arc<crate::runtime::user_shell::ShellAccess>>,
@@ -1155,6 +1161,7 @@ impl Host {
             steer_restart: None,
             turn_redo: None,
             compaction_redo: None,
+            directory_redo: None,
             lagged_turn: None,
             active_job: None,
             shell_access: None,
@@ -1568,6 +1575,10 @@ impl Host {
             || self.state.busy_line.is_some()
             || self.state.awaiting_tool_frame()
             || self.state.awaiting_transcript_choice()
+            || self
+                .state
+                .compaction_review()
+                .is_some_and(|review| review.screen.is_none())
             || self.state.tab_pointer.awaiting_scroll()
             || self.state.tab_pointer.awaiting_control()
             || (pointer_list
@@ -2151,6 +2162,13 @@ impl Host {
                             if let Some(frame)=self.state.tabs.memory_frame{
                                 if frame.screen!=terminal.size()? {
                                     self.state.tabs.memory_frame=None;
+                                }
+                            }
+                            if let Overlay::Palette(menu) = &mut self.state.overlay {
+                                if let Some(review) = &mut menu.review {
+                                    if review.screen != Some(terminal.size()?) {
+                                        review.screen = None;
+                                    }
                                 }
                             }
                             if let Some(frame)=self.state.tabs.action_frame.as_ref(){
@@ -3318,6 +3336,11 @@ impl Host {
         ) {
             self.state.tab_mention = None;
             self.state.tabs.action_frame = None;
+            if let Overlay::Palette(menu) = &mut self.state.overlay {
+                if let Some(review) = &mut menu.review {
+                    review.screen = None;
+                }
+            }
             if let Some(edit) = &mut self.state.tabs.rename {
                 edit.stop_suggestion();
             }
@@ -3643,6 +3666,28 @@ impl Host {
         match event {
             Event::Key(mut key) => 'key_input: {
                 if self.state.tab_button_blocks(key, windows) {
+                    return true;
+                }
+                if self.state.compaction_review().is_some() && self.state.prompt_available() {
+                    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+                    if key.kind == KeyEventKind::Press {
+                        let control = key.modifiers == KeyModifiers::CONTROL;
+                        if key.code == KeyCode::Esc
+                            || control && matches!(key.code, KeyCode::Char('c' | 'C'))
+                            || super::palette::shortcut(key)
+                        {
+                            self.state.close_palette();
+                            self.state.clipboard_barrier = true;
+                        } else if !selected
+                            && !clipboard
+                            && control
+                            && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                        {
+                            if let Some(effect) = self.state.confirm_compaction() {
+                                self.execute_effect(effect).await;
+                            }
+                        }
+                    }
                     return true;
                 }
                 if let Some(effects) =
@@ -4551,7 +4596,11 @@ impl Host {
     async fn execute_effect(&mut self, effect: Effect) {
         // Consume one-use selections even if a later host guard vetoes
         // them. A rejected intent must not revive after a modal closes.
-        let compact = matches!(effect, Effect::Compact) && self.state.take_compaction_request();
+        let compact = if matches!(effect, Effect::Compact) {
+            self.state.take_compaction_request()
+        } else {
+            None
+        };
         let rename = if let Effect::Tab {
             action: super::state::TabAction::RenameActive(ticket),
             ..
@@ -4877,7 +4926,6 @@ impl Host {
             Effect::RunShell { .. }
                 | Effect::SetMode(_)
                 | Effect::SetAgent(_)
-                | Effect::ChangeDirectory { .. }
                 | Effect::SwitchModel(_)
                 | Effect::CycleModel { .. }
                 | Effect::CycleFavorite { .. }
@@ -5297,7 +5345,7 @@ impl Host {
             Effect::Undo => self.undo().await,
             Effect::Redo => self.redo().await,
             Effect::Compact => {
-                if !compact || !self.start_compaction() {
+                if !compact.is_some_and(|intent| self.start_compaction(intent)) {
                     self.state.push_notice(
                         NoticeKind::Warning,
                         "Chat or model changed. Review the active chat before compacting.",
@@ -6302,7 +6350,23 @@ impl Host {
         self.runner_mcp_generation = generation;
     }
 
-    fn start_compaction(&mut self) -> bool {
+    fn reserve_turn_redo(&mut self) -> Option<ReservedRedo> {
+        self.turn_redo
+            .take()
+            .zip(self.state.turn_redo.take())
+            .map(|(receipt, id)| ReservedRedo { receipt, id })
+    }
+
+    fn restore_turn_redo(&mut self, reserved: ReservedRedo) {
+        if self.turn_redo.is_none() && self.state.turn_redo.is_none() {
+            self.turn_redo = Some(reserved.receipt);
+            self.state.turn_redo = Some(reserved.id);
+            self.expire_turn_redo();
+        }
+    }
+
+    fn start_compaction(&mut self, intent: super::state::CompactionIntent) -> bool {
+        use super::state::CompactionIntent;
         if self.check_tab_origin(self.session_id).is_err()
             || !self.directory_owner()
             || !self.history_input_ready()
@@ -6327,23 +6391,47 @@ impl Host {
         if self.runner.is_cancelled() || self.mcp_runner_stale() {
             self.refresh_reviewed_runner(&row);
         }
-        if !self.primary_route_current() || !self.state.begin_compaction() {
+        if !self.primary_route_current() {
             return false;
         }
-        self.state.composer.clear();
+        let consume = match intent {
+            CompactionIntent::Slash(_) => true,
+            CompactionIntent::Preview(stamp) => {
+                let Ok(Some(revision)) = self.runtime.repository.review_chat_revision(
+                    row.id,
+                    &row.workspace_path,
+                    row.created_at,
+                ) else {
+                    return false;
+                };
+                return current() && self.state.open_compaction_review(stamp, revision);
+            }
+            CompactionIntent::Confirmed(revision) => {
+                if !self
+                    .runtime
+                    .repository
+                    .chat_window_review_matches(row.id, revision)
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+                false
+            }
+        };
+        if !self.state.begin_compaction() {
+            return false;
+        }
+        if consume {
+            self.state.composer.clear();
+        }
         self.turn_children.clear();
         let stale = Arc::new(AtomicBool::new(false));
-        self.compaction_redo =
-            self.turn_redo
-                .take()
-                .zip(self.state.turn_redo.take())
-                .map(|(receipt, id)| {
-                    Box::new(CompactionRedo {
-                        id,
-                        receipt,
-                        stale: stale.clone(),
-                    })
-                });
+        self.compaction_redo = self.reserve_turn_redo().map(|reserved| {
+            Box::new(CompactionRedo {
+                reserved,
+                stale: stale.clone(),
+            })
+        });
         self.job_seq = self.job_seq.wrapping_add(1);
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
@@ -7244,6 +7332,7 @@ impl Host {
 
     fn cancel_active_work(&mut self) {
         self.compaction_redo = None;
+        self.directory_redo = None;
         self.steer_restart = None;
         self.interrupted_prompt = None;
         self.checkout_owner = Arc::new(());
@@ -8535,14 +8624,9 @@ impl Host {
                 self.state.busy = false;
                 self.state.cancelling = false;
                 let cancelled = self.runner.is_cancelled();
-                if let Some(reserved) = self.compaction_redo.take() {
-                    if reserved.stale.load(Ordering::Acquire)
-                        && self.turn_redo.is_none()
-                        && self.state.turn_redo.is_none()
-                    {
-                        self.turn_redo = Some(reserved.receipt);
-                        self.state.turn_redo = Some(reserved.id);
-                        self.expire_turn_redo();
+                if let Some(redo) = self.compaction_redo.take() {
+                    if redo.stale.load(Ordering::Acquire) {
+                        self.restore_turn_redo(redo.reserved);
                     }
                 }
                 match result {
@@ -8678,6 +8762,7 @@ mod tests {
     use futures::StreamExt;
 
     mod active_compaction;
+    mod active_directory;
     mod active_rename;
     mod agent_picker;
     mod altgr;

@@ -1008,6 +1008,9 @@ async fn interactive_logout_does_not_route_noninteractive_or_explicit_provider_n
     assert!(
         help.contains("MCP OAuth sign-in")
             && help.contains("Named arguments select providers only")
+            && help.contains("--mcp <SERVER>")
+            && help.contains("--require-revocation")
+            && help.contains("HTTP 200")
     );
     env.write_global_config("[mcp.servers.openai]\ntransport='streamable_http'\nurl='http://127.0.0.1:9/private-only'\n");
     let store = OAuthTokenStore::new(env.oauth_store_path());

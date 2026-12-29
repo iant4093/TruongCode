@@ -19,17 +19,37 @@ impl Keymap {
         self.bound_in(Stroke::PLAIN_ENTER, super::Scope::Find) == Some(Action::FindNext)
     }
 
-    pub(in crate::tui) fn permission_shortcut(&self, key: crossterm::event::KeyEvent) -> bool {
+    fn modal_shortcut(&self, action: Action, key: crossterm::event::KeyEvent) -> bool {
         key.kind == crossterm::event::KeyEventKind::Press
-            && self
-                .active(Action::PermissionFullscreen)
-                .contains(&Stroke::pressed(key, false))
+            && self.active(action).contains(&Stroke::pressed(key, false))
+    }
+
+    fn modal_hint(&self, action: Action) -> Option<String> {
+        self.active(action).first().map(|key| key.label(""))
+    }
+
+    pub(in crate::tui) fn permission_shortcut(&self, key: crossterm::event::KeyEvent) -> bool {
+        self.modal_shortcut(Action::PermissionFullscreen, key)
     }
 
     pub(in crate::tui) fn permission_hint(&self) -> Option<String> {
-        self.active(Action::PermissionFullscreen)
-            .first()
-            .map(|key| key.label(""))
+        self.modal_hint(Action::PermissionFullscreen)
+    }
+
+    pub(in crate::tui) fn model_favorite_shortcut(&self, key: crossterm::event::KeyEvent) -> bool {
+        self.modal_shortcut(Action::ModelFavorite, key)
+    }
+
+    pub(in crate::tui) fn model_favorite_hint(&self) -> Option<String> {
+        self.modal_hint(Action::ModelFavorite)
+    }
+
+    pub(in crate::tui) fn session_pin_shortcut(&self, key: crossterm::event::KeyEvent) -> bool {
+        self.modal_shortcut(Action::SessionPin, key)
+    }
+
+    pub(in crate::tui) fn session_pin_hint(&self) -> Option<String> {
+        self.modal_hint(Action::SessionPin)
     }
 
     pub(in crate::tui) fn find_shortcuts(&self) -> Option<(String, String)> {
@@ -210,6 +230,8 @@ impl Keymap {
             "Alt+PgUp / PgDn" => &[PreviousMessage, NextMessage],
             "Ctrl+Home / End" => &[First, Latest],
             "Ctrl+F / Super+F" => &[Find],
+            "Ctrl+F in Models" => &[ModelFavorite],
+            "Ctrl+F in Sessions" => &[SessionPin],
             "Ctrl+F in a permission prompt" => &[PermissionFullscreen],
             "F2 / Shift+F2" => &[Recent, RecentReverse],
             // Single view overrides still use the compact group below.
@@ -322,7 +344,7 @@ impl Keymap {
                     .into_iter()
                     .any(|a| self.changed(a)) =>
                 {
-                    return (key, "Sessions · Ctrl+F pin")
+                    return (key, "Sessions")
                 }
                 _ => {}
             }
@@ -349,6 +371,11 @@ impl Keymap {
                 // Preserve the remaining half of an abbreviated pair
                 // when its shared help row no longer describes both keys.
                 self.changed(*action)
+                    // Both default cycle rows live in the leader section,
+                    // which goes away even while Ctrl+F2 still works.
+                    || (!leader_only
+                        && prefix == "Unbound"
+                        && matches!(action, Action::Favorite | Action::FavoriteReverse))
                     || (*action == Action::HistoryPrevious && self.changed(Action::HistoryNext))
                     || (*action == Action::HistoryNext && self.changed(Action::HistoryPrevious))
                     || crate::tui::input::EDIT_BINDINGS
