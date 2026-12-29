@@ -1027,7 +1027,7 @@ pub struct AuthArgs {
 /// Manage stored API-key profiles and their encrypted backups.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum AuthCommand {
-    /// Back up saved profiles to a new encrypted file. Asks for a passphrase in a terminal.
+    /// Back up saved profiles encrypted with a passphrase entered in a terminal.
     Export {
         /// Catalog provider ID, or use --all to back up every saved provider.
         #[arg(required_unless_present = "all", conflicts_with = "all")]
@@ -1036,8 +1036,21 @@ pub enum AuthCommand {
         #[arg(long)]
         all: bool,
         /// New backup file. Does not overwrite existing files.
-        #[arg(short, long, value_name = "FILE")]
-        output: PathBuf,
+        #[arg(
+            short,
+            long,
+            value_name = "FILE",
+            required_unless_present = "stdout",
+            conflicts_with = "stdout"
+        )]
+        output: Option<PathBuf>,
+        /// Write the encrypted backup to redirected stdout. No plaintext export.
+        ///
+        /// Keep stdin and stderr on the terminal for both passphrase prompts.
+        /// Use --output for a protected file that cannot overwrite an existing backup.
+        /// Use auth import to restore the encrypted stream.
+        #[arg(long)]
+        stdout: bool,
     },
     /// Restore encrypted profiles or import OpenCode keys. Keeps existing profiles and active selections.
     Import {
@@ -4726,7 +4739,8 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
             provider,
             all,
             output,
-        } => auth_backup::export(provider.as_deref(), all, &output),
+            stdout,
+        } => auth_backup::export(provider.as_deref(), all, output.as_deref(), stdout),
         AuthCommand::Import {
             file,
             dry_run,

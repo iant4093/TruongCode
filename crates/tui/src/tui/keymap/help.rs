@@ -342,7 +342,19 @@ impl Keymap {
                         .chain(crate::tui::input::KEY_BINDINGS)
                         .any(|(key, _)| self.paired(key).contains(action) && !self.retain_help(key))
             })
-            .map(|a| (self.label_for(a, &prefix), a.label()))
+            .map(|a| {
+                let shared = a == Action::Media
+                    && self
+                        .active(a)
+                        .iter()
+                        .any(|key| self.bound(*key) == Some(Action::PromptMedia));
+                let label = if shared {
+                    "Open session gallery · shared keys prefer staged files"
+                } else {
+                    a.label()
+                };
+                (self.label_for(a, &prefix), label)
+            })
             .collect();
         self.split_rows(&mut rows, view, &prefix, leader_only);
         rows
@@ -408,7 +420,11 @@ impl AppState {
         let Some((before, after)) = description.split_once(default) else {
             return Cow::Borrowed(description);
         };
-        let key = crate::tui::render::transcript_shortcut(self, id, default, "");
+        let key = if builtin == B::Media {
+            self.session_media_key().unwrap_or_default()
+        } else {
+            crate::tui::render::transcript_shortcut(self, id, default, "")
+        };
         if !key.is_empty()
             && width.is_none_or(|room| {
                 use ratatui::text::Span;

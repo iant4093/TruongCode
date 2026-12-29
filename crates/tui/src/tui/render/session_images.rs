@@ -123,7 +123,18 @@ impl Layout {
                     Some(Status::Unavailable) => {}
                 }
             }
-            frame.render_widget(Paragraph::new("Ctrl+X I").style(theme.muted_style()), rect);
+            let key = state
+                .session_media_key()
+                .filter(|key| ratatui::text::Span::raw(key).width() <= usize::from(rect.width))
+                .unwrap_or_else(|| {
+                    if state.media_command_present() {
+                        "Ctrl+P media"
+                    } else {
+                        "Unavailable"
+                    }
+                    .into()
+                });
+            frame.render_widget(Paragraph::new(key).style(theme.muted_style()), rect);
         }
         (visible, hits)
     }

@@ -926,7 +926,7 @@ import {
 } from './lib/followups';
 import { acceptedDelivery, queueDelivery, writeSavedQueueChange } from './lib/queueDelivery';
 import { queueEditContent, QueueEdits, type QueueEdit } from './lib/queueEdits';
-import { currentQueueChoice, type QueueSource, type SelectQueued } from './lib/queueSearch';
+import { currentQueueChoice, firstQueueChoice, type QueueSource, type SelectQueued } from './lib/queueSearch';
 import { QUEUE_UNDO_MS, removeForUndo } from './lib/queueUndo';
 import { moveToDraft, ordinaryDraft } from './lib/queueDraft';
 import { ArchiveSync, mergeSessionArchives } from './lib/archive';
@@ -3361,7 +3361,10 @@ export function App() {
       historyMarks.current.clear();
     }
     if (next.renameTarget && ((!next.renameOpen && !next.renameBusy) ||
-        next.view !== previous.view || !ownsRename(next, next.renameTarget))) {
+        next.view !== previous.view || !ownsRename(next, next.renameTarget) ||
+        !sameSelectionOwner(previous.board, next.board) ||
+        previous.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
+        previous.preferences.activeTabId !== next.preferences.activeTabId)) {
       next = {
         ...next, renameOpen: false, renameTarget: null, renameSuggest: false,
         renameBusy: false, renameError: null,
@@ -10229,7 +10232,9 @@ export function App() {
             reason: event.reason,
             view: cur.view,
             documentHidden: streamDocumentHidden(),
-            windowFocused: windowFocusedRef.current,
+            // A provider reply can beat the queued blur event. Confirm
+            // current DOM focus as well as the last native focus receipt.
+            windowFocused: windowFocusedRef.current && document.hasFocus(),
           })
         ) {
           markUnreadFor(event.session_id, failure);
@@ -12548,7 +12553,11 @@ export function App() {
    */
   function clearSessionUnread(sessionId: string | null | undefined) {
     if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+    // Switching tabs and workspaces awaits the host. The window can lose
+    // focus, become hidden, or display a different owner during that wait.
     const cur = ref.current;
+    if (!windowFocusedRef.current || !windowVisible() || !document.hasFocus() ||
+        cur.board.activeSessionId !== sessionId || cur.board.activeSession?.id !== sessionId) return;
     const next = markSessionRead(cur.sessionUi, sessionId);
     if (next !== cur.sessionUi) commitSessionUi(next);
   }
@@ -23311,6 +23320,8 @@ export function App() {
   const draftRevision = activeQueue.length && !queueReview && !queueEdit &&
     !activeQueue.some(item => item.sending || item.delivery || !sameQueueTarget(item.target, queueDestination)) &&
     acceptsQueueDraft(state) && simpleDraft ? state.composerRevision : undefined;
+  const queueEditOrigin = primaryAvailable && !state.draft && !queueLocked && !queueEntry &&
+    draftRevision !== undefined ? ownsPrimaryPrompt : undefined;
   const queueActions = useMemo(() => {
     if (!activeQueue.length) return null;
     // An item ID is only unique in its own immutable bucket. Check that
@@ -23341,21 +23352,38 @@ export function App() {
       item, items: activeQueue, target: queueTargetTurn, title: queueTitle, owner: queueOwner,
       tab: queueTab, held: queuePaused(queueStorageKey(queueSession)),
     });
+    const source = destination?.kind === 'chat' && !queueReview && !queueEdit
+      ? { items: activeQueue, owner: destination, turn: queueTargetTurn?.turn } : undefined;
+    const first = source && queueEditOrigin ? firstQueueChoice(source) : undefined;
+    const valid = () => current() && canMove() && queueClient.current.mounted &&
+      queueClient.current.revision === queueRevision && !activeQueue.some(item => item.sending) &&
+      !streamDocumentHidden() && canUseWorkbenchOverlay();
     return {
-      search: destination?.kind === 'chat' && !queueReview && !queueEdit ? {
+      search: source ? {
         select: queueSelection,
+        editFirst: first && {
+          item: first.item,
+          start(field: HTMLTextAreaElement) {
+            const cur = ref.current;
+            const select = queueSelection.current;
+            if (!select || !valid() || !queueEditOrigin?.() || cur.composerRevision !== draftRevision ||
+                cur.preferences.keymapOverrides !== state.preferences.keymapOverrides ||
+                cur.draft || !acceptsQueueDraft(cur) || composeInput.target.current?.field !== field ||
+                !visibleHoldEditor(cur) || pendingStop.current || pendingDraft.current ||
+                runningSessionIdsOf(cur.board).includes(source.owner.sessionId) !== cur.board.busy ||
+                !currentQueueChoice(source, first) || !matchesSavedQueues(withoutPending(queuesRef.current))) return false;
+            select(first, 'edit');
+            return queueEdits.editing(activeQueue)?.item === first.item;
+          },
+        },
         open(anchor: HTMLElement | null) {
-          const valid = () => current() && canMove() && queueClient.current.mounted &&
-            queueClient.current.revision === queueRevision && !activeQueue.some(item => item.sending) &&
-            !streamDocumentHidden() && canUseWorkbenchOverlay();
           if (!valid() || !queueSelection.current ||
               document.querySelector('[aria-modal="true"],dialog[open],[data-queue-lifted]')) return;
           if (!matchesSavedQueues(withoutPending(queuesRef.current))) {
             pushToast('warning', 'The saved queue changed. Reload before searching.');
             return;
           }
-          setQueuePicker({ source: { items: activeQueue, owner: destination, turn: queueTargetTurn?.turn },
-            anchor, current: valid });
+          setQueuePicker({ source, anchor, current: valid });
         },
       } : undefined,
       editor: {
@@ -23440,7 +23468,7 @@ export function App() {
     };
   }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle,
     queueWithdrawal, withdrawalDisabled, queueHeld, queueBusy, queueTurn, queueEdits, queueEdit, queueDestination,
-    queueRevision, draftRevision, composeInput.target]);
+    queueRevision, draftRevision, queueEditOrigin, state.preferences.keymapOverrides, composeInput.target]);
   const runningSessionIds = runningSessionIdsOf(board);
   const hasRunning = runningSessionIds.length > 0;
   // Index only the immutable local list. Running ownership and the mutable
@@ -26779,6 +26807,7 @@ export function App() {
               ownsDictation={primaryAvailable ? ownsPrimaryPrompt : undefined}
               mcpSkillSignal={primaryAvailable && !state.shellMode && isTauri() ? mcpSkillSignal : undefined}
               promptHistory={primaryAvailable ? promptHistory : undefined}
+              editFirstQueued={queueActions?.search?.editFirst}
               sessionFindOpen={state.findOpen}
               sessionId={board.activeSessionId}
               onShell={enterShell}

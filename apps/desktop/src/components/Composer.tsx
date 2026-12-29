@@ -206,6 +206,8 @@ import { describeError } from '../lib/format';
 import { goalCommand, isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand } from '../lib/secretCommands';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
 import { canReviewFromField, queueEnterKey, type ReviewFirstQueued } from '../lib/queueEnter';
+import { firstPromptVisible } from '../lib/queueFocus';
+import type { FirstQueuedEdit } from '../lib/queueSearch';
 import { homeSessionTitle } from '../lib/home';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import {
@@ -294,6 +296,45 @@ function useFieldSizing(textareaRef: RefObject<HTMLTextAreaElement | null>) {
 
 function editablePrompt(field: HTMLTextAreaElement | null): field is HTMLTextAreaElement {
   return !!field && !field.disabled && !field.readOnly;
+}
+
+const queueList = () => document.querySelector<HTMLOListElement>('[data-testid="followup-queue"] .followup-queue-list');
+
+function firstEditVisible(edit: FirstQueuedEdit) {
+  const list = queueList();
+  const row = list?.firstElementChild;
+  const label = row?.querySelector<HTMLElement>('[data-queue-text]');
+  return row?.getAttribute('data-queue-index') === '0' && label?.title === edit.item.text &&
+    !label.classList.contains('is-checking') && !!row.querySelector('[data-queue-edit]:enabled') &&
+    !list?.querySelector('[data-queue-lifted]') &&
+    firstPromptVisible(list, edit.item);
+}
+
+// Scrolling, compact mode and keyboard dragging can hide the first prompt
+// without changing the queue. Keep the hint in sync and recheck on keydown.
+function useVisibleQueueEdit(edit: FirstQueuedEdit | undefined) {
+  const [visible, setVisible] = useState(false);
+  useLayoutEffect(() => {
+    const list = edit && queueList();
+    if (!edit || !list) {
+      setVisible(false);
+      return;
+    }
+    const update = () => setVisible(firstEditVisible(edit));
+    const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : undefined;
+    resize?.observe(list);
+    const changes = new MutationObserver(update);
+    changes.observe(list, { subtree: true, childList: true, attributes: true,
+      attributeFilter: ['hidden', 'disabled', 'data-queue-lifted', 'data-queue-item', 'title', 'class'] });
+    list.addEventListener('scroll', update);
+    update();
+    return () => {
+      resize?.disconnect();
+      changes.disconnect();
+      list.removeEventListener('scroll', update);
+    };
+  }, [edit]);
+  return visible ? edit : undefined;
 }
 
 // Reveal the focused control or completion inside its own list. Scrolling
@@ -464,6 +505,7 @@ function ComposerImpl({
   fastBlocked,
   onToggleFast,
   promptHistory,
+  editFirstQueued,
   sessionFindOpen = false,
   historyCount,
   historyCursor,
@@ -590,6 +632,7 @@ function ComposerImpl({
   onToggleFast?: () => void;
   /** Primary editor only. Search never changes the saved draft until an explicit pick. */
   promptHistory?: PromptHistorySource;
+  editFirstQueued?: FirstQueuedEdit;
   /** While open, transcript Find owns Ctrl+G even if the prompt has focus. */
   sessionFindOpen?: boolean;
   /** Number of sent prompts available for ArrowUp/ArrowDown recall. */
@@ -1103,9 +1146,12 @@ function ComposerImpl({
   const pasteShortcut = useMemo(() => !Object.keys(keymap.byChord).some(
     chord => chord === 'Mod+Shift+V' || chord.startsWith('Mod+Shift+V '),
   ), [keymap]);
-  const historyKeys = useMemo(() => {
+  const { historyKeys, editQueuedKey } = useMemo(() => {
     const strokes = new Set(Object.keys(keymap.byChord).flatMap(binding => binding.split(' ')));
-    return { undoShortcut: !strokes.has('Mod+Z'), redoShortcut: !strokes.has(keymap.isMac ? 'Mod+Shift+Z' : 'Mod+Y') };
+    return {
+      historyKeys: { undoShortcut: !strokes.has('Mod+Z'), redoShortcut: !strokes.has(keymap.isMac ? 'Mod+Shift+Z' : 'Mod+Y') },
+      editQueuedKey: !strokes.has('Mod+ArrowUp'),
+    };
   }, [keymap]);
   const pasteReceipt = useMemo(() => ({}), [pasteOwner, editorKey, ownsDictation, historySignal, pasteShortcut]);
   const [expandedOwner, setExpandedOwner] = useState<object | null>(null);
@@ -1337,11 +1383,14 @@ function ComposerImpl({
     source: PromptHistorySource; entries: string[]; signal: number;
   } | null>(null);
   const [historyPreview, setHistoryPreview] = useState('');
-  const canSearch = promptHistory && historyCount > 0 && historyCursor === null && !value &&
+  const emptyPrompt = historyCursor === null && !value &&
     !locked && !popupOpen && !modelPickerOpen && !plusOpen && !projectMenuOpen && !worktreeMenuOpen &&
     !agentOpen && !accessOpen && !attachmentBusy && !plusBusy && !dragActive && !dictation.status &&
     !cancelling && !quotes.length && !attachments.length && !composing;
+  const canSearch = promptHistory && historyCount > 0 && emptyPrompt;
   const searching = canSearch && historySearch?.source === promptHistory && historySearch.signal === focusSignal;
+  const queueEdit = useVisibleQueueEdit(emptyPrompt && editQueuedKey && !historySearch && !sessionFindOpen &&
+    !permissionOpen && !workspaceReview ? editFirstQueued : undefined);
   useLayoutEffect(() => {
     if (historySearch && !searching) {
       setHistorySearch(null);
@@ -2836,6 +2885,18 @@ function ComposerImpl({
       }
     }
 
+    if (event.key === 'ArrowUp' && platform && !event.shiftKey && !event.altKey &&
+        !event.getModifierState('AltGraph') && !event.repeat && !binding && queueEdit &&
+        !reader.current && !mediaEdit.current && event.currentTarget === document.activeElement &&
+        !event.currentTarget.value && !event.currentTarget.dataset.composing && editablePrompt(event.currentTarget) &&
+        !document.querySelector('[aria-modal="true"], [role="menu"], dialog[open], .prompt-history') &&
+        !resolveKeymapAction(event.nativeEvent, keymap, keymap.isMac) &&
+        firstEditVisible(queueEdit) && queueEdit.start(event.currentTarget)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+
     if (event.key === 'ArrowUp' && event.shiftKey && !event.ctrlKey && !event.metaKey &&
         !event.altKey && !event.repeat && !binding && canSearch && !historySearch && !reader.current &&
         !mediaEdit.current && event.currentTarget === document.activeElement && !event.currentTarget.value &&
@@ -3593,11 +3654,13 @@ function ComposerImpl({
             popupOpen && !changedChoice && items.length > 0 ? `${listId}-option-${active}` : undefined
           }
           aria-keyshortcuts={[keys.aria, voiceReady?.aria, canSearch && 'Shift+ArrowUp', reviewShortcut && 'F4',
+            queueEdit && ariaKeyshortcutsForChord('Mod+ArrowUp', keymap.isMac),
             popupOpen && items.length > 0 && pickerAliases(keymap)].filter(Boolean).join(' ') || undefined}
           title={[queueReview ? busyHint : busy ? keys.promptBusy : keys.promptIdle,
             voiceReady && voiceReady.label + ' dictates into this draft', historyCount > 0 && !popupOpen &&
             (historyCursor === null ? '↑ at the start recalls sent prompts' : '↑ or ↓ at either end moves through sent prompts'),
-            canSearch && 'Shift+↑ searches sent prompts'].filter(Boolean).join(' · ')}
+            canSearch && 'Shift+↑ searches sent prompts',
+            queueEdit && formatChord('Mod+ArrowUp', keymap.isMac) + ' edits the first queued prompt'].filter(Boolean).join(' · ')}
           spellCheck={!local && spellcheck}
           autoComplete={local ? 'off' : undefined}
           autoCorrect={local ? 'off' : undefined}

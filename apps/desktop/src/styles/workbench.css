@@ -3004,6 +3004,31 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   overflow: auto;
   user-select: text;
 }
+.unsent-attachments {
+  max-height: min(17cqh, 130px);
+  margin: 4px 0;
+  padding: 2px 8px 2px 28px;
+  background: var(--surface-main);
+  border-radius: 5px;
+  color: var(--text-primary);
+  overflow: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+}
+@container workbench-shell (max-height: 420px) {
+  .unsent-attachments { max-height: min(12cqh, 44px); margin-block: 2px; }
+}
+.unsent-attachments:focus-visible { outline: 1px solid var(--text-secondary); outline-offset: -1px; }
+.unsent-attachments li::marker { color: var(--text-muted); }
+.unsent-attachments li > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+  padding-block: 3px;
+}
+.unsent-attachments bdi { overflow-wrap: anywhere; }
+.unsent-attachments .muted { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .unsent-actions { display: flex; align-items: center; gap: 2px; }
 .unsent-limit { padding: 5px 10px; font-size: 12px; overflow-wrap: anywhere; }
 .turn-undo-bar {

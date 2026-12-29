@@ -493,13 +493,13 @@ impl Setting {
                 _ => "Ring for questions, approvals and successful chats in open tabs. Silent in Mini scrollback.",
             },
             Self::FileContext => "Show file references and local editor selections.",
-            Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
+            Self::PasteSummary => "Fold large pastes while editing. The prompt keeps the full text.",
             Self::MiniReplay => "Next Mini launch shows up to 1000 recent messages or hides history. Model context stays intact. Scrollback needs --scrollback.",
             Self::MiniReplies => "Next Mini launch can hide tool steps until F12. Approvals and errors stay visible. --quiet or --show-steps overrides.",
             Self::MiniFooter => "Compact uses two lines and hides partial replies. Detailed adds current context and visible tokens when available.",
             Self::TurnSummary => "Mini shows time, steps, tokens and final context when reported. Auto hides at low verbosity. Existing scrollback is unchanged.",
-            Self::SessionImages => "Preview sent images and expanded tool images in an idle color chat. Off in Mini. Ctrl+X I opens attachments.",
-            Self::ImagePreviews => "Show staged images in a full-screen prompt when space and color allow. Ctrl+X I opens the full preview.",
+            Self::SessionImages => "Preview sent images and expanded tool images in an idle color chat. Off in Mini.",
+            Self::ImagePreviews => "Show staged images in a full-screen prompt when space and color allow.",
             Self::Sidebar => "Usage, task progress and MCP connections on wide primary chats (over 120 columns). Click a section heading to save its fold. Hidden in Mini.",
             Self::Colors => "Auto follows NO_COLOR. Launch flags --mono and --color override this setting.",
             Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X or the optional F11.",
@@ -1161,6 +1161,18 @@ impl Latest {
 }
 
 impl AppState {
+    pub(super) fn setting_details(&self, setting: Setting) -> Option<String> {
+        let (key, action) = match setting {
+            Setting::FileContext => return Some(self.file_context_hint()),
+            Setting::PasteSummary => (self.fixed_leader_hint("v"), "reveals folded pastes"),
+            Setting::SessionImages => (self.session_media_key(), "opens attachments"),
+            Setting::ImagePreviews => (self.staged_media_key(), "opens the full preview"),
+            _ => return None,
+        };
+        let key = key?;
+        Some(format!("{key} {action}. {}", setting.hint(self.view)))
+    }
+
     pub(super) fn file_context_hint(&self) -> String {
         use super::editor_context::Action;
         let mut hint = Setting::FileContext.hint(self.view).to_owned();

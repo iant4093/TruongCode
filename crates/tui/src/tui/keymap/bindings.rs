@@ -30,6 +30,9 @@ impl Stroke {
     // Only an open, unfiltered key browser can use these Ctrl+Alt
     // combinations. They may produce ordinary text on AltGr layouts.
     pub(super) fn browser_key(raw: &str) -> Option<Self> {
+        if !raw.is_ascii() || raw.len() > 48 || raw.bytes().any(|b| b.is_ascii_control()) {
+            return None;
+        }
         let token = raw.trim().to_ascii_lowercase();
         let Some(rest) = token.strip_prefix("ctrl+alt+") else {
             return Self::parse(raw);

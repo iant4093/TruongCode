@@ -612,15 +612,24 @@ impl AppState {
                     }
                     return Vec::new();
                 }
-                if matches!(self.overlay, Overlay::Help)
-                    && self.help_filter.is_some()
-                    && self.prompt_available()
-                {
-                    self.filter_help_key(KeyEvent {
-                        modifiers: KeyModifiers::NONE,
-                        ..key
-                    });
-                    return Vec::new();
+                if matches!(self.overlay, Overlay::Help) && self.prompt_available() {
+                    if self.help_filter.is_some() {
+                        self.filter_help_key(KeyEvent {
+                            modifiers: KeyModifiers::NONE,
+                            ..key
+                        });
+                        return Vec::new();
+                    }
+                    // The unfiltered shortcut list is read-only. Keep the
+                    // original modifiers and never turn AltGr into a plain
+                    // key or route it into any editable field behind it.
+                    if self.help_scroll.browser.is_some()
+                        && key.kind == KeyEventKind::Press
+                        && self.browse_help_key(key)
+                    {
+                        self.suppress_repeat = true;
+                        return Vec::new();
+                    }
                 }
                 return self.edit_altgr(key, ch);
             }

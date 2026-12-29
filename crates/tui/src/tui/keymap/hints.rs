@@ -141,6 +141,28 @@ impl AppState {
         self.first_live_key([key])
     }
 
+    // A shared key opens the draft viewer while files are staged. A
+    // session-only hint must then use another key, or omit the shortcut.
+    pub(in crate::tui) fn session_media_key(&self) -> Option<String> {
+        // A mapped shortcut uses the palette's native-command check. The
+        // built-in leader chord still opens the viewer directly.
+        if self.keymap.get(Action::Media).is_some() && !self.media_command_present() {
+            return None;
+        }
+        self.first_live_key(self.keymap.active(Action::Media).into_iter().filter(|key| {
+            !self.has_files() || self.keymap.bound(*key) != Some(Action::PromptMedia)
+        }))
+    }
+
+    pub(in crate::tui) fn draft_media_key(&self) -> Option<String> {
+        self.worker_parent.is_none().then_some(())?;
+        self.first_live_key(self.keymap.active(Action::PromptMedia))
+    }
+
+    pub(in crate::tui) fn staged_media_key(&self) -> Option<String> {
+        self.draft_media_key().or_else(|| self.session_media_key())
+    }
+
     pub(in crate::tui) fn editor_context_key(
         &self,
         action: crate::tui::editor_context::Action,

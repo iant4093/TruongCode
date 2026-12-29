@@ -1301,6 +1301,111 @@ fn mapped_chat_copy_keeps_the_image_paste_default_unless_explicitly_reassigned()
 }
 
 #[test]
+fn live_attachment_hints_keep_file_labels_and_paste_text_independent_of_key_names() {
+    use KeyCode::*;
+    for mini in [false, true] {
+        let mut s = state(r#"{"keybinds":{"leader":["f11","ctrl+x"]}}"#);
+        s.mini_replay = mini.then_some(30);
+        s.composer.set_text("λ @foo");
+        s.insert_workspace_file("foo", 0, 2, "Ctrl+X G tips.txt");
+        let file = s.composer.text();
+        let paste = "first\nsecond\nthird";
+        s.handle_paste(paste);
+        let draft = s.composer.text();
+        assert_eq!(draft, format!("{file}{paste}"));
+        let footer = "Path only · Ctrl+X G tips.txt · F11 G   F11 V show paste";
+        assert_eq!(s.context_hint().as_deref(), Some(footer));
+        let boundary = "Path only · Ctrl+X G tips.txt · F11 G";
+        assert_eq!(
+            s.context_hint_for(boundary.chars().count()).as_deref(),
+            Some(boundary)
+        );
+        let narrow = s.context_hint_for(boundary.chars().count() - 1).unwrap();
+        assert!(!narrow.contains("F11"));
+        assert!(narrow.contains("Ctrl+X G tips.txt"));
+        let frame = visible_hint_frame(&mut s);
+        assert!(frame.contains("Ctrl+X G tips.txt · F11 G") && frame.contains("F11 V show paste"));
+        assert!(!frame.contains("second"));
+        assert!(press(&mut s, F(11), NONE).is_empty());
+        assert!(press(&mut s, Char('v'), NONE).is_empty());
+        let shown = visible_hint_frame(&mut s);
+        assert!(shown.contains("F11 V fold paste") && shown.contains("second"));
+        assert!(press(&mut s, F(11), NONE).is_empty());
+        assert!(press(&mut s, Char('g'), NONE).is_empty());
+        assert_eq!(s.composer.cursor(), 2);
+        assert_eq!(s.composer.text(), draft);
+        assert!(s.composer.history().is_empty());
+        for profile in [
+            r#"{"leader":"none"}"#,
+            r#"{"session.copy.id":"<leader>g","session.copy":"<leader>v"}"#,
+        ] {
+            s.keymap = serde_json::from_str(profile).unwrap();
+            assert_eq!(
+                s.context_hint().as_deref(),
+                Some("Path only · Ctrl+X G tips.txt   Expanded paste")
+            );
+            let frame = visible_hint_frame(&mut s);
+            assert!(!frame.contains("Ctrl+X V") && !frame.contains("tips.txt · Ctrl+X G"));
+            assert_eq!(s.composer.text(), draft);
+            assert_eq!(s.composer.cursor(), 2);
+        }
+    }
+}
+
+#[test]
+fn live_attachment_hints_rank_the_current_session_draft_and_paste_shortcuts() {
+    use crate::tui::{
+        completions::{BuiltinCommand, SlashCommand},
+        display::{settings::Labels, Setting},
+    };
+    let cmd = SlashCommand::builtin(BuiltinCommand::Media);
+    let shared = state(r#"{"session.media.view":"<leader>i","prompt.images.view":"<leader>i"}"#);
+    assert!(shared
+        .keymap
+        .rows(shared.view, true)
+        .iter()
+        .any(|(key, label)| {
+            key == "Ctrl+X I" && label.contains("shared keys prefer staged files")
+        }));
+    let mut s = state(r#"{"leader":"f11","prompt.images.view":"f5","session.media.view":"f6"}"#);
+    assert_eq!(s.command_description(&cmd, None), "Browse attachments · F6");
+    assert_eq!(s.command_description(&cmd, Some(21)), "Browse attachments");
+    let labels = Labels::new(&s);
+    for (setting, key) in [
+        (Setting::ImagePreviews, "F5"),
+        (Setting::SessionImages, "F6"),
+        (Setting::PasteSummary, "F11 V"),
+    ] {
+        let hint = labels.hint(setting, s.view);
+        assert!(hint.contains(key) && !hint.contains("Ctrl+X"), "{hint}");
+        assert!(setting
+            .navigation_score(&key.to_lowercase(), labels.get(setting), Some(hint))
+            .is_some());
+        assert!(setting
+            .navigation_score("ctrl+x", labels.get(setting), Some(hint))
+            .is_none());
+    }
+    s.keymap = serde_json::from_str(
+        r#"{"leader":"none","session.media.view":"<leader>i","prompt.images.view":"none"}"#,
+    )
+    .unwrap();
+    let labels = Labels::new(&s);
+    for setting in [
+        Setting::ImagePreviews,
+        Setting::SessionImages,
+        Setting::PasteSummary,
+    ] {
+        let hint = labels.hint(setting, s.view);
+        assert!(
+            !hint.contains("Ctrl+X") && !hint.contains("Unbound"),
+            "{hint}"
+        );
+    }
+    assert_eq!(s.command_description(&cmd, None), "Browse attachments");
+    assert!(s.overlay.is_none() && s.composer.is_empty());
+}
+
+#[test]
 fn editor_context_shortcuts_reflect_displaced_disabled_and_active_leaders() {
     use crate::tui::editor_context::Action as Context;
     let mut s = state(
@@ -2323,4 +2428,45 @@ fn key_browser_scoped_navigation_preserves_the_page_and_never_arms_a_leader() {
     assert_eq!(s.help_scroll.browser.unwrap().label(), "All keys");
     assert!(s.composer.is_empty());
     assert!(!s.leader_pending());
+}
+
+#[test]
+fn browser_brackets_preserve_windows_altgr_text_outside_the_unfiltered_list() {
+    let bracket = |state: &mut AppState, key: char, kind, windows| {
+        let event = KeyEvent::new_with_kind(KeyCode::Char(key), CTRL | Mods::ALT, kind);
+        assert!(state
+            .handle_platform_key(event, Instant::now(), windows, || panic!("no secrets"))
+            .is_empty());
+    };
+    for windows in [true, false] {
+        let mut s = state("{}");
+        s.composer.set_text("unsent");
+        s.open_help();
+        press(&mut s, KeyCode::Tab, NONE);
+        bracket(&mut s, ']', KeyEventKind::Press, windows);
+        assert_eq!(s.help_scroll.browser.unwrap().label(), "Changes");
+        bracket(&mut s, ']', KeyEventKind::Repeat, windows);
+        bracket(&mut s, '[', KeyEventKind::Release, windows);
+        assert_eq!(s.help_scroll.browser.unwrap().label(), "Changes");
+        bracket(&mut s, '[', KeyEventKind::Press, windows);
+        assert_eq!(s.help_scroll.browser.unwrap().label(), "All keys");
+        assert_eq!(s.composer.text(), "unsent");
+    }
+    let mut s = state("{}");
+    bracket(&mut s, '[', KeyEventKind::Press, true);
+    assert_eq!(s.composer.text(), "[");
+    s.open_help();
+    press(&mut s, KeyCode::Tab, NONE);
+    press(&mut s, KeyCode::Char('/'), NONE);
+    bracket(&mut s, ']', KeyEventKind::Press, true);
+    assert_eq!(s.help_filter.as_ref().unwrap().query, "]");
+    assert_eq!(s.help_scroll.browser.unwrap().label(), "All keys");
+    assert_eq!(s.composer.text(), "[");
+    for invalid in [
+        "ctrl+alt+]\n".to_owned(),
+        " ".repeat(50) + "ctrl+alt+[",
+        "ctrl+alt+]\u{2002}".to_owned(),
+    ] {
+        assert!(Action::KeysNext.parse(&invalid).is_none());
+    }
 }

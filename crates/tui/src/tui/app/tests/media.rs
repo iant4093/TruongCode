@@ -297,6 +297,155 @@ async fn zoom_and_pan_are_clamped_to_visible_pixels_and_do_not_consume_a_removal
 }
 
 #[tokio::test]
+async fn live_attachment_hints_distinguish_a_shared_draft_chord_from_the_loaded_session() {
+    use crate::tui::{
+        completions::{BuiltinCommand, SlashCommand},
+        display::{settings::Labels, Setting},
+    };
+    let endpoint = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(30);
+        let cmd = SlashCommand::builtin(BuiltinCommand::Media);
+        host.state.keymap = serde_json::from_str(
+            r#"{"keybinds":{
+            "leader":["f11","ctrl+x"], "prompt.images.view":"<leader>i",
+            "session.media.view":["<leader>i","f6"]
+        }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            host.state.command_description(&cmd, None),
+            "Browse attachments · F11 I"
+        );
+        fixture.write_workspace_file("draft.pdf", "%PDF-1.7\nMEDIA_PRIVATE\n%%EOF");
+        submit_draft(&mut host, "/attach draft.pdf").await;
+        std::fs::remove_file(fixture.workspace.join("draft.pdf")).unwrap();
+        host.state.composer.set_text("editing");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        let staged = display(&mut host, 110, 32);
+        assert!(
+            staged.contains("F11 I view") && !staged.contains("MEDIA_PRIVATE"),
+            "{staged}"
+        );
+        let narrow = display(&mut host, 19, 24);
+        assert!(!narrow.contains("F11") && !narrow.contains("MEDIA_PRIVATE"));
+        assert_eq!(
+            host.state.command_description(&cmd, None),
+            "Browse attachments · F6"
+        );
+        let labels = Labels::new(&host.state);
+        assert!(labels
+            .hint(Setting::SessionImages, host.state.view)
+            .starts_with("F6 "));
+        assert!(labels
+            .hint(Setting::ImagePreviews, host.state.view)
+            .starts_with("F11 I "));
+        for (query, expected, wrong) in [
+            ("session.media.view", "F6", "F11 I"),
+            ("prompt.images.view", "F11 I", "F6"),
+        ] {
+            host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+            host.state.handle_paste(query);
+            display(&mut host, 110, 32);
+            let Overlay::Palette(menu) = &host.state.overlay else {
+                panic!("missing palette")
+            };
+            let key = menu.rows[menu.selected].shortcut_hint(&host.state);
+            assert_eq!(key, expected);
+            assert!(!key.contains(wrong));
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.composer.text(), "editing");
+        }
+        host.state.open_media(host.session_id, true);
+        assert!(matches!(host.state.transcript.last(),
+            Some(TranscriptEntry::Notice{text, ..}) if text.starts_with("Use F6 ")));
+        host.state.keymap = serde_json::from_str(
+            r#"{"prompt.images.view":"none","session.media.view":"none","session.copy.id":"<leader>i"}"#
+        ).unwrap();
+        host.state.open_media(host.session_id, true);
+        assert!(matches!(host.state.transcript.last(),
+            Some(TranscriptEntry::Notice{text, ..}) if text.starts_with("Use Ctrl+P ") && !text.contains("Ctrl+X I")));
+        assert_eq!(
+            host.state.command_description(&cmd, None),
+            "Browse attachments"
+        );
+        let unbound = display(&mut host, 110, 32);
+        assert!(unbound.contains("Ctrl+P draft attachments") && !unbound.contains("Ctrl+X I"));
+        assert!(host.state.overlay.is_none() && host.state.has_files());
+        assert_eq!(host.state.composer.text(), "editing");
+        assert_eq!(host.state.composer.cursor(), cursor);
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn live_attachment_hints_use_only_a_session_key_on_an_unavailable_sent_thumbnail() {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    sent_images(&mut host, &["sent.png"]);
+    host.state.view.session_images = true;
+    host.state.composer.set_text("still typing");
+    session_frame(&mut host, 90, 30);
+    let mut event = session_image_event(&mut host).await;
+    let Background::Media {
+        ref mut preview, ..
+    } = event
+    else {
+        panic!()
+    };
+    *preview = None;
+    host.handle_background(event).await;
+    for (profile, expected) in [
+        ("{}", "Ctrl+X I"),
+        (r#"{"leader":"f11"}"#, "F11 I"),
+        (
+            r#"{"session.media.view":"<leader>b","prompt.images.view":"<leader>i"}"#,
+            "Ctrl+X B",
+        ),
+        (r#"{"prompt.images.view":"<leader>i"}"#, "Ctrl+P media"),
+        (
+            r#"{"leader":"none","session.media.view":"<leader>i,f6"}"#,
+            "F6",
+        ),
+    ] {
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        let screen = session_frame(&mut host, 90, 30);
+        assert!(screen.contains(expected), "{profile}: {screen}");
+        if profile != "{}" {
+            assert!(!screen.contains("Ctrl+X I"));
+        }
+        assert!(!screen.contains("iVBOR"));
+        assert!(host.bg_rx.try_recv().is_err());
+        assert_eq!(host.state.composer.text(), "still typing");
+    }
+    // A custom /media must never be advertised as a safe fallback for a
+    // missing native viewer. Its name may refer to arbitrary prompt text.
+    let shadowed = host
+        .state
+        .commands
+        .iter_mut()
+        .find(|command| command.name == "media")
+        .unwrap();
+    shadowed.kind = crate::tui::completions::SlashCommandKind::Custom;
+    host.state.keymap = serde_json::from_str(r#"{"session.media.view":"f6"}"#).unwrap();
+    let hidden = session_frame(&mut host, 90, 30);
+    assert!(hidden.contains("Unavailable") && !hidden.contains("Ctrl+P media"));
+    assert!(host.state.session_media_key().is_none());
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    assert!(host.state.overlay.is_none() && host.state.composer.text() == "still typing");
+    host.state.keymap = Default::default();
+    assert_eq!(host.state.session_media_key().as_deref(), Some("Ctrl+X I"));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn prompt_navigation_profile_limits_the_draft_gallery_and_leaves_session_browsing_intact() {
     let _media = MEDIA_TEST.lock().await;
     let endpoint = MockAnthropic::start().await;

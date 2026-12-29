@@ -4140,6 +4140,7 @@ dependencies = [
  "opencode-providers",
  "opencode-storage",
  "opencode-tools",
+ "portable-pty",
  "ratatui",
  "reqwest",
  "rusqlite",

@@ -1545,6 +1545,103 @@ fn visibility_shortcuts_never_reveal_hidden_text_through_old_or_modified_keys() 
 }
 
 #[test]
+fn live_attachment_hints_match_settings_results_and_paste_controls_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, id) = Pty::session_fixture(
+            dir,
+            "http://127.0.0.1:1",
+            &[mode],
+            Some("1"),
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"leader":"f11","prompt.images.view":"f5","session.media.view":"f6"}"#;
+        fs::write(&keys, profile).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"\x1b[200~BEFORE_FOLD\nPRIVATE_FOLD\nAFTER_FOLD\x1b[201~");
+        screen.check(
+            &mut term,
+            &["[Pasted 3 lines]", "F11 V show paste"],
+            &["Ctrl+X V", "PRIVATE_FOLD"],
+        );
+        term.send(b"\x1b[23~v");
+        screen.check(
+            &mut term,
+            &["PRIVATE_FOLD", "F11 V fold paste"],
+            &["Ctrl+X V"],
+        );
+        term.send(b"\x1b[23~v");
+        screen.check(
+            &mut term,
+            &["[Pasted 3 lines]", "F11 V show paste"],
+            &["PRIVATE_FOLD"],
+        );
+        for (query, name, label) in [
+            (
+                "image previews f5",
+                "Image previews",
+                "F5 opens the full preview",
+            ),
+            (
+                "session images f6",
+                "Session images",
+                "F6 opens attachments",
+            ),
+            (
+                "paste summary f11",
+                "Paste summary",
+                "F11 V reveals folded pastes",
+            ),
+        ] {
+            term.send(format!("\x10{query}").as_bytes());
+            screen.wait(&mut term, &["Commands", &format!("{query}▌"), name]);
+            term.send(b"\r");
+            let stale = ["Ctrl+X V", "Ctrl+X I", "PRIVATE_FOLD"];
+            screen.check(
+                &mut term,
+                &["Transcript display", &format!("› {name}"), label],
+                &stale,
+            );
+            term.send(format!("/{query}").as_bytes());
+            screen.check(
+                &mut term,
+                &["Search settings · 1 match", &format!("› {name}"), label],
+                &stale,
+            );
+            term.send(b"\x12");
+            screen.check(&mut term, &["Reset one setting", name, label], &stale);
+            term.send(b"\x1b");
+            screen.wait(&mut term, &["Search settings", &format!("› {name}")]);
+            term.send(format!("\x15{} ctrl+x", name.to_lowercase()).as_bytes());
+            screen.wait(&mut term, &["No matching settings"]);
+            term.send(b"\x1bOR");
+            screen.check(
+                &mut term,
+                &["[Pasted 3 lines]", "F11 V show paste"],
+                &["PRIVATE_FOLD", "Search settings"],
+            );
+        }
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        assert!(!paths.data_dir.join("tui-view.json").exists());
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("PRIVATE_FOLD") && !primary.contains("image previews f5"));
+    }
+}
+
+#[test]
 fn chat_copy_profiles_review_the_loaded_chat_only_and_preserve_the_draft() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();

@@ -3765,8 +3765,8 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
         .len()
         .clamp(1, composer_row_limit(state));
     if compact_prompt(state) {
-        // Mini has no bottom border on which to show the current selection.
-        return visible as u16 + u16::from(state.editor_in_prompt().is_some());
+        // Mini has no bottom border on which to show the current context.
+        return visible as u16 + u16::from(state.context_hint().is_some());
     }
     let file_rows = if state.inline_attachments(inner) {
         0
@@ -3889,11 +3889,18 @@ fn render_composer(
     } else if state.has_fast_prefix() {
         " Fast · estimated 2× token cost · Enter to review ".to_owned()
     } else if state.has_files() {
-        format!(
-            " {} staged · {} view · /detach N ",
-            state.pending_files.iter().len(),
-            state.short_hint("session.media.view", "Ctrl+X I", "/media")
-        )
+        let mut title = format!(" {} staged ", state.pending_files.iter().len());
+        let browse = state
+            .staged_media_key()
+            .map(|key| format!("· {key} view "))
+            .unwrap_or_else(|| "· Ctrl+P draft attachments ".to_owned());
+        let width = usize::from(area.width.saturating_sub(3));
+        for label in [browse.as_str(), "· /detach N "] {
+            if Span::raw(&title).width() + Span::raw(label).width() <= width {
+                title.push_str(label);
+            }
+        }
+        title
     } else if state.overlay.is_completion() {
         " prompt · completion open ".to_owned()
     } else {
@@ -3935,19 +3942,26 @@ fn render_composer(
             "! "
         };
         frame.render_widget(Block::new().style(Style::new().bg(theme.ink)), area);
+        let mut inner = Rect::new(area.x + 2, area.y, area.width - 2, area.height);
+        if let Some(label) = state
+            .context_hint_for(usize::from(inner.width))
+            .filter(|_| area.height > 1)
+        {
+            // Keep Mini's input and insertion cursor anchored above the
+            // footer when a new file or folded paste adds a shortcut.
+            frame.render_widget(hint(label), Rect::new(inner.x, inner.y, inner.width, 1));
+            inner.y += 1;
+            inner.height -= 1;
+        }
         frame.render_widget(
             Span::styled(glyph, Style::new().fg(accent).add_modifier(Modifier::BOLD)),
-            area,
+            Rect::new(area.x, inner.y, 2, 1),
         );
-        let mut inner = Rect::new(area.x + 2, area.y, area.width - 2, area.height);
-        if let Some(selection) = state.editor_in_prompt().filter(|_| area.height > 1) {
-            inner.height -= 1;
-            let footer = Rect::new(inner.x, inner.bottom(), inner.width, 1);
-            frame.render_widget(hint(selection.hint(state)), footer);
-        }
         inner
     } else {
-        let block = if let Some(label) = state.context_hint() {
+        let block = if let Some(label) =
+            state.context_hint_for(usize::from(area.width.saturating_sub(2)))
+        {
             block.title_bottom(hint(label))
         } else {
             block
@@ -9150,6 +9164,11 @@ fn render_help(
     };
     let binding = |(key, action): &(&str, &'static str)| {
         let (key, action) = state.keymap.help_group(key, action);
+        let key = if key == "Ctrl+X I or /media" && !state.media_command_present() {
+            "Ctrl+X I"
+        } else {
+            key
+        };
         let label = match key.strip_prefix("Ctrl+X ") {
             Some(rest) if filter.is_some() => {
                 // "Ctrl+X D / U" should also be found by typing "Ctrl+X U".

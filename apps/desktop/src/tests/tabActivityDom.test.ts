@@ -256,6 +256,59 @@ describe('completion while the displayed chat is inactive', () => {
   const unread = () => JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY) ?? '{}').unread ?? [];
   const boots = () => host.invoke.mock.calls.filter(([name]) => name === 'bootstrap').length;
 
+  it.each(['late blur', 'stale focus', 'hidden without blur'])(
+    'keeps an active reply unread after %s until the page is actually in front', async cause => {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      running = [first.id];
+      await mount();
+      if (cause === 'hidden without blur') {
+        hidden.mockReturnValue(true);
+      } else {
+        vi.mocked(document.hasFocus).mockReturnValue(false);
+        if (cause === 'stale focus') {
+          await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+        }
+      }
+      running = [];
+      await finish('completed', first.id);
+      expect(unread()).toEqual([first.id]);
+      expect(current().dataset.unread).toBe('true');
+      if (cause === 'hidden without blur') {
+        hidden.mockReturnValue(false);
+        await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+      } else {
+        await windowFocus(true);
+      }
+      expect(unread()).toEqual([]);
+    });
+
+  it.each(['hidden', 'unfocused'])('does not acknowledge a tab whose load finishes %s', async cause => {
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ unread: [task.id, second.id] }));
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    running = [];
+    await mount();
+    let release!: () => void;
+    const opening = new Promise<void>((resolve) => { release = resolve; });
+    const dispatch = host.invoke.getMockImplementation()!;
+    host.invoke.mockImplementation(async (name: string, args?: unknown) => {
+      if (name === 'load_session') await opening;
+      return dispatch(name, args);
+    });
+    await act(async () => tab('task').click());
+    expect(host.invoke.mock.calls.filter(([name]) => name === 'load_session')).toHaveLength(1);
+    if (cause === 'hidden') hidden.mockReturnValue(true);
+    else vi.mocked(document.hasFocus).mockReturnValue(false);
+    await act(async () => release());
+    expect(tab('task').getAttribute('aria-selected')).toBe('true');
+    expect(unread()).toEqual([task.id, second.id]);
+    hidden.mockReturnValue(false);
+    await windowFocus(true);
+    // Returning alone must not claim a mark that predates this view.
+    expect(unread()).toEqual([task.id, second.id]);
+    await act(async () => tab('task').click());
+    expect(unread()).toEqual([second.id]);
+  });
+
   it.each([false, true])('never claims a prior unread mark on an unfocused restore (hidden=%s)', async (hidden) => {
     localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ unread: [first.id, second.id] }));
     vi.mocked(document.hasFocus).mockReturnValue(false);

@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { enqueuePrompt, MAX_QUEUE_ITEMS, MAX_QUEUE_PROMPT_LENGTH, type EnqueueOptions } from '../lib/followups';
 import { promptHits } from '../lib/promptHistory';
-import { currentQueueChoice, queueChoices } from '../lib/queueSearch';
+import { currentQueueChoice, firstQueueChoice, queueChoices } from '../lib/queueSearch';
 import { SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 const owner = { kind: 'chat', sessionId: SESSION_ID, workspace: '/work', createdAt: 10 } as const;
@@ -71,4 +71,29 @@ it('binds the selected item, owner, position and exact eligibility without a rep
   expect(currentQueueChoice({ ...source, owner: { ...owner, createdAt: 12 } }, row)).toBe(false);
   second.text += ' changed';
   expect(currentQueueChoice(source, row)).toBe(false);
+});
+
+it('addresses the actual first ordinary queued prompt only, including a verified restored row', () => {
+  const first = queued('First 🧰', { id: 'first' });
+  const last = queued('Other', { id: 'last' });
+  const quoted = queued('Ordinary question', { quotes: [
+    { id: 'q1', role: 'user', text: 'Source', turnId: 't1', messageId: 'a1' },
+  ] });
+  const source = { owner, items: [first, last], turn };
+  const selected = firstQueueChoice(source)!;
+  expect(selected.item).toBe(first);
+  expect(firstQueueChoice({ owner, items: [{ ...first }, last] })?.position).toBe(1);
+  expect(currentQueueChoice({ ...source, items: [last, first] }, selected)).toBe(false);
+  for (const blocked of [quoted, queued('password=example'), queued('!ls'), queued('\u200d/rebuild'),
+    queued('expanded', { typed: undefined, omitRecall: true }),
+    queued('override', { overrides: { agent: 'build', model: null, subtask: false } }),
+    { ...first, recall: undefined }, { ...first, text: 'Replacement' },
+    { ...first, target: { ...owner, createdAt: 17 } }]) {
+    expect(firstQueueChoice({ ...source, items: [blocked, last] })).toBeUndefined();
+  }
+  for (const blocked of [{ ...first }, { ...last, sending: true as const },
+    { ...last, delivery: { attempt: '1'.repeat(32), destination: owner } }]) {
+    expect(firstQueueChoice({ ...source, items: [first, blocked] })).toBeUndefined();
+  }
+  expect(firstQueueChoice({ ...source, items: [] })).toBeUndefined();
 });

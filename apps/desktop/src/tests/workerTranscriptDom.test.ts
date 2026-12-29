@@ -967,6 +967,36 @@ describe('Generate title', () => {
     return command;
   }
 
+  it.each(['creation', 'model', 'mode', 'agent'])('retires an open title review on a same-name %s change', async field => {
+    await mount(false, false, 'build');
+    await rename();
+    const form = input().form!;
+    const suggest = generate()!;
+    const revised = {
+      ...owner,
+      ...(field === 'creation' && { created_at: owner.created_at + 1 }),
+      ...(field === 'model' && { model_id: 'replacement' }),
+      ...(field === 'mode' && { mode: 'plan' as const }),
+    };
+    const after = { ...snapshot(revised, false), mode: revised.mode, model_id: revised.model_id,
+      sessions: [worker, revised], ...(field === 'agent' && { agent: 'designer' }) };
+    const calls = requests('bootstrap').length;
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) =>
+      name === 'bootstrap' ? after : host(name, ...args));
+    await act(async () => bridge.agentEvent?.({
+      payload: { type: 'turn_finished', session_id: owner.id, reason: 'completed', steps: 1 },
+    }));
+    expect(requests('bootstrap').length).toBeGreaterThan(calls);
+    expect(input()).toBeNull();
+    await act(async () => {
+      suggest.click();
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(requests('generate_title')).toEqual([]);
+    expect(requests('rename_session')).toEqual([]);
+  });
+
   it('leaves manual text untouched through a suggestion, failed retry and explicit adoption before Save', async () => {
     await mount(false, false, 'build');
     await rename();

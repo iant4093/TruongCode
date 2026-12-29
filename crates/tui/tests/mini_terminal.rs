@@ -4469,6 +4469,15 @@ fn repeating_folded_paste_once_reveals_one_private_block_in_both_layouts() {
             assert_eq!(frame.matches(row).count(), 1, "{frame:?}");
         }
         assert!(!frame.contains("Pasted 3 lines"));
+        // Both layouts keep their normal caret row while displaying the
+        // active fold shortcut. Mini places it above the whole input.
+        assert!(frame.contains("Ctrl+X V fold paste"), "{frame:?}");
+        if mini {
+            assert!(
+                frame.find("Ctrl+X V fold paste").unwrap()
+                    < frame.find("FIRST_PRIVATE_ROW").unwrap()
+            );
+        }
         term.send(b"\x18v");
         term.wait("Pasted");
         term.wait_for_draft_frame("lines]");

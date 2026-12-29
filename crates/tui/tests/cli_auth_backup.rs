@@ -184,3 +184,43 @@ fn opencode_import_requires_a_selected_provider_private_terminal_and_no_secret_f
         assert!(!tmp.path().join("data/opencode-rs/auth.toml").exists());
     }
 }
+
+#[test]
+fn encrypted_stdout_requires_an_explicit_scope_and_excludes_file_output_and_secret_flags() {
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            ["opencode-rs", "auth", "export"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    for args in [["--all", "--stdout"], ["openai", "--stdout"]] {
+        assert!(parse(&args).is_ok());
+    }
+    for args in [
+        &["--stdout"][..],
+        &["--stdout", "openai", "--all"],
+        &["--all", "--stdout", "-o", "file"],
+        &["--all", "--stdout", "--passphrase", "synthetic"],
+        &["--all", "--stdout", "--plaintext"],
+        &["--all", "--stdout", "--json"],
+    ] {
+        assert!(parse(args).is_err());
+    }
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+        .args(["auth", "export", "--all", "--stdout"])
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("XDG_DATA_HOME", root.path())
+        .env("XDG_CONFIG_HOME", root.path())
+        .env("XDG_STATE_HOME", root.path())
+        .env("LOCALAPPDATA", root.path())
+        .env("APPDATA", root.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
+}

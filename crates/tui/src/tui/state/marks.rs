@@ -1005,11 +1005,22 @@ impl AppState {
     }
 
     pub(in crate::tui) fn context_hint(&self) -> Option<String> {
+        self.context_hint_for(usize::MAX)
+    }
+
+    pub(in crate::tui) fn context_hint_for(&self, width: usize) -> Option<String> {
+        use ratatui::text::Span;
+
         if self.user_shell != UserShell::Off || self.composer.command_prefix() {
             return None;
         }
         let composer = &self.composer;
         let mut hints = Vec::new();
+        // Never clip a key into a different accelerator. Keep the source
+        // label and folded status even if their shortcuts will not fit.
+        let remaining = |hints: &[String]| {
+            width.saturating_sub(hints.iter().map(|s| Span::raw(s).width() + 3).sum())
+        };
         if self.view.file_context {
             if let Some(selection) = self.current_editor() {
                 hints.push(selection.hint(self));
@@ -1028,16 +1039,30 @@ impl AppState {
                 } else {
                     "Path only"
                 };
-                hints.push(format!("{status} · {label} · Ctrl+X G"));
+                let mut file = format!("{status} · {label}");
+                if let Some(key) = self.fixed_leader_hint("g") {
+                    if Span::raw(&file).width() + 3 + Span::raw(&key).width() <= remaining(&hints) {
+                        file.push_str(&format!(" · {key}"));
+                    }
+                }
+                hints.push(file);
             }
         }
         if self.view.paste_summary && composer.marks.has_paste() {
-            let action = if composer.marks.has_folded_paste() {
-                "show"
+            let (action, status) = if composer.marks.has_folded_paste() {
+                ("show", "Folded paste")
             } else {
-                "fold"
+                ("fold", "Expanded paste")
             };
-            hints.push(format!("Ctrl+X V {action} paste"));
+            let hint = self
+                .fixed_leader_hint("v")
+                .map(|key| format!("{key} {action} paste"))
+                .filter(|label| Span::raw(label).width() <= remaining(&hints));
+            if let Some(label) = hint {
+                hints.push(label);
+            } else if hints.is_empty() || status.len() <= remaining(&hints) {
+                hints.push(status.to_owned());
+            }
         }
         (!hints.is_empty()).then(|| hints.join("   "))
     }

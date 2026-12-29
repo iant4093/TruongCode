@@ -137,18 +137,46 @@ impl Review {
     }
 }
 
-pub(super) fn export(provider: Option<&str>, all: bool, output: &Path) -> Result<i32, CliError> {
+fn redirected_stdout() -> Result<(), CliError> {
+    if io::stdout().is_terminal() {
+        return Err(CliError::Message(
+            "Redirect stdout to receive an encrypted backup or choose a new file with --output."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn export(
+    provider: Option<&str>,
+    all: bool,
+    output: Option<&Path>,
+    stdout: bool,
+) -> Result<i32, CliError> {
     require_terminal()?;
     if all == provider.is_some() {
         return Err(CliError::Message("Choose a provider or --all.".into()));
     }
-    if output.try_exists()? {
-        return Err(CliError::Message(
-            "Choose a new backup file. The destination already exists.".into(),
-        ));
-    }
+    let destination = match (output, stdout) {
+        (Some(path), false) => {
+            if path.try_exists()? {
+                return Err(CliError::Message(
+                    "Choose a new backup file. The destination already exists.".into(),
+                ));
+            }
+            Some((path, Destination::capture(path)?))
+        }
+        (None, true) => {
+            redirected_stdout()?;
+            None
+        }
+        _ => {
+            return Err(CliError::Message(
+                "Choose either --output or --stdout.".into(),
+            ))
+        }
+    };
     let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
-    let destination = Destination::capture(output)?;
     let review = Review::capture(&paths)?;
     // Only prompt for a selection that existed at review time. The store and
     // catalog are still checked again after confirmation.
@@ -176,9 +204,19 @@ pub(super) fn export(provider: Option<&str>, all: bool, output: &Path) -> Result
         &review.accounts,
     )?;
     drop(password);
-    destination.verify(output)?;
-    write_new(output, &bytes)?;
-    eprintln!("Encrypted backup saved. Keep the passphrase separately.");
+    if let Some((path, destination)) = destination {
+        destination.verify(path)?;
+        write_new(path, &bytes)?;
+        eprintln!("Encrypted backup saved. Keep the passphrase separately.");
+    } else {
+        // Do not leak status text into a pipeline. Only the fully encoded,
+        // revalidated backup is written, after both private prompts.
+        redirected_stdout()?;
+        let mut out = io::stdout().lock();
+        out.write_all(&bytes)?;
+        out.flush()?;
+        eprintln!("Encrypted backup written to stdout. Keep the passphrase separately.");
+    }
     Ok(EXIT_SUCCESS)
 }
 

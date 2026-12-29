@@ -1310,3 +1310,104 @@ it.each([true, false])('requires fresh Keep and independent Send after appending
   expect(direct[0].attachments).toEqual(withFile ? [{ name: 'brief.pdf', media_type: 'application/pdf', data: pdf }] : undefined);
   expect(reads).toEqual(['src/preview.ts']);
 });
+
+const disclosure = () => host.querySelector<HTMLDetailsElement>('.unsent-card details')!;
+const attachmentLabels = () => [...host.querySelectorAll('.unsent-attachments bdi')].map(e => e.textContent);
+async function toggleDisclosure() {
+  const details = disclosure();
+  await click(details.querySelector('summary')!);
+  await act(async () => { details.dispatchEvent(new Event('toggle')); });
+}
+
+it('lists distinct held files with the same name in composer order only on explicit review', async () => {
+  const requests = await busyFiles();
+  await attach('brief.pdf', pdf, 'application/pdf');
+  await attach();
+  await attach('brief-2.pdf', pdf, 'application/pdf');
+  await click(hold());
+  const before = [...read];
+  expect(disclosure().querySelector('summary')?.getAttribute('aria-description')).toBe('4 attachments · 0 quotes');
+  expect(host.innerHTML).not.toMatch(/brief|資料|JVBER|iVBOR/);
+  await toggleDisclosure();
+  expect(document.activeElement).toBe(disclosure().querySelector('summary'));
+  expect(attachmentLabels()).toEqual(['@brief.pdf', '@brief-3.pdf', '@資料-例-café-.png', '@brief-2.pdf']);
+  const list = disclosure().querySelector('ol')!;
+  expect(list.tabIndex).toBe(0);
+  const doc = 'PDF · ' + atob(pdf).length + ' B';
+  expect([...list.querySelectorAll('.muted')].map(row => row.textContent)).toEqual([doc, doc, 'Image · 8 B', doc]);
+  expect(list.querySelector('img, audio, video, a, iframe, button')).toBeNull();
+  expect(disclosure().innerHTML).not.toMatch(/data:image|JVBER|iVBOR/);
+  await toggleDisclosure();
+  expect(attachmentLabels()).toEqual([]);
+  expect(host.innerHTML).not.toMatch(/brief|資料|JVBER|iVBOR/);
+  expect(JSON.stringify(localStorage)).not.toMatch(/brief|資料|JVBER|iVBOR/);
+  expect(requests).toEqual([]);
+  expect(read).toEqual(before);
+});
+
+it('keeps attachment labels bounded and inert without revealing URI-like names or paths', async () => {
+  await busyFiles();
+  await attach('data:private_name.pdf', pdf, 'application/pdf');
+  await attach('folder/秘密/報告 12.pdf', pdf, 'application/pdf');
+  await attach('あ'.repeat(110) + '.png');
+  await click(hold());
+  await toggleDisclosure();
+  const labels = attachmentLabels();
+  expect(labels.slice(0, 3)).toEqual(['@brief.pdf', 'Attachment 2', '@報告-12.pdf']);
+  expect(labels).toHaveLength(4);
+  expect(Array.from(labels[3]!)).toHaveLength(96);
+  expect(disclosure().innerHTML).not.toMatch(/private_name|folder|秘密|data:|JVBER|iVBOR/);
+});
+
+it('closes an attachment review on row, cancellation or chat replacement and ignores the retired disclosure', async () => {
+  const requests = await busyFiles();
+  await click(hold());
+  await attach('latest.pdf', pdf, 'application/pdf');
+  await click(fileAction('Queue after turn')!);
+  await toggleDisclosure();
+  const scheduled = disclosure();
+  expect(attachmentLabels()).toEqual(['@latest.pdf']);
+  await click(fileAction('Hold instead')!);
+  expect(scheduled.isConnected).toBe(false);
+  expect(attachmentLabels()).toEqual([]);
+  await toggleDisclosure();
+  const latest = disclosure();
+  expect(attachmentLabels()).toEqual(['@latest.pdf']);
+  const picker = host.querySelector<HTMLSelectElement>('select[aria-label="Choose an unsent message"]')!;
+  await act(async () => {
+    picker.selectedIndex = 1;
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(latest.isConnected).toBe(false);
+  await act(async () => { latest.dispatchEvent(new Event('toggle')); });
+  expect(attachmentLabels()).toEqual([]);
+  await toggleDisclosure();
+  expect(attachmentLabels()).toEqual(['@brief.pdf']);
+  await pick(other.id);
+  expect(disclosure()).toBeNull();
+  await pick(first.id);
+  expect(attachmentLabels()).toEqual([]);
+  await completeFiles();
+  expect(requests).toEqual([]);
+});
+
+it('reviewing queued attachments leaves the displayed draft and previously scheduled delivery unchanged', async () => {
+  const requests = await busyFiles();
+  await attach();
+  await type('Check the files');
+  await click(fileAction('Queue after turn')!);
+  await type('Another thought');
+  await toggleDisclosure();
+  expect(attachmentLabels()).toEqual(['@brief.pdf', '@資料-例-café-.png']);
+  expect(disclosure().querySelector('pre')?.textContent).toBe('Check the files');
+  expect(requests).toEqual([]);
+  await completeFiles();
+  expect(attachmentLabels()).toEqual([]);
+  expect(requests).toHaveLength(1);
+  expect(requests[0].attachments).toEqual([
+    { name: 'brief.pdf', media_type: 'application/pdf', data: pdf },
+    { name: photo, media_type: 'image/png', data: png },
+  ]);
+  expect(editor().value).toBe('Another thought');
+  expect(read).toEqual(['brief.pdf', photo]);
+});

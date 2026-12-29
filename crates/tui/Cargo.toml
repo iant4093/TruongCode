@@ -66,4 +66,5 @@ objc2-app-kit = { workspace = true, features = ["NSPasteboard"] }
 windows-sys = { workspace = true, features = ["Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Pipes"] }
 
 [dev-dependencies]
+portable-pty.workspace = true
 rusqlite.workspace = true

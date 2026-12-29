@@ -21,7 +21,7 @@ const LIMIT: usize = 96;
 pub(in crate::tui) struct Labels {
     thinking: String,
     tools: String,
-    file_context: String,
+    details: Vec<(Setting, String)>,
 }
 
 impl Labels {
@@ -37,12 +37,17 @@ impl Labels {
         Self {
             thinking: title("Thinking", Action::Thinking, "F6"),
             tools: title("Tool details", Action::Tools, "F7"),
-            file_context: state.file_context_hint(),
+            details: Setting::ALL
+                .into_iter()
+                .filter_map(|entry| state.setting_details(entry).map(|hint| (entry, hint)))
+                .collect(),
         }
     }
 
     fn details(&self, setting: Setting) -> Option<&str> {
-        (setting == Setting::FileContext).then_some(self.file_context.as_str())
+        self.details
+            .iter()
+            .find_map(|(entry, hint)| (*entry == setting).then_some(hint.as_str()))
     }
 
     pub(in crate::tui) fn hint(&self, setting: Setting, view: TranscriptDisplay) -> &str {

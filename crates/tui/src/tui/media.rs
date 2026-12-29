@@ -560,6 +560,14 @@ impl AppState {
         (ratatui::text::Span::raw(&caption).width() + 2 <= width).then_some((caption, count))
     }
 
+    pub(super) fn media_command_present(&self) -> bool {
+        use super::completions::{BuiltinCommand, SlashCommandKind};
+        self.commands.iter().any(|command| {
+            command.name == BuiltinCommand::Media.name()
+                && command.kind == SlashCommandKind::Builtin(BuiltinCommand::Media)
+        })
+    }
+
     pub(super) fn request_media(&mut self, slash: bool) -> Vec<Effect> {
         self.suppress_repeat = true;
         let Some(session) = self.session_id else {
@@ -692,10 +700,14 @@ impl AppState {
                 || self.composer.cursor() != self.composer.chars().len()
                 || !self.composer.text().starts_with('/')
             {
-                self.push_notice(
-                    NoticeKind::Warning,
-                    "Use Ctrl+X I to keep editing this prompt.",
-                );
+                let message = if let Some(key) = self.session_media_key() {
+                    format!("Use {key} to keep editing this prompt.")
+                } else if self.media_command_present() {
+                    "Use Ctrl+P and choose Browse attachments to keep editing this prompt.".into()
+                } else {
+                    "Gallery unavailable. Kept this draft.".into()
+                };
+                self.push_notice(NoticeKind::Warning, message);
                 return;
             }
             self.composer.clear();

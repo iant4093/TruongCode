@@ -223,12 +223,10 @@ impl CompactTarget {
     fn matches(&self, state: &Inner, runtime: &Runtime, session: &SessionRecord) -> bool {
         self.created_at == session.created_at
             && self.session_model == session.model_id
+            && self.mode == state.mode
             && self.chat.ensure_idle(state).is_ok()
-            && self.chat.owns_paired_prompt(self.mode, state, runtime)
-            && runtime.repository.unarchived_session_owners(&[session.id], false).is_ok_and(|owners| {
-                matches!(owners.as_slice(), [(id, workspace, created)] if
-                    *id == session.id && workspace == &self.chat.workspace && *created == self.created_at)
-            })
+            && self.chat.check(state, runtime).is_ok()
+            && state.reviewed_primary(runtime).is_some()
     }
 }
 
@@ -539,7 +537,8 @@ impl TitleTarget {
         {
             return Err(changed());
         }
-        if state.session_turn_busy(self.session_id)
+        if state.pending_new_session
+            || state.session_turn_busy(self.session_id)
             || state
                 .running
                 .values()
@@ -547,13 +546,9 @@ impl TitleTarget {
         {
             return Err("Finish the running turn before generating a title.".to_owned());
         }
-        runtime
-            .repository
-            .get_session(self.session_id)
-            .map_err(|e| format!("Could not read the chat: {e}"))?
-            .filter(|s| {
-                s.title == self.title && s.workspace_path == self.workspace && s.parent_id.is_none()
-            })
+        state
+            .reviewed_primary(runtime)
+            .filter(|row| row.title == self.title)
             .ok_or_else(changed)
     }
 }
@@ -1518,6 +1513,32 @@ impl Inner {
             return Err(format!("session `{id}` belongs to a different workspace"));
         }
         Ok(SessionOwner::capture(&row))
+    }
+
+    /// A title preview and a summary both route existing conversation
+    /// content to a provider. The displayed row may be older than storage,
+    /// even if the chat id and visible title are still identical.
+    fn reviewed_primary(&self, runtime: &Runtime) -> Option<SessionRecord> {
+        let displayed = self.session.as_ref()?;
+        let row = SessionOwner::capture(displayed).read(runtime).ok()?;
+        if row.parent_id.is_some()
+            || row.model_id != displayed.model_id
+            || row.mode != displayed.mode
+            || row.mode != self.mode
+        {
+            return None;
+        }
+        let agent = runtime.repository.get_session_agent(row.id).ok()?;
+        if agent.as_deref().unwrap_or(DEFAULT_AGENT_ID) != self.agent {
+            return None;
+        }
+        let owners = runtime
+            .repository
+            .unarchived_session_owners(&[row.id], false)
+            .ok()?;
+        matches!(owners.as_slice(), [(id, workspace, created)] if
+            *id == row.id && workspace == &row.workspace_path && *created == row.created_at)
+        .then_some(row)
     }
 
     fn check_display_owner(&self, runtime: &Runtime) -> Result<(), String> {

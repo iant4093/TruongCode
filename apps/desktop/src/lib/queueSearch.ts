@@ -1,7 +1,7 @@
 import type { QueueTarget, SteerTurn } from '../contract';
 import {
   canReturnToDraft, canSteerQueued, MAX_QUEUE_ITEMS, MAX_QUEUE_PROMPT_LENGTH, queuedQuestionStart,
-  queuedRecall, sameQueueTarget, type QueuedPrompt,
+  plainSteerText, queuedRecall, sameQueueTarget, type QueuedPrompt,
 } from './followups';
 import { ordinaryPrompt } from './promptHistory';
 
@@ -19,6 +19,24 @@ export interface QueueChoice {
 }
 
 export type SelectQueued = (choice: QueueChoice, action: 'edit' | 'review') => void;
+
+export interface FirstQueuedEdit {
+  item: QueuedPrompt;
+  start: (field: HTMLTextAreaElement) => boolean;
+}
+
+// The shortcut addresses slot one, never the first search hit. Leave
+// quoted questions, command expansions and uncertain deliveries to review.
+export function firstQueueChoice(source: QueueSource): QueueChoice | undefined {
+  const { items, owner } = source;
+  const first = items[0];
+  if (!first || items.length > MAX_QUEUE_ITEMS || first.quotePreview ||
+      items.some((item, index) => item.sending || item.delivery || !sameQueueTarget(item.target, owner) ||
+        (index > 0 && item.id === first.id))) return;
+  const choice = queueChoices({ ...source, items: [first] })[0];
+  if (choice && plainSteerText(choice.text) && ordinaryPrompt(first.text) === choice.text &&
+      !/^[\s\p{Cc}\p{Cf}\u2065]*(?:[!/]|$)/u.test(choice.text)) return choice;
+}
 
 // Search only the question the user supplied. Even matching on hidden
 // context, command expansions or a credential could disclose their text.

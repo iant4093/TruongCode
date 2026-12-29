@@ -1024,3 +1024,85 @@ fn malformed_opencode_stdin_never_prompts_or_prints_an_input_fragment() {
         assert!(!lab.paths.auth_file.exists());
     }
 }
+
+fn stream_backup(lab: &Lab, scope: &str, capture: bool) -> Pty {
+    let mut command = export_command(
+        lab.root.path(),
+        &lab.paths.workspace_root,
+        &["auth", "export", scope, "--stdout"],
+    );
+    command.env("OPENCODE_RS_MODELS", &lab.catalog);
+    Pty::attach(command, capture)
+}
+
+#[test]
+fn encrypted_stdout_rejects_a_terminal_and_writes_nothing_on_cancellation_or_stale_review() {
+    let lab = Lab::new();
+    lab.seed();
+    let mut direct = stream_backup(&lab, "--all", false);
+    wait_for_export_exit(&mut direct, 1);
+    let text = String::from_utf8(direct.bytes.clone()).unwrap();
+    assert!(text.contains("Redirect stdout"));
+    assert!(!text.contains(BEGIN));
+    for stale in [false, true] {
+        let mut term = stream_backup(&lab, "alpha", true);
+        term.wait(BEGIN);
+        enter(&mut term);
+        term.wait(AGAIN);
+        if stale {
+            lab.store()
+                .save_profile("alpha", "work", "synthetic-replacement")
+                .unwrap();
+            enter(&mut term);
+        } else {
+            term.send(b"\x1b");
+        }
+        let text = finish(term, 1);
+        assert!(!text.contains("written to stdout"));
+    }
+    assert!(!lab.path().exists());
+}
+
+#[test]
+fn encrypted_stdout_round_trips_one_or_all_providers_through_private_stdin_restore() {
+    let source = Lab::new();
+    source.seed();
+    let before = source.store().load().unwrap();
+    for scope in ["alpha", "--all"] {
+        let mut out = stream_backup(&source, scope, true);
+        out.wait(BEGIN);
+        assert_eq!(flags(&out.slave) & libc::ECHO, 0);
+        enter(&mut out);
+        out.wait(AGAIN);
+        assert_eq!(flags(&out.slave) & libc::ECHO, 0);
+        enter(&mut out);
+        let bytes = finish_export(&mut out, 0);
+        let terminal = String::from_utf8(out.bytes.clone()).unwrap();
+        assert!(terminal.contains("written to stdout"));
+        assert!(!bytes.is_empty());
+        let ciphertext = String::from_utf8_lossy(&bytes);
+        for hidden in [KEY, PASS, "synthetic-", "127.0.0.1", "TEST_ACCOUNT_"] {
+            assert!(!terminal.contains(hidden) && !ciphertext.contains(hidden));
+        }
+        for prompt in [BEGIN, AGAIN, "written to stdout"] {
+            assert!(!ciphertext.contains(prompt));
+        }
+        assert!(!source.path().exists());
+        let target = Lab::new();
+        let mut input = pipe_import(&target);
+        input.child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        input.wait(RESTORE);
+        assert!(!target.paths.auth_file.exists());
+        enter(&mut input);
+        let message = finish_pipe(input, 0);
+        assert!(message.contains("Restored"));
+        let saved = target.store().load().unwrap();
+        assert_eq!(saved.providers["alpha"], before.providers["alpha"]);
+        if scope == "--all" {
+            assert_eq!(saved, before);
+        } else {
+            assert_eq!(saved.providers.len(), 1);
+        }
+    }
+    assert_eq!(source.store().load().unwrap(), before);
+}

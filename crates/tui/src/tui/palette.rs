@@ -288,8 +288,17 @@ impl Row {
         if self.transcript_command().is_some() {
             return state.fold_key(self.key);
         }
-        if self.action == Action::Native(Builtin::PasteImage) {
-            return std::borrow::Cow::Owned(state.fixed_leader_hint("y").unwrap_or_default());
+        match self.action {
+            Action::Native(Builtin::PasteImage) => {
+                return std::borrow::Cow::Owned(state.fixed_leader_hint("y").unwrap_or_default());
+            }
+            Action::Native(Builtin::Media) => {
+                return std::borrow::Cow::Owned(state.session_media_key().unwrap_or_default());
+            }
+            Action::PromptMedia { .. } => {
+                return std::borrow::Cow::Owned(state.draft_media_key().unwrap_or_default());
+            }
+            _ => {}
         }
         let id = if matches!(self.action, Action::Setting(_)) {
             Edit::Settings.id()
@@ -366,7 +375,7 @@ impl Row {
         if let Action::Setting(index) = self.action {
             let query = query.strip_prefix("settings ").unwrap_or(query);
             if let Some(score) = Setting::ALL.get(index).and_then(|entry| {
-                let details = (*entry == Setting::FileContext).then(|| state.file_context_hint());
+                let details = state.setting_details(*entry);
                 entry.navigation_score(query, &self.title, details.as_deref())
             }) {
                 return Some(score);

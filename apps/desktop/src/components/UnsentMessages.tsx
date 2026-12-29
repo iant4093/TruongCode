@@ -1,6 +1,9 @@
 import { RotateCcw, X } from 'lucide-react';
-import { useEffect, useRef, useState, type ComponentProps } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
 import { MAX_UNSENT_MEDIA_BYTES, MAX_UNSENT_MESSAGES, type UnsentMessage } from '../lib/sendRecovery';
+import { attachmentChoices } from '../lib/attachmentMentions';
+import { attachmentKind, isPendingContext, MAX_ATTACHMENT_COUNT, type PendingAttachment } from '../lib/attachments';
+import { formatFileSize } from '../lib/files';
 import { composePromptWithQuotes } from '../lib/messageQuotes';
 import { isDetachedExcerpt } from '../lib/sourceCommentQuotes';
 import type { QueuedFiles } from '../lib/queuedFiles';
@@ -60,20 +63,59 @@ export function HeldControl({ guard = true, onClick, ...props }: ComponentProps<
     }} />;
 }
 
+// Use the same bounded, duplicate-aware labels and order as the composer.
+// Only mount this list while the user is reviewing this particular tray.
+function AttachmentList({ files }: { files: readonly PendingAttachment[] }) {
+  const list = useRef<HTMLOListElement>(null);
+  useLayoutEffect(() => {
+    // Compact windows can otherwise expand the entire list below the fold.
+    // Scroll just this bounded panel, leaving focus on the summary.
+    const node = list.current;
+    const panel = node?.closest<HTMLElement>('.unsent-messages');
+    const summary = node?.previousElementSibling;
+    if (!node || !panel || !summary) return;
+    const view = panel.getBoundingClientRect();
+    const shift = Math.min(summary.getBoundingClientRect().top - view.top,
+      node.getBoundingClientRect().bottom - view.bottom);
+    if (shift > 0 && view.height) panel.scrollTop += Math.ceil(shift * panel.clientHeight / view.height);
+  }, []);
+  if (!files.length || files.length > MAX_ATTACHMENT_COUNT) return null;
+  return (
+    <ol ref={list} className="unsent-attachments" aria-label="Attachments in order" tabIndex={0}>
+      {attachmentChoices(files).map(({ attachment: file, label, position }) => {
+        const safe = !/[\\/\p{Cc}\p{Cs}\p{Bidi_Control}]|^[\s\p{Cf}]*[a-z][a-z0-9+.-]*:/iu.test(file.name) &&
+          /^[\p{L}\p{M}\p{N}._-]{1,100}$/u.test(label) && /[\p{L}\p{N}]/u.test(label);
+        const kind = isPendingContext(file) && file.pasted ? 'Pasted text' : attachmentKind(file);
+        return <li key={position}>
+          <div>
+            <bdi>{safe ? '@' + label : 'Attachment ' + position}</bdi>
+            <span className="muted">
+              {kind}{Number.isSafeInteger(file.size) && file.size > 0 && ' · ' + formatFileSize(file.size)}
+            </span>
+          </div>
+        </li>;
+      })}
+    </ol>
+  );
+}
+
 function Review({ message, queued }: { message: UnsentMessage; queued: boolean }) {
   const [open, setOpen] = useState(false);
   const files = message.pendingAttachments.length;
   const quotes = message.quotes.length;
+  const counts = files + (files === 1 ? ' attachment' : ' attachments') +
+    ' · ' + quotes + (quotes === 1 ? ' quote' : ' quotes');
   return (
     <details onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary>{queued ? 'Review queued follow-up' : message.heldForReview ? 'Review held follow-up' : 'Review unsent message'}</summary>
+      <summary aria-description={counts}>
+        {queued ? 'Review queued follow-up' : message.heldForReview ? 'Review held follow-up' : 'Review unsent message'}
+      </summary>
       {open && <>
+        {message.heldForReview && files > 0 && <AttachmentList files={message.pendingAttachments} />}
         {message.heldForReview && quotes > 0
           ? <pre tabIndex={0} dir="auto">{composePromptWithQuotes(message.draft, message.quotes)}</pre>
           : message.draft && <pre tabIndex={0} dir="auto">{message.draft}</pre>}
-        <span className="muted">
-          {files} {files === 1 ? 'attachment' : 'attachments'} · {quotes} {quotes === 1 ? 'quote' : 'quotes'}
-        </span>
+        <span className="muted">{counts}</span>
       </>}
     </details>
   );
@@ -169,7 +211,7 @@ export function UnsentMessages({
               </HeldControl>
             </span>}
           </div>
-          <Review key={active.sequence} message={active} queued={isNext} />
+          <Review key={active.sequence + '/' + isNext} message={active} queued={isNext} />
           {isNext && automatic?.phase !== 'sending' &&
             <span className="muted">Stopping or leaving this chat keeps these files for review.</span>}
           {!isNext && !locked && <span className="muted">{held && busy ? 'Wait for this turn to finish, then restore to edit or send.'

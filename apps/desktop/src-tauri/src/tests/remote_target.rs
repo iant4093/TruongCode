@@ -624,3 +624,65 @@ async fn remote_new_can_leave_a_reviewed_turn_running_while_rename_requires_idle
     app.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewed_title_requests_and_renames_reject_archived_or_rerouted_chats() {
+    let provider =
+        MockProvider::start(vec![ScriptedTurn::new(text_turn("A private reply."))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, sink) = start_runtime(&fixture).await;
+    let row = app.new_session().await.unwrap().session;
+    let title = "Reviewed session";
+    let workspace = app.rename_session(title).await.unwrap().workspace_path;
+    let sent = app.send_prompt("An initial private prompt").await.unwrap();
+    wait_for_turn_finished(&sink, sent.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&app, EVENT_TIMEOUT).await;
+    let reviewed = || crate::app::TitleTarget {
+        session_id: row.id,
+        workspace: workspace.clone(),
+        title: title.to_owned(),
+    };
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let before = provider.request_count();
+    for reason in ["archived", "agent", "model", "mode"] {
+        match reason {
+            "archived" => repo.set_session_archived(row.id, true).unwrap(),
+            "agent" => {
+                repo.set_session_agent(row.id, Some("replacement")).unwrap();
+            }
+            "model" => {
+                repo.update_session_model(row.id, "different-model")
+                    .unwrap();
+            }
+            _ => {
+                repo.update_session_mode(row.id, AgentMode::Plan).unwrap();
+            }
+        }
+        let failure = app.generate_title(reviewed()).await.unwrap_err();
+        assert!(failure.contains("chat changed"), "{reason}: {failure}");
+        assert_eq!(provider.request_count(), before);
+        for candidate in [title, "New title"] {
+            let failure = app
+                .rename_checked(candidate, Some(reviewed()))
+                .await
+                .unwrap_err();
+            assert!(failure.contains("chat changed"), "{reason}: {failure}");
+        }
+        assert_eq!(repo.get_session(row.id).unwrap().unwrap().title, title);
+        repo.set_session_archived(row.id, false).unwrap();
+        repo.set_session_agent(row.id, None).unwrap();
+        repo.update_session_model(row.id, &row.model_id).unwrap();
+        repo.update_session_mode(row.id, row.mode).unwrap();
+    }
+    assert_eq!(
+        app.generate_title(reviewed()).await.unwrap(),
+        "Mock session title"
+    );
+    assert_eq!(provider.request_count(), before + 1);
+    assert_eq!(repo.get_session(row.id).unwrap().unwrap().title, title);
+    app.shutdown().await;
+    provider.shutdown().await;
+}
