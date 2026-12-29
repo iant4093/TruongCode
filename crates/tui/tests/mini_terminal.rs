@@ -2,6 +2,9 @@
 //! provider account, saved prompts or user clipboard are involved.
 #![cfg(unix)]
 
+#[path = "mini_terminal/cli_prompt.rs"]
+mod cli_prompt;
+
 #[path = "mini_terminal/assistant_palette.rs"]
 mod assistant_palette;
 #[path = "mini_terminal/model_effort.rs"]

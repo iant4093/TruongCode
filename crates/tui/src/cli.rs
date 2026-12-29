@@ -146,6 +146,7 @@ mod opencode_json;
 use opencode_json::RunStage;
 mod output_schema;
 mod progress;
+pub mod prompt;
 mod references;
 mod run_title;
 mod session_pager;

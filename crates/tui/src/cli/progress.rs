@@ -1,10 +1,10 @@
 //! A temporary stderr line owned by its caller. No raw mode, escape codes
 //! or independent writers. Drop before any other terminal output.
-use std::io::{self, IsTerminal, Write};
+use super::prompt::Output;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::Duration;
 
-const FRAMES: [&str; 3] = [".  ", ".. ", "..."];
 pub(super) const INTERVAL: Duration = Duration::from_millis(500);
 
 fn fits() -> bool {
@@ -26,16 +26,14 @@ fn enabled(data: &Path) -> bool {
 
 pub(super) struct Line {
     label: &'static str,
-    visible: bool,
-    frame: usize,
+    output: Output<io::Stderr>,
 }
 
 impl Line {
     pub(super) fn new(label: &'static str, data: &Path) -> Option<Self> {
         enabled(data).then_some(Self {
             label,
-            visible: false,
-            frame: 0,
+            output: Output::new(io::stderr(), 32).plain_progress(),
         })
     }
 
@@ -54,38 +52,19 @@ impl Line {
     }
 
     pub(super) fn visible(&self) -> bool {
-        self.visible
+        self.output.visible()
     }
 
     pub(super) fn tick(&mut self) -> bool {
-        fits() && self.advance().is_ok()
-    }
-
-    fn advance(&mut self) -> io::Result<()> {
-        let mut out = io::stderr().lock();
-        if self.visible {
-            out.write_all(b"\r")?;
-        }
-        self.visible = true;
-        write!(out, "{} {}", self.label, FRAMES[self.frame])?;
-        self.frame = (self.frame + 1) % FRAMES.len();
-        out.flush()
+        fits() && self.output.tick(self.label).is_ok()
     }
 }
 
 impl Drop for Line {
     fn drop(&mut self) {
-        if self.visible {
-            let mut out = io::stderr().lock();
-            if fits() {
-                let width = self.label.len() + 1 + FRAMES[0].len();
-                let _ = write!(out, "\r{:width$}\r", "");
-            } else {
-                // A resize may have wrapped the line. Leave it in place
-                // instead of attempting to erase any other terminal row.
-                let _ = writeln!(out);
-            }
-            let _ = out.flush();
+        if self.visible() && !fits() {
+            // A resize may have wrapped the line.
+            let _ = self.output.resize(0);
         }
     }
 }

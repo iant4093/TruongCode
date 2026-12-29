@@ -118,11 +118,15 @@ fn git_graph_private_replay_resizes_to_whole_fences_and_keeps_markdown_source() 
                 screen.wait(&mut term, &["Markdown", "Rendered"]);
                 term.send(b"\r\x1b[C");
                 screen.wait(&mut term, &["Markdown", "Source"]);
+                // The source behind Settings can already satisfy the
+                // content check. Wait for Escape to dismiss the overlay
+                // before sending Ctrl+C, otherwise the two inputs can
+                // arrive as one Alt-modified keystroke.
                 term.send(b"\x1b");
                 screen.check(
                     &mut term,
                     &["~~~mermaid", raw, "branch topic", "commit id: root"],
-                    &[merge],
+                    &[merge, "Markdown", "Source"],
                 );
             }
         }

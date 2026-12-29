@@ -30,7 +30,7 @@ pub(super) fn read_masked_input(prompt: Option<&str>, max_bytes: usize) -> io::R
 
 // The right side is stored in reverse scalar order. Inserting or deleting
 // in the middle does not shift a long suffix with each keypress.
-struct Editor {
+pub(super) struct Editor {
     left: Zeroizing<String>,
     right: Zeroizing<String>,
     max_bytes: usize,
@@ -60,7 +60,7 @@ fn pop(side: &mut Zeroizing<String>) -> Option<char> {
 }
 
 impl Editor {
-    fn new(max_bytes: usize) -> Self {
+    pub(super) fn new(max_bytes: usize) -> Self {
         Self {
             left: Zeroizing::default(),
             right: Zeroizing::default(),
@@ -69,7 +69,7 @@ impl Editor {
         }
     }
 
-    fn finish(mut self) -> io::Result<Zeroizing<String>> {
+    pub(super) fn finish(mut self) -> io::Result<Zeroizing<String>> {
         if self.too_long {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -80,13 +80,19 @@ impl Editor {
         Ok(self.left)
     }
 
+    // Used by ordinary (unmasked) command prompts only. Borrow the two
+    // halves so drawing never needs to duplicate the entire answer.
+    pub(super) fn halves(&self) -> (&str, &str) {
+        (&self.left, &self.right)
+    }
+
     fn end(&mut self) {
         while let Some(c) = pop(&mut self.right) {
             push(&mut self.left, c);
         }
     }
 
-    fn handle(&mut self, key: KeyEvent) -> io::Result<bool> {
+    pub(super) fn handle(&mut self, key: KeyEvent) -> io::Result<bool> {
         if key.kind == KeyEventKind::Release {
             return Ok(false);
         }
