@@ -155,6 +155,7 @@ import {
   type AttachmentStageResult,
   type PendingAttachment,
 } from '../lib/attachments';
+import { HeldControl } from './UnsentMessages';
 import {
   attachmentChoices, changedRange, insertAttachmentMention, matchingAttachments,
   moveAttachmentMarks, removeAttachmentMentions,
@@ -492,6 +493,9 @@ function ComposerImpl({
   onShell,
   onSend,
   onQueue,
+  onHold,
+  onQueueFiles,
+  holdKey,
   onSteer,
   reviewFirstQueued,
   onBackgroundShells,
@@ -675,6 +679,10 @@ function ComposerImpl({
   onSend: (source?: DirectSubmit) => void;
   /** Queue the current draft as a follow-up (busy Enter / Alt+Enter / Queue). */
   onQueue: (intent?: QueueIntent) => void;
+  /** Window-only, manual review. This never submits or joins the text queue. */
+  onHold?: () => void;
+  onQueueFiles?: () => void;
+  holdKey?: string;
   /**
    * T55: steer the running turn with the current draft (busy Enter under the
    * default Steer preference, or Alt+Enter under the Queue preference).
@@ -762,6 +770,7 @@ function ComposerImpl({
   const referenceFocus = useRef<HTMLElement | null>(null);
   const [attachmentBusy, setAttachmentBusy] = useState<'image' | 'document' | 'recording' | 'context' | null>(null);
   const previewId = useId();
+  const holdHint = useId();
   const [preview, setPreview] = useState<{ id: string; button: HTMLButtonElement } | null>(null);
   const previewFile = preview && attachments.find((file) => file.id === preview.id);
   useLayoutEffect(() => {
@@ -1867,7 +1876,14 @@ function ComposerImpl({
   const queueReview = reviewFirstQueued && busy && !cancelling && mentionable && !sessionFindOpen &&
     !workspaceReview && !value && !quotes.length && !attachments.length && keymap.byChord.Enter === 'composerSend'
     ? reviewFirstQueued : undefined;
-  const busyHint = queueReview ? 'Enter reviews the first queued prompt' : keys.busy;
+  const hold = busy && onHold && currentPrompt && mentionable && !workspaceReview && !sessionFindOpen;
+  const attachmentCount = (
+    <span className="composer-attachments-count" aria-hidden="true" data-testid="composer-attachments-count">
+      {attachments.length}/{MAX_ATTACHMENT_COUNT}
+    </span>
+  );
+  const busyHint = queueReview ? 'Enter reviews the first queued prompt' :
+    hold ? 'Send files when idle' : keys.busy;
   // Quick Open covers the editor. Only inspect the selection while it is
   // covered. The ordinary insertion target below still owns the edit.
   useImperativeHandle(quickMentionField, () => () => {
@@ -3339,6 +3355,22 @@ function ComposerImpl({
               aria-label={`Attached files (${attachments.length} of ${MAX_ATTACHMENT_COUNT})`}
               data-testid="composer-attachments"
             >
+              {hold && (
+                <span className="composer-hold" key={holdKey}>
+                  <HeldControl className="button" aria-describedby={holdHint}
+                    title="Keep this draft and its attachments in this window for manual review"
+                    onClick={() => { if (!reader.current && currentPrompt()) onHold(); }}>
+                    Hold for review
+                  </HeldControl>
+                  {onQueueFiles && <HeldControl className="button" aria-describedby={holdHint}
+                    title="Send with these files when this turn completes in the current chat"
+                    onClick={() => { if (!reader.current && currentPrompt()) onQueueFiles(); }}>
+                    Queue after turn
+                  </HeldControl>}
+                  <span id={holdHint}>Lost on close or reload</span>
+                  {attachmentCount}
+                </span>
+              )}
               {choices.map(({ attachment, label, position }) =>
                 !isPendingImage(attachment) ? (
                   <div
@@ -3432,13 +3464,7 @@ function ComposerImpl({
                   </div>
                 ),
               )}
-              <span
-                className="composer-attachments-count"
-                aria-hidden="true"
-                data-testid="composer-attachments-count"
-              >
-                {attachments.length}/{MAX_ATTACHMENT_COUNT}
-              </span>
+              {!hold && attachmentCount}
             </div>
           )}
           {previewFile && isPendingContext(previewFile) &&

@@ -2984,6 +2984,11 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 .unsent-card { margin-bottom: 0; padding: 6px 8px; }
 .unsent-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; }
 .unsent-picker > [role=status] { flex: 1 1 220px; }
+.unsent-messages[data-held] .unsent-picker > [role=status] { flex-basis: 132px; }
+@container workbench-shell (max-height: 420px) {
+  .unsent-messages[data-held] { max-height: min(26cqh, 86px); }
+  .unsent-messages[data-held] .unsent-card > div > .muted { display: none; }
+}
 .unsent-card .settings-select { flex: 1 1 74px; max-width: 160px; min-width: 0; }
 .unsent-card .button { padding-inline: 6px; }
 .unsent-card details { min-width: 0; }
@@ -25281,6 +25286,23 @@ button.composer-attachment-name:focus-visible {
 .composer-attachment-remove:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+.composer-hold {
+  display: inline-flex;
+  flex-wrap: wrap;
+  flex: 1 0 100%;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.3;
+}
+.composer-hold .button {
+  min-height: 26px;
+  padding: 3px 7px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .composer-attachments-count {

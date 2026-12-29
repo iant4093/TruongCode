@@ -2,11 +2,13 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { session, SESSION_ID, SESSION_ID_2 } from './fixtures';
 import {
-  afterExternalEdit, currentParkedFiles, reconcileAttachments, stillSaved, type ParkedFiles,
+  afterExternalEdit, canHoldFiles, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
+  reconcileAttachments, stillSaved, type ParkedFiles,
 } from '../lib/parkedAttachments';
 import { saveDrafts, DRAFTS_STORAGE_KEY, draftStorageKey } from '../lib/drafts';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { saveMarks } from '../lib/attachmentMentions';
+import { recoveryFull, MAX_UNSENT_MEDIA_BYTES, type UnsentMessage } from '../lib/sendRecovery';
 import type { PendingAttachment, PendingImage } from '../lib/attachments';
 
 type State = Parameters<typeof currentParkedFiles>[0];
@@ -138,4 +140,56 @@ it('bounds the list by both chat count and aggregate bytes without splitting or 
   const large = rows.map(row => ({ ...row, bytes: 12 * 1024 * 1024 }));
   const full = { ...state(8), parkedAttachments: large };
   expect(switchTo(full, full)).toEqual([large[0]]);
+});
+
+const held: UnsentMessage = {
+  draft: note, pendingAttachments: [image()], quotes: [], activeSessionId: a.id, workspacePath: 'C:/Demo',
+  sessionCreatedAt: a.created_at, composerOwner: 4, sequence: 8, heldForReview: true,
+};
+
+it('holds a detached, exact staged tray without changing storage, adding permissions or reviving broken marks', () => {
+  const write = vi.spyOn(Storage.prototype, 'setItem');
+  const staged = image();
+  const state = display(a, { pendingAttachments: [context, staged] });
+  const files = heldFiles(state)!;
+  expect(files).toEqual([context, image()]);
+  staged.mentions![0].start = 0;
+  expect(files[1]).toEqual(image());
+  expect(heldFiles(state)).toBeUndefined();
+  expect(heldFiles(display(a, { pendingAttachments: [context], draft: '' }))).toEqual([context]);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('refuses incomplete owners, pending work, private commands, history and partially invalid trays', () => {
+  const state = display(a, { pendingAttachments: [image()] });
+  for (const change of [
+    { shellMode: true }, { pendingSessionId: b.id }, { historyCursor: 0 }, { pendingAttachments: [] },
+    { sessionUi: { hidden: [], archived: [a.id] } }, { pendingDelete: { hiddenIds: [a.id] } },
+    { attachmentRead: Symbol() }, { setupReconfigure: true }, { sendingTurnId: 'pending' },
+    { draft: ' /demo:review files' }, { draft: '\u200b/secret EXAMPLE' }, { draft: '/con' }, { draft: '/goal x' },
+    { board: { ...state.board, sessions: [a, a] } }, { board: { ...state.board, activeSession: null } },
+    { board: { ...state.board, activeSessionId: null } }, { board: { ...state.board, sessions: [b] } },
+    { board: { ...state.board, activeSession: { ...a, parent_id: b.id } } },
+  ]) expect(canHoldFiles({ ...state, ...change })).toBe(false);
+  expect(heldFiles({ ...state, pendingAttachments: [image(), image()] })).toBeUndefined();
+  expect(heldFiles({ ...state, pendingAttachments: [image(), { ...context, size: 2 }] })).toBeUndefined();
+});
+
+it('keeps the shared recovery cap and exact owner without disturbing a separate parked tray', () => {
+  expect(ownsHeldFollowUp(display(b), held)).toBe(true);
+  for (const row of [
+    { ...held, sessionCreatedAt: undefined }, { ...held, sessionCreatedAt: 4 },
+    { ...held, workspacePath: 'D:/Demo' }, { ...held, activeSessionId: null },
+  ]) expect(ownsHeldFollowUp(display(a), row)).toBe(false);
+  const pendingAttachments = [{ ...image(), size: MAX_UNSENT_MEDIA_BYTES / 2 }];
+  expect(recoveryFull([{ ...held, pendingAttachments }], { pendingAttachments })).toBe(false);
+  expect(recoveryFull([{ ...held, pendingAttachments }, held], { pendingAttachments })).toBe(true);
+  expect(switchTo(source({ rejected: [held] }), display(b, { rejected: [held] }))).toHaveLength(1);
+  const failed = { ...held, heldForReview: undefined };
+  const entries = [held, failed];
+  const edit = new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY, newValue: '{}' });
+  expect(heldAfterExternalEdit(entries, edit)).toBe(entries);
+  const hide = new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY,
+    newValue: JSON.stringify({ version: 1, hidden: [a.id] }) });
+  expect(heldAfterExternalEdit(entries, hide)).toEqual([failed]);
 });

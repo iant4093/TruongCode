@@ -107,6 +107,46 @@ afterEach(() => {
 });
 
 describe('Permission reply recovery', () => {
+  it('explains a failed automatic reply on its own open review without retrying or leaking the bridge error', async () => {
+    saveAccessModes({ [owner.id]: 'acceptAll' });
+    permission.mockRejectedValueOnce(new Error('private-canary'));
+    await mount();
+    await permit();
+    await permit();
+    expect(permission).toHaveBeenCalledTimes(1);
+    expect(checkPermission.mock.calls).toEqual([[{ requestId: request.id }]]);
+    const explanation = get('#permission-desc');
+    expect(explanation?.textContent).toContain('Automatic approval failed.');
+    expect(get('.permission-dialog')?.getAttribute('aria-describedby')).toContain('permission-desc');
+    expect(get('.permission-dialog')?.textContent).not.toContain('private-canary');
+    expect(choice('deny').disabled).toBe(false);
+    await permit({ ...request, id: 'separate', session_id: other.id });
+    await elapsed(6000);
+    expect(get('#permission-desc')?.textContent).toContain('Automatic approval failed.');
+    expect(permission).toHaveBeenCalledTimes(1);
+    await act(async () => choice('deny').click());
+    expect(permission).toHaveBeenLastCalledWith({ requestId: request.id, decision: 'deny' });
+    expect(get('.permission-dialog')).toBeTruthy();
+    expect(get('#permission-desc')?.textContent).not.toContain('Automatic approval failed.');
+  });
+
+  it('keeps an uncertain automatic reply locked until the exact open request is confirmed', async () => {
+    saveAccessModes({ [owner.id]: 'acceptAll' });
+    const receipt = delayed<boolean>();
+    permission.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await permit();
+    await elapsed(15_000);
+    expect(get('.permission-dialog')).toBeTruthy();
+    expect(get('#permission-desc')?.textContent).not.toContain('Automatic approval failed.');
+    expect(choice('deny').disabled).toBe(true);
+    await act(async () => receipt.resolve(false));
+    expect(get('#permission-desc')?.textContent).toContain('Automatic approval failed.');
+    expect(choice('deny').disabled).toBe(false);
+    await permit();
+    expect(permission).toHaveBeenCalledTimes(1);
+  });
+
   it('deduplicates automatic approvals and recovers a refused one into manual review', async () => {
     saveAccessModes({ [owner.id]: 'acceptAll' });
     const receipt = delayed<boolean>();

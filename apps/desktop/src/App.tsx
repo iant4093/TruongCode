@@ -171,6 +171,8 @@ import {
   saveCustomCommand,
   saveCustomSkill,
   sendPrompt,
+  sendQueuedFiles,
+  type QueuedFileRequest,
   readUserDraft,
   approveGoal,
   type GoalApproval,
@@ -953,7 +955,12 @@ import {
   type AttachmentRead, type RejectedDraft, type UnsentMessage,
 } from './lib/sendRecovery';
 import {
-  afterExternalEdit, currentParkedFiles, reconcileAttachments, stillSaved, withoutQuotes, type ParkedFiles,
+  eligibleFileTray, fileQueueAccepted, fileQueueRequest, finishFileTurn, keepFileQueue,
+  queueFiles, type QueuedFiles,
+} from './lib/queuedFiles';
+import {
+  afterExternalEdit, canHoldFiles, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
+  reconcileAttachments, stillSaved, visibleForHold, withoutQuotes, type ParkedFiles,
 } from './lib/parkedAttachments';
 import { inheritQuoteOrigin, rememberQuoteOrigin, verifyParkedQuotes } from './lib/parkedQuotes';
 import type { WorkspaceContextRead } from './lib/workspaceContext';
@@ -1314,6 +1321,7 @@ interface AppState {
   /** Unsent drafts never leave this window. At capacity, keep the submitted
    * draft in the editor until its own request is accepted. */
   rejected: readonly UnsentMessage[];
+  queuedFiles?: QueuedFiles & { refreshed?: true };
   retainedSubmission?: RejectedDraft;
   /**
    * T63: optimistic turn whose `send_prompt` request (carrying attachments) is
@@ -1828,7 +1836,8 @@ function emptyKeepStateFor(state: AppState, drafts: DraftMap, queues: QueueStore
     hiddenIds: state.sessionUi.hidden,
     unreadIds: state.sessionUi.unread,
     mutedIds: state.sessionUi.muted,
-    draftSessionIds: [...draftSessionIdsFromDrafts(drafts), ...state.parkedAttachments.map(row => row.session)],
+    draftSessionIds: [...draftSessionIdsFromDrafts(drafts), ...state.parkedAttachments.map(row => row.session),
+      ...state.rejected.flatMap(row => row.heldForReview && row.activeSessionId ? [row.activeSessionId] : [])],
   };
 }
 
@@ -2653,6 +2662,9 @@ export function App() {
   const automaticReplies = useRef(new Map<string, {
     root: string; sessionId: string; run: PromptRun | null; sender: PendingReply<PermissionRequest>;
   }>());
+  // A failed automatic response belongs only to the exact request now
+  // shown for manual review, never a later event with a recycled id.
+  const [manualAfterAuto] = useState(() => new WeakSet<PermissionRequest>());
   const [automaticProgress, setAutomaticProgress] = useState(new Map<string, ReplyProgress<PermissionRequest>>());
   const lastAllowed = useRef<string | null>(null);
   const replyMount = useRef(0);
@@ -3588,8 +3600,9 @@ export function App() {
     }
     if (next.rejected.length && (promptOwnerChanged || previous.rejected !== next.rejected ||
         previous.pendingDelete !== next.pendingDelete || previous.board.sessions !== next.board.sessions ||
-        previous.board.activeSession !== next.board.activeSession)) {
+        previous.sessionUi !== next.sessionUi || previous.board.activeSession !== next.board.activeSession)) {
       const remaining = next.rejected.filter(row => {
+        if (row.heldForReview) return ownsHeldFollowUp(next, row);
         const id = row.activeSessionId;
         if (id === null) return ownsRejectedDraft(next, row);
         if (next.pendingDelete?.hiddenIds.includes(id) || workerParentId(next.board, id) !== null) return false;
@@ -3598,6 +3611,17 @@ export function App() {
         return !session || (row.workspacePath === next.board.workspacePath && row.sessionCreatedAt === session.created_at);
       });
       if (remaining.length !== next.rejected.length) next = { ...next, rejected: remaining };
+    }
+    const fileQueue = next.queuedFiles;
+    if (fileQueue && (!keepFileQueue(next, fileQueue) || (fileQueue.phase !== 'sending' &&
+        (promptOwnerChanged || next.view !== 'workbench' || next.phase !== 'ready' ||
+          next.pendingSessionId !== null || next.navigating || next.workspaceBusy ||
+          next.shellMode || next.board.permissions.length || next.permissionPending ||
+          next.questions.pending.length || next.secretRequests.pending.length ||
+          next.stoppingSessionIds.includes(fileQueue.route.turn.session_id))))) {
+      // Retire only the automatic send. The held row remains available
+      // under its own owner and has no automatic authority on restore.
+      next = { ...next, queuedFiles: undefined };
     }
     const unseen = unseenCompletion.current;
     if (unseen && (changedOwner || next.preferences.activeTabId !== unseen.tab ||
@@ -4025,6 +4049,7 @@ export function App() {
   const pendingDrainRef = useRef<{
     sessionId: string;
     attempts: number;
+    files?: QueuedFiles;
   } | null>(null);
   const drainTimerRef = useRef<number | null>(null);
   /** One queued send at a time. Reserve that bucket's removed head until
@@ -4158,7 +4183,8 @@ export function App() {
   }, [state.board.steering, state.phase, state.view, update]);
 
   /** All displayed sends, including queued commands, use this same ownership check. */
-  async function sendDisplayed(board: WorkbenchState, args: Parameters<typeof sendPrompt>, retained?: RejectedDraft) {
+  async function sendDisplayed(board: WorkbenchState, args: Parameters<typeof sendPrompt>,
+    retained?: RejectedDraft, fileSend?: { item: QueuedFiles; request: QueuedFileRequest }) {
     const submit = () => {
       const now = ref.current.board;
       if (now.agent !== board.agent || !agentAvailable(now.agent, now.agents)) throw new Error(UNAVAILABLE_AGENT);
@@ -4170,6 +4196,12 @@ export function App() {
       if (!owner || !sameQueueTarget(owner, displayedQueueTarget(now)) ||
           (queued && !sameQueueTarget(owner, queued))) {
         throw new Error('The displayed chat or project changed. Check the destination before sending again.');
+      }
+      if (fileSend) {
+        if (queued?.kind !== 'chat' || ref.current.queuedFiles !== fileSend.item ||
+            !files?.length || files !== fileSend.request.attachments || prompt !== fileSend.request.prompt ||
+            overrides || fast || retained) throw new Error('The queued files need review.');
+        return sendQueuedFiles(fileSend.request);
       }
       const pending = sendPrompt(prompt, files, overrides, fast, queued, queued ? undefined : owner);
       if (!retained) return pending;
@@ -4196,7 +4228,8 @@ export function App() {
       const result = first
         ? await sendFirst(board, submit)
         : { ...await submit(), migrated: 0, confirmed: true };
-      if (args[4]?.kind === 'chat' && !acceptedDelivery(args[4], result)) {
+      if ((args[4]?.kind === 'chat' && !acceptedDelivery(args[4], result)) ||
+          (fileSend && !fileQueueAccepted(fileSend.item, result))) {
         return { ...result, confirmed: false, stopped: false };
       }
       if (!first) {
@@ -4864,8 +4897,10 @@ export function App() {
         completion.settled = true;
         observeCompletion();
       }
+      if (!applied && pendingDrainRef.current?.files) keepForReview(pendingDrainRef.current.files);
       settleAutoDrain();
     } else {
+      if (pendingDrainRef.current?.files) keepForReview(pendingDrainRef.current.files);
       pendingDrainRef.current = null;
       clearDrainTimer();
     }
@@ -4942,6 +4977,24 @@ export function App() {
   function settleAutoDrain() {
     const pending = pendingDrainRef.current;
     if (pending === null || drainingRef.current) return;
+    if (pending.files) {
+      const item = pending.files;
+      const now = ref.current;
+      if (now.resyncing) return;
+      if (now.queuedFiles === item && now.board.busy && pending.attempts < 12) {
+        pending.attempts += 1;
+        scheduleDrainRetry(150);
+        return;
+      }
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+      // The event listener may predate this composer. Complete the
+      // refresh first, then validate its actual controls after React commits.
+      if (now.queuedFiles === item) {
+        update(s => ({ ...s, queuedFiles: { ...item, refreshed: true } }));
+      }
+      return;
+    }
     const cur = ref.current;
     if (cur.phase !== 'ready') return;
     if (cur.pendingSessionId !== null || workerParentId(cur.board) !== null) {
@@ -5431,6 +5484,10 @@ export function App() {
     if (consumeSetupCommand(cur)) return;
     if (!canSendWithAgent(cur)) return;
     const first = intent === 'first';
+    if (cur.queuedFiles && cur.queuedFiles.phase !== 'sending') {
+      pushToast('info', 'Files are queued next. Choose Hold instead before adding a text follow-up.');
+      return;
+    }
     if (first && (!cur.board.busy || cur.board.cancelling)) return;
     // T34: the queue is text-only. Never enqueue (or silently drop) a prompt
     // while attachments are staged; the composer blocks Enter/Alt+Enter/Queue with
@@ -5733,6 +5790,8 @@ export function App() {
   }
 
   function pauseSessionQueue(id: string | null) {
+    const files = ref.current.queuedFiles;
+    if (files && files.route.turn.session_id === id) keepForReview(files);
     heldQueuesRef.current.add(queueStorageKey(id));
     if (pendingDrainRef.current?.sessionId === id) {
       pendingDrainRef.current = null;
@@ -9649,6 +9708,9 @@ export function App() {
     });
     if (!current() || result === 'discarded') return;
     if (result === 'retry') {
+      // PendingReply confirmed with the host that this is still open.
+      // A timed-out or uncertain write alone must not unlock another reply.
+      manualAfterAuto.add(request);
       if (show() || !run || requestingRun(ref.current.board, request.session_id)?.receipt === run.receipt) return;
       // The old receipt is no longer valid. A duplicate event for this
       // request must not trigger another automatic approval on a later run.
@@ -10005,6 +10067,11 @@ export function App() {
     update((s) => ({
       ...s,
       board: nextBoard,
+      queuedFiles: event.type === 'turn_finished'
+        ? finishFileTurn(s, s.queuedFiles, event.session_id,
+          event.reason === 'completed' && !hiddenFinish && runningIdsAtEvent.includes(event.session_id) &&
+          pendingStop.current?.session !== event.session_id && !hiddenDrainInFlightRef.current.has(event.session_id))
+        : s.queuedFiles,
       // T78: a finished (or cancelled) turn is no longer "Stopping…".
       ...(event.type === 'turn_finished'
         ? {
@@ -10093,7 +10160,12 @@ export function App() {
         // An edit outlives its strip on tab switches. Pause the exact queue
         // before resync, even if Save or Cancel follows in this same tick.
         const manualStop = queueEdits.defer(rows) || queuePaused(finishedBucket);
-        if (
+        const files = ref.current.queuedFiles;
+        if (files?.phase === 'ready' && files.route.turn.session_id === finishedSessionId) {
+          if (!manualStop && rows.length === 0 && !pendingDrainRef.current) {
+            pendingDrainRef.current = { sessionId: finishedSessionId, attempts: 0, files };
+          } else keepForReview(files);
+        } else if (
           workerParentId(nextBoard, finishedSessionId) === null &&
           shouldAutoDrainFollowUp({
             reason: event.reason,
@@ -10353,18 +10425,166 @@ export function App() {
     }, { retry: true, ...savedQuoteRecords });
   }
 
+  function offerAttachmentHold(s: AppState, primary = primaryComposerAvailable(s)) {
+    const id = s.board.activeSessionId;
+    return !!id && s.board.busy && s.pendingAttachments.length > 0 && !s.fast && !s.mcpBinding &&
+      !s.secretReview && !s.setupFromComposer && !queueControlsLocked(s) && primary &&
+      snapshotAllowed(s) && runningSessionIdsOf(s.board).includes(id) && canHoldFiles(s);
+  }
+
+  function emptyFileQueueSlot(s: AppState, id: string) {
+    return !allSessionPrompts(queuesRef.current, id).length && !queuePaused(queueStorageKey(id)) &&
+      !pendingDrainRef.current && !drainingRef.current && !hiddenDrainInFlightRef.current.has(id) &&
+      !queueSteersRef.current.has(id) && !pendingStop.current && !sendInFlightRef.current &&
+      !s.fast && !s.secretReview && !s.mcpBinding && !s.setupFromComposer &&
+      agentAvailable(s.board.agent, s.board.agents);
+  }
+
+  function offerFileQueue(s: AppState) {
+    const route = activeSteer(s.board);
+    return route && !s.queuedFiles && emptyFileQueueSlot(s, route.turn.session_id) &&
+      !steeringInFlight.current.has(route.turn.turn_id) && eligibleFileTray(s.board, s) ? route : undefined;
+  }
+
+  function keepForReview(item: QueuedFiles) {
+    if (pendingDrainRef.current?.files === item) {
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+    }
+    if (item.phase !== 'sending' && ref.current.queuedFiles === item) {
+      update(s => ({ ...s, queuedFiles: undefined }));
+    }
+  }
+
+  // A pending attachment must never silently follow a new focus or wait
+  // behind a later turn. A stalled post-turn refresh leaves a manual hold.
+  useEffect(() => {
+    const item = state.queuedFiles;
+    if (!item || item.phase === 'sending') return;
+    const stop = () => keepForReview(item);
+    const hidden = () => { if (!windowVisible()) stop(); };
+    const timer = item.phase === 'ready' ? window.setTimeout(stop, 5000) : undefined;
+    window.addEventListener('blur', stop);
+    document.addEventListener('visibilitychange', hidden);
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      window.removeEventListener('blur', stop);
+      document.removeEventListener('visibilitychange', hidden);
+    };
+  }, [state.queuedFiles]);
+
+  useEffect(() => {
+    const item = state.queuedFiles;
+    if (item?.phase === 'ready' && item.refreshed) void sendHeldFiles(item);
+  }, [state.queuedFiles]);
+
+  async function sendHeldFiles(item: QueuedFiles) {
+    const s = ref.current;
+    const id = item.route.turn.session_id;
+    const target = displayedQueueTarget(s.board);
+    if (s.queuedFiles !== item || target?.kind !== 'chat' || !emptyFileQueueSlot(s, id) ||
+        !snapshotAllowed(s) || !primaryComposerAvailable(s) || queueControlsLocked(s) ||
+        !ownsHeldFollowUp(s, item.held) || !currentHoldEditor(s) || !visibleForHold(id) ||
+        !canAppendSavedQueue(withoutPending(queuesRef.current))) return keepForReview(item);
+    const request = fileQueueRequest(s, item);
+    if (!request) return keepForReview(item);
+
+    const sending: QueuedFiles = { ...item, phase: 'sending' };
+    const optimistic = beginOptimisticTurn(s.board, request.prompt, Date.now(), request.attachments);
+    const turnId = optimistic.streamingTurnId;
+    sendInFlightRef.current = true;
+    drainingRef.current = queueStorageKey(id);
+    update(now => ({ ...now, queuedFiles: sending, board: optimistic,
+      ...followAfterSubmit(now, false, optimistic) }));
+    let accepted = false;
+    try {
+      const result = await sendDisplayed(s.board, [request.prompt, request.attachments, null, null, target],
+        undefined, { item: sending, request });
+      accepted = result.confirmed;
+      if (accepted) lastResyncAtRef.current = Date.now();
+    } catch {
+      // The host may reject a changed route. Keep every byte for explicit
+      // review. Never retry or echo an untrusted provider error here.
+    } finally {
+      sendInFlightRef.current = false;
+      drainingRef.current = null;
+      if (queueClient.current.mounted) {
+        update(now => ({
+          ...now,
+          queuedFiles: now.queuedFiles === sending ? undefined : now.queuedFiles,
+          rejected: accepted ? now.rejected.filter(row => row !== item.held) : now.rejected,
+          board: !accepted && turnId && now.board.activeSessionId === id && now.board.streamingTurnId === turnId
+            ? rollbackOptimisticTurn(now.board, turnId) : now.board,
+        }));
+        if (!accepted) {
+          pushToast('warning', 'Could not confirm the file follow-up. Check the chat before sending again.');
+          void resync();
+        }
+      }
+    }
+  }
+
+  function currentHoldEditor(s: AppState) {
+    const field = composeInput.target.current?.field;
+    return ownsPrimaryPrompt() && !getContextMenuRequest() && windowVisible() && document.hasFocus() &&
+      field?.isConnected && !field.disabled && !field.readOnly && !field.dataset.composing &&
+      !field.closest('[hidden],[inert],[aria-hidden="true"]') && field.value === s.draft;
+  }
+
+  // Only move what the user saw in this editor. Never re-read a file or
+  // expand a command. A manual hold carries no permission to send.
+  function holdAttachments(queue?: ActiveSteer) {
+    const s = ref.current;
+    const id = s.board.activeSessionId;
+    if (!id || !currentHoldEditor(s) || !offerAttachmentHold(s)) return;
+    if (queue && (activeSteer(s.board) !== queue || !offerFileQueue(s) ||
+        !canAppendSavedQueue(withoutPending(queuesRef.current)))) {
+      pushToast('info', 'The turn or queue changed. Your draft is unchanged.');
+      return;
+    }
+    const original = rejectedDraft(s);
+    if (recoveryFull(s.rejected, s) || !keepRejectedDraft(original)) {
+      pushToast('warning', 'No room for another held message. Your draft is unchanged.');
+      return;
+    }
+    const files = heldFiles(s);
+    if (!files || !visibleForHold(id) || draftForSession(id) !== s.draft ||
+        !saveMatchingDraft(s.board.workspacePath, id, s.draft, '')) {
+      pushToast('warning', 'Could not hold this message. Your draft and attachments are unchanged.');
+      return;
+    }
+    const held: UnsentMessage = {
+      ...original, pendingAttachments: files, heldForReview: true, sequence: ++rejectionSequence.current,
+    };
+    update(cur => {
+      const next = { ...cur, rejected: [held, ...cur.rejected], draft: '', pendingAttachments: [],
+        historyDraft: '', focusSignal: cur.focusSignal + 1 };
+      return queue ? { ...next, queuedFiles: queueFiles(next, held, queue) } : next;
+    });
+  }
+
   function resolveRejectedDraft(failed: UnsentMessage, restore: boolean) {
     const cur = ref.current;
     if (cur.rejected !== state.rejected || !cur.rejected.includes(failed) || !ownsRejectedDraft(cur, failed) ||
         cur.composerOwner !== state.composerOwner || cur.composerRevision !== state.composerRevision ||
         cur.preferences.activeTabId !== state.preferences.activeTabId || cur.shellMode ||
         !primaryComposerAvailable(cur) || getContextMenuRequest() || sendInFlightRef.current) return false;
+    if (cur.queuedFiles?.held === failed) return false;
+    if (failed.heldForReview && (!ownsHeldFollowUp(cur, failed) || !currentHoldEditor(cur))) return false;
     if (!restore) {
       update(s => ({ ...s, rejected: s.rejected.filter(row => row !== failed) }));
       return true;
     }
     if (!canRestoreDraft(cur, failed)) return false;
-    persistDraftForSession(failed.activeSessionId, failed.draft);
+    if (failed.heldForReview) {
+      const id = failed.activeSessionId;
+      if (!id || !snapshotAllowed(cur) || queueControlsLocked(cur) || cur.historyCursor !== null ||
+          currentParkedFiles(cur) || runningSessionIdsOf(cur.board).includes(id)) return false;
+      if (!visibleForHold(id) || draftForSession(id) !== '' || !saveMatchingDraft(cur.board.workspacePath, id, '', failed.draft)) {
+        pushToast('warning', 'Could not restore over the saved draft. Your message is still held.');
+        return false;
+      }
+    } else persistDraftForSession(failed.activeSessionId, failed.draft);
     update(s => restoreDraft(s, failed));
     return true;
   }
@@ -22092,6 +22312,7 @@ export function App() {
     if (ownsAction() && (!commandTurns || (commandTurns === current.board.turns &&
         commandRedo === current.turnRedo && commandTab === current.preferences.activeTabId))) void handleSend(source);
   }, [ownsAction, commandTurns, commandRedo, commandTab]);
+  const onHoldStable = useCallback(() => holdAttachments(), [ownsPrimaryPrompt]);
   const onQueueStable = useCallback((intent?: QueueIntent) => {
     if (ownsAction()) void handleQueueDraft(intent);
   }, [ownsAction]);
@@ -22870,6 +23091,15 @@ export function App() {
   const workerParent = useMemo(() => workerParentId(board),
     [board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
   const primaryAvailable = primaryComposerAvailable(state, workerParent);
+  const canHold = offerAttachmentHold(state, primaryAvailable);
+  const queuedRoute = canHold ? offerFileQueue(state) : undefined;
+  const onQueueFiles = queuedRoute ? () => {
+    const cur = ref.current;
+    if (cur.composerRevision === state.composerRevision && cur.composerOwner === state.composerOwner &&
+        cur.preferences.activeTabId === state.preferences.activeTabId && cur.selectionRevision === state.selectionRevision) {
+      holdAttachments(queuedRoute);
+    }
+  } : undefined;
   const commentOwner = useMemo(() => ({}), [board.workspacePath, board.activeSessionId, board.activeSession?.created_at,
     board.agent, state.composerOwner, state.preferences.activeTabId, state.fileViewerFile, state.fileViewerWatch.seq]);
   function commentProject(surface: 'quote' | 'review' | 'source'): CommentProject | undefined {
@@ -23143,6 +23373,7 @@ export function App() {
       state.preferences.openTabs,
       state.sessionUi,
       state.parkedAttachments,
+      state.rejected,
       queues,
       draftsRevision,
     ],
@@ -23788,9 +24019,10 @@ export function App() {
   const sectionsBlocked = !!sectionActionBlocked(state) || !!state.tabSectionDialog;
   useEffect(() => {
     const receive = (event: StorageEvent) => {
-      if (ref.current.parkedAttachments.length) update(s => {
+      if (ref.current.parkedAttachments.length || ref.current.rejected.length) update(s => {
         const parkedAttachments = afterExternalEdit(s.parkedAttachments, event);
-        return parkedAttachments === s.parkedAttachments ? s : { ...s, parkedAttachments };
+        const rejected = heldAfterExternalEdit(s.rejected, event);
+        return parkedAttachments === s.parkedAttachments && rejected === s.rejected ? s : { ...s, parkedAttachments, rejected };
       });
       if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY) {
         unseenCompletion.current = null;
@@ -26348,6 +26580,11 @@ export function App() {
                 <UnsentMessages
                   key={state.composerOwner + '/' + state.preferences.activeTabId}
                   messages={recoveries}
+                  queued={state.queuedFiles}
+                  keepForReview={keepForReview}
+                  holdKey={state.composerRevision + '/' + state.selectionRevision}
+                  busy={board.busy}
+                  heldBlocked={!!parked || queueControlsLocked(state) || state.historyCursor !== null}
                   locked={!primaryAvailable || !!state.sendingTurnId}
                   blocked={!!recoveries.length && !canRestoreDraft(state, recoveries[0]!)}
                   fast={!!state.fast}
@@ -26515,6 +26752,9 @@ export function App() {
               onMenuOpen={handleComposerMenuOpen}
               onSend={onSendStable}
               onQueue={onQueueStable}
+              onHold={canHold ? onHoldStable : undefined}
+              onQueueFiles={onQueueFiles}
+              holdKey={state.composerRevision + '/' + state.selectionRevision + '/' + (queuedRoute?.turn.turn_id ?? '')}
               onSteer={onSteerStable}
               onBackgroundShells={visibleShells ? onMoveShells : undefined}
               backgroundShellKey={visibleShells?.key}
@@ -27479,6 +27719,7 @@ export function App() {
           progress={permissionProgress?.request === permissionRequest
             ? permissionProgress : automaticProgress.get(permissionRequest.id)}
           accessMode={permissionAccessMode}
+          manualAfterAuto={manualAfterAuto.has(permissionRequest)}
           approvalBlocked={moveApprovalBlock(sessionReview(permissionRequest)?.move)}
           stopping={stoppingRun(state, permissionRunner)}
           onStop={permissionRunner ? () => stopPermissionTurn(permissionRequest, permissionRunner) : undefined}

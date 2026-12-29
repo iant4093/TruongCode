@@ -900,6 +900,9 @@ async fn send(
                 .runner
                 .steer(&prompt)
                 .map_err(|_| refused("The running chat could not accept this steering message."))?;
+            running
+                .steered
+                .store(true, std::sync::atomic::Ordering::Release);
             return Ok(ToolOutput::text(format!(
                 "Queued steering for the current turn in chat {id}."
             )));

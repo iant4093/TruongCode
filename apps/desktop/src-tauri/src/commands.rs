@@ -144,6 +144,19 @@ pub async fn send_prompt(
     }
 }
 
+/// Consume one displayed completion for an explicitly queued attachment prompt.
+#[tauri::command]
+pub(crate) async fn send_queued_files<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::queued_files::Request,
+) -> Result<SendPromptResult, String> {
+    state
+        .inner()
+        .send_queued_files(request, move || visible_main_document(&webview))
+        .await
+}
+
 /// T70: start a turn in an explicit session without changing the displayed
 /// session (used by per-session hidden queue auto-drain). Refused at the
 /// concurrency cap or when that session is already running.

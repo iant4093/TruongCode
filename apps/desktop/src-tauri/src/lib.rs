@@ -462,6 +462,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             bootstrap,
             reload_workspace,
             send_prompt,
+            commands::send_queued_files,
             send_prompt_to_session,
             read_image_attachment,
             read_pdf_attachment,

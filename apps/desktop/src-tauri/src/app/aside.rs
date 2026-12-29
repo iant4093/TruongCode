@@ -477,6 +477,13 @@ impl AppRuntime {
             state.outlines.disconnect(previous);
             state.copies.disconnect(previous);
             if state
+                .queued_files
+                .as_ref()
+                .is_some_and(|slot| slot.document() == previous)
+            {
+                state.queued_files = None;
+            }
+            if state
                 .fork_review
                 .as_ref()
                 .is_some_and(|slot| slot.document() == previous)

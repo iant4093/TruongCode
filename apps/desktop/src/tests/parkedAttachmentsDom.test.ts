@@ -5,13 +5,15 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import * as recordings from '../lib/recordings';
-import type { AgentEvent, AsideTarget, WorkspaceSnapshot } from '../contract';
+import type { AgentEvent, AsideTarget, QueuedFileRequest, WorkspaceSnapshot } from '../contract';
 import { DRAFTS_STORAGE_KEY, draftStorageKey, saveDrafts } from '../lib/drafts';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, model, session, snapshot, SESSION_ID_2,
   textPart, userMessage,
 } from './fixtures';
 import { defaultPreferences, savePreferences } from '../lib/preferences';
+import { FOLLOWUPS_STORAGE_KEY, queueStorageKey, saveQueueStore } from '../lib/followups';
+import { MAX_UNSENT_MESSAGES } from '../lib/sendRecovery';
 
 const bridge = vi.hoisted(() => ({
   invoke: async (_name: string, _args?: unknown): Promise<unknown> => undefined,
@@ -393,4 +395,419 @@ it.each([false, true])('drops armed restores through a delayed refresh, replacem
     await click(restore());
     expect(tray()).toHaveLength(1);
   }
+});
+
+const hold = () => host.querySelector<HTMLButtonElement>('.composer-hold .button')!;
+const returnHeld = () => button('Restore held follow-up');
+const discardHeld = () => button('Discard held follow-up');
+const sent = () => calls.filter(cmd => ['send_prompt', 'send_prompt_to_session', 'steer_prompt'].includes(cmd));
+
+async function remount(busy: boolean) {
+  act(() => root.unmount());
+  displayed = { ...displayed, busy, running_session_id: busy ? first.id : null, running_session_ids: busy ? [first.id] : [] };
+  root = createRoot(host);
+  await act(async () => root.render(createElement(App)));
+}
+
+async function finishHeld(replace = false) {
+  const row = replace ? { ...first, created_at: first.created_at + 1 } : first;
+  displayed = { ...displayed, busy: false, running_session_id: null, running_session_ids: [], session: row, sessions: [row, other] };
+  await act(async () => {
+    bridge.event!({ payload: { type: 'turn_finished', session_id: first.id, reason: 'cancelled', steps: 1 } });
+  });
+}
+
+it('holds ordered files and linked mentions for idle review without persisting, sending or forgetting model checks', async () => {
+  await remount(true);
+  await attach();
+  await attach('plan.pdf', pdf, 'application/pdf');
+  await type('Look ');
+  await click(button('Mention @plan.pdf'));
+  const draft = editor().value;
+  expect(draft).toBe('Look @plan.pdf ');
+  expect(hold().parentElement!.textContent).toContain('Lost on close or reload');
+  await click(hold());
+  expect(editor().value).toBe('');
+  expect(tray()).toHaveLength(0);
+  expect(returnHeld().disabled).toBe(true);
+  expect(host.innerHTML).not.toContain('plan.pdf');
+  expect(host.innerHTML).not.toContain(photo);
+  expect(JSON.stringify(localStorage)).not.toMatch(/iVBOR|plan\.pdf|JVBER|Look/);
+  expect(host.querySelector('[data-queue-item]')).toBeNull();
+  await pick(other.id);
+  expect(returnHeld()).toBeNull();
+  await pick(first.id);
+  expect(returnHeld().disabled).toBe(true);
+  await finishHeld();
+  await type('Another thought');
+  expect(returnHeld().disabled).toBe(true);
+  await type('');
+  expect(returnHeld().disabled).toBe(false);
+  const before = [...read];
+  await click(returnHeld());
+  expect(returnHeld()).toBeNull();
+  expect(editor().value).toBe(draft);
+  expect(tray()[0].querySelector('img')?.alt).toBe(photo);
+  expect(tray()[1].contains(button('Remove plan.pdf'))).toBe(true);
+  expect(host.querySelector('.composer-media-conflict')).toBeTruthy();
+  expect(host.querySelector<HTMLButtonElement>('.composer-send')!.disabled).toBe(true);
+  await click(button('Remove plan.pdf'));
+  expect(editor().value).toBe('Look ');
+  expect(read).toEqual(before);
+  expect(sent()).toEqual([]);
+});
+
+it.each(['discard', 'reload', 'replacement'])('retires a held files-only prompt on %s without a text queue fallback', async reason => {
+  await remount(true);
+  await attach();
+  await click(hold());
+  expect(returnHeld().disabled).toBe(true);
+  if (reason === 'reload') await remount(false);
+  else if (reason === 'replacement') await finishHeld(true);
+  else await click(discardHeld());
+  expect(returnHeld()).toBeNull();
+  expect(tray()).toHaveLength(0);
+  expect(editor().value).toBe('');
+  expect(host.querySelector('[data-queue-item]')).toBeNull();
+  expect(sent()).toEqual([]);
+});
+
+it('preserves both owners when a saved draft changes before a hold or restore', async () => {
+  await remount(true);
+  await type('Original');
+  await attach();
+  const key = draftStorageKey(first.id);
+  saveDrafts({ [key]: 'Newer' });
+  await click(hold());
+  expect(editor().value).toBe('Original');
+  expect(tray()).toHaveLength(1);
+  expect(returnHeld()).toBeNull();
+  expect(localStorage.getItem(DRAFTS_STORAGE_KEY)).toContain('Newer');
+  saveDrafts({ [key]: 'Original' });
+  await click(hold());
+  await finishHeld();
+  saveDrafts({ [key]: 'External' });
+  await click(returnHeld());
+  expect(returnHeld()).toBeTruthy();
+  expect(editor().value).toBe('');
+  expect(tray()).toHaveLength(0);
+  expect(localStorage.getItem(DRAFTS_STORAGE_KEY)).toContain('External');
+  saveDrafts({});
+  await click(returnHeld());
+  expect(editor().value).toBe('Original');
+  expect(tray()).toHaveLength(1);
+  expect(sent()).toEqual([]);
+});
+
+it('never transfers a pointer press through a replacement, a cancelled gesture or a new editor revision', async () => {
+  await remount(true);
+  await type('Original');
+  await attach();
+  const pointer = async (target: HTMLElement, type: string) => act(async () => {
+    target.dispatchEvent(new PointerEvent(type, { button: 0, isPrimary: true, bubbles: true }));
+  });
+  const release = async (target: HTMLElement) => act(async () => {
+    target.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+  });
+  await pointer(hold(), 'pointerdown');
+  await pointer(hold(), 'pointercancel');
+  await release(hold());
+  expect(tray()).toHaveLength(1);
+  const firstAction = hold();
+  await pointer(firstAction, 'pointerdown');
+  await type('Edited');
+  await type('Original');
+  expect(firstAction.isConnected).toBe(false);
+  await release(hold());
+  expect(returnHeld()).toBeNull();
+  await click(hold());
+  await finishHeld();
+  await pointer(returnHeld(), 'pointerdown');
+  await type('Other');
+  await type('');
+  await release(returnHeld());
+  expect(tray()).toHaveLength(0);
+  expect(returnHeld()).toBeTruthy();
+  expect(sent()).toEqual([]);
+});
+
+it('keeps a later parked files-only draft separate from the earlier held follow-up', async () => {
+  await remount(true);
+  await type('Held');
+  await attach();
+  await click(hold());
+  await attach('plan.pdf', pdf, 'application/pdf');
+  await pick(other.id);
+  await pick(first.id);
+  await finishHeld();
+  expect(returnHeld().disabled).toBe(true);
+  await click(restore());
+  expect(editor().value).toBe('');
+  expect(returnHeld().disabled).toBe(true);
+  expect(tray()).toHaveLength(1);
+  await click(button('Remove plan.pdf'));
+  await click(returnHeld());
+  expect(editor().value).toBe('Held');
+  expect(tray()).toHaveLength(1);
+  expect(tray()[0].querySelector('img')?.alt).toBe(photo);
+});
+
+it('keeps every held prompt at capacity, leaves the current tray untouched and restores the selected one only', async () => {
+  await remount(true);
+  for (let i = 0; i <= MAX_UNSENT_MESSAGES; i++) {
+    await type('Request ' + i);
+    await attach('sample-' + i + '.png');
+    await click(hold());
+  }
+  const choose = host.querySelector<HTMLSelectElement>('.unsent-picker select')!;
+  expect(choose.options).toHaveLength(MAX_UNSENT_MESSAGES);
+  expect(editor().value).toBe('Request ' + MAX_UNSENT_MESSAGES);
+  expect(tray()[0].querySelector('img')?.alt).toBe('sample-' + MAX_UNSENT_MESSAGES + '.png');
+  expect(JSON.stringify(localStorage)).not.toMatch(/iVBOR|sample-|Request 0/);
+  await finishHeld();
+  await click(button('Remove sample-' + MAX_UNSENT_MESSAGES + '.png'));
+  await type('');
+  await act(async () => {
+    choose.selectedIndex = choose.options.length - 1;
+    choose.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await click(returnHeld());
+  expect(editor().value).toBe('Request 0');
+  expect(tray()[0].querySelector('img')?.alt).toBe('sample-0.png');
+  expect(choose.options).toHaveLength(MAX_UNSENT_MESSAGES - 1);
+});
+
+it.each(['steer', 'queue'] as const)('retains %s shortcut behavior and requires a distinct Hold action', async followUpBehavior => {
+  savePreferences({ ...defaultPreferences(), followUpBehavior });
+  await remount(true);
+  await type('Review');
+  await attach();
+  for (const modifiers of [{}, { altKey: true }, { altKey: true, shiftKey: true }]) {
+    await act(async () => {
+      editor().focus();
+      editor().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...modifiers }));
+    });
+    expect(returnHeld()).toBeNull();
+    expect(editor().value).toBe('Review');
+    expect(tray()).toHaveLength(1);
+    expect(host.querySelector('[data-queue-item]')).toBeNull();
+  }
+  await click(hold());
+  expect(returnHeld()).toBeTruthy();
+  expect(tray()).toHaveLength(0);
+});
+
+
+const fileParent = 'aaaa1111-1111-4111-8111-111111111111';
+const fileChild = 'bbbb2222-2222-4222-8222-222222222222';
+const fileAction = (text: string) => [...host.querySelectorAll<HTMLButtonElement>('.composer-hold button, .unsent-picker button')]
+  .find(item => item.textContent === text);
+
+async function busyFiles(response: () => unknown = () => ({ session_id: first.id, turn_id: fileChild })) {
+  const previous = bridge.invoke;
+  const requests: QueuedFileRequest[] = [];
+  bridge.invoke = async (name, args) => {
+    if (name !== 'send_queued_files') return previous(name, args);
+    requests.push((args as { request: QueuedFileRequest }).request);
+    return response();
+  };
+  displayed = { ...displayed, steer_turn_id: fileParent,
+    models: [model({ input_media: { images: ['image/png'], pdf: 'native' } })] };
+  await remount(true);
+  await attach('brief.pdf', pdf, 'application/pdf');
+  return requests;
+}
+
+async function completeFiles(overrides: Partial<WorkspaceSnapshot> = {}) {
+  displayed = { ...displayed, busy: false, running_session_id: null, running_session_ids: [],
+    steer_turn_id: null, ...overrides };
+  await act(async () => {
+    bridge.event!({ payload: { type: 'turn_finished', session_id: first.id, reason: 'completed', steps: 1 } });
+  });
+}
+
+it('releases the reviewed files exactly once in order and preserves an independently edited composer', async () => {
+  const requests = await busyFiles();
+  await attach();
+  await type('Check ');
+  await click(button('Mention @brief.pdf'));
+  await click(fileAction('Queue after turn')!);
+  expect(fileAction('Hold instead')).toBeTruthy();
+  expect(host.textContent).toContain('Sends after this turn');
+  expect(host.textContent).toContain('Review queued follow-up');
+  expect(host.textContent).not.toContain('Review held follow-up');
+  expect(editor().value).toBe('');
+  expect(tray()).toHaveLength(0);
+  expect(requests).toEqual([]);
+  expect(JSON.stringify(localStorage)).not.toContain(pdf);
+  expect(JSON.stringify(localStorage)).not.toContain('Check @brief');
+  await type('New draft');
+  await completeFiles();
+  expect(requests).toEqual([{
+    session_id: first.id, workspace_path: displayed.workspace_path, created_at: first.created_at,
+    agent: 'build', mode: 'build', model: first.model_id, turn_id: fileParent,
+    prompt: expect.stringContaining('[attachment 1 of 2, PDF]'),
+    attachments: [
+      { name: 'brief.pdf', media_type: 'application/pdf', data: pdf },
+      { name: photo, media_type: 'image/png', data: png },
+    ],
+  }]);
+  expect(editor().value).toBe('New draft');
+  expect(read).toEqual(['brief.pdf', photo]);
+  expect(fileAction('Hold instead')).toBeUndefined();
+  expect(host.textContent).not.toContain('Review held follow-up');
+  await completeFiles();
+  expect(requests).toHaveLength(1);
+  expect(editor().value).toBe('New draft');
+});
+
+it('can change an attachment-only queue back into manual review without losing bytes', async () => {
+  const requests = await busyFiles();
+  await click(fileAction('Queue after turn')!);
+  await click(fileAction('Hold instead')!);
+  expect(returnHeld().disabled).toBe(true);
+  await completeFiles();
+  await click(returnHeld());
+  expect(requests).toEqual([]);
+  expect(tray()).toHaveLength(1);
+  expect(editor().value).toBe('');
+  expect(read).toEqual(['brief.pdf']);
+});
+
+it.each(['cancelled', 'other tab', 'blur', 'unsupported', 'new agent', 'new turn'] as const)(
+  'revokes automatic file delivery on %s', async kind => {
+    const requests = await busyFiles();
+    await click(fileAction('Queue after turn')!);
+    if (kind === 'other tab') {
+      await pick(other.id);
+      await pick(first.id);
+    }
+    if (kind === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+    if (kind === 'cancelled') await finishHeld();
+    else await completeFiles(kind === 'unsupported'
+      ? { models: [model({ input_media: { pdf: 'unsupported' } })] }
+      : kind === 'new agent' ? { agent: 'other' }
+      : kind === 'new turn' ? { busy: true, running_session_ids: [first.id],
+        running_session_id: first.id, steer_turn_id: fileChild } : {});
+    expect(requests).toEqual([]);
+    expect(fileAction('Hold instead')).toBeUndefined();
+    expect(host.textContent).toContain('Held for review');
+  },
+);
+
+it('retains an unconfirmed file-only send for explicit review and never retries it', async () => {
+  const requests = await busyFiles(() => { throw new Error('private-canary'); });
+  await click(fileAction('Queue after turn')!);
+  await completeFiles();
+  expect(requests.map(r => r.prompt)).toEqual(['']);
+  expect(host.textContent).not.toContain('private-canary');
+  expect(host.textContent).toContain('Held for review');
+  await completeFiles();
+  expect(requests).toHaveLength(1);
+  await click(returnHeld());
+  expect(tray()).toHaveLength(1);
+});
+
+it('does not grant automatic authority to a manual hold, restored data or a command', async () => {
+  const requests = await busyFiles();
+  await type('/tool:read');
+  expect(fileAction('Queue after turn')).toBeUndefined();
+  await type('ordinary prompt');
+  expect(fileAction('Queue after turn')).toBeTruthy();
+  await click(hold());
+  await completeFiles();
+  await click(returnHeld());
+  expect(editor().value).toBe('ordinary prompt');
+  expect(tray()).toHaveLength(1);
+  expect(requests).toEqual([]);
+});
+
+
+it('does not take ownership from an unseen saved queue or bypass a later edit in another window', async () => {
+  const requests = await busyFiles();
+  const changed = { [queueStorageKey(first.id)]: [{ id: 'later', text: 'Other queue', createdAt: 1 }] };
+  await type('Review this');
+  expect(saveQueueStore(changed)).toBe(true);
+  await click(fileAction('Queue after turn')!);
+  expect(tray()).toHaveLength(1);
+  expect(editor().value).toBe('Review this');
+  expect(requests).toEqual([]);
+  localStorage.removeItem(FOLLOWUPS_STORAGE_KEY);
+  await click(fileAction('Queue after turn')!);
+  expect(fileAction('Hold instead')).toBeTruthy();
+  expect(saveQueueStore(changed)).toBe(true);
+  await completeFiles();
+  expect(requests).toEqual([]);
+  expect(host.textContent).toContain('Held for review');
+  expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY)).toContain('Other queue');
+  expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY)).not.toContain('Review this');
+});
+
+it('never persists a queued tray or releases text alone after remounting the same pending turn', async () => {
+  const requests = await busyFiles();
+  await type('Context required');
+  await click(fileAction('Queue after turn')!);
+  await remount(true);
+  expect(fileAction('Hold instead')).toBeUndefined();
+  expect(returnHeld()).toBeNull();
+  await completeFiles();
+  expect(requests).toEqual([]);
+  expect(editor().value).toBe('');
+  expect(JSON.stringify(localStorage)).not.toMatch(/JVBER|brief\.pdf|Context required/);
+});
+
+it('keeps an interrupted admission visible, refuses another submission and retires only a valid receipt', async () => {
+  let resolve!: (r: unknown) => void;
+  const result = new Promise(r => { resolve = r; });
+  const requests = await busyFiles(() => result);
+  await click(fileAction('Queue after turn')!);
+  await completeFiles();
+  expect(requests).toHaveLength(1);
+  expect(host.textContent).toContain('Sending queued files');
+  expect(fileAction('Hold instead')).toBeUndefined();
+  expect(discardHeld()).toBeNull();
+  await completeFiles();
+  await act(async () => { resolve({ session_id: first.id, turn_id: fileParent }); });
+  expect(host.textContent).toContain('Held for review');
+  expect(requests).toHaveLength(1);
+});
+
+
+it('keeps the scheduled row selected over both an earlier choice and a newer manual hold', async () => {
+  const requests = await busyFiles();
+  await type('First note');
+  await click(hold());
+  await attach('second.pdf', pdf, 'application/pdf');
+  await type('Second note');
+  await click(hold());
+  const picker = () => host.querySelector<HTMLSelectElement>('select[aria-label="Choose an unsent message"]')!;
+  await act(async () => {
+    picker().selectedIndex = 1;
+    picker().dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await attach('next.pdf', pdf, 'application/pdf');
+  await type('Next note');
+  await click(fileAction('Queue after turn')!);
+  expect(picker().selectedOptions[0]?.textContent).toContain('queued');
+  expect(picker().disabled).toBe(true);
+  await attach('last.pdf', pdf, 'application/pdf');
+  await type('Last note');
+  await click(hold());
+  expect(picker().selectedOptions[0]?.textContent).toContain('queued');
+  expect(picker().disabled).toBe(true);
+  const summary = host.querySelector<HTMLElement>('.unsent-card summary')!;
+  expect(summary.textContent).toBe('Review queued follow-up');
+  await click(summary);
+  await act(async () => {
+    summary.parentElement!.dispatchEvent(new Event('toggle'));
+  });
+  expect(host.querySelector('.unsent-card details')?.textContent).toContain('Next note');
+  expect(host.querySelector('.unsent-card details')?.textContent).not.toContain('First note');
+  await click(fileAction('Hold instead')!);
+  expect(picker().disabled).toBe(false);
+  expect(picker().selectedIndex).toBe(1);
+  await completeFiles();
+  await click(returnHeld());
+  expect(editor().value).toBe('Next note');
+  expect(requests).toEqual([]);
 });

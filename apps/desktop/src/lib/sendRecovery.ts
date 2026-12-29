@@ -35,6 +35,9 @@ export interface RejectedDraft extends Draft, Origin {
  * separate identities and may carry different attachments or quotes. */
 export interface UnsentMessage extends RejectedDraft {
   readonly sequence: number;
+  /** An explicit temporary hold shares the recovery budget. It has never
+   * been submitted and never acquires an automatic delivery action. */
+  readonly heldForReview?: true;
 }
 
 export const MAX_UNSENT_MESSAGES = 8;

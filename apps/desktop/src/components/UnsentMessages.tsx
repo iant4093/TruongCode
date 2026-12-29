@@ -1,11 +1,17 @@
 import { RotateCcw, X } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ComponentProps } from 'react';
 import { MAX_UNSENT_MEDIA_BYTES, MAX_UNSENT_MESSAGES, type UnsentMessage } from '../lib/sendRecovery';
+import type { QueuedFiles } from '../lib/queuedFiles';
 
 interface Props {
+  queued?: QueuedFiles;
+  keepForReview?: (item: QueuedFiles) => void;
   messages: readonly UnsentMessage[];
   locked: boolean;
   blocked: boolean;
+  heldBlocked?: boolean;
+  holdKey?: string;
+  busy?: boolean;
   fast: boolean;
   full: boolean;
   retaining: boolean;
@@ -13,13 +19,51 @@ interface Props {
   returnFocus: () => void;
 }
 
-function Review({ message }: { message: UnsentMessage }) {
+/** The parent keys each held action to a single editor revision. A click
+ * that began on a retired tray must not operate on its replacement. */
+export function HeldControl({ guard = true, onClick, ...props }: ComponentProps<'button'> & { guard?: boolean }) {
+  const armed = useRef(false);
+  useEffect(() => {
+    if (!guard || props.disabled) return;
+    const cancel = () => { armed.current = false; };
+    window.addEventListener('blur', cancel);
+    document.addEventListener('visibilitychange', cancel);
+    return () => {
+      cancel();
+      window.removeEventListener('blur', cancel);
+      document.removeEventListener('visibilitychange', cancel);
+    };
+  }, [guard, props.disabled]);
+  if (!guard) return <button type="button" {...props} onClick={onClick} />;
+  return <button type="button" {...props}
+    onPointerDown={event => {
+      armed.current = event.isPrimary && !event.button && !event.ctrlKey && !event.altKey &&
+        !event.shiftKey && !event.metaKey;
+    }}
+    onPointerCancel={() => { armed.current = false; }}
+    onKeyDown={event => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.stopPropagation();
+      if (event.repeat || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey ||
+          event.nativeEvent.isComposing || event.keyCode === 229) event.preventDefault();
+    }}
+    onClick={event => {
+      const target = event.currentTarget;
+      const activated = event.detail ? armed.current : target === document.activeElement;
+      armed.current = false;
+      if (activated && !event.defaultPrevented && !event.button && event.detail < 2 &&
+          !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && target.isConnected &&
+          !target.closest('[hidden],[inert],[aria-hidden="true"]')) onClick?.(event);
+    }} />;
+}
+
+function Review({ message, queued }: { message: UnsentMessage; queued: boolean }) {
   const [open, setOpen] = useState(false);
   const files = message.pendingAttachments.length;
   const quotes = message.quotes.length;
   return (
     <details onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary>Review unsent message</summary>
+      <summary>{queued ? 'Review queued follow-up' : message.heldForReview ? 'Review held follow-up' : 'Review unsent message'}</summary>
       {open && <>
         {message.draft && <pre tabIndex={0} dir="auto">{message.draft}</pre>}
         <span className="muted">
@@ -32,13 +76,21 @@ function Review({ message }: { message: UnsentMessage }) {
 
 /** Keep the selected record by identity, including for repeated prompt text.
  * Labels, live announcements and closed disclosures never contain the draft. */
-export function UnsentMessages({ messages, locked, blocked, fast, full, retaining, resolve, returnFocus }: Props) {
+export function UnsentMessages({
+  messages, locked, blocked, busy, heldBlocked, holdKey, queued, keepForReview, fast, full, retaining, resolve, returnFocus,
+}: Props) {
   const [choice, choose] = useState<number>();
-  const active = messages.find(message => message.sequence === choice) ?? messages[0];
+  // Keep the preview, status and cancellation bound to the same files.
+  // Newer manual holds must not steal the scheduled row's selection.
+  const automatic = queued && messages.includes(queued.held) ? queued : undefined;
+  const active = automatic?.held ?? messages.find(message => message.sequence === choice) ?? messages[0];
   const card = useRef<HTMLDivElement>(null);
   const count = messages.length;
+  const held = !!active?.heldForReview;
+  const unavailable = blocked || (held && heldBlocked);
+  const isNext = !!automatic;
   return (
-    <div className="unsent-messages" ref={card}>
+    <div className="unsent-messages" data-held={held || undefined} ref={card}>
       {(full || retaining) && <div className="unsent-limit muted" role="status">
         {retaining ? 'Keeping this draft until the send is accepted.'
           : 'Recovery limit reached (' + MAX_UNSENT_MESSAGES + ' messages or ' +
@@ -48,35 +100,47 @@ export function UnsentMessages({ messages, locked, blocked, fast, full, retainin
         <div>
           <div className="unsent-picker">
             <div role="status">
-              <strong>{count === 1 ? 'Unsent message' : count + ' unsent messages'}</strong>
-              {' · '}{active.activeSessionId === null ? 'Until you leave this draft' : 'This window only'}
+              <strong>{automatic?.phase === 'sending' ? 'Sending queued files' : automatic ? 'Sends after this turn'
+                : count > 1 ? count + ' unsent messages' : held ? 'Held for review' : 'Unsent message'}</strong>
+              {' · '}{held ? 'Lost on close or reload' :
+                active.activeSessionId === null ? 'Until you leave this draft' : 'This window only'}
             </div>
+            {automatic && automatic.phase !== 'sending' && (
+              <HeldControl className="button" key={'hold-' + automatic.held.sequence}
+                title="Cancel automatic sending and keep the draft here"
+                onClick={() => { choose(automatic.held.sequence); keepForReview?.(automatic); }}>
+                Hold instead
+              </HeldControl>
+            )}
             {count > 1 && <select
               className="settings-select"
               aria-label="Choose an unsent message"
-              title="Choose an unsent message or type its number"
+              title={isNext ? 'Wait for delivery or hold the queued message to review other drafts' :
+                'Choose an unsent message or type its number'}
               value={active.sequence}
-              disabled={locked}
-              onChange={event => choose(Number(event.currentTarget.value))}
+              disabled={locked || isNext}
+              onChange={event => { if (!isNext) choose(Number(event.currentTarget.value)); }}
             >
               {messages.map((row, index) => (
                 <option key={row.sequence} value={row.sequence}>
-                  {count - index}{index === 0 ? ' · newest' : index === count - 1 ? ' · oldest' : ''}
+                  {count - index}{automatic?.held === row ? ' · queued' : row.heldForReview ? ' · held' : ''}{index === 0 ? ' · newest' : index === count - 1 ? ' · oldest' : ''}
                 </option>
               ))}
             </select>}
-            <span className="unsent-actions" key={active.sequence}
+            {!isNext && <span className="unsent-actions" key={held ? active.sequence + '/' + holdKey : active.sequence}
               onKeyDown={event => {
                 if (event.repeat && (event.key === 'Enter' || event.key === ' ')) {
                   event.preventDefault();
                   event.stopPropagation();
                 }
               }}>
-              <button className="button" type="button" disabled={locked || blocked} onClick={() => resolve(active, true)}>
+              <HeldControl guard={held} className="button" disabled={locked || unavailable}
+                aria-label={held ? 'Restore held follow-up' : undefined} onClick={() => resolve(active, true)}>
                 <RotateCcw size={13} aria-hidden="true" /> Restore
-              </button>
-              <button className="icon-button" type="button" disabled={locked} aria-label="Discard unsent message"
-                title="Discard unsent message" onClick={event => {
+              </HeldControl>
+              <HeldControl guard={held} className="icon-button" disabled={locked}
+                aria-label={held ? 'Discard held follow-up' : 'Discard unsent message'}
+                title={held ? 'Discard held follow-up' : 'Discard unsent message'} onClick={event => {
                   const focused = document.activeElement === event.currentTarget;
                   if (resolve(active, false) && focused) {
                     queueMicrotask(() => {
@@ -88,11 +152,14 @@ export function UnsentMessages({ messages, locked, blocked, fast, full, retainin
                   }
                 }}>
                 <X size={14} aria-hidden="true" />
-              </button>
-            </span>
+              </HeldControl>
+            </span>}
           </div>
-          <Review key={active.sequence} message={active} />
-          {!locked && <span className="muted">{fast ? 'Turn off Fast mode before restoring.' : blocked
+          <Review key={active.sequence} message={active} queued={isNext} />
+          {isNext && automatic?.phase !== 'sending' &&
+            <span className="muted">Stopping or leaving this chat keeps these files for review.</span>}
+          {!isNext && !locked && <span className="muted">{held && busy ? 'Wait for this turn to finish, then restore to edit or send.'
+            : fast ? 'Turn off Fast mode before restoring.' : unavailable
             ? 'Finish or clear the current draft before restoring.'
             : 'Restore the earlier draft and its context to review before sending.'}</span>}
         </div>

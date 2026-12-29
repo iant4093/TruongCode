@@ -1632,6 +1632,20 @@ export function sendPrompt(
   );
 }
 
+/** A single foreground follow-up. The host requires the exact completed
+ * turn, its displayed route and a nonempty tray, even for a files-only send. */
+export interface QueuedFileRequest extends SteerTurn {
+  model: string;
+  agent: string;
+  mode: AgentMode;
+  prompt: string;
+  attachments: AttachmentInput[];
+}
+
+export function sendQueuedFiles(request: QueuedFileRequest): Promise<SendPromptResult> {
+  return invoke<SendPromptResult>('send_queued_files', { request });
+}
+
 /** Immutable destination selected by the composer at submit or enqueue time. */
 export type QueueTarget =
   | { kind: 'draft'; workspace: string }

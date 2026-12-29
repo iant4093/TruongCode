@@ -118,6 +118,7 @@ mod permission_feedback;
 pub(crate) use permission_feedback::ReviewedDecline;
 pub(crate) mod permission_settings;
 pub(crate) mod project_approvals;
+pub(crate) mod queued_files;
 pub(crate) mod recording_export;
 mod reload;
 pub(crate) mod steering;
@@ -262,6 +263,7 @@ const PROMPT_DESTINATION_CHANGED: &str =
 /// the expected owner of an explicit hidden destination.
 enum DisplayedPrompt {
     Queue(QueueTarget),
+    QueuedFiles(Box<queued_files::Permit>),
     Direct(QueueTarget, Option<crate::dto::FastTarget>),
     Goal(Box<goal::Permit>),
     Fast(crate::dto::FastTarget),
@@ -799,6 +801,7 @@ struct Inner {
     aside_history: Option<aside::Conversation>,
     model_setup: model_setup::Slot,
     goal_review: Option<goal::Ticket>,
+    queued_files: Option<queued_files::Slot>,
     stats: Option<Box<stats::View>>,
     worker_review: Option<workers::Review>,
     move_slot: move_review::MoveSlot,
@@ -969,6 +972,7 @@ impl Inner {
             aside_history: None,
             model_setup: model_setup::Slot::default(),
             goal_review: None,
+            queued_files: None,
             stats: None,
             worker_review: None,
             move_slot: move_review::MoveSlot::default(),
@@ -1049,6 +1053,13 @@ impl Inner {
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
         self.revoke_stale_turn_redo();
+        if self
+            .queued_files
+            .as_ref()
+            .is_some_and(|slot| !slot.current(self))
+        {
+            self.queued_files = None;
+        }
         if self
             .worktree_review
             .as_ref()
@@ -1324,6 +1335,7 @@ struct RunningTurn {
     // Only queued handoffs hold this token. Stamp the final history of
     // this exact job before another turn can claim the same chat.
     queued_review: std::sync::Weak<std::sync::OnceLock<Uuid>>,
+    steered: AtomicBool,
     // Acquired before reserving the pending turn, including draft sends.
     _directory: Arc<PathBuf>,
     session_id: Uuid,
@@ -1360,6 +1372,7 @@ impl RunningTurn {
             .foreground_shells
             .steer_parent(&self.runner, prompt)
             .map_err(|error| error.to_string())?;
+        self.steered.store(true, Ordering::Release);
         Ok(SteerPromptResult {
             session_id: receipt.session_id,
             message_id: receipt.message_id,
@@ -3159,7 +3172,25 @@ impl AppRuntime {
         if prompt.is_some_and(chat_window::side_question) {
             return Err("Review side questions separately in the workbench.".into());
         }
+        let document = self.review_window.load(Ordering::Acquire);
+        let file_parent = target.is_none()
+            && explicit.is_none()
+            && overrides.is_none()
+            && prompt.is_some_and(queued_files::plain)
+            && matches!(
+                &displayed,
+                None | Some(
+                    DisplayedPrompt::Direct(_, None)
+                        | DisplayedPrompt::Queue(_)
+                        | DisplayedPrompt::QueuedFiles(_)
+                )
+            );
+        let mut files = None;
         let (fast, paired, goal, destination) = match displayed {
+            Some(DisplayedPrompt::QueuedFiles(permit)) => {
+                files = Some(permit);
+                (None, None, None, None)
+            }
             Some(DisplayedPrompt::Fast(choice)) => (Some(choice), None, None, None),
             Some(DisplayedPrompt::Paired(owner, mode)) => (None, Some((owner, mode)), None, None),
             Some(DisplayedPrompt::Goal(permit)) => (None, None, Some(permit), None),
@@ -3262,6 +3293,12 @@ impl AppRuntime {
                 Some(runtime) => Arc::clone(runtime),
                 None => return Err(state.unavailable_error()),
             };
+            if files
+                .as_ref()
+                .is_some_and(|permit| !permit.matches(self, &state))
+            {
+                return Err(queued_files::STALE.into());
+            }
             // T91: validate an explicit command model against the catalog before
             // anything is reserved; `build_preferred` would otherwise silently fall
             // back to another model.
@@ -3433,6 +3470,9 @@ impl AppRuntime {
                     }
                 }
             };
+            if files.is_none() {
+                state.queued_files = None;
+            }
             state.sync_running_summary();
             (plan, directory, command_route, agent_review)
         };
@@ -3804,6 +3844,7 @@ impl AppRuntime {
                     goal: None,
                     id: Uuid::new_v4(),
                     queued_review: Default::default(),
+                    steered: AtomicBool::new(false),
                     _directory: directory,
                     session_id: child_session.id,
                     command_parent: Some(session.id),
@@ -3962,6 +4003,17 @@ impl AppRuntime {
                 );
             }
         };
+        if let Some(permit) = &files {
+            if !queued_files::same_route(&state, &turn_runtime, &runner)
+                || !turn_runtime.handoff_settings_current()
+                || !permit.matches(self, &state)
+            {
+                state.sync_running_summary();
+                drop(state);
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(queued_files::STALE.into());
+            }
+        }
         if let Some(permit) = &explicit {
             if !permit.matches(&state, &turn_runtime, Some(&session), prompt_text)
                 || !permit.matches_runner(&agent, turn_mode, &runner)
@@ -4084,6 +4136,7 @@ impl AppRuntime {
                 goal: goal.as_ref().map(|turn| Arc::clone(&turn.marker)),
                 id: turn_id,
                 queued_review: Default::default(),
+                steered: AtomicBool::new(false),
                 _directory: directory,
                 session_id: session.id,
                 command_parent: None,
@@ -4092,6 +4145,9 @@ impl AppRuntime {
                 bridge: Some(turn_bridge),
             },
         );
+        if file_parent && document == self.review_window.load(Ordering::Acquire) {
+            state.queued_files = queued_files::Slot::start(&state, session.id, turn_id, document);
+        }
         if resume {
             state.auto_resumed.insert(session.id);
         }
@@ -4636,6 +4692,7 @@ impl AppRuntime {
             }
         }
         if mode != state.mode {
+            state.queued_files = None;
             state.goal_review = None;
             state.fork_review = None;
         }
@@ -5264,6 +5321,7 @@ impl AppRuntime {
                     session.workspace_path
                 ));
             }
+            state.queued_files = None;
             state.display_switching = true;
             self.file_search_epoch.send_replace(());
             session
@@ -12201,6 +12259,7 @@ async fn finish_running_turn(
             proposal.finish(turn, completed);
         }
         session_control::finish_queued_review(turn);
+        queued_files::finish(&mut state, turn, completed);
     }
     state.turn_tasks.remove(&session_id);
     state.auto_resumed.remove(&session_id);

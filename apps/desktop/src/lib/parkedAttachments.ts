@@ -14,6 +14,7 @@ import { readSessionState, SESSION_STATE_STORAGE_KEY, type SessionUiState } from
 import { validAccessWorkspace } from './workspaceAccess';
 import type { MessageQuote } from './messageQuotes';
 import { parkQuotes, type ParkedQuotes } from './parkedQuotes';
+import type { UnsentMessage } from './sendRecovery';
 import type { WorkbenchState } from './workbench';
 
 // This window only. A saved root owns one complete, ordered tray. Never
@@ -44,7 +45,7 @@ interface Display {
   setupReconfigure: boolean;
   shellMode: boolean;
   sendingTurnId: string | null;
-  rejected: readonly { activeSessionId: string | null }[];
+  rejected: readonly Pick<UnsentMessage, 'activeSessionId' | 'heldForReview'>[];
   retainedSubmission?: object;
   parkedAttachments: readonly ParkedFiles[];
 }
@@ -57,11 +58,17 @@ function visible(state: Visibility, id: string) {
 }
 
 function owner(state: Display, id: string) {
+  // A held draft is independent of the current editor. Parking a second
+  // tray on a chat switch must not discard either one.
+  if (state.rejected.some(row => row.activeSessionId === id && !row.heldForReview)) return null;
+  return savedRoot(state, id);
+}
+
+function savedRoot(state: Display, id: string) {
   const { board } = state;
   if (state.phase !== 'ready' || !validAccessWorkspace(board.workspacePath) ||
       normalizeSessionId(id) !== id || id === '00000000-0000-0000-0000-000000000000' ||
-      !visible(state.sessionUi, id) || state.pendingDelete?.hiddenIds.some(key => normalizeSessionId(key) === id) ||
-      state.rejected.some(row => row.activeSessionId === id)) return null;
+      !visible(state.sessionUi, id) || state.pendingDelete?.hiddenIds.some(key => normalizeSessionId(key) === id)) return null;
   const rows = board.sessions.filter(row => normalizeSessionId(row.id) === id);
   const root = rows[0];
   if (rows.length !== 1 || root.id !== id || root.parent_id !== null ||
@@ -69,6 +76,42 @@ function owner(state: Display, id: string) {
   if (board.activeSessionId === id && (board.activeSession?.id !== id ||
       board.activeSession.parent_id !== null || board.activeSession.created_at !== root.created_at)) return null;
   return root.created_at;
+}
+
+export function ownsHeldFollowUp(state: Display, row: UnsentMessage) {
+  return !!row.activeSessionId && row.workspacePath === state.board.workspacePath &&
+    savedRoot(state, row.activeSessionId) === row.sessionCreatedAt;
+}
+
+/** A hold has its own text, unlike a tray parked during navigation. A
+ * later edit in another window must neither overwrite nor discard it. */
+export function visibleForHold(id: string, source = readSessionState()) {
+  return !!source && visible(source, id);
+}
+
+export function heldAfterExternalEdit(rows: readonly UnsentMessage[], event: StorageEvent) {
+  if ((event.key !== SESSION_STATE_STORAGE_KEY && event.key !== null) || !rows.some(row => row.heldForReview)) return rows;
+  const source = readSessionState({ getItem: () => event.newValue, setItem() { throw new Error('Read only'); } });
+  if (!source) return rows;
+  const kept = rows.filter(row => !row.heldForReview || (row.activeSessionId && visible(source, row.activeSessionId)));
+  return kept.length === rows.length ? rows : kept;
+}
+
+export function canHoldFiles(s: Display) {
+  const id = s.board.activeSessionId;
+  return !!id && s.pendingAttachments.length > 0 && !s.attachmentRead && !s.quotes?.length &&
+    !s.pendingSessionId && !s.shellMode && !s.setupReconfigure && !s.sendingTurnId &&
+    !s.retainedSubmission && s.historyCursor === null && s.draft.length <= MAX_DRAFT_LENGTH &&
+    !/^[\s\p{Cc}\p{Cf}\u2065]*\//u.test(s.draft) && !isPrivatePrefix(s.draft) && !isPrivateCommand(s.draft) &&
+    !!owner(s, id);
+}
+
+export function heldFiles(s: Display) {
+  if (!canHoldFiles(s)) return;
+  const saved = snapshot(s.pendingAttachments, s.draft, saveMarks(s.pendingAttachments));
+  if (!saved || saved.files.some((file, i) =>
+      (file.mentions?.length ?? 0) !== (s.pendingAttachments[i].mentions?.length ?? 0))) return;
+  return [...saved.files];
 }
 
 function originalDraft(s: Display) {

@@ -49,6 +49,7 @@ export function PermissionModal({
   stopping = false,
   onceOnly: explicitOnceOnly = false,
   approvalBlocked,
+  manualAfterAuto = false,
   feedback,
   accessMode,
   onAcceptAllInChat: acceptAll,
@@ -61,6 +62,8 @@ export function PermissionModal({
   onceOnly?: boolean;
   /** A live desktop constraint, such as unsent work in the proposed move. */
   approvalBlocked?: string;
+  /** An automatic reply failed and the host verified this request is still open. */
+  manualAfterAuto?: boolean;
   feedback?: FeedbackOption;
   onDecide: (
     decision: PermissionDecision,
@@ -320,11 +323,13 @@ export function PermissionModal({
                 reviewFile ? 'Review file change' : mcp ? 'Allow this MCP action?' : 'Permission required')}
             </h3>
             <p id="permission-desc">
+              {manualAfterAuto && 'Automatic approval failed. '}
               {approvalBlocked ?? review?.description ?? (classification ?
                 `${classification.provider} will receive the agent’s text or JSON for ${classification.model} and may bill separately.` :
                 reviewFile ? 'The proposal shows submitted text before matching and formatting.' :
                 mcp ? 'MCP tools can read data or make changes using the server’s permissions.' :
                 handoff ? 'Review the destination and action before allowing this handoff.' :
+                manualAfterAuto ? 'Review this request and choose how to continue.' :
                 'Paused before the action below. Choose how to continue.')}
             </p>
           </div>
