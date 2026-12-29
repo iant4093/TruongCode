@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import type { ChatWindowMessage, ChatWindowSnapshot } from '../contract';
 import {
-  chatMatches, chatWindowTarget, FIND_LIMIT, sameChatWindowTarget, validChatSnapshot,
+  chatMatches, chatWindowTarget, FIND_LIMIT, newWindowRow, sameChatWindowTarget, validChatSnapshot,
 } from '../lib/chatWindow';
 import { paletteCommands, type PaletteCommandInput } from '../lib/palette';
 import { sessionMenuSections } from '../lib/sessionActions';
@@ -16,6 +16,15 @@ const snapshot: ChatWindowSnapshot = {
   session_id: SESSION_ID, created_at: NOW, title: '', model_id: 'model', mode: 'build',
   busy: false, truncated: false, messages: [message],
 };
+
+it('accepts only a blank fresh window receipt and drops fields outside the session row', () => {
+  const fresh = session({ title: '', created_at: NOW, updated_at: NOW });
+  expect(newWindowRow({ ...fresh, messages: ['not for workbench'] })).toEqual(fresh);
+  for (const change of [
+    { title: 'existing' }, { id: 'bad' }, { created_at: 0, updated_at: 0 }, { updated_at: NOW + 1 },
+    { parent_id: SESSION_ID_2 }, { mode: 'other' }, { model_id: '' }, { fork_origin: {} },
+  ]) expect(newWindowRow({ ...fresh, ...change })).toBeUndefined();
+});
 
 it('opens only a current visible primary with the exact workspace and creation time', () => {
   const target = chatWindowTarget(source)!;
@@ -46,6 +55,13 @@ it('exposes native chat actions for the active root while a turn runs and explai
   const find = (args: Partial<PaletteCommandInput>) =>
     paletteCommands({ ...input, ...args }).find((row) => row.id === 'chat-window');
   expect(find({})).toBeUndefined();
+  const create = (args: Partial<PaletteCommandInput>) =>
+    paletteCommands({ ...input, ...args }).find(row => row.id === 'new-chat-window');
+  expect(create({})).toBeUndefined();
+  expect(create({ hasSession: false, chatWindow: { newShortcut: 'Ctrl+Shift+N' } }))
+    .toMatchObject({ disabled: false, shortcut: 'Ctrl+Shift+N' });
+  expect(create({ chatWindow: {}, worker: true })?.disabled).toBe(true);
+  expect(create({ chatWindow: { newBlocked: 'Pending' } })?.disabledReason).toBe('Pending');
   expect(find({ chatWindow: {} })?.disabled).toBe(false);
   expect(find({ chatWindow: {}, worker: true })?.disabled).toBe(true);
   expect(find({ chatWindow: {}, hasSession: false })?.disabled).toBe(true);

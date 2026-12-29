@@ -254,17 +254,23 @@ describe('MCP owner transitions', () => {
     expect(answer).not.toHaveBeenCalled();
   });
 
-  it('rejects submit and skip even before React commits a covering permission', async () => {
+  it('rejects submit, skip and Stop even before React commits a covering permission', async () => {
     await review();
     const share = get('.question-submit');
     const decline = get('.question-skip');
+    const stop = get('.question-stop');
     await act(async () => {
+      stop.focus();
       host.listeners.get('agent-event')!({ payload: { type: 'permission_requested', request: permit } });
+      stop.click();
+      stop.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }));
       host.listeners.get('agent-event')!({ payload: {
         type: 'permission_resolved', request_id: permit.id, decision: 'allow',
       } });
       share.click();
       decline.click();
+      stop.click();
+      stop.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }));
     });
     expect(answer).not.toHaveBeenCalled();
     expect(skip).not.toHaveBeenCalled();
@@ -291,8 +297,17 @@ describe('MCP owner transitions', () => {
     await advance();
     expect(get('.question-review')).not.toBeNull();
     const stale = get('.question-submit');
+    const staleStop = get('.question-stop');
+    expect(staleStop).not.toBeNull();
     await switchTo(other.id);
     privateSurface();
+    expect(get('.question-stop')).toBeNull();
+    await act(async () => {
+      staleStop.click();
+      const notice = get('.mcp-form-notice button');
+      notice.focus();
+      notice.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }));
+    });
     await act(async () => stale.click());
     expect(answer).not.toHaveBeenCalled();
     await click('.mcp-form-notice button');
@@ -375,6 +390,12 @@ describe('MCP owner transitions', () => {
     const stale = get('.question-submit');
     await act(async () => { stale.click(); stale.click(); });
     expect(answer).toHaveBeenCalledTimes(1);
+    expect(get('.question-stop').disabled).toBe(true);
+    await act(async () => {
+      const toggle = get('.question-dock header button');
+      toggle.focus();
+      toggle.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }));
+    });
     await ask({ ...agreement, id: 'new', call_id: 'new' });
     await emit({ id: form.id, status: 'cancelled' }, 'question-resolved');
     await act(async () => { resolve({ id: form.id, status: 'answered' }); stale.click(); });

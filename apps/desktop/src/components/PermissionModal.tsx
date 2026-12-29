@@ -25,6 +25,7 @@ import {
 } from '../lib/permission';
 import { replyStatusMessage, type ReplyStatus } from '../lib/pendingReply';
 import type { FeedbackOption } from '../lib/permissionFeedback';
+import { guardStopKey } from '../lib/sessionStop';
 import { PermissionFeedback, useFeedbackToken } from './PermissionFeedback';
 import { Badge, Spinner } from './ui';
 
@@ -43,6 +44,8 @@ export function PermissionModal({
   request,
   progress,
   onDecide,
+  onStop,
+  stopping = false,
   onceOnly: explicitOnceOnly = false,
   approvalBlocked,
   feedback,
@@ -51,6 +54,9 @@ export function PermissionModal({
 }: {
   request: PermissionRequest;
   progress?: ReplyStatus;
+  /** Cancels the exact requesting turn without publishing a decision. */
+  onStop?: () => Promise<boolean>;
+  stopping?: boolean;
   onceOnly?: boolean;
   /** A live desktop constraint, such as unsent work in the proposed move. */
   approvalBlocked?: string;
@@ -79,8 +85,10 @@ export function PermissionModal({
   const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
   const onAcceptAllInChat = onceOnly || classification ? undefined : acceptAll;
   const [sending, setSubmitting] = useState(false);
-  const submitting = sending || !!progress;
+  const submitting = sending || !!progress || stopping;
   const claimed = useRef(false);
+  const stopTrigger = useRef<HTMLButtonElement>(null);
+  const stopFailed = useRef(false);
   const [awaiting, setAwaiting] = useState(false);
   const [chosen, setChosen] = useState<PermissionDecision | 'accept-all' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -151,6 +159,23 @@ export function PermissionModal({
     setChosen(null);
   }
 
+  async function stop() {
+    if (!onStop || editing || opening.current || claimed.current || composing.current ||
+        submitting || awaiting || document.hidden || !stopTrigger.current?.isConnected ||
+        stopTrigger.current.closest('[inert], [hidden], [aria-hidden="true"]')) return;
+    claimed.current = true;
+    setSubmitting(true);
+    setError(null);
+    const accepted = await onStop().catch(() => false);
+    if (destroyed.current) return;
+    claimed.current = false;
+    setSubmitting(false);
+    if (!accepted) {
+      stopFailed.current = true;
+      setError('Could not stop the requesting turn.');
+    }
+  }
+
   // Review sensitive requests before focusing a choice. Restore focus on dismissal.
   useEffect(() => {
     destroyed.current = false;
@@ -204,6 +229,13 @@ export function PermissionModal({
         }
         return;
       }
+      if (onStop && event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey &&
+          !event.getModifierState?.('AltGraph') && event.key.toLowerCase() === 'g') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) void stop();
+        return;
+      }
       // Holding Enter to send a message must not activate a newly focused
       // button, including the next request waiting behind this one.
       if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
@@ -229,7 +261,7 @@ export function PermissionModal({
     // `decide` closes over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, manualReview, approvalDisabled, editing, token]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onStop, onceOnly, manualReview, approvalDisabled, editing, token]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime. Failed handoffs need another explicit decision.
@@ -241,7 +273,12 @@ export function PermissionModal({
 
   useEffect(() => {
     if (error !== null && !editing) {
-      (reviewFile ? proposalRef : manualReview ? panelRef : allowRef).current?.focus();
+      if (stopFailed.current) {
+        stopFailed.current = false;
+        (stopTrigger.current ?? panelRef.current)?.focus();
+      } else {
+        (reviewFile ? proposalRef : manualReview ? panelRef : allowRef).current?.focus();
+      }
     }
   }, [error, reviewFile, manualReview, editing]);
 
@@ -396,18 +433,38 @@ export function PermissionModal({
               </Fragment>
             );
           })}
-          {token && (
-            <button ref={noteTrigger} type="button" className="button button-quiet permission-note-trigger"
-              disabled={submitting || awaiting}
-              onClick={event => {
-                if (event.detail > 1 || claimed.current || submitting || awaiting || document.hidden) return;
-                opening.current = true;
-                setError(null);
-                setEditing(token);
-              }}>
-              <MessageSquare size={14} aria-hidden /> Deny with note
-            </button>
-          )}
+          {(token || onStop) && <div className="permission-actions">
+            {token && (
+              <button ref={noteTrigger} type="button" className="button button-quiet permission-note-trigger"
+                disabled={submitting || awaiting}
+                onClick={event => {
+                  if (event.detail > 1 || claimed.current || submitting || awaiting || document.hidden) return;
+                  opening.current = true;
+                  setError(null);
+                  setEditing(token);
+                }}>
+                <MessageSquare size={14} aria-hidden /> Deny with note
+              </button>
+            )}
+            {onStop && (
+              <button type="button" ref={stopTrigger}
+                className="button button-quiet button-danger-quiet permission-stop"
+                disabled={submitting || awaiting}
+                aria-label="Stop the requesting turn" aria-keyshortcuts="Control+G"
+                title="Stop the requesting turn without answering this request"
+                onKeyDown={event => {
+                  guardStopKey(event);
+                  if ((event.key === 'Enter' || event.key === ' ') &&
+                      (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) event.preventDefault();
+                }}
+                onClick={event => {
+                  if (event.detail < 2 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) void stop();
+                }}>
+                {stopping ? 'Stopping…' : 'Stop turn'}
+                <kbd className="keycap" aria-hidden>Ctrl+G</kbd>
+              </button>
+            )}
+          </div>}
         </div>}
 
         {awaiting && (

@@ -3,6 +3,7 @@
 // text or use a filename, a label or a matching string to look one up.
 import { MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES, type PendingAttachment } from './attachments';
 import { isPrivatePrefix, isPrivateCommand } from './secretCommands';
+import { plainDraftPosition, type DraftPosition } from './composerUndo';
 import { contextError, MAX_CONTEXT_BYTES } from './localContext';
 
 type Files = readonly PendingAttachment[];
@@ -52,9 +53,11 @@ export class AttachmentHistory {
   private cursor = 0;
   private expected?: Position;
   private crossedPath?: number;
+  private localTyping?: { step: Step; at: number; type: string };
 
   clear() {
     this.steps = [];
+    this.localTyping = undefined;
     this.cursor = 0;
     this.expected = undefined;
     this.crossedPath = undefined;
@@ -66,7 +69,36 @@ export class AttachmentHistory {
     if (this.expected && (text !== this.expected.text || files !== this.expected.files)) this.clear();
   }
 
+  // After editing another field, a WebView undo can replay both controls.
+  // Limit local fallback to the same safe, plain draft edits as tab recall.
+  recordTyping(before: DraftPosition, after: DraftPosition, files: Files, type: string, time: number) {
+    if (files.length || !after.text || before.text === after.text || !plainDraftPosition(before) || !plainDraftPosition(after) ||
+        !['insertText', 'insertLineBreak', 'deleteContentBackward', 'deleteContentForward'].includes(type)) {
+      this.clear();
+      return;
+    }
+    this.check(before.text, files);
+    const prior = this.localTyping;
+    const { text: oldText, ...from } = before;
+    let start: Position = { text: oldText, selection: from, files };
+    if (prior && this.steps.at(-1) === prior.step && prior.step.after === this.expected &&
+        type === prior.type && type !== 'insertLineBreak' && time >= prior.at && time - prior.at < 1200 &&
+        before.start === before.end && prior.step.after.selection?.start === before.start &&
+        prior.step.after.selection.end === before.end && !/\s/.test(after.text.slice(before.start, after.start))) {
+      start = prior.step.before;
+      this.steps.pop();
+      this.cursor--;
+      this.expected = start;
+    }
+    const { text, ...selection } = after;
+    const end = { text, selection, files };
+    this.record(start, end, 'fallback');
+    const step = this.steps.at(-1);
+    if (step?.after === end) this.localTyping = { step, at: time, type };
+  }
+
   record(before: Position, after: Position, kind: Kind) {
+    this.localTyping = undefined;
     this.crossedPath = undefined;
     this.check(before.text, before.files);
     if (!this.expected && kind === 'typing') return;
@@ -109,6 +141,11 @@ export class AttachmentHistory {
     }
     this.cursor = this.steps.length;
     this.expected = this.cursor ? after : undefined;
+  }
+
+  available(text: string, files: Files, redo: boolean) {
+    return !!this.expected && this.expected.text === text && this.expected.files === files &&
+      (this.hasCard(redo) || this.hasSplit(redo));
   }
 
   /** Card-only and bounded programmatic edits have no native undo entry. */
@@ -182,6 +219,7 @@ export class AttachmentHistory {
    * may group ordinary keystrokes, but never skip past a media edit to find a
    * matching filename. If history diverged only the native text survives. */
   replay(text: string, files: Files, redo: boolean, nativeText?: string) {
+    this.localTyping = undefined;
     this.check(text, files);
     const crossed = this.crossedPath;
     this.crossedPath = undefined;

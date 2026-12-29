@@ -444,6 +444,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             dictation::begin_dictation,
             dictation::end_dictation,
             history_namespace::history_namespace,
+            chat_window::new_chat_window,
             chat_window::open_chat_window,
             chat_window::reopen_chat_window,
             chat_window::subscribe_chat_window,

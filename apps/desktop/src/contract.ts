@@ -70,6 +70,16 @@ export interface ChatWindowSnapshot {
   agent?: string;
 }
 
+export interface NewWindowSource {
+  source: QueueTarget;
+  mode: AgentMode;
+}
+
+/** Create a separate primary. The host chooses its id and applies new-chat defaults. */
+export function newChatWindow({ source, mode }: NewWindowSource): Promise<SessionDto> {
+  return invoke('new_chat_window', { source, mode });
+}
+
 /** Only the workbench can open a window, and only for its displayed primary. */
 export function openChatWindow({ sessionId, workspacePath, createdAt }: ChatWindowTarget): Promise<void> {
   return invoke('open_chat_window', { sessionId, workspacePath, createdAt });

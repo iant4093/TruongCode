@@ -55,6 +55,161 @@ async fn preview_link_approval_requires_the_same_live_chat_and_a_restricted_dest
     provider.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_chat_window_preserves_the_displayed_owner_and_protects_its_private_empty_draft() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let runtime = AppRuntime::start(
+        fixture.options().with_mode(AgentMode::Plan),
+        Arc::new(TauriEventSink::new(app.handle().clone())),
+    )
+    .await;
+    app.manage(runtime.clone());
+    let db =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let first = runtime.new_session().await.unwrap().session;
+    assert_eq!(first.mode, AgentMode::Plan);
+    let workspace = workspace_key(&fixture.workspace);
+    let source = json!({"kind":"chat","workspace":workspace,"sessionId":first.id,"createdAt":first.created_at});
+    let draft = json!({"kind":"draft","workspace":workspace});
+    let open = |target: &Value, mode: &str| {
+        invoke_ipc(
+            &main,
+            "new_chat_window",
+            json!({"source":target,"mode":mode}),
+        )
+    };
+    let count = || db.list_sessions().unwrap().len();
+    let initial = count();
+    for (key, value) in [
+        ("createdAt", json!(first.created_at + 1)),
+        ("workspace", json!("/foreign")),
+        ("sessionId", json!(Uuid::new_v4())),
+        ("parentId", json!(first.id)),
+    ] {
+        let mut invalid = source.clone();
+        invalid[key] = value;
+        assert!(open(&invalid, "plan").is_err());
+    }
+    assert!(open(&draft, "plan").is_err());
+    assert!(open(&source, "build").is_err());
+    assert_eq!(count(), initial);
+    assert_eq!(app.webview_windows().len(), 1);
+
+    let receipt = open(&source, "plan").unwrap();
+    let id = Uuid::parse_str(receipt["id"].as_str().unwrap()).unwrap();
+    assert_ne!(id, first.id);
+    assert_eq!(count(), initial + 1);
+    assert_eq!(receipt["mode"], "plan");
+    assert_eq!(receipt["model_id"], first.model_id);
+    assert!(receipt["parent_id"].is_null());
+    let child = app
+        .webview_windows()
+        .into_values()
+        .find(|w| chat_window::is_label(w.label()))
+        .unwrap();
+    assert!(invoke_ipc(
+        &child,
+        "new_chat_window",
+        json!({"source":source,"mode":"plan"})
+    )
+    .is_err());
+    let read = || invoke_ipc(&child, "read_chat_window", json!({})).unwrap();
+    let view = read();
+    assert_eq!(view["session_id"], id.to_string());
+    assert_eq!(view["created_at"], receipt["created_at"]);
+    assert_eq!(view["mode"], "plan");
+    assert_eq!(view["messages"], json!([]));
+    assert!(view["send_token"].is_string());
+    assert!(db.load_messages(id).unwrap().is_empty());
+    assert_eq!(
+        runtime.bootstrap().await.unwrap().session.unwrap().id,
+        first.id
+    );
+
+    let empty = db
+        .create_session(&opencode_storage::repository::NewSession::new(
+            workspace.clone(),
+            first.model_id.clone(),
+        ))
+        .unwrap();
+    let keep = json!({"keepIds":[],"expectedWorkspace":workspace});
+    let removed = invoke_ipc(&main, "prune_empty_sessions", keep).unwrap();
+    assert_eq!(removed, json!([empty.id]));
+    assert_eq!(read()["session_id"], id.to_string());
+    assert_eq!(count(), initial + 1);
+    let display = runtime.begin_new_thread().await.unwrap();
+    assert!(display.session.is_none());
+    assert!(open(&source, "plan").is_err());
+    let second = open(&draft, "plan").unwrap();
+    assert_ne!(second["id"], receipt["id"]);
+    assert_eq!(second["mode"], "plan");
+    assert_eq!(count(), initial + 2);
+    assert!(runtime.bootstrap().await.unwrap().session.is_none());
+    assert_eq!(app.webview_windows().len(), 3);
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_window_capacity_check_precedes_session_creation_and_keeps_active_turns() {
+    let (turn, finish) = ScriptedTurn::gated(text_turn("stayed on the first chat"));
+    let provider = MockProvider::start(vec![turn]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let runtime = AppRuntime::start(
+        fixture.options(),
+        Arc::new(TauriEventSink::new(app.handle().clone())),
+    )
+    .await;
+    app.manage(runtime.clone());
+    let db =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let first = runtime.new_session().await.unwrap().session;
+    runtime.send_prompt("private work").await.unwrap();
+    wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let source = json!({"kind":"chat","workspace":workspace_key(&fixture.workspace),
+        "sessionId":first.id,"createdAt":first.created_at});
+    let open = || {
+        invoke_ipc(
+            &main,
+            "new_chat_window",
+            json!({"source":source,"mode":first.mode}),
+        )
+    };
+    let initial = db.list_sessions().unwrap().len();
+    let mut created = std::collections::BTreeSet::new();
+    for _ in 0..10 {
+        let row = open().unwrap();
+        assert!(created.insert(row["id"].as_str().unwrap().to_owned()));
+    }
+    assert!(open()
+        .unwrap_err()
+        .to_string()
+        .contains("Close a chat window"));
+    assert_eq!(app.webview_windows().len(), 11);
+    assert_eq!(db.list_sessions().unwrap().len(), initial + 10);
+    let active = runtime.bootstrap().await.unwrap();
+    assert_eq!(active.session.unwrap().id, first.id);
+    assert_eq!(active.running_session_ids, vec![first.id.to_string()]);
+    assert_eq!(provider.request_count(), 1);
+    finish.send(()).unwrap();
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_commands() {
     let provider = MockProvider::start(vec![]).await;

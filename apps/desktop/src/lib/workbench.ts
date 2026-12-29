@@ -35,7 +35,7 @@ import type {
 import { appendLiveText } from './liveText';
 import { displaySummary, projectTodos, reconcileTodos, restoreTodos, type TodoView } from './todos';
 import { updateDiagnostics } from './lspDiagnostic';
-import { rootSessionIdFor } from './accessMode';
+import { permissionRootFor } from './accessMode';
 import { restoreToolChanges } from './toolChangesSaved';
 import { resolveTool, type ToolOwner } from './toolSelection';
 import { recentReceipts, validExternalPrompt, type ExternalPrompt, type PromptReceipts } from './sessionHandoff';
@@ -1274,13 +1274,13 @@ export function stateFromSessionDetail(
   // display switch only while that session is still running. A prompt left
   // behind by a session that is no longer running (or was never running) is an
   // abandoned overlay and is dropped as before.
-  const livePermissionRoots = new Set(runningSessionIds);
-  if (busy) livePermissionRoots.add(session.id);
+  const livePermissionRoots = busy && !runningSessionIds.includes(session.id)
+    ? [...runningSessionIds, session.id] : runningSessionIds;
   const knownForPermissions = [...state.sessions, session];
   const permissions = state.permissions.filter(
     (request) =>
-      livePermissionRoots.has(request.session_id) ||
-      livePermissionRoots.has(rootSessionIdFor(knownForPermissions, request.session_id)),
+      livePermissionRoots.includes(request.session_id) ||
+      permissionRootFor(knownForPermissions, request.session_id, null, livePermissionRoots) !== null,
   );
   let turns = settleSavedTools(
     buildTurnsFromMessages(detail.messages, undefined, detail.foreground_shells, session.id, state.models),
@@ -1537,6 +1537,23 @@ function applyErrorEvent(
   };
 }
 
+// A command child may own a separate live runner, including its synchronous
+// workers. Match the host's subtree_session_ids boundary before retiring a
+// parent. Ancestors still running above the finished turn cannot claim it.
+function permissionsAfterFinish(state: WorkbenchState, sessionId: string): PermissionRequest[] {
+  if (!state.permissions.length) return state.permissions;
+  const tree = new Set(sessionSubtreeIds(state.sessions, sessionId));
+  const independent = runningSessionIdsOf(state).filter(id =>
+    id !== sessionId && tree.has(id) && (state.activeSessionId !== id || state.busy));
+  const rows = independent.length
+    ? [...uniqueRows(state.sessions).values()].filter((row): row is SessionDto =>
+      !!row && Number.isSafeInteger(row.created_at) && row.created_at > 0)
+    : [];
+  const pending = state.permissions.filter(({ session_id }) => !tree.has(session_id) ||
+    independent.length > 0 && permissionRootFor(rows, session_id, null, independent) !== null);
+  return pending.length === state.permissions.length ? state.permissions : pending;
+}
+
 function applyTurnFinished(
   state: WorkbenchState,
   event: Extract<AgentEvent, { type: 'turn_finished' }>,
@@ -1553,7 +1570,6 @@ function applyTurnFinished(
   );
   // T70: settle only this session's turn. Other concurrent sessions keep
   // running and their pending permission prompts stay queued.
-  const finishedTree = new Set(sessionSubtreeIds(state.sessions, event.session_id));
   const runningSessionIds = runningSessionIdsOf(state).filter(
     (id) => id !== event.session_id,
   );
@@ -1567,10 +1583,7 @@ function applyTurnFinished(
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, false),
     streamingTurnId: null,
-    // A finished turn can no longer wait on a permission prompt; the engine
-    // publishes `permission_resolved` before `turn_finished`, so anything left
-    // for THIS session's tree is stale. Prompts of other sessions stay.
-    permissions: state.permissions.filter((request) => !finishedTree.has(request.session_id)),
+    permissions: permissionsAfterFinish(state, event.session_id),
   };
   if (turnId !== null && streaming.size > 0) {
     next = {
@@ -1627,7 +1640,6 @@ function applyBackgroundTurnFinished(
   const activeStillRunning = state.activeSessionId === null
     ? state.busy && state.streamingTurnId !== null
     : runningSessionIds.includes(state.activeSessionId);
-  const finishedTree = new Set(sessionSubtreeIds(state.sessions, event.session_id));
   return {
     ...state,
     busy: activeStillRunning,
@@ -1637,7 +1649,7 @@ function applyBackgroundTurnFinished(
     toolInput: activeStillRunning ? state.toolInput : null,
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, activeStillRunning),
-    permissions: state.permissions.filter((request) => !finishedTree.has(request.session_id)),
+    permissions: permissionsAfterFinish(state, event.session_id),
     announcement:
       event.reason === 'completed'
         ? 'Turn finished in another session.'

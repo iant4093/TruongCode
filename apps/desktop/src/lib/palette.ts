@@ -65,6 +65,7 @@ export type PaletteCommandId =
   | 'open-project'
   | 'settings'
   | 'settings-window'
+  | 'new-chat-window'
   | 'chat-window'
   | 'reopen-window'
   | 'rename-session'
@@ -110,6 +111,7 @@ export type PaletteCommandId =
   | 'cycle-draft-workspace'
   | 'choose-draft-branch'
   | 'open-folder'
+  | 'open-home'
   | 'archived-sessions'
   | 'copy-session-id'
   | 'copy-project'
@@ -180,7 +182,8 @@ export interface PaletteCommandInput {
   settingsLocked?: boolean;
   reloadWorkspace?: { blocked?: string };
   settingsWindow?: { blocked: boolean; shortcut?: string };
-  chatWindow?: { blocked?: string; reopenBlocked?: string };
+  homeFolder?: { blocked?: string; shortcut?: string };
+  chatWindow?: { blocked?: string; reopenBlocked?: string; newBlocked?: string; newShortcut?: string };
   openCodeExport?: { blocked?: string };
   textRenderingBlocked?: string;
   artifactsBlocked?: string;
@@ -412,9 +415,17 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       shortcut: hints.settings,
     },
     ...(input.chatWindow ? [{
+      id: 'new-chat-window' as const,
+      label: 'New chat window',
+      description: 'Start a separate chat in this project and keep your current draft here',
+      keywords: ['window.new', 'fresh', 'blank', 'independent', 'detached'],
+      shortcut: input.chatWindow.newShortcut,
+      disabled: !!input.worker || !!input.chatWindow.newBlocked,
+      disabledReason: input.worker ? 'Return to the primary chat' : input.chatWindow.newBlocked,
+    }, {
       id: 'chat-window' as const,
       label: 'Open chat in a new window',
-      description: 'Follow a read-only transcript while you work',
+      description: 'Continue the current chat in a separate window',
       keywords: ['window', 'session', 'pop out', 'detached', 'live', 'transcript'],
       disabled: !!(primaryOnly ?? input.chatWindow.blocked),
       disabledReason: primaryOnly ?? input.chatWindow.blocked,
@@ -772,7 +783,12 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     add('cycle-draft-workspace', 'Cycle draft workspace…', 'Review new and existing worktree choices',
       ['session.location.cycle', 'draft', 'checkout', 'git'], input.draftWorktree.cycle, draftBlocked);
   }
-  add('open-folder', 'Open folder…', 'Open a project from disk', ['directory', 'open project', 'project.open'], undefined, locked ?? busyReason);
+  add('open-folder', 'Open folder…', 'Open a project from disk', ['directory', 'open project', 'project.open'],
+    undefined, locked ?? busyReason ?? input.homeFolder?.blocked);
+  if (input.homeFolder) {
+    add('open-home', 'Open home folder…', 'Review the folder before switching projects',
+      ['project.home', 'user directory'], input.homeFolder.shortcut, locked ?? busyReason ?? input.homeFolder.blocked);
+  }
   add('archived-sessions', 'Archived sessions…', 'Open and restore an archived thread', ['sessions.archived'], undefined, locked);
   add('copy-session-id', 'Copy session ID', 'Copy the current chat identifier', ['session.copyID', 'clipboard'], undefined, noSession);
   add('copy-project', 'Copy project path', 'Copy the workspace folder', ['project.copyID', 'clipboard'], undefined,
@@ -1105,9 +1121,11 @@ export function paletteResults(
   }
   const available = mode === 'commands' ? commands.filter((c) => c.id !== 'search-commands')
     : mode === 'quick' && scope.showQuickActions && needle ? commands
-    : mode === 'projects' || mode === 'quick' ? commands.filter((c) => c.id === 'open-folder')
+    : mode === 'projects' || mode === 'quick' ? commands.filter(c => c.id === 'open-folder' || c.id === 'open-home')
     : mode === 'archived' || mode === 'sessions' ? [] : commands;
-  const matchedCommands = filterPaletteCommands(available, query);
+  const matchedCommands = filterPaletteCommands(
+    mode === 'projects' ? available : available.filter(c => c.id !== 'open-home'), query,
+  );
   const matchedSessions = mode === 'commands' || mode === 'projects' ? []
     : mode === 'archived' ? filterPaletteSessions(scope.archived ?? [], query, Number.MAX_SAFE_INTEGER, [], 'archived')
     : filterPaletteSessions(sessions, query, mode === 'sessions' || (mode === 'quick' && needle)

@@ -4431,6 +4431,14 @@ describe('Local shell composer', () => {
     await act(async () => bridge.agentEvent?.({ payload: { type: 'permission_requested', request } }));
     expect(container.querySelector('[role=alertdialog] .permission-target')?.textContent).toBe(request.target);
     expect(container.querySelector('[data-decision="allow_always"], [data-decision="accept-all"]')).toBeNull();
+    expect(container.querySelector('.permission-stop')).toBeNull();
+    await act(async () => {
+      const allow = container.querySelector<HTMLButtonElement>('[data-decision="allow"]')!;
+      allow.focus();
+      allow.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }));
+    });
+    expect(bridge.invoke.mock.calls.some(([cmd]) =>
+      ['stop_session_turn', 'cancel_turn', 'cancel_session_shell'].includes(cmd))).toBe(false);
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
     });

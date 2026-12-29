@@ -80,6 +80,32 @@ export function ensureWindowStateWatcher(): void {
   }
 }
 
+let captionPending = false;
+
+/** A resize notification may race the native reply. Use the live window
+ * for the decision and recheck the originating view after the async read. */
+export async function runCaptionKey(
+  key: 'windowFullscreen' | 'windowClose', current: () => boolean,
+): Promise<void> {
+  if (captionPending || !isTauri() || !current()) return;
+  captionPending = true;
+  try {
+    const win = getCurrentWindow();
+    if (win.label !== 'main') return;
+    if (key === 'windowClose') {
+      // Same native close request as the caption, including close to tray.
+      await win.close();
+      return;
+    }
+    const fullscreen = await win.isFullscreen();
+    if (typeof fullscreen !== 'boolean' || !current()) return;
+    await win.setFullscreen(!fullscreen);
+    await syncWindowState();
+  } finally {
+    captionPending = false;
+  }
+}
+
 /** Custom Windows 11 caption buttons for the frameless Tauri window. */
 export const WindowsCaptionButtons: FC = () => {
   const [maximized, setMaximized] = useState(sharedMaximized);

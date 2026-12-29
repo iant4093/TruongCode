@@ -1597,3 +1597,106 @@ it('keeps the original label, disabled choice and exact keyboard action when nam
   await key('Enter');
   expect(onCommand).toHaveBeenCalledExactlyOnceWith('settings');
 });
+
+describe('home folder in Projects', () => {
+  const home = { id: 'open-home' as const, label: 'Open home folder…', keywords: [], description: 'Review folder' };
+  const shortcut = { code: 'KeyN', altKey: true, ctrlKey: true };
+  it.each([false, true])('opens only a visible action from the focused root input (mac %s)', async isMac => {
+    const run = vi.fn();
+    const keys = { ...shortcut, metaKey: isMac, ctrlKey: !isMac };
+    await render({ mode: 'projects', onCommand: run, pickerKeymap: effectiveKeymap({}, isMac), commands: [home] });
+    input().focus();
+    expect(input().getAttribute('aria-keyshortcuts')).toContain(isMac ? 'Meta+Alt+N' : 'Control+Alt+N');
+    await key('n', { ...keys, repeat: true });
+    await key('n', { ...keys, shiftKey: true });
+    await key('n', { ...keys, isComposing: true });
+    await key('Dead', keys);
+    input().blur();
+    await key('n', keys);
+    input().focus();
+    await type('missing');
+    await key('n', keys);
+    expect(input().value).toBe('missing');
+    expect(run).not.toHaveBeenCalled();
+    await type('home');
+    await key('n', keys);
+    expect(run).toHaveBeenCalledExactlyOnceWith('open-home');
+  });
+
+  it('respects quick search, project drill-down, disabled commands and remapped strokes', async () => {
+    const run = vi.fn();
+    const props = { commands: [home], onCommand: run };
+    await render(props);
+    input().focus();
+    await key('n', shortcut);
+    expect(host.querySelector('[aria-label="Open home folder…"]')).toBeNull();
+    await chooseScope('projects');
+    await render({ ...props, commands: [{ ...home, disabled: true }] });
+    input().focus();
+    await key('n', shortcut);
+    for (const binding of ['Mod+Alt+N', 'Mod+K Mod+Alt+N', 'Mod+Alt+N G']) {
+      const map = effectiveKeymap({}, false);
+      map.byChord[binding] = 'openProject';
+      await render({ ...props, pickerKeymap: map });
+      input().focus();
+      expect(input().getAttribute('aria-keyshortcuts') ?? '').not.toContain('Control+Alt+N');
+      await key('n', shortcut);
+    }
+    await render(props);
+    await drill();
+    expect(host.querySelector('[aria-label="Back to projects"]')).not.toBeNull();
+    input().focus();
+    await key('n', shortcut);
+    expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe('Add project in the Projects picker', () => {
+  const folder = { id: 'open-folder' as const, label: 'Open folder…', description: 'Choose a folder', keywords: [] };
+  it.each([false, true])('offers the current single-stroke binding only at the project root (mac %s)', async mac => {
+    const run = vi.fn();
+    const keys = { code: 'KeyO', metaKey: mac, ctrlKey: !mac };
+    const props = { pickerKeymap: effectiveKeymap({}, mac), onCommand: run, commands: [folder] };
+    await render({ ...props, mode: 'projects' });
+    input().focus();
+    expect(input().getAttribute('aria-keyshortcuts')).toContain(mac ? 'Meta+O' : 'Control+O');
+    await type('a partial project path');
+    for (const extra of [{ repeat: true }, { isComposing: true }, { shiftKey: true }]) await key('o', { ...keys, ...extra });
+    await key('Dead', keys);
+    await render({ ...props, mode: 'projects', projectBlocked: 'Busy' });
+    await key('o', keys);
+    await render({ ...props, mode: 'projects', commands: [{ ...folder, disabled: true }] });
+    await key('o', keys);
+    await render({ ...props, mode: 'projects', pickerKeymap: effectiveKeymap({ openProject: [] }, mac) });
+    await key('o', keys);
+    expect(run).not.toHaveBeenCalled();
+    await render({ ...props, mode: 'projects' });
+    input().focus();
+    await key('o', keys);
+    expect(run).toHaveBeenCalledExactlyOnceWith('open-folder');
+    expect(input().value).toBe('a partial project path');
+    await type('');
+    await drill();
+    expect(host.querySelector('[aria-label="Back to projects"]')).not.toBeNull();
+    input().focus();
+    await key('o', keys);
+    expect(run).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the project filter in Quick and uses the configured binding in its Projects tab', async () => {
+    const run = vi.fn();
+    const pickerKeymap = effectiveKeymap({ openProject: ['Mod+Alt+P'] }, true);
+    const custom = { metaKey: true, altKey: true, code: 'KeyP' };
+    await render({ pickerKeymap, onCommand: run, commands: [folder] });
+    input().focus();
+    await key('p', custom);
+    expect(host.querySelectorAll('.palette-filter-row')).toHaveLength(3);
+    await key('Escape');
+    await chooseScope('projects');
+    input().focus();
+    await key('o', { metaKey: true, code: 'KeyO' });
+    expect(run).not.toHaveBeenCalled();
+    await key('p', custom);
+    expect(run).toHaveBeenCalledExactlyOnceWith('open-folder');
+  });
+});

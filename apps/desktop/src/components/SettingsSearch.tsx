@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
+import type { InterfaceLayout } from '../lib/preferences';
+import { chordFromEvent, detectMacPlatform } from '../lib/keymap';
 import type { SettingsTabId } from '../lib/settings';
 import { searchSettings, settingsTarget, type SettingHit } from '../lib/settingsSearch';
 import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
@@ -15,7 +17,8 @@ function visibleSelection(list: HTMLElement, hit: SettingHit | undefined) {
   return hit && row?.id === optionId(hit) && optionInView(row, true);
 }
 
-export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageServers }: {
+export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageServers, displayLayout }: {
+  displayLayout?: InterfaceLayout;
   showLanguageServers?: boolean;
   activeTab: SettingsTabId;
   reveal?: SettingHit;
@@ -26,7 +29,10 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
   const [choice, setChoice] = useState<SettingHit | null>(null);
   const [target, setTarget] = useState<SettingHit | null>(null);
   const list = useRef<HTMLDivElement>(null);
-  const groups = searchSettings(query, showLanguageServers);
+  const input = useRef<HTMLInputElement>(null);
+  const display = displayLayout !== undefined;
+  const mac = display && detectMacPlatform();
+  const groups = searchSettings(query, showLanguageServers, displayLayout);
   const hits = groups.flat();
   const open = focused && query.trim().length > 0;
   const index = choice ? hits.indexOf(choice) : -1;
@@ -34,8 +40,28 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
 
   function changeQuery(value: string) {
     setQuery(value);
-    setChoice(searchSettings(value, showLanguageServers)[0]?.[0] ?? null);
+    setChoice(searchSettings(value, showLanguageServers, displayLayout)[0]?.[0] ?? null);
   }
+
+  // Main settings uses the workbench's remappable Find action. The isolated
+  // display window receives no keymap or chat state from the workbench.
+  useEffect(() => {
+    if (!display) return;
+    const find = (event: KeyboardEvent) => {
+      const field = input.current;
+      if (!field || event.defaultPrevented || event.getModifierState('AltGraph') ||
+          /^(Dead|Process|Unidentified|Compose)$/.test(event.key) || chordFromEvent(event, mac) !== 'Mod+F' ||
+          document.hidden || document.querySelector('[aria-modal="true"], [role="menu"]') ||
+          field.closest('[hidden], [inert]')) return;
+      event.preventDefault();
+      if (event.repeat) return;
+      setTarget(null);
+      field.focus();
+      field.select();
+    };
+    window.addEventListener('keydown', find);
+    return () => window.removeEventListener('keydown', find);
+  }, [display, mac]);
 
   // Only the static result label follows a palette jump, never arbitrary
   // search text. Use the same highlight and focus path as the local picker.
@@ -73,7 +99,7 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
       const expiry = window.setTimeout(() => setTarget(null), 500);
       return () => clearTimeout(expiry);
     }
-    const panel = document.getElementById('settings-panel-' + activeTab);
+    const panel = document.getElementById(display ? 'display-panel' : 'settings-panel-' + activeTab);
     if (!panel) return;
     const element = settingsTarget(panel, target.label);
     // Wait for SettingsView to reset the scroll position after a tab switch.
@@ -94,7 +120,7 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
       clearTimeout(timer);
       element.classList.remove('settings-search-highlight');
     };
-  }, [target, activeTab]);
+  }, [target, activeTab, display]);
 
   function choose(hit: SettingHit) {
     changeQuery('');
@@ -107,6 +133,9 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
       <Search size={14} aria-hidden="true" />
       <input
         id="settings-search-input"
+        ref={input}
+        aria-keyshortcuts={display ? (mac ? 'Meta+F' : 'Control+F') : undefined}
+        title={display ? 'Search settings · ' + (mac ? '⌘F' : 'Ctrl+F') : undefined}
         className="text-input"
         role="combobox"
         aria-label="Search settings"
@@ -115,7 +144,7 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
         aria-activedescendant={open && selected ? optionId(selected) : undefined}
         aria-autocomplete="list"
         autoComplete="off"
-        placeholder="Search settings"
+        placeholder={display ? 'Search' : 'Search settings'}
         maxLength={160}
         value={query}
         onFocus={() => setFocused(true)}

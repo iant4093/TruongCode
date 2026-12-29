@@ -26,6 +26,8 @@
 import { useLayoutEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ChevronDown, ChevronLeft, ChevronUp, CircleHelp, Loader2 } from 'lucide-react';
 import type { QuestionPage } from '../lib/questionDrafts';
+import { chordFromEvent } from '../lib/keymap';
+import { guardStopKey } from '../lib/sessionStop';
 import { unconfirmed } from '../lib/mcpForm';
 import { McpFormNotice, McpFormSource } from './McpForm';
 import { QuestionReview, QuestionSteps } from './QuestionReview';
@@ -71,12 +73,17 @@ export interface QuestionDockProps {
   error: string | null;
   onSubmit: (answers: QuestionAnswerInput[]) => void;
   onSkip: () => void;
+  /** Present only for a verified running owner of this exact request. */
+  onStop?: () => void;
+  stopping?: boolean;
   /** Clear the backend error as soon as the user edits an answer. */
   onClearError?: () => void;
   /** T69: Enter mode (default) or Mod+Enter mode for submitting the form. */
   submitKey?: QuestionSubmitKey;
   /** T69: platform label for hints (`⌘` on macOS, `Ctrl` elsewhere); defaults from the UA. */
   isMac?: boolean;
+  /** Only provided when the main window has the default Back binding. */
+  canGoBack?: () => boolean;
 }
 
 function errorIdFor(questionIndex: number): string {
@@ -120,7 +127,9 @@ function QuestionEditor({
   obscured = false,
   background = false,
   onDraft,
-  busy,
+  busy: replying,
+  stopping = false,
+  onStop,
   progress,
   error,
   onSubmit,
@@ -128,8 +137,10 @@ function QuestionEditor({
   onClearError,
   submitKey = 'enter',
   isMac = detectMacPlatform(),
+  canGoBack,
 }: QuestionDockProps) {
   const mcp = pending.mcp;
+  const busy = replying || stopping;
   const [page, setPage] = useState<QuestionPage>(() => {
     if (saved) return mcp ? unconfirmed(saved) : saved;
     return { drafts: emptyDrafts(pending), index: 0 };
@@ -370,6 +381,23 @@ function QuestionEditor({
     }
   }
 
+  // Back belongs to the visible local questionnaire while it has focus.
+  // Consume the boundary, protected and background forms, and repeats so
+  // the matching history shortcut cannot move away from the question.
+  const ownsBack = multi && !obscured && !minimized && canGoBack;
+  const localBack = !mcp && !background && ownsBack;
+  function handleBack(event: ReactKeyboardEvent<HTMLElement>) {
+    const key = event.nativeEvent;
+    const target = event.target;
+    if (!ownsBack || event.defaultPrevented || !(target instanceof HTMLElement) ||
+        document.activeElement !== target || !event.currentTarget.contains(target) ||
+        target.closest('[hidden], [inert]') || key.getModifierState('AltGraph') ||
+        /^(Dead|Process|Unidentified|Compose)$/.test(key.key) || chordFromEvent(key, isMac) !== 'Mod+[') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat && !busy && index > 0 && localBack && localBack()) choose(index - 1);
+  }
+
   function handleSkip() {
     if (busy || obscured || minimized) return;
     if (mcp) save(unconfirmed(page));
@@ -383,6 +411,7 @@ function QuestionEditor({
     <section
       ref={rootRef}
       inert={obscured}
+      onKeyDown={handleBack}
       className={`question-dock${busy ? ' is-busy' : ''}`}
       data-question-dock
       data-question-multi={multi || undefined}
@@ -481,6 +510,8 @@ function QuestionEditor({
           {multi && !busy && (
             <button type="button" className="button button-quiet question-back"
               aria-label="Previous question" disabled={index === 0}
+              aria-keyshortcuts={localBack && index > 0 ? (isMac ? 'Meta+[' : 'Control+[') : undefined}
+              title={localBack && index > 0 ? 'Previous question · ' + (isMac ? '⌘[' : 'Ctrl+[') : undefined}
               onClick={(event) => { if (event.detail < 2) choose(index - 1); }}>
               <ChevronLeft size={15} aria-hidden="true" /><span>Back</span>
             </button>
@@ -507,7 +538,7 @@ function QuestionEditor({
               {busy ? (
                 <>
                   <Loader2 size={14} className="spin" aria-hidden="true" />
-                  Sending…
+                  {stopping ? 'Stopping…' : 'Sending…'}
                 </>
               ) : (
                 'Submit'
@@ -523,6 +554,25 @@ function QuestionEditor({
           >
             Skip
           </button>
+          {onStop && (
+            <button type="button" className="button button-quiet button-danger-quiet question-stop"
+              title="Stop the turn asking this question (Ctrl+G)"
+              aria-label="Stop the turn asking this question" aria-keyshortcuts="Control+G"
+              disabled={busy || obscured || minimized}
+              onKeyDown={event => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.stopPropagation();
+                guardStopKey(event);
+                if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) event.preventDefault();
+              }}
+              onClick={event => {
+                if (!busy && !obscured && !minimized && event.detail < 2 &&
+                    !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+                    event.currentTarget.isConnected && !event.currentTarget.closest('[hidden], [inert], [aria-hidden="true"]')) onStop();
+              }}>
+              Stop
+            </button>
+          )}
           {recovering ? (
             <>
               <button type="button" className="button button-quiet"

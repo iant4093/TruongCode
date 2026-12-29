@@ -5,10 +5,14 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { FolderOpen } from 'lucide-react';
+import { projectFolderShortcut, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import { reviewHomeFolder } from '../lib/workspaceHome';
 import { Spinner } from './ui';
 
 export function WorkspaceModal({
   currentPath,
+  startAtHome = false,
+  browseKeymap,
   busy,
   error,
   onCancel,
@@ -16,6 +20,8 @@ export function WorkspaceModal({
   onBrowse,
 }: {
   currentPath: string;
+  startAtHome?: boolean;
+  browseKeymap?: EffectiveKeymap;
   busy: boolean;
   error: string | null;
   onCancel: () => void;
@@ -23,9 +29,14 @@ export function WorkspaceModal({
   /** Native folder picker; resolves `null` when cancelled or unavailable. */
   onBrowse?: () => Promise<string | null>;
 }) {
-  const [path, setPath] = useState(currentPath);
+  const [path, setPath] = useState(startAtHome ? '' : currentPath);
+  const [resolving, setResolving] = useState(startAtHome);
   const [validation, setValidation] = useState<string | null>(null);
   const [browsing, setBrowsing] = useState(false);
+  const waiting = busy || browsing || resolving;
+  const browseShortcut = browseKeymap && onBrowse ? projectFolderShortcut(browseKeymap) : undefined;
+  const choosing = useRef(false);
+  const restorePathFocus = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
@@ -46,8 +57,11 @@ export function WorkspaceModal({
     previousFocus.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     queueMicrotask(() => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
+      if (inputRef.current?.disabled) panelRef.current?.focus();
+      else {
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      }
     });
     const handleWindowKeydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -93,23 +107,56 @@ export function WorkspaceModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    if (!startAtHome) return;
+    let current = true;
+    void reviewHomeFolder().then(home => {
+      if (!current) return;
+      if (home) setPath(home);
+      else setValidation('Home folder unavailable. Choose a folder or enter its path.');
+      setResolving(false);
+    });
+    return () => { current = false; };
+  }, [startAtHome]);
+
+  useEffect(() => {
+    if (!startAtHome || resolving) return;
+    const active = document.activeElement;
+    if (active !== document.body && active !== panelRef.current) return;
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [startAtHome, resolving]);
+
+  useEffect(() => {
+    if (!restorePathFocus.current || waiting) return;
+    restorePathFocus.current = false;
+    if (document.activeElement === document.body || document.activeElement === panelRef.current) {
+      inputRef.current?.focus();
+    }
+  }, [waiting]);
+
   async function browse() {
-    if (busy || browsing || !onBrowse) return;
+    if (waiting || choosing.current || !onBrowse) return;
+    choosing.current = true;
+    restorePathFocus.current = true;
     setBrowsing(true);
     try {
       const picked = await onBrowse();
-      if (picked !== null && picked.trim().length > 0) {
+      if (inputRef.current?.isConnected && !busyRef.current && typeof picked === 'string' && picked.trim()) {
         setPath(picked);
         setValidation(null);
       }
+    } catch {
+      if (inputRef.current?.isConnected) setValidation('Could not choose a folder. Enter its path instead.');
     } finally {
-      setBrowsing(false);
+      choosing.current = false;
+      if (inputRef.current?.isConnected) setBrowsing(false);
     }
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (waiting || choosing.current) return;
     const value = path.trim();
     if (value.length === 0) {
       setValidation('Enter an absolute directory path first.');
@@ -137,13 +184,27 @@ export function WorkspaceModal({
         aria-labelledby="workspace-title"
         aria-describedby="workspace-desc"
         tabIndex={-1}
+        onKeyDown={event => {
+          if (!browseShortcut || !browseKeymap || event.defaultPrevented || event.nativeEvent.isComposing ||
+              event.keyCode === 229 || event.key === 'Dead' || event.key === 'Process' || event.getModifierState('AltGraph') ||
+              resolveKeymapAction(event, browseKeymap) !== 'openProject') return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat && !document.hidden && document.activeElement === event.target &&
+              event.target instanceof HTMLElement && !event.target.closest('[inert],[hidden],[aria-hidden="true"]')) void browse();
+        }}
       >
         <h3 id="workspace-title">Open workspace</h3>
         <p id="workspace-desc">
-          Sessions and snapshots stay in this folder.
+          {startAtHome
+            ? 'Using your entire home folder can expose private files to tools. Choose a project folder for narrower access.'
+            : 'Sessions and snapshots stay in this folder.'}
         </p>
 
-        <form onSubmit={submit} noValidate>
+        <form onSubmit={submit} noValidate onKeyDownCapture={event => {
+          if (event.key === 'Enter' && (waiting || event.repeat || event.nativeEvent.isComposing ||
+              event.keyCode === 229)) event.preventDefault();
+        }}>
           <label className="settings-field" htmlFor="workspace-path-input">
             <span>Workspace path</span>
           </label>
@@ -154,12 +215,12 @@ export function WorkspaceModal({
               className="text-input"
               type="text"
               value={path}
-              onChange={(event) => setPath(event.target.value)}
+              onChange={(event) => { setPath(event.target.value); setValidation(null); }}
               placeholder="/absolute/path/to/project"
               spellCheck={false}
               autoComplete="off"
               autoCapitalize="off"
-              disabled={busy}
+              disabled={waiting}
               aria-invalid={validation || error ? 'true' : undefined}
               aria-describedby="workspace-path-hint"
             />
@@ -167,8 +228,10 @@ export function WorkspaceModal({
               <button
                 type="button"
                 className="button workspace-browse"
+                aria-keyshortcuts={browseShortcut?.aria}
+                title={browseShortcut ? 'Choose a workspace folder (' + browseShortcut.label + ')' : undefined}
                 onClick={() => void browse()}
-                disabled={busy || browsing}
+                disabled={waiting}
               >
                 {browsing ? <Spinner size={14} /> : <FolderOpen size={14} aria-hidden="true" />}
                 {browsing ? 'Choosing…' : 'Browse…'}
@@ -176,7 +239,7 @@ export function WorkspaceModal({
             )}
           </div>
           <p id="workspace-path-hint" className="muted workspace-hint">
-            Absolute path. Active turn will be cancelled.
+            {resolving ? <span role="status">Finding home folder…</span> : 'Absolute path. Active turn will be cancelled.'}
           </p>
           {validation && (
             <div className="error-banner workspace-inline-error" role="alert">
@@ -198,7 +261,7 @@ export function WorkspaceModal({
             <button type="button" className="button" onClick={onCancel} disabled={busy}>
               Cancel
             </button>
-            <button type="submit" className="button button-primary" disabled={busy}>
+            <button type="submit" className="button button-primary" disabled={waiting}>
               <FolderOpen size={14} aria-hidden="true" />
               {busy ? 'Opening…' : 'Open workspace'}
             </button>

@@ -1,5 +1,6 @@
 import { SETTINGS_TABS, type SettingsTabId } from './settings';
 import { foldSearchText, literalAccents } from './textSearch';
+import type { InterfaceLayout } from './preferences';
 import { trayAvailable } from './tray';
 
 // Only static labels are searchable. Never include the DOM contents, user
@@ -121,25 +122,34 @@ export interface SettingHit {
   label: string;
 }
 
-const buildCatalog = (accents: boolean) => SETTINGS_TABS.flatMap(({ id, label: group }) =>
-  sections[id].map(([label, keywords]) => ({
+// Display settings has its own three panels and no permission to open or
+// inspect other sections. Only index labels rendered in that window.
+const layoutLabels = new Set(['Interface layout', 'Sidebar', 'Remember panels per chat']);
+const buildCatalog = (accents: boolean, display = false) => SETTINGS_TABS.flatMap(({ id, label: title }) => {
+  const group = display && id === 'preferences' ? 'Layout' : title;
+  const rows = !display || id === 'appearance' || id === 'timeline' ? sections[id]
+    : id === 'preferences' ? sections[id].filter(([label]) => layoutLabels.has(label)) : [];
+  return rows.map(([label, keywords]) => ({
     hit: { tab: id, group, label },
     fields: normalize([group, label, keywords].join(' '), accents),
     name: normalize(label, accents),
-  })),
-);
+  }));
+});
 
 const folded = buildCatalog(false);
 const accented = buildCatalog(true);
+const displayFolded = buildCatalog(false, true);
+const displayAccented = buildCatalog(true, true);
 
 /** Keep each tab together and put exact label hits ahead of keyword hits. */
-export function searchSettings(raw: string, showLanguageServers = false): SettingHit[][] {
+export function searchSettings(raw: string, showLanguageServers = false, displayLayout?: InterfaceLayout): SettingHit[][] {
   const accents = literalAccents(raw);
-  const catalog = accents ? accented : folded;
+  const catalog = displayLayout ? (accents ? displayAccented : displayFolded) : (accents ? accented : folded);
   const query = normalize(raw, accents);
   if (!query) return [];
   const words = query.split(' ');
   const matches = catalog.filter(({ fields, hit }) =>
+    (hit.label !== 'Sidebar' || displayLayout !== 'top') &&
     (hit.label !== 'Language server navigation' || showLanguageServers) &&
     (hit.label !== 'Close to tray' || trayAvailable()) && words.every((word) => fields.includes(word)),
   );

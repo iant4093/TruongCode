@@ -6,8 +6,10 @@ import { App } from '../App';
 import { setFieldValue } from '../lib/fieldEdit';
 import { MESSAGE_ID, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
+const home = vi.hoisted(() => vi.fn(async () => '/Users/demo'));
+vi.mock('@tauri-apps/api/path', () => ({ homeDir: home }));
 const host = vi.hoisted(() => ({
-  invoke: vi.fn(), open: vi.fn(), reopen: vi.fn(),
+  invoke: vi.fn(), open: vi.fn(), reopen: vi.fn(), create: vi.fn(),
   agent: null as ((event: { payload: unknown }) => void) | null,
   closed: null as ((event: { payload: unknown }) => void) | null,
   consumed: null as ((event: { payload: unknown }) => void) | null,
@@ -35,6 +37,10 @@ const scroll = Element.prototype.scrollIntoView;
 const one = (selector: string) => document.querySelector<HTMLElement>(selector)!;
 const menuEntry = '[data-session-action="chat-window"]';
 const paletteEntry = '.palette-command-row[aria-label="Open chat in a new window"]';
+const freshEntry = '.palette-command-row[aria-label="New chat window"]';
+const created = session({
+  id: 'aaaa0000-0000-4000-8000-000000000088', title: '', created_at: NOW, updated_at: NOW,
+});
 const click = (selector: string) => act(async () => one(selector).click());
 const palette = () => act(async () => {
   window.dispatchEvent(new KeyboardEvent('keydown', {
@@ -51,6 +57,8 @@ beforeEach(() => {
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   Element.prototype.scrollIntoView = vi.fn();
   localStorage.clear();
+  home.mockClear();
+  host.create.mockReset().mockResolvedValue(created);
   host.open.mockReset().mockResolvedValue(undefined);
   host.reopen.mockReset().mockResolvedValue(undefined);
   container = document.createElement('div');
@@ -81,6 +89,7 @@ async function mount(options: { worker?: boolean; busy?: boolean; newChat?: bool
         running_session_id: options.busy ? SESSION_ID : null, running_session_ids: options.busy ? [SESSION_ID] : [],
         messages: selected ? [userMessage(MESSAGE_ID, 'Original text', NOW, selected.id)] : [],
       });
+      case 'new_chat_window': return host.create(args);
       case 'open_chat_window': return host.open(args);
       case 'reopen_chat_window': return host.reopen(args);
       case 'get_home_overview': return { workspace_path: '/work/demo', projects: [], sessions: [] };
@@ -91,6 +100,61 @@ async function mount(options: { worker?: boolean; busy?: boolean; newChat?: bool
   });
   await act(async () => root.render(createElement(App)));
 }
+
+it.each(['blank', 'primary', 'busy'])('starts a separate window without sharing or taking over a %s chat', async kind => {
+  await mount({ busy: kind === 'busy', newChat: kind === 'blank' });
+  const field = one('.composer-input') as HTMLTextAreaElement;
+  const draft = 'Keep this here';
+  await act(async () => setFieldValue(field, draft, draft.length));
+  await palette();
+  expect(one(freshEntry).getAttribute('aria-disabled')).not.toBe('true');
+  await click(freshEntry);
+  const source = kind === 'blank' ? { kind: 'draft', workspace: '/work/demo' } : {
+    kind: 'chat', workspace: '/work/demo', sessionId: primary.id, createdAt: primary.created_at,
+  };
+  expect(host.create).toHaveBeenCalledExactlyOnceWith({ source, mode: 'build' });
+  expect(host.open).not.toHaveBeenCalled();
+  expect(one('.palette-panel')).toBeNull();
+  expect(one('.composer-input')).toBe(field);
+  expect(field.value).toBe(draft);
+  expect(document.querySelector('[data-session-id="' + created.id + '"]')).toBeNull();
+  await act(async () => host.agent?.({ payload: {
+    type: 'external_prompt', session_id: created.id, message_id: 'bbbb0000-0000-4000-8000-000000000089',
+    text: 'Background prompt must not replace this conversation', workspace_path: '/work/demo',
+  } }));
+  expect(field.value).toBe(draft);
+  expect(document.querySelector('.session-row[data-session-id="' + created.id + '"]')).not.toBeNull();
+  expect(document.body.textContent).not.toContain('Background prompt must not replace this conversation');
+  if (kind !== 'blank') expect(document.body.textContent).toContain('Original text');
+});
+
+it('keeps the private command unavailable to a worker', async () => {
+  await mount({ worker: true });
+  await palette();
+  expect(one(freshEntry).getAttribute('aria-disabled')).toBe('true');
+  await click(freshEntry);
+  expect(host.create).not.toHaveBeenCalled();
+});
+
+it('coalesces an outstanding new window and never displays a native error or invalid title', async () => {
+  await mount();
+  let reject!: (reason: Error) => void;
+  host.create.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+  await palette();
+  await click(freshEntry);
+  await palette();
+  expect(one(freshEntry).getAttribute('aria-disabled')).toBe('true');
+  expect(one(paletteEntry).getAttribute('aria-disabled')).toBe('true');
+  await click(freshEntry);
+  expect(host.create).toHaveBeenCalledOnce();
+  await act(async () => reject(new Error('private error path')));
+  expect(document.body.textContent).not.toContain('private error path');
+  expect(document.body.textContent).toContain('Could not open a new chat window');
+  host.create.mockResolvedValueOnce({ ...created, title: 'unrelated transcript' });
+  await click(freshEntry);
+  expect(host.create).toHaveBeenCalledTimes(2);
+  expect(document.body.textContent).not.toContain('unrelated transcript');
+});
 
 it.each([false, true])('opens the displayed chat through the menu and palette without changing the draft or turn (busy=%s)', async (busy) => {
   await mount({ busy });
@@ -296,4 +360,54 @@ it('retires only the exact native receipt after an ordinary open and ignores sta
   expect(host.reopen).not.toHaveBeenCalled();
   await undoClick(previous!);
   expect(host.reopen).toHaveBeenCalledExactlyOnceWith({ receipt: first });
+});
+
+it.each([false, true])('reviews the home path without a switch or draft loss and respects busy=%s', async busy => {
+  await mount({ busy });
+  const field = one('.composer-input') as HTMLTextAreaElement;
+  await act(async () => setFieldValue(field, 'my draft', 8));
+  await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'o', code: 'KeyO', bubbles: true, cancelable: true, ctrlKey: true, shiftKey: true,
+  })));
+  const row = '.palette-command-row[aria-label="Open home folder…"]';
+  expect(one(row).getAttribute('aria-disabled') === 'true').toBe(busy);
+  expect(home).not.toHaveBeenCalled();
+  await click(row);
+  if (busy) {
+    expect(one('.workspace-dialog')).toBeNull();
+    expect(home).not.toHaveBeenCalled();
+  } else {
+    expect(one('.palette-panel')).toBeNull();
+    expect(home).toHaveBeenCalledOnce();
+    expect((one('#workspace-path-input') as HTMLInputElement).value).toBe('/Users/demo');
+    expect(one('.workspace-current').textContent).toContain('/work/demo');
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(one('.workspace-dialog')).toBeNull();
+  }
+  expect(field.value).toBe('my draft');
+  expect(host.invoke.mock.calls.filter(([name]) => name === 'open_workspace')).toEqual([]);
+});
+
+it('opens the folder dialog from Projects without browsing or abandoning the active draft', async () => {
+  await mount();
+  const field = one('.composer-input') as HTMLTextAreaElement;
+  await act(async () => setFieldValue(field, 'Keep this draft', 15));
+  await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'o', code: 'KeyO', bubbles: true, cancelable: true, ctrlKey: true, shiftKey: true,
+  })));
+  const row = one('.palette-command-row[aria-label="Open folder…"]');
+  expect(row.querySelector('kbd')?.textContent).toBe('Ctrl+O');
+  const input = one('.palette-search-input');
+  await act(async () => {
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'o', code: 'KeyO', bubbles: true, cancelable: true, ctrlKey: true,
+    }));
+  });
+  expect(one('.palette-panel')).toBeNull();
+  expect((one('#workspace-path-input') as HTMLInputElement).value).toBe('/work/demo');
+  expect(home).not.toHaveBeenCalled();
+  await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+  expect(field.value).toBe('Keep this draft');
+  expect(host.invoke.mock.calls.filter(([name]) => ['open_workspace', 'plugin:dialog|open'].includes(name))).toEqual([]);
 });

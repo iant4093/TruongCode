@@ -151,7 +151,7 @@ function typeInto(input: HTMLInputElement | HTMLTextAreaElement, value: string) 
 function pressKey(
   target: HTMLElement,
   key: string,
-  modifiers: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean; altKey?: boolean } = {},
+  modifiers: KeyboardEventInit = {},
 ): KeyboardEvent {
   const event = new KeyboardEvent('keydown', {
     key,
@@ -786,6 +786,69 @@ describe('Question navigation and review', () => {
   const tabs = (container: HTMLElement) => Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
   const visible = (container: HTMLElement) => container.querySelectorAll('[role="tabpanel"]:not([hidden])');
   const active = (container: HTMLElement) => container.querySelector<HTMLButtonElement>('[aria-selected="true"]')!;
+
+  it.each([false, true])('steps back within a focused local form without navigating or sending (mac %s)', isMac => {
+    const control = isMac ? { metaKey: true } : { ctrlKey: true };
+    const { container, onSubmit, onSkip } = renderDock({ isMac, canGoBack: () => true });
+    const back = () => button(container, 'Back');
+    expect(back().hasAttribute('aria-keyshortcuts')).toBe(false);
+    click(optionInput(container, 'Svelte'));
+    click(button(container, 'Next'));
+    click(optionInput(container, 'Auth'));
+    click(container.querySelector<HTMLButtonElement>('.question-next')!);
+    const focused = () => document.activeElement as HTMLElement;
+    expect(active(container)).toBe(tabs(container)[2]);
+    expect(back().getAttribute('aria-keyshortcuts')).toBe(isMac ? 'Meta+[' : 'Control+[');
+    expect(back().title).toContain(isMac ? '⌘[' : 'Ctrl+[');
+    expect(pressKey(focused(), '[', { ...control, repeat: true }).defaultPrevented).toBe(true);
+    expect(active(container)).toBe(tabs(container)[2]);
+    expect(pressKey(focused(), '[', control).defaultPrevented).toBe(true);
+    expect(focused()).toBe(optionInput(container, 'Auth'));
+    expect(optionInput(container, 'Auth').checked).toBe(true);
+    expect(pressKey(focused(), '[', control).defaultPrevented).toBe(true);
+    expect(focused()).toBe(optionInput(container, 'Svelte'));
+    expect(optionInput(container, 'Svelte').checked).toBe(true);
+    expect(pressKey(focused(), '[', control).defaultPrevented).toBe(true);
+    expect(active(container)).toBe(tabs(container)[0]);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
+  it('leaves other bindings, inactive controls, composing and stale edits alone', () => {
+    const { container, rerender, onSubmit, onSkip } = renderDock({ isMac: false, canGoBack: () => true });
+    click(tabs(container)[1]);
+    const text = customInput(container, 'Which features');
+    text.focus();
+    typeInto(text, 'In progress');
+    const ctrl = { ctrlKey: true };
+    for (const modifiers of [{}, { metaKey: true }, { ...ctrl, isComposing: true },
+      { ...ctrl, keyCode: 229 }, { ...ctrl, altKey: true }, { ...ctrl, shiftKey: true }]) {
+      expect(pressKey(text, '[', modifiers).defaultPrevented).toBe(false);
+    }
+    expect(pressKey(text, 'Dead', { ...ctrl, code: 'BracketLeft' }).defaultPrevented).toBe(false);
+    expect(pressKey(tabs(container)[0], '[', ctrl).defaultPrevented).toBe(false);
+    rerender({ canGoBack: () => false });
+    expect(pressKey(text, '[', ctrl).defaultPrevented).toBe(true);
+    expect(active(container)).toBe(tabs(container)[1]);
+    rerender({ canGoBack: undefined });
+    expect(pressKey(text, '[', ctrl).defaultPrevented).toBe(false);
+    rerender({ canGoBack: () => true, background: true });
+    expect(button(container, 'Back').hasAttribute('aria-keyshortcuts')).toBe(false);
+    // A background answer stays in place without invoking window history.
+    expect(pressKey(document.activeElement as HTMLElement, '[', ctrl).defaultPrevented).toBe(true);
+    expect(active(container)).toBe(tabs(container)[1]);
+    rerender({ background: false, stopping: true });
+    pressKey(document.activeElement as HTMLElement, '[', ctrl);
+    expect(active(container)).toBe(tabs(container)[1]);
+    rerender({ stopping: false });
+    text.focus();
+    expect(pressKey(text, '[', ctrl).defaultPrevented).toBe(true);
+    expect(active(container)).toBe(tabs(container)[0]);
+    click(tabs(container)[1]);
+    expect(text.value).toBe('In progress');
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
 
   it('uses one visible question at a time, retains choices and shows the exact combined answers before sending', () => {
     const { container, onSubmit, onSkip } = renderDock();

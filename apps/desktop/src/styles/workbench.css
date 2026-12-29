@@ -4877,10 +4877,16 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   gap: 7px;
 }
 
-.permission-note-trigger {
+.permission-actions {
   grid-column: 1 / -1;
-  justify-self: start;
-  align-self: flex-start;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.permission-stop {
+  margin-left: auto;
 }
 
 .permission-note {
@@ -12604,6 +12610,17 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 .display-titlebar.windows-captions-layer h1 {
   padding-inline: 18px;
   text-align: left;
+}
+
+.display-settings-window .settings-search {
+  grid-area: auto / 1 / auto / -1;
+}
+
+.display-settings-window .settings-search-options {
+  left: 0;
+  right: auto;
+  width: max(100%, min(280px, 100cqi));
+  overflow-wrap: anywhere;
 }
 
 .display-settings-window .content-viewport {

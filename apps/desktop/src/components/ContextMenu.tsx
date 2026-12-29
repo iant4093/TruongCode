@@ -33,6 +33,8 @@ import {
   Link as LinkIcon,
   Scissors,
   TextSelect,
+  Undo2,
+  Redo2,
 } from 'lucide-react';
 import {
   clampTextRange,
@@ -52,6 +54,8 @@ import {
   cutFieldSelection,
   fieldLabel,
   fieldSelectionCheck,
+  fieldHistoryOption,
+  applyFieldHistory,
   findExternalLink,
   isMaskedField,
   isOwnMenuSurface,
@@ -622,6 +626,8 @@ const EDIT_ICONS: Record<string, ContextMenuIcon> = {
   copy: Copy,
   paste: ClipboardPaste,
   'paste-plain': ClipboardPaste,
+  undo: Undo2,
+  redo: Redo2,
   'select-all': TextSelect,
 };
 
@@ -635,15 +641,18 @@ const GENERIC_ICONS: Record<string, ContextMenuIcon> = {
   'generic-select-all': TextSelect,
 };
 
+type MenuSelection = { start: number; end: number; direction?: 'forward' | 'backward' | 'none' };
+
 function buildEditRequest(
   field: EditableField,
-  range: { start: number; end: number },
+  range: MenuSelection,
   point: ContextMenuPoint,
 ): { requestId: number; restoreFocus: () => void } {
   const isMac = isMacPlatform();
   const readOnly = field.readOnly || field.disabled;
   const masked = isMaskedField(field);
   const plainPaste = masked ? undefined : plainPasteOption(field);
+  const history = masked ? undefined : fieldHistoryOption(field);
   const selected = fieldSelectionCheck(field, range);
   let retired = false;
   let started = false;
@@ -659,6 +668,20 @@ function buildEditRequest(
   function retire() {
     retired = true;
     cleanup();
+  }
+
+  function replay(redo: boolean) {
+    if (started || !history?.[redo ? 'redo' : 'undo'] || !document.activeElement?.closest('#edit-context-menu')) return;
+    const current = () => !retired && requestId === nextRequestId && !changes.takeRecords().length &&
+      selected() && !field.readOnly && !document.hidden && !field.closest('[aria-hidden="true"]');
+    if (!current()) return;
+    started = true;
+    try {
+      field.focus({ preventScroll: true });
+      if (document.activeElement === field && current()) applyFieldHistory(field, redo);
+    } finally {
+      cleanup();
+    }
   }
 
   async function transfer(action: 'cut' | 'copy' | 'paste', plain = false) {
@@ -712,10 +735,13 @@ function buildEditRequest(
       canEdit: !readOnly,
       canPaste: !readOnly,
       plainPaste,
+      history,
       isMac,
     }),
     EDIT_ICONS,
     {
+      undo: { onSelect: () => replay(false) },
+      redo: { onSelect: () => replay(true) },
       cut: { onSelect: () => transfer('cut') },
       copy: { onSelect: () => transfer('copy') },
       paste: { onSelect: () => transfer('paste') },
@@ -736,7 +762,7 @@ function buildEditRequest(
     menuId: 'edit-context-menu',
     testId: 'context-menu-edit',
     width: plainPaste ? 284 : 228,
-    estimatedHeight: masked ? 88 : plainPaste ? 180 : 150,
+    estimatedHeight: masked ? 88 : history ? 255 : plainPaste ? 180 : 150,
     anchor: field,
     fallbackFocus,
     restoreFocus: () => focusFieldRangeSafe(field, range),
@@ -762,12 +788,12 @@ function buildEditRequest(
   };
 }
 
-function focusFieldRangeSafe(field: EditableField, range: { start: number; end: number }): void {
+function focusFieldRangeSafe(field: EditableField, range: MenuSelection): void {
   if (!field.isConnected) return;
   field.focus({ preventScroll: true });
   const safe = clampTextRange(field.value, range.start, range.end);
   try {
-    field.setSelectionRange(safe.start, safe.end);
+    field.setSelectionRange(safe.start, safe.end, range.direction);
   } catch {
     // ignore
   }
@@ -777,7 +803,7 @@ function focusFieldRangeSafe(field: EditableField, range: { start: number; end: 
 export function openEditContextMenu(
   field: EditableField,
   point: ContextMenuPoint,
-  remembered?: { start: number; end: number } | null,
+  remembered?: MenuSelection | null,
 ): void {
   let selection = readFieldSelection(field);
   if (remembered) {
@@ -787,13 +813,13 @@ export function openEditContextMenu(
     // right-click (a fresh right-click into an unfocused field keeps the caret
     // where the browser placed it).
     try {
-      field.setSelectionRange(remembered.start, remembered.end);
+      field.setSelectionRange(remembered.start, remembered.end, remembered.direction);
     } catch {
       // ignore
     }
     selection = readFieldSelection(field);
   }
-  const range = { start: selection.start, end: selection.end };
+  const range = { start: selection.start, end: selection.end, direction: field.selectionDirection ?? undefined };
   // Deliberately no clipboard read here: the menu opens without touching the
   // system clipboard, and Paste reads it only when clicked.
   buildEditRequest(field, range, point);
@@ -919,7 +945,7 @@ export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
   }, [request]);
 
   useEffect(() => {
-    let remembered: { el: EditableField; type: string; start: number; end: number } | null = null;
+    let remembered: (MenuSelection & { el: EditableField; type: string }) | null = null;
 
     const onPointerDown = (event: PointerEvent) => {
       if (event.button !== 2) {
@@ -930,7 +956,8 @@ export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
       const field = target?.closest('input, textarea');
       if (isTextField(field) && document.activeElement === field) {
         const selection = readFieldSelection(field);
-        remembered = { el: field, type: field.type, start: selection.start, end: selection.end };
+        remembered = { el: field, type: field.type, start: selection.start, end: selection.end,
+          direction: field.selectionDirection ?? undefined };
       } else {
         remembered = null;
       }

@@ -2,6 +2,8 @@
 import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { setFieldValue } from '../lib/fieldEdit';
+import { searchSettings, settingsTarget } from '../lib/settingsSearch';
 import { SettingsWindow } from '../components/SettingsWindow';
 import { DEFAULT_PREFERENCES } from '../lib/preferences';
 import { displayPrefs, type DisplayUpdate } from '../lib/settingsWindow';
@@ -294,4 +296,85 @@ it('uses only self-scoped native caption and drag controls on Windows', async ()
     'drag', 'minimize', 'toggleMaximize', 'toggleMaximize', 'close', 'close',
   ]);
   expect(one(label('Close to tray'))).toBeNull();
+});
+
+it.each([true, false])('uses platform Find to reach a display control without changing it (mac %s)', async mac => {
+  if (!mac) vi.stubGlobal('navigator', { userAgent: 'Windows', platform: 'Win32' });
+  const find = mac ? { metaKey: true } : { ctrlKey: true };
+  host.subscribe.mockResolvedValueOnce(undefined);
+  await mount();
+  expect(one('#settings-search-input')).toBeNull();
+  await update(updates('appearance'));
+  const input = one('#settings-search-input') as HTMLInputElement;
+  expect(input.placeholder).toBe('Search');
+  expect(input.getAttribute('aria-label')).toBe('Search settings');
+  expect(input.getAttribute('aria-keyshortcuts')).toBe(mac ? 'Meta+F' : 'Control+F');
+  const anchor = one('#display-tab-appearance');
+  act(() => anchor.focus());
+  for (const modifiers of [{}, { metaKey: !mac, ctrlKey: mac }, { ...find, repeat: true },
+    { ...find, keyCode: 229 }, { ...find, altKey: true }, { ...find, isComposing: true }]) {
+    await key('f', modifiers);
+    expect(document.activeElement).toBe(anchor);
+  }
+  anchor.setAttribute('aria-modal', 'true');
+  await key('f', find);
+  expect(document.activeElement).toBe(anchor);
+  anchor.removeAttribute('aria-modal');
+  await key('f', find);
+  expect(document.activeElement).toBe(input);
+  act(() => setFieldValue(input, 'wrap code', 9));
+  await key('f', find);
+  expect([input.selectionStart, input.selectionEnd]).toEqual([0, 9]);
+  expect(one('[role=option][aria-selected=true]').textContent).toBe('Wrap code blocks');
+  await key('Enter', { isComposing: true });
+  expect(one('#display-tab-appearance').getAttribute('aria-selected')).toBe('true');
+  await key('Enter');
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  expect(one('#display-tab-timeline').getAttribute('aria-selected')).toBe('true');
+  expect(document.activeElement).toBe(one('#display-panel'));
+  expect(one('.settings-search-highlight').textContent).toContain('Wrap code blocks');
+  await key('f', find);
+  act(() => setFieldValue(input, 'remember panels', 15));
+  await key('Enter');
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  expect(one('#display-tab-layout').getAttribute('aria-selected')).toBe('true');
+  expect(one('.settings-search-highlight').textContent).toContain('Remember panels per chat');
+  expect(host.action).not.toHaveBeenCalled();
+});
+
+it('withdraws stale search choices and search focus after a display change or disconnect', async () => {
+  await mount();
+  await update(updates('appearance', { interfaceLayout: 'side' }));
+  const input = one('#settings-search-input') as HTMLInputElement;
+  await key('f', { metaKey: true });
+  act(() => setFieldValue(input, 'sidebar', 7));
+  expect(one('[role=option][aria-selected=true]').textContent).toBe('Sidebar');
+  await update(updates(null, { interfaceLayout: 'top' }));
+  expect(input.hasAttribute('aria-activedescendant')).toBe(false);
+  expect(one('.settings-search-options').textContent).toContain('No matching');
+  await key('Enter');
+  expect(one('#display-tab-appearance').getAttribute('aria-selected')).toBe('true');
+  await key('Escape');
+  expect(input.value).toBe('');
+  await key('Escape');
+  expect(document.activeElement).not.toBe(input);
+  await update({ tab: 'layout', preferences: null });
+  await key('f', { metaKey: true });
+  expect(one('#settings-search-input')).toBeNull();
+  expect(host.action).not.toHaveBeenCalled();
+});
+
+it('links every display search result to a real label, without crossing into the workbench', async () => {
+  await mount();
+  for (const tab of ['layout', 'timeline', 'appearance'] as const) {
+    await update(updates(tab, { interfaceLayout: 'side' }));
+    const panel = one('#display-panel');
+    for (const { label: text } of searchSettings(tab, false, 'side').flat()) {
+      const target = settingsTarget(panel, text);
+      expect(target, text).not.toBe(panel);
+      expect(target.classList.contains('settings-page-title'), text).toBe(false);
+      expect(target.textContent, text).toContain(text);
+    }
+  }
+  expect(host.action).not.toHaveBeenCalled();
 });

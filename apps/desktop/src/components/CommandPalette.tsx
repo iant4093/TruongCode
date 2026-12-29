@@ -79,7 +79,10 @@ import {
 } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
 import { optionInView, SCROLLED_AWAY } from '../lib/optionVisibility';
-import { chordFromEvent, detectMacPlatform, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import {
+  chordFromEvent, detectMacPlatform, PROJECT_HOME_CHORD, projectHomeShortcutAvailable,
+  projectFolderShortcut, resolveKeymapAction, type EffectiveKeymap,
+} from '../lib/keymap';
 import { pickerAliases } from '../lib/pickerNavigation';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
 import type { HomeOverview, HomeSession, WorkspaceFileMatch } from '../contract';
@@ -138,6 +141,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'cycle-draft-workspace': ArrowLeftRight,
   'choose-draft-branch': GitBranch,
   'open-folder': FolderOpen,
+  'open-home': FolderOpen,
   'archived-sessions': Archive,
   'copy-session-id': Copy,
   'copy-project': Copy,
@@ -207,6 +211,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'open-project': FolderOpen,
   settings: SettingsIcon,
   'settings-window': AppWindow,
+  'new-chat-window': AppWindow,
   'chat-window': AppWindow,
   'reopen-window': RotateCcw,
   'rename-session': Pencil,
@@ -850,7 +855,7 @@ export function CommandPalette({
       return;
     }
     if (entry.kind === 'command') {
-      if ((entry.command.id === 'toggle-compaction' || entry.command.id === 'reload-workspace') &&
+      if ((entry.command.id === 'toggle-compaction' || entry.command.id === 'reload-workspace' || entry.command.id === 'open-home') &&
           (!entries.includes(entry) || !inputRef.current?.isConnected || !optionVisible(entry))) return;
       onCommand(entry.command.id);
     } else if (entry.kind === 'worker') {
@@ -885,6 +890,14 @@ export function CommandPalette({
     }
   }
 
+  const projectRootActions = currentMode === 'projects' && globalQuery && !trees;
+  const addFolder = projectRootActions && !projectBlocked && pickerKeymap &&
+    commands.some(command => command.id === 'open-folder' && !command.disabled)
+    ? projectFolderShortcut(pickerKeymap) : undefined;
+  const homeShortcut = projectRootActions && !projectBlocked &&
+    (!pickerKeymap || projectHomeShortcutAvailable(pickerKeymap)) &&
+    entries.some(row => row.kind === 'command' && row.command.id === 'open-home' && !row.command.disabled);
+
   function handleInputKeydown(event: ReactKeyboardEvent<HTMLInputElement>) {
     if (event.defaultPrevented) return;
     if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
@@ -902,6 +915,22 @@ export function CommandPalette({
       return;
     }
     const altGraph = event.getModifierState('AltGraph');
+    if (!altGraph && projectRootActions && pickerKeymap && resolveKeymapAction(event, pickerKeymap) === 'openProject') {
+      event.preventDefault();
+      event.stopPropagation();
+      const field = event.currentTarget;
+      if (addFolder && !event.repeat && event.key !== 'Dead' && event.key !== 'Process' &&
+          !document.hidden && document.activeElement === field && field.value === query &&
+          !field.closest('[hidden],[inert],[aria-hidden="true"]')) onCommand('open-folder');
+      return;
+    }
+    if (!altGraph && homeShortcut && document.activeElement === event.currentTarget &&
+        event.key !== 'Dead' && event.key !== 'Process' && chordFromEvent(event, mac) === PROJECT_HOME_CHORD) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) onCommand('open-home');
+      return;
+    }
     const move = !altGraph && (!event.ctrlKey || entries.length > 0) &&
       paletteMove(event, mac, pickerKeymap, inputRef.current);
     if (move) {
@@ -1056,6 +1085,7 @@ export function CommandPalette({
     if (entry.kind === 'command') {
       const { command } = entry;
       const Icon = COMMAND_ICONS[command.id];
+      const shortcut = command.id === 'open-folder' ? addFolder?.label : command.shortcut;
       return (
         <div
           key={key}
@@ -1069,8 +1099,8 @@ export function CommandPalette({
           <span className="palette-row-description">{command.description}</span>
           {disabled ? (
             <span className="palette-row-reason">{command.disabledReason}</span>
-          ) : command.shortcut ? (
-            <kbd className="palette-row-shortcut">{command.shortcut}</kbd>
+          ) : shortcut ? (
+            <kbd className="palette-row-shortcut">{shortcut}</kbd>
           ) : null}
         </div>
       );
@@ -1271,6 +1301,8 @@ export function CommandPalette({
             aria-label={drill ? hint + ' in ' + drill.path : hint}
             aria-keyshortcuts={[
               canFilter && !pick && filterShortcut,
+              addFolder?.aria,
+              homeShortcut && (mac ? 'Meta+Alt+N' : 'Control+Alt+N'),
               projectChoice && 'Alt+Enter',
               choice && 'Shift+Enter',
               worktreesAction && worktreesShortcut,

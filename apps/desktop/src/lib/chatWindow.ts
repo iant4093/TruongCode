@@ -68,6 +68,22 @@ function short(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 512 && encoder.encode(value).byteLength <= 512;
 }
 
+/** Only accept an empty, newly created primary. Never use this acknowledgement
+ * to select the chat, reveal an existing row or replace a newer title. */
+export function newWindowRow(value: unknown): SessionDto | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const row = value as Partial<SessionDto>;
+  if (!uuid(row.id) || row.parent_id !== null || 'fork_origin' in row || row.title !== '' ||
+      !short(row.model_id) || !row.model_id.trim() || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(row.model_id) ||
+      !row.created_at || !Number.isSafeInteger(row.created_at) || row.created_at <= 0 ||
+      row.updated_at !== row.created_at ||
+      (row.mode !== 'build' && row.mode !== 'plan' && row.mode !== 'explore')) return;
+  return {
+    id: row.id, parent_id: null, title: '', model_id: row.model_id, mode: row.mode,
+    created_at: row.created_at, updated_at: row.updated_at,
+  };
+}
+
 function validAgentLabel(agent: unknown): agent is string {
   return typeof agent === 'string' && !!agent && agent.length <= 64 && agent.trim() === agent &&
     encoder.encode(agent).byteLength <= 64 && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(agent);

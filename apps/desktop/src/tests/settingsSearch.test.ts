@@ -7,3 +7,20 @@ it('finds empty Enter queue review independently from queued follow-up behavior'
   expect(paletteSettings('settings queued enter')).toContainEqual(hit);
   expect(searchSettings('follow-up behavior')[0][0].label).toBe('Follow-up behavior');
 });
+
+it('indexes only the three display panels and hides Sidebar in the top layout', () => {
+  const display = (query: string) => searchSettings(query, false, 'side').flat();
+  expect(display('layout').map(hit => [hit.group, hit.label])).toEqual([
+    ['Layout', 'Interface layout'], ['Layout', 'Sidebar'], ['Layout', 'Remember panels per chat'],
+  ]);
+  expect(display('timeline')).toHaveLength(10);
+  expect(display('appearance')).toHaveLength(8);
+  expect(display('timeline width')[0].label).toBe('Timeline width');
+  expect(display('Ｃｏｄｅ ｆｏｎｔ')[0].label).toBe('Code Font');
+  for (const query of ['credential', 'shortcut', 'terminal', 'mcp', 'editor cursor', 'snooze', 'tray', 'secrets']) {
+    expect(display(query)).toEqual([]);
+  }
+  expect(searchSettings('sidebar', false, 'inbox').flat()[0].group).toBe('Layout');
+  expect(searchSettings('sidebar', false, 'top')).toEqual([]);
+  expect(searchSettings('sidebar').flat()[0].group).toBe('Preferences');
+});

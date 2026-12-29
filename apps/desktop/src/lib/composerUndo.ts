@@ -21,6 +21,7 @@ export interface DraftPosition {
 
 export interface DraftEditing {
   observe(before: DraftPosition, after: DraftPosition, type: string, time: number): void;
+  available(redo: boolean): boolean;
   restore(redo: boolean): DraftPosition | undefined;
   forget(): void;
 }
@@ -51,7 +52,7 @@ function charge(text: string) {
   return Math.max(2 * text.length, encoder.encode(text).length);
 }
 
-function plain({ text, start, end }: DraftPosition) {
+export function plainDraftPosition({ text, start, end }: DraftPosition) {
   return text.length <= LIMIT / 2 && Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
     start >= 0 && end >= start && end <= text.length &&
     !/^[\t\p{Zs}]*[/!]|[@\p{Cf}\p{Cs}\ufffd\u0000-\u0008\u000b-\u001f\u007f-\u009f]/mu.test(text) &&
@@ -143,7 +144,7 @@ export class ComposerUndo {
   }
 
   observe(owner: UndoOwner, editor: number, before: DraftPosition, after: DraftPosition, type: string, time: number) {
-    if ((!after.text && type !== 'historyUndo') || !plain(before) || !plain(after) || before.text === after.text) {
+    if ((!after.text && type !== 'historyUndo') || !plainDraftPosition(before) || !plainDraftPosition(after) || before.text === after.text) {
       this.forget(owner.chat);
       return;
     }
@@ -188,6 +189,15 @@ export class ComposerUndo {
     undo.push(step(before, after, type, time, editor));
     if (undo.length > STEPS) undo.shift();
     this.store(history);
+  }
+
+  // Menu enablement must not consume steps or discard any other editor.
+  available(owner: UndoOwner, editor: number, value: string, redo: boolean): boolean {
+    const history = this.histories.get(owner.chat);
+    if (!history || !same(owner, history.owner) || current(history) !== value ||
+        (!value && history.emptyEditor !== editor)) return false;
+    const step = (redo ? history.redo : history.undo).at(-1);
+    return !!step && step.editor !== editor;
   }
 
   restore(owner: UndoOwner, editor: number, value: string, redo: boolean) {

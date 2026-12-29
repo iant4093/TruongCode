@@ -87,6 +87,8 @@ import {
   getComposerMenu,
   listMcpPrompts,
   closedChatOwners,
+  newChatWindow,
+  type NewWindowSource,
   openChatWindow,
   reopenChatWindow,
   revealNotifiedWorkbench,
@@ -372,7 +374,7 @@ import {
   type ContextMenuItem,
 } from './components/ContextMenu';
 import { useSettingsWindow, type SettingsWindowTab } from './lib/settingsWindow';
-import { chatWindowTarget, closedWindowReceipt, noRecentWindow, sameChatWindowTarget } from './lib/chatWindow';
+import { chatWindowTarget, closedWindowReceipt, newWindowRow, noRecentWindow, sameChatWindowTarget } from './lib/chatWindow';
 import { useTypeToCompose } from './lib/typeToCompose';
 import { TurnActivity, useReadingKeys } from './components/TurnActivity';
 import { Composer } from './components/Composer';
@@ -532,6 +534,7 @@ import { DETAIL_KEYS, timelineDetail } from './lib/timelineDetail';
 import { useMcpAppViews } from './lib/mcpAppViews';
 import {
   WindowsCaptionButtons,
+  runCaptionKey,
   ensureWindowStateWatcher,
   isWindowsPlatform,
 } from './components/WindowControls';
@@ -659,7 +662,7 @@ import {
   resolveSidebarSessionTarget,
   type SidebarScopeMode,
 } from './lib/sidebarProjects';
-import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle, validateSessionTitle } from './lib/sessions';
+import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle, upsertSession, validateSessionTitle } from './lib/sessions';
 import {
   copyableSessionTitle, normalizeSessionId, sessionLinkLabel, sessionLinkTitle, sessionMentionDirectory,
 } from './lib/sessionMentions';
@@ -1071,6 +1074,10 @@ import {
   effectiveKeymap,
   fixedTabIndex,
   type EffectiveKeymap,
+  captionKey,
+  windowKeyFree,
+  PROJECT_HOME_CHORD,
+  projectHomeShortcutAvailable,
   fixedZoomStep,
   formatChord,
   matchesFixedFindNext,
@@ -1433,6 +1440,8 @@ interface AppState {
   paletteShells?: ShellMove | null;
   /** Captured when the menu opens. Never redirect an old action to another chat. */
   chatWindowOrigin: ChatWindowTarget | null;
+  newWindowOffer?: NewWindowSource;
+  openingNewWindow?: NewWindowSource;
   sessionExport?: {
     origin: ChatWindowTarget;
     anchor: HTMLElement | null;
@@ -1517,6 +1526,7 @@ interface AppState {
   };
   narrow: boolean;
   workspaceOpen: boolean;
+  workspaceReview?: 'home' | 'folder';
   workspaceBusy: boolean;
   workspaceError: string | null;
   update: UpdateState;
@@ -2604,6 +2614,9 @@ export function App() {
   const pendingReviewComment = useRef<ReviewCommentRequest | null>(null);
   useLayoutEffect(() => () => pendingReviewComment.current?.finish(), []);
   const [permissionProgress, setPermissionProgress] = useState<ReplyProgress<PermissionRequest> | null>(null);
+  type PromptRun = { runner: string; ancestors: string[]; receipt: string };
+  const [permissionRuns] = useState(() => new WeakMap<PermissionRequest, { run: PromptRun; canStop: boolean }>());
+  const [promptRuns] = useState(() => new WeakMap<PendingQuestion | PendingSecretRequest, string | null>());
   const [questionProgress, setQuestionProgress] = useState<ReplyProgress<PendingQuestion> | null>(null);
   const [displayReviews] = useState(() => new DisplayReviews());
   const [permissionReplies] = useState(() => new PendingReply<PermissionRequest>(
@@ -2621,7 +2634,7 @@ export function App() {
   const [questionReplies] = useState(() => new PendingReply<PendingQuestion>(
     30_000, displayReviews.observe('question', setQuestionProgress)));
   const automaticReplies = useRef(new Map<string, {
-    root: string; sessionId: string; sender: PendingReply<PermissionRequest>;
+    root: string; sessionId: string; run: PromptRun | null; sender: PendingReply<PermissionRequest>;
   }>());
   const [automaticProgress, setAutomaticProgress] = useState(new Map<string, ReplyProgress<PermissionRequest>>());
   const lastAllowed = useRef<string | null>(null);
@@ -3160,6 +3173,16 @@ export function App() {
         if (sessionJobs !== next.sessionJobs) next = { ...next, sessionJobs };
       }
     }
+    if (next.workspaceReview && (!next.workspaceOpen || (!next.workspaceBusy &&
+        (changedOwner || next.view !== previous.view || previous.preferences.activeTabId !== next.preferences.activeTabId ||
+          next.board.busy || next.permissionPending || next.board.permissions.length ||
+          next.questions.pending.length || next.secretRequests.pending.length)))) {
+      next = { ...next, workspaceOpen: false, workspaceReview: undefined, workspaceError: null };
+    }
+    if (next.newWindowOffer && (changedOwner || !next.paletteOpen || next.view !== 'workbench' ||
+        previous.preferences.activeTabId !== next.preferences.activeTabId || previous.board.mode !== next.board.mode)) {
+      next = { ...next, newWindowOffer: undefined };
+    }
     if (next.chatWindowOrigin && (changedOwner || next.view !== 'workbench' ||
         (!next.paletteOpen && !next.sessionMenu))) {
       next = { ...next, chatWindowOrigin: null };
@@ -3631,6 +3654,25 @@ export function App() {
       }
       if (previous.secretRequests.pending[0] !== next.secretRequests.pending[0] && next.secretRequests.error) {
         next = { ...next, secretRequests: { ...next.secretRequests, error: null } };
+      }
+    }
+    // Capture queued requests before they become visible. Never reassign an
+    // earlier Stop if its runner retires and only a parent is still running.
+    if ((next.questions.pending.length || next.secretRequests.pending.length) &&
+        (previous.questions.pending !== next.questions.pending ||
+          previous.secretRequests.pending !== next.secretRequests.pending ||
+          previous.board.runningSessionIds !== next.board.runningSessionIds ||
+          previous.board.sessions !== next.board.sessions || changedOwner)) {
+      for (const pending of [next.questions.pending, next.secretRequests.pending]) {
+        for (const request of pending) {
+          const bound = promptRuns.get(request);
+          if (bound === null) continue;
+          const receipt = requestingRun(next.board, request.session_id)?.receipt;
+          // A first send can be awaiting the host's assignment of its chat.
+          if (bound === undefined && !receipt && first && !first.replaced && !first.known.has(request.session_id)) continue;
+          if (bound === undefined) promptRuns.set(request, receipt ?? null);
+          else if (bound !== receipt) promptRuns.set(request, null);
+        }
       }
     }
     const head = next.phase === 'ready' && !next.setupReconfigure && !next.secretEditor
@@ -5666,7 +5708,7 @@ export function App() {
     return true;
   }
 
-  function pauseSteerQueue(id: string) {
+  function pauseSessionQueue(id: string | null) {
     heldQueuesRef.current.add(queueStorageKey(id));
     if (pendingDrainRef.current?.sessionId === id) {
       pendingDrainRef.current = null;
@@ -5676,7 +5718,7 @@ export function App() {
 
   function retainDirectSteer(entry: DirectSteer, status: SteerRecovery['status']) {
     if (!directSteers.pending.has(entry)) return;
-    pauseSteerQueue(entry.target.turn.session_id);
+    pauseSessionQueue(entry.target.turn.session_id);
     directSteers.retain(entry, status);
     setSteerRecoveries(directSteers.recovery);
     if (!steerChatDisplayed(ref.current.board, entry)) {
@@ -5688,7 +5730,7 @@ export function App() {
     if (!directSteers.pending.has(entry)) return;
     if (sameSubmission(start, ref.current)) {
       update(s => checkSourceQuotes(s, { retry: true }));
-      pauseSteerQueue(entry.target.turn.session_id);
+      pauseSessionQueue(entry.target.turn.session_id);
       directSteers.pending.delete(entry);
       pushToast('warning', 'Could not verify delivery. Your draft is unchanged. Check the chat before trying again.');
     } else retainDirectSteer(entry, 'unknown');
@@ -5714,7 +5756,7 @@ export function App() {
       return;
     }
     if (!directSteers.pending.has(entry) || !entry.delivery.ended) return;
-    pauseSteerQueue(entry.target.turn.session_id);
+    pauseSessionQueue(entry.target.turn.session_id);
     if (!action) return;
     void queuedSteerDelivered(entry.target.turn, action.check, entry.delivery.prompt).then(
       result => {
@@ -5838,7 +5880,7 @@ export function App() {
     const placed = position === undefined ? next.store : moveQueuedPromptTo(next.store, id, next.item, position);
     if ((position !== undefined && allSessionPrompts(placed, id)[position] !== next.item) ||
         !saveQueueAppend(withoutPending(queues), withoutPending(placed))) return false;
-    pauseSteerQueue(id);
+    pauseSessionQueue(id);
     commitQueues(placed, false);
     return true;
   }
@@ -5904,7 +5946,7 @@ export function App() {
     const id = entry.target.turn.session_id;
     if (!canSendWithAgent(ref.current)) return false;
     if (queueSteersRef.current.has(id) || !queueSteerCurrent(entry)) return false;
-    pauseSteerQueue(id);
+    pauseSessionQueue(id);
     if (!matchesSavedQueues(withoutPending(queuesRef.current))) {
       pushToast('warning', 'The saved queue could not be verified. This queue is paused.');
       return false;
@@ -9083,6 +9125,8 @@ export function App() {
       if (!current || questionDrafts.conflicted(current)) continue;
       const valid = isPendingQuestionPayload(item);
       if (valid && sameQuestionRequest(current, item)) continue;
+      if (promptRuns.get(current)) discarded = true;
+      promptRuns.set(current, null);
       if (current.mcp || 'mcp' in item) questionDrafts.conflict(current);
       else if (valid && questionDrafts.get(current)) questionDrafts.discard(current);
       else continue;
@@ -9182,6 +9226,28 @@ export function App() {
     });
   }
 
+  function promptRunner(board: WorkbenchState, request: PendingQuestion | PendingSecretRequest) {
+    const receipt = promptRuns.get(request);
+    if (!receipt) return null;
+    const current = requestingRun(board, request.session_id);
+    return current?.receipt === receipt ? current.runner : null;
+  }
+
+  function questionStopOwner(cur: AppState, pending: PendingQuestion, form: QuestionForm) {
+    if (!form.owner || (pending.mcp && !form.mcpVisible) || cur.resyncing ||
+        !ownsQuestionForm(form, permissionScope(cur.board, pending.session_id), cur.board)) return null;
+    return promptRunner(cur.board, pending);
+  }
+
+  function stopQuestionTurn(pending: PendingQuestion, form: QuestionForm) {
+    const cur = ref.current;
+    if (!currentQuestionForm(pending, form) || !windowFocusedRef.current || streamDocumentHidden() ||
+        getContextMenuRequest() || cur.composerOwner !== state.composerOwner ||
+        cur.preferences.activeTabId !== state.preferences.activeTabId) return;
+    const owner = questionStopOwner(cur, pending, form);
+    if (owner) void handleStopSessionTurn(owner, true);
+  }
+
   function currentQuestionForm(pending: PendingQuestion, form: QuestionForm) {
     const cur = ref.current;
     return cur.board.activeSessionId === state.board.activeSessionId && cur.board.workspacePath === state.board.workspacePath &&
@@ -9190,7 +9256,8 @@ export function App() {
         !getContextMenuRequest() && cur.composerOwner === state.composerOwner &&
         cur.preferences.activeTabId === state.preferences.activeTabId &&
         questionDrafts.currentLaunch(pending, mcpFormOwner(cur.board, pending, permissionScope(cur.board, pending.session_id))))) &&
-      cur.questions.busyId === null && !questionObscured(cur) && !dockCoversWorkbench(cur.workspaceDock);
+      cur.questions.busyId === null && !stoppingRun(cur, promptRunner(cur.board, pending)) &&
+      !questionObscured(cur) && !dockCoversWorkbench(cur.workspaceDock);
   }
 
   /** The component submits for the exact form it rendered, never the next head. */
@@ -9311,7 +9378,7 @@ export function App() {
     const cur = ref.current;
     if (cur.secretReview !== review || cur.phase !== 'ready' || cur.secretRequests.pending[0] !== review.request ||
         cur.secretRequests.busyId !== null || cur.setupReconfigure || cur.secretEditor ||
-        (review.owner && cur.stoppingSessionIds.includes(review.owner.root))) return false;
+        stoppingRun(cur, promptRunner(cur.board, review.request))) return false;
     if (sameSecretOwner(review.owner, permissionScope(cur.board, review.request.session_id))) return true;
     update((s) => ({ ...s }));
     return false;
@@ -9377,9 +9444,9 @@ export function App() {
   }
 
   function cancelSecretTurn(review: SecretReview) {
-    if (!ownsSecretReview(review) || review.conflicted || !review.owner) return;
-    const { root } = review.owner;
-    if (runningSessionIdsOf(ref.current.board).includes(root)) void handleStopSessionTurn(root, true);
+    if (!ownsSecretReview(review) || review.conflicted || !review.owner || ref.current.resyncing) return;
+    const runner = promptRunner(ref.current.board, review.request);
+    if (runner) void handleStopSessionTurn(runner, true);
   }
 
   function clearSecretError(review: SecretReview) {
@@ -9403,6 +9470,64 @@ export function App() {
     return permissionScope(board, sessionId)?.root ?? null;
   }
 
+  // Access settings belong to the root chat. Cancellation belongs to the
+  // nearest registered runner, which can be an independent command child.
+  // Keep a receipt for that exact ancestry so a retiring child can never
+  // silently redirect an old Stop to its still-running parent.
+  function requestingRun(board: WorkbenchState, sessionId: string): PromptRun | null {
+    const scope = permissionScope(board, sessionId);
+    if (!scope) return null;
+    const running = runningSessionIdsOf(board);
+    const sessions = new Map<string, SessionDto | null>();
+    function collect(source: WorkbenchState | undefined) {
+      if (!source || source.workspacePath !== scope?.workspace) return;
+      const add = (row: SessionDto) => {
+        const prior = sessions.get(row.id);
+        sessions.set(row.id, prior === undefined || (prior && prior.created_at === row.created_at &&
+          prior.parent_id === row.parent_id) ? row : null);
+      };
+      for (const row of source.sessions) add(row);
+      if (source.activeSession) add(source.activeSession);
+    }
+    collect(board);
+    for (const id of running) collect(hiddenRunningRef.current.get(id)?.board);
+    const chain: [string, number][] = [];
+    let runner: string | null = null;
+    let id: string | null = sessionId;
+    while (id && chain.length < sessions.size) {
+      const row = sessions.get(id);
+      if (!row || !Number.isSafeInteger(row.created_at) || row.created_at <= 0) return null;
+      chain.push([id, row.created_at]);
+      if (!runner && running.includes(id)) runner = id;
+      if (id === scope.root) {
+        if (!runner || row.parent_id !== null || (runner === board.activeSessionId && !board.busy)) return null;
+        return { runner, ancestors: chain.map(([id]) => id), receipt: JSON.stringify([scope.workspace, chain, runner]) };
+      }
+      id = row.parent_id;
+    }
+    return null;
+  }
+
+  // A prompt can outlive its parent only on its original independent runner.
+  // Do not reassign it after the session list changes or the runner retires.
+  function permissionRunEnded(board: WorkbenchState, run: PromptRun, finished: string) {
+    const index = run.ancestors.indexOf(finished);
+    return index !== -1 && (index <= run.ancestors.indexOf(run.runner) ||
+      requestingRun(board, run.ancestors[0])?.receipt !== run.receipt);
+  }
+
+  function permissionCanStop(cur: AppState, request: PermissionRequest) {
+    if (!visibleFeedbackRequest(request) || (request.description != null && typeof request.description !== 'string') ||
+        cur.shellMode || cur.sessionJobs || cur.worktreeBusy ||
+        cur.attachmentRead || cur.pendingDelete?.hiddenIds.includes(request.session_id)) return false;
+    // A live chat can also host a desktop-initiated read. A description
+    // may only exclude a prompt, never establish that a turn owns it.
+    if (request.action === 'read' && (request.description?.startsWith('Send the displayed source to its configured local language server') ||
+        request.description?.endsWith('returned by the configured language server.') ||
+        request.description === 'Preview the selected workspace file for a chat attachment.')) return false;
+    return true;
+  }
+
   function requestAccessMode(cur: AppState, request: PermissionRequest, root: string | null): AccessMode {
     if (root === null || manualGoals.current.has(root)) return 'ask';
     const { workspaceAccess: choice, accessModes, board, preferences } = cur;
@@ -9421,6 +9546,8 @@ export function App() {
 
   function presentPermission(request: PermissionRequest) {
     const cur = ref.current;
+    const run = requestingRun(cur.board, request.session_id);
+    if (run && !permissionRuns.has(request)) permissionRuns.set(request, { run, canStop: permissionCanStop(cur, request) });
     // Real prompts use a subtle chime while focused and an OS
     // notification only when the app is unfocused/hidden and Permissions
     // notifications are enabled. Bodies never include the full target.
@@ -9464,12 +9591,14 @@ export function App() {
    * automatic attempt. Successful auto-accepts stay entirely silent. */
   async function autoAcceptPermission(request: PermissionRequest, owner: { root: string; workspace: string }) {
     const { id } = request;
+    const run = requestingRun(ref.current.board, request.session_id);
     const mount = replyMount.current;
     const current = () => replyMount.current === mount && !permissionReplies.retired(id);
     const show = () => {
       const cur = ref.current;
       const scope = permissionScope(cur.board, request.session_id);
       if (!current() || cur.phase !== 'ready' || cur.workspaceBusy || isUpdateInFlight(cur.update.phase) ||
+          (run && requestingRun(cur.board, request.session_id)?.receipt !== run.receipt) ||
           scope?.root !== owner.root || scope.workspace !== owner.workspace) return false;
       if (!cur.board.permissions.includes(request)) {
         presentPermission(request);
@@ -9482,7 +9611,7 @@ export function App() {
       if (progress.phase === 'checking' && !ref.current.board.permissions.includes(request)) return;
       if (show()) setAutomaticProgress((prior) => new Map(prior).set(id, progress));
     });
-    automaticReplies.current.set(id, { root: owner.root, sessionId: request.session_id, sender });
+    automaticReplies.current.set(id, { root: owner.root, sessionId: request.session_id, run, sender });
     const result = await sender.submit(request,
       () => getAutoAcceptController().accept(request), () => checkPermissionPending(id));
     if (replyMount.current !== mount) return;
@@ -9495,8 +9624,9 @@ export function App() {
     });
     if (!current() || result === 'discarded') return;
     if (result === 'retry') {
-      show();
-      return;
+      if (show() || !run || requestingRun(ref.current.board, request.session_id)?.receipt === run.receipt) return;
+      // The old receipt is no longer valid. A duplicate event for this
+      // request must not trigger another automatic approval on a later run.
     }
     permissionReplies.retire(id);
     if (ref.current.board.permissions.includes(request)) {
@@ -9636,15 +9766,25 @@ export function App() {
       manualGoals.current.delete(event.session_id);
       lastAllowed.current = null;
       for (const [id, reply] of automaticReplies.current) {
-        if (event.session_id !== reply.root && event.session_id !== reply.sessionId) continue;
+        if (reply.run ? !permissionRunEnded(cur.board, reply.run, event.session_id) :
+            event.session_id !== reply.root && event.session_id !== reply.sessionId) continue;
         permissionReplies.retire(id);
         reply.sender.clear();
       }
     }
     if (event.type === 'permission_requested') {
       const request = event.request;
-      if (permissionReplies.retired(request.id) || automaticReplies.current.has(request.id) ||
-          cur.board.permissions.some((pending) => pending.id === request.id)) return;
+      const duplicate = cur.board.permissions.find(pending => pending.id === request.id);
+      if (duplicate) {
+        const captured = permissionRuns.get(duplicate);
+        if (captured?.canStop && (duplicate.session_id !== request.session_id || duplicate.action !== request.action ||
+            duplicate.target !== request.target || duplicate.description !== request.description)) {
+          captured.canStop = false;
+          update(s => ({ ...s }));
+        }
+        return;
+      }
+      if (permissionReplies.retired(request.id) || automaticReplies.current.has(request.id)) return;
       lastAllowed.current = null;
       // The release install owns the host until restart: a late prompt is
       // denied instead of stealing focus from the restart hand-off.
@@ -9697,7 +9837,11 @@ export function App() {
       // A cross-window revocation may arrive after this event in the WebView.
       if (cur.preferences.autoAcceptPermissions && !storedAutoAccept()) narrowGlobalAccess();
       const requestAccess = requestAccessMode(ref.current, request, owner?.root ?? null);
-      if (owner && permissionAutoApproved(requestAccess, request)) {
+      // Dropping a cancelled tool can expose a queued request before the
+      // finish event. Never grant it on the way out of this turn.
+      const stopping = (cur.board.cancelling || cur.stoppingSessionIds.length > 0) &&
+        stoppingRun(cur, requestingRun(cur.board, request.session_id)?.runner ?? null);
+      if (owner && !stopping && permissionAutoApproved(requestAccess, request)) {
         // T74: auto-accepted actions are quiet — answer allow-once with no
         // info toast, permission chime or OS notification. The composer's
         // Access badge (Accept edits / Accept all) is the status indicator;
@@ -9752,6 +9896,16 @@ export function App() {
       ? tabFailure(cur, event.session_id, permissionScope(cur.board, event.session_id)) : undefined;
 
     let nextBoard = projectContextEvent(ref.current.board, event);
+    if (event.type === 'turn_finished' && nextBoard.permissions.length) {
+      // The visible list may omit this hidden workspace, or show a later
+      // registration under the same parent. Check the original receipt too.
+      for (const request of nextBoard.permissions) {
+        const run = permissionRuns.get(request)?.run;
+        if (run && permissionRunEnded(cur.board, run, event.session_id)) {
+          nextBoard = dismissPermission(nextBoard, request.id);
+        }
+      }
+    }
     // Rebuilding the mention directory would retire even an unchanged
     // label's open menu. Only refresh a known chat for an accepted title.
     // A title-less move and an update from another project still need a lookup.
@@ -9859,70 +10013,34 @@ export function App() {
         hiddenRunningRef.current.delete(event.session_id);
         settledSessions.forget(event.session_id);
       }
-      // T43/T70: a finished turn cannot have a pending question left. Clear
-      // only questions belonging to THIS turn's session tree (board + hidden
-      // caches); questions still pending in other concurrent sessions stay in
-      // the dock queue.
-      if (ref.current.questions.pending.length > 0) {
-        const finishedTree = new Set(
-          sessionSubtreeIds(cur.board.sessions, event.session_id),
-        );
+      // Match the host's cancellation subtree. A command child and its
+      // descendants belong to their own turn, even if the parent finishes.
+      if (cur.questions.pending.length || cur.secretRequests.pending.length) {
+        const finished = new Set(sessionSubtreeIds(cur.board.sessions, event.session_id));
         const cache = hiddenRunningRef.current.get(event.session_id);
-        if (cache !== undefined) {
-          for (const id of sessionSubtreeIds(cache.board.sessions, event.session_id)) {
-            finishedTree.add(id);
-          }
+        if (cache) {
+          for (const id of sessionSubtreeIds(cache.board.sessions, event.session_id)) finished.add(id);
         }
-        if (
-          ref.current.questions.pending.some((question) =>
-            finishedTree.has(question.session_id),
-          )
-        ) {
+        const belongs = (request: PendingQuestion | PendingSecretRequest) => {
+          if (!finished.has(request.session_id)) return false;
+          const runner = promptRunner(cur.board, request);
+          return !runner || runner === event.session_id || !finished.has(runner);
+        };
+        if (cur.questions.pending.some(belongs) || cur.secretRequests.pending.some(belongs)) {
           update((s) => {
-            const pending = s.questions.pending.filter(
-              (question) => !finishedTree.has(question.session_id),
-            );
+            const questions = s.questions.pending.filter(item => !belongs(item));
+            const secrets = s.secretRequests.pending.filter(item => !belongs(item));
             return {
               ...s,
-              questions: {
-                pending,
-                busyId: pending.some((item) => item.id === s.questions.busyId) ? s.questions.busyId : null,
-                error: pending.length === 0 ? null : s.questions.error,
+              questions: questions.length === s.questions.pending.length ? s.questions : {
+                pending: questions,
+                busyId: questions.some(item => item.id === s.questions.busyId) ? s.questions.busyId : null,
+                error: questions.length === 0 ? null : s.questions.error,
               },
-            };
-          });
-        }
-      }
-      // T111: a finished turn cannot have a pending secret request left. Clear
-      // only requests belonging to THIS turn's session tree; requests from
-      // other concurrent sessions stay queued in the modal.
-      if (ref.current.secretRequests.pending.length > 0) {
-        const finishedTree = new Set(
-          sessionSubtreeIds(cur.board.sessions, event.session_id),
-        );
-        const cache = hiddenRunningRef.current.get(event.session_id);
-        if (cache !== undefined) {
-          for (const id of sessionSubtreeIds(cache.board.sessions, event.session_id)) {
-            finishedTree.add(id);
-          }
-        }
-        if (
-          ref.current.secretRequests.pending.some((request) =>
-            finishedTree.has(request.session_id),
-          )
-        ) {
-          update((s) => {
-            const pending = s.secretRequests.pending.filter(
-              (request) => !finishedTree.has(request.session_id),
-            );
-            return {
-              ...s,
-              secretRequests: {
-                pending,
-                busyId: pending.some((request) => request.id === s.secretRequests.busyId)
-                  ? s.secretRequests.busyId
-                  : null,
-                error: pending.length === 0 ? null : s.secretRequests.error,
+              secretRequests: secrets.length === s.secretRequests.pending.length ? s.secretRequests : {
+                pending: secrets,
+                busyId: secrets.some(item => item.id === s.secretRequests.busyId) ? s.secretRequests.busyId : null,
+                error: secrets.length === 0 ? null : s.secretRequests.error,
               },
             };
           });
@@ -10637,9 +10755,7 @@ export function App() {
     // T23: an explicit Stop (composer Stop, Esc, Ctrl+G) suspends auto-drain
     // for this session's queue. Queued prompts stay in the strip so the user
     // can Send next / Alt+Enter to resume, or remove/clear them.
-    heldQueuesRef.current.add(queueStorageKey(cur.board.activeSessionId));
-    pendingDrainRef.current = null;
-    clearDrainTimer();
+    pauseSessionQueue(cur.board.activeSessionId);
     update((s) => ({ ...s, board: setCancelling(s.board, true) }));
     if (ticket && waiting) {
       ticket.hold(() => releasePendingStop(ticket, ticket.session), (session) => {
@@ -10699,13 +10815,9 @@ export function App() {
       await handleCancel();
       return;
     }
-    if (displayed) {
-      // Same explicit-Stop queue hold as handleCancel/composer Stop: queued
-      // follow-ups stay in the strip for manual resume instead of auto-draining.
-      heldQueuesRef.current.add(queueStorageKey(sessionId));
-      pendingDrainRef.current = null;
-      clearDrainTimer();
-    }
+    // A completed finish can race Stop, even when a worker requested the
+    // decision. Hold its root queue before dispatch, including on refusal.
+    pauseSessionQueue(sessionId);
     update((s) => ({
       ...s,
       stoppingSessionIds: withStoppingSession(s.stoppingSessionIds, sessionId),
@@ -14463,6 +14575,7 @@ export function App() {
       paletteReference: isTauri() && attachReferenceRef.current && primaryComposerAvailable(cur)
         ? { anchor: paletteReturnFocusRef.current, phase: 'menu' } : undefined,
       chatWindowOrigin: isTauri() ? chatWindowTarget(cur) : null,
+      newWindowOffer: newWindowSource(cur),
       projectMenuAnchor: null,
       worktreeMenuAnchor: null,
       worktreeCreateError: null,
@@ -17540,6 +17653,16 @@ export function App() {
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     switch (id) {
+      case 'open-folder':
+      case 'open-home': {
+        if (id === 'open-home' && (!isTauri() || (cur.paletteMode !== 'projects' && cur.paletteMode !== 'quick'))) return;
+        if (!windowVisible() || !cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
+            cur.composerOwner !== state.composerOwner || cur.preferences.activeTabId !== state.preferences.activeTabId ||
+            !sameComposerOrigin(cur.board, state.board) || folderReviewBlocked(cur)) return;
+        closePalette(false);
+        openWorkspaceDialog(id === 'open-home' ? 'home' : 'folder');
+        return;
+      }
       case 'search-queue': {
         const target = cur.paletteQueue;
         if (!cur.paletteOpen || !target || target !== state.paletteQueue || cur.paletteMode !== state.paletteMode ||
@@ -17687,6 +17810,7 @@ export function App() {
         showWorkingPlan(anchor);
         return;
       }
+      case 'new-chat-window': return void launchNewWindow('palette');
       case 'chat-window': return void launchChatWindow('palette');
       case 'save-session-opencode': return reviewOpenCodeExport('palette');
       case 'reopen-window': return void recoverChatWindow();
@@ -17792,9 +17916,6 @@ export function App() {
       case 'previous-unseen':
       case 'next-unseen':
         navigateUnseen(id === 'previous-unseen' ? 'previous' : 'next');
-        return;
-      case 'open-folder':
-        if (!navigationLocked(cur) && !cur.board.busy) openWorkspaceDialog();
         return;
       case 'copy-session-id':
         if (cur.board.activeSessionId) {
@@ -18263,7 +18384,13 @@ export function App() {
     });
   }
 
-  function openWorkspaceDialog() {
+  function folderReviewBlocked(cur: AppState) {
+    return settingsWindowLocked(cur) || cur.worktreeBusy || cur.board.busy || cur.board.permissions.length ||
+      cur.attachmentRead || cur.pendingDelete || cur.workspaceBusy || cur.board.cancelling
+      ? 'Finish the current action first' : undefined;
+  }
+
+  function openWorkspaceDialog(startAt?: 'home' | 'folder') {
     const cur = ref.current;
     if (
       cur.phase === 'loading' ||
@@ -18277,6 +18404,7 @@ export function App() {
     update((s) => ({
       ...s,
       workspaceOpen: true,
+      workspaceReview: startAt,
       workspaceError: null,
       worktreeMenuAnchor: null,
       worktreeCreateError: null,
@@ -18786,6 +18914,31 @@ export function App() {
     }
   }
 
+  function permissionStopTarget(s: AppState, request: PermissionRequest) {
+    const captured = permissionRuns.get(request);
+    if (!captured?.canStop || s.phase !== 'ready' || s.view !== 'workbench' || s.setupReconfigure ||
+        s.workspaceBusy || s.workspaceOpen || s.resyncing || s.secretReview || s.permissionPending ||
+        ((s.pendingSessionId || s.navigating) && !s.openingChat?.awaitingReview) ||
+        isUpdateInFlight(s.update.phase) || currentPermission(s.board.permissions) !== request ||
+        permissionReplies.retired(request.id) || automaticReplies.current.has(request.id)) return null;
+    const live = permissionCanStop(s, request) && requestingRun(s.board, request.session_id);
+    return live && live.receipt === captured.run.receipt ? live.runner : null;
+  }
+
+  function stoppingRun(s: AppState, runner: string | null) {
+    return !!runner && (s.stoppingSessionIds.includes(runner) ||
+      (runner === s.board.activeSessionId && s.board.cancelling));
+  }
+
+  async function stopPermissionTurn(request: PermissionRequest, runner: string) {
+    const cur = ref.current;
+    if (cur.composerOwner !== state.composerOwner || cur.preferences.activeTabId !== state.preferences.activeTabId ||
+        !windowFocusedRef.current || streamDocumentHidden() || getContextMenuRequest() || displayReviews.delivering ||
+        stoppingRun(cur, runner) || permissionStopTarget(cur, request) !== runner) return false;
+    await handleStopSessionTurn(runner, true);
+    return stoppingRun(ref.current, runner) || currentPermission(ref.current.board.permissions) !== request;
+  }
+
   // Unlike an ordinary denial, a note goes to the assistant and into this
   // chat's history. Never offer one for a background, local or unowned prompt.
   function feedbackOwner(s: AppState, request: PermissionRequest): string | null {
@@ -18813,6 +18966,7 @@ export function App() {
     const origin = ref.current;
     const mount = replyMount.current;
     if (origin.phase !== 'ready' || currentPermission(origin.board.permissions) !== request ||
+        stoppingRun(origin, permissionStopTarget(origin, request)) ||
         state.composerOwner !== origin.composerOwner || automaticReplies.current.has(request.id)) {
       return { ok: false, message: 'Review the current request before responding.' };
     }
@@ -20114,6 +20268,57 @@ export function App() {
     void runRemoteAction(() => disableRemoteTailscale());
   }
 
+  function newWindowSource(cur: AppState): NewWindowSource | undefined {
+    if (!isTauri() || cur.view !== 'workbench') return;
+    const source = displayedQueueTarget(cur.board);
+    if (!source || (source.kind === 'chat' && !chatWindowTarget(cur))) return;
+    return { source, mode: cur.board.mode };
+  }
+
+  function newWindowBlocked(cur: AppState, offer?: NewWindowSource) {
+    const now = newWindowSource(cur);
+    if (!offer || !now || offer.mode !== now.mode || !sameQueueTarget(offer.source, now.source)) {
+      return 'Open a primary chat or a blank draft in this project';
+    }
+    if (!primaryComposerAvailable(cur.paletteOpen ? { ...cur, paletteOpen: false } : cur)) {
+      return 'Finish the current action first';
+    }
+    return windowActionBlocked(cur);
+  }
+
+  async function launchNewWindow(via: 'palette' | 'keyboard') {
+    const cur = ref.current;
+    const fromPalette = via === 'palette';
+    const offer = fromPalette ? state.newWindowOffer : newWindowSource(state);
+    if (!offer || cur.paletteOpen !== fromPalette || (fromPalette && cur.newWindowOffer !== offer) ||
+        cur.composerOwner !== state.composerOwner || cur.preferences.activeTabId !== state.preferences.activeTabId ||
+        !windowVisible() || newWindowBlocked(cur, offer)) return;
+    if (fromPalette) closePalette(false);
+    update(s => ({ ...s, openingNewWindow: offer }));
+    try {
+      const created = newWindowRow(await newChatWindow(offer));
+      if (!created) throw new Error('Invalid chat window reply');
+      update(s => {
+        // Keep the empty session out of the sidebar until the first prompt
+        // arrives. Do not turn this receipt into a local first-send reply.
+        if (s.openingNewWindow !== offer || s.phase !== 'ready' ||
+            s.board.workspacePath !== offer.source.workspace || s.board.activeSessionId === created.id ||
+            s.board.sessions.some(row => row.id === created.id)) return s;
+        return {
+          ...s, board: { ...s.board, sessions: upsertSession(s.board.sessions, created) },
+          emptySessionIds: [...s.emptySessionIds, created.id],
+        };
+      });
+    } catch {
+      const now = ref.current;
+      if (now.openingNewWindow === offer && now.board.workspacePath === offer.source.workspace) {
+        pushToast('error', 'Could not open a new chat window. Check the project and close any unused windows.');
+      }
+    } finally {
+      update(s => s.openingNewWindow === offer ? { ...s, openingNewWindow: undefined } : s);
+    }
+  }
+
   function chatWindowBlocked(cur: AppState) {
     if (cur.view !== 'workbench' || !cur.chatWindowOrigin ||
         !sameChatWindowTarget(cur.chatWindowOrigin, chatWindowTarget(cur))) {
@@ -20123,7 +20328,7 @@ export function App() {
   }
 
   function windowActionBlocked(cur: AppState) {
-    if (cur.openingChatWindow) return 'Opening chat window';
+    if (cur.openingChatWindow || cur.openingNewWindow) return 'Opening chat window';
     if (cur.reopeningWindow) return 'Reopening chat window';
     if (settingsActionLocked(cur) || cur.permissionPending || cur.worktreeBusy || cur.renameOpen ||
         cur.moveTarget || cur.deleteTarget || cur.rewindTarget) return 'Another action is in progress';
@@ -21027,6 +21232,20 @@ export function App() {
         return;
       }
       event.preventDefault();
+      // The fallback dock can belong to another running chat. Even a notice
+      // or an unverified, minimized or busy form must never stop this chat.
+      const target = event.target instanceof Element ? event.target : null;
+      const questionSurface = '[data-question-dock], [data-question-banner], .mcp-form-notice';
+      if (target?.closest(questionSurface) || document.activeElement?.closest(questionSurface) ||
+          (cur.displayedQuestion && document.activeElement === document.body && (!target || target === document.body))) {
+        const dock = target?.closest<HTMLElement>('[data-question-dock]');
+        if (!event.repeat && dock && target && target === document.activeElement && target.isConnected &&
+            !target.closest('[hidden], [inert], [aria-hidden="true"], [data-minimized]') &&
+            activeQuestion && questionForm && dock.dataset.questionId === activeQuestion.id) {
+          stopQuestionTurn(activeQuestion, questionForm);
+        }
+        return;
+      }
       if (!event.repeat && cur.board.busy && !cur.board.cancelling) {
         void handleCancel();
       }
@@ -21041,6 +21260,32 @@ export function App() {
       cur.pendingSessionId !== null ||
       cur.resyncing ||
       isUpdateInFlight(cur.update.phase);
+
+    // Only main's frameless Windows shell owns these accelerators. The
+    // terminal, embedded browser and overlaid controls keep their own keys.
+    const caption = windowsCaption && !action && captionKey(event, keymap);
+    if (caption) {
+      event.preventDefault();
+      const target = event.target;
+      if (!event.isTrusted || event.repeat || busyGuard || modalOpen || !(target instanceof HTMLElement)) return;
+      const current = () => {
+        const now = ref.current;
+        return windowVisible() && document.hasFocus() && document.activeElement === target &&
+          now.phase === 'ready' && now.board.workspacePath === cur.board.workspacePath &&
+          now.board.activeSessionId === cur.board.activeSessionId && !now.workspaceBusy &&
+          !now.pendingSessionId && !now.resyncing && !isUpdateInFlight(now.update.phase) &&
+          !document.fullscreenElement && !target.closest('[inert],[hidden],[role="dialog"],[data-dock-panel="browser"]') &&
+          !document.querySelector('[aria-modal="true"],[role="menu"],.composer-popup,.dictation-status,.dropdown-menu,.prompt-history');
+      };
+      if (caption === 'windowNew') {
+        if (current()) void launchNewWindow('keyboard');
+        return;
+      }
+      void runCaptionKey(caption, current).catch(() => {
+        if (current()) pushToast('error', caption === 'windowClose' ? 'Could not close the window.' : 'Could not change full screen.');
+      });
+      return;
+    }
 
     if (action === 'workerSessions' || action === 'parentSession') {
       const target = event.target instanceof Element ? event.target : document.activeElement;
@@ -21697,6 +21942,12 @@ export function App() {
         const owner = live();
         if (owner && before.text === ref.current.draft) composerUndo.observe(owner, editor, before, after, type, time);
         else composerUndo.forget(chat);
+      },
+      available(redo) {
+        const owner = live();
+        const text = ref.current.draft;
+        return !!owner && composerUndo.available(owner, editor, text, redo) &&
+          draftForSessionId(loadDrafts(), chat) === text;
       },
       restore(redo) {
         const owner = live();
@@ -23314,6 +23565,7 @@ export function App() {
   const telemetry = useMemo(() => totalUsage(turns), [turns]);
   const diagnosticsCount = useMemo(() => countDiagnostics(board.diagnostics), [board.diagnostics]);
   const permissionRequest = currentPermission(board.permissions);
+  const permissionRunner = permissionRequest && permissionStopTarget(state, permissionRequest);
   const noteOwner = permissionRequest ? feedbackOwner(state, permissionRequest) : null;
   const feedbackOption = useMemo<FeedbackOption | undefined>(() => {
     if (!permissionRequest || noteOwner === null) return;
@@ -23355,12 +23607,14 @@ export function App() {
   const permissionAccessMode = permissionRequest ? requestAccessMode(state, permissionRequest, permissionRoot) : 'ask';
   const activeQuestion = state.displayedQuestion;
   const questionForm = activeQuestion && questionDrafts.get(activeQuestion);
+  const questionRunner = activeQuestion && questionForm ? questionStopOwner(state, activeQuestion, questionForm) : null;
   const mcpOrigin = activeQuestion?.mcp && questionForm?.owner && questionForm.owner.root !== board.activeSessionId
     ? closedOwner(state, questionForm.owner.root) : null;
   // T111: the modal shows the oldest pending secret request; later ones
   // surface as soon as it is saved/skipped (host FIFO order, T70 by id).
   const secretReview = state.secretReview;
   const activeSecretRequest = secretReview?.request ?? null;
+  const secretRunner = secretReview?.owner && !secretReview.conflicted ? promptRunner(board, secretReview.request) : null;
   const toolSelected = selectedTool(board);
   const activeTitle =
     board.activeSession === null ||
@@ -23815,6 +24069,11 @@ export function App() {
   const sectionUndo = paletteScope && sectionOffer(paletteScope, sectionProject, 'undo');
   const sectionRedo = paletteScope && sectionOffer(paletteScope, sectionProject, 'redo');
   const paletteCommandList = state.paletteOpen ? paletteCommands({
+    homeFolder: isTauri() ? {
+      blocked: folderReviewBlocked(state),
+      shortcut: projectHomeShortcutAvailable(currentKeymap)
+        ? formatChord(PROJECT_HOME_CHORD, currentKeymap.isMac) : undefined,
+    } : undefined,
     queue: state.paletteQueue ? {
       blocked: state.paletteQueue.items !== activeQueue || state.paletteQueue.revision !== queueRevision ||
         state.paletteQueue.turn !== queueTargetTurn ? 'Reopen commands for the current queue'
@@ -23860,6 +24119,8 @@ export function App() {
     } : undefined,
     chatWindow: isTauri() ? {
       blocked: chatWindowBlocked(state), reopenBlocked: windowActionBlocked(state),
+      newBlocked: newWindowBlocked(state, state.newWindowOffer),
+      newShortcut: windowsCaption && windowKeyFree(currentKeymap, 'windowNew') ? 'Ctrl+Shift+N' : undefined,
     } : undefined,
     openCodeExport: isTauri() ? { blocked: openCodeExportBlocked(state) } : undefined,
     titleGenerationBlocked: titleGenerationBlocked(state),
@@ -25784,9 +26045,19 @@ export function App() {
             onDraft={(page) => {
               if (currentQuestionForm(activeQuestion, questionForm)) questionForm.page = page;
             }}
+            canGoBack={currentKeymap.byChord['Mod+['] === 'goBack' ? () => {
+              const cur = ref.current;
+              return windowFocusedRef.current && !streamDocumentHidden() && !getContextMenuRequest() &&
+                !cur.resyncing && cur.composerOwner === state.composerOwner &&
+                cur.preferences.activeTabId === state.preferences.activeTabId &&
+                keymapFor(cur).byChord['Mod+['] === 'goBack' && currentQuestionForm(activeQuestion, questionForm) === true;
+            } : undefined}
             pending={activeQuestion}
             pendingCount={state.questions.pending.length}
             busy={state.questions.busyId === activeQuestion.id}
+            stopping={stoppingRun(state, questionRunner)}
+            onStop={questionRunner
+              ? () => stopQuestionTurn(activeQuestion, questionForm) : undefined}
             error={state.questions.error}
             submitKey={state.preferences.questionSubmitKey}
             isMac={IS_MAC_PLATFORM}
@@ -27033,11 +27304,18 @@ export function App() {
 
       {state.workspaceOpen && (
         <WorkspaceModal
+          startAtHome={state.workspaceReview === 'home'}
+          browseKeymap={isTauri() ? currentKeymap : undefined}
           currentPath={board.workspacePath}
           busy={state.workspaceBusy}
           error={state.workspaceError}
           onCancel={closeWorkspaceDialog}
           onSubmit={(path) => {
+            const cur = ref.current;
+            if (!cur.workspaceOpen || cur.workspaceReview !== state.workspaceReview) return;
+            if (state.workspaceReview && (!windowVisible() || cur.composerOwner !== state.composerOwner ||
+                cur.preferences.activeTabId !== state.preferences.activeTabId ||
+                !sameComposerOrigin(cur.board, state.board) || folderReviewBlocked({ ...cur, workspaceOpen: false }))) return;
             void submitWorkspace(path, undefined, false, { project: true });
           }}
           onBrowse={pickWorkspaceDirectory}
@@ -27052,6 +27330,8 @@ export function App() {
             ? permissionProgress : automaticProgress.get(permissionRequest.id)}
           accessMode={permissionAccessMode}
           approvalBlocked={moveApprovalBlock(sessionReview(permissionRequest)?.move)}
+          stopping={stoppingRun(state, permissionRunner)}
+          onStop={permissionRunner ? () => stopPermissionTurn(permissionRequest, permissionRunner) : undefined}
           feedback={feedbackOption}
           onceOnly={localShellRequest || permissionRoot === null}
           onAcceptAllInChat={localShellRequest || permissionRoot === null ? undefined : () => handlePermissionDecision(permissionRequest, 'accept-all')}
@@ -27085,9 +27365,8 @@ export function App() {
             } : undefined}
           conflicted={secretReview.conflicted}
           skipping={secretClaim.current?.choice === 'skip'}
-          stopping={!!secretReview.owner && state.stoppingSessionIds.includes(secretReview.owner.root)}
-          canCancel={!!secretReview.owner && runningSessionIds.includes(secretReview.owner.root) &&
-            !state.stoppingSessionIds.includes(secretReview.owner.root) && !state.resyncing}
+          stopping={stoppingRun(state, secretRunner)}
+          canCancel={!!secretRunner && !stoppingRun(state, secretRunner) && !state.resyncing}
           error={state.secretRequests.error}
           onSubmit={(value, scope) => handleSecretReply(secretReview, scope,
             () => answerSecretRequest(activeSecretRequest.id, value, scope))}

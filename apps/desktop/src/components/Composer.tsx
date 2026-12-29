@@ -104,7 +104,10 @@ import {
   isRecordingFile, MAX_RECORDINGS, RECORDING_ERRORS, recordingError, recordingKind, recordingMime,
 } from '../lib/recordings';
 import { composerKey, composerKeyHints, defaultComposerKeys, type DirectSubmit, type QueueIntent } from '../lib/composerKeys';
-import { matchesFixedStopTurn, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import {
+  ariaKeyshortcutsForChord, DICTATION_CHORD, dictationShortcutAvailable, formatChord,
+  matchesDictationShortcut, matchesFixedStopTurn, resolveKeymapAction, type EffectiveKeymap,
+} from '../lib/keymap';
 import { guardStopKey } from '../lib/sessionStop';
 import { pickerAliases, pickerFieldStep } from '../lib/pickerNavigation';
 import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
@@ -157,7 +160,9 @@ import {
   moveAttachmentMarks, removeAttachmentMentions,
   type AttachmentChoice, type MediaChange, type MediaEdit,
 } from '../lib/attachmentMentions';
-import { bindFieldPaste, deleteFieldRange, insertFieldText, pastePlainShortcut } from '../lib/fieldEdit';
+import {
+  bindFieldPaste, deleteFieldRange, insertFieldText, mixedEditHistory, nativeEditAvailable, pastePlainShortcut, trackNativeEdits,
+} from '../lib/fieldEdit';
 import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
@@ -234,7 +239,7 @@ import { modelDisplayLabel, workspaceBasename, type ShortcutAria } from '../lib/
 import { placeComposerMenu } from '../lib/composerPopover';
 import type { DirectoryEdit } from '../lib/directoryIntent';
 import type { ComposerViewport } from '../lib/composerScroll';
-import type { DraftEditing } from '../lib/composerUndo';
+import { plainDraftPosition, type DraftEditing } from '../lib/composerUndo';
 import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
@@ -1086,6 +1091,10 @@ function ComposerImpl({
   const pasteShortcut = useMemo(() => !Object.keys(keymap.byChord).some(
     chord => chord === 'Mod+Shift+V' || chord.startsWith('Mod+Shift+V '),
   ), [keymap]);
+  const historyKeys = useMemo(() => {
+    const strokes = new Set(Object.keys(keymap.byChord).flatMap(binding => binding.split(' ')));
+    return { undoShortcut: !strokes.has('Mod+Z'), redoShortcut: !strokes.has(keymap.isMac ? 'Mod+Shift+Z' : 'Mod+Y') };
+  }, [keymap]);
   const pasteReceipt = useMemo(() => ({}), [pasteOwner, editorKey, ownsDictation, historySignal, pasteShortcut]);
   const [expandedOwner, setExpandedOwner] = useState<object | null>(null);
   const compact = !!draftInfo && expandedOwner !== pasteOwner;
@@ -1849,6 +1858,12 @@ function ComposerImpl({
   const mentionable = !locked && !composing && !editingComment && !local &&
     !preview && !plusOpen && !agentOpen && !accessOpen && !popupOpen && !searching && !attachmentBusy &&
     !plusBusy && !dragActive && !dictation.status && historyCursor === null;
+  const voiceKey = useMemo(() => dictationShortcutAvailable(keymap) ? {
+    isMac: keymap.isMac, label: formatChord(DICTATION_CHORD, keymap.isMac),
+    aria: ariaKeyshortcutsForChord(DICTATION_CHORD, keymap.isMac) ?? undefined,
+  } : undefined, [keymap]);
+  const voiceReady = voiceKey && dictation.available && mentionable && !permissionOpen && !workspaceReview &&
+    !sessionFindOpen && !referenceRead ? voiceKey : undefined;
   const queueReview = reviewFirstQueued && busy && !cancelling && mentionable && !sessionFindOpen &&
     !workspaceReview && !value && !quotes.length && !attachments.length && keymap.byChord.Enter === 'composerSend'
     ? reviewFirstQueued : undefined;
@@ -2259,17 +2274,85 @@ function ComposerImpl({
       });
       return true;
     }
-    // Retain real platform paste and its undo stack for ordinary editable
-    // text. Only synthetic insertions (menu and transcript) need the bulk path.
-    if (native || !longDraft(text)) return false;
+    // Keep native clipboard events native. A menu insertion via insertText
+    // can be coalesced with earlier typing by WebKit, so give ordinary
+    // reviewed draft replacements their own reversible step.
+    if (native) return false;
+    if (!longDraft(text)) {
+      if (historyCursor !== null || !currentPrompt?.() || transfer ||
+          !plainDraftPosition({ text: value, ...range, direction: field.selectionDirection })) return false;
+      const inserted = inlineText(text);
+      const next = value.slice(0, range.start) + inserted + value.slice(range.end);
+      const end = range.start + inserted.length;
+      if (next === value || !plainDraftPosition({ text: next, start: end, end, direction: 'none' })) return false;
+      directoryBefore.current = null;
+      fileSearch.clear();
+    }
     insertPaste(field, text, range);
     return true;
   }
 
   useLayoutEffect(() => {
     const field = textareaRef.current;
+    if (field) return trackNativeEdits(field);
+  }, [editorKey, historySignal]);
+
+  function historyAvailable(field: HTMLTextAreaElement, redo: boolean) {
+    return pasteReady(field) && historyCursor === null && !!currentPrompt?.() &&
+      !document.hidden && !document.querySelector('[aria-modal="true"]') &&
+      !field.closest('[hidden],[aria-hidden="true"]') &&
+      (attachmentHistory.available(value, attachments, redo) ||
+        (!attachments.length && !!draftEditing?.available(redo)) || nativeEditAvailable(field, redo));
+  }
+
+  function replayDraftEdit(field: HTMLTextAreaElement, redo: boolean, menu: boolean): boolean {
+    // A native undo may fall back to a plain input event in a WebView.
+    directoryBefore.current = { before: value, inputType: redo ? 'historyRedo' : 'historyUndo' };
+    if ((attachmentHistory.hasCard(redo) || attachmentHistory.hasSplit(redo)) && replayMedia(redo)) {
+      directoryBefore.current = null;
+      return true;
+    }
+    const ready = !reader.current && editablePrompt(field) &&
+      !field.closest('[hidden],[aria-hidden="true"]') && document.hasFocus();
+    if (ready && draftEditing && !attachments.length && currentPrompt?.() && draftEditing.available(redo)) {
+      const position = draftEditing.restore(redo);
+      if (!position) return false;
+      beforeInput.current = directoryBefore.current = null;
+      fileSearch.clear();
+      mcpSkills.clear();
+      attachmentHistory.clear();
+      setDismissed(true);
+      restoreSelection.current = { text: position.text, files: attachments, selection: position };
+      onChange(position.text);
+      return true;
+    }
+    // A document command here could also rewind an unrelated editor.
+    if (mixedEditHistory(field)) {
+      directoryBefore.current = null;
+      return true;
+    }
+    // Group WebKit's path events so the observer sees the path boundary.
+    // Leave ordinary keyboard edits to the focused WebView.
+    if (ready && (menu || attachmentHistory.nativePath(value, attachments, redo)) &&
+        (!menu || nativeEditAvailable(field, redo)) && typeof document.execCommand === 'function') {
+      try {
+        return document.execCommand(redo ? 'redo' : 'undo') || field.value !== value || document.activeElement !== field;
+      } catch { /* Leave unsupported commands to the WebView. */ }
+    }
+    return false;
+  }
+
+  useLayoutEffect(() => {
+    const field = textareaRef.current;
     if (field) return bindFieldPaste(field, {
       owner: pasteReceipt,
+      history: {
+        ...historyKeys,
+        available: redo => historyAvailable(field, redo),
+        apply: redo => {
+          if (!replayDraftEdit(field, redo, true)) directoryBefore.current = null;
+        },
+      },
       plain: {
         shortcut: pasteShortcut,
         current: () => pasteReady(field) && historyCursor === null && !document.hidden &&
@@ -2574,6 +2657,17 @@ function ComposerImpl({
       }
       return;
     }
+    // A shortcut only records from the live editor itself. Browser viewport
+    // toggles use the same keys in the browser pane.
+    if ((voiceReady || (dictation.recording && voiceKey)) && event.currentTarget === document.activeElement &&
+        matchesDictationShortcut(event.nativeEvent, keymap.isMac)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      if (dictation.recording) dictation.finish();
+      else if (!reader.current) dictation.start();
+      return;
+    }
     const binding = composerKey(event.nativeEvent, keymap);
     if (workspaceReview && !permissionOpen && event.key === 'Escape' &&
         !document.querySelector('[aria-modal="true"]')) {
@@ -2607,50 +2701,20 @@ function ComposerImpl({
     const key = event.key.toLowerCase();
     const undoKey = key === 'z' || (!keymap.isMac && key === 'y' && !event.shiftKey);
     const platform = keymap.isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+    if (!binding && undoKey && platform && !event.altKey && event.repeat && mixedEditHistory(event.currentTarget)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (!binding && undoKey && platform && !event.altKey && !event.repeat &&
         document.activeElement === event.currentTarget && event.currentTarget.value === value &&
         !event.currentTarget.closest('[inert]') && !document.querySelector('[aria-modal="true"], [role="menu"]') &&
         !resolveKeymapAction(event.nativeEvent, keymap, keymap.isMac)) {
       const redo = key === 'y' || event.shiftKey;
-      // A native undo may fall back to a plain input event in a WebView.
-      directoryBefore.current = { before: value, inputType: redo ? 'historyRedo' : 'historyUndo' };
-      if ((attachmentHistory.hasCard(redo) || attachmentHistory.hasSplit(redo)) && replayMedia(redo)) {
+      if (replayDraftEdit(event.currentTarget, redo, false)) {
         event.preventDefault();
         event.stopPropagation();
         return;
-      }
-      // WebKit can emit a sequence of separate input events for one
-      // keyboard undo, removing text typed before a path as well. Using
-      // the focused editor's native command batches the group, so our
-      // beforeinput observer sees the path boundary before replay.
-      const field = event.currentTarget;
-      if (attachmentHistory.nativePath(value, attachments, redo) && !reader.current &&
-          editablePrompt(field) && !field.closest('[hidden],[aria-hidden="true"]') &&
-          document.hasFocus() && typeof document.execCommand === 'function') {
-        let handled = false;
-        try { handled = document.execCommand(redo ? 'redo' : 'undo'); }
-        catch { /* Leave unsupported commands to the WebView. */ }
-        if (handled || field.value !== value || document.activeElement !== field) {
-          event.preventDefault();
-          event.stopPropagation();
-          return;
-        }
-      }
-      if (draftEditing && !reader.current && !attachments.length && currentPrompt?.() &&
-          editablePrompt(field) && !field.closest('[hidden],[aria-hidden="true"]') && document.hasFocus()) {
-        const position = draftEditing.restore(redo);
-        if (position) {
-          event.preventDefault();
-          event.stopPropagation();
-          beforeInput.current = directoryBefore.current = null;
-          fileSearch.clear();
-          mcpSkills.clear();
-          attachmentHistory.clear();
-          setDismissed(true);
-          restoreSelection.current = { text: position.text, files: attachments, selection: position };
-          onChange(position.text);
-          return;
-        }
       }
     }
     if (binding && (agentOpen || accessOpen || plusOpen || modelPickerOpen || projectMenuOpen ||
@@ -3034,6 +3098,7 @@ function ComposerImpl({
           attaching={plusBusy}
           contextEnabled={isTauri() ? contextEnabled : undefined}
           dictation={dictation.available}
+          dictationHint={voiceKey?.label}
           onSelect={selectPlusAction}
           onClose={(restoreFocus) => closePlus(restoreFocus)}
         />
@@ -3462,9 +3527,10 @@ function ComposerImpl({
           aria-activedescendant={
             popupOpen && !changedChoice && items.length > 0 ? `${listId}-option-${active}` : undefined
           }
-          aria-keyshortcuts={[keys.aria, canSearch && 'Shift+ArrowUp', reviewShortcut && 'F4',
+          aria-keyshortcuts={[keys.aria, voiceReady?.aria, canSearch && 'Shift+ArrowUp', reviewShortcut && 'F4',
             popupOpen && items.length > 0 && pickerAliases(keymap)].filter(Boolean).join(' ') || undefined}
-          title={[queueReview ? busyHint : busy ? keys.promptBusy : keys.promptIdle, historyCount > 0 && !popupOpen &&
+          title={[queueReview ? busyHint : busy ? keys.promptBusy : keys.promptIdle,
+            voiceReady && voiceReady.label + ' dictates into this draft', historyCount > 0 && !popupOpen &&
             (historyCursor === null ? '↑ at the start recalls sent prompts' : '↑ or ↓ at either end moves through sent prompts'),
             canSearch && 'Shift+↑ searches sent prompts'].filter(Boolean).join(' · ')}
           spellCheck={!local && spellcheck}
@@ -3531,22 +3597,25 @@ function ComposerImpl({
               if (replayMedia(redo, textarea.value)) return;
               attachmentHistory.clear();
             }
-            if (draftEditing) {
-              // Chromium can omit beforeinput on native history commands.
-              // WebKit may emit several intermediate ones. In either case
-              // only existing observed history boundaries may be crossed.
-              const prior = pending?.before === value ? pending.selection : undefined;
-              if ((prior || undo || redo) && !composing && !attachments.length &&
-                  !(event.nativeEvent as InputEvent).isComposing && currentPrompt?.() &&
-                  textarea === document.activeElement && editablePrompt(textarea)) {
-                draftEditing.observe(
-                  { text: value, start: prior?.start ?? 0, end: prior?.end ?? 0, direction: pending?.direction ?? 'none' },
-                  { text: textarea.value, start: textarea.selectionStart, end: textarea.selectionEnd,
-                    direction: textarea.selectionDirection },
-                  inputType, event.timeStamp,
-                );
-              } else draftEditing.forget();
-            }
+            // Chromium may omit beforeinput on a history command. WebKit
+            // may deliver several. Only cross already observed boundaries.
+            const prior = edit.selection;
+            const isolated = mixedEditHistory(textarea);
+            if ((draftEditing || isolated) && (prior || undo || redo) && !composing && !attachments.length &&
+                !(event.nativeEvent as InputEvent).isComposing && currentPrompt?.() &&
+                textarea === document.activeElement && editablePrompt(textarea)) {
+              const from = { text: value, start: prior?.start ?? 0, end: prior?.end ?? 0,
+                direction: pending?.direction ?? 'none' };
+              const to = { text: textarea.value, start: textarea.selectionStart, end: textarea.selectionEnd,
+                direction: textarea.selectionDirection };
+              draftEditing?.observe(from, to, inputType, event.timeStamp);
+              if (isolated && prior && !undo && !redo && !before && historyCursor === null) {
+                attachmentHistory.recordTyping(from, to, attachments, inputType, event.timeStamp);
+                if (textarea.value.trimStart().startsWith('/')) onChange(textarea.value, undefined, edit);
+                else onChange(textarea.value);
+                return;
+              }
+            } else draftEditing?.forget();
             editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart, edit);
           }}
           onKeyDown={event => {
@@ -3594,6 +3663,7 @@ function ComposerImpl({
         {dictation.status && (
           <DictationControls
             controls={dictation.controls}
+            shortcut={voiceKey}
             status={dictation.status}
             finish={dictation.finish}
             cancel={dictation.cancel}

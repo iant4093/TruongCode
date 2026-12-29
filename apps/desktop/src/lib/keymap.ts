@@ -2034,6 +2034,51 @@ export interface KeymapGroupRows extends KeymapGroup {
   rows: KeymapRow[];
 }
 
+// The Quick Open binding means Add project while choosing a project.
+// Only single strokes can be advertised inside a modal text field.
+export function projectFolderShortcut(keymap: EffectiveKeymap) {
+  const chord = keymap.bindings.openProject.find(key => !key.includes(' ') && keymap.byChord[key] === 'openProject');
+  if (!chord) return;
+  return { label: formatChord(chord, keymap.isMac), aria: ariaKeyshortcutsForChord(chord, keymap.isMac) ?? undefined };
+}
+
+export const PROJECT_HOME_CHORD = 'Mod+Alt+N';
+export function projectHomeShortcutAvailable({ byChord }: EffectiveKeymap): boolean {
+  return !Object.keys(byChord).some(binding => binding.split(' ').includes(PROJECT_HOME_CHORD));
+}
+
+// Two panel-local actions use this chord. A configured binding wins in
+// either pane, including as one stroke in a longer sequence.
+export const DICTATION_CHORD = 'Mod+Shift+M';
+export function dictationShortcutAvailable({ byChord }: EffectiveKeymap): boolean {
+  return !Object.keys(byChord).some(binding => binding.split(' ').includes(DICTATION_CHORD));
+}
+
+export function matchesDictationShortcut(
+  event: KeyEventLike & Pick<KeyboardEvent, 'isTrusted' | 'getModifierState' | 'defaultPrevented'>,
+  isMac: boolean,
+): boolean {
+  return event.isTrusted && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229 &&
+    !event.getModifierState('AltGraph') && event.key.toLowerCase() === 'm' &&
+    chordFromEvent(event, isMac) === DICTATION_CHORD;
+}
+
+const windowChords = { windowNew: 'Mod+Shift+N', windowFullscreen: 'F11', windowClose: 'Mod+Shift+W' } as const;
+type WindowKey = keyof typeof windowChords;
+
+export function windowKeyFree(keymap: EffectiveKeymap, id: WindowKey): boolean {
+  return !keymap.isMac && !Object.keys(keymap.byChord).some(binding =>
+    binding.split(' ').includes(windowChords[id]));
+}
+
+/** Native main-window accelerators. Never take a mapped sequence stroke. */
+export function captionKey(event: KeyEventLike, keymap: EffectiveKeymap): WindowKey | null {
+  const key = event.key.toLowerCase();
+  const id = key === 'n' ? 'windowNew' : key === 'w' ? 'windowClose' : key === 'f11' ? 'windowFullscreen' : null;
+  if (!id) return null;
+  return chordFromEvent(event, keymap.isMac) === windowChords[id] && windowKeyFree(keymap, id) ? id : null;
+}
+
 interface FixedShortcutDef {
   id: string;
   group: KeymapGroupId;
@@ -2057,6 +2102,27 @@ const FIXED_SHORTCUT_ROWS: readonly FixedShortcutDef[] = [
     description:
       'Step through file, review and inspector matches. Enter and Shift+Enter also work in Find fields.',
     keys: { mac: ['⌘G', '⇧⌘G'], other: ['Ctrl+G', 'Ctrl+Shift+G'] },
+  },
+  {
+    id: 'windowNew',
+    group: 'general',
+    label: 'New chat window',
+    description: 'Open a separate chat for this project on Windows',
+    keys: { mac: [], other: ['Ctrl+Shift+N'] },
+  },
+  {
+    id: 'windowFullscreen',
+    group: 'general',
+    label: 'Toggle full screen',
+    description: 'Enter or leave full screen in the main window on Windows',
+    keys: { mac: [], other: ['F11'] },
+  },
+  {
+    id: 'windowClose',
+    group: 'general',
+    label: 'Close window',
+    description: 'Close the main window using your Windows tray preference',
+    keys: { mac: [], other: ['Ctrl+Shift+W'] },
   },
   {
     id: 'zoom',
@@ -2100,6 +2166,13 @@ const FIXED_SHORTCUT_ROWS: readonly FixedShortcutDef[] = [
     label: 'Close composer popup',
     description: 'Close the slash or @ popup',
     keys: { mac: ['Esc'], other: ['Esc'] },
+  },
+  {
+    id: 'composerDictation',
+    group: 'composer',
+    label: 'Dictate into draft',
+    description: 'Start on-device dictation in the focused prompt or finish for review',
+    keys: { mac: ['⇧⌘M'], other: ['Ctrl+Shift+M'] },
   },
   {
     id: 'modelSlash',
@@ -2154,6 +2227,9 @@ export function shortcutGroups(isMac: boolean, overrides: KeymapOverrides = {}):
       });
     }
     for (const fixed of FIXED_SHORTCUT_ROWS) {
+      if (fixed.id === 'composerDictation' && !dictationShortcutAvailable(effective)) continue;
+      if ((fixed.id === 'windowNew' || fixed.id === 'windowClose' || fixed.id === 'windowFullscreen') &&
+          !windowKeyFree(effective, fixed.id)) continue;
       if (fixed.group !== group.id || !(isMac ? fixed.keys.mac : fixed.keys.other).length) continue;
       rows.push({
         kind: 'fixed',

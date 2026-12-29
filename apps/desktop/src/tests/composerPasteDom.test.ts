@@ -555,3 +555,98 @@ it('uses original Office text without reading its RTF or image rendition', async
   await key('Enter');
   expect(send()[0][1].attachments).toEqual([{ name: 'pasted-text-1.txt', media_type: 'text/plain', data: large }]);
 });
+
+const historyItem = (id: 'undo' | 'redo') =>
+  document.querySelector<HTMLButtonElement>('#edit-context-menu [data-menu-item="' + id + '"]')!;
+async function openHistory() {
+  await act(async () => field().focus());
+  await key('F10', { shiftKey: true });
+}
+async function replay(id: 'undo' | 'redo') {
+  expect(historyItem(id).disabled).toBe(false);
+  await act(async () => historyItem(id).click());
+}
+
+it.each(['card', 'inline'])('replays one %s edit from the composer menu without touching the clipboard', async kind => {
+  await mount();
+  const original = 'left KEEP 🥬';
+  await edit(original);
+  field().setSelectionRange(5, 9, 'backward');
+  const read = vi.spyOn(clipboardApi, 'readClipboardText').mockResolvedValue(large);
+  await openHistory();
+  expect(historyItem('undo').disabled).toBe(true);
+  expect(historyItem('redo').disabled).toBe(true);
+  if (kind === 'inline') await act(async () => plainItem().click());
+  else {
+    await act(async () => document.activeElement?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(await dispatch('paste', clipboard(large))).toBe(true);
+  }
+  const result = kind === 'inline' ? 'left ' + large.replaceAll('\r\n', '\n') + ' 🥬' : original;
+  expect(field().value).toBe(result);
+  expect(Boolean(card())).toBe(kind === 'card');
+  await openHistory();
+  expect(historyItem('redo').disabled).toBe(true);
+  await replay('undo');
+  expect(field().value).toBe(original);
+  expect(card()).toBeNull();
+  expect(document.activeElement).toBe(field());
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([5, 9, 'backward']);
+  await openHistory();
+  expect(historyItem('undo').disabled).toBe(true);
+  await replay('redo');
+  expect(field().value).toBe(result);
+  expect(Boolean(card())).toBe(kind === 'card');
+  expect(document.activeElement).toBe(field());
+  expect(read).toHaveBeenCalledTimes(kind === 'inline' ? 1 : 0);
+  expect(send()).toEqual([]);
+  expect(loadQueueStore()).toEqual({});
+});
+
+it.each(['selection', 'identical', 'readonly', 'focus', 'composing', 'dialog'])(
+  'leaves history alone after the original menu loses its %s precondition', async change => {
+    await mount();
+    await edit('keep draft');
+    expect(await dispatch('paste', clipboard(large))).toBe(true);
+    await openHistory();
+    const target = field();
+    if (change === 'selection') target.setSelectionRange(0, 2);
+    if (change === 'identical') await act(async () => target.dispatchEvent(new Event('input', { bubbles: true })));
+    if (change === 'readonly') { target.readOnly = true; target.readOnly = false; }
+    if (change === 'focus') {
+      const other = document.createElement('input');
+      host.appendChild(other);
+      target.addEventListener('focus', () => other.focus(), { once: true });
+    }
+    if (change === 'composing') await act(async () =>
+      target.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })));
+    if (change === 'dialog') {
+      const dialog = document.createElement('div');
+      dialog.setAttribute('aria-modal', 'true');
+      host.appendChild(dialog);
+    }
+    await replay('undo');
+    expect(target.value).toBe('keep draft');
+    expect(card()).not.toBeNull();
+    expect(send()).toEqual([]);
+  },
+);
+
+it('keeps an ordinary menu paste separate from typing the original draft', async () => {
+  await mount();
+  await edit('before MARK after');
+  field().setSelectionRange(7, 11, 'backward');
+  const read = vi.spyOn(clipboardApi, 'readClipboardText').mockResolvedValue('replacement');
+  await openHistory();
+  await act(async () => document.querySelector<HTMLButtonElement>(
+    '#edit-context-menu [data-menu-item="paste"]')!.click());
+  expect(field().value).toBe('before replacement after');
+  await openHistory();
+  await replay('undo');
+  expect(field().value).toBe('before MARK after');
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([7, 11, 'backward']);
+  await key('y', { ctrlKey: true });
+  expect(field().value).toBe('before replacement after');
+  expect(read).toHaveBeenCalledOnce();
+  expect(send()).toEqual([]);
+});

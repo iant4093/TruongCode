@@ -314,6 +314,47 @@ describe('Secret request identity and write-only handling', () => {
     expect(skip).toHaveBeenCalledWith({ secretRequestId: first.id });
   });
 
+  it.each(['registered', 'parent completion', 'refused', 'retired'])('keeps private cancellation on the independent worker (%s)', async kind => {
+    const invoke = bridge.invoke.getMockImplementation()!;
+    const active = snapshot({
+      session: visible, sessions: [visible, background, child], busy: true,
+      running_session_id: visible.id, running_session_ids: [visible.id, child.id],
+      messages: [userMessage(MESSAGE_ID, 'Demo', NOW, visible.id)],
+    });
+    bridge.invoke.mockImplementation(async (name, args) => name === 'bootstrap' ? active : invoke(name, args));
+    pending.mockResolvedValue([second]);
+    await mount();
+    await type();
+    expect(button('cancel').disabled).toBe(false);
+    if (kind === 'parent completion') {
+      await emit('agent-event', { type: 'turn_finished', session_id: background.id, reason: 'completed', steps: 1 });
+      expect(current()).toBe(second.id);
+      expect(input().value).toBe(marker);
+    }
+    if (kind === 'refused') stop.mockRejectedValueOnce(new Error('private failure'));
+    if (kind === 'retired') {
+      const old = button('cancel');
+      await act(async () => {
+        bridge.listeners.get('secret-resolved')!({ payload: receipt(second, 'cancelled') });
+        old.click();
+        key('c', { ctrlKey: true });
+      });
+      expect(stop).not.toHaveBeenCalled();
+    } else {
+      await act(async () => {
+        key('c', { ctrlKey: true, repeat: true });
+        expect(stop).not.toHaveBeenCalled();
+        key('c', { ctrlKey: true });
+        button('cancel').click();
+      });
+      expect(stop.mock.calls).toEqual([[{ sessionId: child.id }]]);
+      expect(input().value).toBe('');
+      expect(button('cancel').disabled).toBe(kind !== 'refused');
+    }
+    expect(skip).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it('lets the active permission or private input keep focus until it closes, including held and IME keys', async () => {
     const approval = { target: 'example', action: 'edit', id: 'approve', session_id: visible.id };
     const permit = (id: string) => emit('agent-event', {

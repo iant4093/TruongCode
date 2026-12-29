@@ -283,6 +283,12 @@ type PasteTarget = {
   revision?: () => number;
   /** An editor may bind only its identity and keep native text insertion. */
   handle?: (text: string, range: TextRange, transfer: DataTransfer | null) => boolean;
+  history?: {
+    available: (redo: boolean) => boolean;
+    apply: (redo: boolean) => void;
+    undoShortcut: boolean;
+    redoShortcut: boolean;
+  };
   plain?: {
     current: () => boolean;
     shortcut: boolean;
@@ -290,6 +296,76 @@ type PasteTarget = {
   };
 };
 const pasteTargets = new WeakMap<EditableField, PasteTarget>();
+
+export function fieldHistoryOption(field: EditableField) {
+  const history = pasteTargets.get(field)?.history;
+  if (!history) return;
+  const focused = document.activeElement === field && !field.readOnly && activeEditor(field);
+  return {
+    undo: focused && history.available(false),
+    redo: focused && history.available(true),
+    undoShortcut: history.undoShortcut,
+    redoShortcut: history.redoShortcut,
+  };
+}
+
+export function applyFieldHistory(field: EditableField, redo: boolean) {
+  const history = pasteTargets.get(field)?.history;
+  if (history && document.activeElement === field && !field.readOnly &&
+      activeEditor(field) && history.available(redo)) history.apply(redo);
+}
+
+// Undo belongs to the document. WebKit can even group edits in two
+// different fields in a single step. Only offer native history while this
+// editor owns the entire chain. No values are captured here.
+const nativeEdits = new WeakMap<HTMLTextAreaElement, 'clean' | 'owned' | 'mixed'>();
+
+export function trackNativeEdits(field: HTMLTextAreaElement) {
+  const doc = field.ownerDocument;
+  function observe(event: Event) {
+    if (!event.isTrusted || !(event.target instanceof Element)) return;
+    if (event.target !== field) {
+      if (isTextField(event.target) || (event.target instanceof HTMLElement && event.target.isContentEditable)) {
+        nativeEdits.set(field, 'mixed');
+      }
+      return;
+    }
+    if (!nativeEdits.has(field) && event.type === 'beforeinput' && doc.activeElement === field) {
+      try {
+        if (!doc.queryCommandEnabled('undo') && !doc.queryCommandEnabled('redo')) nativeEdits.set(field, 'clean');
+      } catch { /* Use local steps if the WebView cannot prove an empty history. */ }
+    }
+    if (event.type !== 'input') return;
+    const prior = nativeEdits.get(field);
+    nativeEdits.set(field, prior && prior !== 'mixed' && doc.activeElement === field ? 'owned' : 'mixed');
+  }
+  doc.addEventListener('beforeinput', observe, true);
+  doc.addEventListener('input', observe, true);
+  return () => {
+    doc.removeEventListener('beforeinput', observe, true);
+    doc.removeEventListener('input', observe, true);
+    nativeEdits.delete(field);
+  };
+}
+
+export function mixedEditHistory(field: HTMLTextAreaElement) {
+  const state = nativeEdits.get(field);
+  if (state) return state === 'mixed';
+  // A newly mounted composer might not have received any events yet,
+  // while the page can still undo another field.
+  const doc = field.ownerDocument;
+  if (doc.activeElement !== field || typeof doc.queryCommandEnabled !== 'function') return false;
+  try { return doc.queryCommandEnabled('undo') || doc.queryCommandEnabled('redo'); }
+  catch { return true; }
+}
+
+export function nativeEditAvailable(field: HTMLTextAreaElement, redo: boolean) {
+  const doc = field.ownerDocument;
+  if (nativeEdits.get(field) !== 'owned' || doc.activeElement !== field ||
+      typeof doc.execCommand !== 'function' || !doc.hasFocus()) return false;
+  try { return doc.queryCommandEnabled(redo ? 'redo' : 'undo'); }
+  catch { return false; }
+}
 
 export function plainPasteOption(field: EditableField) {
   const plain = pasteTargets.get(field)?.plain;

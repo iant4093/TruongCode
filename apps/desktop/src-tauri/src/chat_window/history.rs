@@ -132,7 +132,7 @@ pub(super) async fn reopen<R: Runtime>(
         workspace: row.workspace_path.clone(),
         created_at: row.created_at,
     };
-    let opened = super::show(app, runtime, owner, Some(&row)).await?;
+    let opened = super::show(app, runtime, owner, super::Opening::Restored(&row)).await?;
     if !consume(app, db, row.receipt).await {
         if let Some(child) = opened {
             bridge.remove(child.label());

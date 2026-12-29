@@ -19,6 +19,13 @@ use crate::{app::chat_window::Review, window_placement::Frame};
 
 const LIMIT: usize = 10;
 
+fn capacity(count: usize) -> Result<(), String> {
+    if count >= LIMIT {
+        return Err("Close a chat window before opening another.".into());
+    }
+    Ok(())
+}
+
 pub(super) struct Reading {
     pub(super) owner: Owner,
     pub(super) live: Option<ChatWindowMessage>,
@@ -65,11 +72,28 @@ impl Bridge {
             .find_map(|(key, row)| (row.owner == *owner).then(|| key.clone())))
     }
 
+    pub(super) fn check_capacity(&self) -> Result<(), String> {
+        capacity(self.entries()?.len())
+    }
+
+    pub(crate) fn guard_empty_cleanup(
+        &self,
+        keep: &mut Vec<String>,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, String> {
+        let Ok(guard) = self.opening.try_lock() else {
+            return Ok(None);
+        };
+        keep.extend(
+            self.entries()?
+                .values()
+                .map(|entry| entry.owner.id.to_string()),
+        );
+        Ok(Some(guard))
+    }
+
     pub(super) fn insert(&self, owner: Owner) -> Result<String, String> {
         let mut entries = self.entries()?;
-        if entries.len() >= LIMIT {
-            return Err("Close a chat window before opening another.".into());
-        }
+        capacity(entries.len())?;
         let label = format!("chat-{}", Uuid::new_v4().simple());
         entries.insert(
             label.clone(),

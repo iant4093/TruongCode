@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { Mic, X } from 'lucide-react';
 import type { DictationStatus } from '../lib/dictation';
+import { matchesDictationShortcut } from '../lib/keymap';
 
 function Elapsed({ started }: { started: number }) {
   const [seconds, setSeconds] = useState(0);
@@ -15,9 +16,10 @@ function Elapsed({ started }: { started: number }) {
   </span>;
 }
 
-export function DictationControls({ controls, status, finish, cancel }: {
+export function DictationControls({ controls, status, finish, cancel, shortcut }: {
   controls: RefObject<HTMLDivElement | null>;
   status: DictationStatus;
+  shortcut?: { isMac: boolean; label: string; aria?: string };
   finish: () => void;
   cancel: () => void;
 }) {
@@ -35,7 +37,14 @@ export function DictationControls({ controls, status, finish, cancel }: {
     }
   }, [status.phase, controls]);
   return (
-    <div className="composer-dictation" ref={controls} role="group" aria-label="Dictation" tabIndex={-1}>
+    <div className="composer-dictation" ref={controls} role="group" aria-label="Dictation" tabIndex={-1}
+      onKeyDown={event => {
+        if (!shortcut || status.phase === 'error' || event.target !== document.activeElement ||
+            !matchesDictationShortcut(event.nativeEvent, shortcut.isMac)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat && status.phase === 'listening') finish();
+      }}>
       {status.phase === 'error' ? <>
         <span role="alert" title={status.message} aria-label={status.message}>
           <span className="dictation-detail">{status.message}</span>
@@ -60,7 +69,9 @@ export function DictationControls({ controls, status, finish, cancel }: {
         <span className="dictation-actions">
           {status.phase === 'listening' && (
             <button ref={finishRef} type="button" className="button" aria-label="Finish dictation"
-              title="Insert the result into your draft for review" onClick={finish}>
+              aria-keyshortcuts={shortcut?.aria}
+              title={['Insert the result into your draft for review', shortcut?.label].filter(Boolean).join(' · ')}
+              onClick={finish}>
               Finish
             </button>
           )}

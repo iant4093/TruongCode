@@ -228,6 +228,7 @@ export interface EditMenuOptions {
   canPaste: boolean;
   /** Only a field with a dedicated literal insertion path opts in. */
   plainPaste?: { enabled: boolean; shortcut: boolean };
+  history?: { undo: boolean; redo: boolean; undoShortcut: boolean; redoShortcut: boolean };
   isMac?: boolean;
 }
 
@@ -266,7 +267,14 @@ export function editMenuSections(options: EditMenuOptions): MenuSectionSpec[] {
       enabled: options.canEdit && options.canPaste && options.plainPaste.enabled,
     });
   }
+  const history = options.history;
   return [
+    ...(history ? [section('history', [
+      { id: 'undo', label: 'Undo', description: 'Undo a draft edit', enabled: options.canEdit && history.undo,
+        shortcut: history.undoShortcut ? (options.isMac ? '⌘Z' : 'Ctrl+Z') : undefined },
+      { id: 'redo', label: 'Redo', description: 'Redo a draft edit', enabled: options.canEdit && history.redo,
+        shortcut: history.redoShortcut ? (options.isMac ? '⇧⌘Z' : 'Ctrl+Y') : undefined },
+    ])] : []),
     section('clipboard', clipboard),
     section('selection', [
       {

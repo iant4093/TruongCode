@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, ComposerCommand, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
+import { saveAccessModes } from '../lib/accessMode';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import {
   allSessionPrompts, enqueuePrompt, FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS,
@@ -12,19 +13,21 @@ import {
 } from '../lib/followups';
 import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, loadPromptHistory, saveDrafts } from '../lib/drafts';
 import {
-  MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, assistantMessage, session,
+  CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, assistantMessage, session,
   snapshot, textPart, toolCallPart, toolMessage, toolResultPart, userMessage,
 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(), steer: vi.fn(), withdraw: vi.fn(), resolve: vi.fn(), run: vi.fn(), delivered: vi.fn(),
   receive: null as null | ((event: { payload: AgentEvent }) => void),
+  question: null as null | ((event: { payload: unknown }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => bridge);
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: async (name: string, callback: typeof bridge.receive) => {
+  listen: async (name: string, callback: typeof bridge.question) => {
     if (name === 'agent-event') bridge.receive = callback;
+    if (name === 'question-asked') bridge.question = callback;
     return () => {};
   },
 }));
@@ -779,6 +782,510 @@ it('drains only the genuine hidden owner when the displayed chat has a restored 
   expect(queued()).toEqual(visible);
   expect(queueForSession(loadQueueStore(), SESSION_ID_2)).toEqual([]);
 });
+
+it.each(['pending', 'refused', 'accepted'])('holds only the worker owner’s queue when Stop is %s at completion', async status => {
+  const visible = restoreQueue('Visible follow-up');
+  const target = pendingChat(SESSION_ID_2);
+  const sessions = [session(), session({ id: SESSION_ID_2, title: 'Hidden' }),
+    session({ id: CHILD_SESSION_ID, parent_id: SESSION_ID_2, title: 'Worker' })];
+  saveQueueStore(enqueuePrompt(loadQueueStore(), SESSION_ID_2, 'Hidden follow-up', { target }).store);
+  const hidden = queueForSession(loadQueueStore(), SESSION_ID_2);
+  const request = {
+    id: 'request', call_id: 'call', session_id: CHILD_SESSION_ID, name: 'DEMO', scope: 'project', created_at: 1,
+  };
+  let waiting = true;
+  let release!: (ok: boolean) => void;
+  const stop = new Promise<boolean>(resolve => { release = resolve; });
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'pending_secret_requests') return waiting ? [request] : [];
+    if (name === 'send_prompt_to_session') return { session_id: SESSION_ID_2, turn_id: run };
+    if (name === 'stop_session_turn') {
+      if (status === 'refused') throw new Error('Stop declined');
+      return status === 'pending' ? stop : true;
+    }
+    return invoke(name, args);
+  });
+  await mount(busy({ sessions, running_session_ids: [SESSION_ID, SESSION_ID_2] }));
+  await act(async () => get('.secret-prompt-cancel').click());
+  expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'stop_session_turn')).toEqual([
+    ['stop_session_turn', { sessionId: SESSION_ID_2 }],
+  ]);
+  waiting = false;
+  displayed = busy({ sessions });
+  await emit({ type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 2 });
+  await act(async () => release(true));
+  expect(sends()).toEqual([]);
+  expect(queued()).toEqual(visible);
+  await finishRun();
+  expect(sends()).toEqual([['send_prompt', { prompt: 'Visible follow-up', queueTarget: pendingChat() }]]);
+  expect(queueForSession(loadQueueStore(), SESSION_ID_2)).toEqual(hidden);
+  expect(queued()).toEqual([]);
+});
+
+async function mountQuestion(session_id: string, mcp = false, running = [SESSION_ID, SESSION_ID_2]) {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  const sessions = [session(), session({ id: SESSION_ID_2, title: 'Other' }),
+    session({ id: CHILD_SESSION_ID, parent_id: SESSION_ID_2, title: 'Worker' }),
+    session({ id: nestedSession, parent_id: CHILD_SESSION_ID, title: 'Nested' })];
+  const question = {
+    id: 'request', session_id, call_id: 'call', created_at: 1,
+    questions: [{
+      header: 'Choose', question: 'Continue?', custom: false, multiple: false,
+      options: [{ label: 'Decline' }, { label: mcp ? 'Send to Demo' : 'Continue' }],
+    }],
+    ...(mcp ? { mcp: { server: 'Demo', tool: 'sample.tool', transport: 'streamable_http' } } : {}),
+  };
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'pending_questions') return [question];
+    if (name === 'stop_session_turn') return true;
+    return invoke(name, args);
+  });
+  await mount(busy({ sessions, running_session_ids: running }));
+  return question;
+}
+
+it.each([true, false])('scopes Back to the current question only when still bound (default %s)', async bound => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  if (!bound) localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { goBack: [] } }));
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'pending_questions') return [{
+      id: 'several', session_id: SESSION_ID, call_id: 'ask', created_at: 1,
+      questions: ['First?', 'Second?'].map(question => ({
+        question, custom: false, multiple: false, options: [{ label: 'Yes' }, { label: 'No' }],
+      })),
+    }];
+    return invoke(name, args);
+  });
+  await mount();
+  const pane = () => get('.question-dock [role="tabpanel"]:not([hidden])');
+  await act(async () => {
+    pane().querySelector('input')!.click();
+  });
+  await act(async () => get('.question-next').click());
+  expect(pane().textContent).toContain('Second?');
+  expect(get('.question-back').hasAttribute('aria-keyshortcuts')).toBe(bound);
+  await act(async () => {
+    const input = pane().querySelector('input')!;
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent('keydown', {
+      key: '[', code: 'BracketLeft', ctrlKey: true, cancelable: true, bubbles: true,
+    }));
+  });
+  expect(pane().textContent).toContain(bound ? 'First?' : 'Second?');
+  expect(questionActions()).toEqual([]);
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'load_session')).toBe(false);
+});
+
+const questionActions = () => bridge.invoke.mock.calls.filter(([name]) =>
+  ['answer_question', 'skip_question', 'stop_session_turn', 'cancel_turn'].includes(name));
+
+it.each([
+  [SESSION_ID, SESSION_ID, 'mcp'],
+  [SESSION_ID_2, SESSION_ID_2, 'button'],
+  [CHILD_SESSION_ID, SESSION_ID_2, 'keyboard'],
+])('stops only the owner of the question from %s', async (source, owner, action) => {
+  await mountQuestion(source, action === 'mcp');
+  const option = get('.question-dock input');
+  const stop = get('.question-stop');
+  expect(stop.getAttribute('aria-keyshortcuts')).toBe('Control+G');
+  const press = (init: KeyboardEventInit = {}) => option.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'g', ctrlKey: true, bubbles: true, cancelable: true, ...init,
+  }));
+  await act(async () => {
+    option.focus();
+    press({ isComposing: true });
+    press({ repeat: true });
+    stop.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+    for (const init of [{ key: 'Enter', repeat: true }, { key: ' ', isComposing: true }]) {
+      expect(stop.dispatchEvent(new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true }))).toBe(false);
+    }
+  });
+  expect(questionActions()).toEqual([]);
+  await act(async () => {
+    if (action === 'button') stop.click();
+    else press();
+    stop.click();
+    get('.question-skip').click();
+  });
+  expect(questionActions()).toEqual([['stop_session_turn', { sessionId: owner }]]);
+  if (action === 'mcp') {
+    // Cancelling retires the active launch. Even the entered fields must
+    // be shielded until the same host receipt can be verified again.
+    expect(get('.mcp-form-notice')).not.toBeNull();
+    expect(get('.question-dock')).toBeNull();
+  } else {
+    expect(get('.question-dock').getAttribute('aria-busy')).toBe('true');
+    expect(get('.question-submit')).toHaveProperty('disabled', true);
+  }
+  expect(sends()).toEqual([]);
+});
+
+it('never falls back to the active run when a question owner is unknown', async () => {
+  await mountQuestion('unknown');
+  expect(get('.question-stop')).toBeNull();
+  const option = get('.question-dock input');
+  await act(async () => {
+    option.focus();
+    option.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }));
+  });
+  expect(questionActions()).toEqual([]);
+});
+
+it('rejects the old Stop button when its question owner is retired before React commits', async () => {
+  await mountQuestion(CHILD_SESSION_ID);
+  const stop = get('.question-stop');
+  const option = get('.question-dock input');
+  displayed = busy();
+  await act(async () => {
+    option.focus();
+    bridge.receive!({ payload: { type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 2 } });
+    stop.click();
+    option.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }));
+  });
+  expect(questionActions()).toEqual([]);
+});
+
+it.each([true, false])('allows a deliberate retry on refusal without publishing an answer (MCP %s)', async mcp => {
+  await mountQuestion(SESSION_ID, mcp);
+  const option = get('.question-dock input');
+  await act(async () => option.click());
+  const invoke = bridge.invoke.getMockImplementation()!;
+  let refused = false;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'stop_session_turn' && !refused) {
+      refused = true;
+      throw new Error('private refusal');
+    }
+    return invoke(name, args);
+  });
+  await act(async () => get('.question-stop').click());
+  expect(host.textContent).not.toContain('private refusal');
+  expect(get('.question-stop')).toHaveProperty('disabled', false);
+  expect(get('.question-dock input')).toHaveProperty('checked', !mcp);
+  await act(async () => get('.question-stop').click());
+  expect(questionActions()).toEqual(Array(2).fill(['stop_session_turn', { sessionId: SESSION_ID }]));
+});
+
+const nestedSession = '44444444-4444-4444-8444-444444444444';
+
+it.each(['child', 'nested'])('retains a %s question across parent completion and only stops its live command child', async kind => {
+  await mountQuestion(kind === 'child' ? CHILD_SESSION_ID : nestedSession, false, [SESSION_ID, CHILD_SESSION_ID]);
+  const selected = get('.question-dock input');
+  await act(async () => { selected.click(); selected.focus(); });
+  await emit({ type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 1 });
+  expect(get('.question-dock input')).toBe(selected);
+  expect(selected).toHaveProperty('checked', true);
+  await act(async () => {
+    for (const repeat of [true, false, true]) {
+      selected.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, repeat, bubbles: true }));
+    }
+  });
+  expect(questionActions()).toEqual([['stop_session_turn', { sessionId: CHILD_SESSION_ID }]]);
+});
+
+it.each(['accepted', 'refused', 'pending'])('holds an independent command child’s queue without consuming its siblings (%s)', async status => {
+  const visible = restoreQueue('Visible follow-up');
+  const save = (id: string) => saveQueueStore(enqueuePrompt(loadQueueStore(), id, 'Other follow-up', {
+    target: pendingChat(id),
+  }).store);
+  save(SESSION_ID_2);
+  save(CHILD_SESSION_ID);
+  const before = loadQueueStore();
+  await mountQuestion(CHILD_SESSION_ID, false, [SESSION_ID, CHILD_SESSION_ID]);
+  const invoke = bridge.invoke.getMockImplementation()!;
+  let release!: (ok: boolean) => void;
+  const pending = new Promise<boolean>(resolve => { release = resolve; });
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'stop_session_turn' && status === 'pending') return pending;
+    if (name === 'stop_session_turn' && status === 'refused') throw new Error('private refusal');
+    if (name === 'pending_questions') return [];
+    return invoke(name, args);
+  });
+  await act(async () => get('.question-stop').click());
+  expect(questionActions()).toEqual([['stop_session_turn', { sessionId: CHILD_SESSION_ID }]]);
+  if (status === 'refused') expect(get('.question-stop')).toHaveProperty('disabled', false);
+  displayed = busy({ sessions: displayed.sessions });
+  await emit({ type: 'turn_finished', session_id: CHILD_SESSION_ID, reason: 'completed', steps: 2 });
+  await act(async () => release(true));
+  expect(sends()).toEqual([]);
+  expect(queued()).toEqual(visible);
+  for (const id of [SESSION_ID_2, CHILD_SESSION_ID]) {
+    expect(queueForSession(before, id)).toHaveLength(1);
+    expect(queueForSession(loadQueueStore(), id)).toEqual(queueForSession(before, id));
+  }
+  await finishRun();
+  expect(sends()).toEqual([['send_prompt', { prompt: 'Visible follow-up', queueTarget: pendingChat() }]]);
+});
+
+it.each(['parent-only', 'different stamp', 'conflicting request', 'malformed request'])(
+  'never redirects a reviewed child question to another run (%s)', async kind => {
+    const question = await mountQuestion(CHILD_SESSION_ID, false, [SESSION_ID, CHILD_SESSION_ID]);
+    const stale = get('.question-stop');
+    expect(stale).not.toBeNull();
+    if (kind.endsWith('request')) {
+      const payload = kind === 'malformed request' ? { id: question.id } : { ...question, session_id: SESSION_ID };
+      await act(async () => bridge.question!({ payload }));
+    } else {
+      const runner = kind === 'parent-only' ? SESSION_ID_2 : CHILD_SESSION_ID;
+      displayed = snapshot({
+        sessions: displayed.sessions.map(item => kind === 'different stamp' && item.id === CHILD_SESSION_ID
+          ? { ...item, created_at: item.created_at + 1 } : item),
+        running_session_ids: [runner], running_session_id: runner, busy: false,
+      });
+      await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 });
+    }
+    expect(get('.question-stop')).toBeNull();
+    const option = get('.question-dock input');
+    expect(option).not.toBeNull();
+    await act(async () => {
+      stale.click();
+      option.focus();
+      option.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }));
+    });
+    expect(questionActions()).toEqual([]);
+  },
+);
+
+const livePermission = { id: MESSAGE_ID, action: 'read' as const, target: 'src/full.ts', session_id: SESSION_ID };
+const permissionActions = () => bridge.invoke.mock.calls.filter(([name]) =>
+  ['stop_session_turn', 'cancel_turn', 'reply_permission', 'deny_permission_with_feedback'].includes(name));
+const permissionStopKey = (target: HTMLElement, init: KeyboardEventInit = {}) =>
+  target.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true, cancelable: true, ...init }));
+
+async function mountPermission(session_id: string, independentlyRunning = false, bothRunning = false) {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  const sessions = [session(), session({ id: SESSION_ID_2, title: 'Other' }),
+    session({ id: CHILD_SESSION_ID, parent_id: SESSION_ID_2, title: 'Worker' }),
+    session({ id: nestedSession, parent_id: CHILD_SESSION_ID, title: 'Nested' })];
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'stop_session_turn') return true;
+    if (name === 'can_deny_permission_with_feedback') return true;
+    return invoke(name, args);
+  });
+  await mount(busy({ sessions, running_session_ids: bothRunning ? [SESSION_ID, SESSION_ID_2, CHILD_SESSION_ID] :
+    [SESSION_ID, independentlyRunning ? CHILD_SESSION_ID : SESSION_ID_2] }));
+  await emit({ type: 'permission_requested', request: { ...livePermission, session_id } });
+}
+
+it.each([
+  [SESSION_ID, SESSION_ID, 'primary'],
+  [SESSION_ID_2, SESSION_ID_2, 'other'],
+  [CHILD_SESSION_ID, SESSION_ID_2, 'synchronous child'],
+  [CHILD_SESSION_ID, CHILD_SESSION_ID, 'independent worker'],
+  [nestedSession, CHILD_SESSION_ID, 'nested worker'],
+])('stops only the permission source %s on runner %s (%s)', async (source, runner, kind) => {
+  await mountPermission(source, runner === CHILD_SESSION_ID);
+  const stop = get('.permission-stop');
+  const allow = get('[data-decision=allow]');
+  expect(stop.getAttribute('aria-keyshortcuts')).toBe('Control+G');
+  expect(document.activeElement).toBe(allow);
+  await act(async () => {
+    permissionStopKey(allow, { isComposing: true });
+    permissionStopKey(allow, { repeat: true });
+    permissionStopKey(allow, { shiftKey: true });
+    stop.focus();
+    expect(permissionStopKey(stop, { ctrlKey: false, key: 'Enter', repeat: true })).toBe(false);
+    expect(permissionStopKey(stop, { ctrlKey: false, key: ' ', isComposing: true })).toBe(false);
+  });
+  expect(permissionActions()).toEqual([]);
+  await act(async () => {
+    if (kind === 'other') stop.click();
+    else permissionStopKey(stop);
+    stop.click();
+    allow.click();
+    get('[data-decision=deny]').click();
+  });
+  expect(permissionActions()).toEqual([['stop_session_turn', { sessionId: runner }]]);
+  expect(allow).toHaveProperty('disabled', true);
+  expect(stop).toHaveProperty('disabled', true);
+  expect(sends()).toEqual([]);
+});
+
+it.each([CHILD_SESSION_ID, nestedSession])(
+  'keeps the focused permission prompt of independent worker %s across parent completion', async source => {
+    await mountPermission(source, true, true);
+    const allow = get('[data-decision=allow]');
+    expect(document.activeElement).toBe(allow);
+    displayed = { ...displayed, running_session_ids: [SESSION_ID, CHILD_SESSION_ID] };
+    await emit({ type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 2 });
+    await emit({ type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 2 });
+    // Resync briefly withholds Stop. The reviewed prompt stays mounted.
+    expect(get('[data-decision=allow]')).toBe(allow);
+    expect(get('.permission-stop')).not.toBeNull();
+    expect(document.activeElement).toBe(allow);
+    expect(permissionActions()).toEqual([]);
+    await act(async () => { permissionStopKey(allow); });
+    expect(permissionActions()).toEqual([['stop_session_turn', { sessionId: CHILD_SESSION_ID }]]);
+    displayed = { ...displayed, running_session_ids: [SESSION_ID] };
+    await emit({ type: 'turn_finished', session_id: CHILD_SESSION_ID, reason: 'cancelled', steps: 2 });
+    expect(get('.permission-stop')).toBeNull();
+    expect(get('[data-decision=allow]')).toBeNull();
+    await emit({ type: 'permission_requested', request: { ...livePermission, session_id: source } });
+    expect(get('.permission-stop')).toBeNull();
+    expect(permissionActions()).toHaveLength(1);
+  },
+);
+
+it('does not give an existing prompt or its Stop to a newly independent child', async () => {
+  await mountPermission(nestedSession);
+  const stop = get('.permission-stop');
+  expect(stop).not.toBeNull();
+  displayed = { ...displayed, busy: false, running_session_id: SESSION_ID_2,
+    running_session_ids: [SESSION_ID_2, CHILD_SESSION_ID] };
+  await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 });
+  expect(get('.permission-stop')).toBeNull();
+  displayed = { ...displayed, running_session_id: CHILD_SESSION_ID, running_session_ids: [CHILD_SESSION_ID] };
+  await emit({ type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 1 });
+  await act(async () => stop.click());
+  expect(get('.permission-dialog')).toBeNull();
+  expect(permissionActions()).toEqual([]);
+});
+
+it.each(['parent', 'child', 'replaced'])(
+  'resolves a refused automatic decision against the original nested runner after %s completion', async kind => {
+    saveAccessModes({ [SESSION_ID_2]: 'acceptEdits' });
+    await mountPermission(CHILD_SESSION_ID, true);
+    await emit({ type: 'permission_resolved', request_id: livePermission.id, decision: 'deny' });
+    const invoke = bridge.invoke.getMockImplementation()!;
+    let settle!: (receipt: boolean) => void;
+    const delivery = new Promise<boolean>(resolve => { settle = resolve; });
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'reply_permission') return args.automatic ? delivery : true;
+      if (name === 'check_permission_pending') return true;
+      return invoke(name, args);
+    });
+    const request = { ...livePermission, id: MESSAGE_ID_2, session_id: nestedSession, action: 'edit' as const };
+    const auto = ['reply_permission', { requestId: request.id, decision: 'allow', automatic: true }];
+    await emit({ type: 'permission_requested', request });
+    expect(permissionActions()).toEqual([auto]);
+    expect(get('.permission-dialog')).toBeNull();
+    if (kind === 'child') displayed = { ...displayed, running_session_ids: [SESSION_ID] };
+    if (kind === 'replaced') displayed = {
+      ...displayed, sessions: displayed.sessions.map(item =>
+        item.id === CHILD_SESSION_ID ? { ...item, created_at: item.created_at + 1 } : item),
+    };
+    await emit({ type: 'turn_finished', session_id: kind === 'child' ? CHILD_SESSION_ID : SESSION_ID_2,
+      reason: 'completed', steps: 1 });
+    await act(async () => settle(false));
+    expect(permissionActions()).toEqual([auto]);
+    if (kind === 'parent') {
+      expect(get('.permission-stop').getAttribute('aria-label')).toBe('Stop the requesting turn');
+      expect(get('.permission-dialog').textContent).toContain(request.target);
+      await emit({ type: 'permission_requested', request });
+      await act(async () => get('[data-decision=deny]').click());
+      expect(permissionActions()).toEqual([auto, ['reply_permission', { requestId: request.id, decision: 'deny' }]]);
+    } else {
+      if (kind === 'child') expect(bridge.invoke.mock.calls.some(([name]) => name === 'check_permission_pending')).toBe(false);
+      await emit({ type: 'permission_requested', request });
+      expect(permissionActions()).toEqual([auto]);
+    }
+    expect(get('.permission-dialog')).toBeNull();
+    expect(sends()).toEqual([]);
+  },
+);
+
+it('withholds automatic decisions only from the stopped turn when another request races its cancellation', async () => {
+  saveAccessModes({ [SESSION_ID]: 'acceptEdits', [SESSION_ID_2]: 'acceptEdits' });
+  await mountPermission(CHILD_SESSION_ID);
+  await act(async () => get('.permission-stop').click());
+  await emit({ type: 'permission_resolved', request_id: livePermission.id, decision: 'deny' });
+  await emit({ type: 'permission_requested', request: {
+    ...livePermission, id: MESSAGE_ID_2, session_id: CHILD_SESSION_ID, action: 'edit',
+  } });
+  const independent = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbc';
+  bridge.invoke.mockResolvedValueOnce(true);
+  await emit({ type: 'permission_requested', request: {
+    ...livePermission, id: independent, action: 'edit',
+  } });
+  expect(permissionActions()).toEqual([
+    ['stop_session_turn', { sessionId: SESSION_ID_2 }],
+    ['reply_permission', { requestId: independent, decision: 'allow', automatic: true }],
+  ]);
+});
+
+it('returns focus to Stop after a private refusal and permits only a fresh request', async () => {
+  await mountPermission(CHILD_SESSION_ID);
+  const stop = get('.permission-stop');
+  bridge.invoke.mockRejectedValueOnce(new Error('private failure'));
+  await act(async () => stop.click());
+  expect(document.activeElement).toBe(stop);
+  expect(host.textContent).not.toContain('private failure');
+  expect(get('[data-decision=deny]')).toHaveProperty('disabled', false);
+  await act(async () => stop.click());
+  expect(permissionActions()).toEqual(Array(2).fill(['stop_session_turn', { sessionId: SESSION_ID_2 }]));
+});
+
+it('keeps Ctrl+G local to a focused permission choice and out of denial notes', async () => {
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await mountPermission(SESSION_ID);
+  const allow = get('[data-decision=allow]');
+  await act(async () => {
+    field().focus();
+    permissionStopKey(allow);
+    permissionStopKey(field());
+    allow.focus();
+    get('.permission-note-trigger').click();
+  });
+  const note = get('#permission-note-input');
+  expect(document.activeElement).toBe(note);
+  expect(get('.permission-stop')).toBeNull();
+  await act(async () => {
+    permissionStopKey(note);
+    note.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  expect(permissionActions()).toEqual([]);
+  expect(document.activeElement).toBe(get('.permission-note-trigger'));
+  await act(async () => { permissionStopKey(get('.permission-note-trigger')); });
+  expect(permissionActions()).toEqual([['stop_session_turn', { sessionId: SESSION_ID }]]);
+});
+
+it.each(['changed owner', 'retired command child', 'answered', 'pending'])(
+  'does not stop an obsolete permission before React catches up (%s)', async change => {
+    await mountPermission(CHILD_SESSION_ID, true);
+    const stop = get('.permission-stop');
+    const allow = get('[data-decision=allow]');
+    await act(async () => {
+      stop.focus();
+      if (change === 'answered') {
+        bridge.receive!({ payload: { type: 'permission_resolved', request_id: livePermission.id, decision: 'deny' } });
+      } else if (change === 'retired command child') {
+        displayed = busy();
+        bridge.receive!({ payload: { type: 'turn_finished', session_id: CHILD_SESSION_ID, reason: 'completed', steps: 2 } });
+      } else if (change === 'changed owner') {
+        bridge.receive!({ payload: { type: 'permission_requested', request: livePermission } });
+      } else {
+        bridge.invoke.mockResolvedValueOnce(true);
+        allow.click();
+      }
+      stop.click();
+      permissionStopKey(stop);
+    });
+    expect(permissionActions()).toEqual(change === 'pending'
+      ? [['reply_permission', { requestId: livePermission.id, decision: 'allow' }]] : []);
+    expect(get('.permission-stop')).toBeNull();
+  },
+);
+
+it.each(['idle', 'unverified', 'local source', 'local destination', 'local attachment'])(
+  'does not expose a turn Stop for %s permission requests', async kind => {
+    await mount(kind === 'idle' ? idle() : busy());
+    await emit({ type: 'permission_requested', request: {
+      ...livePermission, session_id: kind === 'unverified' ? CHILD_SESSION_ID : SESSION_ID,
+      description: kind === 'local source' ? 'Send the displayed source to its configured local language server to list symbols.'
+        : kind === 'local destination' ? 'Read a local definition returned by the configured language server.'
+        : kind === 'local attachment' ? 'Preview the selected workspace file for a chat attachment.' : undefined,
+    } });
+    const allow = get('[data-decision=allow]');
+    expect(allow).not.toBeNull();
+    expect(get('.permission-stop')).toBeNull();
+    await act(async () => { permissionStopKey(allow); });
+    expect(permissionActions()).toEqual([]);
+  },
+);
 
 it('holds a refused background row without holding the displayed chat', async () => {
   const visible = restoreQueue('Visible follow-up');

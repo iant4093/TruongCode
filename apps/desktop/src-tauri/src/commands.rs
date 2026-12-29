@@ -2159,12 +2159,19 @@ pub async fn list_empty_sessions(state: State<'_, Arc<AppRuntime>>) -> Result<Ve
 /// Delete abandoned chats only in the project that supplied the keep list.
 /// Older clients omit the origin and safely skip this optional cleanup.
 #[tauri::command]
-pub async fn prune_empty_sessions(
+pub async fn prune_empty_sessions<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppRuntime>>,
-    keep_ids: Vec<String>,
+    mut keep_ids: Vec<String>,
     expected_workspace: Option<String>,
 ) -> Result<Vec<String>, String> {
     let Some(workspace) = expected_workspace.filter(|key| !key.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    // Never let an optional cleanup race a creation, recovery or re-open.
+    // A child draft is not part of the main window's saved draft book.
+    let bridge = app.state::<crate::chat_window::Bridge>();
+    let Some(_open) = bridge.guard_empty_cleanup(&mut keep_ids)? else {
         return Ok(Vec::new());
     };
     state

@@ -102,6 +102,7 @@ export function PlusMenu({
   anchor,
   media,
   dictation,
+  dictationHint,
   attaching,
   contextEnabled,
   onSelect,
@@ -110,6 +111,7 @@ export function PlusMenu({
   anchor: HTMLElement;
   media?: InputMedia;
   dictation?: boolean;
+  dictationHint?: string;
   /** Which native picker is currently open (that item shows a busy state). */
   attaching: PlusMenuAction | null;
   /** Local pickers are available only in the desktop host. */
@@ -229,6 +231,7 @@ export function PlusMenu({
           : item.id === 'attach-pdf' ? hints.pdf
           : item.id === 'attach-recording' && hints.recordings ? hints.recordings + ' · 16 MiB each'
           : '') || item.description;
+        const hint = item.id === 'dictate' ? dictationHint : item.hint;
         const busyItem = item.id === attaching;
         const busyLabel =
           item.id === 'attach-image'
@@ -257,9 +260,9 @@ export function PlusMenu({
               <span className="project-menu-name">{busyItem ? busyLabel : item.label}</span>
               <span className="project-menu-path">{description}</span>
             </span>
-            {item.hint !== null && (
+            {hint && (
               <kbd className="plus-menu-hint" aria-hidden="true">
-                {item.hint}
+                {hint}
               </kbd>
             )}
           </button>

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { AttachmentHistory } from '../lib/attachmentHistory';
 import { ComposerUndo, type DraftPosition, type UndoOwner } from '../lib/composerUndo';
 
 const owner: UndoOwner = {
@@ -119,4 +120,51 @@ describe('plain draft history across native editor lifetimes', () => {
     mirror.observe(owner, 4, pos(line(40), -1), pos('other'), 'insertText', 1);
     expect(mirror.restore(owner, 5, 'other', false)).toBeUndefined();
   });
+});
+
+it('checks whether another editor can undo or redo without consuming or retiring any step', () => {
+  const mirror = replaced();
+  expect(mirror.available(owner, 1, 'say no', false)).toBe(false);
+  expect(mirror.available(owner, 2, 'say no', false)).toBe(true);
+  expect(mirror.available(owner, 2, 'say no', true)).toBe(false);
+  expect(mirror.available({ ...owner, tab: 'changed' }, 2, 'say no', false)).toBe(false);
+  expect(mirror.available(owner, 2, 'changed', false)).toBe(false);
+  expect(mirror.restore(owner, 2, 'say no', false)).toEqual(pos('say yes', 4, 7, 'backward'));
+  expect(mirror.available(owner, 2, 'say yes', false)).toBe(false);
+  expect(mirror.available(owner, 2, 'say yes', true)).toBe(true);
+  expect(mirror.restore(owner, 2, 'say yes', true)).toEqual(pos('say no'));
+});
+
+it('groups isolated plain insertions while keeping the exact replaced range for undo and redo', () => {
+  const history = new AttachmentHistory();
+  const files: [] = [];
+  history.recordTyping(pos('left keep', 5, 9, 'backward'), pos('left a'), files, 'insertText', 1);
+  history.recordTyping(pos('left a'), pos('left ab'), files, 'insertText', 2);
+  history.recordTyping(pos('left ab'), pos('left ab cd'), files, 'insertText', 3);
+  expect(history.available('left ab cd', files, false)).toBe(true);
+  expect(history.available('left ab cd', [], false)).toBe(false);
+  const top = history.replay('left ab cd', files, false)!;
+  expect(top.text).toBe('left ab');
+  const first = history.replay(top.text, top.files, false)!;
+  expect(first).toEqual({ text: 'left keep', files, selection: { start: 5, end: 9, direction: 'backward' } });
+  expect(history.available(first.text, first.files, false)).toBe(false);
+  const retyped = history.replay(first.text, first.files, true)!;
+  expect(retyped.text).toBe('left ab');
+  history.recordTyping(pos(retyped.text), pos('left ab!'), retyped.files, 'insertText', 4);
+  expect(history.available('left ab!', retyped.files, true)).toBe(false);
+  expect(history.replay('left ab!', retyped.files, false)?.text).toBe('left ab');
+});
+
+it('retires mixed-editor typing on sensitive changes, unsupported replacements and draft clears', () => {
+  for (const [after, type] of [['/connect', 'insertText'], ['credential=secret', 'insertText'],
+    ['@file', 'insertText'], ['a'.repeat(33000), 'insertText'], [' ', 'insertFromDrop'], ['', 'deleteContentBackward']]) {
+    const history = new AttachmentHistory();
+    const files: [] = [];
+    history.recordTyping(pos(''), pos('typing'), files, 'insertText', 1);
+    expect(history.available('typing', files, false)).toBe(true);
+    history.recordTyping(pos('typing'), pos(after), files, type, 2);
+    expect(history.available('typing', files, false)).toBe(false);
+    expect(history.available(after, files, false)).toBe(false);
+    expect(history.available(after, files, true)).toBe(false);
+  }
 });

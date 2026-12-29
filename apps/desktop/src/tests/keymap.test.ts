@@ -13,6 +13,7 @@ import {
   ariaKeyshortcutsForAction,
   ariaKeyshortcutsForChord,
   canonicalChord,
+  captionKey,
   checkKeymapChord,
   chordFromEvent,
   customizedActionCount,
@@ -26,6 +27,7 @@ import {
   formatChord,
   formatChords,
   matchesFixedFindNext,
+  matchesDictationShortcut,
   matchesClosedSearch,
   matchesFixedFindPrevious,
   matchesFixedReloadSwallow,
@@ -1487,7 +1489,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 68, fixed: 11 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 68, fixed: 12 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1502,7 +1504,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 68, fixed: 11 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 68, fixed: 15 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {
@@ -1520,9 +1522,65 @@ describe('Settings → Shortcuts model', () => {
     expect(composer?.rows.map((row) => row.kind === 'fixed' ? 'fixed:' + row.id : row.action.id)).toEqual([
       'composerSend', 'composerNewline', 'composerSendMod', 'composerQueue',
       'composerQueueFirst', 'composerInPlace',
-      'fixed:composerSlash', 'fixed:composerMention', 'fixed:composerEscape',
+      'fixed:composerSlash', 'fixed:composerMention', 'fixed:composerEscape', 'fixed:composerDictation',
     ]);
     expect(composer?.note).toMatch(/fixed/i);
+  });
+
+  it('limits dictation to deliberate presses and yields to bound chords and their sequences', () => {
+    for (const mac of [true, false]) {
+      const base = {
+        key: 'M', code: 'KeyM', shiftKey: true, ctrlKey: !mac, metaKey: mac, isTrusted: true, defaultPrevented: false,
+        getModifierState: () => false,
+      };
+      const match = (extra: object) => matchesDictationShortcut({ ...base, ...extra }, mac);
+      expect(match({})).toBe(true);
+      for (const invalid of [
+        { shiftKey: false }, { altKey: true }, { key: 'Dead' }, { code: 'KeyN' },
+        { ctrlKey: true, metaKey: true }, { defaultPrevented: true }, { isComposing: true },
+        { keyCode: 229 }, { getModifierState: () => true }, { isTrusted: false },
+      ]) expect(match(invalid)).toBe(false);
+      for (const binding of ['Mod+Shift+M', 'F7 Mod+Shift+M', 'Mod+Shift+M F7']) {
+        const overrides = { commandPalette: [binding] };
+        expect(effectiveKeymap(overrides, mac).byChord[binding]).toBe('commandPalette');
+        expect(shortcutGroups(mac, overrides).flatMap(group => group.rows)
+          .some(row => row.kind === 'fixed' && row.id === 'composerDictation')).toBe(false);
+      }
+    }
+  });
+
+  it('leaves the Windows caption keys to explicit shortcuts or sequences and never claims macOS', () => {
+    const defaults = effectiveKeymap({}, false);
+    const fixed = (mac: boolean, overrides: KeymapOverrides = {}) =>
+      shortcutGroups(mac, overrides).flatMap(group => group.rows)
+        .flatMap(row => row.kind === 'fixed' && row.id.startsWith('window') ? [row.id] : []);
+    expect(fixed(true)).toEqual([]);
+    expect(fixed(false)).toEqual(['windowNew', 'windowFullscreen', 'windowClose']);
+    for (const [chord, id] of [
+      ['Mod+Shift+N', 'windowNew'], ['F11', 'windowFullscreen'], ['Mod+Shift+W', 'windowClose'],
+    ]) {
+      const event = eventFor(chord, false);
+      expect(captionKey(event, defaults)).toBe(id);
+      expect(captionKey(event, effectiveKeymap({}, true))).toBeNull();
+      expect(captionKey({ ...event, keyCode: 229 }, defaults)).toBeNull();
+      expect(captionKey({ ...event, isComposing: true }, defaults)).toBeNull();
+      expect(captionKey({ ...event, altKey: true }, defaults)).toBeNull();
+      expect(captionKey({ ...event, key: 'Dead' }, defaults)).toBeNull();
+      const overrides = { commandPalette: [chord] };
+      expect(effectiveKeymap(overrides, false).byChord[chord]).toBe('commandPalette');
+      expect(captionKey(event, effectiveKeymap(overrides, false))).toBeNull();
+      expect(fixed(false, overrides)).not.toContain(id);
+    }
+    // The sequence editor currently reserves W. Even a supplied effective
+    // map containing this continuation must not trigger a window close.
+    expect(effectiveKeymap({ commandPalette: ['F7 Mod+Shift+W'] }, false).byChord['F7 Mod+Shift+W']).toBeUndefined();
+    const leader = effectiveKeymap({}, false);
+    leader.byChord['F7 Mod+Shift+W'] = 'commandPalette';
+    expect(leader.byChord['F7 Mod+Shift+W']).toBe('commandPalette');
+    expect(captionKey(eventFor('Mod+Shift+W', false), leader)).toBeNull();
+    for (const key of ['Mod+W', 'Mod+Alt+W', 'Shift+F11', 'F10']) {
+      expect(captionKey(eventFor(key, false), defaults)).toBeNull();
+    }
   });
 
   it('documents fixed rows with their real keycaps per platform', () => {
@@ -1560,6 +1618,8 @@ describe('Settings → Shortcuts model', () => {
     expect(other.get('terminalCopy')?.keys).toEqual(['Ctrl+Shift+C']);
     expect(other.get('terminalPaste')?.keys).toEqual(['Ctrl+Shift+V']);
     expect(other.has('terminalKillLine')).toBe(false);
+    expect(mac.get('composerDictation')?.keys).toEqual(['⇧⌘M']);
+    expect(other.get('composerDictation')?.keys).toEqual(['Ctrl+Shift+M']);
     const all = shortcutGroups(false).flatMap((group) => group.rows);
     for (const row of all) {
       if (row.kind === 'fixed') {

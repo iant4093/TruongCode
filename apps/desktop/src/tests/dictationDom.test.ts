@@ -110,6 +110,33 @@ const start = async () => {
 };
 const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
+it('discloses the dictation key only on applicable drafts and refuses synthetic microphone input', async () => {
+  await mount();
+  await type('my phrase');
+  await select(1, 6);
+  const key = () => input().getAttribute('aria-keyshortcuts') ?? '';
+  expect(key()).toContain('Control+Shift+M');
+  expect(input().title).toContain('Ctrl+Shift+M');
+  const m = { code: 'KeyM', ctrlKey: true, shiftKey: true };
+  await press('M', input(), m);
+  expect(calls('begin_dictation')).toEqual([]);
+  await click('.composer-plus');
+  expect(document.querySelector('.plus-menu')?.textContent).toContain('Ctrl+Shift+M');
+  expect(key()).not.toContain('Control+Shift+M');
+  await press('Escape', document.activeElement!);
+  await start();
+  await ready();
+  expect(document.activeElement?.getAttribute('aria-keyshortcuts')).toBe('Control+Shift+M');
+  await press('M', document.activeElement!, m);
+  expect(calls('end_dictation')).toEqual([]);
+  await press('Escape', document.activeElement!);
+  expect(calls('end_dictation')).toEqual([{ id: 'recording', cancel: true }]);
+  expect(input().value).toBe('my phrase');
+  await type('/secret TEST');
+  expect(key()).not.toContain('Control+Shift+M');
+  expect(input().title).not.toContain('Ctrl+Shift+M');
+});
+
 it('starts only on activation, replaces the exact selection once and never dispatches a spoken command', async () => {
   await mount();
   await type('replace me');

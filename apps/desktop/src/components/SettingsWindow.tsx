@@ -10,6 +10,7 @@ import {
 } from '../lib/settingsWindow';
 import { AppearancePanel, LayoutOptions, TimelinePanel } from './SettingsPages';
 import { CaptionButtons, isWindowsPlatform } from './WindowControls';
+import { SettingsSearch } from './SettingsSearch';
 
 const tabs = [
   { id: 'appearance', label: 'Appearance', icon: Palette },
@@ -196,6 +197,16 @@ export function SettingsWindow() {
         )}
         <div className="settings-view settings-layout">
           <aside className="settings-nav" aria-label="Display settings navigation">
+            {prefs && !error && (
+              <SettingsSearch
+                displayLayout={prefs.interfaceLayout}
+                activeTab={tab === 'layout' ? 'preferences' : tab}
+                onSelectTab={next => {
+                  if (next === 'preferences') setTab('layout');
+                  else if (next === 'appearance' || next === 'timeline') setTab(next);
+                }}
+              />
+            )}
             <div role="tablist" className="settings-tabs" aria-label="Display sections" aria-orientation="vertical">
               {tabs.map(({ id, icon: Icon, label }, index) => (
                 <button type="button" role="tab" key={id} id={'display-tab-' + id}

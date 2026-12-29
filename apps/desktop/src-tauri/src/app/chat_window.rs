@@ -1,10 +1,11 @@
 //! Verify native window ownership against the live display at open and
 //! check the durable identity independently on each subsequent read.
 use super::{
-    session_control::Route, AgentMode, AgentRunner, AppRuntime, ExplicitPrompt, Inner, Runtime,
-    SessionRecord, DEFAULT_AGENT_ID,
+    create_primary_chat, new_chat_profile, session_control::Route, AgentMode, AgentRunner,
+    AppRuntime, ExplicitPrompt, Inner, NewSession, QueueTarget, Runtime, SessionRecord,
+    DEFAULT_AGENT_ID,
 };
-use crate::chat_window::{Owner, Snapshot, UNAVAILABLE};
+use crate::chat_window::{Opening, Owner, Snapshot, UNAVAILABLE};
 use opencode_storage::repository::ChatWindowMessage;
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
@@ -158,7 +159,70 @@ impl WindowPermit {
     }
 }
 
+/// A new window must neither select a previous chat nor silently migrate
+/// its launch to a different display while the native window is created.
+pub(crate) struct FreshWindow {
+    pub(crate) session: SessionRecord,
+    source: QueueTarget,
+    mode: AgentMode,
+    runtime: Arc<Runtime>,
+}
+
+fn can_start_window(
+    state: &Inner,
+    runtime: &Runtime,
+    source: &QueueTarget,
+    mode: AgentMode,
+) -> bool {
+    if state.retired
+        || state.transitioning
+        || state.display_switching
+        || state.pending_new_session
+        || mode != state.mode
+        || state.check_local_root(runtime).is_err()
+        || !source.matches(runtime, state.session.as_ref())
+    {
+        return false;
+    }
+    state.session.as_ref().is_none_or(|row| {
+        runtime.workspace_key == row.workspace_path
+            && row.mode == mode
+            && runtime
+                .repository
+                .unarchived_session_owners(&[row.id], false)
+                .is_ok_and(|owners| {
+                    matches!(owners.as_slice(), [(_, path, at)]
+                if path == &row.workspace_path && *at == row.created_at)
+                })
+    })
+}
+
 impl AppRuntime {
+    pub(crate) async fn fresh_window(
+        &self,
+        source: QueueTarget,
+        mode: AgentMode,
+    ) -> Result<FreshWindow, String> {
+        let state = self.inner.lock().await;
+        let runtime = state.runtime.as_ref().ok_or(UNAVAILABLE)?;
+        if !can_start_window(&state, runtime, &source, mode) {
+            return Err(UNAVAILABLE.into());
+        }
+        let (initial, agent) = new_chat_profile(runtime, mode).map_err(|_| UNAVAILABLE)?;
+        let new = NewSession::new(runtime.workspace_key.clone(), runtime.model.id.clone())
+            .with_mode(initial);
+        let session =
+            create_primary_chat(runtime, &new, &agent, None, false).map_err(|_| UNAVAILABLE)?;
+        // The opener receives the row as an IPC reply. A root creation
+        // broadcast could be mistaken for a first send in a different draft.
+        Ok(FreshWindow {
+            session,
+            source,
+            mode,
+            runtime: runtime.clone(),
+        })
+    }
+
     pub(crate) fn window_repository(
         &self,
     ) -> Option<opencode_storage::repository::SqliteRepository> {
@@ -168,14 +232,14 @@ impl AppRuntime {
     pub(crate) async fn check_window_origin(
         &self,
         owner: &Owner,
-        displayed: bool,
+        opening: &Opening<'_>,
     ) -> Result<(), String> {
         let state = self.inner.lock().await;
         let runtime = state.runtime.as_ref().ok_or(UNAVAILABLE)?;
         if state.retired
             || state.transitioning
             || state.display_switching
-            || (displayed
+            || (matches!(opening, Opening::Displayed)
                 && (runtime.workspace_key != owner.workspace
                     || state.session.as_ref().is_none_or(|s| {
                         s.id != owner.id
@@ -185,6 +249,14 @@ impl AppRuntime {
                     })))
         {
             return Err(UNAVAILABLE.into());
+        }
+        if let Opening::Fresh(new) = opening {
+            if new.session.id != owner.id
+                || !Arc::ptr_eq(runtime, &new.runtime)
+                || !can_start_window(&state, runtime, &new.source, new.mode)
+            {
+                return Err(UNAVAILABLE.into());
+            }
         }
         let owners = runtime
             .repository

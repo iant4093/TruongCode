@@ -229,6 +229,28 @@ describe('Desktop background jobs', () => {
     }
   });
 
+  it('never offers to stop the active turn from a manual job copy approval', async () => {
+    Object.assign(active, { busy: true, running_session_id: chat.id, running_session_ids: [chat.id] });
+    await reviewLines();
+    const result = delayed<typeof output>();
+    read.mockReturnValueOnce(result.promise);
+    await click(copyButton());
+    await emit({ type: 'permission_requested', request: { ...consent, id: MESSAGE_ID } });
+    const allow = get('[data-decision=allow]');
+    expect(allow).not.toBeNull();
+    expect(get('.permission-stop')).toBeNull();
+    await act(async () => {
+      allow.focus();
+      allow.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', ctrlKey: true, bubbles: true }));
+    });
+    expect(host.invoke.mock.calls.some(([cmd]) =>
+      ['stop_session_turn', 'cancel_turn', 'reply_permission'].includes(cmd))).toBe(false);
+    expect(stop).not.toHaveBeenCalled();
+    await click(get('[data-decision=deny]'));
+    await act(async () => { result.resolve(output); });
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
   it('copies only after matching permission, even if the read completes before consent closes', async () => {
     await reviewLines();
     const result = delayed<typeof output>();

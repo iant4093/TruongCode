@@ -215,6 +215,23 @@ describe('text range math (Cut / Copy / Paste insertion)', () => {
 });
 
 describe('editMenuSections', () => {
+  it('orders draft history before clipboard actions, with the available platform bindings', () => {
+    const base = { canEdit: true, canPaste: true, hasSelection: false };
+    for (const isMac of [true, false]) {
+      const history = { undo: true, redo: false, undoShortcut: true, redoShortcut: true };
+      const sections = editMenuSections({ ...base, isMac, history });
+      expect(ids(sections)).toEqual(['undo', 'redo', 'cut', 'copy', 'paste', 'select-all']);
+      expect(item(sections, 'undo')).toMatchObject({ enabled: true, shortcut: isMac ? '⌘Z' : 'Ctrl+Z' });
+      expect(item(sections, 'redo')).toMatchObject({ enabled: false, shortcut: isMac ? '⇧⌘Z' : 'Ctrl+Y' });
+      const custom = editMenuSections({ ...base, isMac, canEdit: false,
+        history: { ...history, redo: true, undoShortcut: false, redoShortcut: false } });
+      for (const id of ['undo', 'redo']) {
+        expect(item(custom, id)?.shortcut).toBeUndefined();
+        expect(item(custom, id)?.enabled).toBe(false);
+      }
+    }
+  });
+
   it('offers a composer-only literal paste and leaves the shortcut off under a custom binding', () => {
     const options = { hasSelection: true, canEdit: true, canPaste: true };
     for (const isMac of [true, false]) {
