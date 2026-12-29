@@ -86,8 +86,21 @@ function formatTables(tables: HTMLTableElement[]) {
 function edges({ table, extent, rtl }: Scrollport, left = table.scrollLeft) {
   if (!extent) return;
   const x = (rtl ? extent : 0) + left;
-  const hint = x <= 1 ? 'right' : x >= extent - 1 ? 'left' : 'both';
+  // With fractional zoom, two rounded dimensions can put the native
+  // end stop over a pixel short. Keep the two ends distinct on tiny spans.
+  const tolerance = Math.min(2, extent / 2);
+  const hint = x <= tolerance ? 'right' : x >= extent - tolerance ? 'left' : 'both';
   if (table.dataset.tableFade !== hint) table.dataset.tableFade = hint;
+}
+
+// WebKit can switch direction without a resize or scroll event. Keep the
+// masks and keyboard range in sync without measuring during a scroll.
+function refreshDirection(port: Scrollport) {
+  const rtl = getComputedStyle(port.table).direction === 'rtl';
+  if (port.rtl !== rtl) {
+    port.rtl = rtl;
+    edges(port);
+  }
 }
 
 function measure(table: HTMLTableElement): Scrollport {
@@ -133,6 +146,15 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
   const controller = new AbortController();
   const { signal } = controller;
   let lastFrame = 0;
+  const pending = new Set<HTMLTableElement>();
+  let expansion: number | undefined;
+  function widen() {
+    expansion = undefined;
+    if (signal.aborted) return;
+    pending.forEach(table => { table.dataset.tableWide = ''; });
+    pending.clear();
+  }
+
   function affected(entries: readonly ResizeObserverEntry[]) {
     if (!ports.size || !entries.length) return tables;
     // A shell resize may leave most tables at their intrinsic width. Wait
@@ -161,8 +183,20 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
     }
     for (const { port, left } of measured) {
       const { table, width } = port;
-      if (replies?.has(table) && ports.get(table)?.width !== width) {
-        table.style.setProperty('--table-width', width + 'px');
+      if (replies?.has(table)) {
+        if (ports.get(table)?.width !== width) table.style.setProperty('--table-width', width + 'px');
+        // A few long unbreakable metrics can need the same space as many
+        // columns. Promote once per render using the existing overflow read.
+        // Dropping the allowance when the table fits would cause a loop.
+        pending.delete(table);
+        if (port.extent && width + port.extent > 1120 + 1 && !table.hasAttribute('data-table-wide')) {
+          // A header-only notification cannot resize its own observer target.
+          if (frame || !observer) table.dataset.tableWide = '';
+          else {
+            pending.add(table);
+            expansion ??= requestAnimationFrame(widen);
+          }
+        }
       }
       ports.set(table, port);
       apply(port, left);
@@ -182,6 +216,10 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
     const port = event.target instanceof HTMLTableElement && ports.get(event.target);
     if (port) edges(port);
   }, { capture: true, passive: true, signal });
+  root.addEventListener('focusin', (event) => {
+    const port = event.target instanceof HTMLTableElement && ports.get(event.target);
+    if (port && port.extent) refreshDirection(port);
+  }, { signal });
   root.addEventListener('focusout', (event) => {
     const table = event.target;
     if (table instanceof HTMLTableElement && table.getAttribute('tabindex') === '-1') {
@@ -195,7 +233,8 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
         event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
         table.ownerDocument.getSelection()?.isCollapsed === false) return;
     const port = ports.get(table);
-    if (!port?.extent) return;
+    if (!port?.extent || !['Home', 'End', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+    refreshDirection(port);
     const { width, extent, rtl } = port;
     const step = Math.ceil(width * 0.75);
     let next: number;
@@ -213,9 +252,12 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
   return () => {
     controller.abort();
     observer?.disconnect();
+    if (expansion !== undefined) cancelAnimationFrame(expansion);
+    pending.clear();
     replies?.forEach(table => {
       table.style.removeProperty('--table-width');
       table.style.removeProperty('--table-frame');
+      delete table.dataset.tableWide;
     });
     clearFormat?.();
   };

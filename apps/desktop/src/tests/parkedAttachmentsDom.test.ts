@@ -13,7 +13,10 @@ import {
   textPart, userMessage,
 } from './fixtures';
 import { defaultPreferences, savePreferences } from '../lib/preferences';
-import { FOLLOWUPS_STORAGE_KEY, queueStorageKey, saveQueueStore } from '../lib/followups';
+import {
+  enqueuePrompt, FOLLOWUPS_STORAGE_KEY, loadQueueStore, queueForSession, queueStorageKey, saveQueueStore,
+} from '../lib/followups';
+import { observeTrayVisibility, windowVisible } from '../lib/visibility';
 import { MAX_UNSENT_MESSAGES } from '../lib/sendRecovery';
 
 const bridge = vi.hoisted(() => ({
@@ -264,12 +267,18 @@ async function transcript() {
   }
   return { messages, settle, proof };
 }
-async function quote(role: 'user' | 'assistant') {
+async function quote(role: 'user' | 'assistant' | 'selection') {
   const target = host.querySelector(role === 'user' ? '.turn-bubble-text' : '.turn-feed .md-body')!;
   await act(async () => {
+    if (role === 'selection') {
+      const range = document.createRange();
+      range.selectNodeContents(target.querySelector('p')!);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+    }
     target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
     const action = getContextMenuRequest()?.sections.flatMap(section => section.items)
-      .find(item => item.id === 'quote-message');
+      .find(item => item.id === (role === 'selection' ? 'quote-selection' : 'quote-message'));
     expect(action).toBeDefined();
     hideContextMenu();
     await action!.onSelect();
@@ -604,7 +613,7 @@ const fileChild = 'bbbb2222-2222-4222-8222-222222222222';
 const fileAction = (text: string) => [...host.querySelectorAll<HTMLButtonElement>('.composer-hold button, .unsent-picker button')]
   .find(item => item.textContent === text);
 
-async function busyFiles(response: () => unknown = () => ({ session_id: first.id, turn_id: fileChild })) {
+async function busyFiles(response: () => unknown = () => ({ session_id: first.id, turn_id: fileChild }), withFile = true) {
   const previous = bridge.invoke;
   const requests: QueuedFileRequest[] = [];
   bridge.invoke = async (name, args) => {
@@ -615,7 +624,7 @@ async function busyFiles(response: () => unknown = () => ({ session_id: first.id
   displayed = { ...displayed, steer_turn_id: fileParent,
     models: [model({ input_media: { images: ['image/png'], pdf: 'native' } })] };
   await remount(true);
-  await attach('brief.pdf', pdf, 'application/pdf');
+  if (withFile) await attach('brief.pdf', pdf, 'application/pdf');
   return requests;
 }
 
@@ -813,12 +822,12 @@ it('keeps the scheduled row selected over both an earlier choice and a newer man
   expect(requests).toEqual([]);
 });
 
-async function busyQuote() {
+async function busyQuote(withFile = true, selectedAnswer?: string) {
   displayed = { ...displayed, messages: [
-    userMessage(MESSAGE_ID, prompt), assistantMessage(MESSAGE_ID_2, [textPart(response)]),
+    userMessage(MESSAGE_ID, prompt), assistantMessage(MESSAGE_ID_2, [textPart(selectedAnswer ?? response)]),
     userMessage('cccc3333-3333-4333-8333-333333333333', 'Currently running'),
   ] };
-  const requests = await busyFiles();
+  const requests = await busyFiles(undefined, withFile);
   const proof = vi.spyOn(recordings, 'attachmentDigest');
   const direct: { prompt: string; attachments: unknown[] }[] = [];
   const previous = bridge.invoke;
@@ -828,9 +837,11 @@ async function busyQuote() {
     return { session_id: first.id, turn_id: fileChild };
   };
   const settle = async () => act(async () => { await Promise.all(proof.mock.results.map(r => r.value)); });
-  await type('Inspect ');
-  await click(button('Mention @brief.pdf'));
-  await quote('user');
+  if (withFile) {
+    await type('Inspect ');
+    await click(button('Mention @brief.pdf'));
+  }
+  await quote(selectedAnswer ? 'selection' : 'user');
   await settle();
   expect(fileAction('Queue after turn')).toBeUndefined();
   expect(hold().textContent).toBe('Hold for review');
@@ -847,6 +858,236 @@ async function editQuoteComment(value: string) {
   });
   await click(host.querySelector('.quote-comment-editor .button-primary')!);
 }
+
+it.each(['hold', 'switch', 'change before restoring', 'change before sending'])(
+  'keeps only displayed words in a formatted selection through %s', async step => {
+    const markdown = 'Check **the** [answer](secret.md) now';
+    const visible = 'Check the answer now';
+    const { requests, direct, settle } = await busyQuote(false, markdown);
+    expect(quoted()[0].textContent).toBe(visible);
+    await editQuoteComment(comment);
+    const change = () => completeFiles({ messages: [
+      displayed.messages[0], assistantMessage(MESSAGE_ID_2, [textPart(markdown.replace('secret.md', 'other.md'))]),
+      ...displayed.messages.slice(2),
+    ] });
+    if (step === 'switch') {
+      await completeFiles();
+      await pick(other.id);
+      await pick(first.id);
+      await settle();
+      expect(quoted()).toEqual([]);
+      await click(quotesOnly());
+    } else {
+      await click(hold());
+      await settle();
+      if (step === 'change before restoring') await change();
+      else await completeFiles();
+      await click(returnHeld());
+      await settle();
+    }
+    expect(requests).toEqual([]);
+    expect(direct).toEqual([]);
+    expect(JSON.stringify(localStorage)).not.toMatch(/secret\.md|other\.md|Check the answer now/);
+    if (step === 'change before restoring') {
+      expect(returnHeld()).toBeTruthy();
+      expect(quoted()).toEqual([]);
+      return;
+    }
+    expect(quoted()[0].textContent).toBe(visible);
+    expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+    if (step === 'change before sending' || step === 'switch') await change();
+    await type('Review it');
+    await click(host.querySelector('.composer-send')!);
+    await settle();
+    if (step === 'hold') {
+      expect(direct).toHaveLength(1);
+      expect(direct[0].prompt).toBe('Quoted context:\n> [Assistant] ' + visible + '\n\n' + comment + '\n\nReview it');
+    } else {
+      expect(direct).toEqual([]);
+      expect(editor().value).toBe('Review it');
+      expect(quoted()[0].textContent).toBe(visible);
+    }
+    expect(read).toEqual([]);
+    expect(requests).toEqual([]);
+  });
+
+async function bareQuoteKeys() {
+  for (const altKey of [false, true]) {
+    await act(async () => {
+      editor().focus();
+      editor().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', altKey, bubbles: true, cancelable: true }));
+    });
+    expect(editor().value).toBe('');
+    expect(quoted()).toHaveLength(1);
+    expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY) ?? '').not.toContain(prompt);
+  }
+}
+
+it('holds and restores a bare transcript quote without permitting Enter, queue or steering to send it', async () => {
+  const { requests, direct, proof, settle } = await busyQuote(false);
+  expect(editor().title).toContain('Add text or hold for review');
+  await bareQuoteKeys();
+  await editQuoteComment(comment);
+  await click(hold());
+  await settle();
+  expect(quoted()).toEqual([]);
+  expect(returnHeld().disabled).toBe(true);
+  expect(host.querySelector('.unsent-card')!.textContent).not.toContain(comment);
+  await completeFiles();
+  expect(host.querySelector('.unsent-card')!.textContent).toContain('Restore and add text');
+  await click(returnHeld());
+  await settle();
+  expect(returnHeld()).toBeNull();
+  await bareQuoteKeys();
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+  expect(direct).toEqual([]);
+  expect(requests).toEqual([]);
+  await type('Explain');
+  const count = proof.mock.calls.length;
+  await click(host.querySelector('.composer-send')!);
+  await settle();
+  expect(proof.mock.calls.length).toBe(count + 1);
+  expect(direct).toHaveLength(1);
+  expect(direct[0].attachments).toBeUndefined();
+  for (const piece of [prompt, comment, 'Explain']) expect(direct[0].prompt.split(piece)).toHaveLength(2);
+  expect(read).toEqual([]);
+});
+
+it('keeps both ordered transcript quotes through navigation, undo, a held edit and an explicit append', async () => {
+  const { requests, direct, settle } = await busyQuote(false);
+  await quote('assistant');
+  await editQuoteComment(comment);
+  await settle();
+  await click(hold());
+  await settle();
+  await pick(other.id);
+  expect(returnHeld()).toBeNull();
+  await pick(first.id);
+  await click(discardHeld());
+  expect(returnHeld()).toBeNull();
+  await click(undoHeld());
+  const collapsed = host.querySelector('.unsent-card')!.textContent!;
+  for (const piece of [prompt, response, comment]) {
+    expect(collapsed).not.toContain(piece);
+    expect(JSON.stringify(localStorage)).not.toContain(piece);
+  }
+  await toggleDisclosure();
+  await click(editHeld());
+  await settle();
+  expect(heldText().value).toBe('');
+  await changeHeld('Follow up');
+  await click(saveHeld());
+  await settle();
+  expect(heldText()).toBeNull();
+  const current = 'Newer 🍐 draft';
+  await type(current);
+  expect(appendHeld()).toBeUndefined();
+  await completeFiles();
+  await click(appendHeld()!);
+  await settle();
+  expect(editor().value).toBe(current + '\n\nFollow up');
+  expect(quoted()).toHaveLength(2);
+  expect(quoted()[0].textContent).toContain(prompt);
+  expect(quoted()[1].textContent).toContain(response);
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+  expect(tray()).toEqual([]);
+  expect(read).toEqual([]);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});
+
+it.each(['hold', 'restore', 'append', 'send'])('retains a file-free quote on an interrupted %s', async step => {
+  const { requests, direct, proof, settle } = await busyQuote(false);
+  await type('Question');
+  await editQuoteComment(comment);
+  if (step !== 'hold') {
+    await click(hold());
+    await settle();
+    await completeFiles();
+    if (step === 'append') await type('Newer draft');
+    if (step === 'send') {
+      await click(returnHeld());
+      await settle();
+    }
+  }
+  const answer = await proof.mock.results[0].value;
+  let release!: () => void;
+  proof.mockReturnValueOnce(new Promise(resolve => { release = () => resolve(answer); }));
+  await withTray(async trip => {
+    await click(step === 'hold' ? hold() : step === 'append' ? appendHeld()!
+      : step === 'restore' ? returnHeld() : host.querySelector('.composer-send')!);
+    await act(async () => { trip(); release(); });
+    await settle();
+  });
+  const held = step === 'restore' || step === 'append';
+  expect(!!returnHeld()).toBe(held);
+  expect(quoted()).toHaveLength(held ? 0 : 1);
+  expect(editor().value).toBe(step === 'append' ? 'Newer draft' : held ? '' : 'Question');
+  expect(tray()).toEqual([]);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});
+
+it.each(['append', 'send'])('refuses changed transcript history before %s of a file-free hold', async step => {
+  const { requests, direct, settle } = await busyQuote(false);
+  await click(hold());
+  await settle();
+  await completeFiles();
+  if (step === 'send') {
+    await click(returnHeld());
+    await settle();
+  }
+  await type('Keep this');
+  await completeFiles({ messages: [userMessage(MESSAGE_ID, prompt + '!'), ...displayed.messages.slice(1)] });
+  await click(step === 'send' ? host.querySelector('.composer-send')! : appendHeld()!);
+  await settle();
+  expect(editor().value).toBe('Keep this');
+  expect(!!returnHeld()).toBe(step === 'append');
+  expect(quoted()).toHaveLength(step === 'append' ? 0 : 1);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});
+
+it('keeps a file-free quote on a saved draft conflict and retires its hold when the chat is replaced', async () => {
+  const { requests, direct, settle } = await busyQuote(false);
+  await editQuoteComment(comment);
+  saveDrafts({ [draftStorageKey(first.id)]: 'External' });
+  await click(hold());
+  await settle();
+  expect(returnHeld()).toBeNull();
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+  expect(localStorage.getItem(DRAFTS_STORAGE_KEY)).toContain('External');
+  saveDrafts({});
+  await click(hold());
+  await settle();
+  const stale = returnHeld();
+  expect(stale.disabled).toBe(true);
+  await finishHeld(true);
+  await click(stale);
+  await settle();
+  expect(returnHeld()).toBeNull();
+  expect(quoted()).toEqual([]);
+  expect(editor().value).toBe('');
+  expect(JSON.stringify(localStorage)).not.toContain(comment);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});
+
+it('counts each file-free hold against the existing recovery limit and leaves the next draft in place', async () => {
+  const { requests, direct, settle } = await busyQuote(false);
+  for (let i = 0; i <= MAX_UNSENT_MESSAGES; i++) {
+    if (i) await quote('user');
+    await type('Question ' + i);
+    await click(hold());
+    await settle();
+  }
+  expect(host.querySelector<HTMLSelectElement>('.unsent-picker select')!.options).toHaveLength(MAX_UNSENT_MESSAGES);
+  expect(editor().value).toBe('Question ' + MAX_UNSENT_MESSAGES);
+  expect(quoted()[0].textContent).toContain(prompt);
+  expect(read).toEqual([]);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});
 
 it('holds completed quotes, comments and ordered files together until a separately verified explicit send', async () => {
   const { requests, direct, settle, proof } = await busyQuote();
@@ -1036,9 +1277,7 @@ it('prevents queueing restored quotes after the files are removed, even across a
   expect(direct).toEqual([]);
 });
 
-it('reveals a new mixed hold once inside the compact tray without taking editor focus', async () => {
-  const { requests, direct } = await busyQuote();
-  await click(button('Remove brief.pdf'));
+function compactTray() {
   const list = host.querySelector<HTMLElement>('.composer-staged')!;
   Object.defineProperties(list, {
     clientHeight: { value: 40 }, scrollHeight: { value: 220 }, currentCSSZoom: { value: 1.2 },
@@ -1049,6 +1288,31 @@ it('reveals a new mixed hold once inside the compact tray without taking editor 
     if (this.matches('.composer-hold button')) return new DOMRect(0, 200 - list.scrollTop * 1.2, 120, 24);
     return bounds.call(this);
   });
+  return list;
+}
+
+it('reveals a file-free Hold again after adding a quote or saving a comment but preserves manual scrolling', async () => {
+  const { settle, direct, requests } = await busyQuote(false);
+  const list = compactTray();
+  await act(async () => { editor().focus(); });
+  await quote('assistant');
+  await settle();
+  expect(list.scrollTop).toBeCloseTo(80);
+  list.scrollTop = 0;
+  await editQuoteComment(comment);
+  expect(document.activeElement).toBe(editor());
+  expect(list.scrollTop).toBeCloseTo(80);
+  list.scrollTop = 24;
+  await type('New prompt');
+  expect(list.scrollTop).toBe(24);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});
+
+it('reveals a new mixed hold once inside the compact tray without taking editor focus', async () => {
+  const { requests, direct } = await busyQuote();
+  await click(button('Remove brief.pdf'));
+  const list = compactTray();
   await act(async () => { editor().focus(); });
   editor().setSelectionRange(1, 4, 'backward');
   await attach();
@@ -1767,3 +2031,217 @@ it('requires a separate Restore and Keep after undoing a discarded excerpt witho
   expect(direct).toEqual([]);
   expect(reads).toEqual(['src/preview.ts']);
 });
+
+// The Windows tray lifecycle can be the only signal. Keep the document
+// visible and focused and send no blur, even during the pending refresh.
+async function withTray(check: (hideAndShow: () => void) => Promise<void>) {
+  let visible = true;
+  const signals = new Map<boolean, () => void>();
+  const stop = observeTrayVisibility(async (hidden, notify) => {
+    signals.set(hidden, notify);
+    return () => signals.delete(hidden);
+  }, async () => visible);
+  try {
+    await act(async () => {});
+    await check(() => {
+      visible = false;
+      signals.get(true)!();
+      expect(document.hidden).toBe(false);
+      expect(document.hasFocus()).toBe(true);
+      expect(windowVisible()).toBe(false);
+      visible = true;
+      signals.get(false)!();
+    });
+    expect(windowVisible()).toBe(true);
+  } finally {
+    act(stop);
+  }
+}
+
+it.each(['admission', 'waiting', 'turn finish', 'refresh'])(
+  'keeps files for review across a native hide during %s without needing blur or a hidden document', async phase => {
+    const requests = await busyFiles();
+    await type('Read ');
+    await click(button('Mention @brief.pdf'));
+    await withTray(async trip => {
+      const queue = fileAction('Queue after turn')!;
+      if (phase === 'admission') {
+        await act(async () => {
+          queue.focus();
+          queue.click();
+          trip();
+        });
+      } else {
+        await click(queue);
+        expect(fileAction('Hold instead')).toBeTruthy();
+      }
+      await type('Newer draft');
+      if (phase === 'waiting') {
+        expect(host.querySelector('.unsent-card')?.textContent).toContain('leaving this window keeps these files for review');
+        await act(async () => trip());
+      } else if (phase === 'turn finish') {
+        displayed = { ...displayed, busy: false, running_session_id: null, running_session_ids: [], steer_turn_id: null };
+        await act(async () => {
+          bridge.event!({ payload: { type: 'turn_finished', session_id: first.id, reason: 'completed', steps: 1 } });
+          trip();
+        });
+      } else if (phase === 'refresh') {
+        const previous = bridge.invoke;
+        let release!: () => void;
+        bridge.invoke = async (name, args) => {
+          if (name === 'bootstrap') {
+            bridge.invoke = previous;
+            await new Promise<void>(resolve => { release = resolve; });
+          }
+          return previous(name, args);
+        };
+        await completeFiles();
+        expect(release).toBeTypeOf('function');
+        await act(async () => { trip(); release(); });
+      }
+      expect(fileAction('Hold instead')).toBeUndefined();
+      expect(returnHeld()).toBeTruthy();
+      await completeFiles();
+      await completeFiles();
+      expect(requests).toEqual([]);
+      expect(editor().value).toBe('Newer draft');
+      expect(tray()).toEqual([]);
+      await type('');
+      await click(returnHeld());
+      expect(editor().value).toBe('Read @brief.pdf ');
+      expect(tray()).toHaveLength(1);
+      expect(read).toEqual(['brief.pdf']);
+      expect(requests).toEqual([]);
+    });
+  });
+
+it('requires a fresh gesture after the tray hides and shows while an attachment button is pressed', async () => {
+  const requests = await busyFiles();
+  await withTray(async trip => {
+    for (const label of ['Hold for review', 'Queue after turn']) {
+      const old = fileAction(label)!;
+      await act(async () => {
+        old.dispatchEvent(new PointerEvent('pointerdown', { button: 0, isPrimary: true, bubbles: true }));
+        trip();
+      });
+      expect(old.isConnected).toBe(false);
+      await act(async () => {
+        old.click();
+        fileAction(label)!.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }));
+      });
+      expect(returnHeld()).toBeNull();
+      expect(tray()).toHaveLength(1);
+      expect(fileAction('Hold instead')).toBeUndefined();
+    }
+    await click(fileAction('Queue after turn')!);
+    await completeFiles();
+    expect(requests).toHaveLength(1);
+  });
+});
+
+it('leaves a delayed quote hold in the original composer if the tray interrupts its review', async () => {
+  const { requests, direct, proof, settle } = await busyQuote();
+  const answer = await proof.mock.results[0].value;
+  let release!: () => void;
+  proof.mockReturnValueOnce(new Promise(resolve => { release = () => resolve(answer); }));
+  await withTray(async trip => {
+    await click(hold());
+    await act(async () => { trip(); release(); });
+    await settle();
+    expect(returnHeld()).toBeNull();
+    expect(editor().value).toBe('Inspect @brief.pdf ');
+    expect(quoted()).toHaveLength(1);
+    expect(tray()).toHaveLength(1);
+    expect(direct).toEqual([]);
+    expect(requests).toEqual([]);
+  });
+});
+
+it('keeps the receipt of an already submitted follow-up through a tray hide without sending twice', async () => {
+  let release!: () => void;
+  const result = new Promise(resolve => { release = () => resolve({ session_id: first.id, turn_id: fileChild }); });
+  const requests = await busyFiles(() => result);
+  await withTray(async trip => {
+    await click(fileAction('Queue after turn')!);
+    await completeFiles();
+    await act(async () => trip());
+    expect(requests).toHaveLength(1);
+    expect(host.textContent).toContain('Sending queued files');
+    await act(async () => release());
+    expect(host.querySelector('.unsent-card')).toBeNull();
+    expect(requests).toHaveLength(1);
+  });
+});
+
+it.each([false, true])('keeps a background text queue independent of foreground files (tray hide %s)', async hide => {
+  const target = { kind: 'chat' as const, workspace: displayed.workspace_path, sessionId: other.id, createdAt: other.created_at };
+  const text = 'For the other chat';
+  expect(saveQueueStore(enqueuePrompt(loadQueueStore(), other.id, text, { target }).store)).toBe(true);
+  const background: unknown[] = [];
+  let concurrent = true;
+  const previous = bridge.invoke;
+  bridge.invoke = async (name, args) => {
+    if (name === 'send_prompt_to_session') {
+      background.push(args);
+      return { session_id: other.id, turn_id: fileChild };
+    }
+    if (name === 'bootstrap' && concurrent) return { ...displayed, running_session_ids: [first.id, other.id] };
+    return previous(name, args);
+  };
+  const requests = await busyFiles();
+  await withTray(async trip => {
+    await click(fileAction('Queue after turn')!);
+    expect(fileAction('Hold instead')).toBeTruthy();
+    concurrent = false;
+    await act(async () => {
+      if (hide) trip();
+      bridge.event!({ payload: { type: 'turn_finished', session_id: other.id, reason: 'completed', steps: 2 } });
+    });
+    expect(background).toEqual([expect.objectContaining({ sessionId: other.id, prompt: text, queueTarget: target })]);
+    expect(queueForSession(loadQueueStore(), other.id)).toEqual([]);
+    expect(requests).toEqual([]);
+    await completeFiles();
+    expect(requests).toHaveLength(hide ? 0 : 1);
+    expect(!!returnHeld()).toBe(hide);
+    expect(background).toHaveLength(1);
+  });
+});
+
+it.each(['restore', 'append', 'send'])(
+  'retires a quote check during %s on native hide, accepting only a fresh decision after showing', async step => {
+    const { requests, direct, proof, settle } = await busyQuote();
+    await click(hold());
+    await settle();
+    await completeFiles();
+    const draft = step === 'append' ? 'Existing draft' : '';
+    if (step === 'send') {
+      await click(returnHeld());
+      await settle();
+    } else if (draft) await type(draft);
+    const decide = () => click(step === 'send' ? host.querySelector('.composer-send')!
+      : step === 'append' ? appendHeld()! : returnHeld());
+    const answer = await proof.mock.results[0].value;
+    let release!: () => void;
+    proof.mockReturnValueOnce(new Promise(resolve => { release = () => resolve(answer); }));
+    await withTray(async trip => {
+      await decide();
+      expect(release).toBeTypeOf('function');
+      await act(async () => { trip(); await Promise.resolve(); release(); });
+      await settle();
+      expect(direct).toEqual([]);
+      expect(editor().value).toBe(step === 'send' ? 'Inspect @brief.pdf ' : draft);
+      expect(quoted()).toHaveLength(step === 'send' ? 1 : 0);
+      expect(tray()).toHaveLength(step === 'send' ? 1 : 0);
+      expect(!!returnHeld()).toBe(step !== 'send');
+      await decide();
+      await settle();
+      if (step === 'send') expect(direct).toHaveLength(1);
+      else {
+        expect(direct).toEqual([]);
+        expect(editor().value).toBe((draft ? draft + '\n\n' : '') + 'Inspect @brief.pdf ');
+        expect(tray()).toHaveLength(1);
+        expect(quoted()).toHaveLength(1);
+      }
+      expect(requests).toEqual([]);
+    });
+  });

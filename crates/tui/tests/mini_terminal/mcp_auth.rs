@@ -1305,3 +1305,101 @@ fn bare_login_browses_global_integrations_and_promotes_only_managed_go_keys() {
         assert!(!store.path().exists());
     }
 }
+
+#[test]
+fn named_login_guards_global_server_consent_and_keeps_catalog_ids_first() {
+    for case in [
+        "short",
+        "long",
+        "changed",
+        "folded-provider",
+        "exact-provider",
+        "changed-case",
+        "partial",
+        "disabled",
+        "private",
+        "only-project",
+        "api",
+        "redirected",
+        "homonym",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = registrations(&base);
+        config.push_str(&format!("\n[mcp.servers.private_header]\ntransport='streamable_http'\nurl='{base}/unavailable'\nheaders={{Authorization='Bearer private_header'}}\n"));
+        if case == "homonym" {
+            config.push_str(&format!(
+                "\n[mcp.servers.ZULU]\ntransport='streamable_http'\nurl='{base}/other'\n"
+            ));
+        }
+        let (paths, store) = setup(&root, &config);
+        let name = match case {
+            "disabled" => "public",
+            "private" => "private_header",
+            "only-project" => "project-only",
+            "changed-case" | "folded-provider" => "ZULU",
+            "partial" => "zul",
+            _ => "zulu",
+        };
+        let mut args = if case == "long" {
+            vec!["auth", "login", name]
+        } else {
+            vec!["login", name]
+        };
+        if case == "api" {
+            args.push("--method=api");
+        }
+        let mut command = export_command(&root, &paths.workspace_root, &args);
+        let provider = matches!(case, "exact-provider" | "folded-provider");
+        if provider {
+            let catalog = root.join("models.toml");
+            fs::write(&catalog,format!("[[providers]]\nid='zulu'\nkind='openai_compat'\nbase_url='{base}/v1'\napi_key_env='ZULU_KEY'\n")).unwrap();
+            command.env("OPENCODE_RS_MODELS", catalog);
+        }
+        let mut term = Pty::attach(command, case == "redirected");
+        if provider {
+            term.wait("API key for provider `zulu`");
+            term.send(b"synthetic-profile-value\r");
+            wait_for_export_exit(&mut term, 0);
+            let auth = paths.auth_store().load().unwrap();
+            assert!(auth.providers["zulu"].api_key == "synthetic-profile-value");
+        } else if matches!(case, "short" | "long" | "changed") {
+            term.wait("Open a browser to sign in to MCP server zulu? [y/N]");
+            term.wait("Choice: No");
+            if case == "changed" {
+                fs::write(&paths.global_config, config.replace("/mcp\"", "/changed\"")).unwrap();
+                term.send(b"y\r");
+                wait_for_export_exit(&mut term, 1);
+                assert!(String::from_utf8_lossy(&term.bytes).contains("registration changed"));
+            } else {
+                term.send(b"\r");
+                wait_for_export_exit(&mut term, 0);
+                assert!(String::from_utf8_lossy(&term.bytes).contains("Cancelled."));
+            }
+        } else if case == "redirected" {
+            assert!(finish_export(&mut term, 1).is_empty());
+        } else {
+            wait_for_export_exit(&mut term, 1);
+        }
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(!text.contains("Connect an integration") && !text.contains("Starting OAuth"));
+        if !matches!(case, "short" | "long" | "changed") {
+            assert!(!text.contains("Open a browser"), "{case}");
+        }
+        if !provider {
+            assert!(!paths.auth_file.exists() && !text.contains("API key for provider"));
+        }
+        assert!(
+            !text.contains("private_header") && !text.contains("synthetic-profile-value"),
+            "{case}"
+        );
+        assert!(!store.path().exists());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}

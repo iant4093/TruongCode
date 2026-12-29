@@ -24,6 +24,7 @@
 
 pub(super) mod attention;
 pub(super) mod cursor;
+pub(crate) mod emoji;
 pub(crate) mod graphics;
 pub(super) mod inline;
 pub(super) mod input;
@@ -369,6 +370,17 @@ pub fn install_panic_hook() {
         restore_terminal();
         previous(info);
     }));
+}
+
+/// Reuse the alternate screen across startup steps. Enter only once so
+/// terminal restoration always belongs to exactly one guard.
+pub(crate) fn ensure_terminal(
+    terminal: &mut Option<(TerminalGuard, TuiTerminal)>,
+) -> io::Result<&mut (TerminalGuard, TuiTerminal)> {
+    match terminal {
+        Some(pair) => Ok(pair),
+        None => Ok(terminal.insert(enter_terminal()?)),
+    }
 }
 
 /// Enter raw mode + alternate screen + mouse capture, hide the cursor, and

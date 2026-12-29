@@ -8,7 +8,7 @@ use opencode_core::{AgentMode, ReasoningEffort};
 use ratatui::layout::Size;
 use std::path::PathBuf;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub(in crate::tui) struct ModelEffort {
     owner: Identity,
     agent: Option<String>,
@@ -18,6 +18,8 @@ pub(in crate::tui) struct ModelEffort {
     original: String,
     base: String,
     revision: Uuid,
+    query: String,
+    shortcuts: crate::tui::keymap::Keymap,
     pub(in crate::tui) model: ModelSpec,
     pub(in crate::tui) choices: Vec<Option<ReasoningEffort>>,
     pub(in crate::tui) selected: usize,
@@ -37,6 +39,8 @@ impl ModelEffort {
             && state.model_id == self.base
             && state.model_menu.stored_model == self.original
             && state.model_menu.revision == self.revision
+            && state.model_menu.query == self.query
+            && state.keymap == self.shortcuts
             && !state.followups.running(self.owner.id)
             && state
                 .tabs
@@ -56,6 +60,8 @@ impl ModelEffort {
 
 impl ModelMenu {
     pub(in crate::tui) fn interrupt_effort(&mut self) {
+        self.named = None;
+        self.pointer.interrupt();
         self.screen = None;
         self.visible = false;
     }
@@ -66,15 +72,6 @@ impl ModelMenu {
         }
     }
 
-    pub(in crate::tui) fn awaiting_effort(&self) -> bool {
-        self.effort.is_some() && self.screen.is_none()
-    }
-
-    pub(in crate::tui) fn paint_effort(&mut self, size: Size, visible: bool) {
-        self.visible = visible;
-        self.screen = visible.then_some(size);
-    }
-
     pub(in crate::tui) fn take_effort(&mut self, ticket: Uuid) -> Option<Box<ModelEffort>> {
         let (id, choice) = self.reviewed.take()?;
         (id == ticket).then_some(choice)
@@ -82,31 +79,43 @@ impl ModelMenu {
 }
 
 impl AppState {
-    pub(super) fn open_model_efforts(&mut self) {
-        self.suppress_repeat = true;
-        if !self.model_menu.visible || self.model_menu.screen.is_none() {
-            return;
-        }
-        let Some(model) = self.selected_model() else {
-            return;
+    pub(in crate::tui) fn awaiting_model_effort(&self) -> bool {
+        self.model_menu.pointer.waiting()
+            || (self.model_menu.effort.is_some() || self.model_menu.requested_effort().is_some())
+                && self.model_menu.screen.is_none()
+    }
+
+    // Only an interactive paint of the whole route and level can offer
+    // one-step application. Merely filtering, or rendering a snapshot,
+    // leaves Enter inert.
+    pub(in crate::tui) fn paint_model_effort(&mut self, size: Size, visible: bool, named: bool) {
+        self.model_menu.visible = visible;
+        self.model_menu.screen = visible.then_some(size);
+        self.model_menu.named = if visible && named && self.model_menu.effort.is_none() {
+            self.effort_offer().map(Box::new)
+        } else {
+            None
         };
+    }
+
+    fn effort_offer(&self) -> Option<ModelEffort> {
+        self.model_pick().filter(|choice| choice.choices.len() > 1)
+    }
+
+    pub(in crate::tui) fn model_pick(&self) -> Option<ModelEffort> {
+        let model = self.selected_model()?;
         let efforts = model.reasoning_efforts();
-        if efforts.is_empty() {
-            self.model_menu.notice = Some("This model has no adjustable reasoning effort.");
-            return;
-        }
-        let Some(tab) = self
+        let tab = self
             .tabs
             .open
             .iter()
-            .find(|t| Some(t.id) == self.session_id && t.parent.is_none())
-        else {
-            return;
-        };
+            .find(|t| Some(t.id) == self.session_id && t.parent.is_none())?;
         let choices = std::iter::once(None)
             .chain(efforts.into_iter().map(Some))
             .collect::<Vec<_>>();
-        let selected = if model.id == self.displayed_model() {
+        let selected = if let Some(level) = self.model_menu.requested_effort() {
+            choices.iter().position(|&c| c == Some(level))?
+        } else if model.id == self.displayed_model() {
             choices
                 .iter()
                 .position(|&c| c == self.model_menu.current_effort)
@@ -123,14 +132,70 @@ impl AppState {
             original: self.model_menu.stored_model.clone(),
             base: self.model_id.clone(),
             revision: self.model_menu.revision,
+            query: self.model_menu.query.clone(),
+            shortcuts: self.keymap.clone(),
             model: model.clone(),
             choices,
             selected,
         };
-        if offer.current(self) {
+        offer.owner_current(self).then_some(offer)
+    }
+
+    pub(super) fn open_model_efforts(&mut self) {
+        self.suppress_repeat = true;
+        if !self.model_menu.visible || self.model_menu.screen.is_none() {
+            return;
+        }
+        if let Some(offer) = self.effort_offer() {
+            self.model_menu.pointer = Default::default();
             self.model_menu.interrupt_effort();
             self.model_menu.effort = Some(Box::new(offer));
+        } else if self
+            .selected_model()
+            .is_some_and(|model| model.reasoning_efforts().is_empty())
+        {
+            self.model_menu.notice = Some("This model has no adjustable reasoning effort.");
         }
+    }
+
+    pub(in crate::tui) fn commit_model_choice(&mut self) -> Vec<Effect> {
+        if !self.pointer_model_ready() {
+            return Vec::new();
+        }
+        if self.model_menu.effort.is_some() {
+            if !self.model_menu.visible || self.model_menu.screen.is_none() {
+                return Vec::new();
+            }
+            let Some(menu) = self.model_menu.effort.take() else {
+                return Vec::new();
+            };
+            if !menu.current(self) {
+                self.close_overlay();
+                return Vec::new();
+            }
+            return self.review_model_effort(menu);
+        }
+        let Some(level) = self.model_menu.requested_effort() else {
+            return self.accept_overlay_selection();
+        };
+        let Some(menu) = self.model_menu.named.take() else {
+            return Vec::new();
+        };
+        if !menu.current(self) || menu.choices.get(menu.selected).copied().flatten() != Some(level)
+        {
+            self.model_menu.interrupt_effort();
+            return Vec::new();
+        }
+        self.review_model_effort(menu)
+    }
+
+    fn review_model_effort(&mut self, menu: Box<ModelEffort>) -> Vec<Effect> {
+        let ticket = Uuid::new_v4();
+        self.model_menu.pointer = Default::default();
+        self.model_menu.interrupt_effort();
+        self.model_menu.reviewed = Some((ticket, menu));
+        self.overlay = Overlay::None;
+        vec![Effect::ApplyModelEffort(ticket)]
     }
 
     pub(super) fn effort_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -142,6 +207,10 @@ impl AppState {
             self.model_menu.invalidate();
             return Vec::new();
         }
+        if key.code == KeyCode::Enter {
+            return self.commit_model_choice();
+        }
+        self.model_menu.pointer = Default::default();
         let Some(mut menu) = self.model_menu.effort.take() else {
             return Vec::new();
         };
@@ -151,13 +220,6 @@ impl AppState {
         }
         let end = menu.choices.len() - 1;
         match key.code {
-            KeyCode::Enter if self.model_menu.visible && self.model_menu.screen.is_some() => {
-                let ticket = Uuid::new_v4();
-                self.model_menu.interrupt_effort();
-                self.model_menu.reviewed = Some((ticket, menu));
-                self.overlay = Overlay::None;
-                return vec![Effect::ApplyModelEffort(ticket)];
-            }
             KeyCode::Home | KeyCode::PageUp => menu.selected = 0,
             KeyCode::End | KeyCode::PageDown => menu.selected = end,
             KeyCode::Up => menu.selected = menu.selected.checked_sub(1).unwrap_or(end),

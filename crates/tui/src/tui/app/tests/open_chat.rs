@@ -51,6 +51,323 @@ fn saved(host: &Host, path: &std::path::Path, title: &str, model: &str) -> Sessi
 }
 
 #[tokio::test]
+async fn picker_rename_keeps_another_clients_title_after_refresh_and_enter() {
+    use crate::tui::sessions::SessionAction;
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.composer.set_text("unsubmitted work");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        let target = saved(
+            &host,
+            &host.runtime.workspace_root,
+            "Original",
+            "test-model",
+        );
+        let other = SqliteRepository::open(crate::runtime::database_path(&fixture.paths)).unwrap();
+        host.open_sessions();
+        host_type(&mut host, &target.id.to_string()).await;
+        assert_eq!(host.state.selected_session_record(), Some(&target));
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        host_type(&mut host, " draft").await;
+        let external = other
+            .update_session_title(target.id, "Edited by another client")
+            .unwrap();
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert_eq!(host.state.selected_session_record(), Some(&external));
+        other
+            .update_session_title(host.session_id, "Updated active title")
+            .unwrap();
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert_eq!(host.state.session_title, "Updated active title");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(
+            other.get_session(target.id).unwrap(),
+            Some(external.clone())
+        );
+        assert!(matches!(
+            &host.state.overlay,
+            Overlay::Sessions {
+                action: SessionAction::Rename { editor, error: Some(_), .. }, ..
+            } if editor.text() == "Original draft"
+        ));
+        assert!(frame(&mut host, 120, 30).contains("Original draft"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(other.get_session(target.id).unwrap(), Some(external));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        host_type(&mut host, " reviewed").await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(
+            other.get_session(target.id).unwrap().unwrap().title,
+            "Edited by another client reviewed"
+        );
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "unsubmitted work");
+        assert_eq!(host.state.composer.cursor(), cursor);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn picker_rename_checks_each_writer_atomically_and_keeps_unrelated_changes() {
+    use std::sync::Barrier;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let host = test_host(&fixture).await;
+    let path = crate::runtime::database_path(&fixture.paths);
+    let first = SqliteRepository::open(&path).unwrap();
+    let second = SqliteRepository::open(&path).unwrap();
+    let owner = first.get_session(host.session_id).unwrap().unwrap();
+    let target = saved_session(&host, "Original", None);
+    let foreign = second
+        .create_session(&NewSession::new("/different", "test-model").with_title("Elsewhere"))
+        .unwrap();
+    assert!(first
+        .rename_picker_session(&owner, &foreign, None, false, "Wrong project")
+        .unwrap()
+        .is_none());
+    second
+        .update_session_title(owner.id, "A separate edit")
+        .unwrap();
+    let message = Message::text(
+        target.id,
+        Role::Assistant,
+        "Keep this answer",
+        target.updated_at + 1,
+    );
+    second.append_message(&message).unwrap();
+    let barrier = Barrier::new(2);
+    let write = |db: &SqliteRepository, title: &str| {
+        barrier.wait();
+        db.rename_picker_session(&owner, &target, None, false, title)
+            .unwrap()
+    };
+    let (one, two) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| write(&first, "One"));
+        let two = scope.spawn(|| write(&second, "Two"));
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    assert_ne!(one.is_some(), two.is_some());
+    let winner = one.or(two).unwrap();
+    assert!(winner.updated_at > target.updated_at);
+    assert_eq!(first.get_session(target.id).unwrap(), Some(winner));
+    assert_eq!(first.load_messages(target.id).unwrap(), [message]);
+    assert_eq!(
+        second.get_session(owner.id).unwrap().unwrap().title,
+        "A separate edit"
+    );
+    assert_eq!(second.get_session(foreign.id).unwrap(), Some(foreign));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn picker_rename_keeps_valid_active_child_and_archived_rows_editable() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let owner = host.session_id;
+    let repo = host.runtime.repository.clone();
+    let parent = saved_session(&host, "Folder", None);
+    let worker = saved_session(&host, "Worker", Some(parent.id));
+    let active = repo.update_session_title(owner, "Active").unwrap();
+    repo.set_session_archived(parent.id, true).unwrap();
+    let archived = parent.id;
+    for row in [active, worker, parent] {
+        host.open_sessions();
+        host_type(&mut host, &row.id.to_string()).await;
+        assert_eq!(host.state.selected_session_record(), Some(&row));
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        host_type(&mut host, " reviewed").await;
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        let saved = repo.get_session(row.id).unwrap().unwrap();
+        assert_eq!(saved.title, format!("{} reviewed", row.title));
+        assert_eq!(saved.parent_id, row.parent_id);
+        assert_eq!(saved.model_id, row.model_id);
+        assert_eq!(host.session_id, owner);
+        if row.id == owner {
+            assert_eq!(host.state.session_title, saved.title);
+        } else {
+            assert!(repo
+                .rename_reviewed_session(&saved, "Other")
+                .unwrap()
+                .is_none());
+        }
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert_eq!(repo.session_archives().unwrap().get(&archived), Some(&true));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn picker_rename_refuses_stale_origins_even_when_enter_arrives_before_refresh() {
+    use crate::tui::sessions::SessionAction;
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "title",
+        "model",
+        "mode",
+        "move",
+        "archive",
+        "replace",
+        "replace owner",
+        "refreshed replacement owner",
+        "other tab",
+        "checkout",
+        "parent",
+        "parent archive",
+        "parent moved",
+        "parent replaced",
+        "parent archive restored",
+        "selection",
+        "blocked",
+        "refresh",
+        "same editor reopened",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let owner = host.session_id;
+        let path = crate::runtime::database_path(&fixture.paths);
+        let other = SqliteRepository::open(&path).unwrap();
+        let parent = saved_session(&host, "Top", None);
+        let child = case.starts_with("parent");
+        let target = saved_session(&host, "Chosen", child.then_some(parent.id));
+        host.open_sessions();
+        host_type(&mut host, &target.id.to_string()).await;
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        host_type(&mut host, " draft").await;
+        let stale = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        match case {
+            "title" => {
+                other.update_session_title(target.id, "External").unwrap();
+            }
+            "mode" => {
+                other
+                    .update_session_mode(target.id, AgentMode::Plan)
+                    .unwrap();
+            }
+            "model" => {
+                other.update_session_model(target.id, "elsewhere").unwrap();
+            }
+            "move" => {
+                other.move_session_to_workspace(target.id, "moved").unwrap();
+            }
+            "archive" => other.set_session_archived(target.id, true).unwrap(),
+            "replace" => {
+                assert!(other.delete_session(target.id).unwrap());
+                sql.execute(
+                    "INSERT INTO sessions(id,title,workspace_path,mode,model_id,created_at,updated_at) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    rusqlite::params![
+                        target.id.to_string(),
+                        target.title,
+                        target.workspace_path,
+                        target.mode.as_str(),
+                        target.model_id,
+                        target.created_at + 1,
+                        target.updated_at + 1,
+                    ],
+                )
+                .unwrap();
+            }
+            "replace owner" | "parent replaced" => {
+                let id = if case == "replace owner" {
+                    owner
+                } else {
+                    parent.id
+                };
+                sql.execute(
+                    "UPDATE sessions SET created_at=created_at+1 WHERE id=?1",
+                    [id.to_string()],
+                )
+                .unwrap();
+            }
+            "refreshed replacement owner" => {
+                let current = host.state.session_title.clone();
+                sql.execute(
+                    "UPDATE sessions SET created_at=created_at+1, title='Unrelated' WHERE id=?1",
+                    [owner.to_string()],
+                )
+                .unwrap();
+                host_key_plain(&mut host, KeyCode::F(5)).await;
+                assert_eq!(host.state.session_title, current);
+                assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+            }
+            "other tab" => host.state.session_id = Some(Uuid::new_v4()),
+            "checkout" => host.state.workspace_root.push("changed"),
+            "parent" => {
+                sql.execute(
+                    "UPDATE sessions SET parent_id=NULL WHERE id=?1",
+                    [target.id.to_string()],
+                )
+                .unwrap();
+            }
+            "parent archive" => other.set_session_archived(parent.id, true).unwrap(),
+            "parent archive restored" => {
+                other.set_session_archived(parent.id, true).unwrap();
+                host_key_plain(&mut host, KeyCode::F(5)).await;
+                other.set_session_archived(parent.id, false).unwrap();
+                host_key_plain(&mut host, KeyCode::F(5)).await;
+                assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+            }
+            "parent moved" => {
+                sql.execute(
+                    "UPDATE sessions SET workspace_path='/foreign' WHERE id=?1",
+                    [parent.id.to_string()],
+                )
+                .unwrap();
+            }
+            "refresh" => host_key_plain(&mut host, KeyCode::F(5)).await,
+            "blocked" => host.state.cancelling = true,
+            "selection" => {
+                let Overlay::Sessions {
+                    sessions,
+                    matches,
+                    selected,
+                    ..
+                } = &mut host.state.overlay
+                else {
+                    panic!("missing picker")
+                };
+                *matches = vec![sessions.iter().position(|row| row.id == parent.id).unwrap()];
+                *selected = 0;
+            }
+            "same editor reopened" => {
+                host_key_plain(&mut host, KeyCode::Esc).await;
+                host_key_plain(&mut host, KeyCode::F(2)).await;
+                host_type(&mut host, " draft").await;
+            }
+            _ => unreachable!(),
+        }
+        let rows = other.list_sessions().unwrap();
+        let archived = other.session_archives().unwrap();
+        host.execute_effect(stale.clone()).await;
+        host.execute_effect(stale).await;
+        assert_eq!(other.list_sessions().unwrap(), rows, "{case}");
+        assert_eq!(other.session_archives().unwrap(), archived, "{case}");
+        assert!(
+            matches!(
+                &host.state.overlay,
+                Overlay::Sessions {
+                    action: SessionAction::Rename { editor, .. }, ..
+                } if editor.text() == "Chosen draft"
+            ),
+            "{case}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn session_pointer_modal_wheels_never_reach_the_transcript() {
     use MouseEventKind::{ScrollDown, ScrollUp};
     let provider = MockAnthropic::start().await;

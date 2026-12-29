@@ -13,7 +13,7 @@ import { normalizeSessionId } from './sessionMentions';
 import { readSessionState, SESSION_STATE_STORAGE_KEY, type SessionUiState } from './sessionState';
 import { validAccessWorkspace } from './workspaceAccess';
 import type { MessageQuote } from './messageQuotes';
-import { canHoldQuotes, hasAddedExcerpt, parkQuotes, type ParkedQuotes } from './parkedQuotes';
+import { canHoldQuotes, originalHeldQuotes, parkQuotes, type ParkedQuotes } from './parkedQuotes';
 import type { UnsentMessage } from './sendRecovery';
 import type { WorkbenchState } from './workbench';
 
@@ -101,7 +101,7 @@ export function heldAfterExternalEdit(rows: readonly UnsentMessage[], event: Sto
 
 export function canHoldFiles(s: Display) {
   const id = s.board.activeSessionId;
-  return !!id && (s.pendingAttachments.length > 0 || !!s.quotes?.some(hasAddedExcerpt)) && !s.attachmentRead &&
+  return !!id && (s.pendingAttachments.length > 0 || !!s.quotes?.length) && !s.attachmentRead &&
     (!s.quotes?.length || canHoldQuotes(s.quotes)) &&
     !s.pendingSessionId && !s.shellMode && !s.setupReconfigure && !s.sendingTurnId &&
     !s.retainedSubmission && s.historyCursor === null && s.draft.length <= MAX_DRAFT_LENGTH &&
@@ -124,7 +124,7 @@ export function heldFiles(s: Display) {
 
 export function originalHeldTray(row: UnsentMessage) {
   return row.heldForReview && heldTrays.has(row.pendingAttachments) &&
-    (row.pendingAttachments.length > 0 || row.quotes.some(hasAddedExcerpt));
+    (row.quotes.length ? originalHeldQuotes(row.quotes) : row.pendingAttachments.length > 0);
 }
 
 /** Always take the ordered files and bytes from the original tray. Only

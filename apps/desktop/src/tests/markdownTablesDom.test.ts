@@ -159,6 +159,140 @@ it('reports reply widths once per resize and keeps nested tables, selections and
   expect(read).toHaveBeenCalledTimes(2);
 });
 
+it('shares only the extra reply width between its gutters and limits expansion to direct tables', async () => {
+  const { readFileSync } = await import('node:fs' as string) as { readFileSync(path: string, encoding: 'utf8'): string };
+  const { resolve } = await import('node:path' as string) as { resolve(...parts: string[]): string };
+  const css = readFileSync(resolve(expect.getState().testPath!, '../../styles/workbench.css'), 'utf8');
+  const start = css.indexOf('@supports (width: 1cqi)', css.indexOf('.md-body table {'));
+  const style = document.createElement('style');
+  style.textContent = css.slice(start, css.indexOf('.md-body table:focus-visible', start));
+  document.head.append(style);
+  try {
+    // jsdom parses container units but has no layout. Check the actual rule
+    // and selector scopes against the same DOM used by the resize observer.
+    const group = style.sheet!.cssRules[0] as CSSSupportsRule;
+    const rules = Array.from(group.cssRules) as CSSStyleRule[];
+    const centered = rules.find(rule => rule.style.getPropertyValue('--table-space'))!;
+    const rescue = rules.find(rule => rule.style.getPropertyValue('--table-limit'))!;
+    const grid = (cols: number) => '<table><thead><tr>' + '<th>Metric</th>'.repeat(cols) + '</tr></thead></table>';
+    host.className = 'workbench-shell';
+    host.innerHTML = '<div class="turn-feed"><div class="md-body">' + grid(3) + grid(11) +
+      '<div class="md-segment">' + grid(12) + '</div>' + grid(20) + '<blockquote>' + grid(20) +
+      '</blockquote></div></div><div class="file-preview-markdown"><div class="md-body">' + grid(20) + '</div></div>';
+    const matches = (rule: CSSStyleRule) =>
+      [...host.querySelectorAll('table')].map(table => table.matches(rule.selectorText));
+    for (const direction of ['ltr', 'rtl']) {
+      host.dir = direction;
+      expect(matches(centered)).toEqual([true, true, true, true, false, false]);
+      expect(matches(rescue)).toEqual([false, false, true, true, false, false]);
+    }
+    expect(centered.style.getPropertyValue('min-width')).toBe('100%');
+    expect(centered.style.getPropertyValue('margin-inline')).toContain('(100% - var(--table-width, 100%)) / 2');
+    expect(centered.style.getPropertyValue('--table-space')).toContain('var(--table-limit, 1120px)');
+    expect(rescue.style.getPropertyValue('--table-limit')).toBe('1440px');
+  } finally {
+    style.remove();
+  }
+});
+
+it('allows genuinely wide cells extra space once, without widening nested tables or chasing reflow', () => {
+  host.className = 'workbench-shell';
+  const markup = '<table><thead><tr><th>Rate</th></tr></thead><tbody><tr><td>123.45 ms</td></tr></tbody></table>';
+  host.innerHTML = '<div class="turn-feed"><div class="md-body">' + markup +
+    '<div class="md-segment">' + markup + '</div><blockquote>' + markup + '</blockquote></div></div>';
+  const body = host.querySelector<HTMLElement>('.md-body')!;
+  const tables = [...body.querySelectorAll('table')];
+  const [plain, segment, nested] = tables;
+  const a = dimensions(plain, 1120, 1363);
+  const b = dimensions(segment, 1120, 1121);
+  const c = dimensions(nested, 500, 1400);
+  const widened = () => tables.map(t => t.hasAttribute('data-table-wide'));
+  const entry = (target: Element) => ({ target, contentRect: new DOMRect(0, 0, 1950, 800) });
+  const pending: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => pending.push(cb));
+  const cancel = vi.fn();
+  vi.stubGlobal('cancelAnimationFrame', cancel);
+  const done = observeMarkdownTables(body)!;
+  try {
+    resize([entry(host)]);
+    expect(widened()).toEqual([true, false, false]);
+    expect(plain.tabIndex).toBe(0);
+    a.size.width = 1363;
+    resize([entry(plain), entry(plain.tHead!)]);
+    expect(widened()).toEqual([true, false, false]);
+    expect(plain.hasAttribute('tabindex')).toBe(false);
+    expect(plain.style.getPropertyValue('--table-width')).toBe('1363px');
+    expect(pending).toHaveLength(0);
+    // A font can change the intrinsic width several times in one frame.
+    b.size.content = 1200;
+    resize([entry(segment.tHead!)]);
+    resize([entry(segment)]);
+    expect(pending).toHaveLength(1);
+    expect(widened()).toEqual([true, false, false]);
+    b.size.content = 1120;
+    resize([entry(segment.tHead!)]);
+    pending[0](1);
+    expect(widened()).toEqual([true, false, false]);
+    b.size.content = 1250;
+    resize([entry(segment.tHead!)]);
+    pending[1](2);
+    expect(widened()).toEqual([true, true, false]);
+    expect([a, b, c].map(item => item.read.mock.calls.length)).toEqual([2, 5, 1]);
+  } finally {
+    done();
+  }
+  expect(widened()).toEqual([false, false, false]);
+  const dispose = observeMarkdownTables(body)!;
+  resize([entry(segment)]);
+  expect(pending).toHaveLength(3);
+  dispose();
+  expect(cancel).toHaveBeenCalledWith(3);
+  pending[2](3);
+  expect(widened()).toEqual([false, false, false]);
+});
+
+it.each(['ltr', 'rtl'])('recognizes the fractional %s scroll stop and both ends of small spans', dir => {
+  const table = render();
+  table.style.direction = dir;
+  const { size, read } = dimensions(table, 400, 947);
+  const sign = dir === 'rtl' ? -1 : 1;
+  const scroll = (amount: number) => {
+    table.scrollLeft = sign * amount;
+    table.dispatchEvent(new Event('scroll'));
+    return table.dataset.tableFade;
+  };
+  resize();
+  expect(scroll(540)).toBe('both');
+  expect(scroll(545.8333)).toBe(dir === 'rtl' ? 'right' : 'left');
+  size.content = 402;
+  resize();
+  expect(scroll(0)).toBe(dir === 'rtl' ? 'left' : 'right');
+  expect(scroll(2)).toBe(dir === 'rtl' ? 'right' : 'left');
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('refreshes direction on focus and while panning without a resize or more dimension reads', () => {
+  const table = render();
+  table.style.direction = 'ltr';
+  const { read } = dimensions(table);
+  resize();
+  expect(table.dataset.tableFade).toBe('right');
+  table.style.direction = 'rtl';
+  table.focus();
+  expect(table.dataset.tableFade).toBe('left');
+  expect(key(table, 'End')).toBe(true);
+  expect(table.scrollLeft).toBe(-880);
+  table.dispatchEvent(new Event('scroll'));
+  expect(table.dataset.tableFade).toBe('right');
+  table.style.direction = 'ltr';
+  expect(key(table, 'Home')).toBe(true);
+  expect(key(table, 'End')).toBe(true);
+  expect(table.scrollLeft).toBe(880);
+  table.dispatchEvent(new Event('scroll'));
+  expect(table.dataset.tableFade).toBe('left');
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
 it('only remeasures changed tables when a header, frame or sibling resizes', () => {
   host.className = 'workbench-shell';
   const markup = '<table><thead><tr><th>Owner</th></tr></thead><tbody><tr><td>Me</td></tr></tbody></table>';

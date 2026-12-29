@@ -1947,16 +1947,24 @@
 @supports (width: 1cqi) {
   .workbench-shell .turn-feed > .md-body > table,
   .workbench-shell .turn-feed > .md-body > .md-segment > table {
-    /* Start flush with prose. Use up to 424px of the trailing margin,
-       then borrow only the missing space from the leading side. The
-       logical margin mirrors in RTL. WebKit includes app zoom in cqi. */
-    --table-space: min(1440px, var(--table-frame, 100cqi / max(1, var(--ui-zoom, 1))) - 72px);
+    /* Keep fitted tables flush with prose. Split extra width equally across
+       the two gutters, using the measured scrollport rather than its content.
+       WebKit includes app zoom in cqi until the frame is measured. */
+    --table-space: min(var(--table-limit, 1120px), var(--table-frame, 100cqi / max(1, var(--ui-zoom, 1))) - 72px);
     --table-gutter: max(0px, (var(--table-space) - 100%) / 2);
     width: max-content;
     min-width: 100%;
     max-width: max(100%, var(--table-space));
-    margin-inline-start: clamp(0px - var(--table-gutter),
-      100% + min(424px, var(--table-gutter)) - var(--table-width, 100%), 0px);
+    margin-inline: clamp(0px - var(--table-gutter), (100% - var(--table-width, 100%)) / 2, 0px);
+  }
+
+  /* At twelve columns the regular measure leaves less than 94px per
+     column. Also let smaller tables with wide cells use the extra room. */
+  .workbench-shell .turn-feed > .md-body > table[data-table-wide],
+  .workbench-shell .turn-feed > .md-body > .md-segment > table[data-table-wide],
+  .workbench-shell .turn-feed > .md-body > table:has(> thead > tr > :nth-child(12)),
+  .workbench-shell .turn-feed > .md-body > .md-segment > table:has(> thead > tr > :nth-child(12)) {
+    --table-limit: 1440px;
   }
 }
 

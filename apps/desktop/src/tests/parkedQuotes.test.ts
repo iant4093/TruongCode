@@ -7,12 +7,12 @@ import {
 } from '../lib/sourceCommentQuotes';
 import { reviewQuoteTarget } from '../lib/reviewCommentReveal';
 import {
-  canHoldQuotes, holdQuotes, inheritQuoteOrigin, isHeldQuote, parkQuotes, rememberQuoteOrigin,
+  canHoldQuotes, holdQuotes, inheritQuoteOrigin, isHeldQuote, originalHeldQuotes, parkQuotes, rememberQuoteOrigin,
   rememberAddedExcerpt, sameQuoteSources, verifyHeldQuotes, verifyParkedQuotes,
 } from '../lib/parkedQuotes';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, reasoningPart, SESSION_ID_2, session,
-  textPart, userMessage,
+  textPart, toolCallPart, toolMessage, toolResultPart, userMessage,
 } from './fixtures';
 
 const user = userMessage(MESSAGE_ID, 'Read the notes again');
@@ -44,6 +44,47 @@ it('binds exact user and answer passages to reconstructed persisted turns, strip
   transient.comment = 'later edit';
   expect(await verifyParkedQuotes(saved, board())).toBe(true);
   expect(saved.cards[1].comment).toBe('Check 🍐');
+});
+
+it('binds a rendered selection to the original Markdown, including the target, message time and saved root', async () => {
+  const text = 'Read **chapter** [例🌲](notes.md) soon';
+  const message = assistantMessage(MESSAGE_ID_2, [textPart(text)]);
+  const source = board([user, message]);
+  const card = { ...reply };
+  const parked = capture([card], source)!;
+  const held = (await holdQuotes([card], source))!;
+  expect(isHeldQuote(card)).toBe(false);
+  expect(isHeldQuote(parked.cards[0])).toBe(true);
+  expect(await verifyHeldQuotes(parked.cards, source)).toBe(true);
+  expect(await verifyHeldQuotes(held, source)).toBe(true);
+  expect(held).toEqual([card]);
+  expect(JSON.stringify([held, parked])).not.toMatch(/notes\.md|\*\*chapter|soon/);
+  for (const replacement of [
+    board([user, assistantMessage(MESSAGE_ID_2, [textPart(text.replace('notes.md', 'other.md'))])]),
+    board([user, assistantMessage(MESSAGE_ID_2, [textPart(text.replaceAll('**', '__'))])]),
+    board([user, { ...message, created_at: message.created_at + 1 }]),
+    board([user, { ...message, id: SESSION_ID_2 }]),
+    { ...source, workspacePath: 'C:/different' }, { ...source, activeSessionId: SESSION_ID_2 },
+    { ...source, activeSession: session({ created_at: source.activeSession.created_at + 1 }) },
+  ]) {
+    expect(await holdQuotes([card], replacement)).toBeUndefined();
+    expect(await verifyHeldQuotes(held, replacement)).toBe(false);
+    expect(await verifyParkedQuotes(parked, replacement)).toBe(false);
+  }
+});
+
+it('never projects user markup, reasoning, tools, or prose belonging to another assistant message', () => {
+  const text = 'Read **chapter** 例🌲 now';
+  const requestCard = { ...request, text: reply.text };
+  expect(capture([requestCard], board([userMessage(MESSAGE_ID, text)]))).toBeUndefined();
+  for (const history of [
+    [user, assistantMessage(MESSAGE_ID_2, [reasoningPart(text), textPart('Other')])],
+    [user, assistantMessage(MESSAGE_ID_2, [textPart('Other'), toolCallPart('test', 'read', {})]),
+      toolMessage(SESSION_ID_2, [toolResultPart('test', 'read', text)])],
+    [user, assistantMessage(SESSION_ID_2, [textPart(text)]),
+      assistantMessage(MESSAGE_ID_2, [textPart('Other')])],
+    [user, assistantMessage(MESSAGE_ID_2, [textPart('~~~\n' + text + '\n~~~')])],
+  ]) expect(capture([{ ...reply }], board(history))).toBeUndefined();
 });
 
 it('rejects a partially matching set even when each visible excerpt still appears', async () => {
@@ -112,6 +153,20 @@ it('supports capped whole-message quotes and refuses changed tails or unavailabl
   expect(await verifyParkedQuotes(saved, board([userMessage(MESSAGE_ID, text + '!')]))).toBe(false);
   vi.stubGlobal('crypto', {});
   expect(await verifyParkedQuotes(saved, source)).toBe(false);
+});
+
+it('recognizes only the verified, complete, ordered quote set for editing or undoing a held row', async () => {
+  const source = board();
+  const cards = [{ ...request }, { ...reply }];
+  const parked = capture(cards, source)!;
+  const saved = (await holdQuotes(cards, source))!;
+  expect(originalHeldQuotes(saved)).toBe(true);
+  expect(Object.isFrozen(saved)).toBe(true);
+  for (const copy of [cards, parked.cards, [...saved], [...saved].reverse(), saved.slice(1), [saved[0], saved[0]], []]) {
+    expect(originalHeldQuotes(copy)).toBe(false);
+  }
+  // The independent checks on restored cards still allow removing a card.
+  expect(await verifyHeldQuotes(saved.slice(1), source)).toBe(true);
 });
 
 it('marks only completed manual holds and retains their proof across comments and parking', async () => {

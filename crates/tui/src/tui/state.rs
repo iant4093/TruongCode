@@ -454,7 +454,7 @@ pub enum Effect {
         source: PinSource,
     },
     /// T117: persist the inline rename from the `/sessions` manager. The host
-    /// calls `SqliteRepository::update_session_title` (title-only; no runtime
+    /// calls `SqliteRepository::rename_picker_session` (title-only; no runtime
     /// rebuild) and reports the result through `AppState::session_renamed` /
     /// `AppState::session_rename_failed`.
     RenameSession {
@@ -2986,6 +2986,7 @@ pub struct AppState {
     pub(super) queue_labels: super::queue::Labels,
     pub(super) queue_help: Option<super::queue::Guidance>,
     pub(super) busy_line: Option<Box<super::queue::BusyLine>>,
+    pub(super) emoji_cells: super::render::EmojiCells,
     pub(super) composer_targets: Option<Box<super::app::paste_pointer::Targets>>,
     pub(super) composer_pointer: Option<Box<super::app::composer_pointer::Receipt>>,
     pub(super) background_hint: Option<ratatui::layout::Rect>,
@@ -3387,6 +3388,7 @@ impl AppState {
             queue_labels: Default::default(),
             queue_help: None,
             busy_line: None,
+            emoji_cells: Default::default(),
             composer_targets: None,
             composer_pointer: None,
             background_hint: None,
@@ -3868,7 +3870,7 @@ impl AppState {
         self.skill_menu = None;
         self.agent_menu = None;
         self.model_menu.invalidate();
-        self.model_menu.query.clear();
+        self.model_menu.reset_query();
         self.model_menu.stored_model = session.model_id.clone();
         self.worker_parent = session.parent_id;
         self.session_title = session.title.clone();
@@ -6044,13 +6046,26 @@ impl AppState {
         let Some(session) = self.selected_session_record().cloned() else {
             return false;
         };
-        let Overlay::Sessions { action, error, .. } = &mut self.overlay else {
+        let Overlay::Sessions {
+            action,
+            error,
+            sessions,
+            archived,
+            ..
+        } = &mut self.overlay
+        else {
             return false;
         };
         *error = None;
         *action = SessionAction::Rename {
             session_id: session.id,
             editor: SessionTitleEditor::prefilled(&session.title),
+            review: Box::new(super::sessions::PickerRename::new(
+                session,
+                self.session_id,
+                sessions,
+                archived,
+            )),
             error: None,
         };
         true
@@ -6095,10 +6110,12 @@ impl AppState {
     /// inline error and return no effect (the editor stays open for editing).
     pub fn confirm_session_rename(&mut self) -> Vec<Effect> {
         let Overlay::Sessions {
+            sessions,
             action:
                 SessionAction::Rename {
                     session_id,
                     editor,
+                    review,
                     error,
                 },
             ..
@@ -6106,9 +6123,15 @@ impl AppState {
         else {
             return Vec::new();
         };
+        review.confirmed = false;
+        if review.changed {
+            *error = Some(review.conflict_message(sessions).to_owned());
+            return Vec::new();
+        }
         match validate_session_title(&editor.text()) {
             Ok(title) => {
                 *error = None;
+                review.confirmed = true;
                 vec![Effect::RenameSession {
                     id: *session_id,
                     title,
@@ -6163,9 +6186,9 @@ impl AppState {
     /// Apply a fresh session list to the open `/sessions` manager (F5 refresh
     /// or after a successful delete). Preserves the filter query, keeps the
     /// highlighted session by id when it still exists (otherwise clamps to the
-    /// row now at the same position), and leaves an inline rename/delete open
-    /// only while its target still exists. Returns `false` when the overlay is
-    /// not open.
+    /// row now at the same position), and cancels deletion if its target
+    /// vanished. A conflicting rename keeps the draft for review until Esc.
+    /// Returns `false` when the overlay is not open.
     pub fn apply_sessions_refresh(&mut self, mut sessions: Vec<SessionRecord>) -> bool {
         self.invalidate_local_scope();
         let Overlay::Sessions {
@@ -6190,8 +6213,12 @@ impl AppState {
             .map(|session| session.id);
         let action_target = action.target();
         *current = sessions;
-        if let Some(active) = current.iter().find(|row| Some(row.id) == self.session_id) {
+        if let Some(active) = current.iter().find(|row| {
+            Some(row.id) == self.session_id
+                && self.tabs.find(row.id).is_some_and(|tab| tab.owns(row))
+        }) {
             self.session_title = active.title.clone();
+            self.tabs.rename(active);
         }
         if *filter_rejected {
             return true;
@@ -6206,7 +6233,12 @@ impl AppState {
             })
             .unwrap_or_else(|| (*selected).min(indices.len().saturating_sub(1)));
         *error = None;
-        if let Some(target) = action_target {
+        if let SessionAction::Rename { review, error, .. } = action {
+            review.refresh(current, archived);
+            if review.changed {
+                *error = Some(review.conflict_message(current).to_owned());
+            }
+        } else if let Some(target) = action_target {
             if !current.iter().any(|session| session.id == target) {
                 *action = SessionAction::Browse;
                 *error = Some("That session no longer exists — the list was refreshed.".to_owned());
@@ -6254,10 +6286,16 @@ impl AppState {
                 *error = None;
             }
         }
-        self.push_notice(
-            NoticeKind::Success,
-            format!("Renamed session to “{}”", updated.title),
-        );
+        // An edit in another chat belongs in the picker. Keep its title
+        // out of the active chat's transcript and terminal scrollback.
+        if self.session_id == Some(updated.id) {
+            self.push_notice(
+                NoticeKind::Success,
+                format!("Renamed session to “{}”", updated.title),
+            );
+        } else {
+            self.push_notice(NoticeKind::Success, "Renamed the selected chat.");
+        }
     }
 
     /// Report a failed host rename (storage error / vanished session). The
@@ -7698,7 +7736,10 @@ impl AppState {
                 self.select_workspace_file(&query, selected, token_start, &file.path, false)
             }
             Overlay::Model { selected } => {
-                if self.model_menu.effort.is_some() {
+                if !self.pointer_model_ready()
+                    || self.model_menu.effort.is_some()
+                    || self.model_menu.requested_effort().is_some()
+                {
                     return Vec::new();
                 }
                 let Some(model) = self

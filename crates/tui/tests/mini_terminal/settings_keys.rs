@@ -1,6 +1,87 @@
 use super::*;
 
 #[test]
+fn picker_rename_keeps_competing_changes_and_waits_for_a_new_review() {
+    for mode in ["mini", "tui"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        cmd.args(["-s", &id.to_string()]);
+        let project = canonicalize_workspace(&root.join("project")).unwrap();
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), project.clone());
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let target = db
+            .create_session(
+                &NewSession::new(normalize_path(&project), "fixture").with_title("PICK_FIRST"),
+            )
+            .unwrap();
+        let messages = db.load_messages(id).unwrap();
+        let active = db.get_session(id).unwrap().unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"PRIVATE_DRAFT\x12");
+        screen.wait(&mut term, &["sessions · newest first", "PICK_FIRST"]);
+        term.send(b"PICK_");
+        screen.wait(&mut term, &["1 of 2 match"]);
+        term.send(b"\x1bOQ");
+        screen.wait(&mut term, &["sessions · rename", "PICK_FIRST"]);
+        term.send(b" suffix");
+        screen.wait(&mut term, &["PICK_FIRST suffix"]);
+        let updated = db.update_session_title(target.id, "PICK_CHANGED").unwrap();
+        term.send(b"\x1b[15~");
+        screen.wait(
+            &mut term,
+            &["Chat changed. Draft kept.", "PICK_FIRST suffix"],
+        );
+        term.send(b"\r2");
+        screen.wait(&mut term, &["sessions · rename", "PICK_FIRST suffix2"]);
+        assert_eq!(db.get_session(target.id).unwrap(), Some(updated));
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["1 of 2 match", "PICK_CHANGED"],
+            &["sessions · rename", "PICK_FIRST"],
+        );
+        term.send(b"\x1bOQ");
+        screen.wait(&mut term, &["sessions · rename", "PICK_CHANGED"]);
+        term.send(b" reviewed");
+        screen.wait(&mut term, &["PICK_CHANGED reviewed"]);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["1 of 2 match", "PICK_CHANGED reviewed"],
+            &["sessions · rename"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &[
+                "PRIVATE_DRAFT",
+                "RECENT_REPLY",
+                "Renamed the selected chat.",
+            ],
+            &["PICK_CHANGED", "PICK_FIRST"],
+        );
+        term.shutdown();
+        assert_eq!(
+            db.get_session(target.id).unwrap().unwrap().title,
+            "PICK_CHANGED reviewed"
+        );
+        assert_eq!(db.get_session(id).unwrap(), Some(active));
+        assert_eq!(db.load_messages(id).unwrap(), messages);
+        let public = Pty::primary(&term.bytes);
+        assert!(
+            !public.contains("PICK_FIRST")
+                && !public.contains("PICK_CHANGED")
+                && !public.contains("PRIVATE_DRAFT")
+        );
+    }
+}
+
+#[test]
 fn model_favorite_profile_honors_active_model_and_effort_in_both_layouts() {
     for mode in ["mini", "tui"] {
         for disabled in [false, true] {

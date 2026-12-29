@@ -147,3 +147,62 @@ pub(super) fn draw(
         None,
     )
 }
+
+/// Only coordinates from the previous paint. Never keep a copy of a draft.
+#[derive(Debug, Default, Clone)]
+pub(in crate::tui) struct EmojiCells {
+    pub(super) area: Rect,
+    covered: std::collections::BTreeSet<(u16, u16)>,
+    marked: std::collections::BTreeSet<(u16, u16)>,
+}
+
+// A legacy terminal can draw additional cells even for a single cluster.
+// Repaint released spaces once when the glyph disappears. Never paint
+// extra blanks into a visible emoji or change the logical cursor width.
+pub(super) fn clear_released_cells(buffer: &mut ratatui::buffer::Buffer, state: &mut AppState) {
+    use ratatui::buffer::CellDiffOption;
+    let area = state.emoji_cells.area;
+    let mut covered = std::collections::BTreeSet::new();
+    if !state.view.wide_emoji && !state.composer.chars().is_empty() {
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                let Some(cell) = buffer.cell((x, y)) else {
+                    continue;
+                };
+                let extra = state.excess_emoji_cells(cell.symbol());
+                if extra == 0 {
+                    continue;
+                }
+                for next in (x.saturating_add(2)..area.right()).take(extra) {
+                    if buffer.cell((next, y)).is_none_or(|c| c.symbol() != " ") {
+                        break;
+                    }
+                    covered.insert((next, y));
+                }
+            }
+        }
+    }
+    let previous = &mut state.emoji_cells;
+    // An explicit one-cell width on a blank is visually identical, but
+    // toggling the marker forces Ratatui to emit the otherwise equal cell.
+    // Keep its previous value if a glyph immediately reappears there.
+    previous
+        .marked
+        .retain(|pos| previous.covered.contains(pos) || covered.contains(pos));
+    for &pos in previous.covered.difference(&covered) {
+        if !previous.marked.remove(&pos) {
+            previous.marked.insert(pos);
+        }
+    }
+    previous.marked.retain(|&pos| {
+        let Some(c) = buffer.cell_mut(pos) else {
+            return false;
+        };
+        if c.symbol() != " " || c.diff_option != CellDiffOption::None {
+            return false;
+        }
+        c.set_diff_option(CellDiffOption::ForcedWidth(std::num::NonZeroU16::MIN));
+        true
+    });
+    previous.covered = covered;
+}

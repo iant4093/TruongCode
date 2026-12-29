@@ -162,6 +162,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     if terminal && !mono {
         state.terminals.paint(frame, false);
     }
+    composer::clear_released_cells(frame.buffer_mut(), state);
     state.debug.painted(start.elapsed());
     state.finish_sidebar_frame();
     // A covering modal or a different screen also consumes this frame.
@@ -203,6 +204,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
     if let Some(banner) = &mut state.failure {
         banner.painted = None;
     }
+    state.emoji_cells.area = Rect::default();
     state.composer_targets = None;
     if let Overlay::ChatCopy(menu) = &mut state.overlay {
         menu.screen = None;
@@ -603,9 +605,12 @@ fn draw_chat(
     }
     let visible_model =
         matches!(state.overlay, Overlay::Model { .. }) && models::ready(area, state);
-    state
-        .model_menu
-        .paint_effort(frame.area().as_size(), visible_model);
+    let named = visible_model && models::named_label(area, state).is_some();
+    state.paint_model_effort(frame.area().as_size(), visible_model, named);
+    let target = visible_model
+        .then(|| models::pointer_frame(area, frame.area().as_size(), state))
+        .flatten();
+    state.model_menu.pointer.paint(target);
     if matches!(state.overlay, Overlay::Credentials(_)) {
         let owner = state.credential_owner();
         if let Overlay::Credentials(form) = &mut state.overlay {
@@ -974,6 +979,7 @@ fn draw_chat(
     state.tab_pointer.paint_close(frame);
     state.tab_pointer.tooltip = draw_compact_preview(frame, state);
     state.queue_labels = modals.queue_labels;
+    state.emoji_cells.area = modals.composer_area;
     state.composer_targets = modals.composer_targets;
     state.completion_labels = modals.completion_labels;
     state.background_hint = modals.background_hint;
@@ -1114,6 +1120,7 @@ struct ModalLayout {
     animated_tabs: bool,
     tab_picker: Option<Box<tab_picker::Frame>>,
     queue_labels: super::queue::Labels,
+    composer_area: Rect,
     composer_targets: Option<Box<ComposerTargets>>,
     status: StatusTargets,
     background_hint: Option<Rect>,
@@ -1171,6 +1178,7 @@ fn draw_frame(
                 animated_tabs: false,
                 tab_picker: None,
                 queue_labels: Default::default(),
+                composer_area: Rect::default(),
                 composer_targets: None,
                 status: StatusTargets::default(),
                 background_hint: None,
@@ -1361,6 +1369,7 @@ fn draw_frame(
         modals.status.activity.terminal = activity_terminal(frame, area, state, &theme);
     }
     modals.queue_labels = queue_labels;
+    modals.composer_area = composer_area;
     modals.composer_targets = composer_targets;
     modals.background_hint = background_hint;
     modals.goal_hint = goal_hint;
@@ -3743,6 +3752,7 @@ mod welcome;
 // ---------------------------------------------------------------------------
 
 mod composer;
+pub(super) use composer::EmojiCells;
 
 /// Keep every file number visible in a normal terminal. The batch is
 /// capped at eight files and uses no more than four rows.
@@ -4683,7 +4693,11 @@ fn footer_with_hint(
                     add_key_hint(&mut spans, "→", "effort", theme);
                 }
                 add_key_hint(&mut spans, "Ctrl+A", "connect", theme);
-                add_key_hint(&mut spans, "Enter", "switch", theme);
+                if state.model_menu.requested_effort().is_none()
+                    && !state.model_menu.pointer.reviewing()
+                {
+                    add_key_hint(&mut spans, "Enter", "switch", theme);
+                }
             }
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
@@ -6551,6 +6565,7 @@ fn render_modal_overlays(
         animated_tabs: false,
         tab_picker,
         queue_labels: Default::default(),
+        composer_area: Rect::default(),
         composer_targets: None,
         status: StatusTargets::default(),
         background_hint: None,
@@ -6860,7 +6875,9 @@ impl SessionPickerView<'_> {
     fn prefix_lines(&self, confirm: &mut Option<usize>) -> (Vec<Line<'static>>, (usize, usize)) {
         let theme = self.theme;
         let mut lines: Vec<Line<'static>> = Vec::new();
-        if self.sessions.is_empty() {
+        // An F5 refresh can remove the last row while its rename editor
+        // still owns the input. Keep the draft and conflict visible.
+        if self.sessions.is_empty() && self.action.is_browse() {
             if let Some(message) = self.error {
                 return (self.error_block(message), (0, 1));
             }

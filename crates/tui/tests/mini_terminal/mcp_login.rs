@@ -796,3 +796,54 @@ fn private_retry_forgets_rejected_answers_after_clear_replacement_or_cancellatio
         assert!(!store.path().exists() && !paths.auth_file.exists());
     }
 }
+
+#[test]
+fn named_login_uses_local_form_review_for_both_spellings_and_refuses_ambiguous_names() {
+    for case in ["short", "long", "ambiguous", "changed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut config = group();
+        if case == "ambiguous" {
+            config.push_str("\n[mcp.servers.team]\ntransport='streamable_http'\nurl='http://127.0.0.1:9/other'\n");
+        }
+        let (paths, store) = setup(&root, &config);
+        let args = if case == "long" {
+            vec!["auth", "login", "team"]
+        } else {
+            vec!["login", "team"]
+        };
+        let mut term = Pty::attach(export_command(&root, &paths.workspace_root, &args), false);
+        if case == "ambiguous" {
+            wait_for_export_exit(&mut term, 1);
+            let text = String::from_utf8_lossy(&term.bytes);
+            assert!(!text.contains("Region") && !text.contains("Open a browser"));
+        } else {
+            term.wait("Region");
+            term.wait("Local choice");
+            term.send(b"[\"private-zone\"]\r");
+            term.wait("Sign in to MCP server alpha?");
+            term.wait("Choice: No");
+            if case == "changed" {
+                fs::write(
+                    &paths.global_config,
+                    config.replace("Where data lives", "Different form"),
+                )
+                .unwrap();
+                term.send(b"y\r");
+                wait_for_export_exit(&mut term, 1);
+                assert!(String::from_utf8_lossy(&term.bytes).contains("registration changed"));
+            } else {
+                term.send(b"\r");
+                wait_for_export_exit(&mut term, 0);
+                assert!(String::from_utf8_lossy(&term.bytes).contains("Cancelled."));
+            }
+        }
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(
+            !text.contains("API key for provider")
+                && !text.contains("Starting OAuth")
+                && !text.contains("private-zone")
+        );
+        assert!(!store.path().exists() && !paths.auth_file.exists());
+    }
+}

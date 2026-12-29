@@ -10537,21 +10537,13 @@ export function App() {
     }
   }
 
-  // A pending attachment must never silently follow a new focus or wait
-  // behind a later turn. A stalled post-turn refresh leaves a manual hold.
+  // Visibility is guarded for the entire window lifetime. Here we only
+  // need the deadline for a stalled post-turn refresh.
   useEffect(() => {
     const item = state.queuedFiles;
-    if (!item || item.phase === 'sending') return;
-    const stop = () => keepForReview(item);
-    const hidden = () => { if (!windowVisible()) stop(); };
-    const timer = item.phase === 'ready' ? window.setTimeout(stop, 5000) : undefined;
-    window.addEventListener('blur', stop);
-    document.addEventListener('visibilitychange', hidden);
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-      window.removeEventListener('blur', stop);
-      document.removeEventListener('visibilitychange', hidden);
-    };
+    if (item?.phase !== 'ready') return;
+    const timer = window.setTimeout(() => keepForReview(item), 5000);
+    return () => window.clearTimeout(timer);
   }, [state.queuedFiles]);
 
   useEffect(() => {
@@ -10621,7 +10613,7 @@ export function App() {
   async function holdAttachments(queue?: ActiveSteer) {
     const s = ref.current;
     const id = s.board.activeSessionId;
-    if (!id || !currentHoldEditor(s) || !offerAttachmentHold(s)) return;
+    if (!id || heldRevision.current !== heldVersion || !currentHoldEditor(s) || !offerAttachmentHold(s)) return;
     if (queue && (activeSteer(s.board) !== queue || !offerFileQueue(s) ||
         !canAppendSavedQueue(withoutPending(queuesRef.current)))) {
       pushToast('info', 'The turn or queue changed. Your draft is unchanged.');
@@ -10639,7 +10631,7 @@ export function App() {
       const now = ref.current;
       if (!sameSubmission(s, now) || !currentHoldEditor(now) || !offerAttachmentHold(now) ||
           now.rejected !== s.rejected || now.board.streamingTurnId !== s.board.streamingTurnId ||
-          ticket !== focusReturnTicket.current) return;
+          heldRevision.current !== heldVersion || ticket !== focusReturnTicket.current) return;
       if (!cards || !sameQuoteSources(s.quotes, s.board, now.board)) {
         pushToast('warning', 'Could not verify the original quote. Your draft is unchanged.');
         return;
@@ -10796,7 +10788,8 @@ export function App() {
     void verifyHeldQuotes(failed.quotes, cur.board).then(valid => {
       const now = ref.current;
       if (!origin.isConnected || origin.disabled || ticket !== focusReturnTicket.current ||
-          !sameSubmission(cur, now) || now.rejected !== cur.rejected || (!append && !canRestoreDraft(now, failed)) ||
+          heldRevision.current !== heldVersion || !sameSubmission(cur, now) ||
+          now.rejected !== cur.rejected || (!append && !canRestoreDraft(now, failed)) ||
           !currentHoldEditor(now) || !ownsHeldFollowUp(now, failed) || now.queuedFiles?.held === failed) return;
       if (!valid || !sameQuoteSources(failed.quotes, cur.board, now.board)) {
         pushToast('warning', 'Could not verify the original quote. Your message is still held for review.');
@@ -10947,8 +10940,10 @@ export function App() {
     sendInFlightRef.current = true;
     const restored = cur.quotes.filter(isHeldQuote);
     const ticket = focusReturnTicket.current;
+    const review = heldRevision.current;
     const canSendRestored = (now: AppState) => !restored.length || (
-      ticket === focusReturnTicket.current && ownsAction() && primaryComposerAvailable(now) &&
+      ticket === focusReturnTicket.current && review === heldRevision.current &&
+      ownsAction() && primaryComposerAvailable(now) &&
       now.preferences.activeTabId === cur.preferences.activeTabId && visibleHoldEditor(now) &&
       snapshotAllowed(now) && ownsHeldFollowUp(now, rejectedDraft(cur)) &&
       !!now.board.activeSessionId && visibleForHold(now.board.activeSessionId) &&
@@ -22570,7 +22565,7 @@ export function App() {
     if (ownsAction() && (!commandTurns || (commandTurns === current.board.turns &&
         commandRedo === current.turnRedo && commandTab === current.preferences.activeTabId))) void handleSend(source);
   }, [ownsAction, commandTurns, commandRedo, commandTab]);
-  const onHoldStable = useCallback(() => void holdAttachments(), [ownsPrimaryPrompt]);
+  const onHoldStable = useCallback(() => void holdAttachments(), [ownsPrimaryPrompt, heldVersion]);
   const onQueueStable = useCallback((intent?: QueueIntent) => {
     if (ownsAction()) void handleQueueDraft(intent);
   }, [ownsAction]);
@@ -24320,10 +24315,21 @@ export function App() {
   const sectionsBlocked = !!sectionActionBlocked(state) || !!state.tabSectionDialog;
   useEffect(() => {
     const retireHeldAction = (event?: Event) => {
+      const storage = event instanceof StorageEvent;
+      const cur = ref.current;
+      // Windows can hide to the tray while the WebView still reports
+      // visible and focused. Read the live item, even between admission,
+      // turn completion and the next React commit. A request already
+      // submitted to the host still owns its receipt.
+      if (!storage && (event?.type === 'blur' || event?.type === 'pagehide' || !windowVisible())) {
+        const item = cur.queuedFiles ?? pendingDrainRef.current?.files;
+        if (item && item.phase !== 'sending') keepForReview(item);
+      }
       const undo = heldUndo.current;
-      if (undo && (!(event instanceof StorageEvent) || event.key === null ||
+      if (undo && (!storage || event.key === null ||
           !heldAfterExternalEdit([undo.removal.row], event).length)) dismissToast(undo.notice);
-      if (ref.current.rejected.some(row => row.heldForReview)) setHeldVersion(++heldRevision.current);
+      if (cur.rejected.some(row => row.heldForReview) ||
+          (!storage && (cur.pendingAttachments.length || cur.quotes.length))) setHeldVersion(++heldRevision.current);
     };
     const receive = (event: StorageEvent) => {
       if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY ||
@@ -27081,7 +27087,8 @@ export function App() {
               onQueue={onQueueStable}
               onHold={canHold ? onHoldStable : undefined}
               onQueueFiles={onQueueFiles}
-              holdKey={state.composerRevision + '/' + state.selectionRevision + '/' + (queuedRoute?.turn.turn_id ?? '')}
+              holdKey={state.composerRevision + '/' + state.selectionRevision + '/' + heldVersion + '/' +
+                (queuedRoute?.turn.turn_id ?? '')}
               onSteer={onSteerStable}
               onBackgroundShells={visibleShells ? onMoveShells : undefined}
               backgroundShellKey={visibleShells?.key}

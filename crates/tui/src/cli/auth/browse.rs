@@ -98,6 +98,7 @@ pub(in crate::cli) async fn pick(
     preview: &Environment<'_>,
     explicit: bool,
     no_browser: bool,
+    named: Option<&str>,
 ) -> Result<Pick, CliError> {
     let paths = mcp_add::global_paths()?;
     let settings = load_config(&paths).map_err(|_| {
@@ -119,7 +120,7 @@ pub(in crate::cli) async fn pick(
         .collect();
     let hosted_id = |id: &str| providers.get(id).copied().flatten().is_some_and(hosted);
     let paired_go = hosted_id("opencode") && hosted_id("opencode-go");
-    if !explicit && eligible.is_empty() && !paired_go {
+    if named.is_none() && !explicit && eligible.is_empty() && !paired_go {
         return Ok(Pick::ProvidersOnly);
     }
     let forms = if eligible.is_empty() {
@@ -136,6 +137,20 @@ pub(in crate::cli) async fn pick(
         }
         forms
     };
+    if let Some(name) = named {
+        // Check the whole registration list before privacy filtering, so
+        // a hidden or disabled homonym cannot select a different service.
+        let mut matches = servers
+            .keys()
+            .chain(forms.keys())
+            .filter(|id| id.trim().eq_ignore_ascii_case(name));
+        let Some(first) = matches.next() else {
+            return Ok(Pick::ProvidersOnly);
+        };
+        if first != name || matches.next().is_some() {
+            return Err(super::unavailable());
+        }
+    }
     if eligible
         .len()
         .saturating_add(providers.len())
@@ -209,7 +224,19 @@ pub(in crate::cli) async fn pick(
     }
     services.sort_by_key(|(rank, _)| *rank);
     entries.extend(services.into_iter().map(|(_, entry)| entry));
-    match choose(&entries, "Connect an integration")? {
+    let route = if let Some(name) = named {
+        entries
+            .iter()
+            .find_map(|entry| match entry.route {
+                Route::Server(server) if server.name == name => Some(entry.route),
+                Route::Form(id, _) if id == name => Some(entry.route),
+                _ => None,
+            })
+            .ok_or_else(super::unavailable)?
+    } else {
+        choose(&entries, "Connect an integration")?
+    };
+    match route {
         Route::Provider(id) => Ok(Pick::Provider(id.to_owned())),
         Route::Form(name, group) => {
             super::mcp_login::from_picker(name, group, previous, no_browser)

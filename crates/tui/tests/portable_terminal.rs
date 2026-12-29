@@ -62,6 +62,16 @@ impl Terminal {
         });
         let child = pair.slave.spawn_command(command).unwrap();
         drop(pair.slave);
+        // portable-pty requests cursor inheritance on Windows. As the
+        // terminal emulator, answer ConPTY before waiting for the child to
+        // paint. The new screen starts at row 1, column 1.
+        #[cfg(windows)]
+        let input = {
+            let mut writer = input;
+            writer.write_all(b"\x1b[1;1R").unwrap();
+            writer.flush().unwrap();
+            writer
+        };
         Self {
             child,
             input,
@@ -116,7 +126,9 @@ impl Terminal {
             let wait = until.saturating_duration_since(Instant::now());
             assert!(
                 !wait.is_zero() && self.read(wait),
-                "expected {present:?} without {absent:?} on the active terminal\n{text}"
+                "expected {present:?} without {absent:?} on the active terminal ({} bytes received, child {:?})\n{text}",
+                self.bytes.len(),
+                self.child.try_wait()
             );
         }
     }

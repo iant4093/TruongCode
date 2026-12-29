@@ -5783,3 +5783,15 @@ fn revocation_requirement_never_routes_a_provider_or_picker_to_an_mcp_server() {
         }))
     );
 }
+
+#[test]
+fn emoji_detection_is_opt_in_and_incompatible_with_forced_wide_cells() {
+    for sub in [None, Some("tui"), Some("mini")] {
+        let mut args = vec!["opencode-rs"];
+        args.extend(sub);
+        args.push("--detect-emoji-width");
+        assert!(Cli::try_parse_from(&args).is_ok());
+        args.push("--wide-emoji");
+        assert!(Cli::try_parse_from(&args).is_err());
+    }
+}

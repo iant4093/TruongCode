@@ -545,6 +545,21 @@ impl Pty {
     }
 
     fn shutdown(&mut self) {
+        self.finish_chat();
+        let text = String::from_utf8_lossy(&self.bytes);
+        assert!(!text.contains("\x1b[6n"));
+        assert!(!text.contains(KEY));
+    }
+
+    fn shutdown_after_width_measurement(&mut self) {
+        self.finish_chat();
+        let text = String::from_utf8_lossy(&self.bytes);
+        assert_eq!(text.matches("\x1b[6n").count(), 1);
+        assert!(!Self::primary(&self.bytes).contains("\x1b[6n"));
+        assert!(!text.contains(KEY));
+    }
+
+    fn finish_chat(&mut self) {
         self.send(b"\x03\x03");
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
@@ -560,9 +575,6 @@ impl Pty {
         }
         while self.pump() {}
         assert_eq!(flags(&self.slave), self.initial);
-        let text = String::from_utf8_lossy(&self.bytes);
-        assert!(!text.contains("\x1b[6n"));
-        assert!(!text.contains(KEY));
     }
 
     fn primary(bytes: &[u8]) -> String {

@@ -9,6 +9,7 @@ import { isDetachedExcerpt } from '../lib/sourceCommentQuotes';
 import type { QueuedFiles } from '../lib/queuedFiles';
 import { editableHold, type HeldEditor } from '../lib/heldEdit';
 import { MAX_DRAFT_LENGTH } from '../lib/drafts';
+import { watchVisibility, windowVisible } from '../lib/visibility';
 
 interface Props {
   queued?: QueuedFiles;
@@ -36,17 +37,17 @@ export function HeldControl({ guard = true, onClick, ...props }: ComponentProps<
     if (!guard || props.disabled) return;
     const cancel = () => { armed.current = false; };
     window.addEventListener('blur', cancel);
-    document.addEventListener('visibilitychange', cancel);
+    const unwatch = watchVisibility(cancel);
     return () => {
       cancel();
       window.removeEventListener('blur', cancel);
-      document.removeEventListener('visibilitychange', cancel);
+      unwatch();
     };
   }, [guard, props.disabled]);
   if (!guard) return <button type="button" {...props} onClick={onClick} />;
   return <button type="button" {...props}
     onPointerDown={event => {
-      armed.current = event.isPrimary && !event.button && !event.ctrlKey && !event.altKey &&
+      armed.current = windowVisible() && event.isPrimary && !event.button && !event.ctrlKey && !event.altKey &&
         !event.shiftKey && !event.metaKey;
     }}
     onPointerCancel={() => { armed.current = false; }}
@@ -60,7 +61,7 @@ export function HeldControl({ guard = true, onClick, ...props }: ComponentProps<
       const target = event.currentTarget;
       const activated = event.detail ? armed.current : target === document.activeElement;
       armed.current = false;
-      if (activated && !event.defaultPrevented && !event.button && event.detail < 2 &&
+      if (activated && windowVisible() && !event.defaultPrevented && !event.button && event.detail < 2 &&
           !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && target.isConnected &&
           !target.closest('[hidden],[inert],[aria-hidden="true"]')) onClick?.(event);
     }} />;
@@ -271,6 +272,8 @@ export function UnsentMessages({
   const card = useRef<HTMLDivElement>(null);
   const count = messages.length;
   const held = !!active?.heldForReview;
+  const needsText = held && !active.pendingAttachments.length && !active.draft.trim() &&
+    active.quotes.length > 0 && !active.quotes.some(isDetachedExcerpt);
   const manualEditor = held && !automatic ? editor : undefined;
   const editing = !!manualEditor?.edits.current(active);
   const unavailable = editing || blocked || (held && heldBlocked);
@@ -359,12 +362,14 @@ export function UnsentMessages({
           <Review key={active.sequence + '/' + isNext} message={active} queued={isNext}
             editor={manualEditor} holdKey={holdKey} />
           {isNext && automatic?.phase !== 'sending' &&
-            <span className="muted">Stopping or leaving this chat keeps these files for review.</span>}
+            <span className="muted">Stopping, switching chats or leaving this window keeps these files for review.</span>}
           {!isNext && !locked && <span className="muted">{editing ? 'Save or cancel the edit before restoring.'
+            : needsText && busy ? 'Edit now or restore and add text after this turn.'
             : held && busy ? 'Wait for this turn to finish, then restore to review or send.'
             : append ? 'Append keeps your draft first. Review the result before sending.'
             : fast ? 'Turn off Fast mode before restoring.' : unavailable
             ? 'Finish or clear the current draft before restoring.'
+            : needsText ? 'Restore and add text before sending.'
             : held && active.quotes.some(isDetachedExcerpt) ? 'Restore and check the saved excerpt before sending.'
             : 'Restore the earlier draft and its context to review before sending.'}</span>}
         </div>

@@ -1,7 +1,7 @@
 //! The model picker orders favorites before workspace recents. Selection,
 //! rendering, filtering and favorite actions all use exactly the same rows.
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use opencode_core::model::ModelSpec;
+use opencode_core::{model::ModelSpec, ReasoningEffort};
 use uuid::Uuid;
 
 use super::state::{AppState, Effect, NoticeKind, Overlay};
@@ -80,8 +80,62 @@ fn model_match(model: &ModelSpec, raw: &str, query: &str) -> Option<(Match, usiz
     Some((rank, approximate, score))
 }
 
+// Keep the original spelling in the editor. A named effort narrows the
+// ordinary ranking to models that actually support the requested level.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Filter {
+    #[default]
+    Plain,
+    Named {
+        needle: String,
+        effort: ReasoningEffort,
+    },
+    Ambiguous,
+    Rejected,
+}
+
+impl Filter {
+    fn classify(query: &str, catalog: &[ModelSpec]) -> Self {
+        let raw = query.trim();
+        let mut words = raw.split_whitespace().collect::<Vec<_>>();
+        if words.len() < 2 {
+            return Self::Plain;
+        }
+        let mut levels = words
+            .iter()
+            .enumerate()
+            .filter_map(|(index, word)| ReasoningEffort::parse(word).map(|effort| (index, effort)));
+        let Some((at, effort)) = levels.next() else {
+            return Self::Plain;
+        };
+        // Custom model IDs can themselves end in a level name. A complete
+        // literal route must continue to work as an ordinary model search.
+        if catalog.iter().any(|model| {
+            model.retired_replacement.is_none()
+                && (model.id.eq_ignore_ascii_case(raw)
+                    || raw.split_once('/').is_some_and(|(provider, id)| {
+                        model.provider.eq_ignore_ascii_case(provider)
+                            && model.id.eq_ignore_ascii_case(id)
+                    }))
+        }) {
+            return Self::Plain;
+        }
+        if levels.next().is_some() {
+            return Self::Ambiguous;
+        }
+        words.remove(at);
+        Self::Named {
+            needle: words.join(" "),
+            effort,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ModelMenu {
+    pub(super) pointer: super::app::model_pointer::Pointer,
+    filter: Filter,
+    named: Option<Box<ModelEffort>>,
     pub(super) query: String,
     pub(super) notice: Option<&'static str>,
     pub(super) show_favorite_tip: bool,
@@ -111,6 +165,26 @@ struct Connection {
 }
 
 impl ModelMenu {
+    pub(super) fn reset_query(&mut self) {
+        self.query.clear();
+        self.filter = Filter::Plain;
+    }
+
+    pub(super) fn requested_effort(&self) -> Option<ReasoningEffort> {
+        match self.filter {
+            Filter::Named { effort, .. } => Some(effort),
+            _ => None,
+        }
+    }
+
+    pub(super) fn search_warning(&self) -> Option<&'static str> {
+        match self.filter {
+            Filter::Rejected => Some("Use one line of up to 128 characters. Backspace to edit."),
+            Filter::Ambiguous => Some("Choose only one reasoning effort."),
+            _ => None,
+        }
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.revision = Uuid::new_v4();
         self.notice = None;
@@ -118,8 +192,8 @@ impl ModelMenu {
         self.pending = None;
         self.effort = None;
         self.reviewed = None;
-        self.screen = None;
-        self.visible = false;
+        self.pointer = Default::default();
+        self.interrupt_effort();
         self.connection = None;
     }
 }
@@ -176,13 +250,20 @@ impl AppState {
     }
 
     pub(super) fn model_picker_rows(&self) -> Vec<&ModelSpec> {
-        let raw = self.model_menu.query.trim();
+        let (raw, level) = match &self.model_menu.filter {
+            Filter::Plain => (self.model_menu.query.trim(), None),
+            Filter::Named { needle, effort } => (needle.as_str(), Some(*effort)),
+            Filter::Rejected | Filter::Ambiguous => return Vec::new(),
+        };
         let query = raw.to_lowercase();
         let mut rows: Vec<_> = self
             .catalog_models
             .iter()
             .filter(|model| model.retired_replacement.is_none())
             .filter_map(|model| Some((model, model_match(model, raw, &query)?)))
+            .filter(|(model, _)| {
+                level.is_none_or(|level| model.reasoning_efforts().contains(&level))
+            })
             .collect();
         rows.sort_by_cached_key(|(model, (rank, words, score))| {
             let priority = if let Some(i) = self.favorites.position(model) {
@@ -211,7 +292,7 @@ impl AppState {
             );
             return;
         }
-        self.model_menu.query.clear();
+        self.model_menu.reset_query();
         self.model_menu.invalidate();
         let rows = self.model_picker_rows();
         if rows.is_empty() {
@@ -238,17 +319,20 @@ impl AppState {
         };
         self.model_menu.invalidate();
         if let Some(text) = text {
-            if text.len() > FILTER_LIMIT * 4
-                || text.chars().any(char::is_control)
+            if text.is_empty()
+                || text.len() > FILTER_LIMIT * 4
+                || !text.chars().all(super::find::safe_character)
                 || text.chars().count() + self.model_menu.query.chars().count() > FILTER_LIMIT
             {
-                self.model_menu.notice = Some("Use one line of up to 128 characters.");
+                self.model_menu.filter = Filter::Rejected;
+                *selected = 0;
                 return;
             }
             self.model_menu.query.push_str(text);
-        } else {
+        } else if self.model_menu.filter != Filter::Rejected {
             self.model_menu.query.pop();
         }
+        self.model_menu.filter = Filter::classify(&self.model_menu.query, &self.catalog_models);
         *selected = 0;
     }
 
@@ -422,7 +506,13 @@ impl AppState {
                 }
                 KeyCode::Enter | KeyCode::Tab if press => {
                     self.suppress_repeat = true;
-                    return self.accept_overlay_selection();
+                    if key.code == KeyCode::Tab
+                        && (self.model_menu.requested_effort().is_some()
+                            || self.model_menu.pointer.reviewing())
+                    {
+                        return Vec::new();
+                    }
+                    return self.commit_model_choice();
                 }
                 KeyCode::Backspace => self.edit_model_query(None),
                 KeyCode::Up => self.move_overlay_selection(-1),

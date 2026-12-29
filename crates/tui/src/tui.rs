@@ -191,7 +191,7 @@ pub struct TuiOptions {
     /// Explicit launch choice, never inferred from a project or a stored preference.
     pub(crate) kitty_graphics: bool,
     /// Some terminals allocate cells separately for joined emoji components.
-    pub(crate) wide_emoji: bool,
+    pub(crate) wide_emoji: Option<bool>,
     pub(crate) targets: usage::Targets,
     pub(crate) colors: theme::colors::LaunchColors,
     /// Root --auto is launch-local and is cleared when leaving this workspace.
@@ -217,7 +217,7 @@ impl TuiOptions {
             resume_hint: false,
             mini_quiet: false,
             kitty_graphics: false,
-            wide_emoji: false,
+            wide_emoji: None,
             targets: Default::default(),
             colors: theme::colors::LaunchColors::detect(),
             auto_approve: false,

@@ -4082,6 +4082,33 @@ fn session_rename_validation_retry_and_cancel_keep_the_draft_isolated() {
 }
 
 #[test]
+fn missing_rename_target_keeps_its_draft_and_cannot_be_replaced_on_refresh() {
+    let mut state = dashboard_state();
+    let now = Instant::now();
+    let row = session_record(Uuid::new_v4(), "Original", AgentMode::Build);
+    let second = session_record(Uuid::new_v4(), "Other", AgentMode::Build);
+    state.composer.set_text("Message draft");
+    state.open_sessions(vec![row.clone()]);
+    state.handle_key(press(KeyCode::F(2)), now);
+    type_text(&mut state, " edited", now);
+    assert!(state.apply_sessions_refresh(vec![second]));
+    for _ in 0..2 {
+        let text = buffer_text(&render_at(&state, 110, 30));
+        assert!(text.contains("no longer exists"), "{text}");
+        assert!(text.contains("Original edited"), "{text}");
+        assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    }
+    assert!(state.apply_sessions_refresh(vec![row]));
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    let text = buffer_text(&render_at(&state, 110, 30));
+    assert!(text.contains("Chat changed"), "{text}");
+    assert!(text.contains("Original edited"), "{text}");
+    assert!(!text.contains("no longer exists"), "{text}");
+    state.handle_key(press(KeyCode::Esc), now);
+    assert_eq!(state.composer.text(), "Message draft");
+}
+
+#[test]
 fn session_delete_shows_target_and_cascade_on_small_screens_and_blocks_busy_parent() {
     let mut state = dashboard_state();
     let now = Instant::now();

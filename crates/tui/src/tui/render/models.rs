@@ -209,6 +209,150 @@ fn picker_controls(
     text
 }
 
+fn picker_width(area: Rect, state: &AppState) -> (u16, bool) {
+    let releases = state
+        .catalog_models
+        .iter()
+        .any(|model| model.retired_replacement.is_none() && model.release.is_some());
+    let width = area
+        .width
+        .saturating_sub(2)
+        .min(if releases { 106 } else { 92 });
+    (width, releases)
+}
+
+// The same complete label controls paint and activation. A shortened
+// route would make two similarly named models indistinguishable.
+pub(super) fn named_label(area: Rect, state: &AppState) -> Option<String> {
+    let level = state.model_menu.requested_effort()?;
+    if state.model_menu.effort.is_some() || area.height < 7 {
+        return None;
+    }
+    let model = state.selected_model()?;
+    let label = format!(
+        "Enter Apply {}/{} · {}",
+        model.provider,
+        model.id,
+        level.label()
+    );
+    let room = usize::from(picker_width(area, state).0.saturating_sub(2));
+    (label.chars().all(crate::tui::find::safe_character) && Span::raw(&label).width() <= room)
+        .then_some(label)
+}
+
+struct Layout {
+    rect: Rect,
+    name_width: usize,
+    releases: bool,
+    show_route: bool,
+    show_release: bool,
+    show_effort: bool,
+    separate_rates: bool,
+    start: usize,
+    rows: usize,
+}
+
+fn layout(
+    area: Rect,
+    state: &AppState,
+    selected: usize,
+    models: &[&opencode_core::model::ModelSpec],
+) -> Layout {
+    let (width, releases) = picker_width(area, state);
+    let name_width = route_width(usize::from(width.saturating_sub(2)));
+    // Reserve a stable amount of space as the highlight moves. Keep a
+    // model row, the controls and context/cost hints on every resize.
+    let show_release = releases && area.height >= 9;
+    let show_route = show_release
+        && area.height >= 10
+        && models
+            .iter()
+            .any(|model| Span::raw(&model.id).width() > name_width);
+    let show_effort =
+        state.model_menu.requested_effort().is_some() && models.get(selected).is_some();
+    let extra = u16::from(show_release) + u16::from(show_route) + u16::from(show_effort);
+    // Allow one complete price line on smaller terminals. Never present
+    // a prefix of a number as the quoted rate.
+    let separate_rates = width < 90 && area.height >= 9 + extra;
+    let extra = extra + u16::from(separate_rates);
+    let height = u16::try_from(models.len().max(1))
+        .unwrap_or(u16::MAX)
+        .saturating_add(5 + extra)
+        .min(area.height.saturating_sub(2));
+    let rect = centered_rect(area, width, height);
+
+    let height = usize::from(rect.height.saturating_sub(2));
+    let rows = height.saturating_sub(3 + usize::from(extra)).max(1);
+    let start = visible_window(selected, models.len(), rows);
+    Layout {
+        rect,
+        name_width,
+        releases,
+        show_route,
+        show_release,
+        show_effort,
+        separate_rates,
+        start,
+        rows,
+    }
+}
+
+fn switch_label(model: &opencode_core::model::ModelSpec, width: usize) -> Option<String> {
+    let label = format!("Enter Switch {}/{}", model.provider, model.id);
+    (label.chars().all(crate::tui::find::safe_character) && Span::raw(&label).width() <= width)
+        .then_some(label)
+}
+
+use crate::tui::app::model_pointer::Frame as PointerFrame;
+
+// Use the same window, extra rows and border geometry as the painter.
+// Neither the query nor the hints, title or cost rows are clickable.
+pub(super) fn pointer_frame(
+    area: Rect,
+    screen: ratatui::layout::Size,
+    state: &AppState,
+) -> Option<PointerFrame> {
+    if !state.view.mouse_capture {
+        return None;
+    }
+    if let Some(menu) = state.model_menu.effort.as_deref() {
+        let rect = effort_area(area, menu)?;
+        let bounds = Rect::new(
+            rect.x + 1,
+            rect.y + 4,
+            rect.width.saturating_sub(2),
+            menu.choices.len().try_into().ok()?,
+        );
+        return PointerFrame::new(state, screen, bounds, 0, Vec::new(), true);
+    }
+    let super::Overlay::Model { selected } = state.overlay else {
+        return None;
+    };
+    let models = state.model_picker_rows();
+    let focused = models.get(selected)?;
+    let menu = layout(area, state, selected, &models);
+    let width = menu.rect.width.saturating_sub(2);
+    let y = menu.rect.y + 2 + u16::from(menu.show_effort);
+    let limit = menu.rect.bottom().saturating_sub(1);
+    let count = menu.rows.min(usize::from(limit.saturating_sub(y)));
+    let shown = models
+        .iter()
+        .skip(menu.start)
+        .take(count)
+        .map(|row| (*row).clone())
+        .collect::<Vec<_>>();
+    if shown.is_empty() {
+        return None;
+    }
+    let bounds = Rect::new(menu.rect.x + 1, y, width, shown.len().try_into().ok()?);
+    let complete = if menu.show_effort {
+        named_label(area, state).is_some()
+    } else {
+        bounds.bottom() < limit && switch_label(focused, usize::from(width)).is_some()
+    };
+    PointerFrame::new(state, screen, bounds, menu.start, shown, complete)
+}
+
 pub(super) fn render_picker(
     frame: &mut Frame,
     area: Rect,
@@ -224,33 +368,17 @@ pub(super) fn render_picker(
         return;
     }
     let models = state.model_picker_rows();
-    let releases = state
-        .catalog_models
-        .iter()
-        .any(|model| model.retired_replacement.is_none() && model.release.is_some());
-    let width = area
-        .width
-        .saturating_sub(2)
-        .min(if releases { 106 } else { 92 });
-    let name_width = route_width(usize::from(width.saturating_sub(2)));
-    // Reserve a stable amount of space as the highlight moves. Keep a
-    // model row, the controls and context/cost hints on every resize.
-    let show_release = releases && area.height >= 9;
-    let show_route = show_release
-        && area.height >= 10
-        && models
-            .iter()
-            .any(|model| Span::raw(&model.id).width() > name_width);
-    let extra = u16::from(show_release) + u16::from(show_route);
-    // Allow one complete price line on smaller terminals. Never present
-    // a prefix of a number as the quoted rate.
-    let separate_rates = width < 90 && area.height >= 9 + extra;
-    let extra = extra + u16::from(separate_rates);
-    let height = u16::try_from(models.len().max(1))
-        .unwrap_or(u16::MAX)
-        .saturating_add(5 + extra)
-        .min(area.height.saturating_sub(2));
-    let rect = centered_rect(area, width, height);
+    let Layout {
+        rect,
+        name_width,
+        releases,
+        show_route,
+        show_release,
+        show_effort,
+        separate_rates,
+        start,
+        rows,
+    } = layout(area, state, selected, &models);
     let current = state.displayed_model();
     let block = modal_block(
         format!("switch model · current {current}"),
@@ -261,13 +389,22 @@ pub(super) fn render_picker(
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     let width = usize::from(inner.width);
-    let height = usize::from(inner.height);
     let query = if state.model_menu.query.is_empty() {
-        if releases {
+        let mut prompt = if releases {
             "Type to filter by model, provider, family or date".to_owned()
         } else {
             "Type to filter models or providers".to_owned()
+        };
+        let tip = " · Add an effort like high";
+        if prompt.len() + tip.len() + 3 <= width
+            && models.iter().any(|row| {
+                row.reasoning_efforts()
+                    .contains(&opencode_core::ReasoningEffort::High)
+            })
+        {
+            prompt.push_str(tip);
         }
+        prompt
     } else {
         tail_display(&state.model_menu.query, width.saturating_sub(3))
     };
@@ -275,10 +412,27 @@ pub(super) fn render_picker(
         format!("› {query}▌"),
         Style::new().fg(theme.accent),
     )];
-    let rows = height.saturating_sub(3 + usize::from(extra)).max(1);
-    let start = visible_window(selected, models.len(), rows);
-    if models.is_empty() {
-        lines.push(Line::styled("No matching models", theme.muted_style()));
+    if let Some(warning) = state.model_menu.search_warning() {
+        lines.push(Line::styled(
+            truncate_display(warning, width),
+            Style::new().fg(theme.warning),
+        ));
+    } else if models.is_empty() {
+        let message = if state.model_menu.requested_effort().is_some() {
+            "No matching models support that effort"
+        } else {
+            "No matching models"
+        };
+        lines.push(Line::styled(message, theme.muted_style()));
+    } else if show_effort {
+        if let Some(label) = named_label(area, state) {
+            lines.push(Line::styled(label, Style::new().fg(theme.accent_soft)));
+        } else {
+            lines.push(Line::styled(
+                "Enlarge for model and effort · → Adjust",
+                Style::new().fg(theme.warning),
+            ));
+        }
     }
     for (index, model) in models.iter().enumerate().skip(start).take(rows) {
         let focused = selected == index;
@@ -343,7 +497,23 @@ pub(super) fn render_picker(
             .load_failed
             .then_some("Could not read favorites. F5 to retry.")
     });
-    let (action, color) = if let Some(warning) = hint {
+    let (action, color) = if state.model_menu.pointer.reviewing() && !show_effort {
+        match focused.and_then(|model| switch_label(model, width)) {
+            Some(mut label) => {
+                let extra = " · or click again";
+                if state.model_menu.pointer.can_click_again()
+                    && Span::raw(&label).width() + Span::raw(extra).width() <= width
+                {
+                    label.push_str(extra);
+                }
+                (label, theme.accent_soft)
+            }
+            None => (
+                "Enlarge for full model · Esc Cancel".to_owned(),
+                theme.warning,
+            ),
+        }
+    } else if let Some(warning) = hint {
         (warning.to_owned(), theme.warning)
     } else if state.model_menu.show_favorite_tip {
         let detail = match state.keymap.model_favorite_hint() {
@@ -358,6 +528,8 @@ pub(super) fn render_picker(
         (warning, theme.warning)
     } else if let Some(row) = focused {
         (picker_controls(state, row, width), theme.secondary)
+    } else if state.model_menu.requested_effort().is_some() {
+        ("Edit the model or effort".to_owned(), theme.secondary)
     } else {
         (
             "Edit the filter to find a model".to_owned(),

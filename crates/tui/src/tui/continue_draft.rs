@@ -53,7 +53,9 @@ pub(crate) async fn review(
     state.auto_approve = options.auto_approve;
     state.mini_replay = options.mini_replay;
     state.view = TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
-    state.view.wide_emoji |= options.wide_emoji;
+    if let Some(wide) = options.wide_emoji {
+        state.view.wide_emoji = wide;
+    }
     state.view.prompt_hints = true;
     state.push_notice(
         NoticeKind::Info,

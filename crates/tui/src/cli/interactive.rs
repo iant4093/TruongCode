@@ -38,6 +38,10 @@ pub struct InteractiveArgs {
     /// separately, such as a hand and its skin tone. Applies to this launch.
     #[arg(long)]
     pub wide_emoji: bool,
+    /// Measure emoji width on the private terminal for this launch.
+    /// Waits up to two seconds for the cursor. Skips pipes and scrollback.
+    #[arg(long, conflicts_with = "wide_emoji")]
+    pub detect_emoji_width: bool,
     /// Compare each chat's tracked cost with a local USD target in the sidebar
     /// and /usage. Advisory only. Supports up to six decimal places.
     #[arg(long, value_name = "USD")]
@@ -294,7 +298,7 @@ async fn launch_with_layout(
         options.mini_scrollback = layout.scrollback;
         options.mini_splash = layout.scrollback && layout.splash;
     }
-    options.wide_emoji = args.wide_emoji;
+    options.wide_emoji = args.wide_emoji.then_some(true);
     options.targets.cost = args.cost_target;
     options.targets.tokens = args.token_target;
     options.kitty_graphics =
@@ -399,11 +403,17 @@ async fn launch_with_layout(
         && !args.fork
         && !options.mini_scrollback
         && loaded.config.enabled_mcp_servers().next().is_some();
+    // Ask once on the alternate screen before starting the foreground
+    // input reader, including the optional editor during MCP startup.
+    if args.detect_emoji_width && interactive && _keys.is_none() && !options.mini_scrollback {
+        let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
+        options.wide_emoji = tui::terminal::emoji::measure(&mut pair.1)?;
+    }
     let building = Runtime::build_loaded(runtime_options.with_model(ready.model), loaded);
     let mut startup = None;
     let mut runtime = if compose {
         let mut draft = tui::connect_draft::Draft::new(&options)?;
-        let pair = ready.terminal.insert(tui::terminal::enter_terminal()?);
+        let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
         let Some(runtime) = Box::pin(draft.wait(&mut pair.1, building)).await? else {
             return Ok(draft.exit_code());
         };

@@ -879,8 +879,10 @@ pub struct AuthListArgs {
 #[derive(Clone, PartialEq, Eq, Args)]
 pub struct LoginArgs {
     /// Catalog provider ID. Omit to choose in a terminal. When global MCP
-    /// sign-ins are available, the picker offers those too. Use --method api
-    /// to see only catalog providers. For --method mcp supply the global
+    /// sign-ins are available, the picker offers those too. In a terminal
+    /// you can also name a global MCP server or login group exactly. A
+    /// provider ID takes precedence. Use --method api for catalog providers
+    /// only. For --method mcp supply the global
     /// login group name instead.
     pub provider: Option<String>,
     /// Save and select a named local key, retaining the previous profile.
@@ -4855,7 +4857,7 @@ async fn auth_set(
     } = method
     {
         match Box::pin(auth::browse::pick(
-            &catalog, &auth, &preview, explicit, no_browser,
+            &catalog, &auth, &preview, explicit, no_browser, None,
         ))
         .await?
         {
@@ -4874,6 +4876,32 @@ async fn auth_set(
         Some(&preview),
     )?;
     let provider = provider.as_str();
+    // Resolve providers first (including folded ids). The shortcut never
+    // reinterprets a provider profile, piped key or explicit API method as
+    // permission to connect to a service.
+    if matches!(method, SignIn::Login { explicit: false })
+        && can_check
+        && requested == Some(provider)
+        && catalog.provider(provider).is_none()
+        && auth::interactive()
+        && !auth
+            .providers
+            .keys()
+            .any(|id| id.trim().eq_ignore_ascii_case(provider))
+    {
+        if let auth::browse::Pick::Finished(status) = Box::pin(auth::browse::pick(
+            &catalog,
+            &auth,
+            &preview,
+            false,
+            false,
+            Some(provider),
+        ))
+        .await?
+        {
+            return Ok(status);
+        }
+    }
     if let Some(spec) = auth::login::environment_provider(&catalog, provider, can_check)? {
         auth::reviewed_catalog(&paths, &catalog, requested, provider, auth::Target::Login)?;
         return auth::login::report_environment(spec);

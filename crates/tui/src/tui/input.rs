@@ -1896,7 +1896,6 @@ impl AppState {
             self.overlay,
             Overlay::Transcript { .. }
                 | Overlay::Settings(_)
-                | Overlay::Model { .. }
                 | Overlay::Palette(_)
                 | Overlay::ToolOutput(_)
                 | Overlay::Overview(_)

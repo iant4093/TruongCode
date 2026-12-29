@@ -5,6 +5,7 @@ import {
   validQuoteComment, type MessageQuote,
 } from './messageQuotes';
 import { attachmentDigest } from './recordings';
+import { containsRenderedQuote } from './renderedQuote';
 import { draftTarget } from './requestDraft';
 import { isPrivateCommand, isPrivatePrefix } from './secretCommands';
 import { normalizeSessionId } from './sessionMentions';
@@ -23,6 +24,9 @@ const proofs = new WeakMap<MessageQuote, Promise<string | null>>();
 // A manual hold or detached excerpt always needs another direct Send.
 // A copied text card, queued prompt or deserialized object cannot opt in.
 const held = new WeakSet<MessageQuote>();
+// A held row retains its complete ordered set, even when it has no file
+// tray. Individual cards can still be edited or removed after Restore.
+const heldSets = new WeakSet<readonly MessageQuote[]>();
 
 export function isHeldQuote(card: MessageQuote) {
   return held.has(card);
@@ -67,10 +71,6 @@ function addedExcerpt(card: MessageQuote) {
     ? old : undefined;
 }
 
-export function hasAddedExcerpt(card: MessageQuote) {
-  return !!addedExcerpt(card);
-}
-
 function currentExcerpt(card: MessageQuote, board: Source) {
   const old = addedExcerpt(card);
   const chat = board.activeSession;
@@ -81,7 +81,8 @@ function currentExcerpt(card: MessageQuote, board: Source) {
 
 function source(card: MessageQuote, board: Source) {
   const { activeSession: chat, turns, workspacePath } = board;
-  if (!turns || !chat || !id(card.messageId)) return null;
+  if (!turns || !chat || !id(card.messageId) ||
+      (board.activeSessionId !== undefined && board.activeSessionId !== chat.id)) return null;
   let found: TurnView | undefined;
   for (const turn of turns) {
     if (turn.id === card.turnId) {
@@ -117,17 +118,20 @@ function source(card: MessageQuote, board: Source) {
   const raw = parts.map(([, text]) => text).join('\n\n');
   if (!safe(raw)) return null;
   const visible = normalizeQuoteText(raw);
-  if (capQuoteText(visible) !== card.text &&
-      !parts.some(([owner, text]) => owner === card.messageId && normalizeQuoteText(text).includes(card.text))) return null;
-  return [workspacePath, chat.id, chat.created_at, card.role, card.text, card.turnId,
-    request.createdAt, card.messageId, posted, parts];
+  const rendered = capQuoteText(visible) !== card.text &&
+    !parts.some(([owner, text]) => owner === card.messageId && normalizeQuoteText(text).includes(card.text));
+  if (rendered && (card.role !== 'assistant' ||
+      !parts.some(([owner, text]) => owner === card.messageId && containsRenderedQuote(text, card.text)))) return null;
+  const body = JSON.stringify([workspacePath, chat.id, chat.created_at, card.role, card.text, card.turnId,
+    request.createdAt, card.messageId, posted, parts]);
+  return { body, rendered };
 }
 
 /** Capture at the original quote action. A later switch must not adopt
  * a new message body that happens to contain the same selection. */
 export function rememberQuoteOrigin(card: MessageQuote, board: Source) {
   const origin = source(card, board);
-  if (origin) proofs.set(card, attachmentDigest(JSON.stringify(origin)));
+  if (origin) proofs.set(card, attachmentDigest(origin.body));
   else proofs.delete(card);
 }
 
@@ -150,8 +154,9 @@ function checked(card: MessageQuote, board: Source) {
   const original = proofs.get(card);
   const current = original && source(card, board);
   if (!original || !current) return null;
-  return Promise.all([original, attachmentDigest(JSON.stringify(current))])
+  const match = Promise.all([original, attachmentDigest(current.body)])
     .then(([before, after]) => before === after ? before : null);
+  return { match, rendered: current.rendered };
 }
 
 /** Omit the entire set on a missing, mid-edit, transient, or ambiguous
@@ -180,8 +185,10 @@ export function parkQuotes(quotes: readonly MessageQuote[] | undefined, board: S
     const proof = checked(card, board);
     if (!proof) return;
     const saved = Object.freeze({ id, role, text, turnId, messageId, ...(comment !== undefined && { comment }) });
-    proofs.set(saved, proof);
-    if (held.has(card)) held.add(saved);
+    proofs.set(saved, proof.match);
+    // A rendered selection can look unchanged after its destination changes.
+    // Even when restored from a chat switch it needs a fresh check on Send.
+    if (held.has(card) || proof.rendered) held.add(saved);
     cards.push(saved);
   }
   return Object.freeze({ cards: Object.freeze(cards) });
@@ -190,7 +197,7 @@ export function parkQuotes(quotes: readonly MessageQuote[] | undefined, board: S
 export async function verifyParkedQuotes(saved: ParkedQuotes, board: Source) {
   if (!saved.cards.length || saved.cards.length > MAX_QUOTES) return false;
   const results = await Promise.all(saved.cards.map(card =>
-    isDetachedExcerpt(card) ? !!currentExcerpt(card, board) : checked(card, board)));
+    isDetachedExcerpt(card) ? !!currentExcerpt(card, board) : checked(card, board)?.match));
   return results.every(Boolean);
 }
 
@@ -209,7 +216,12 @@ export async function holdQuotes(cards: readonly MessageQuote[], board: Source) 
   const results = await Promise.all(saved.cards.map(card => isDetachedExcerpt(card) || proofs.get(card)));
   if (!results.every(Boolean)) return;
   for (const card of saved.cards) held.add(card);
+  heldSets.add(saved.cards);
   return saved.cards;
+}
+
+export function originalHeldQuotes(cards: readonly MessageQuote[]) {
+  return heldSets.has(cards);
 }
 
 export async function verifyHeldQuotes(cards: readonly MessageQuote[], board: Source) {

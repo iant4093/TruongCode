@@ -451,6 +451,7 @@ pub(in crate::tui) mod attachment_pointer;
 mod attachment_review;
 mod background_pointer;
 pub(in crate::tui) mod composer_pointer;
+pub(in crate::tui) mod model_pointer;
 pub(in crate::tui) mod paste_pointer;
 mod permission_choices;
 mod permission_feedback;
@@ -1057,7 +1058,9 @@ impl Host {
         state.auto_approve = runtime.permission_engine.mode()
             == opencode_core::permission::engine::PermissionMode::AutoApprove;
         state.view = super::display::TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
-        state.view.wide_emoji |= options.wide_emoji;
+        if let Some(wide) = options.wide_emoji {
+            state.view.wide_emoji = wide;
+        }
         state.keymap =
             super::keymap::Keymap::read(&runtime.loaded.paths.data_dir, &runtime.workspace_root)
                 .unwrap_or_default();
@@ -1528,8 +1531,10 @@ impl Host {
         use crossterm::event::{KeyCode, KeyEventKind};
         !self.state.overlay.is_none()
             && self.state.prompt_available()
-            && matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release
+            && (matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release
                 && matches!(key.code, KeyCode::Enter | KeyCode::Tab))
+                || (matches!(self.state.overlay, Overlay::Model { .. })
+                    && matches!(event,Event::Mouse(mouse) if mouse.kind==crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left))))
     }
 
     /// Delay the first *armed* frame while terminal input predates it.
@@ -1547,8 +1552,7 @@ impl Host {
             Overlay::Workspaces(menu) => menu.can_page(),
             _ => false,
         };
-        if matches!(self.state.overlay, Overlay::Model { .. })
-            && self.state.model_menu.awaiting_effort()
+        if matches!(self.state.overlay, Overlay::Model { .. }) && self.state.awaiting_model_effort()
             || matches!(&self.state.overlay, Overlay::Settings(menu) if menu.shortcuts.is_some() && menu.key_screen.is_none())
             || self.completion_pointer.waiting
             || self.state.context_paint_pending()
@@ -3027,6 +3031,16 @@ impl Host {
     }
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
+        let model_press = self.state.model_menu.pointer.take_press(&event);
+        if model_press.is_some()
+            && matches!(self.state.overlay, Overlay::Model { .. })
+            && self.state.prompt_available()
+            && matches!(&event, Event::Key(key) if matches!(key.code,crossterm::event::KeyCode::Enter|crossterm::event::KeyCode::Tab))
+        {
+            self.state.model_menu.interrupt_effort();
+            self.state.suppress_repeat = true;
+            return true;
+        }
         // Release reports between a prefix and its suffix are harmless.
         // A paste, focus change, or intercepted key must disarm the handoff.
         let (editor_prefix, copy_prefix) = if matches!(&event, Event::Key(k) if k.kind == crossterm::event::KeyEventKind::Release)
@@ -3130,7 +3144,7 @@ impl Host {
         };
         let highlighted = self.state.has_drag_highlight();
         let dirty = self
-            .handle_chat_event(event, windows, editor_prefix, copy_prefix)
+            .handle_chat_event(event, windows, editor_prefix, copy_prefix, model_press)
             .await;
         if interrupted.is_some() {
             self.state.interrupted_leader = interrupted;
@@ -3223,6 +3237,7 @@ impl Host {
         windows: bool,
         editor_prefix: Option<Box<EditorField>>,
         copy_prefix: Option<Box<clipboard_host::CopyPrefix>>,
+        model_press: Option<ratatui::layout::Position>,
     ) -> bool {
         if matches!(&event, Event::Paste(_) | Event::FocusLost)
             || matches!(&event, Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press)
@@ -4330,6 +4345,16 @@ impl Host {
                     self.start_preview();
                     return true;
                 }
+                if matches!(self.state.overlay, Overlay::Model { .. })
+                    && self.state.prompt_available()
+                {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    for effect in self.model_mouse(mouse, model_press, blocked || selected) {
+                        self.execute_effect(effect).await;
+                    }
+                    return true;
+                }
                 if matches!(
                     self.state.overlay,
                     Overlay::Tabs { .. } | Overlay::Sessions { .. }
@@ -5329,16 +5354,7 @@ impl Host {
                 slot,
                 source,
             } => self.open_pin(session, slot, source).await,
-            Effect::RenameSession { id, title } => {
-                // Only the open manager owns this effect. The active command
-                // has a separate, single-use ticket and a reviewed repo write.
-                if matches!(&self.state.overlay, Overlay::Sessions {
-                    action: crate::tui::sessions::SessionAction::Rename { session_id, editor, .. }, ..
-                } if *session_id == id && editor.text().trim() == title)
-                {
-                    self.rename_session(id, title);
-                }
-            }
+            Effect::RenameSession { id, title } => self.confirm_picker_rename(id, &title),
             Effect::PrepareSessionDelete => self.prepare_session_delete(),
             Effect::DeleteSession { id } => self.delete_session(id).await,
             Effect::RefreshSessions => self.refresh_sessions(),
@@ -5366,6 +5382,7 @@ impl Host {
                     .is_some_and(|(session, requested)| {
                         session == self.session_id && requested == model_id
                     })
+                    && self.state.take_pointer_switch(&model_id)
                 {
                     self.switch_model(model_id, true).await;
                 }
@@ -6854,34 +6871,108 @@ impl Host {
         self.refresh_agent_choices();
     }
 
-    /// T117: persist an inline rename from the `/sessions` manager.
-    ///
-    /// Title-only: `update_session_title` writes the title and bumps
-    /// `updated_at`; the runner, the transcript and a running turn are never
-    /// touched or rebuilt. On success `session_renamed` updates the active
-    /// status-rail title (when the renamed session is displayed), re-sorts the
-    /// manager list and closes rename mode; on failure the inline editor keeps
-    /// its draft and shows the error so Enter retries.
-    fn rename_session(&mut self, id: Uuid, title: String) {
-        let repo = &self.runtime.repository;
-        let result = repo.get_session(id).and_then(|session| {
-            session
-                .filter(|row| row.workspace_path == self.runtime.workspace_key)
-                .ok_or(StorageError::SessionNotFound(id))?;
-            repo.update_session_title(id, title)
-        });
-        match result {
-            Ok(updated) => self.state.session_renamed(&updated),
-            Err(error) => {
-                let message = match error {
-                    StorageError::SessionNotFound(_) => {
-                        "That session no longer exists — press F5 to refresh the list.".to_owned()
-                    }
-                    other => format!("Could not rename the session: {other}"),
-                };
-                self.state.session_rename_failed(id, message);
-            }
+    // Only the open editor owns this effect. A later refresh, a different
+    // editor or a replay without a new Enter cannot authorize a write.
+    fn confirm_picker_rename(&mut self, id: Uuid, title: &str) {
+        let selected = self.state.selected_session_record().cloned();
+        let available =
+            self.state.prompt_available() && !self.quitting && self.terminal_action.is_none();
+        let Overlay::Sessions {
+            action:
+                crate::tui::sessions::SessionAction::Rename {
+                    session_id,
+                    editor,
+                    review,
+                    error,
+                },
+            ..
+        } = &mut self.state.overlay
+        else {
+            return;
+        };
+        if !std::mem::take(&mut review.confirmed)
+            || !available
+            || review.changed
+            || *session_id != id
+            || review.row.id != id
+            || editor.text().trim() != title
+        {
+            return;
         }
+        if !selected.as_ref().is_some_and(|row| review.matches(row)) {
+            review.changed = true;
+            *error = Some(crate::tui::sessions::PickerRename::CHANGED.into());
+            return;
+        }
+        let origin = review.clone();
+        self.apply_picker_rename(&origin, title);
+    }
+
+    fn apply_picker_rename(&mut self, review: &crate::tui::sessions::PickerRename, title: &str) {
+        let repo = &self.runtime.repository;
+        let owner = review.owner.as_ref().filter(|owner| {
+            self.session_id == owner.id
+                && self.state.session_id == Some(owner.id)
+                && self.runner.config().session_id == owner.id
+                && self.runner.config().workspace_root == self.runtime.workspace_root
+                && self
+                    .state
+                    .tabs
+                    .find(owner.id)
+                    .is_some_and(|tab| tab.owns(owner))
+                && owner.workspace_path == self.runtime.workspace_key
+                && self.workspace_identity_matches()
+                && self.runtime.snapshot_manager.history_matches(repo)
+        });
+        let result = match owner {
+            Some(owner) => repo.rename_picker_session(
+                owner,
+                &review.row,
+                review.parent_created,
+                review.archived,
+                title,
+            ),
+            None => Ok(None),
+        };
+        match result {
+            Ok(Some(row)) => self.state.session_renamed(&row),
+            Ok(None) => {
+                if let Overlay::Sessions {
+                    action: crate::tui::sessions::SessionAction::Rename { review, .. },
+                    ..
+                } = &mut self.state.overlay
+                {
+                    review.changed = true;
+                }
+                self.state.session_rename_failed(
+                    review.row.id,
+                    crate::tui::sessions::PickerRename::CHANGED.into(),
+                );
+            }
+            Err(_) => self.state.session_rename_failed(
+                review.row.id,
+                "Unable to save the title. Draft kept. Press Enter to retry.".into(),
+            ),
+        }
+    }
+
+    // Some fixtures simulate another client while an approval owns the input.
+    // They still use the same workspace-scoped conditional storage write.
+    #[cfg(test)]
+    fn rename_session(&mut self, id: Uuid, title: String) {
+        let Ok((sessions, archived)) = self.session_rows() else {
+            return;
+        };
+        let Some(row) = sessions.iter().find(|row| row.id == id) else {
+            return;
+        };
+        let review = crate::tui::sessions::PickerRename::new(
+            row.clone(),
+            self.state.session_id,
+            &sessions,
+            &archived,
+        );
+        self.apply_picker_rename(&review, &title);
     }
 
     /// T117: F5 / Ctrl+R — re-read the session list for the open manager,
@@ -6891,8 +6982,8 @@ impl Host {
         self.delete_review = None;
         match self.session_rows() {
             Ok((sessions, archived)) => {
-                self.state.apply_sessions_refresh(sessions);
                 self.state.set_session_archives(archived);
+                self.state.apply_sessions_refresh(sessions);
                 self.load_session_pins(true);
                 self.prepare_session_delete();
             }

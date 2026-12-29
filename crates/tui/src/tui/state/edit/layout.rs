@@ -209,6 +209,17 @@ impl AppState {
         groups
     }
 
+    /// The number of extra cells a non-clustering terminal can paint
+    /// beyond a two-cell glyph. The logical cursor stays on grapheme
+    /// boundaries regardless of how a particular emulator paints it.
+    pub(in crate::tui) fn excess_emoji_cells(&self, symbol: &str) -> usize {
+        if self.view.wide_emoji || symbol.len() < 6 {
+            return 0;
+        }
+        let joined = Span::raw(symbol).width();
+        expanded_width(symbol, joined).map_or(0, |width| width - joined)
+    }
+
     pub(in crate::tui) fn paint_draft_text(
         &self,
         text: String,

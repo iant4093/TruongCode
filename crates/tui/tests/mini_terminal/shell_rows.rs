@@ -173,6 +173,59 @@ fn wide_emoji_uses_separate_terminal_cells_and_keeps_a_single_editable_grapheme(
 }
 
 #[test]
+fn removing_a_clustered_emoji_clears_split_cells_on_older_terminals() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let (command, _) = Pty::session_fixture(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["● ready"]);
+        term.send(b"\x1b[200~NOTE\x1b[201~");
+        term.wait_for_draft_frame("NOTE");
+        term.wait("H");
+        screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+        screen.parsed = term.mark;
+        let start = screen.parser.screen().cursor_position();
+        term.send("👍🏽".as_bytes());
+        term.wait_for_draft_frame("🏽");
+        term.wait("H");
+        screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+        screen.parsed = term.mark;
+        // A legacy emulator draws both glyphs even if the normal cursor
+        // was measured as a single grapheme. It must still erase both.
+        assert_eq!(
+            screen.parser.screen().cursor_position(),
+            (start.0, start.1 + 2)
+        );
+        assert!(screen.parser.screen().contents().contains("👍🏽"));
+        term.send(b"\x7f!");
+        term.wait_for_draft_frame("!");
+        term.wait("H");
+        screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+        screen.parsed = term.mark;
+        let after = screen.parser.screen().contents();
+        assert!(
+            after.contains("NOTE!") && !after.contains('👍') && !after.contains('🏽'),
+            "{mode}: {after}"
+        );
+        assert_eq!(
+            screen.parser.screen().cursor_position(),
+            (start.0, start.1 + 1)
+        );
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("NOTE"));
+    }
+}
+
+#[test]
 fn live_emoji_width_correction_remeasures_the_same_draft_in_both_layouts() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();
@@ -256,5 +309,70 @@ fn live_emoji_width_correction_remeasures_the_same_draft_in_both_layouts() {
         screen.check(&mut term, &["UNSENT!"], &["👍", "🏽", "λ", "β"]);
         term.shutdown();
         assert!(!Pty::primary(&term.bytes).contains("UNSENT"));
+    }
+}
+
+#[test]
+fn measured_emoji_width_uses_only_fresh_matching_cursor_reports_and_never_saves_an_override() {
+    for (mode, reply, saved, cells) in [
+        ("tui", Some("\x1b[3;10R"), false, 4),
+        ("mini", Some("\x1b[3;8R"), true, 2),
+        ("mini", Some("\x1b[4;8R"), true, 4),
+        ("tui", Some("\x1b[3;9R"), false, 2),
+        ("tui", None, true, 4),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (cmd, _) = Pty::session_fixture(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode, "--detect-emoji-width"],
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let prefs = paths.data_dir.join("tui-view.json");
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let initial = format!(r#"{{"wide_emoji":{saved}}}"#);
+        fs::write(&prefs, &initial).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("👍🏽");
+        term.wait("\x1b[6n");
+        // A private-mode reply is not an answer to our cursor query.
+        term.send(b"\x1b[?2027;0$y");
+        if let Some(reply) = reply {
+            term.send(reply.as_bytes());
+        }
+        let mut screen = WorkbenchScreen::new();
+        screen.check(&mut term, &["● ready"], &["👍", "🏽", "2027;"]);
+        term.send(b"\x1b[200~IN_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("IN_DRAFT");
+        term.wait("H");
+        screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+        screen.parsed = term.mark;
+        let start = screen.parser.screen().cursor_position();
+        term.send("👍🏽".as_bytes());
+        term.wait_for_draft_frame(if cells == 4 { "🏽" } else { "👍" });
+        term.wait("H");
+        screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+        screen.parsed = term.mark;
+        assert_eq!(
+            screen.parser.screen().cursor_position(),
+            (start.0, start.1 + cells),
+            "{mode} {reply:?}"
+        );
+        term.send(b"\x7f!");
+        screen.check(&mut term, &["IN_DRAFT!"], &["👍", "🏽"]);
+        term.shutdown_after_width_measurement();
+        let bytes = String::from_utf8_lossy(&term.bytes);
+        assert_eq!(bytes.matches("\x1b[6n").count(), 1);
+        assert_eq!(bytes.matches(LEAVE).count(), 1);
+        assert!(!Pty::primary(&term.bytes).contains("👍"));
+        assert_eq!(fs::read_to_string(prefs).unwrap(), initial);
     }
 }

@@ -27,6 +27,11 @@ async fn hold_with_args(root: &Path, args: &[&str]) -> Held {
     )).unwrap();
     let db = SqliteRepository::open(database_path(&paths)).unwrap();
     let mut term = Pty::attach(cmd, false);
+    if args.contains(&"--detect-emoji-width") {
+        term.wait("👍🏽");
+        term.wait("\x1b[6n");
+        term.send(b"\x1b[3;10R");
+    }
     let mut screen = WorkbenchScreen::new();
     screen.wait(&mut term, &["Connecting MCP", "Type now"]);
     tokio::time::timeout(Duration::from_secs(6), ready)
@@ -148,7 +153,12 @@ async fn terminal_connecting_mcp_can_quit_before_any_new_session_without_waiting
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_connecting_mcp_uses_the_requested_emoji_cells_before_the_first_turn() {
-    for mode in ["tui", "mini"] {
+    for (mode, flag) in [
+        ("tui", "--wide-emoji"),
+        ("mini", "--wide-emoji"),
+        ("tui", "--detect-emoji-width"),
+        ("mini", "--detect-emoji-width"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let Held {
             mut term,
@@ -156,7 +166,13 @@ async fn terminal_connecting_mcp_uses_the_requested_emoji_cells_before_the_first
             server,
             release,
             mut screen,
-        } = hold_with_args(dir.path(), &[mode, "--wide-emoji"]).await;
+        } = hold_with_args(dir.path(), &[mode, flag]).await;
+        assert_eq!(
+            String::from_utf8_lossy(&term.bytes)
+                .matches("\x1b[6n")
+                .count(),
+            usize::from(flag == "--detect-emoji-width")
+        );
         term.send(b"\x1b[200~FIRST\x1b[201~");
         term.wait_for_draft_frame("FIRST");
         term.wait("H");
@@ -182,7 +198,11 @@ async fn terminal_connecting_mcp_uses_the_requested_emoji_cells_before_the_first
         );
         term.send(b"\x7f!");
         screen.check(&mut term, &["FIRST!"], &["👍", "🏽"]);
-        term.shutdown();
+        if flag == "--detect-emoji-width" {
+            term.shutdown_after_width_measurement();
+        } else {
+            term.shutdown();
+        }
         assert!(!Pty::primary(&term.bytes).contains("FIRST"));
         assert_eq!(server.request_count(), 1);
         server.shutdown().await;

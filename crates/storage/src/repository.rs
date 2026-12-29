@@ -1080,6 +1080,76 @@ impl SqliteRepository {
         })
     }
 
+    /// Rename the exact row that was opened for editing in a workspace list.
+    /// Unlike an active-chat rename, this may target a child or an already
+    /// archived chat. Preserve the original parent and archive decision, and
+    /// distinguish a newly created chat that has reused an imported ID.
+    /// Another writer may append messages without invalidating the title.
+    pub fn rename_picker_session(
+        &self,
+        owner: &SessionRecord,
+        expected: &SessionRecord,
+        parent_created: Option<i64>,
+        archived: bool,
+        title: &str,
+    ) -> Result<Option<SessionRecord>, StorageError> {
+        if owner.workspace_path.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        if expected.workspace_path != owner.workspace_path
+            || expected.parent_id.is_some() != parent_created.is_some()
+            || title.trim().is_empty()
+        {
+            return Ok(None);
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(active) = select_session(&tx, owner.id)? else {
+            return Ok(None);
+        };
+        if active.created_at != owner.created_at
+            || active.parent_id != owner.parent_id
+            || active.workspace_path != owner.workspace_path
+        {
+            return Ok(None);
+        }
+        let Some(row) = select_session(&tx, expected.id)? else {
+            return Ok(None);
+        };
+        if row.workspace_path != expected.workspace_path
+            || row.parent_id != expected.parent_id
+            || row.created_at != expected.created_at
+            || row.mode != expected.mode
+            || row.model_id != expected.model_id
+            || row.title != expected.title
+        {
+            return Ok(None);
+        }
+        if let Some(parent) = row.parent_id {
+            if !select_session(&tx, parent)?.is_some_and(|current| {
+                current.workspace_path == owner.workspace_path
+                    && Some(current.created_at) == parent_created
+            }) {
+                return Ok(None);
+            }
+        }
+        let now_archived = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
+            [row.parent_id.unwrap_or(row.id).to_string()],
+            |record| record.get::<_, bool>(0),
+        )?;
+        if now_archived != archived {
+            return Ok(None);
+        }
+        let changed = if row.title == title {
+            row
+        } else {
+            Self::update_fields_on(&tx, row, Some(title.to_owned()), None, None)?
+        };
+        tx.commit()?;
+        Ok(Some(changed))
+    }
+
     fn update_title_if(
         &self,
         id: Uuid,

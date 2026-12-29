@@ -2,6 +2,291 @@ use super::*;
 use crossterm::event::KeyEventKind;
 use opencode_core::ReasoningEffort::{High, Low, Medium};
 
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use MouseButton::Left;
+use MouseEventKind::{Down, ScrollDown, ScrollUp, Up};
+
+fn model_cell(host: &mut Host, text: &str) -> (u16, u16) {
+    host.state.model_menu.current_effort = host.runner.config().reasoning_effort;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut host.state))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    for y in 0..30 {
+        let row = (0..110)
+            .map(|x| buffer.cell((x, y)).unwrap().symbol())
+            .collect::<String>();
+        if let Some((before, _)) = row.split_once(text) {
+            return (before.chars().count() as u16, y);
+        }
+    }
+    panic!("missing {text}: {}", paint(host));
+}
+
+async fn point_model(host: &mut Host, (column, row): (u16, u16), kind: MouseEventKind) {
+    host.handle_terminal_event(Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .await;
+}
+
+async fn click_model(host: &mut Host, point: (u16, u16)) {
+    point_model(host, point, Down(Left)).await;
+    paint(host);
+    point_model(host, point, Up(Left)).await;
+}
+
+#[tokio::test]
+async fn model_pointer_highlights_first_then_chooses_the_exact_model_in_both_layouts() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = variant_fixture(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.view.mouse_capture = true;
+        host.state.composer.set_text("unsubmitted model question");
+        host.state.open_models();
+        let point = model_cell(&mut host, "test-cheap");
+        assert_eq!(host.state.selected_model().unwrap().id, "test-model");
+        click_model(&mut host, point).await;
+        assert_eq!(host.state.selected_model().unwrap().id, "test-cheap");
+        assert_eq!(host.runner.config().model.id, "test-model");
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        host.handle_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        assert_eq!(host.runner.config().model.id, "test-model");
+        assert!(paint(&mut host).contains("Enter Switch anthropic/test-cheap · or click again"));
+        click_model(&mut host, point).await;
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "unsubmitted model question");
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn model_pointer_scrolls_the_visible_models_and_efforts_and_preserves_keyboard_review() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = variant_fixture(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.open_models();
+        let row = model_cell(&mut host, "test-cheap");
+        point_model(&mut host, (0, 0), ScrollDown).await;
+        assert_eq!(host.state.selected_model().unwrap().id, "test-model");
+        paint(&mut host);
+        point_model(&mut host, row, ScrollDown).await;
+        assert_eq!(host.state.selected_model().unwrap().id, "test-cheap");
+        assert!(paint(&mut host).contains("Enter Switch anthropic/test-cheap"));
+        host_key_plain(&mut host, KeyCode::Right).await;
+        let level = model_cell(&mut host, "Medium");
+        assert!(paint(&mut host).contains("▸ Default"));
+        point_model(&mut host, (0, 0), ScrollDown).await;
+        assert!(paint(&mut host).contains("▸ Default"));
+        point_model(&mut host, level, ScrollDown).await;
+        assert!(paint(&mut host).contains("▸ Low"));
+        point_model(&mut host, level, ScrollUp).await;
+        assert!(paint(&mut host).contains("▸ Default"));
+        click_model(&mut host, level).await;
+        assert_eq!(host.runner.config().model.id, "test-model");
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert!(paint(&mut host).contains("▸ Medium"));
+        if mini {
+            host_key_plain(&mut host, KeyCode::Enter).await;
+        } else {
+            click_model(&mut host, level).await;
+        }
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        assert_eq!(host.runner.config().reasoning_effort, Some(Medium));
+        assert!(host.state.overlay.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn model_pointer_can_review_a_named_pair_and_never_switches_from_the_hint_or_query() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = variant_fixture(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.composer.set_text("keep the draft");
+        host.state.open_models();
+        host_type(&mut host, "test-cheap high").await;
+        let (x, y) = model_cell(&mut host, "Enter Apply anthropic/test-cheap · High");
+        for position in [(x + 4, y), (x + 4, y - 1), (x + 4, y + 2)] {
+            click_model(&mut host, position).await;
+            paint(&mut host);
+            click_model(&mut host, position).await;
+            paint(&mut host);
+            assert_eq!(host.runner.config().model.id, "test-model");
+        }
+        let row = (x + 4, y + 1);
+        click_model(&mut host, row).await;
+        assert!(host.awaiting_confirmation_frame());
+        assert!(paint(&mut host).contains("Enter Apply anthropic/test-cheap · High"));
+        assert!(press_key(&mut host.state, KeyCode::Tab).is_empty());
+        assert_eq!(host.runner.config().model.id, "test-model");
+        click_model(&mut host, row).await;
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        assert_eq!(host.runner.config().reasoning_effort, Some(High));
+        assert_eq!(host.state.composer.text(), "keep the draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn model_pointer_rejects_interrupted_or_stale_second_clicks_and_delayed_keyboard_effects() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "drag",
+        "modified",
+        "up elsewhere",
+        "double down",
+        "held key",
+        "resize",
+        "focus",
+        "overlay",
+        "owner",
+        "catalog",
+        "profile",
+        "agent",
+        "history",
+        "busy",
+        "capture",
+        "mode",
+        "delayed key",
+    ] {
+        let fixture = variant_fixture(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let db = host.runtime.repository.clone();
+        let id = host.session_id;
+        let before = db.get_session(id).unwrap().unwrap();
+        host.state.view.mouse_capture = true;
+        host.state.composer.set_text("kept draft");
+        host.state.open_models();
+        let point = model_cell(&mut host, "test-cheap");
+        click_model(&mut host, point).await;
+        assert!(paint(&mut host).contains("Enter Switch anthropic/test-cheap"));
+        if case == "delayed key" {
+            let effect = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+            host.state.keymap = serde_json::from_str(r#"{"model.dialog.favorite":"f7"}"#).unwrap();
+            host.execute_effect(effect).await;
+        } else {
+            point_model(&mut host, point, Down(Left)).await;
+            let mut release = point;
+            match case {
+                "drag" => point_model(&mut host, point, MouseEventKind::Drag(Left)).await,
+                "up elsewhere" => release.0 += 1,
+                "double down" => point_model(&mut host, point, Down(Left)).await,
+                "held key" => {
+                    host.handle_terminal_event(Event::Key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    )))
+                    .await;
+                }
+                "resize" => {
+                    fork_picker::draw(&mut host, 109, 30);
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                    host.handle_terminal_event(Event::FocusGained).await;
+                }
+                "overlay" => {
+                    host.state.close_overlay();
+                    host.state.open_models();
+                    paint(&mut host);
+                }
+                "owner" => host.state.session_id = Some(Uuid::new_v4()),
+                "catalog" => host
+                    .state
+                    .catalog_models
+                    .iter_mut()
+                    .for_each(|row| row.max_output += 1),
+                "profile" => {
+                    host.state.keymap =
+                        serde_json::from_str(r#"{"model.dialog.favorite":"f7"}"#).unwrap()
+                }
+                "agent" => {
+                    db.set_session_agent(id, Some("coach")).unwrap();
+                }
+                "history" => {
+                    host.state.transcript_epoch = host.state.transcript_epoch.wrapping_add(1)
+                }
+                "busy" => host.state.busy = true,
+                "capture" => host.state.view.mouse_capture = false,
+                "mode" => host.state.mini_replay = Some(40),
+                "modified" => {
+                    host.handle_terminal_event(Event::Mouse(MouseEvent {
+                        kind: Up(Left),
+                        column: point.0,
+                        row: point.1,
+                        modifiers: KeyModifiers::SHIFT,
+                    }))
+                    .await;
+                }
+                _ => unreachable!(),
+            }
+            point_model(&mut host, release, Up(Left)).await;
+        }
+        assert_eq!(host.runner.config().model.id, "test-model", "{case}");
+        assert_eq!(host.state.composer.text(), "kept draft", "{case}");
+        assert_eq!(
+            db.get_session(id).unwrap().unwrap().model_id,
+            before.model_id,
+            "{case}"
+        );
+        assert!(db.load_messages(id).unwrap().is_empty(), "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn model_pointer_cannot_choose_a_hidden_route_and_requires_a_new_click_after_resize() {
+    let provider = MockAnthropic::start().await;
+    let fixture = variant_fixture(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    host.state.open_models();
+    let point = model_cell(&mut host, "test-cheap");
+    click_model(&mut host, point).await;
+    assert!(fork_picker::draw(&mut host, 32, 14).contains("Enlarge for full model"));
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert!(host.state.accept_overlay_selection().is_empty());
+    host.state
+        .model_menu
+        .check_screen(ratatui::layout::Size::new(110, 30));
+    paint(&mut host);
+    click_model(&mut host, point).await;
+    assert_eq!(host.runner.config().model.id, "test-model");
+    assert!(paint(&mut host).contains("Enter Switch anthropic/test-cheap"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.runner.config().model.id, "test-cheap");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 fn paint(host: &mut Host) -> String {
     host.state.model_menu.current_effort = host.runner.config().reasoning_effort;
     fork_picker::draw(host, 110, 30)
@@ -40,6 +325,276 @@ async fn choose(host: &mut Host, model: &str, steps: usize) -> Effect {
         .unwrap_or_else(|| panic!("{screen}"));
     assert!(matches!(effect, Effect::ApplyModelEffort(_)));
     effect
+}
+
+#[tokio::test]
+async fn model_effort_search_chooses_only_a_supported_pair_without_sending_the_draft() {
+    let provider = MockAnthropic::start().await;
+    for (mini, search) in [
+        (false, "anthropic/test-cheap high"),
+        (true, "test-cheap HIGH"),
+        (false, "High test-cheap"),
+    ] {
+        let fixture = variant_fixture(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.composer.set_text("unsent draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        let id = host.session_id;
+        host.state.open_models();
+        host_type(&mut host, search).await;
+        assert_eq!(
+            host.state.selected_model().map(|m| m.id.as_str()),
+            Some("test-cheap"),
+            "{search}"
+        );
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        let screen = paint(&mut host);
+        assert!(
+            screen.contains("Enter Apply anthropic/test-cheap · High"),
+            "{screen}"
+        );
+        assert!(host.state.accept_overlay_selection().is_empty());
+        assert!(press_key(&mut host.state, KeyCode::Tab).is_empty());
+        let effect = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+        assert!(matches!(effect, Effect::ApplyModelEffort(_)));
+        host.execute_effect(effect.clone()).await;
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        assert_eq!(host.runner.config().reasoning_effort, Some(High));
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "unsent draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        let db = host.runtime.repository.clone();
+        let row = db.get_session(id).unwrap().unwrap();
+        assert_eq!(
+            db.session_effort(&row, "build", "test-cheap").unwrap(),
+            Some(Some(High))
+        );
+        assert!(db.load_messages(id).unwrap().is_empty());
+        host.execute_effect(effect).await;
+        assert_eq!(db.get_session(id).unwrap(), Some(row));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn model_effort_search_respects_literal_routes_and_rejects_unsupported_or_ambiguous_pairs() {
+    let provider = MockAnthropic::start().await;
+    let fixture = variant_fixture(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let mut literal = host.state.catalog_models[0].clone();
+    literal.id = "test-cheap high".into();
+    literal.reasoning_efforts = Some(vec![Low]);
+    host.state.catalog_models.push(literal);
+    for (search, expected) in [
+        ("test-cheap high", "test-cheap high"),
+        ("ANTHROPIC/Test-Cheap High", "test-cheap high"),
+        ("high anthropic/test-cheap", "test-cheap"),
+    ] {
+        host.state.open_models();
+        host_type(&mut host, search).await;
+        assert_eq!(host.state.selected_model().unwrap().id, expected);
+        let shown = paint(&mut host);
+        if expected.contains(' ') {
+            assert!(host.state.model_menu.requested_effort().is_none());
+            assert!(!shown.contains("Enter Apply"));
+            assert!(matches!(
+                press_key(&mut host.state,KeyCode::Enter).as_slice(),
+                [Effect::SwitchModel(id)] if id==expected
+            ));
+        } else {
+            assert_eq!(host.state.model_menu.requested_effort(), Some(High));
+            assert!(host
+                .state
+                .model_picker_rows()
+                .iter()
+                .all(|model| model.reasoning_efforts().contains(&High)));
+            host_key_plain(&mut host, KeyCode::Esc).await;
+        }
+    }
+    for (query, warning) in [
+        ("test-cheap high low", "Choose only one reasoning effort"),
+        (
+            "anthropic/test-cheap persistent",
+            "No matching models support that effort",
+        ),
+    ] {
+        host.state.open_models();
+        host_type(&mut host, query).await;
+        assert!(paint(&mut host).contains(warning));
+        assert!(host.state.model_picker_rows().is_empty());
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert_eq!(host.runner.config().model.id, "test-model");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn model_effort_search_rejects_unsafe_pastes_and_can_adjust_after_deliberate_repair() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = variant_fixture(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.open_models();
+        host.state.handle_paste("test-cheap");
+        for query in ["test-cheap", "test-cheap high"] {
+            if query.ends_with(" high") {
+                host.state.handle_paste(" high");
+            }
+            for invalid in ["\nlow", "/model\u{202e}change", &"A".repeat(129)] {
+                assert_eq!(host.state.selected_model().unwrap().id, "test-cheap");
+                paint(&mut host);
+                host.state.handle_paste(invalid);
+                assert_eq!(host.state.model_menu.query, query);
+                assert!(paint(&mut host).contains("Use one line"));
+                assert!(host.state.selected_model().is_none());
+                for key in [
+                    KeyCode::Enter,
+                    KeyCode::Tab,
+                    KeyCode::Right,
+                    KeyCode::Down,
+                    KeyCode::Home,
+                ] {
+                    assert!(press_key(&mut host.state, key).is_empty());
+                }
+                for key in ['a', 'f'] {
+                    assert!(host
+                        .state
+                        .handle_key(
+                            KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL),
+                            Instant::now()
+                        )
+                        .is_empty());
+                }
+                host_key_plain(&mut host, KeyCode::F(5)).await;
+                assert!(paint(&mut host).contains("Use one line"));
+                assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+                host_key_plain(&mut host, KeyCode::Backspace).await;
+                assert_eq!(host.state.model_menu.query, query);
+            }
+        }
+        let label = "Enter Apply anthropic/test-cheap · High";
+        assert!(paint(&mut host).contains(label));
+        host_key_plain(&mut host, KeyCode::Right).await;
+        assert!(paint(&mut host).contains("▸ High"));
+        host_key_plain(&mut host, KeyCode::Left).await;
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert!(paint(&mut host).contains(label));
+        host_key_plain(&mut host, KeyCode::Right).await;
+        host_key_plain(&mut host, KeyCode::Up).await;
+        assert!(paint(&mut host).contains("▸ Medium"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        assert_eq!(host.runner.config().reasoning_effort, Some(Medium));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn model_effort_search_requires_a_complete_current_paint_and_unchanged_profile() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "size",
+        "short",
+        "resize",
+        "focus",
+        "owner",
+        "catalog",
+        "keymap",
+        "held",
+        "moved",
+        "busy",
+        "disk",
+        "agent",
+        "profile after Enter",
+    ] {
+        let fixture = variant_fixture(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        let db = host.runtime.repository.clone();
+        let original = db.get_session(id).unwrap().unwrap();
+        host.state.open_models();
+        host_type(&mut host, "test high").await;
+        assert!(host.awaiting_confirmation_frame());
+        let shown = paint(&mut host);
+        assert!(shown.contains("Enter Apply anthropic/"), "{shown}");
+        match case {
+            "size" => assert!(fork_picker::draw(&mut host, 32, 13).contains("Enlarge")),
+            "short" => assert!(!fork_picker::draw(&mut host, 110, 6).contains("Enter Apply")),
+            "resize" => host
+                .state
+                .model_menu
+                .check_screen(ratatui::layout::Size::new(109, 30)),
+            "focus" => host.state.directory_blurred = true,
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "catalog" => host
+                .state
+                .catalog_models
+                .iter_mut()
+                .for_each(|m| m.max_output += 1),
+            "keymap" => {
+                host.state.keymap =
+                    serde_json::from_str(r#"{"model.dialog.favorite":"f7"}"#).unwrap()
+            }
+            "held" => {
+                for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                    let key = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, kind);
+                    assert!(host.state.handle_key(key, Instant::now()).is_empty());
+                }
+                host_key(&mut host, KeyCode::Enter, KeyModifiers::CONTROL).await;
+            }
+            "moved" => host_key_plain(&mut host, KeyCode::Down).await,
+            "busy" => host.state.busy = true,
+            "disk" | "agent" | "profile after Enter" => {
+                let effect = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+                match case {
+                    "disk" => {
+                        let file = fixture.paths.model_catalog.as_ref().unwrap();
+                        let catalog = std::fs::read_to_string(file).unwrap();
+                        std::fs::write(file, catalog.replace("max_output = ", "max_output = 1 # "))
+                            .unwrap();
+                    }
+                    "agent" => {
+                        db.set_session_agent(id, Some("coach")).unwrap();
+                    }
+                    _ => {
+                        host.state.keymap =
+                            serde_json::from_str(r#"{"model.dialog.favorite":"f7"}"#).unwrap()
+                    }
+                }
+                host.execute_effect(effect).await;
+            }
+            _ => unreachable!(),
+        }
+        if !matches!(case, "held" | "disk" | "agent" | "profile after Enter") {
+            assert!(
+                press_key(&mut host.state, KeyCode::Enter).is_empty(),
+                "{case}"
+            );
+        }
+        assert_eq!(host.runner.config().model.id, "test-model", "{case}");
+        assert_eq!(host.runner.config().reasoning_effort, Some(Low), "{case}");
+        assert_eq!(
+            db.get_session(id).unwrap().unwrap().model_id,
+            original.model_id,
+            "{case}"
+        );
+        assert!(
+            db.session_effort(&original, "build", "test-model")
+                .unwrap()
+                .is_none(),
+            "{case}"
+        );
+        assert!(db.load_messages(id).unwrap().is_empty(), "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
 }
 
 #[tokio::test]

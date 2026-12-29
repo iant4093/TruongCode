@@ -1929,11 +1929,12 @@ function ComposerImpl({
     !workspaceReview && !value && !quotes.length && !attachments.length && keymap.byChord.Enter === 'composerSend'
     ? reviewFirstQueued : undefined;
   const hold = busy && onHold && currentPrompt && mentionable && !workspaceReview && !sessionFindOpen;
-  // Quotes and files share a small scroll area in compact windows. Expose
-  // the new manual action once, leaving focus and subsequent scrolling alone.
-  const heldTray = hold && hasQuotes ? attachments[0]?.id ?? quotes[0]?.id : undefined;
+  // Adding another quote or closing a comment editor can push Hold below
+  // the compact tray. Reveal it once per change, leaving manual scroll alone.
+  const heldTray = hold && hasQuotes ? [attachments[0]?.id, ...quotes.map(quote => quote.id)].join('/') : undefined;
   const revealedTray = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
+    if (editingComment) revealedTray.current = undefined;
     if (!heldTray || revealedTray.current === heldTray) return;
     revealedTray.current = heldTray;
     const button = wrapRef.current?.querySelector('.composer-hold button');
@@ -1941,13 +1942,15 @@ function ComposerImpl({
     if (!button || !list || list.contains(document.activeElement)) return;
     revealInComposer(button.closest('.composer-attachments'), button);
     revealInComposer(list, button);
-  }, [heldTray]);
+  }, [heldTray, editingComment]);
   const attachmentCount = (
     <span className="composer-attachments-count" aria-hidden="true" data-testid="composer-attachments-count">
       {attachments.length}/{MAX_ATTACHMENT_COUNT}
     </span>
   );
+  const quoteOnlyHold = !!hold && !attachments.length && quoteWaitingForPrompt;
   const busyHint = queueReview ? 'Enter reviews the first queued prompt' :
+    quoteOnlyHold ? 'Add text or hold for review' :
     quotes.some(isHeldQuote) ? 'Send restored quotes when idle' :
     hold && attachments.length ? 'Send files when idle' : keys.busy;
   // Quick Open covers the editor. Only inspect the selection while it is
@@ -3656,7 +3659,7 @@ function ComposerImpl({
           aria-keyshortcuts={[keys.aria, voiceReady?.aria, canSearch && 'Shift+ArrowUp', reviewShortcut && 'F4',
             queueEdit && ariaKeyshortcutsForChord('Mod+ArrowUp', keymap.isMac),
             popupOpen && items.length > 0 && pickerAliases(keymap)].filter(Boolean).join(' ') || undefined}
-          title={[queueReview ? busyHint : busy ? keys.promptBusy : keys.promptIdle,
+          title={[queueReview || quoteOnlyHold ? busyHint : busy ? keys.promptBusy : keys.promptIdle,
             voiceReady && voiceReady.label + ' dictates into this draft', historyCount > 0 && !popupOpen &&
             (historyCursor === null ? '↑ at the start recalls sent prompts' : '↑ or ↓ at either end moves through sent prompts'),
             canSearch && 'Shift+↑ searches sent prompts',

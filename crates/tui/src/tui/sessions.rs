@@ -329,6 +329,82 @@ impl SessionTitleEditor {
     }
 }
 
+/// The exact row and local chat that owned an inline rename at F2.
+/// Refreshing the list must never silently replace this review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerRename {
+    pub(super) row: SessionRecord,
+    pub(super) owner: Option<SessionRecord>,
+    pub(super) parent_created: Option<i64>,
+    pub(super) archived: bool,
+    pub(super) confirmed: bool,
+    pub(super) changed: bool,
+}
+
+impl PickerRename {
+    pub(super) const CHANGED: &'static str =
+        "Chat changed. Draft kept. Esc to cancel, then F5 to refresh and F2 to edit again.";
+
+    pub(super) fn new(
+        row: SessionRecord,
+        owner: Option<Uuid>,
+        sessions: &[SessionRecord],
+        archived: &HashSet<Uuid>,
+    ) -> Self {
+        let find = |id| sessions.iter().find(|record| record.id == id);
+        Self {
+            owner: owner.and_then(find).cloned(),
+            parent_created: row.parent_id.and_then(find).map(|parent| parent.created_at),
+            archived: archived.contains(&row.parent_id.unwrap_or(row.id)),
+            row,
+            confirmed: false,
+            changed: false,
+        }
+    }
+
+    pub(super) fn matches(&self, current: &SessionRecord) -> bool {
+        current.id == self.row.id
+            && current.created_at == self.row.created_at
+            && current.workspace_path == self.row.workspace_path
+            && current.parent_id == self.row.parent_id
+            && current.title == self.row.title
+            && current.mode == self.row.mode
+            && current.model_id == self.row.model_id
+    }
+
+    pub(super) fn conflict_message(&self, sessions: &[SessionRecord]) -> &'static str {
+        if sessions.iter().any(|session| session.id == self.row.id) {
+            Self::CHANGED
+        } else {
+            // The chat may have moved to another workspace. We only know
+            // that this picker can no longer offer it as a rename target.
+            "That chat no longer exists in this list. Draft kept. Esc to cancel."
+        }
+    }
+
+    pub(super) fn refresh(&mut self, sessions: &[SessionRecord], archived: &HashSet<Uuid>) {
+        self.confirmed = false;
+        let find = |id| sessions.iter().find(|row| row.id == id);
+        let same_owner = self.owner.as_ref().is_none_or(|owner| {
+            find(owner.id).is_some_and(|current| {
+                current.created_at == owner.created_at
+                    && current.workspace_path == owner.workspace_path
+                    && current.parent_id == owner.parent_id
+            })
+        });
+        let same_parent = self.row.parent_id.is_none_or(|id| {
+            find(id).is_some_and(|row| {
+                row.workspace_path == self.row.workspace_path
+                    && Some(row.created_at) == self.parent_created
+            })
+        });
+        self.changed |= !same_owner
+            || !same_parent
+            || self.archived != archived.contains(&self.row.parent_id.unwrap_or(self.row.id))
+            || !find(self.row.id).is_some_and(|current| self.matches(current));
+    }
+}
+
 /// Inline sub-mode of the `/sessions` overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionAction {
@@ -339,6 +415,8 @@ pub enum SessionAction {
     Rename {
         /// Session being renamed (fixed while the editor is open).
         session_id: Uuid,
+        /// Original selection and owner, independent of the live list.
+        review: Box<PickerRename>,
         /// Inline single-line title editor.
         editor: SessionTitleEditor,
         /// Inline validation or persistence error; cleared on the next edit.
@@ -843,6 +921,12 @@ mod tests {
         let editor = SessionTitleEditor::prefilled("Old");
         let rename = SessionAction::Rename {
             session_id: id,
+            review: Box::new(PickerRename::new(
+                record(id, "Old", AgentMode::Build, "model", 1),
+                None,
+                &[],
+                &HashSet::new(),
+            )),
             editor: editor.clone(),
             error: None,
         };
