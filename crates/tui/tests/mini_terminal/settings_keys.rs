@@ -1,5 +1,76 @@
 use super::*;
 
+#[test]
+fn external_editor_profile_honors_remap_and_disable_in_both_layouts() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["mini", "tui"] {
+        for disabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let editor = root.join("test editor.sh");
+            fs::write(
+                &editor,
+                r#"#!/bin/sh
+set -eu
+test -t 0
+test -t 1
+test -t 2
+echo called >> "$HOME/calls"
+seed=$(cat "$1")
+printf 'edited <%s>' "$seed" > "$1"
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut cmd =
+                Pty::fixture_command(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+            cmd.env("VISUAL", "").env("EDITOR", &editor);
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("data"),
+                root.join("project"),
+            );
+            let profile = if disabled {
+                r#"{"keybinds":{"editor_open":"none"}}"#
+            } else {
+                r#"{"keybinds":{"prompt.editor":"<leader>z"}}"#
+            };
+            let keys = paths.data_dir.join("tui-keys.json");
+            fs::write(&keys, profile).unwrap();
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let id = db.list_sessions().unwrap()[0].id;
+            let original = db.load_messages(id).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            term.send(b"PRIVATE_DRAFT\x18e_IDLE");
+            screen.check(&mut term, &["PRIVATE_DRAFT_IDLE"], &["edited <"]);
+            let calls = root.join("calls");
+            assert!(!calls.exists());
+            let expected = if disabled {
+                // Disabling the chord keeps the typed slash command available.
+                // The live picker must still guard the result on return.
+                term.send(&[0x7f; "PRIVATE_DRAFT_IDLE".len()]);
+                term.send(b"/editor");
+                screen.wait(&mut term, &["/editor"]);
+                term.send(b"\r");
+                "edited <>"
+            } else {
+                term.send(b"\x18z");
+                "edited <PRIVATE_DRAFT_IDLE>"
+            };
+            term.wait(LEAVE);
+            term.wait(ENTER);
+            screen.wait(&mut term, &[expected, "RECENT_REPLY"]);
+            assert_eq!(fs::read_to_string(calls).unwrap(), "called\n");
+            term.shutdown();
+            assert!(!Pty::primary(&term.bytes).contains("PRIVATE_DRAFT"));
+            assert_eq!(db.load_messages(id).unwrap(), original);
+            assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prompt_navigation_profile_keeps_recall_and_staged_files_private_in_both_layouts() {
     const PROFILE: &str = r#"{"keybinds":{
@@ -75,6 +146,78 @@ async fn prompt_navigation_profile_keeps_recall_and_staged_files_private_in_both
             assert!(!primary.contains(private), "mode={mode}");
         }
         server.shutdown().await;
+    }
+}
+
+#[test]
+fn autocomplete_profile_owns_only_the_visible_popup_in_both_layouts() {
+    let profile = r#"{"keybinds":{
+        "prompt.autocomplete.prev":["up","ctrl+p"],
+        "prompt.autocomplete.next":["down","ctrl+n"],
+        "prompt.autocomplete.hide":"f4",
+        "prompt.autocomplete.select":"f5",
+        "prompt.autocomplete.complete":"f6"
+    }}"#;
+    for mode in ["mini", "tui"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        fs::write(&keys, profile).unwrap();
+        fs::write(
+            paths.workspace_root.join("choice_unique.txt"),
+            "PRIVATE_FILE_CONTENT",
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let original = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/");
+        screen.wait(&mut term, &["▸ /plan ", "F5 choose"]);
+        term.send(b"\x0e");
+        screen.wait(&mut term, &["▸ /build "]);
+        term.send(b"\x10");
+        screen.wait(&mut term, &["▸ /plan "]);
+        term.send(b"hel");
+        screen.wait(&mut term, &["▸ /help ", "/hel · F5 choose"]);
+        // Buffered Return must not accept an alias before its new text paints.
+        term.send(b"\x1b[15~\r");
+        screen.check(
+            &mut term,
+            &["▸ /help ", "/help · F5 choose"],
+            &["keymap & commands"],
+        );
+        term.send(b"\r");
+        screen.wait(&mut term, &["keymap & commands"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["RECENT_REPLY"], &["keymap & commands"]);
+        term.send(b"ask @choice_un");
+        screen.check(
+            &mut term,
+            &["▸ choice_unique.txt", "F6 fill"],
+            &["Searching workspace", "PRIVATE_FILE_CONTENT"],
+        );
+        term.send(b"\x1b[17~\r");
+        screen.check(
+            &mut term,
+            &["ask choice_unique.txt"],
+            &["▸ choice_unique.txt", "PRIVATE_FILE_CONTENT"],
+        );
+        term.send(b"\x10");
+        screen.wait(&mut term, &["Commands"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["ask choice_unique.txt"], &["Commands"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), original);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("choice_unique") && !primary.contains("PRIVATE_FILE_CONTENT"));
     }
 }
 

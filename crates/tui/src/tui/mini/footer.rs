@@ -54,6 +54,30 @@ fn session_key(state: &AppState) -> String {
         .unwrap_or("/sessions")
         .to_owned()
 }
+fn leader_guide(state: &AppState, room: usize) -> String {
+    let live = state.leader_controls();
+    let line = |compact: bool| {
+        live.iter()
+            .filter(|(_, label)| !compact || *label != "models")
+            .map(|(key, label)| format!(" {key} {label}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let actions = line(false);
+    if let Some(key) = state.idle_editor_suffix() {
+        let extra = format!("  {key} editor when idle");
+        // Keep the qualifier together with its key. A truncated notice
+        // would suggest the editor was already available.
+        for mut row in [actions.clone(), line(true)] {
+            if row.len() + extra.len() <= room {
+                row.push_str(&extra);
+                return row;
+            }
+        }
+    }
+    actions
+}
+
 fn compact_title(state: &AppState, status: &str, room: usize) -> String {
     if state.leader_pending() {
         return format!(" {}   ? guide   Esc cancel", state.leader_label());
@@ -232,12 +256,7 @@ impl Preview {
         let status = counted.as_deref().unwrap_or(status);
         let controls;
         let action = if leader {
-            controls = state
-                .leader_controls()
-                .into_iter()
-                .map(|(key, label)| format!(" {key} {label}"))
-                .collect::<Vec<_>>()
-                .join(" ");
+            controls = leader_guide(state, room);
             controls.as_str()
         } else if state.quit_armed {
             " Press Ctrl+C or Esc again to quit"

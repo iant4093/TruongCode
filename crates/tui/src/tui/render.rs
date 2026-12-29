@@ -4438,9 +4438,9 @@ fn footer_with_hint(
     }
     match &state.overlay {
         Overlay::Slash { .. } => {
-            add_key_hint(&mut spans, "↑ ↓", "select", theme);
-            add_key_hint(&mut spans, "Enter / Tab", "run", theme);
-            add_key_hint(&mut spans, "Esc", "close", theme);
+            add_completion_hint(state, &mut spans, "↑ ↓", "select", theme);
+            add_completion_hint(state, &mut spans, "Enter / Tab", "run", theme);
+            add_completion_hint(state, &mut spans, "Esc", "close", theme);
             if state.view.mouse_capture && state.composer.plain_queue_input() {
                 add_key_hint(&mut spans, "Click / wheel", "select", theme);
             }
@@ -4458,16 +4458,16 @@ fn footer_with_hint(
                 .get(*selected)
                 .filter(|row| row.path.ends_with('/') && state.direct_command_id().is_some())
             {
-                add_key_hint(&mut spans, "↑ ↓", "select", theme);
+                add_completion_hint(state, &mut spans, "↑ ↓", "select", theme);
                 if row.path != *query {
-                    add_key_hint(&mut spans, "Tab", "browse folder", theme);
+                    add_completion_hint(state, &mut spans, "Tab", "browse folder", theme);
                 }
-                add_key_hint(&mut spans, "Enter", "choose folder", theme);
+                add_completion_hint(state, &mut spans, "Enter", "choose folder", theme);
                 if state.view.mouse_capture && state.path_pointer_origin(*token_start) {
                     add_key_hint(&mut spans, "Click / wheel", "select", theme);
                 }
             }
-            add_key_hint(&mut spans, "Esc", "close", theme);
+            add_completion_hint(state, &mut spans, "Esc", "close", theme);
         }
         Overlay::Files {
             query,
@@ -4475,18 +4475,17 @@ fn footer_with_hint(
             matches,
             token_start,
         } if state.file_menu.directory => {
-            add_key_hint(&mut spans, "↑ ↓", "select", theme);
+            add_completion_hint(state, &mut spans, "↑ ↓", "select", theme);
             if query.is_empty() && state.file_menu.is_recent(*selected) {
                 add_key_hint(&mut spans, "Ctrl+D", "forget recent", theme);
             }
-            add_key_hint(&mut spans, "Tab", "browse folder", theme);
-            let action = if state.file_menu.navigated || query.is_empty() {
-                "insert path"
+            add_completion_hint(state, &mut spans, "Tab", "browse folder", theme);
+            if state.file_menu.navigated || query.is_empty() {
+                add_completion_hint(state, &mut spans, "Enter", "insert path", theme);
             } else {
-                "use typed path"
-            };
-            add_key_hint(&mut spans, "Enter", action, theme);
-            add_key_hint(&mut spans, "Esc", "close", theme);
+                add_key_hint(&mut spans, "Enter", "use typed path", theme);
+            }
+            add_completion_hint(state, &mut spans, "Esc", "close", theme);
             if state.view.mouse_capture
                 && !matches.is_empty()
                 && state.path_pointer_origin(*token_start)
@@ -4500,21 +4499,28 @@ fn footer_with_hint(
             matches,
             token_start,
         } => {
-            add_key_hint(&mut spans, "↑ ↓", "select", theme);
+            add_completion_hint(state, &mut spans, "↑ ↓", "select", theme);
             let row = matches.get(*selected);
             let worker = state.selected_worker().is_some();
             let folder = row.filter(|row| row.path.ends_with('/'));
             let ranged = super::file_search::mention_query(query).1
                 && row.is_some_and(|file| file.path != *query);
             if worker {
-                add_key_hint(&mut spans, "Enter / Tab", "insert worker name", theme);
+                add_completion_hint(
+                    state,
+                    &mut spans,
+                    "Enter / Tab",
+                    "insert worker name",
+                    theme,
+                );
             } else if let Some(folder) = folder {
                 if folder.path != *query {
-                    add_key_hint(&mut spans, "Tab", "browse folder", theme);
+                    add_completion_hint(state, &mut spans, "Tab", "browse folder", theme);
                 }
-                add_key_hint(&mut spans, "Enter", "insert path", theme);
+                add_completion_hint(state, &mut spans, "Enter", "insert path", theme);
             } else {
-                add_key_hint(
+                add_completion_hint(
+                    state,
                     &mut spans,
                     "Enter / Tab",
                     if ranged {
@@ -4525,7 +4531,7 @@ fn footer_with_hint(
                     theme,
                 );
             }
-            add_key_hint(&mut spans, "Esc", "close", theme);
+            add_completion_hint(state, &mut spans, "Esc", "close", theme);
             if !ranged && folder.is_none() && !worker {
                 add_key_hint(&mut spans, "#2-8", "choose lines", theme);
             }
@@ -5416,6 +5422,24 @@ fn footer_with_hint(
     Line::from(spans)
 }
 
+fn add_completion_hint(
+    state: &AppState,
+    spans: &mut Vec<Span<'static>>,
+    key: &str,
+    label: &str,
+    theme: &Theme,
+) {
+    match state.keymap.popup_hint(key) {
+        None => add_key_hint(spans, key, label, theme),
+        Some(keys) if keys.is_empty() => {}
+        Some(keys) if label == "run" && state.keymap.popup_fills() => {
+            add_key_hint(spans, &keys, "choose", theme);
+            add_key_hint(spans, "Enter", "confirm fill", theme);
+        }
+        Some(keys) => add_key_hint(spans, &keys, label, theme),
+    }
+}
+
 fn add_key_hint(spans: &mut Vec<Span<'static>>, key: &str, label: &str, theme: &Theme) {
     if !spans.is_empty() {
         spans.push(Span::styled(" · ", Style::new().fg(theme.border)));
@@ -5556,7 +5580,7 @@ fn render_slash_popup(
         format!(" /{query} ")
     };
     frame.render_widget(Clear, rect);
-    let mut block = popup_block(title, theme);
+    let mut block = popup_block(state.keymap.popup_title(title, rect.width), theme);
     // At the one-row boundary the composer already supplies a divider.
     // Share it so the last command stays visible and clickable, including
     // when a project command replaces a built-in at the end of the list.
@@ -5568,7 +5592,9 @@ fn render_slash_popup(
     if inner.width == 0 || inner.height == 0 {
         return None;
     }
-    let mut labels = ((state.view.mouse_capture || state.command_input.is_some())
+    let mut labels = ((state.view.mouse_capture
+        || state.command_input.is_some()
+        || state.keymap.has_popup_keys())
         && state.prompt_available())
     .then(|| CompletionLabels::new(rect));
     let total_width = usize::from(inner.width);
@@ -5775,7 +5801,11 @@ fn render_file_popup(
         } else {
             "Enter typed path"
         };
-        let usual = if rect.width < 54 {
+        let usual = if state.keymap.has_popup_keys() {
+            state
+                .keymap
+                .popup_title(format!(" /cd{status} "), rect.width)
+        } else if rect.width < 54 {
             format!(" /cd{status} · Tab drill ")
         } else {
             format!(" /cd{status} · Tab drill · ↑↓ choose · {action} ")
@@ -5795,7 +5825,11 @@ fn render_file_popup(
             usual
         }
     } else {
-        let mut hint = if !workers.is_empty() && !matches.is_empty() && rect.width >= 54 {
+        let mut hint = if !workers.is_empty()
+            && !matches.is_empty()
+            && rect.width >= 54
+            && !state.keymap.has_popup_keys()
+        {
             " · ↑ workers".to_owned()
         } else {
             String::new()
@@ -5811,14 +5845,15 @@ fn render_file_popup(
                 }
             }
         }
-        if query.is_empty() {
+        let title = if query.is_empty() {
             format!(" files{status}{hint} ")
         } else {
             let budget = usize::from(rect.width)
                 .saturating_sub(status.chars().count() + Span::raw(&hint).width() + 6);
             let query = tail_display(&markdown::sanitize(query), budget);
             format!(" @{query}{status}{hint} ")
-        }
+        };
+        state.keymap.popup_title(title, rect.width)
     };
     frame.render_widget(Clear, rect);
     let block = popup_block(title, theme);
@@ -5906,9 +5941,7 @@ fn render_file_popup(
             .map(|line| line.style(Style::new().fg(theme.accent))),
     );
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
-    let mut labels = state
-        .view
-        .mouse_capture
+    let mut labels = (state.view.mouse_capture || state.keymap.has_popup_keys())
         .then(|| CompletionLabels::new(rect));
     let mut worker = None;
     let row_at = |position: usize| {

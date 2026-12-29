@@ -161,7 +161,11 @@ impl Editor {
                     Action::FindPrevious => Some("Shift+Enter always selects the previous match."),
                     _ => None,
                 },
-                prefix: if action == Action::Leader || action.scope() == super::Scope::Queue {
+                prefix: if action == Action::Leader
+                    || matches!(
+                        action.scope(),
+                        super::Scope::Queue | super::Scope::Autocomplete
+                    ) {
                     String::new()
                 } else {
                     self.base.prefix(self.view)
@@ -205,6 +209,10 @@ impl Editor {
                     } else {
                         "With an empty draft, Enter pauses and reviews the queue."
                     }.to_owned());
+                } else if action.scope() == super::Scope::Pip {
+                    lines.push("Only while a video is in picture-in-picture. The usual chat shortcut still works outside the player.".to_owned());
+                } else if action.scope() == super::Scope::Autocomplete {
+                    lines.push("Only in a completion list. A custom shortcut fills a slash command. Press Enter to confirm it.".to_owned());
                 } else if action.scope() == super::Scope::Find {
                     let behavior = if next.find_enter_cycles() {
                         "Enter selects the next match. Tab jumps to it."
@@ -261,7 +269,7 @@ impl Editor {
             active
         };
         if let Some(key) = stroke {
-            if key.token().is_none() || key.reserved() || !key.accepted_by(action) {
+            if key.config_token().is_none() || key.reserved() || !key.accepted_by(action) {
                 self.note = Some("Unavailable key. Try a different shortcut.".into());
                 return;
             }
@@ -351,7 +359,7 @@ impl Editor {
         if let Phase::Record { operation, chord } = self.phase {
             if let Some(action) = picked.filter(|_| painted) {
                 if action != Action::Leader
-                    && action.scope() == super::Scope::Prompt
+                    && matches!(action.scope(), super::Scope::Prompt | super::Scope::Pip)
                     && !chord
                     && self.base.is_leader(self.view, key)
                 {

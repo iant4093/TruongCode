@@ -485,6 +485,8 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
                     details = format!("Ctrl+N Batch · {details}");
                     "↑↓ j/k Move  Enter Edit  ←→ Item  + Add\nDel  F10 Review  Esc Back  Ctrl+C Cancel"
                 }
+            } else if focused.is_some_and(|field| field.empty_count()) {
+                "↑↓ j/k Move  Y/Enter Edit  0–9 Type\nF10 Review   Esc Back   Ctrl+C Cancel"
             } else if focused.is_some_and(|field| field.switch()) {
                 "↑↓ j/k Move  Enter Toggle  Del Clear\nF10 Review   Esc Back   Ctrl+C Cancel"
             } else {

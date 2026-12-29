@@ -3,7 +3,8 @@
 use super::Host;
 use crate::tui::{
     completions::{SlashCommand, SlashCommandKind},
-    state::{AppState, Overlay},
+    keymap::{Action, PopupKey},
+    state::{AppState, Effect, Overlay},
     tabs::Identity,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
@@ -165,6 +166,7 @@ impl Labels {
 struct Owner {
     tab: Identity,
     workspace: Weak<()>,
+    revision: Weak<()>,
     job: u64,
     stamp: u64,
 }
@@ -213,6 +215,8 @@ impl Owner {
         }
         let mut hash = DefaultHasher::new();
         state.transcript_epoch.hash(&mut hash);
+        state.pending_files.batch_id().hash(&mut hash);
+        state.worker_parent.hash(&mut hash);
         state.workspace_root.hash(&mut hash);
         state.active_agent.hash(&mut hash);
         state.mode.as_str().hash(&mut hash);
@@ -226,6 +230,7 @@ impl Owner {
         Some(Self {
             tab: state.tabs.find(host.session_id)?.identity(),
             workspace: Arc::downgrade(&host.checkout_owner),
+            revision: state.composer.projection_revision(),
             job: host.job_seq,
             stamp: hash.finish(),
         })
@@ -237,6 +242,7 @@ impl PartialEq for Owner {
             && self.job == other.job
             && self.stamp == other.stamp
             && self.workspace.ptr_eq(&other.workspace)
+            && self.revision.ptr_eq(&other.revision)
     }
 }
 
@@ -287,6 +293,9 @@ pub(super) struct Pointer {
     frame: Option<Box<Frame>>,
     pressed: Option<(u16, u16)>,
     choice: Option<(Owner, Target)>,
+    // Filled by an alias, awaiting a fresh physical Enter. No template,
+    // filename or command arguments are retained with this receipt.
+    prefill: Option<(Owner, Target)>,
     pub(super) waiting: bool,
 }
 
@@ -300,7 +309,7 @@ impl Pointer {
     pub(super) fn invalidate(&mut self) {
         self.frame = None;
         self.pressed = None;
-        self.waiting |= self.choice.is_some();
+        self.waiting |= self.choice.is_some() || self.prefill.is_some();
     }
 
     pub(super) fn take_press(&mut self) -> Option<(u16, u16)> {
@@ -410,7 +419,9 @@ impl Host {
             self.completion_pointer = Pointer::default();
             return;
         };
-        let next = Owner::capture(self)
+        let next = (self.state.view.mouse_capture || self.state.keymap.has_popup_keys())
+            .then(|| Owner::completion(self))
+            .flatten()
             .and_then(|owner| {
                 self.state
                     .completion_labels
@@ -439,7 +450,7 @@ impl Host {
         pressed: Option<(u16, u16)>,
     ) -> bool {
         use MouseEventKind::{Down, ScrollDown, ScrollUp, Up};
-        if !self.state.prompt_available() {
+        if !self.state.view.mouse_capture || !self.state.prompt_available() {
             return false;
         }
         let point = (mouse.column, mouse.row);
@@ -534,8 +545,223 @@ impl Host {
             }
             *row
         };
+        self.completion_pointer.prefill = None;
         self.completion_pointer.choice = Some((frame.owner.clone(), target));
         true
+    }
+
+    // Resolve an alternate key against the exact painted row, not just its
+    // index. Navigation may start on an abbreviated path. Choosing it still
+    // requires a complete visible label and the normal checked file picker.
+    fn popup_target(&self, navigation: bool) -> Option<Target> {
+        let pointer = &self.completion_pointer;
+        if pointer.waiting
+            || self.state.picker_barrier
+            || self.state.context_paint_pending()
+            || self.state.directory_blurred
+            || self.state.leader_pending()
+            || self.state.worker_parent.is_some()
+            || !self.state.tab_idle()
+            || self.active_job.is_some()
+        {
+            return None;
+        }
+        let frame = pointer.frame.as_ref()?;
+        let pos = Target::selection(&self.state)?;
+        let row = Target::at(&self.state, pos)?;
+        if frame.selected != pos
+            || Owner::completion(self).as_ref() != Some(&frame.owner)
+            || !frame
+                .labels
+                .rows
+                .iter()
+                .chain(frame.labels.abbreviated.iter().filter(|_| navigation))
+                .any(|(_, shown)| *shown == row)
+            || pointer
+                .choice
+                .as_ref()
+                .is_some_and(|(owner, target)| *owner != frame.owner || *target != row)
+            || !self.directory_owner()
+            || !self.directory_policy_current()
+        {
+            return None;
+        }
+        Some(row)
+    }
+
+    fn fill_slash_suggestion(&mut self, index: usize) {
+        let Some(command) = self.state.commands.get(index) else {
+            return;
+        };
+        // Never convert an abbreviation to a different local alias, expand
+        // a template, run a command, or claim that generated text was typed.
+        if opencode_integrations::config::validate_command_name_format(&command.name).is_err()
+            || self
+                .state
+                .local_alias(&command.name)
+                .is_some_and(|name| name != command.name)
+            || self
+                .state
+                .commands
+                .iter()
+                .filter(|row| row.name.eq_ignore_ascii_case(&command.name))
+                .count()
+                != 1
+        {
+            return;
+        }
+        let text = format!("/{}", command.name);
+        if !self.state.composer.chars().iter().copied().eq(text.chars()) {
+            let end = self.state.composer.chars().len();
+            self.state.composer.replace_token(0, end, &text);
+            self.state.command_input = None;
+            self.state.refresh_completion_overlay();
+        }
+        let Overlay::Slash {
+            matches, selected, ..
+        } = &mut self.state.overlay
+        else {
+            return;
+        };
+        let Some(position) = matches.iter().position(|i| *i == index) else {
+            return;
+        };
+        *selected = position;
+        self.completion_pointer.prefill =
+            Owner::completion(self).zip(Target::at(&self.state, position));
+    }
+
+    // Returning None preserves the original key event and physical ownership
+    // checks. An alternate shortcut never creates an Enter or Tab event.
+    pub(super) fn popup_shortcut(
+        &mut self,
+        key: KeyEvent,
+        interrupted: bool,
+    ) -> Option<Vec<Effect>> {
+        use Action::*;
+        if !self.state.overlay.is_completion()
+            || !self.state.prompt_available()
+            || self.state.leader_pending()
+        {
+            return None;
+        }
+        let enter = key.code == KeyCode::Enter && key.modifiers.is_empty();
+        // An unselected /cd argument is a literal path. Only a deliberate
+        // row choice moves the physical Enter into the completion scope.
+        if enter
+            && self.state.file_menu.directory
+            && !self.state.file_menu.navigated
+            && matches!(&self.state.overlay,Overlay::Files{query,..} if !query.is_empty())
+        {
+            return None;
+        }
+        let confirming = self.completion_pointer.prefill.is_some() && enter;
+        // A hidden, empty or ineligible list cannot offer a mapped dismissal.
+        // Preserve a way out even if Escape has been replaced in this profile.
+        if key.kind == KeyEventKind::Press
+            && key.code == KeyCode::Esc
+            && key.modifiers.is_empty()
+            && (self.completion_pointer.frame.is_none()
+                || self.state.command_input.is_none()
+                    && self.completion_pointer.prefill.is_none()
+                    && matches!(self.state.overlay, Overlay::Slash { .. }))
+        {
+            return None;
+        }
+        if self.completion_pointer.prefill.is_some() && key.code == KeyCode::Tab {
+            return Some(Vec::new());
+        }
+        let action = if confirming {
+            AutocompleteSelect
+        } else {
+            match self.state.keymap.popup_key(key) {
+                Some(PopupKey::Assigned(action)) => action,
+                Some(PopupKey::Disabled) => return Some(Vec::new()),
+                None => {
+                    if key.kind == KeyEventKind::Press
+                        && !matches!(key.code, KeyCode::Modifier(_) | KeyCode::Up | KeyCode::Down)
+                    {
+                        self.completion_pointer.prefill = None;
+                    }
+                    return None;
+                }
+            }
+        };
+        if key.kind != KeyEventKind::Press || interrupted {
+            return Some(Vec::new());
+        }
+        let navigate = matches!(
+            action,
+            AutocompleteNext | AutocompletePrevious | AutocompleteHide
+        );
+        let Some(row) = self.popup_target(navigate) else {
+            return Some(Vec::new());
+        };
+        // Moving through suggestions must not transfer confirmation from
+        // the command that was filled to the newly highlighted row.
+        let filled = self
+            .completion_pointer
+            .prefill
+            .as_ref()
+            .filter(|(owner, _)| {
+                self.completion_pointer
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.owner == *owner)
+            });
+        if confirming && !filled.is_some_and(|(_, target)| row == *target) {
+            return Some(Vec::new());
+        }
+        if matches!(row.source, Source::Command(_))
+            && filled.is_none()
+            && !self
+                .state
+                .command_input
+                .as_ref()
+                .is_some_and(|typed| typed.current(self))
+        {
+            return Some(Vec::new());
+        }
+        if enter || key.modifiers.is_empty() && matches!(key.code, KeyCode::Tab | KeyCode::Esc) {
+            self.completion_pointer.prefill = None;
+            return None;
+        }
+        self.state.reset_interrupt();
+        self.state.clear_variant_request();
+        self.state.file_menu.cancel_forget();
+        self.state.suppress_repeat = true;
+        if let Some(typed) = &mut self.state.command_input {
+            typed.clear_paint();
+        }
+        let prefill = self.completion_pointer.prefill.take();
+        self.completion_pointer = Pointer {
+            waiting: true,
+            ..Pointer::default()
+        };
+        match action {
+            AutocompletePrevious | AutocompleteNext => {
+                self.completion_pointer.prefill = prefill;
+                self.state
+                    .move_overlay_selection(if action == AutocompleteNext { 1 } else { -1 });
+            }
+            AutocompleteHide => {
+                self.state.close_overlay();
+                self.state.command_input = None;
+            }
+            AutocompleteSelect | AutocompleteComplete => match row.source {
+                Source::Command(index) => self.fill_slash_suggestion(index),
+                Source::Path | Source::Worker => {
+                    if action == AutocompleteComplete {
+                        if let Some(effects) = self.state.expand_folder() {
+                            return Some(effects);
+                        }
+                    }
+                    return Some(self.state.accept_overlay_selection());
+                }
+            },
+            _ => {}
+        }
+        Some(Vec::new())
     }
 
     pub(super) fn completion_key(&mut self, key: &mut KeyEvent) -> bool {

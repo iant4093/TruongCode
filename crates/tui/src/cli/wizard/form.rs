@@ -76,6 +76,10 @@ impl Field<'_> {
         self.arg.get_long() == Some("max-count")
     }
 
+    pub fn empty_count(&self) -> bool {
+        self.max_count() && self.values.is_empty() && !self.sensitive && !self.switch()
+    }
+
     pub fn switch(&self) -> bool {
         !self.arg.get_action().takes_values()
     }

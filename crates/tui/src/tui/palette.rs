@@ -224,6 +224,7 @@ impl Row {
             Action::Native(Builtin::Status) => Edit::Status,
             Action::Native(Builtin::Stats) => Edit::Stats,
             Action::Native(Builtin::Media) => Edit::Media,
+            Action::Native(Builtin::Editor) => Edit::PromptEditor,
             Action::PromptMedia { .. } => Edit::PromptMedia,
             Action::Native(Builtin::Export) => Edit::Export,
             Action::Native(Builtin::Move) => Edit::Move,
@@ -1407,8 +1408,11 @@ impl AppState {
     }
 
     pub(super) fn turn_shortcut_ready(&self) -> bool {
-        self.session_id.is_some()
-            && self.prompt_available()
+        self.session_id.is_some() && self.prompt_shortcut_ready()
+    }
+
+    pub(super) fn prompt_shortcut_ready(&self) -> bool {
+        self.prompt_available()
             && self.overlay.is_none()
             && !self.history_barrier
             && !self.picker_barrier

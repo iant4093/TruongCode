@@ -18,6 +18,7 @@ mod store;
 mod tests;
 
 use self::bindings::Stroke;
+use super::media::pip::Control as PipControl;
 use super::{display::TranscriptDisplay, preference_store};
 use crossterm::event::KeyEvent;
 use serde::de::{self, MapAccess, Visitor};
@@ -112,9 +113,15 @@ actions! {
     DebugPanel => ("app.debug","Debug panel","none"),
     Console => ("app.console","Debug console","none"),
     ClearPrompt => ("prompt.clear","Clear prompt","none"),
+    AutocompletePrevious => ("prompt.autocomplete.prev","Previous completion","up"),
+    AutocompleteNext => ("prompt.autocomplete.next","Next completion","down"),
+    AutocompleteHide => ("prompt.autocomplete.hide","Hide completions","none"),
+    AutocompleteSelect => ("prompt.autocomplete.select","Choose completion","none"),
+    AutocompleteComplete => ("prompt.autocomplete.complete","Complete or open folder","tab"),
     HistoryPrevious => ("prompt.history.previous","Previous prompt at the top row","up"),
     HistoryNext => ("prompt.history.next","Next prompt at the bottom row","down"),
     PromptMedia => ("prompt.images.view","View draft attachments","none"),
+    PromptEditor => ("prompt.editor","Edit draft in external editor","<leader>e"),
     QueuePrompt => ("prompt.queue","Queue prompt during a turn","<leader>return"),
     BusySteer => ("prompt.steer.busy","Steer an active turn with Enter","none"),
     QueuedSteer => ("prompt.steer.queued","Steer a queued line with Enter","none"),
@@ -131,6 +138,9 @@ actions! {
     Debug => ("opencode.debug","Show debug info","none"),
     Stats => ("stats.show","Activity and usage stats","none"),
     Media => ("session.media.view","Open session gallery","<leader>i"),
+    PipToggle => ("media.pip.toggle","PiP · Play or pause","shift+f5"),
+    PipExpand => ("media.pip.expand","PiP · Return to viewer","shift+f6"),
+    PipClose => ("media.pip.close","PiP · Close","shift+f7"),
     Export => ("session.export","Review export options","<leader>x"),
     ExportProject => ("session.export.project","Review export to project","none"),
     ExportTemp => ("session.export.temp","Review temporary export","none"),
@@ -230,6 +240,14 @@ enum Scope {
     Busy,
     EmptyBusy,
     Find,
+    Autocomplete,
+    Pip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PopupKey {
+    Assigned(Action),
+    Disabled,
 }
 
 impl Action {
@@ -246,12 +264,27 @@ impl Action {
         matches!(self, Self::BusySteer | Self::QueuedSteer)
     }
 
+    fn pip_function(self) -> Option<u8> {
+        match self {
+            Self::PipToggle => Some(5),
+            Self::PipExpand => Some(6),
+            Self::PipClose => Some(7),
+            _ => None,
+        }
+    }
+
     fn scope(self) -> Scope {
         match self {
+            Self::PipToggle | Self::PipExpand | Self::PipClose => Scope::Pip,
             Self::QueueUndo | Self::QueueDelete => Scope::Queue,
             Self::BusySteer => Scope::Busy,
             Self::QueuedSteer => Scope::EmptyBusy,
             Self::FindNext | Self::FindPrevious => Scope::Find,
+            Self::AutocompletePrevious
+            | Self::AutocompleteNext
+            | Self::AutocompleteHide
+            | Self::AutocompleteSelect
+            | Self::AutocompleteComplete => Scope::Autocomplete,
             _ if self.review() => Scope::Diff,
             _ => Scope::Prompt,
         }
@@ -268,14 +301,19 @@ impl Action {
 
     fn overlaps(self, other: Self) -> bool {
         self.scope() == other.scope() && !self.shares_media_key(other)
-            || self == Self::Leader && other.scope() == Scope::Queue
-            || other == Self::Leader && self.scope() == Scope::Queue
+            || matches!(
+                (self.scope(), other.scope()),
+                (Scope::Pip, Scope::Prompt) | (Scope::Prompt, Scope::Pip)
+            )
+            || self == Self::Leader && matches!(other.scope(), Scope::Queue | Scope::Autocomplete)
+            || other == Self::Leader && matches!(self.scope(), Scope::Queue | Scope::Autocomplete)
     }
 
     fn from_id(name: &str) -> Option<Self> {
         let canonical = match name {
             "opencode.settings" => "settings.open",
             "session.toggle.thinking" => "session.thinking.toggle",
+            "editor_open" => "prompt.editor",
             "prompt_stash" => "prompt.stash",
             "input_clear" => "prompt.clear",
             "prompt_queue" => "prompt.queue",
@@ -315,6 +353,16 @@ impl Action {
     fn editor(self) -> bool {
         self.id().starts_with("input.")
     }
+    // Never register Enter or Escape as ordinary composer shortcuts.
+    // Their implicit bindings belong exclusively to the visible popup.
+    fn initial_keys(self) -> Option<Vec<Stroke>> {
+        match self {
+            Self::AutocompleteHide => Some(vec![Stroke::ESCAPE]),
+            Self::AutocompleteSelect => Some(vec![Stroke::PLAIN_ENTER]),
+            _ => self.parse(self.defaults()),
+        }
+    }
+
     fn parse(self, raw: &str) -> Option<Vec<Stroke>> {
         if raw.trim().eq_ignore_ascii_case("none") {
             return Some(Vec::new());
@@ -326,7 +374,9 @@ impl Action {
         }
         let mut keys: Vec<Stroke> = Vec::new();
         for key in raw.split(',') {
-            let key = if self == Self::FindNext {
+            let key = if self.scope() == Scope::Autocomplete {
+                Stroke::popup_key(key)?
+            } else if self == Self::FindNext {
                 Stroke::plain_enter(key).or_else(|| Stroke::parse(key))?
             } else {
                 Stroke::parse(key)?
@@ -355,6 +405,107 @@ struct Binding {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Keymap(Vec<Binding>, Option<profile::Profile>);
+
+// Keep the four visible controls bound to the same keys until the movie
+// retires. The snapshot contains only parsed strokes and the leader label.
+#[derive(PartialEq, Eq)]
+pub(super) struct PipKeys {
+    controls: [(PipControl, [Option<Stroke>; 4]); 4],
+    prefix: String,
+}
+
+impl PipKeys {
+    pub(super) fn complete(&self) -> bool {
+        self.controls
+            .iter()
+            .all(|(_, keys)| keys.iter().any(Option::is_some))
+    }
+
+    pub(super) fn uses_leader(&self) -> bool {
+        self.controls
+            .iter()
+            .any(|(_, keys)| keys.iter().flatten().any(|key| key.leader))
+    }
+
+    pub(super) fn resolve(&self, key: KeyEvent, leader: bool) -> Option<PipControl> {
+        self.bound(Stroke::pressed(key, leader))
+    }
+
+    fn bound(&self, stroke: Stroke) -> Option<PipControl> {
+        self.controls.iter().find_map(|(control, keys)| {
+            keys.iter()
+                .flatten()
+                .any(|key| key.matches(stroke))
+                .then_some(*control)
+        })
+    }
+
+    pub(super) fn label(&self, control: PipControl) -> Option<String> {
+        let (_, keys) = self
+            .controls
+            .iter()
+            .find(|(candidate, _)| *candidate == control)?;
+        let key = keys.iter().flatten().next()?;
+        // One complete chord fits even in the narrowest player. Keep the
+        // existing compact modifier spelling and avoid truncating the suffix.
+        let prefix = self.prefix.split(" / ").next().unwrap_or_default();
+        let prefix = if prefix == "Ctrl+X/F11" {
+            "Ctrl+X"
+        } else {
+            prefix
+        };
+        let label = key.label(prefix).replace("Ctrl+Shift+", "Ctrl+⇧+");
+        Some(if key.leader && label.chars().count() > 10 {
+            key.label("Leader")
+        } else {
+            label
+        })
+    }
+}
+
+impl Keymap {
+    fn pip_function(&self, number: u8) -> Option<Stroke> {
+        use crossterm::event::{KeyCode, KeyModifiers as Mods};
+        [Mods::SHIFT, Mods::SHIFT | Mods::CONTROL]
+            .into_iter()
+            .find_map(|mods| {
+                let key = KeyEvent::new(KeyCode::F(number), mods);
+                let stroke = Stroke::pressed(key, false);
+                (self.unassigned(key) && self.bound_in(stroke, Scope::Pip).is_none())
+                    .then_some(stroke)
+            })
+    }
+
+    pub(super) fn pip_keys(&self, view: TranscriptDisplay) -> PipKeys {
+        let mut prefix = String::new();
+        let controls = PipControl::ALL.map(|control| {
+            let action = match control {
+                PipControl::Play => Some(Action::PipToggle),
+                PipControl::Expand => Some(Action::PipExpand),
+                PipControl::Close => Some(Action::PipClose),
+                PipControl::Move => None,
+            };
+            let mut keys = [None; 4];
+            if let Some(binding) = action.and_then(|id| self.get(id)) {
+                for (slot, stroke) in keys.iter_mut().zip(&binding.keys) {
+                    if stroke.leader {
+                        if prefix.is_empty() {
+                            prefix = self.prefix(view);
+                        }
+                        if prefix == "Unbound" {
+                            continue;
+                        }
+                    }
+                    *slot = Some(*stroke);
+                }
+            } else {
+                keys[0] = self.pip_function(action.and_then(Action::pip_function).unwrap_or(4));
+            }
+            (control, keys)
+        });
+        PipKeys { controls, prefix }
+    }
+}
 
 impl Keymap {
     pub(super) fn read(directory: &Path, root: &Path) -> Option<Self> {
@@ -432,6 +583,28 @@ impl Keymap {
         })
     }
 
+    pub(super) fn has_popup_keys(&self) -> bool {
+        self.0
+            .iter()
+            .any(|b| b.action.scope() == Scope::Autocomplete)
+    }
+
+    // A displaced popup key is consumed only while a completion list owns
+    // focus. Outside the list the same stroke retains its ordinary owner.
+    pub(super) fn popup_key(&self, key: KeyEvent) -> Option<PopupKey> {
+        let stroke = Stroke::pressed(key, false);
+        if let Some(action) = self.bound_in(stroke, Scope::Autocomplete) {
+            return Some(PopupKey::Assigned(action));
+        }
+        self.0
+            .iter()
+            .any(|b| {
+                b.action.scope() == Scope::Autocomplete
+                    && b.previous.iter().any(|k| k.matches(stroke))
+            })
+            .then_some(PopupKey::Disabled)
+    }
+
     /// Remapping a history action replaces only the edge fallback. Plain
     /// arrows always keep visual movement, popup and tool-card navigation.
     pub(super) fn history_arrow(&self, key: KeyEvent, next: bool) -> bool {
@@ -449,6 +622,13 @@ impl Keymap {
     pub(super) fn editor_key(&self, key: KeyEvent, leader: bool) -> bool {
         self.bound(Stroke::pressed(key, leader))
             .is_some_and(Action::editor)
+    }
+
+    pub(super) fn prompt_editor_suffix(&self, key: KeyEvent) -> bool {
+        let stroke = Stroke::pressed(key, true);
+        self.active(Action::PromptEditor)
+            .iter()
+            .any(|key| key.matches(stroke))
     }
 
     pub(super) fn redo_binding(&self, key: KeyEvent, leader: bool) -> bool {
@@ -529,6 +709,8 @@ impl<'de> Deserialize<'de> for Keymap {
                                     b.action.overlaps(action)
                                         && (b.action == Action::Leader
                                             || action == Action::Leader
+                                            || b.action.scope() == Scope::Pip
+                                            || action.scope() == Scope::Pip
                                             || b.action.editor() == action.editor())
                                         && b.keys
                                             .iter()
@@ -538,7 +720,7 @@ impl<'de> Deserialize<'de> for Keymap {
                     {
                         return Err(invalid());
                     }
-                    let previous = action.parse(action.defaults()).ok_or_else(invalid)?;
+                    let previous = action.initial_keys().ok_or_else(invalid)?;
                     map.0.push(Binding {
                         action,
                         keys,

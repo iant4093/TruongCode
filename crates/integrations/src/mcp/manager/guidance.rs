@@ -1,13 +1,37 @@
 //! Capture ownership and guidance with the exact handles used by one runner.
 //! A later catalog refresh can retire a handle, never retarget this snapshot.
 
-use super::{render_instructions_section, McpManager, McpServerInstructions, ServerCapabilities};
+use super::{
+    render_instructions_section, McpManager, McpResourceInfo, McpServerInstructions,
+    ServerCapabilities, ServerEntry,
+};
 use crate::mcp::{
     resources, McpFormHandler, LIST_MCP_EVENTS_TOOL, LIST_MCP_RESOURCES_TOOL, POLL_MCP_EVENTS_TOOL,
     READ_MCP_RESOURCE_TOOL, SUBSCRIBE_MCP_RESOURCE_TOOL, UNSUBSCRIBE_MCP_RESOURCE_TOOL,
 };
 use opencode_core::{AgentMode, PermissionAction, PermissionRequester, Tool};
 use std::{collections::BTreeSet, sync::Arc};
+
+impl ServerEntry {
+    fn instruction_uris<'a>(
+        &self,
+        catalog: &'a [McpResourceInfo],
+    ) -> impl Iterator<Item = &'a str> {
+        let enabled = self.instructions.is_some() && self.capabilities.resources;
+        catalog
+            .iter()
+            .filter(move |item| enabled && !resources::app_uri(&item.uri))
+            .map(|item| item.uri.as_str())
+    }
+
+    /// A reader without list access may reach only particular URIs. Names,
+    /// sort order, templates and content updates cannot affect that decision.
+    pub(super) fn resource_guidance_changed(&self, next: &[McpResourceInfo]) -> bool {
+        self.instruction_uris(&self.resources)
+            .collect::<BTreeSet<_>>()
+            != self.instruction_uris(next).collect::<BTreeSet<_>>()
+    }
+}
 
 struct Owner {
     server: String,
@@ -42,12 +66,8 @@ impl McpManager {
                     })
                     .collect();
                 let uris = entry
-                    .resources
-                    .iter()
-                    .filter(|resource| {
-                        entry.instructions.is_some() && !resources::app_uri(&resource.uri)
-                    })
-                    .map(|resource| resource.uri.clone())
+                    .instruction_uris(&entry.resources)
+                    .map(str::to_owned)
                     .collect();
                 Owner {
                     server: entry.info.name.clone(),

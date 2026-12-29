@@ -10,7 +10,7 @@ pub(super) fn serialize(keys: &[Stroke]) -> Option<String> {
     Some(
         keys.iter()
             .copied()
-            .map(Stroke::token)
+            .map(Stroke::config_token)
             .collect::<Option<Vec<_>>>()?
             .join(","),
     )

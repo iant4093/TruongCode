@@ -572,8 +572,9 @@ impl McpManager {
     }
 
     /// Revision of the tool and instruction inventory. Updated under the
-    /// inventory lock on connect, disconnect and applied tool list changes.
-    /// A resource notification alone never invalidates a prepared turn.
+    /// inventory lock on connect, disconnect, applied tool list changes
+    /// and changes to the public URI set used for instruction eligibility.
+    /// Resource content or display metadata alone never invalidates a turn.
     pub fn tool_generation(&self) -> u64 {
         self.lock_state().tool_generation
     }
@@ -2400,10 +2401,14 @@ impl McpManager {
                     && Arc::ptr_eq(&entry.client, &target.client)
             }) {
                 Some(entry) => {
+                    let guidance_changed = entry.resource_guidance_changed(&resources);
                     entry.info.resource_count = resources.len();
                     entry.info.resource_template_count = templates.len();
                     entry.resources = resources;
                     entry.templates = templates;
+                    if guidance_changed {
+                        state.tool_generation = state.tool_generation.wrapping_add(1);
+                    }
                     true
                 }
                 None => false,

@@ -17,6 +17,13 @@ export interface ParkedQuotes {
 }
 
 const proofs = new WeakMap<MessageQuote, Promise<string | null>>();
+// Only a successful manual hold receives this provenance. An identical
+// text card, queued prompt or deserialized object cannot recreate it.
+const held = new WeakSet<MessageQuote>();
+
+export function isHeldQuote(card: MessageQuote) {
+  return held.has(card);
+}
 
 // Never retain a turn, a message body, or an annotation/file navigation
 // capability. Bound the temporary input to the local digest too.
@@ -86,6 +93,7 @@ export function inheritQuoteOrigin(before: MessageQuote, after: MessageQuote | u
   if (proof && after && before.id === after.id && before.role === after.role &&
       before.turnId === after.turnId && before.messageId === after.messageId && before.text === after.text) {
     proofs.set(after, proof);
+    if (held.has(before)) held.add(after);
   }
 }
 
@@ -113,6 +121,7 @@ export function parkQuotes(quotes: readonly MessageQuote[] | undefined, board: S
     if (!proof) return;
     const saved = Object.freeze({ id, role, text, turnId, messageId, ...(comment !== undefined && { comment }) });
     proofs.set(saved, proof);
+    if (held.has(card)) held.add(saved);
     cards.push(saved);
   }
   return Object.freeze({ cards: Object.freeze(cards) });
@@ -122,4 +131,42 @@ export async function verifyParkedQuotes(saved: ParkedQuotes, board: Source) {
   if (!saved.cards.length || saved.cards.length > MAX_QUOTES) return false;
   const results = await Promise.all(saved.cards.map(card => checked(card, board)));
   return results.every(Boolean);
+}
+
+/** A cheap render-time gate. Hashes are compared only at user actions,
+ * never for every token of the unrelated streaming reply. */
+export function canHoldQuotes(cards: readonly MessageQuote[]) {
+  return cards.length > 0 && cards.length <= MAX_QUOTES && cards.every(card =>
+    proofs.has(card) && card.commentDraft === undefined && card.detail === undefined &&
+    (card.comment === undefined || (validQuoteComment(card.comment) && safe(card.comment))));
+}
+
+export async function holdQuotes(cards: readonly MessageQuote[], board: Source) {
+  if (!canHoldQuotes(cards)) return;
+  const saved = parkQuotes(cards, board);
+  if (!saved) return;
+  const results = await Promise.all(saved.cards.map(card => proofs.get(card)));
+  if (!results.every(Boolean)) return;
+  for (const card of saved.cards) held.add(card);
+  return saved.cards;
+}
+
+export async function verifyHeldQuotes(cards: readonly MessageQuote[], board: Source) {
+  return canHoldQuotes(cards) && cards.every(isHeldQuote) && verifyParkedQuotes({ cards }, board);
+}
+
+/** The running reply can change during a digest. Every quoted completed
+ * turn must still be the very same unique turn in the same saved root. */
+export function sameQuoteSources(cards: readonly MessageQuote[], before: Source, after: Source) {
+  const owner = before.activeSession;
+  if (!owner || !before.turns || !after.turns || before.workspacePath !== after.workspacePath ||
+      after.activeSession?.id !== owner.id || after.activeSession.created_at !== owner.created_at ||
+      owner.parent_id !== null || after.activeSession.parent_id !== null) return false;
+  if (before.turns === after.turns) return true;
+  const a = before.turns, b = after.turns;
+  return cards.every(card => {
+    const original = a.find(turn => turn.id === card.turnId);
+    const live = b.filter(turn => turn.id === card.turnId);
+    return !!original && live.length === 1 && original === live[0];
+  });
 }

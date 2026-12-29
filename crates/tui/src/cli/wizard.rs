@@ -306,6 +306,10 @@ struct Wizard<'a> {
     choice_clipped: bool,
 }
 
+fn initial_field(fields: &[Field<'_>]) -> usize {
+    fields.iter().position(Field::max_count).unwrap_or(0)
+}
+
 impl<'a> Wizard<'a> {
     fn new(root: &'a Command, args: &[OsString]) -> Result<Self, &'static str> {
         let mut path = vec![root];
@@ -329,12 +333,19 @@ impl<'a> Wizard<'a> {
         } else {
             None
         };
+        // A fresh session list starts at its count rather than a shared
+        // output switch. Keep the original order for Home and review.
+        let selected = if remaining.is_empty() {
+            fields.as_deref().map_or(0, initial_field)
+        } else {
+            0
+        };
         Ok(Self {
             root,
             initial_depth: path.len(),
             path,
             fields,
-            selected: 0,
+            selected,
             query: String::new(),
             editor: None,
             batch: None,
@@ -385,7 +396,10 @@ impl<'a> Wizard<'a> {
         self.selected = 0;
         if configure || children(selected).next().is_none() {
             match form::load(selected, &[]) {
-                Ok(fields) => self.fields = Some(fields),
+                Ok(fields) => {
+                    self.selected = initial_field(&fields);
+                    self.fields = Some(fields);
+                }
                 Err(error) => self.error = Some(error.into()),
             }
         }
@@ -802,6 +816,19 @@ impl<'a> Wizard<'a> {
                         count: 1,
                         entries: Vec::new(),
                     });
+                }
+                // These shortcuts only start a local, empty number edit.
+                // They cannot change a prefilled value or accept a review.
+                KeyCode::Char(ch @ ('0'..='9' | 'y' | 'Y'))
+                    if key.kind == KeyEventKind::Press
+                        && key.modifiers.is_empty()
+                        && !self.choice_clipped
+                        && fields.get(self.selected).is_some_and(Field::empty_count) =>
+                {
+                    self.edit(false);
+                    if ch.is_ascii_digit() {
+                        self.edit_key(key);
+                    }
                 }
                 KeyCode::F(10) => self.review(),
                 KeyCode::Char(' ')

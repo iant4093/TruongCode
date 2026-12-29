@@ -96,7 +96,7 @@ pub(in crate::tui::render) fn draw(
         let width = inner.width / 2;
         let x = inner.x + (i as u16 % 2) * width;
         let y = inner.bottom() - 2 + i as u16 / 2;
-        let label = Line::raw(control.label(state, playing));
+        let label = Line::raw(control.label(&player.keys, playing));
         let len = label.width() as u16;
         // Keep the first cell fixed between Pause and Play so the
         // same physical click can resume a paused clip.

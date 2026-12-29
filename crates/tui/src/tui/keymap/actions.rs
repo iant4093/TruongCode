@@ -22,6 +22,10 @@ impl AppState {
             .into_iter()
             .find(|key| {
                 !key.completion_navigation()
+                    && self
+                        .keymap
+                        .bound_in(*key, super::Scope::Autocomplete)
+                        .is_none()
                     && (!key.leader || leader != "Unbound")
                     && (self.keymap.bound(*key).is_some() || !self.keymap.replaced(*key))
             })
@@ -68,6 +72,7 @@ impl AppState {
                         | Action::HistoryPrevious
                         | Action::HistoryNext
                         | Action::PromptMedia
+                        | Action::PromptEditor
                         | Action::Media
                 )
             ) || self.overlay.is_completion()
@@ -127,6 +132,7 @@ impl AppState {
     fn run_binding(&mut self, action: Action, protect: PromptGuard<'_>) -> Vec<Effect> {
         use Action::*;
         match action {
+            PromptEditor => return self.editor_shortcut(),
             Leader => {} // handled by the timed leader state before routing
             // These require the active diff viewer, Find, queue picker or a
             // freshly painted busy editor owned by the current host.
@@ -134,7 +140,9 @@ impl AppState {
             | DiffHalfUp | DiffFirst | DiffLast | DiffNextHunk | DiffPrevHunk | DiffNextFile
             | DiffPrevFile | DiffTree | DiffSingle | DiffChoose | DiffView | DiffFull
             | DiffMark | DiffWrap | DiffHelp | QueueUndo | QueueDelete | BusySteer
-            | QueuedSteer | FindNext | FindPrevious => {}
+            | QueuedSteer | FindNext | FindPrevious | AutocompletePrevious | AutocompleteNext
+            | AutocompleteHide | AutocompleteSelect | AutocompleteComplete | PipToggle
+            | PipExpand | PipClose => {}
             NextTab | PreviousTab | UnreadPrevious | UnreadNext => {
                 return self.tab_request(
                     TabAction::Cycle {

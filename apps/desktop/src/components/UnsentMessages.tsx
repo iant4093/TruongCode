@@ -1,6 +1,7 @@
 import { RotateCcw, X } from 'lucide-react';
 import { useEffect, useRef, useState, type ComponentProps } from 'react';
 import { MAX_UNSENT_MEDIA_BYTES, MAX_UNSENT_MESSAGES, type UnsentMessage } from '../lib/sendRecovery';
+import { composePromptWithQuotes } from '../lib/messageQuotes';
 import type { QueuedFiles } from '../lib/queuedFiles';
 
 interface Props {
@@ -15,7 +16,7 @@ interface Props {
   fast: boolean;
   full: boolean;
   retaining: boolean;
-  resolve: (message: UnsentMessage, restore: boolean) => boolean;
+  resolve: (message: UnsentMessage, restore: boolean, origin?: HTMLButtonElement) => boolean;
   returnFocus: () => void;
 }
 
@@ -65,7 +66,9 @@ function Review({ message, queued }: { message: UnsentMessage; queued: boolean }
     <details onToggle={event => setOpen(event.currentTarget.open)}>
       <summary>{queued ? 'Review queued follow-up' : message.heldForReview ? 'Review held follow-up' : 'Review unsent message'}</summary>
       {open && <>
-        {message.draft && <pre tabIndex={0} dir="auto">{message.draft}</pre>}
+        {message.heldForReview && quotes > 0
+          ? <pre tabIndex={0} dir="auto">{composePromptWithQuotes(message.draft, message.quotes)}</pre>
+          : message.draft && <pre tabIndex={0} dir="auto">{message.draft}</pre>}
         <span className="muted">
           {files} {files === 1 ? 'attachment' : 'attachments'} · {quotes} {quotes === 1 ? 'quote' : 'quotes'}
         </span>
@@ -135,7 +138,10 @@ export function UnsentMessages({
                 }
               }}>
               <HeldControl guard={held} className="button" disabled={locked || unavailable}
-                aria-label={held ? 'Restore held follow-up' : undefined} onClick={() => resolve(active, true)}>
+                aria-label={held ? 'Restore held follow-up' : undefined} onClick={event => {
+                  if (held && active.quotes.length) resolve(active, true, event.currentTarget);
+                  else resolve(active, true);
+                }}>
                 <RotateCcw size={13} aria-hidden="true" /> Restore
               </HeldControl>
               <HeldControl guard={held} className="icon-button" disabled={locked}

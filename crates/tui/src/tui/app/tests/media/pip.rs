@@ -22,6 +22,119 @@ async fn staged(fixture: &TuiFixture, mini: Option<usize>, clip: &str) -> Host {
     host
 }
 
+const PROFILE: &str = r#"{"keybinds":{
+    "media.pip.toggle":["<leader>p","f5","<leader>t"],
+    "media.pip.expand":"<leader>o",
+    "media.pip.close":"<leader>c"
+}}"#;
+
+async fn prefix(host: &mut Host) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('x'),
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+}
+
+async fn dock_profile(host: &mut Host) {
+    host.state.keymap = serde_json::from_str(PROFILE).unwrap();
+    assert!(display(host, 110, 26).contains("P PiP"));
+    host.handle_terminal_event(play_key('p')).await;
+    let screen = display(host, 110, 26);
+    for label in [
+        "Ctrl+X P",
+        "Ctrl+X O Full",
+        "Ctrl+X C Close",
+        "Shift+F4 Move",
+    ] {
+        assert!(screen.contains(label), "missing {label} in {screen}");
+    }
+    assert!(!screen.contains("Shift+F5 Pause") && !screen.contains("Shift+F7 Close"));
+}
+
+#[tokio::test]
+async fn pip_profile_uses_live_keys_only_for_the_visible_movie() {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    for mini in [None, Some(0)] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = staged(&fixture, mini, CLIP).await;
+        dock_profile(&mut host).await;
+        prefix(&mut host).await;
+        let guide = host.state.leader_controls();
+        assert!(!guide.contains(&("T".into(), "tabs")));
+        assert!(guide.contains(&("M".into(), "models")));
+        assert!(host.state.leader_pending());
+        assert!(host.state.pip.is_some());
+        host.handle_terminal_event(play_key('p')).await;
+        assert!(!host.state.leader_pending());
+        assert!(display(&mut host, 110, 26).contains("Ctrl+X P Play"));
+        host.handle_terminal_event(shortcut(5)).await;
+        assert!(display(&mut host, 110, 26).contains("Ctrl+X P Play"));
+        host.handle_terminal_event(Event::Key(KeyEvent::from(KeyCode::F(5))))
+            .await;
+        assert!(display(&mut host, 110, 26).contains("Ctrl+X P Pause"));
+        prefix(&mut host).await;
+        host.handle_terminal_event(play_key('o')).await;
+        assert!(matches!(host.state.overlay, Overlay::Media(_)));
+        dock_profile(&mut host).await;
+        prefix(&mut host).await;
+        host.handle_terminal_event(play_key('c')).await;
+        assert!(host.state.overlay.is_none() && host.state.pip.is_none());
+        assert!(host.state.leader_controls().contains(&("T".into(), "tabs")));
+        assert_eq!(host.state.composer.text(), "draft");
+        assert_eq!(host.state.pending_files.iter().count(), 1);
+        assert!(host.state.composer.history().is_empty());
+        assert!(host.bg_rx.try_recv().is_err());
+        assert!(!fixture.workspace.join("reviewed.mp4").exists());
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn pip_profile_discards_stale_direct_and_leader_keys_without_falling_through() {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    for change in 0..7 {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = staged(&fixture, (change % 2 == 0).then_some(0), CLIP).await;
+        dock_profile(&mut host).await;
+        if change != 0 {
+            prefix(&mut host).await;
+        }
+        let mut key = KeyEvent::from(KeyCode::Char('p'));
+        match change {
+            0 => {
+                key = KeyEvent::from(KeyCode::F(5));
+                host.state.transcript_epoch += 1;
+            }
+            1 => host.state.transcript_epoch += 1,
+            2 => host.state.keymap = Default::default(),
+            3 => key.kind = KeyEventKind::Repeat,
+            4 => host.state.pip.as_mut().unwrap().painted = None,
+            6 => host.checkout_owner = std::sync::Arc::new(()),
+            _ => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+        }
+        host.handle_terminal_event(Event::Key(key)).await;
+        assert!(host.state.overlay.is_none(), "{change}");
+        if matches!(change, 3 | 4) {
+            assert!(
+                display(&mut host, 110, 26).contains("Ctrl+X P Pause"),
+                "{change}"
+            );
+        } else {
+            assert!(host.state.pip.is_none(), "{change}");
+        }
+        assert_eq!(host.state.composer.text(), "draft", "{change}");
+        assert!(host.state.composer.history().is_empty());
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
 #[tokio::test]
 async fn pip_moves_the_painted_movie_and_clock_without_stealing_prompt_keys() {
     let _media = MEDIA_TEST.lock().await;

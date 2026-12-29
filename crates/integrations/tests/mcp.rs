@@ -5827,6 +5827,7 @@ async fn live_list_changed_refreshes_catalog_without_reconnect_and_publishes_gen
     );
     let mut changes = manager.subscribe_changes();
 
+    let initial_tools = manager.tool_generation();
     // The first tools/call makes the mock push tools/prompts/resources list_changed,
     // resources/updated plus unknown/malformed notifications. The connection is not reopened.
     let temp = TempDir::new().expect("temp dir");
@@ -5853,6 +5854,10 @@ async fn live_list_changed_refreshes_catalog_without_reconnect_and_publishes_gen
     assert_eq!(updated.uri.as_deref(), Some("file:///new.txt"));
     assert_eq!(updated.subscription_id, None);
     assert_eq!(manager.catalog_generation(), 4);
+
+    // Only the new tools and the new public URI can change runner guidance.
+    // Prompt metadata and resources/updated leave that inventory alone.
+    assert_eq!(manager.tool_generation(), initial_tools + 2);
 
     // Tools: the cache was replaced in place (same manager, same connection) and the new tool is callable.
     let names = tool_names(&manager.tools());
@@ -5952,6 +5957,7 @@ async fn live_failed_refresh_keeps_previous_cache_and_connection_survives_malfor
 {
     let (manager, _) =
         connected_manager(stdio_config("live", "live_broken", None), SMALL_TIMEOUT).await;
+    let initial_tools = manager.tool_generation();
     let mut changes = manager.subscribe_changes();
     let temp = TempDir::new().expect("temp dir");
     let (ctx, _) = allowing_context(&temp);
@@ -5978,6 +5984,7 @@ async fn live_failed_refresh_keeps_previous_cache_and_connection_survives_malfor
         1,
         "failed refetches never bump the generation"
     );
+    assert_eq!(manager.tool_generation(), initial_tools);
 
     let names = tool_names(&manager.tools());
     assert_eq!(names, BTreeSet::from(["live_ping".to_owned()]));

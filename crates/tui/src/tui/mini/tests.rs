@@ -928,6 +928,15 @@ fn leader_hints_are_static_even_when_a_busy_preview_would_read_protection() {
     });
     assert!(frame.contains("Ctrl+X   ? guide   Esc cancel"));
     assert!(frame.contains("T tabs") && frame.contains("E editor"));
+    assert!(frame.contains("E editor when idle"));
+    assert!(!state
+        .leader_controls()
+        .iter()
+        .any(|(_, label)| *label == "editor"));
+    let narrow = view.preview.draw(&state, 30, false, &|| {
+        panic!("unexpected credential lookup")
+    });
+    assert!(!narrow.contains("E editor") && !narrow.contains("private partial"));
     assert!(!frame.contains("private partial"));
     let key = Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
     view.primary = true;
@@ -1130,4 +1139,35 @@ fn detailed_footer_requires_current_session_route_and_fits_only_whole_metrics() 
     assert!(draw(&state, 120).contains("tok >=40.0k"));
     state.workspace_root = "private elsewhere".into();
     assert_eq!(draw(&state, 120), standard);
+}
+
+#[test]
+fn busy_mini_guide_only_explains_an_idle_editor_when_the_binding_is_available() {
+    assert!(
+        serde_json::from_str::<crate::tui::keymap::Keymap>(r#"{"prompt.editor":"f9"}"#).is_err()
+    );
+    for config in [
+        r#"{"prompt.editor":"<leader>z"}"#,
+        r#"{"prompt.editor":"none"}"#,
+    ] {
+        let mut state = demo();
+        state.busy = true;
+        state.keymap = serde_json::from_str(config).unwrap();
+        state.leader_at = Some(std::time::Instant::now());
+        let mut surface = Surface::new(&state, true).unwrap();
+        let draw = |surface: &mut Surface, state: &AppState| {
+            surface
+                .preview
+                .draw(state, 96, false, &|| panic!("no credential lookup"))
+        };
+        let frame = draw(&mut surface, &state);
+        assert!(!frame.contains("E editor"));
+        assert_eq!(
+            frame.contains("Z editor when idle"),
+            config.contains("<leader>z"),
+            "{config}: {frame}"
+        );
+        state.history_barrier = true;
+        assert!(!draw(&mut surface, &state).contains("editor"));
+    }
 }

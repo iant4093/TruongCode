@@ -962,7 +962,9 @@ import {
   afterExternalEdit, canHoldFiles, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
   reconcileAttachments, stillSaved, visibleForHold, withoutQuotes, type ParkedFiles,
 } from './lib/parkedAttachments';
-import { inheritQuoteOrigin, rememberQuoteOrigin, verifyParkedQuotes } from './lib/parkedQuotes';
+import {
+  holdQuotes, inheritQuoteOrigin, isHeldQuote, rememberQuoteOrigin, sameQuoteSources, verifyHeldQuotes, verifyParkedQuotes,
+} from './lib/parkedQuotes';
 import type { WorkspaceContextRead } from './lib/workspaceContext';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
 import { attachmentDigest, recordingProofs } from './lib/recordings';
@@ -5447,6 +5449,14 @@ export function App() {
     return false;
   }
 
+  // Even after removing all files, restored quotes must never be flattened
+  // into a persisted follow-up or delivered by a steer.
+  function needsDirectSend(cur: AppState) {
+    if (!cur.quotes.some(isHeldQuote)) return false;
+    pushToast('info', 'Send restored quotes directly or remove them before queuing or steering.');
+    return true;
+  }
+
   function warnUnavailableAgent() {
     if (!ref.current.toasts.some(toast => toast.agentSwitch)) {
       pushToast('warning', UNAVAILABLE_AGENT, { agentSwitch: true });
@@ -5477,7 +5487,7 @@ export function App() {
   async function handleQueueDraft(intent?: QueueIntent, prepared?: Awaited<ReturnType<typeof expandCommandDraft>>) {
     flushPendingDeltas();
     const cur = ref.current;
-    if (editingQuoteComment(cur.quotes) || cur.attachmentRead || cur.selection || cur.switchingEffort) return;
+    if (needsDirectSend(cur) || editingQuoteComment(cur.quotes) || cur.attachmentRead || cur.selection || cur.switchingEffort) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeDesktopAction(cur)) return;
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
@@ -5614,7 +5624,7 @@ export function App() {
   async function handleSteerDraft(intent?: 'in-place') {
     flushPendingDeltas();
     const cur = ref.current;
-    if (editingQuoteComment(cur.quotes) || cur.attachmentRead) return;
+    if (needsDirectSend(cur) || editingQuoteComment(cur.quotes) || cur.attachmentRead) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming') return;
     const target = activeSteer(cur.board);
     if (target && queueSteersRef.current.has(target.turn.session_id)) {
@@ -10525,15 +10535,19 @@ export function App() {
   }
 
   function currentHoldEditor(s: AppState) {
+    return ownsPrimaryPrompt() && visibleHoldEditor(s);
+  }
+
+  function visibleHoldEditor(s: AppState) {
     const field = composeInput.target.current?.field;
-    return ownsPrimaryPrompt() && !getContextMenuRequest() && windowVisible() && document.hasFocus() &&
+    return !getContextMenuRequest() && windowVisible() && document.hasFocus() &&
       field?.isConnected && !field.disabled && !field.readOnly && !field.dataset.composing &&
       !field.closest('[hidden],[inert],[aria-hidden="true"]') && field.value === s.draft;
   }
 
   // Only move what the user saw in this editor. Never re-read a file or
   // expand a command. A manual hold carries no permission to send.
-  function holdAttachments(queue?: ActiveSteer) {
+  async function holdAttachments(queue?: ActiveSteer) {
     const s = ref.current;
     const id = s.board.activeSessionId;
     if (!id || !currentHoldEditor(s) || !offerAttachmentHold(s)) return;
@@ -10547,6 +10561,20 @@ export function App() {
       pushToast('warning', 'No room for another held message. Your draft is unchanged.');
       return;
     }
+    if (s.quotes.length) {
+      if (queue) return;
+      const ticket = focusReturnTicket.current;
+      const cards = await holdQuotes(s.quotes, s.board);
+      const now = ref.current;
+      if (!sameSubmission(s, now) || !currentHoldEditor(now) || !offerAttachmentHold(now) ||
+          now.rejected !== s.rejected || now.board.streamingTurnId !== s.board.streamingTurnId ||
+          ticket !== focusReturnTicket.current) return;
+      if (!cards || !sameQuoteSources(s.quotes, s.board, now.board)) {
+        pushToast('warning', 'Could not verify the original quote. Your draft is unchanged.');
+        return;
+      }
+      original.quotes = cards;
+    }
     const files = heldFiles(s);
     if (!files || !visibleForHold(id) || draftForSession(id) !== s.draft ||
         !saveMatchingDraft(s.board.workspacePath, id, s.draft, '')) {
@@ -10557,13 +10585,13 @@ export function App() {
       ...original, pendingAttachments: files, heldForReview: true, sequence: ++rejectionSequence.current,
     };
     update(cur => {
-      const next = { ...cur, rejected: [held, ...cur.rejected], draft: '', pendingAttachments: [],
+      const next = { ...cur, rejected: [held, ...cur.rejected], draft: '', pendingAttachments: [], quotes: [],
         historyDraft: '', focusSignal: cur.focusSignal + 1 };
       return queue ? { ...next, queuedFiles: queueFiles(next, held, queue) } : next;
     });
   }
 
-  function resolveRejectedDraft(failed: UnsentMessage, restore: boolean) {
+  function resolveRejectedDraft(failed: UnsentMessage, restore: boolean, origin?: HTMLButtonElement) {
     const cur = ref.current;
     if (cur.rejected !== state.rejected || !cur.rejected.includes(failed) || !ownsRejectedDraft(cur, failed) ||
         cur.composerOwner !== state.composerOwner || cur.composerRevision !== state.composerRevision ||
@@ -10576,16 +10604,37 @@ export function App() {
       return true;
     }
     if (!canRestoreDraft(cur, failed)) return false;
-    if (failed.heldForReview) {
-      const id = failed.activeSessionId;
-      if (!id || !snapshotAllowed(cur) || queueControlsLocked(cur) || cur.historyCursor !== null ||
-          currentParkedFiles(cur) || runningSessionIdsOf(cur.board).includes(id)) return false;
-      if (!visibleForHold(id) || draftForSession(id) !== '' || !saveMatchingDraft(cur.board.workspacePath, id, '', failed.draft)) {
+    if (!failed.heldForReview) {
+      persistDraftForSession(failed.activeSessionId, failed.draft);
+      update(s => restoreDraft(s, failed));
+      return true;
+    }
+    const id = failed.activeSessionId;
+    if (!id) return false;
+    const apply = (now: AppState) => {
+      if (!snapshotAllowed(now) || queueControlsLocked(now) || now.historyCursor !== null ||
+          currentParkedFiles(now) || runningSessionIdsOf(now.board).includes(id)) return false;
+      if (!visibleForHold(id) || draftForSession(id) !== '' || !saveMatchingDraft(now.board.workspacePath, id, '', failed.draft)) {
         pushToast('warning', 'Could not restore over the saved draft. Your message is still held.');
         return false;
       }
-    } else persistDraftForSession(failed.activeSessionId, failed.draft);
-    update(s => restoreDraft(s, failed));
+      update(s => restoreDraft(s, failed));
+      return true;
+    };
+    if (!failed.quotes.length) return apply(cur);
+    if (!origin) return false;
+    const ticket = focusReturnTicket.current;
+    void verifyHeldQuotes(failed.quotes, cur.board).then(valid => {
+      const now = ref.current;
+      if (!origin.isConnected || origin.disabled || ticket !== focusReturnTicket.current ||
+          !sameSubmission(cur, now) || now.rejected !== cur.rejected || !canRestoreDraft(now, failed) ||
+          !currentHoldEditor(now) || !ownsHeldFollowUp(now, failed) || now.queuedFiles?.held === failed) return;
+      if (!valid || !sameQuoteSources(failed.quotes, cur.board, now.board)) {
+        pushToast('warning', 'Could not verify the original quote. Your message is still held for review.');
+        return;
+      }
+      apply(now);
+    });
     return true;
   }
 
@@ -10726,6 +10775,20 @@ export function App() {
     // sends — and therefore cannot upload the same image twice.
     if (sendInFlightRef.current) return;
     sendInFlightRef.current = true;
+    const restored = cur.quotes.filter(isHeldQuote);
+    const ticket = focusReturnTicket.current;
+    const canSendRestored = (now: AppState) => !restored.length || (
+      ticket === focusReturnTicket.current && ownsAction() && primaryComposerAvailable(now) &&
+      now.preferences.activeTabId === cur.preferences.activeTabId && visibleHoldEditor(now) &&
+      snapshotAllowed(now) && ownsHeldFollowUp(now, rejectedDraft(cur)) &&
+      !!now.board.activeSessionId && visibleForHold(now.board.activeSessionId) &&
+      sameQuoteSources(restored, cur.board, now.board));
+    if (restored.length && (!await verifyHeldQuotes(restored, cur.board) || !validSubmission(cur) ||
+        ref.current.board.busy || !canSendRestored(ref.current))) {
+      sendInFlightRef.current = false;
+      pushToast('warning', 'Could not verify the restored quote. Check the original before sending.');
+      return;
+    }
     // T57: resolve a leading MCP prompt command (`/server:prompt args…`) to
     // the rendered `prompts/get` text before anything is cleared or sent; a
     // validation/transport error keeps the draft untouched and toasts.
@@ -10744,7 +10807,7 @@ export function App() {
       pushToast('info', 'The Fast mode target changed. Nothing was sent.');
       return;
     }
-    if (!validSubmission(cur) || current.board.busy) {
+    if (!validSubmission(cur) || current.board.busy || !canSendRestored(current)) {
       sendInFlightRef.current = false;
       pushToast('info', 'The conversation or draft changed. Nothing was sent.');
       return;
@@ -22312,7 +22375,7 @@ export function App() {
     if (ownsAction() && (!commandTurns || (commandTurns === current.board.turns &&
         commandRedo === current.turnRedo && commandTab === current.preferences.activeTabId))) void handleSend(source);
   }, [ownsAction, commandTurns, commandRedo, commandTab]);
-  const onHoldStable = useCallback(() => holdAttachments(), [ownsPrimaryPrompt]);
+  const onHoldStable = useCallback(() => void holdAttachments(), [ownsPrimaryPrompt]);
   const onQueueStable = useCallback((intent?: QueueIntent) => {
     if (ownsAction()) void handleQueueDraft(intent);
   }, [ownsAction]);
@@ -23097,7 +23160,7 @@ export function App() {
     const cur = ref.current;
     if (cur.composerRevision === state.composerRevision && cur.composerOwner === state.composerOwner &&
         cur.preferences.activeTabId === state.preferences.activeTabId && cur.selectionRevision === state.selectionRevision) {
-      holdAttachments(queuedRoute);
+      void holdAttachments(queuedRoute);
     }
   } : undefined;
   const commentOwner = useMemo(() => ({}), [board.workspacePath, board.activeSessionId, board.activeSession?.created_at,

@@ -452,6 +452,74 @@ pub(in crate::tui) mod slash_pointer;
 mod tool_pointer;
 use background_pointer::BackgroundPointer;
 
+// Bind the physical leader or slash acceptance to one editor handoff.
+// Retain identities only. The draft is read after the final eligibility check.
+struct EditorField {
+    slash: bool,
+    tab: super::tabs::Identity,
+    checkout: std::sync::Weak<()>,
+    epoch: u64,
+    sequence: u64,
+    mode: AgentMode,
+    model: String,
+    agent: Option<String>,
+    revision: std::sync::Weak<()>,
+    cursor: usize,
+    batch: Uuid,
+}
+
+impl EditorField {
+    fn capture(host: &Host, slash: bool) -> Option<Box<Self>> {
+        let state = &host.state;
+        if host.active_job.is_some()
+            || host.terminal_action.is_some()
+            || host.quitting
+            || host.subtask.is_some()
+            || !state.tab_idle()
+            || !state.can_edit_externally(slash)
+            || !slash && !state.editor_shortcut_ready()
+        {
+            return None;
+        }
+        Some(Box::new(Self {
+            slash,
+            tab: state.tabs.find(host.session_id)?.identity(),
+            checkout: Arc::downgrade(&host.checkout_owner),
+            epoch: state.transcript_epoch,
+            sequence: host.job_seq,
+            mode: state.mode,
+            model: state.model_id.clone(),
+            agent: state.active_agent.clone(),
+            revision: state.composer.projection_revision(),
+            cursor: state.composer.cursor(),
+            batch: state.pending_files.batch_id(),
+        }))
+    }
+
+    fn current(&self, host: &Host, slash: bool) -> bool {
+        let state = &host.state;
+        self.slash == slash
+            && self.tab.id == host.session_id
+            && state
+                .tabs
+                .find(self.tab.id)
+                .is_some_and(|tab| tab.identity() == self.tab)
+            && self.checkout.ptr_eq(&Arc::downgrade(&host.checkout_owner))
+            && self.epoch == state.transcript_epoch
+            && self.sequence == host.job_seq
+            && self.mode == state.mode
+            && self.model == state.model_id
+            && self.agent == state.active_agent
+            && self.revision.ptr_eq(&state.composer.projection_revision())
+            && self.cursor == state.composer.cursor()
+            && self.batch == state.pending_files.batch_id()
+            && host.active_clipboard.is_none()
+            && state.editor_shortcut_ready()
+            && state.can_edit_externally(slash)
+            && host.directory_owner()
+    }
+}
+
 // Match a gesture to the exact waiting list and foreground job that were
 // painted. No draft or prompt text is retained by a pointer.
 struct QueuePointer {
@@ -701,6 +769,8 @@ pub(crate) struct Host {
     denied_at_turn_start: bool,
     quitting: bool,
     terminal_action: Option<TerminalAction>,
+    editor_prefix: Option<Box<EditorField>>,
+    editor_owner: Option<Box<EditorField>>,
     /// T90: background-shell completion listener task; aborted when the host
     /// is dropped so it never outlives the TUI.
     shell_listener: tokio::task::JoinHandle<()>,
@@ -1076,6 +1146,8 @@ impl Host {
             denied_at_turn_start: false,
             quitting: false,
             terminal_action: None,
+            editor_prefix: None,
+            editor_owner: None,
             shell_listener,
             questions,
             review_screen: ReviewScreen::default(),
@@ -1230,12 +1302,26 @@ impl Host {
         )))
         .await;
         // A startup prompt is not a keypress granting terminal access.
+        self.editor_owner = None;
         if self.terminal_action.take().is_some() {
-            self.state.push_notice(
-                NoticeKind::Warning,
-                "Press Ctrl+X E in the terminal to edit this draft.",
-            );
+            self.editor_notice();
         }
+    }
+
+    fn editor_notice(&mut self) {
+        let key = self.state.short_hint("prompt.editor", "Ctrl+X E", "");
+        let message = if key.is_empty() {
+            "Draft kept. Type /editor to start a fresh draft in the editor.".to_owned()
+        } else {
+            format!("Draft kept. Use {key} with a visible draft in this chat.")
+        };
+        self.state.push_notice(NoticeKind::Warning, message);
+    }
+
+    fn take_editor_owner(&mut self, slash: bool) -> Option<Box<EditorField>> {
+        self.editor_owner
+            .take()
+            .filter(|owner| owner.current(self, slash))
     }
 
     fn handoff(
@@ -1243,6 +1329,11 @@ impl Host {
         action: TerminalAction,
         terminal: &mut TuiTerminal,
     ) -> Result<(), TuiError> {
+        let owner = match action {
+            TerminalAction::Editor { slash } => self.take_editor_owner(slash),
+            #[cfg(unix)]
+            TerminalAction::Suspend => None,
+        };
         if self.active_job.is_some()
             || self.state.busy
             || self.state.cancelling
@@ -1256,11 +1347,9 @@ impl Host {
         }
         match action {
             TerminalAction::Editor { slash } => {
-                if self.state.worker_parent.is_some()
-                    || self.state.session_id != Some(self.session_id)
-                {
+                let Some(owner) = owner else {
                     return Ok(());
-                }
+                };
                 let editor = self
                     .secret_store
                     .redaction_values(&self.runtime.workspace_root)
@@ -1279,6 +1368,10 @@ impl Host {
                     Err(error) => Err(error),
                 };
                 match result {
+                    Ok(_) if !owner.current(self, slash) => self.state.push_notice(
+                        NoticeKind::Warning,
+                        "The chat or draft changed. The editor result was discarded.",
+                    ),
                     Ok(text) => {
                         let pin = self.state.composer.mcp_pin().cloned();
                         self.state.composer.set_text(&text);
@@ -1917,7 +2010,8 @@ impl Host {
                                 }
                             }
                             if self.state.overlay.is_completion()
-                                && matches!(event, Event::Mouse(_) | Event::Key(crossterm::event::KeyEvent{code:crossterm::event::KeyCode::Enter|crossterm::event::KeyCode::Tab,..}))
+                                && (matches!(event, Event::Mouse(_) | Event::Key(crossterm::event::KeyEvent{code:crossterm::event::KeyCode::Enter|crossterm::event::KeyCode::Tab,..}))
+                                    || matches!(event, Event::Key(key) if self.state.keymap.popup_key(key).is_some()))
                                 && self.completion_pointer.screen_changed(terminal.size()?)
                             {
                                 self.completion_pointer.invalidate();
@@ -2228,7 +2322,11 @@ impl Host {
                                 && !terminal_visible
                                 && self.state.terminals.visible()
                                 && self.state.terminals.waiting();
+                            // A physical Enter or Tab can choose /editor. Its
+                            // current field is checked through the handoff.
+                            // Arm the redraw barrier on return in that case.
                             if (choosing || self.session_id != previous_session)
+                                && !matches!(self.terminal_action, Some(TerminalAction::Editor { .. }))
                                 && !terminal_handoff
                                 && !self.state.overlay.is_modal()
                                 && self.state.prompt_available()
@@ -2246,6 +2344,7 @@ impl Host {
                                 }
                                 bell.handoff();
                                 self.handoff(action, terminal)?;
+                                self.state.picker_barrier |= matches!(action, TerminalAction::Editor { .. });
                                 // The editor and job-control handoffs re-enter
                                 // the screen with Crossterm defaults.
                                 mouse_capture = true;
@@ -2871,9 +2970,15 @@ impl Host {
     }
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
-        if !matches!(&event,Event::Key(key) if key.kind==crossterm::event::KeyEventKind::Release) {
+        // Release reports between a prefix and its suffix are harmless.
+        // A paste, focus change, or intercepted key must disarm the handoff.
+        let editor_prefix = if matches!(&event, Event::Key(k) if k.kind == crossterm::event::KeyEventKind::Release)
+        {
+            None
+        } else {
             self.state.queue_help = None;
-        }
+            self.editor_prefix.take()
+        };
         // Even a surface that consumes input before selection handling
         // must retire an old link preview and restore the ordinary status.
         let hovered = self.state.selection.hover.is_some();
@@ -2908,6 +3013,19 @@ impl Host {
                 note.painted = None;
             }
         }
+        // An invalidation during this event must consume the movie control
+        // that was visible, never pass its F-key or leader to ordinary chat.
+        let pip_key = match &event {
+            Event::Key(key)
+                if self.state.overlay.is_none()
+                    && self.state.prompt_available()
+                    && key.kind != crossterm::event::KeyEventKind::Release
+                    && self.state.pip_shortcut(*key).is_some() =>
+            {
+                Some(*key)
+            }
+            _ => None,
+        };
         let retired = if matches!(
             event,
             Event::FocusLost | Event::FocusGained | Event::Resize(..)
@@ -2916,8 +3034,23 @@ impl Host {
         } else {
             self.refresh_pip(Instant::now(), false)
         };
+        if let Some(key) = pip_key.filter(|_| retired) {
+            self.state.take_leader(key, Instant::now());
+            self.state.suppress_repeat = true;
+            return true;
+        }
+        // Normal focus loss clears a prefix. Preserve only the interrupted
+        // deadline of a retired movie, so its pending suffix cannot type.
+        let interrupted = if retired && matches!(event, Event::FocusLost) {
+            self.state.interrupted_leader
+        } else {
+            None
+        };
         let highlighted = self.state.has_drag_highlight();
-        let dirty = self.handle_chat_event(event, windows).await;
+        let dirty = self.handle_chat_event(event, windows, editor_prefix).await;
+        if interrupted.is_some() {
+            self.state.interrupted_leader = interrupted;
+        }
         self.refresh_pip(Instant::now(), false)
             || retired
             || dirty
@@ -3000,7 +3133,12 @@ impl Host {
         }
     }
 
-    async fn handle_chat_event(&mut self, event: Event, windows: bool) -> bool {
+    async fn handle_chat_event(
+        &mut self,
+        event: Event,
+        windows: bool,
+        editor_prefix: Option<Box<EditorField>>,
+    ) -> bool {
         if matches!(&event, Event::Paste(_) | Event::FocusLost)
             || matches!(&event, Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press)
         {
@@ -3415,8 +3553,21 @@ impl Host {
             return true;
         }
         match event {
-            Event::Key(mut key) => {
-                if self.state.tab_button_blocks(key, windows) || self.completion_key(&mut key) {
+            Event::Key(mut key) => 'key_input: {
+                if self.state.tab_button_blocks(key, windows) {
+                    return true;
+                }
+                if let Some(effects) =
+                    self.popup_shortcut(key, selected || clipboard || completion_press.is_some())
+                {
+                    for effect in effects {
+                        self.execute_effect(effect).await;
+                    }
+                    // A folder fill can start a new checked search. Keep the
+                    // same post-event synchronization as an ordinary key.
+                    break 'key_input;
+                }
+                if self.completion_key(&mut key) {
                     return true;
                 }
                 // The user can navigate before the first draw, but only a
@@ -3760,6 +3911,35 @@ impl Host {
                 } else {
                     None
                 };
+                let editor = if direct_key
+                    && self.state.leader_pending()
+                    && self.state.keymap.prompt_editor_suffix(key)
+                {
+                    editor_prefix
+                } else if local
+                    && !selected
+                    && !clipboard
+                    && completion_press.is_none()
+                    && key.kind == crossterm::event::KeyEventKind::Press
+                    && key.modifiers.is_empty()
+                    && matches!(
+                        key.code,
+                        crossterm::event::KeyCode::Enter | crossterm::event::KeyCode::Tab
+                    )
+                    && (self
+                        .state
+                        .command_selected(super::completions::BuiltinCommand::Editor)
+                        || direct_key && self.state.composer.chars().first() == Some(&'/'))
+                    && self
+                        .state
+                        .command_input
+                        .as_deref()
+                        .is_none_or(|typed| typed.current(self))
+                {
+                    EditorField::capture(self, true)
+                } else {
+                    None
+                };
                 let effects = self.state.route_platform_key(
                     key,
                     Instant::now(),
@@ -3772,6 +3952,12 @@ impl Host {
                         excerpt_host::reference_protection(&self.runtime, &self.secret_store)
                     }),
                 );
+                if direct_key
+                    && self.state.leader_pending()
+                    && self.state.keymap.is_leader(self.state.view, key)
+                {
+                    self.editor_prefix = EditorField::capture(self, false);
+                }
                 self.remember_command(key, stroke);
                 self.state.remember_busy_line(
                     key,
@@ -3798,8 +3984,19 @@ impl Host {
                 }
                 self.persist_view(prior_view, reset, confirm_tabs && local && !clipboard);
                 let reviewed = reviewed.filter(|_| effects.len() == 1);
+                let mut editor = editor.filter(|_| effects.len() == 1);
                 for effect in effects {
                     match effect {
+                        Effect::Terminal(action @ TerminalAction::Editor { slash }) => {
+                            if let Some(owner) =
+                                editor.take().filter(|owner| owner.current(self, slash))
+                            {
+                                self.editor_owner = Some(owner);
+                                self.terminal_action = Some(action);
+                            } else {
+                                self.editor_notice();
+                            }
+                        }
                         Effect::AnswerPermission {
                             request_id,
                             decision: PermissionDecision::Deny,
@@ -4614,7 +4811,12 @@ impl Host {
             Effect::Lineage { session, ticket } => {
                 Box::pin(self.lineage_action(session, ticket)).await;
             }
-            Effect::Terminal(action) => self.terminal_action = Some(action),
+            // Only an original, foreground key may claim the editor.
+            Effect::Terminal(TerminalAction::Editor { .. }) => {}
+            #[cfg(unix)]
+            Effect::Terminal(TerminalAction::Suspend) => {
+                self.terminal_action = Some(TerminalAction::Suspend);
+            }
             // Workspace replacement temporarily owns two hosts. Keep that
             // uncommon future off every keypress and tab's stack on Windows.
             Effect::EditorLines(id) => self.review_editor_selection(id),

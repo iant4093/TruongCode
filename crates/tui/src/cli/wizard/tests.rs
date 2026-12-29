@@ -1627,3 +1627,64 @@ fn wizard_confirmation_keeps_enter_inert_until_a_fully_displayed_answer_and_disa
     assert!(paint(&mut long).contains("[No]"));
     assert!(matches!(key(&mut long, KeyCode::Enter), Step::Cancel));
 }
+
+#[test]
+fn empty_session_count_supports_direct_digits_and_explicit_edit_without_running() {
+    let root = root();
+    for prefix in ["", "y"] {
+        let mut wizard = Wizard::new(&root, &words(&["session", "list"])).unwrap();
+        let row = wizard.selected;
+        assert!(wizard.fields.as_ref().unwrap()[row].empty_count());
+        type_text(&mut wizard, prefix);
+        type_text(&mut wizard, "0");
+        key(&mut wizard, KeyCode::Enter);
+        assert_eq!(wizard.error.as_deref(), Some(form::COUNT_ERROR));
+        assert_eq!(wizard.editor.as_ref().unwrap().value, "0");
+        assert!(wizard.fields.as_ref().unwrap()[row].values.is_empty());
+        assert!(wizard.approved.is_none());
+        ctrl(&mut wizard, 'u');
+        type_text(&mut wizard, "23");
+        key(&mut wizard, KeyCode::Enter);
+        assert_eq!(wizard.fields.as_ref().unwrap()[row].values, ["23"]);
+        assert!(wizard.approved.is_none());
+        type_text(&mut wizard, "9y");
+        assert!(wizard.editor.is_none());
+        assert_eq!(wizard.fields.as_ref().unwrap()[row].values, ["23"]);
+        assert_eq!(
+            confirm(&mut wizard),
+            Cli::try_parse_from(["tc", "session", "list", "--max-count", "23"]).unwrap()
+        );
+    }
+}
+
+#[test]
+fn count_shortcuts_ignore_hidden_modified_repeated_pasted_and_unrelated_fields() {
+    let root = root();
+    let mut wizard = Wizard::new(&root, &words(&["session", "list"])).unwrap();
+    wizard.choice_clipped = true;
+    type_text(&mut wizard, "6y");
+    assert!(wizard.editor.is_none());
+    wizard.choice_clipped = false;
+    wizard.handle(Event::Paste("y0\r".into()));
+    for ch in ['y', '8'] {
+        ctrl(&mut wizard, ch);
+        wizard.handle(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char(ch),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        )));
+    }
+    assert!(wizard.editor.is_none());
+    focus_option(&mut wizard, "--json");
+    type_text(&mut wizard, "y4");
+    assert!(!wizard.quiet_output());
+    assert!(wizard.editor.is_none() && wizard.approved.is_none());
+    let mut preset = Wizard::new(&root, &words(&["session", "list", "--max-count", "12"])).unwrap();
+    focus_option(&mut preset, "--max-count");
+    type_text(&mut preset, "y1");
+    assert!(preset.editor.is_none());
+    assert_eq!(
+        preset.fields.as_ref().unwrap()[preset.selected].values,
+        ["12"]
+    );
+}

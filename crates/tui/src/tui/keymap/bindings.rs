@@ -17,6 +17,26 @@ impl Stroke {
         leader: false,
     };
 
+    pub(super) const ESCAPE: Self = Self {
+        code: KeyCode::Esc,
+        ..Self::PLAIN_ENTER
+    };
+    const PALETTE: Self = Self {
+        code: KeyCode::Char('p'),
+        mods: Mods::CONTROL,
+        leader: false,
+    };
+
+    pub(super) fn popup_key(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("esc") || raw.eq_ignore_ascii_case("escape") {
+            return Some(Self::ESCAPE);
+        }
+        if raw.eq_ignore_ascii_case("ctrl+p") {
+            return Some(Self::PALETTE);
+        }
+        Self::plain_enter(raw).or_else(|| Self::parse(raw))
+    }
+
     pub(super) fn plain_enter(raw: &str) -> Option<Self> {
         (raw.eq_ignore_ascii_case("enter") || raw.eq_ignore_ascii_case("return"))
             .then_some(Self::PLAIN_ENTER)
@@ -174,9 +194,64 @@ impl Stroke {
         (Self::parse(&token)? == self).then_some(token)
     }
 
+    // These tokens are legal only through the scoped popup parser. The
+    // generic stroke parser still rejects Escape, Ctrl+P and plain Enter.
+    pub(super) fn config_token(self) -> Option<String> {
+        if self == Self::ESCAPE {
+            return Some("escape".into());
+        }
+        if self == Self::PALETTE {
+            return Some("ctrl+p".into());
+        }
+        self.token()
+    }
+
     // Permit plain editing keys only within the editor. They must never
     // switch chats, move focus out of the prompt or become a prefix.
     pub(super) fn accepted_by(self, action: Action) -> bool {
+        if action.scope() == super::Scope::Pip {
+            // Never intercept submitted input, text, navigation or interruption.
+            // Both shifted F4 variants are reserved for moving the player.
+            return if self.leader {
+                self.mods.is_empty() && matches!(self.code, KeyCode::Char('a'..='z'))
+            } else {
+                matches!(self.code, KeyCode::F(2..=7 | 10))
+                    && (self.mods.is_empty()
+                        || self.code != KeyCode::F(4)
+                            && (self.mods == Mods::SHIFT
+                                || self.mods == Mods::SHIFT | Mods::CONTROL))
+            };
+        }
+        if action == Action::PromptEditor {
+            // Launching another program requires an intentional two-stroke
+            // shortcut, never an ordinary editing, submit or function key.
+            return self.leader
+                && self.mods.is_empty()
+                && matches!(self.code, KeyCode::Char('a'..='z'));
+        }
+        if action.scope() == super::Scope::Autocomplete {
+            if self.leader {
+                return false;
+            }
+            return match (self.code, self.mods) {
+                (KeyCode::Up, Mods::NONE) | (KeyCode::Char('p'), Mods::CONTROL) => {
+                    action == Action::AutocompletePrevious
+                }
+                (KeyCode::Down, Mods::NONE) | (KeyCode::Char('n'), Mods::CONTROL) => {
+                    action == Action::AutocompleteNext
+                }
+                (KeyCode::Enter, Mods::NONE) => action == Action::AutocompleteSelect,
+                (KeyCode::Esc, Mods::NONE) => action == Action::AutocompleteHide,
+                (KeyCode::Tab, Mods::NONE) => action == Action::AutocompleteComplete,
+                (KeyCode::F(2..=7 | 10), Mods::NONE | Mods::SHIFT)
+                | (KeyCode::Char('g' | 'k'), Mods::CONTROL)
+                | (KeyCode::Char('j' | 'k'), Mods::ALT) => true,
+                _ => false,
+            };
+        }
+        if self == Self::ESCAPE || self == Self::PALETTE {
+            return false;
+        }
         if action.enter_steer() || self == Self::PLAIN_ENTER {
             return (action.enter_steer() || action == Action::FindNext)
                 && self == Self::PLAIN_ENTER;

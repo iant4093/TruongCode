@@ -39,6 +39,187 @@ async fn review(host: &mut Host) {
     }
 }
 
+async fn editor_chord(host: &mut Host, suffix: char) {
+    hit(host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+    plain(host, KeyCode::Char(suffix)).await;
+}
+
+#[tokio::test]
+async fn external_editor_profile_requires_one_physical_activation_for_the_exact_field() {
+    for change in 0..12 {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.keymap = serde_json::from_str(r#"{"prompt.editor":"<leader>z"}"#).unwrap();
+        filter(&mut host, "visible draft").await;
+        let action = TerminalAction::Editor { slash: false };
+        host.execute_effect(Effect::Terminal(action)).await;
+        assert!(host.terminal_action.is_none() && host.editor_owner.is_none());
+        editor_chord(&mut host, 'e').await;
+        assert!(host.terminal_action.is_none());
+        editor_chord(&mut host, 'z').await;
+        assert_eq!(host.terminal_action.take(), Some(action));
+        let session_id = host.session_id;
+        match change {
+            0 => {}
+            1 => host.state.composer.set_text("visible draft"),
+            2 => host.checkout_owner = Arc::new(()),
+            3 => host.state.transcript_epoch += 1,
+            4 => host.job_seq += 1,
+            5 => host.state.session_id = Some(Uuid::new_v4()),
+            6 => host.state.mode = AgentMode::Plan,
+            7 => host.state.present_secret_request(PendingSecretRequest {
+                id: Uuid::new_v4(),
+                session_id,
+                call_id: "env".into(),
+                created_at: 1,
+                name: "TEST_KEY".into(),
+                reason: None,
+                scope: EnvSecretScope::Project,
+            }),
+            8 => host.state.overlay = Overlay::Help,
+            9 => host.state.busy = true,
+            10 => host.state.directory_blurred = true,
+            _ => {}
+        }
+        assert_eq!(
+            host.take_editor_owner(change == 11).is_some(),
+            change == 0,
+            "{change}"
+        );
+        assert!(host.take_editor_owner(false).is_none());
+        assert!(host.state.composer.history().is_empty());
+        assert_eq!(host.state.composer.text(), "visible draft");
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(session_id)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn external_editor_profile_rejects_interrupted_prefixes_repeats_and_hidden_pastes() {
+    for change in 0..7 {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        filter(&mut host, "draft").await;
+        hit(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        let mut key = KeyEvent::from(KeyCode::Char('e'));
+        match change {
+            0 => host.checkout_owner = Arc::new(()),
+            1 => host.state.composer.set_text("draft"),
+            2 => host.state.transcript_epoch += 1,
+            3 => key.kind = KeyEventKind::Repeat,
+            4 => host.state.overlay = Overlay::Help,
+            5 => {
+                host.handle_terminal_event(Event::Paste("one\nhidden\nthree".into()))
+                    .await;
+                hit(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+            }
+            _ => {
+                host.handle_terminal_event(Event::Paste("suffix".into()))
+                    .await;
+            }
+        }
+        host.handle_terminal_event(Event::Key(key)).await;
+        assert!(
+            host.terminal_action.is_none() && host.editor_owner.is_none(),
+            "{change}"
+        );
+        assert!(host.state.composer.history().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn external_editor_profile_distinguishes_typed_slash_from_paste_and_startup() {
+    for (text, pasted, slash) in [
+        ("/editor", false, true),
+        ("/editor visible draft", false, true),
+        ("visible paste", true, false),
+        ("visible\nexpanded\npaste", true, false),
+        ("/editor pasted", true, true),
+    ] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        if pasted {
+            host.state.view.paste_summary = !text.contains('\n');
+            host.handle_terminal_event(Event::Paste(text.into())).await;
+        } else {
+            filter(&mut host, text).await;
+        }
+        draw(&mut host);
+        if slash {
+            plain(&mut host, KeyCode::Enter).await;
+        } else {
+            editor_chord(&mut host, 'e').await;
+        }
+        if pasted && slash {
+            assert!(host.terminal_action.is_none());
+            editor_chord(&mut host, 'e').await;
+            assert!(host.terminal_action.is_none());
+        } else {
+            assert_eq!(
+                host.terminal_action.take(),
+                Some(TerminalAction::Editor { slash }),
+                "{text}"
+            );
+            assert!(host.take_editor_owner(slash).is_some());
+        }
+        assert_eq!(host.state.composer.text(), text);
+        assert!(host.state.composer.history().is_empty());
+    }
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(r#"{"prompt.editor":"<leader>z"}"#).unwrap();
+    host.submit_initial("/editor retained").await;
+    assert!(host.terminal_action.is_none() && host.editor_owner.is_none());
+    assert!(
+        matches!(host.state.transcript.last(),Some(TranscriptEntry::Notice{text,..}) if text.contains("Ctrl+X Z") && !text.contains("Ctrl+X E"))
+    );
+    draw(&mut host);
+    editor_chord(&mut host, 'z').await;
+    assert_eq!(
+        host.terminal_action.take(),
+        Some(TerminalAction::Editor { slash: false })
+    );
+    assert!(host.take_editor_owner(false).is_some());
+}
+
+#[tokio::test]
+async fn external_editor_profile_keeps_palette_and_picker_confirmation_separate() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(r#"{"prompt.editor":"<leader>z"}"#).unwrap();
+    hit(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    filter(&mut host, "prompt.editor").await;
+    let Overlay::Palette(menu) = &host.state.overlay else {
+        panic!("palette");
+    };
+    assert_eq!(menu.rows[0].shortcut_hint(&host.state), "Ctrl+X Z");
+    draw(&mut host);
+    plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "/editor");
+    assert!(host.terminal_action.is_none());
+    let screen = draw(&mut host);
+    assert!(screen.contains("Ctrl+X Z") && !screen.contains("Ctrl+X E"));
+    plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(
+        host.terminal_action.take(),
+        Some(TerminalAction::Editor { slash: true })
+    );
+    assert!(host.take_editor_owner(true).is_some());
+    assert!(host.state.composer.history().is_empty());
+
+    let mut host = test_host(&fixture).await;
+    filter(&mut host, "/editor").await;
+    let _ = draw(&mut host);
+    host.checkout_owner = Arc::new(());
+    plain(&mut host, KeyCode::Tab).await;
+    assert!(host.terminal_action.is_none());
+    assert_eq!(host.state.composer.text(), "/editor");
+}
+
 #[tokio::test]
 async fn recorder_requires_fresh_record_and_save_frames_and_keeps_the_prompt() {
     let fixture = TuiFixture::new("http://127.0.0.1:1");

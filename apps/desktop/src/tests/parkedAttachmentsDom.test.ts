@@ -811,3 +811,244 @@ it('keeps the scheduled row selected over both an earlier choice and a newer man
   expect(editor().value).toBe('Next note');
   expect(requests).toEqual([]);
 });
+
+async function busyQuote() {
+  displayed = { ...displayed, messages: [
+    userMessage(MESSAGE_ID, prompt), assistantMessage(MESSAGE_ID_2, [textPart(response)]),
+    userMessage('cccc3333-3333-4333-8333-333333333333', 'Currently running'),
+  ] };
+  const requests = await busyFiles();
+  const proof = vi.spyOn(recordings, 'attachmentDigest');
+  const direct: { prompt: string; attachments: unknown[] }[] = [];
+  const previous = bridge.invoke;
+  bridge.invoke = async (name, args) => {
+    if (name !== 'send_prompt') return previous(name, args);
+    direct.push(args as typeof direct[number]);
+    return { session_id: first.id, turn_id: fileChild };
+  };
+  const settle = async () => act(async () => { await Promise.all(proof.mock.results.map(r => r.value)); });
+  await type('Inspect ');
+  await click(button('Mention @brief.pdf'));
+  await quote('user');
+  await settle();
+  expect(fileAction('Queue after turn')).toBeUndefined();
+  expect(hold().textContent).toBe('Hold for review');
+  return { proof, requests, settle, direct };
+}
+
+async function editQuoteComment(value: string) {
+  await click(host.querySelector('.composer-quote-note')!);
+  const note = host.querySelector<HTMLTextAreaElement>('.quote-comment-editor textarea')!;
+  expect(hold()).toBeNull();
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(note, value);
+    note.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await click(host.querySelector('.quote-comment-editor .button-primary')!);
+}
+
+it('holds completed quotes, comments and ordered files together until a separately verified explicit send', async () => {
+  const { requests, direct, settle, proof } = await busyQuote();
+  await editQuoteComment(comment);
+  await quote('assistant');
+  await attach();
+  await click(hold());
+  await settle();
+  expect(quoted()).toHaveLength(0);
+  expect(tray()).toHaveLength(0);
+  expect(editor().value).toBe('');
+  expect(returnHeld().disabled).toBe(true);
+  const held = host.querySelector('.unsent-picker')!.parentElement!;
+  expect(held.textContent).not.toContain(comment);
+  expect(held.textContent).not.toContain(prompt);
+  const disclosure = held.querySelector('details')!;
+  await act(async () => {
+    disclosure.open = true;
+    disclosure.dispatchEvent(new Event('toggle'));
+  });
+  for (const piece of [prompt, comment, response, 'Inspect @brief.pdf', '2 attachments · 2 quotes']) {
+    expect(disclosure.textContent).toContain(piece);
+  }
+  await pick(other.id);
+  expect(returnHeld()).toBeNull();
+  expect(host.textContent).not.toContain(comment);
+  await pick(first.id);
+  await completeFiles();
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+  await click(returnHeld());
+  await settle();
+  expect(returnHeld()).toBeNull();
+  expect(tray()).toHaveLength(2);
+  expect(quoted()).toHaveLength(2);
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+  expect(editor().value).toBe('Inspect @brief.pdf ');
+  expect(read).toEqual(['brief.pdf', photo]);
+  await editQuoteComment('Check pears instead');
+  const persisted = JSON.stringify(localStorage);
+  for (const value of [prompt, response, comment, 'Check pears instead', pdf, png, photo]) expect(persisted).not.toContain(value);
+  expect(direct).toEqual([]);
+  const count = proof.mock.calls.length;
+  await click(host.querySelector('.composer-send')!);
+  await settle();
+  expect(proof.mock.calls.length).toBe(count + 2);
+  expect(direct).toHaveLength(1);
+  for (const piece of [prompt, response, 'Check pears instead', '[attachment 1 of 2, PDF]']) {
+    expect(direct[0].prompt.split(piece)).toHaveLength(2);
+  }
+  expect(direct[0].prompt).not.toContain(comment);
+  expect(direct[0].attachments).toEqual([
+    { name: 'brief.pdf', media_type: 'application/pdf', data: pdf },
+    { name: photo, media_type: 'image/png', data: png },
+  ]);
+  expect(requests).toEqual([]);
+});
+
+it.each(['hold', 'restore', 'send'] as const)('retains the exact manual draft if proof is unavailable at %s', async step => {
+  const { proof, requests, direct, settle } = await busyQuote();
+  await editQuoteComment(comment);
+  if (step === 'hold') proof.mockResolvedValueOnce(null);
+  await click(hold());
+  await settle();
+  if (step !== 'hold') {
+    await completeFiles();
+    if (step === 'restore') proof.mockResolvedValueOnce(null);
+    await click(returnHeld());
+    await settle();
+    if (step === 'send') {
+      proof.mockResolvedValueOnce(null);
+      await click(host.querySelector('.composer-send')!);
+      await settle();
+    }
+  }
+  if (step === 'restore') {
+    expect(returnHeld()).toBeTruthy();
+    expect(tray()).toHaveLength(0);
+    expect(quoted()).toHaveLength(0);
+    expect(editor().value).toBe('');
+    await click(returnHeld());
+    await settle();
+  }
+  expect(returnHeld()).toBeNull();
+  expect(tray()).toHaveLength(1);
+  expect(quoted()).toHaveLength(1);
+  expect(editor().value).toBe('Inspect @brief.pdf ');
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+  expect(JSON.stringify(localStorage)).not.toContain(comment);
+});
+
+it('keeps a held quote available to review or discard if the source changes before restore', async () => {
+  const { requests, direct, settle } = await busyQuote();
+  await click(hold());
+  await settle();
+  await completeFiles({ messages: [userMessage(MESSAGE_ID, prompt + ' today'), ...displayed.messages.slice(1)] });
+  await click(returnHeld());
+  await settle();
+  expect(returnHeld()).toBeTruthy();
+  expect(editor().value).toBe('');
+  expect(tray()).toHaveLength(0);
+  expect(quoted()).toHaveLength(0);
+  await click(discardHeld());
+  expect(returnHeld()).toBeNull();
+  expect(direct).toEqual([]);
+  expect(requests).toEqual([]);
+});
+
+it.each(['hold', 'restore', 'send'] as const)('does not apply a delayed %s after a newer edit', async step => {
+  const { requests, direct, settle, proof } = await busyQuote();
+  if (step !== 'hold') {
+    await click(hold());
+    await settle();
+    await completeFiles();
+    if (step === 'send') {
+      await click(returnHeld());
+      await settle();
+    }
+  }
+  const answer = await proof.mock.results[0].value;
+  let release!: () => void;
+  proof.mockReturnValueOnce(new Promise(resolve => { release = () => resolve(answer); }));
+  await click(step === 'hold' ? hold() : step === 'restore' ? returnHeld() : host.querySelector('.composer-send')!);
+  await type('Another idea');
+  release();
+  await settle();
+  expect(editor().value).toBe('Another idea');
+  expect(!!returnHeld()).toBe(step === 'restore');
+  expect(tray()).toHaveLength(step === 'restore' ? 0 : 1);
+  expect(quoted()).toHaveLength(step === 'restore' ? 0 : 1);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});
+
+it('requires a fresh unchanged source after restore and leaves the comment for the user to review', async () => {
+  const { requests, direct, settle } = await busyQuote();
+  await click(hold());
+  await settle();
+  await completeFiles();
+  await click(returnHeld());
+  await settle();
+  await editQuoteComment(comment);
+  await completeFiles({ messages: [userMessage(MESSAGE_ID, prompt + ' tomorrow'), ...displayed.messages.slice(1)] });
+  await click(host.querySelector('.composer-send')!);
+  await settle();
+  expect(editor().value).toBe('Inspect @brief.pdf ');
+  expect(quoted()).toHaveLength(1);
+  expect(tray()).toHaveLength(1);
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});
+
+it('prevents queueing restored quotes after the files are removed, even across a second chat switch', async () => {
+  const { requests, direct, settle } = await busyQuote();
+  await editQuoteComment(comment);
+  await click(hold());
+  await settle();
+  await completeFiles();
+  await click(returnHeld());
+  await settle();
+  await click(button('Remove brief.pdf'));
+  await pick(other.id);
+  await pick(first.id);
+  await settle();
+  await click(quotesOnly());
+  await act(async () => {
+    editor().focus();
+    editor().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', altKey: true, bubbles: true, cancelable: true }));
+  });
+  expect(editor().value).toBe('Inspect ');
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+  expect(host.querySelector('[data-queue-item]')).toBeNull();
+  expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY) ?? '').not.toContain(prompt);
+  expect(JSON.stringify(localStorage)).not.toContain(comment);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});
+
+it('reveals a new mixed hold once inside the compact tray without taking editor focus', async () => {
+  const { requests, direct } = await busyQuote();
+  await click(button('Remove brief.pdf'));
+  const list = host.querySelector<HTMLElement>('.composer-staged')!;
+  Object.defineProperties(list, {
+    clientHeight: { value: 40 }, scrollHeight: { value: 220 }, currentCSSZoom: { value: 1.2 },
+  });
+  const bounds = Element.prototype.getBoundingClientRect;
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    if (this === list) return new DOMRect(0, 80, 320, 48);
+    if (this.matches('.composer-hold button')) return new DOMRect(0, 200 - list.scrollTop * 1.2, 120, 24);
+    return bounds.call(this);
+  });
+  await act(async () => { editor().focus(); });
+  editor().setSelectionRange(1, 4, 'backward');
+  await attach();
+  expect(document.activeElement).toBe(editor());
+  expect([editor().selectionStart, editor().selectionEnd, editor().selectionDirection]).toEqual([1, 4, 'backward']);
+  expect(list.scrollTop).toBeCloseTo(80);
+  list.scrollTop = 17;
+  await type('Continue editing');
+  expect(list.scrollTop).toBe(17);
+  expect(requests).toEqual([]);
+  expect(direct).toEqual([]);
+});

@@ -1,7 +1,7 @@
 //! Keep a docked clip tied to one foreground chat and one checked
 //! repository revision. No check admits new pixels or requests a decode.
 use super::{Host, KeyCode, KeyEvent, KeyEventKind, Overlay};
-use crate::tui::media::pip::{Action, Control, Pointer, CHECK};
+use crate::tui::media::pip::{Action, Pointer, CHECK};
 use crossterm::event::{Event, KeyModifiers};
 use std::time::Instant;
 
@@ -20,7 +20,12 @@ impl Host {
         let Some(player) = &self.state.pip else {
             return false;
         };
-        if !player.current(&self.state) || !self.pip_owner() {
+        if !player
+            .checkout
+            .ptr_eq(&std::sync::Arc::downgrade(&self.checkout_owner))
+            || !player.current(&self.state)
+            || !self.pip_owner()
+        {
             return self.state.close_pip();
         }
         if immediate || now >= player.check_at {
@@ -55,7 +60,11 @@ impl Host {
         {
             return;
         }
-        self.state.dock_movie(revision, now);
+        self.state.dock_movie(
+            revision,
+            now,
+            std::sync::Arc::downgrade(&self.checkout_owner),
+        );
     }
 
     pub(super) fn pip_key(&mut self, key: KeyEvent) -> bool {
@@ -69,18 +78,25 @@ impl Host {
             }
             return true;
         }
-        if self.state.pip.is_none() || !matches!(key.code, KeyCode::F(4..=7)) {
-            return false;
-        }
-        let Some(control) = Control::ALL.into_iter().find(|action| {
-            action.key(&self.state).is_some_and(|binding| {
-                binding.code == key.code && binding.modifiers == key.modifiers
-            })
-        }) else {
+        let Some(control) = self.state.pip_shortcut(key) else {
             return false;
         };
         let now = Instant::now();
-        if key.kind == KeyEventKind::Press && !self.refresh_pip(now, true) {
+        if key.kind == KeyEventKind::Release {
+            return true;
+        }
+        if self.state.leader_pending()
+            && !matches!(
+                self.state.take_leader(key, now),
+                crate::tui::leader::NextKey::Shortcut
+            )
+        {
+            return true;
+        }
+        if key.kind == KeyEventKind::Press
+            && self.state.prompt_shortcut_ready()
+            && !self.refresh_pip(now, true)
+        {
             self.state.pip_control(Action::Button(control), now, true);
         }
         true

@@ -1481,6 +1481,18 @@ impl AppState {
         })
     }
 
+    pub(super) fn editor_shortcut_ready(&self) -> bool {
+        !self.busy && self.prompt_shortcut_ready() && self.can_edit_externally(false)
+    }
+
+    pub(super) fn editor_shortcut(&mut self) -> Vec<Effect> {
+        if self.editor_shortcut_ready() {
+            self.request_editor(false)
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(super) fn queue_shortcut(&mut self) -> Vec<Effect> {
         if self.worker_parent.is_some() {
             self.worker_notice();
@@ -1531,7 +1543,7 @@ impl AppState {
         }
 
         if matches!(key.code, KeyCode::Char('e' | 'E')) {
-            return self.request_editor(false);
+            return self.editor_shortcut();
         }
         use super::workspace::WorkspaceList;
         match key.code {

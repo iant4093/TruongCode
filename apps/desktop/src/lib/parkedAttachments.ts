@@ -13,7 +13,7 @@ import { normalizeSessionId } from './sessionMentions';
 import { readSessionState, SESSION_STATE_STORAGE_KEY, type SessionUiState } from './sessionState';
 import { validAccessWorkspace } from './workspaceAccess';
 import type { MessageQuote } from './messageQuotes';
-import { parkQuotes, type ParkedQuotes } from './parkedQuotes';
+import { canHoldQuotes, parkQuotes, type ParkedQuotes } from './parkedQuotes';
 import type { UnsentMessage } from './sendRecovery';
 import type { WorkbenchState } from './workbench';
 
@@ -78,7 +78,9 @@ function savedRoot(state: Display, id: string) {
   return root.created_at;
 }
 
-export function ownsHeldFollowUp(state: Display, row: UnsentMessage) {
+export function ownsHeldFollowUp(state: Display,
+  row: Pick<UnsentMessage, 'activeSessionId' | 'workspacePath' | 'sessionCreatedAt'>,
+) {
   return !!row.activeSessionId && row.workspacePath === state.board.workspacePath &&
     savedRoot(state, row.activeSessionId) === row.sessionCreatedAt;
 }
@@ -99,7 +101,8 @@ export function heldAfterExternalEdit(rows: readonly UnsentMessage[], event: Sto
 
 export function canHoldFiles(s: Display) {
   const id = s.board.activeSessionId;
-  return !!id && s.pendingAttachments.length > 0 && !s.attachmentRead && !s.quotes?.length &&
+  return !!id && s.pendingAttachments.length > 0 && !s.attachmentRead &&
+    (!s.quotes?.length || canHoldQuotes(s.quotes)) &&
     !s.pendingSessionId && !s.shellMode && !s.setupReconfigure && !s.sendingTurnId &&
     !s.retainedSubmission && s.historyCursor === null && s.draft.length <= MAX_DRAFT_LENGTH &&
     !/^[\s\p{Cc}\p{Cf}\u2065]*\//u.test(s.draft) && !isPrivatePrefix(s.draft) && !isPrivateCommand(s.draft) &&

@@ -698,6 +698,23 @@ impl Composer {
 }
 
 impl AppState {
+    // A visible draft can be explicitly opened by leader, including ordinary
+    // pasted prose or a startup prompt. A slash command must itself be local
+    // input. Never export hidden ranges, recalled or memory-only material.
+    pub(in crate::tui) fn can_edit_externally(&self, slash: bool) -> bool {
+        let draft = &self.composer;
+        draft.reference_origin()
+            && !draft.edit.private
+            && draft.restored_steer.is_none()
+            && !draft.marks.memory_only
+            && !draft.marks.native_command
+            && (!self.view.paste_summary || !draft.marks.has_folded_paste())
+            && draft.edit.selection.anchor.is_none()
+            && draft.edit.selected_file.is_none()
+            && !(draft.marks.no_queue_merge && draft.command_prefix())
+            && (!slash || draft.plain_queue_input())
+    }
+
     /// A file label is virtual. Its batch identity, not its screen
     /// position or filename, binds an append while the terminal reflows.
     pub(in crate::tui) fn paste_prompt(&mut self, text: &str, original: bool) {

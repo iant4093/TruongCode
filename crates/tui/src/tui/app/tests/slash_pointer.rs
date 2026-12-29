@@ -56,6 +56,341 @@ pub(super) async fn key(host: &mut Host, code: KeyCode) {
         .await;
 }
 
+const POPUP_PROFILE: &str = r#"{"keybinds":{
+    "prompt.autocomplete.prev":["up","ctrl+p"],
+    "prompt.autocomplete.next":["down","ctrl+n"],
+    "prompt.autocomplete.hide":"f4",
+    "prompt.autocomplete.select":"f5",
+    "prompt.autocomplete.complete":"f6"
+}}"#;
+
+async fn popup_control(host: &mut Host, ch: char) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char(ch),
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+}
+
+#[tokio::test]
+async fn autocomplete_profile_navigates_only_painted_rows_and_releases_global_keys() {
+    use super::file_search::type_query;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        host.state.mini_replay = mini.then_some(8);
+        host.state.view.mouse_capture = false;
+        host.state.keymap = serde_json::from_str(POPUP_PROFILE).unwrap();
+        host.state.composer.record_prompt("previous");
+        type_query(&mut host, "/").await;
+        popup_control(&mut host, 'n').await;
+        assert_eq!(selected(&host), "plan");
+        let frame = paint(&mut host, 140, 30)
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(
+            frame.contains("F5 choose") && frame.contains("F6 fill"),
+            "{frame}"
+        );
+        popup_control(&mut host, 'n').await;
+        let second = selected(&host).to_owned();
+        assert_ne!(second, "plan");
+        popup_control(&mut host, 'p').await;
+        assert_eq!(selected(&host), second);
+        paint(&mut host, 140, 30);
+        popup_control(&mut host, 'p').await;
+        assert_eq!(selected(&host), "plan");
+        assert_eq!(host.session_id, id);
+        paint(&mut host, 140, 30);
+        for disabled in [KeyCode::Tab, KeyCode::Enter, KeyCode::Esc] {
+            key(&mut host, disabled).await;
+            assert_eq!(selected(&host), "plan");
+        }
+        key(&mut host, KeyCode::F(4)).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "/");
+        key(&mut host, KeyCode::Enter).await;
+        assert!(host.active_job.is_none() && host.state.overlay.is_none());
+        paint(&mut host, 140, 30);
+        popup_control(&mut host, 'p').await;
+        assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+        key(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "/");
+        host.state.composer.clear();
+        key(&mut host, KeyCode::Up).await;
+        assert_eq!(host.state.composer.text(), "previous");
+        assert!(host.active_job.is_none());
+    }
+}
+
+#[tokio::test]
+async fn autocomplete_profile_slash_alias_fills_only_then_requires_a_fresh_owned_enter() {
+    use super::file_search::type_query;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for mini in [false, true] {
+        for alias in [KeyCode::F(5), KeyCode::F(6)] {
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini.then_some(8);
+            host.state.view.mouse_capture = mini;
+            host.state.keymap = serde_json::from_str(POPUP_PROFILE).unwrap();
+            type_query(&mut host, "/hel").await;
+            paint(&mut host, 120, 28);
+            assert_eq!(selected(&host), "help");
+            key(&mut host, alias).await;
+            assert_eq!(host.state.composer.text(), "/help");
+            assert_eq!(selected(&host), "help");
+            assert!(host.state.command_input.is_none());
+            assert!(host.awaiting_confirmation_frame());
+            key(&mut host, KeyCode::Enter).await;
+            assert_eq!(selected(&host), "help");
+            paint(&mut host, 120, 28);
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                    kind,
+                )))
+                .await;
+                assert_eq!(selected(&host), "help");
+            }
+            key(&mut host, KeyCode::Tab).await;
+            assert_eq!(selected(&host), "help");
+            key(&mut host, KeyCode::Enter).await;
+            assert!(matches!(host.state.overlay, Overlay::Help));
+            assert!(host.state.composer.history().is_empty() && host.active_job.is_none());
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn autocomplete_profile_rejects_changed_or_protected_drafts_and_unpainted_owners() {
+    use super::file_search::type_query;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for case in [
+        "replace",
+        "command",
+        "checkout",
+        "resize",
+        "consent",
+        "repeat",
+        "paste",
+        "hidden",
+        "busy",
+        "stale confirmation",
+    ] {
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = false;
+        host.state.keymap = serde_json::from_str(POPUP_PROFILE).unwrap();
+        if case == "paste" {
+            host.handle_terminal_event(Event::Paste("/hel".into()))
+                .await;
+        } else {
+            type_query(&mut host, "/hel").await;
+        }
+        paint(&mut host, if case == "hidden" { 4 } else { 120 }, 28);
+        let mut event = KeyEvent::from(KeyCode::F(5));
+        match case {
+            "replace" => {
+                host.state.composer.set_text("/hel");
+                host.state.refresh_completion_overlay();
+            }
+            "command" => {
+                let Overlay::Slash {
+                    matches, selected, ..
+                } = &host.state.overlay
+                else {
+                    panic!()
+                };
+                host.state.commands[matches[*selected]]
+                    .description
+                    .push('x');
+            }
+            "checkout" => host.checkout_owner = Arc::new(()),
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(120, 29)).await;
+            }
+            "consent" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "example".into(),
+                description: None,
+            }),
+            "repeat" => event.kind = KeyEventKind::Repeat,
+            "busy" => host.state.busy = true,
+            "stale confirmation" => {
+                key(&mut host, KeyCode::F(5)).await;
+                assert_eq!(host.state.composer.text(), "/help");
+                host.state.composer.set_text("/help");
+                host.state.refresh_completion_overlay();
+                paint(&mut host, 120, 28);
+                event = KeyEvent::from(KeyCode::Enter);
+            }
+            _ => {}
+        }
+        let before = host.state.composer.text();
+        host.handle_terminal_event(Event::Key(event)).await;
+        assert_eq!(host.state.composer.text(), before, "{case}");
+        assert!(!matches!(host.state.overlay, Overlay::Help), "{case}");
+        if case == "consent" {
+            assert!(host.state.pending_permission.is_some());
+        }
+        assert!(host.active_job.is_none() && host.state.composer.history().is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn autocomplete_profile_selects_approved_file_rows_and_completes_folders_without_running_cd()
+{
+    use super::file_search::{finish, paths, selected_path, type_query};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("[permissions]\nread=\"ask\"\n");
+    fixture.write_workspace_file("choice-one.txt", "PRIVATE_CONTENT");
+    fixture.write_workspace_file("choice-two.txt", "PRIVATE_CONTENT");
+    std::fs::create_dir_all(fixture.workspace.join("browse/inside")).unwrap();
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(8);
+        host.state.view.mouse_capture = false;
+        host.state.keymap = serde_json::from_str(POPUP_PROFILE).unwrap();
+        type_query(&mut host, "ask @choice").await;
+        host.prepare_file_search(true);
+        finish(&mut host).await;
+        let first = selected_path(&host).to_owned();
+        let frame = paint(&mut host, 120, 28)
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(
+            !frame.contains("PRIVATE_CONTENT") && frame.contains("F5 choose"),
+            "{frame}"
+        );
+        popup_control(&mut host, 'n').await;
+        let name = selected_path(&host).to_owned();
+        assert_ne!(first, name);
+        key(&mut host, KeyCode::F(5)).await;
+        assert_eq!(host.state.composer.text(), "ask @choice");
+        paint(&mut host, 120, 28);
+        key(&mut host, KeyCode::F(5)).await;
+        assert_eq!(host.state.composer.text(), format!("ask {name} "));
+        assert!(host.state.overlay.is_none() && !host.state.has_files());
+        assert!(host.state.context_hint().unwrap().contains(&name));
+        key(&mut host, KeyCode::Enter).await;
+        assert!(host.active_job.is_none() && host.state.pending_permission.is_none());
+
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(8);
+        host.state.view.mouse_capture = false;
+        host.state.keymap = serde_json::from_str(POPUP_PROFILE).unwrap();
+        type_query(&mut host, "/cd br").await;
+        host.prepare_file_search(true);
+        finish(&mut host).await;
+        assert_eq!(paths(&host), ["browse/"]);
+        paint(&mut host, 120, 28);
+        key(&mut host, KeyCode::F(6)).await;
+        assert_eq!(host.state.composer.text(), "/cd browse/");
+        finish(&mut host).await;
+        assert_eq!(paths(&host), ["browse/inside/"]);
+        paint(&mut host, 120, 28);
+        key(&mut host, KeyCode::F(5)).await;
+        assert_eq!(host.state.composer.text(), "/cd browse/inside/");
+        assert!(host.state.overlay.is_none());
+        assert!(host
+            .runtime
+            .repository
+            .session_directory(host.session_id, &host.runtime.workspace_key)
+            .unwrap()
+            .is_none());
+        assert!(host.state.composer.history().is_empty() && host.active_job.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn autocomplete_profile_does_not_transfer_confirmation_to_another_project_command() {
+    use super::file_search::type_query;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_command("zzaction", "FIRST_TEMPLATE");
+    fixture.write_command("zzaction2", "SECOND_TEMPLATE");
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(POPUP_PROFILE).unwrap();
+    type_query(&mut host, "/zzact").await;
+    paint(&mut host, 120, 28);
+    assert_eq!(selected(&host), "zzaction");
+    key(&mut host, KeyCode::F(5)).await;
+    assert_eq!(host.state.composer.text(), "/zzaction");
+    paint(&mut host, 120, 28);
+    popup_control(&mut host, 'n').await;
+    assert_eq!(selected(&host), "zzaction2");
+    paint(&mut host, 120, 28);
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(selected(&host), "zzaction2");
+    assert_eq!(host.state.composer.text(), "/zzaction");
+    key(&mut host, KeyCode::F(5)).await;
+    assert_eq!(host.state.composer.text(), "/zzaction2");
+    let frame = paint(&mut host, 120, 28)
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(
+        frame.contains("confirm fill") && !frame.contains("SECOND_TEMPLATE"),
+        "{frame}"
+    );
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "SECOND_TEMPLATE");
+    assert!(
+        host.state.overlay.is_none()
+            && !host.state.busy
+            && host.state.composer.history().is_empty()
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn autocomplete_profile_native_enter_and_tab_still_require_an_actual_key() {
+    use super::file_search::type_query;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for code in [KeyCode::Enter, KeyCode::Tab] {
+        let mut host = test_host(&fixture).await;
+        host.state.keymap = serde_json::from_str(
+            r#"{"keybinds":{
+            "prompt.autocomplete.prev":"up,ctrl+p","prompt.autocomplete.next":"down,ctrl+n",
+            "prompt.autocomplete.hide":"escape","prompt.autocomplete.select":"return",
+            "prompt.autocomplete.complete":"tab"
+        }}"#,
+        )
+        .unwrap();
+        type_query(&mut host, "/hel").await;
+        key(&mut host, code).await;
+        assert_eq!(selected(&host), "help");
+        paint(&mut host, 120, 28);
+        host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+            code,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        )))
+        .await;
+        assert_eq!(selected(&host), "help");
+        key(&mut host, code).await;
+        assert!(matches!(host.state.overlay, Overlay::Help));
+    }
+}
+
 #[tokio::test]
 async fn second_column_help_requires_a_new_unmodified_key_after_click_and_repaint() {
     let endpoint = MockAnthropic::start().await;

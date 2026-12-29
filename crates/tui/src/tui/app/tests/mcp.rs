@@ -15,6 +15,8 @@ fn picker_stdio_peer() {
     let mut stdout = std::io::stdout().lock();
     let action = std::env::var("TRUONGCODE_MCP_PICKER_CHANGE").unwrap_or_default();
     let mut changed = false;
+    let refresh_resources = matches!(action.as_str(), "resources" | "quiet-resources");
+    let mut resource_revision = 0;
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -28,7 +30,8 @@ fn picker_stdio_peer() {
             }),
             Some("initialize") => json!({
                 "protocolVersion":"2025-06-18", "capabilities":{"tools":{},"prompts":{},"resources":{}},
-                "serverInfo":{"name":"demo","version":"1"},"instructions":"Picker instruction"
+                "serverInfo":{"name":"demo","version":"1"},
+                "instructions":if action=="quiet-resources" {""} else {"Picker instruction"}
             }),
             Some("tools/list") if changed => json!({"tools":[
                 {"name":"replacement","description":"Replacement","inputSchema":{"type":"object"}},
@@ -39,6 +42,17 @@ fn picker_stdio_peer() {
             }
             Some("tools/list") => {
                 json!({"tools":[{"name":"ping","description":"A ping tool","inputSchema":{"type":"object"}}]})
+            }
+            Some("resources/list") if refresh_resources => {
+                let items = match resource_revision {
+                    1 => json!([{"uri":"file:///notes","name":"notes"}]),
+                    2 => json!([
+                        {"uri":"ui://demo/private","name":"private view"},
+                        {"uri":"file:///notes","name":"renamed"}
+                    ]),
+                    _ => json!([{"uri":"file:///denied","name":"denied"}]),
+                };
+                json!({"resources":items})
             }
             Some("resources/list") => json!({"resources":[{"uri":"file:///notes","name":"notes"}]}),
             Some("resources/templates/list") => json!({"resourceTemplates":[]}),
@@ -55,6 +69,16 @@ fn picker_stdio_peer() {
         if msg["method"] == "prompts/get" && !changed {
             if action == "exit" {
                 break;
+            }
+            if refresh_resources {
+                resource_revision += 1;
+                writeln!(
+                    stdout,
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed"})
+                )
+                .unwrap();
+                stdout.flush().unwrap();
             }
             if action == "refresh" {
                 changed = true;
@@ -991,6 +1015,76 @@ async fn mcp_guidance_tracks_build_plan_and_back_without_a_catalog_event() {
     assert!(system_text(&restored).contains("## MCP server: library"));
     assert_eq!(generation, host.runtime.mcp.tool_generation());
     assert!(!host.mcp_runner_stale());
+    host.runtime.mcp.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_read_only_profile_follows_allowed_resource_uris_without_reconnecting() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(&format!(
+        "[permissions.read]\n'mcp resource: demo:file:///denied'='deny'\n{}TRUONGCODE_MCP_PICKER_CHANGE='resources'\n",
+        entry("demo", true)
+    ));
+    std::fs::create_dir_all(&fixture.paths.global_agents_dir).unwrap();
+    std::fs::write(
+        fixture.paths.global_agents_dir.join("reader.md"),
+        "---\ndescription: Read a resource\nmode: primary\ntools: read_mcp_resource\n---\nResource reader",
+    ).unwrap();
+    let options = fixture.options();
+    let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+    let mut host = Host::open(runtime, options, None, Some("reader".to_owned())).unwrap();
+    assert_eq!(host.active_agent.as_deref(), Some("reader"));
+    let initial = host.runtime.mcp.tool_generation();
+
+    // The same peer advertises a denied URI, an allowed URI, the same
+    // allowed URI renamed alongside a private UI, then the denied URI again.
+    for (index, (eligible, generation)) in [(false, 0), (true, 1), (true, 1), (false, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        if index > 0 {
+            change_picker_peer(&mut host).await;
+            assert_eq!(host.mcp_runner_stale(), index != 2);
+        }
+        assert_eq!(host.runtime.mcp.tool_generation(), initial + generation);
+        submit_draft(&mut host, "Read the resource").await;
+        next_turn(&mut host).await;
+        let request = request_json(&provider.turn_requests()[index]);
+        let tools = tool_names(&request);
+        assert!(tools.iter().any(|tool| tool == "read_mcp_resource"));
+        assert!(!tools
+            .iter()
+            .any(|tool| tool == "list_mcp_resources" || tool == "demo_ping"));
+        assert_eq!(
+            system_text(&request).contains("Picker instruction"),
+            eligible
+        );
+        assert!(!host.mcp_runner_stale());
+    }
+    host.runtime.mcp.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_resource_changes_without_guidance_leave_the_runner_current() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        &(entry("demo", true) + "TRUONGCODE_MCP_PICKER_CHANGE='quiet-resources'\n"),
+    );
+    let mut host = test_host(&fixture).await;
+    assert!(host.runtime.mcp.instructions().is_empty());
+    let generation = host.runtime.mcp.tool_generation();
+    change_picker_peer(&mut host).await;
+    assert_eq!(
+        host.runtime.mcp.cached_resources(Some("demo"))[0].uri,
+        "file:///notes"
+    );
+    assert_eq!(host.runtime.mcp.tool_generation(), generation);
+    assert!(!host.mcp_runner_stale());
+    assert!(provider.turn_requests().is_empty());
     host.runtime.mcp.shutdown().await;
     provider.shutdown();
 }

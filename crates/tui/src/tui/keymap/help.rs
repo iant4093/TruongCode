@@ -93,8 +93,11 @@ impl Keymap {
                 })
                 .collect();
         }
+        if let Some(number) = action.pip_function() {
+            return self.pip_function(number).into_iter().collect();
+        }
         action
-            .parse(action.defaults())
+            .initial_keys()
             .unwrap_or_default()
             .into_iter()
             .filter(|key| {
@@ -102,6 +105,67 @@ impl Keymap {
                     .is_none_or(|owner| key.shares_arrow(owner, action))
             })
             .collect()
+    }
+
+    pub(in crate::tui) fn popup_fills(&self) -> bool {
+        self.0.iter().any(|b| {
+            matches!(
+                b.action,
+                Action::AutocompleteSelect | Action::AutocompleteComplete
+            ) && b.keys.iter().any(|k| !b.previous.contains(k))
+        })
+    }
+
+    pub(in crate::tui) fn popup_hint(&self, original: &str) -> Option<String> {
+        use Action::*;
+        let actions: &[Action] = match original {
+            "↑ ↓" => &[AutocompletePrevious, AutocompleteNext],
+            "Enter / Tab" => &[AutocompleteSelect, AutocompleteComplete],
+            "Enter" => &[AutocompleteSelect],
+            "Tab" => &[AutocompleteComplete],
+            "Esc" => &[AutocompleteHide],
+            _ => return None,
+        };
+        actions
+            .iter()
+            .any(|action| self.get(*action).is_some())
+            .then(|| {
+                actions
+                    .iter()
+                    .flat_map(|action| self.active(*action))
+                    .map(|key| key.label(""))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+    }
+
+    pub(in crate::tui) fn popup_title(&self, mut title: String, width: u16) -> String {
+        if !self.has_popup_keys() {
+            return title;
+        }
+        use Action::*;
+        for (action, hint) in [
+            (AutocompleteSelect, "choose"),
+            (AutocompleteComplete, "fill"),
+            (AutocompletePrevious, "prev"),
+            (AutocompleteNext, "next"),
+            (AutocompleteHide, "hide"),
+        ] {
+            if self.get(action).is_none() {
+                continue;
+            }
+            let label = self.label_for(action, "");
+            if label == "Unbound" {
+                continue;
+            }
+            let extra = format!("· {label} {hint} ");
+            if ratatui::text::Span::raw(&title).width() + extra.chars().count() + 2
+                <= usize::from(width)
+            {
+                title.push_str(&extra);
+            }
+        }
+        title
     }
 
     pub(super) fn label_for(&self, action: Action, leader: &str) -> String {
@@ -168,7 +232,7 @@ impl Keymap {
 
     pub(super) fn changed(&self, action: Action) -> bool {
         self.get(action).is_some()
-            || action.parse(action.defaults()).is_some_and(|keys| {
+            || action.initial_keys().is_some_and(|keys| {
                 keys.iter()
                     .any(|s| self.bound_in(*s, action.scope()).is_some())
             })
@@ -326,7 +390,7 @@ impl AppState {
             B::Agent => return Cow::Borrowed(description.trim_end_matches(" (T98)")),
             B::Find => (Action::Find.id(), "Ctrl+F"),
             B::Help => ("", "F1"),
-            B::Editor => ("", "Ctrl+X E"),
+            B::Editor => (Action::PromptEditor.id(), "Ctrl+X E"),
             B::View => (Action::Settings.id(), "F3"),
             B::Worktrees => (Action::Worktrees.id(), "Ctrl+X W"),
             B::Reload => (Action::Reload.id(), "Ctrl+X R"),

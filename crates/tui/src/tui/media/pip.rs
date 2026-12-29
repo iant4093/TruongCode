@@ -4,7 +4,8 @@
 use super::{
     animation::Motion, AppState, Item, MediaViewer, Overlay, Preview, Source, TranscriptEntry,
 };
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use crate::tui::keymap::PipKeys;
+use crossterm::event::{Event, KeyEvent, MouseButton, MouseEventKind};
 use ratatui::layout::{Position, Rect, Size};
 use std::{
     fmt,
@@ -25,25 +26,7 @@ pub(in crate::tui) enum Control {
 impl Control {
     pub(in crate::tui) const ALL: [Self; 4] = [Self::Play, Self::Expand, Self::Move, Self::Close];
 
-    // The normal prompt uses plain function keys. A user binding still
-    // has priority over a temporary movie control.
-    pub(in crate::tui) fn key(self, state: &AppState) -> Option<KeyEvent> {
-        let code = KeyCode::F(match self {
-            Self::Move => 4,
-            Self::Play => 5,
-            Self::Expand => 6,
-            Self::Close => 7,
-        });
-        [
-            KeyModifiers::SHIFT,
-            KeyModifiers::SHIFT | KeyModifiers::CONTROL,
-        ]
-        .into_iter()
-        .map(|mods| KeyEvent::new(code, mods))
-        .find(|key| state.keymap.unassigned(*key))
-    }
-
-    pub(in crate::tui) fn label(self, state: &AppState, playing: bool) -> String {
+    pub(in crate::tui) fn label(self, keys: &PipKeys, playing: bool) -> String {
         let action = match self {
             Self::Move => "Move",
             Self::Play if playing => "Pause",
@@ -51,20 +34,10 @@ impl Control {
             Self::Expand => "Full",
             Self::Close => "Close",
         };
-        let Some(KeyEvent {
-            code: KeyCode::F(n),
-            modifiers,
-            ..
-        }) = self.key(state)
-        else {
-            return action.into();
-        };
-        let prefix = if modifiers.contains(KeyModifiers::CONTROL) {
-            "Ctrl+⇧"
-        } else {
-            "Shift"
-        };
-        format!("{prefix}+F{n} {action}")
+        match keys.label(self) {
+            Some(key) => format!("{key} {action}"),
+            None => action.to_owned(),
+        }
     }
 }
 
@@ -113,6 +86,8 @@ struct Press {
 }
 
 pub(in crate::tui) struct Player {
+    pub(in crate::tui) keys: PipKeys,
+    pub(in crate::tui) checkout: std::sync::Weak<()>,
     pub(in crate::tui) viewer: MediaViewer,
     pub(in crate::tui) screen: Size,
     pub(in crate::tui) painted: Option<Paint>,
@@ -238,7 +213,12 @@ impl Player {
 }
 
 impl AppState {
+    pub(in crate::tui) fn pip_shortcut(&self, key: KeyEvent) -> Option<Control> {
+        self.pip.as_ref()?.keys.resolve(key, self.leader_pending())
+    }
+
     pub(in crate::tui) fn pip_allowed(&self) -> bool {
+        let keys = self.keymap.pip_keys(self.view);
         self.tab_idle()
             && self.worker_parent.is_none()
             && self.stream_assistant.is_none()
@@ -249,14 +229,17 @@ impl AppState {
             && !self.quit_armed
             && !self.composer.rejected_setup
             && !self.mini_shell_review
-            && !self.leader_pending()
-            && (self.view.mouse_capture
-                || Control::ALL
-                    .into_iter()
-                    .all(|action| action.key(self).is_some()))
+            && self.pip.as_ref().is_none_or(|player| player.keys == keys)
+            && (!self.leader_pending() || self.pip.is_some() && keys.uses_leader())
+            && (self.view.mouse_capture || keys.complete())
     }
 
-    pub(in crate::tui) fn dock_movie(&mut self, revision: (i64, u64), now: Instant) {
+    pub(in crate::tui) fn dock_movie(
+        &mut self,
+        revision: (i64, u64),
+        now: Instant,
+        checkout: std::sync::Weak<()>,
+    ) {
         if !self.playable() || !self.pip_allowed() || self.pip.is_some() {
             return;
         }
@@ -278,6 +261,8 @@ impl AppState {
         viewer.pointer.clear();
         self.close_overlay();
         self.pip = Some(Box::new(Player {
+            keys: self.keymap.pip_keys(self.view),
+            checkout,
             screen: frame.screen,
             viewer,
             painted: None,
@@ -298,6 +283,9 @@ impl AppState {
 
     pub(in crate::tui) fn close_pip(&mut self) -> bool {
         if let Some(mut player) = self.pip.take() {
+            if player.keys.uses_leader() && self.leader_pending() {
+                self.interrupt_leader();
+            }
             player.viewer.motion.pause();
             return true;
         }

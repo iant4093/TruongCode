@@ -1200,6 +1200,134 @@ fn visible_hint_frame(state: &mut AppState) -> String {
 }
 
 #[test]
+fn pip_profile_recording_and_chat_shortcuts_stay_in_separate_scopes() {
+    use super::editor::{Decision, Editor, Page};
+    use crate::tui::state::TranscriptEntry;
+    use crate::tui::workspace::{WorkspaceAction, WorkspaceList};
+    use KeyCode::*;
+    let mut s = state(
+        r#"{"media.pip.toggle":"<leader>p","media.pip.expand":"<leader>o","media.pip.close":"f5"}"#,
+    );
+    s.composer.set_text("regular chat");
+    assert!(press(&mut s, Char('x'), CTRL).is_empty());
+    assert!(matches!(
+        press(&mut s, Char('p'), NONE).as_slice(),
+        [Effect::Workspace {
+            action: WorkspaceAction::Browse {
+                list: WorkspaceList::Projects,
+                ..
+            },
+            ..
+        }]
+    ));
+    assert!(press(&mut s, Char('x'), CTRL).is_empty());
+    assert!(press(&mut s, Char('o'), NONE).is_empty());
+    assert!(
+        matches!(s.transcript.last(), Some(TranscriptEntry::Notice { text, .. })
+        if text == crate::tui::tool_output::STALE)
+    );
+    assert!(matches!(
+        press(&mut s, F(5), NONE).as_slice(),
+        [Effect::OpenSkills(_)]
+    ));
+    assert_eq!(s.composer.text(), "regular chat");
+
+    let mut edit = Editor::new(&Keymap::default(), s.view, s.session_id);
+    for letter in "media.pip.toggle".chars() {
+        edit.input(KeyEvent::from(Char(letter)), true);
+    }
+    let enter = KeyEvent::from(Enter);
+    edit.input(enter, true);
+    assert!(matches!(edit.page(),Page::Record{ref prefix,..} if prefix == "Ctrl+X"));
+    edit.input(KeyEvent::new(Char('x'), CTRL), true);
+    assert!(matches!(edit.page(), Page::Record { chord: true, .. }));
+    edit.input(KeyEvent::from(Char('p')), true);
+    let Page::Review { lines, .. } = edit.page() else {
+        panic!("missing PiP review")
+    };
+    let body = lines.join(" ");
+    assert!(
+        body.contains("Ctrl+X P") && body.contains("picture-in-picture"),
+        "{body}"
+    );
+    assert!(!body.contains("Browse projects"));
+    assert!(matches!(edit.input(enter, false), Decision::Stay));
+    assert!(matches!(edit.input(enter, true), Decision::Save));
+}
+
+#[test]
+fn external_editor_profile_requires_a_live_leader_and_updates_the_guide() {
+    use crate::tui::state::TerminalAction;
+    use KeyCode::*;
+    let mut s = state(r#"{"leader":"f11","prompt.editor":"<leader>z"}"#);
+    s.composer.set_text("edit λ");
+    assert_eq!(s.key_hint("prompt.editor", "Ctrl+X E"), "F11 Z");
+    assert!(!s.keymap.retain_help("Ctrl+X E"));
+    assert!(press(&mut s, F(11), NONE).is_empty());
+    let page = visible_hint_frame(&mut s);
+    assert!(page.contains("Z  editor") && !page.contains("E  editor"));
+    assert!(press(&mut s, Char('e'), NONE).is_empty());
+    assert!(press(&mut s, F(11), NONE).is_empty());
+    assert_eq!(
+        press(&mut s, Char('z'), NONE),
+        vec![Effect::Terminal(TerminalAction::Editor { slash: false })]
+    );
+    assert_eq!(s.composer.text(), "edit λ");
+    assert!(s.composer.history().is_empty());
+    let mut disabled = state(r#"{"prompt.editor":"none"}"#);
+    assert_eq!(
+        disabled.short_hint("prompt.editor", "Ctrl+X E", "/editor"),
+        "/editor"
+    );
+    assert!(press(&mut disabled, Char('x'), CTRL).is_empty());
+    assert!(!visible_hint_frame(&mut disabled).contains("E  editor"));
+    assert!(press(&mut disabled, Char('e'), NONE).is_empty());
+    assert!(disabled.composer.text().is_empty());
+    for invalid in [
+        r#"{"prompt.editor":"ctrl+e"}"#,
+        r#"{"prompt.editor":"f5"}"#,
+        r#"{"prompt.editor":"<leader>enter"}"#,
+        r#"{"prompt.editor":"<leader>1"}"#,
+        r#"{"prompt.editor":"<leader>z","session.new":"<leader>z"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn external_editor_profile_does_not_act_on_unready_or_hidden_prompts() {
+    use KeyCode::*;
+    for change in 0..7 {
+        let mut s = state(r#"{"prompt.editor":"<leader>z"}"#);
+        s.composer.set_text("draft");
+        match change {
+            0 => s.busy = true,
+            1 => s.cancelling = true,
+            2 => s.worker_parent = Some(Uuid::new_v4()),
+            3 => s.directory_blurred = true,
+            4 => s.history_barrier = true,
+            5 => {
+                s.composer.set_text("/mode");
+                s.refresh_completion_overlay();
+                assert!(s.overlay.is_completion());
+            }
+            _ => s.picker_barrier = true,
+        }
+        let before = s.composer.text();
+        assert!(press(&mut s, Char('x'), CTRL).is_empty());
+        assert!(!s
+            .leader_controls()
+            .iter()
+            .any(|(_, label)| *label == "editor"));
+        assert!(press(&mut s, Char('z'), NONE).is_empty());
+        assert_eq!(s.composer.text(), before);
+    }
+}
+
+#[test]
 fn pending_prefix_only_offers_live_suffixes_and_does_not_edit_the_draft() {
     let mut s = state(
         r#"{"leader":"f11","session.list":"<leader>e","session.tab.list":"f3,<leader>z","model.list":"f4","session.queued_prompts":"none"}"#,

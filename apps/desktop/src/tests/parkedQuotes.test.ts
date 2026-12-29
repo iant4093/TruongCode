@@ -1,7 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { buildTurnsFromMessages } from '../lib/ledger';
 import { capQuoteText, type MessageQuote } from '../lib/messageQuotes';
-import { parkQuotes, rememberQuoteOrigin, verifyParkedQuotes } from '../lib/parkedQuotes';
+import {
+  canHoldQuotes, holdQuotes, inheritQuoteOrigin, isHeldQuote, parkQuotes, rememberQuoteOrigin,
+  sameQuoteSources, verifyHeldQuotes, verifyParkedQuotes,
+} from '../lib/parkedQuotes';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, reasoningPart, SESSION_ID_2, session,
   textPart, userMessage,
@@ -104,4 +107,50 @@ it('supports capped whole-message quotes and refuses changed tails or unavailabl
   expect(await verifyParkedQuotes(saved, board([userMessage(MESSAGE_ID, text + '!')]))).toBe(false);
   vi.stubGlobal('crypto', {});
   expect(await verifyParkedQuotes(saved, source)).toBe(false);
+});
+
+it('marks only completed manual holds and retains their proof across comments and parking', async () => {
+  const base = board();
+  const cards = [{ ...request }, { ...reply }];
+  expect(canHoldQuotes(cards)).toBe(false);
+  for (const card of cards) rememberQuoteOrigin(card, base);
+  expect(canHoldQuotes(cards)).toBe(true);
+  const saved = (await holdQuotes(cards, base))!;
+  expect(cards.some(isHeldQuote)).toBe(false);
+  expect(saved.every(isHeldQuote)).toBe(true);
+  expect(saved).toEqual(cards);
+  expect(await verifyHeldQuotes(saved, board())).toBe(true);
+  expect(await verifyHeldQuotes(cards, board())).toBe(false);
+  expect(await verifyHeldQuotes(JSON.parse(JSON.stringify(saved)), board())).toBe(false);
+  const edit = { ...saved[1], commentDraft: 'Look here' };
+  inheritQuoteOrigin(saved[1], edit);
+  expect(canHoldQuotes([edit])).toBe(false);
+  const next = { ...saved[1], comment: edit.commentDraft };
+  inheritQuoteOrigin(edit, next);
+  expect(await verifyHeldQuotes([next], board())).toBe(true);
+  const again = parkQuotes([next], board())!;
+  expect(again.cards[0].comment).toBe('Look here');
+  expect(await verifyHeldQuotes(again.cards, board())).toBe(true);
+  const other = { ...next, text: 'chapter' };
+  inheritQuoteOrigin(next, other);
+  expect(isHeldQuote(other)).toBe(false);
+});
+
+it('requires the original body, saved owner and unique live quoted turn, allowing unrelated streaming changes', async () => {
+  const base = board();
+  const card = { ...reply };
+  rememberQuoteOrigin(card, base);
+  const changed = board([user, assistantMessage(MESSAGE_ID_2, [textPart('Changed chapter 例🌲')])]);
+  expect(await holdQuotes([card], changed)).toBeUndefined();
+  const saved = (await holdQuotes([card], base))!;
+  expect(await verifyHeldQuotes(saved, changed)).toBe(false);
+  expect(await verifyHeldQuotes(saved, { ...base, workspacePath: 'C:/different' })).toBe(false);
+  const turn = base.turns[0];
+  expect(sameQuoteSources(saved, base, { ...base, turns: [turn, { ...turn, id: 'new' }] })).toBe(true);
+  expect(sameQuoteSources(saved, base, { ...base, turns: [turn, turn] })).toBe(false);
+  expect(sameQuoteSources(saved, base, board())).toBe(false);
+  expect(sameQuoteSources(saved, base, { ...base, activeSession: session({ created_at: NOW + 1 }) })).toBe(false);
+  vi.stubGlobal('crypto', {});
+  expect(await holdQuotes([card], base)).toBeUndefined();
+  expect(await verifyHeldQuotes(saved, base)).toBe(false);
 });

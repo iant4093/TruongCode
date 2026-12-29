@@ -163,24 +163,44 @@ impl AppState {
         self.short_hint("session.tab.list", "Ctrl+X T", "/tabs")
     }
 
+    fn leader_suffix(&self, action: Action) -> Option<String> {
+        self.keymap
+            .active(action)
+            .into_iter()
+            .find(|key| {
+                key.leader
+                    && self
+                        .pip
+                        .as_ref()
+                        .is_none_or(|player| player.keys.bound(*key).is_none())
+            })
+            .map(|stroke| stroke.label("").trim_start().to_owned())
+    }
+
+    /// Mini can explain that editing resumes after the turn. Do not
+    /// advertise this binding as a live command during generation.
+    pub(in crate::tui) fn idle_editor_suffix(&self) -> Option<String> {
+        if self.busy && self.prompt_shortcut_ready() && self.can_edit_externally(false) {
+            self.leader_suffix(Action::PromptEditor)
+        } else {
+            None
+        }
+    }
+
     pub(in crate::tui) fn leader_controls(&self) -> Vec<(String, &'static str)> {
         let mut controls = Vec::with_capacity(4);
         for (action, label) in [
             (Action::Tabs, "tabs"),
             (Action::Models, "models"),
             (Action::Queue, "queue"),
+            (Action::PromptEditor, "editor"),
         ] {
-            if let Some(stroke) = self
-                .keymap
-                .active(action)
-                .into_iter()
-                .find(|key| key.leader)
-            {
-                controls.push((stroke.label("").trim_start().to_owned(), label));
+            if action == Action::PromptEditor && !self.editor_shortcut_ready() {
+                continue;
             }
-        }
-        if self.keymap.free_suffix("e") {
-            controls.push(("E".into(), "editor"));
+            if let Some(key) = self.leader_suffix(action) {
+                controls.push((key, label));
+            }
         }
         controls
     }

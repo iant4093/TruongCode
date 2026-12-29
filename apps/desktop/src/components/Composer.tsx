@@ -1877,6 +1877,19 @@ function ComposerImpl({
     !workspaceReview && !value && !quotes.length && !attachments.length && keymap.byChord.Enter === 'composerSend'
     ? reviewFirstQueued : undefined;
   const hold = busy && onHold && currentPrompt && mentionable && !workspaceReview && !sessionFindOpen;
+  // Quotes and files share a small scroll area in compact windows. Expose
+  // the new manual action once, leaving focus and subsequent scrolling alone.
+  const heldTray = hold && hasQuotes ? attachments[0]?.id : undefined;
+  const revealedTray = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!heldTray || revealedTray.current === heldTray) return;
+    revealedTray.current = heldTray;
+    const button = wrapRef.current?.querySelector('.composer-hold button');
+    const list = button?.closest<HTMLElement>('.composer-staged');
+    if (!button || !list || list.contains(document.activeElement)) return;
+    revealInComposer(button.closest('.composer-attachments'), button);
+    revealInComposer(list, button);
+  }, [heldTray]);
   const attachmentCount = (
     <span className="composer-attachments-count" aria-hidden="true" data-testid="composer-attachments-count">
       {attachments.length}/{MAX_ATTACHMENT_COUNT}

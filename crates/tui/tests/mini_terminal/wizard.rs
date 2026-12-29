@@ -1046,3 +1046,32 @@ fn wizard_review_arrows_decline_a_private_registration_and_enable_a_separate_con
         );
     }
 }
+
+#[test]
+fn session_list_wizard_rejects_a_fresh_zero_before_review_and_cancels_without_opening_storage() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let command = export_command(
+        root.path(),
+        &paths.workspace_root,
+        &["session", "list", "--wizard"],
+    );
+    let mut term = Pty::attach(command, true);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(&mut term, &["› --max-count", "Y/Enter Edit", "0–9 Type"]);
+    term.send(b"y");
+    screen.wait(&mut term, &["Edit --max-count", "positive whole number"]);
+    term.send(b"0");
+    screen.wait(&mut term, &["Edit --max-count", "0▏"]);
+    term.send(b"\r");
+    screen.check(
+        &mut term,
+        &["Edit --max-count", "must be 1", "Use digits only"],
+        &["Run this command"],
+    );
+    term.send(b"\x1b");
+    screen.wait(&mut term, &["› --max-count", "F10 Review"]);
+    term.send(b"\x1b");
+    assert!(finish_export(&mut term, 0).is_empty());
+    assert!(!database_path(&paths).exists());
+}

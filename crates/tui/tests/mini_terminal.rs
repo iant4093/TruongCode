@@ -4843,6 +4843,90 @@ fn reviewed_git_file_stays_private_and_editable_in_both_terminal_layouts() {
 }
 
 #[test]
+fn terminal_pip_profile_leader_keys_keep_playback_private_in_both_layouts() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let cmd = Pty::fixture_command(
+            dir,
+            "http://127.0.0.1:1",
+            &[mode, "--color=always"],
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"keybinds":{"media.pip.toggle":"<leader>p","media.pip.expand":"<leader>o","media.pip.close":"<leader>c"}}"#;
+        fs::write(&keys, profile).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        db.append_message(&Message::new(
+            row.id,
+            Role::User,
+            vec![opencode_core::MessagePart::recording(
+                "video/mp4",
+                silent_video::CLIP,
+                Some("PRIVATE_MOVIE.mp4".into()),
+            )],
+            row.created_at + 4,
+        ))
+        .unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.send(b"/media\r");
+        term.wait("Space play");
+        term.wait("\x1b[?25l");
+        term.send(b" ");
+        term.wait("P PiP");
+        term.wait("\x1b[?25l");
+        term.send(b"p");
+        term.wait_for_draft_frame("Ctrl+X C Close");
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"PRIVATE_TYPING");
+        screen.wait(
+            &mut term,
+            &[
+                "PRIVATE_TYPING",
+                "Ctrl+X C Close",
+                "Ctrl+X O Full",
+                "Ctrl+X P",
+            ],
+        );
+        term.send(b"\x18o");
+        term.wait("Attachments");
+        term.wait("P PiP");
+        term.wait("\x1b[?25l");
+        term.send(b"p");
+        term.wait_for_draft_frame("Ctrl+X C Close");
+        term.send(b"\x18c");
+        term.send(b"_AFTER");
+        screen.check(
+            &mut term,
+            &["PRIVATE_TYPING_AFTER"],
+            &["Ctrl+X C Close", "Ctrl+X O Full", "PiP ·"],
+        );
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "PiP",
+            "Ctrl+X C Close",
+            "PRIVATE_TYPING",
+            "PRIVATE_MOVIE",
+            "▀",
+        ] {
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("AAAAIGZ0"));
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+    }
+}
+
+#[test]
 fn terminal_movie_pip_keeps_saved_playback_and_typing_on_the_private_screen() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

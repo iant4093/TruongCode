@@ -11,6 +11,176 @@ const PROFILE: &str = r#"{"keybinds":{
 }}"#;
 
 #[test]
+fn pip_profile_limits_key_capture_to_scoped_controls_and_round_trips() {
+    use crate::tui::media::pip::Control;
+    use crossterm::event::{KeyCode, KeyModifiers as Mods};
+    let map: Keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "leader":"f11",
+        "media.pip.toggle":["<leader>p", {"name":"f5"}],
+        "media.pip.expand":"<leader>o",
+        "media.pip.close":false
+    }}"#,
+    )
+    .unwrap();
+    let keys = map.pip_keys(TranscriptDisplay::default());
+    assert!(!keys.complete() && keys.uses_leader());
+    assert_eq!(keys.label(Control::Play).as_deref(), Some("F11 P"));
+    assert_eq!(keys.label(Control::Expand).as_deref(), Some("F11 O"));
+    assert_eq!(keys.label(Control::Close), None);
+    assert_eq!(keys.label(Control::Move).as_deref(), Some("Shift+F4"));
+    assert!(keys.resolve(KeyEvent::from(KeyCode::F(5)), false) == Some(Control::Play));
+    assert!(
+        keys.resolve(KeyEvent::new(KeyCode::Char('P'), Mods::SHIFT), true) == Some(Control::Play)
+    );
+    assert!(keys
+        .resolve(KeyEvent::from(KeyCode::Char('p')), false)
+        .is_none());
+    for action in [Action::PipToggle, Action::PipExpand, Action::PipClose] {
+        let saved = map.revised(action, Some(&map.active(action))).unwrap();
+        assert_eq!(saved.active(action), map.active(action));
+        for stroke in saved.active(action) {
+            assert_eq!(saved.bound(stroke), None);
+            assert!(!saved.replaced(stroke));
+        }
+    }
+    for invalid in [
+        r#"{"media.pip.toggle":"p"}"#,
+        r#"{"media.pip.expand":"enter"}"#,
+        r#"{"media.pip.close":"<leader>return"}"#,
+        r#"{"media.pip.toggle":"ctrl+c"}"#,
+        r#"{"media.pip.close":"shift+f4"}"#,
+        r#"{"media.pip.close":"f8"}"#,
+        r#"{"media.pip.expand":"f11"}"#,
+        r#"{"media.pip.toggle":"f5","media.pip.expand":"f5"}"#,
+        r#"{"leader":"f5","media.pip.expand":"f5"}"#,
+        r#"{"media.pip.toggle":"f5","session.list":"f5"}"#,
+        r#"{"media.pip.toggle":"<leader>e","prompt.editor":"<leader>e"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn pip_profile_defaults_yield_to_other_keys_and_block_unreachable_media() {
+    use crate::tui::media::pip::Control;
+    let mut state = crate::tui::state::AppState::new(".");
+    state.view.mouse_capture = false;
+    state.keymap =
+        serde_json::from_str(r#"{"session.list":"shift+f5","media.pip.close":"shift+f6"}"#)
+            .unwrap();
+    let keys = state.keymap.pip_keys(state.view);
+    assert_eq!(keys.label(Control::Play).as_deref(), Some("Ctrl+⇧+F5"));
+    assert_eq!(keys.label(Control::Expand).as_deref(), Some("Ctrl+⇧+F6"));
+    assert_eq!(keys.label(Control::Close).as_deref(), Some("Shift+F6"));
+    assert!(keys.complete() && !keys.uses_leader());
+    assert!(state.pip_allowed());
+    for disabled in [
+        r#"{"media.pip.close":"none"}"#,
+        r#"{"leader":"none","media.pip.close":"<leader>c"}"#,
+    ] {
+        state.keymap = serde_json::from_str(disabled).unwrap();
+        assert!(!state.pip_allowed());
+        state.view.mouse_capture = true;
+        assert!(state.pip_allowed());
+        state.view.mouse_capture = false;
+    }
+}
+
+#[test]
+fn external_editor_profile_preserves_opencode_alias_and_rejects_duplicate_routes() {
+    let raw = r#"{"keybinds":{"editor_open":["<leader>e","<leader>z"],"session.list":"f4"}}"#;
+    let map: Keymap = serde_json::from_str(raw).unwrap();
+    assert_eq!(Action::from_id("editor_open"), Some(Action::PromptEditor));
+    assert_eq!(map.label_for(Action::PromptEditor, "F11"), "F11 E / F11 Z");
+    let z = Stroke::parse("<leader>z").unwrap();
+    let saved = map
+        .1
+        .as_ref()
+        .unwrap()
+        .encoded(Some((Action::PromptEditor, Some(&[z]))))
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(value["keybinds"]["editor_open"], "<leader>z");
+    assert_eq!(value["keybinds"]["session.list"], "f4");
+    assert!(value["keybinds"].get("prompt.editor").is_none());
+    let saved: Keymap = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved.active(Action::PromptEditor), [z]);
+    for invalid in [
+        r#"{"prompt.editor":"none","editor_open":"<leader>e"}"#,
+        r#"{"editor_open":"f5"}"#,
+        r#"{"keybinds":{"editor_open":{"name":"e","ctrl":true}}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn autocomplete_profile_accepts_popup_controls_without_binding_the_ordinary_prompt() {
+    let raw = r#"{"keybinds":{
+        "prompt.autocomplete.prev":["up",{"name":"p","ctrl":true}],
+        "prompt.autocomplete.next":"down,ctrl+n",
+        "prompt.autocomplete.hide":"escape,f4",
+        "prompt.autocomplete.select":"return,f5",
+        "prompt.autocomplete.complete":"tab,f6",
+        "input.move.up":"up",
+        "prompt.history.previous":"up",
+        "prompt.steer.busy":"enter",
+        "session.find.next":"enter",
+        "session.new":"ctrl+n",
+        "session.media.view":"f5"
+    }}"#;
+    let map: Keymap = serde_json::from_str(raw).unwrap();
+    for (suffix, keys) in [
+        ("prev", "Up / Ctrl+P"),
+        ("next", "Down / Ctrl+N"),
+        ("hide", "Esc / F4"),
+        ("select", "Enter / F5"),
+        ("complete", "Tab / F6"),
+    ] {
+        let action = Action::from_id(&format!("prompt.autocomplete.{suffix}")).unwrap();
+        assert!(action.scope() != Scope::Prompt);
+        assert_eq!(map.label_for(action, "Ctrl+X"), keys);
+        let saved = map.revised(action, Some(&map.active(action))).unwrap();
+        assert_eq!(saved.active(action), map.active(action));
+    }
+    assert_eq!(map.bound(Stroke::PLAIN_ENTER), None);
+    assert!(!map.replaced(Stroke::PLAIN_ENTER));
+    assert_eq!(map.bound(Stroke::parse("f5").unwrap()), Some(Action::Media));
+    assert_eq!(
+        map.bound(Stroke::parse("ctrl+n").unwrap()),
+        Some(Action::New)
+    );
+    assert!(map.busy_enter_steers() && map.find_enter_cycles());
+    for invalid in [
+        r#"{"prompt.autocomplete.next":"enter"}"#,
+        r#"{"prompt.autocomplete.select":"tab"}"#,
+        r#"{"prompt.autocomplete.complete":"ctrl+p"}"#,
+        r#"{"prompt.autocomplete.complete":"ctrl+q"}"#,
+        r#"{"prompt.autocomplete.hide":"ctrl+c"}"#,
+        r#"{"prompt.autocomplete.prev":"down"}"#,
+        r#"{"prompt.autocomplete.prev":"x"}"#,
+        r#"{"prompt.autocomplete.prev":"<leader>p"}"#,
+        r#"{"prompt.autocomplete.next":"f7","prompt.autocomplete.hide":"f7"}"#,
+        r#"{"prompt.autocomplete.next":"f5","leader":"f5"}"#,
+        r#"{"prompt.autocomplete.select":"return","input.newline":"return"}"#,
+        r#"{"prompt.autocomplete.hide":"escape","session.new":"escape"}"#,
+        r#"{"session.list":"ctrl+p"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn prompt_navigation_profile_accepts_history_and_contextual_media_bindings() {
     let raw = r#"{"keybinds":{
         "prompt.history.previous":["up",{"name":"f5"}],
@@ -181,7 +351,7 @@ fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
     for action in Action::ALL {
         let scoped = matches!(
             action,
-            Action::BusySteer | Action::QueuedSteer | Action::FindNext
+            Action::BusySteer | Action::QueuedSteer | Action::FindNext | Action::AutocompleteSelect
         );
         assert_eq!(enter.accepted_by(*action), scoped);
         assert_eq!(action.parse("enter").is_some(), scoped);
