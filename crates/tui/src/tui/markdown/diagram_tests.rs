@@ -12,6 +12,82 @@ fn drawing(text: &str, width: usize) -> String {
 }
 
 #[test]
+fn git_graph_only_projects_complete_unambiguous_fences_with_room_for_every_parent() {
+    use super::{render_projection, render_with_panel, search_projection, DiffWrap};
+    let draft = "~~~mermaid\ngitGraph\n\tcommit id: A\nbranch fix\ncommit id: B\n\
+                 switch main\ncommit id: C\nmerge fix id: M\n";
+    let text = format!("{draft}~~~");
+    let literal = |s: &str| s.replacen("~~~mermaid", "~~~mermaid extra", 1);
+    for tail in ["", "~", "~~"] {
+        let partial = format!("{draft}{tail}");
+        assert_eq!(drawing(&partial, 64), drawing(&literal(&partial), 64));
+        assert!(search_projection(&partial, false, true, 64).contains("gitGraph"));
+    }
+    let merged = "◆ main:M ← main:C + fix:B [HEAD]";
+    for width in 1..=64 {
+        let drawn = drawing(&text, width);
+        if width < ratatui::text::Line::raw(merged).width() {
+            assert_eq!(drawn, drawing(&literal(&text), width));
+        } else {
+            assert!(drawn.contains(merged), "{drawn}");
+            assert!(!drawn.contains("gitGraph"));
+        }
+        let settled = render_markdown(&text, width, &Theme::default());
+        assert_eq!(
+            render_projection(&text, width, &Theme::default(), DiffWrap::Column, true),
+            settled
+        );
+    }
+    assert!(search_text(&text, true).contains("commit id: A"));
+    assert!(search_text(&text, false).contains("main:M"));
+    assert_eq!(drawing(&text.replace('\n', "\r\n"), 55), drawing(&text, 55));
+    let followed = format!("{text}\n~~~text\nrestore\ttabs\n~~~");
+    for width in [20, 64] {
+        let rows = render_markdown(&followed, width, &Theme::default());
+        let at = rows
+            .iter()
+            .position(|r| r.to_string().contains("restore"))
+            .unwrap();
+        let (_, panel) = render_with_panel(
+            &followed,
+            width,
+            &Theme::default(),
+            DiffWrap::Column,
+            false,
+            Some(at),
+        );
+        assert_eq!(panel.unwrap().source, "restore\ttabs");
+    }
+}
+
+#[test]
+fn git_graph_rejects_controls_before_sanitizing_and_leaves_the_entire_code_block() {
+    let valid = "~~~mermaid\ngitGraph\ncommit id: base\n~~~\n# Following";
+    for invalid in [
+        valid.replace("gitGraph", "gitGra\0ph"),
+        valid.replace("gitGraph", "gitGra\rph"),
+        valid.replace("mermaid", "mer\u{1b}maid"),
+        valid.replace("base", "ba\u{7f}se"),
+        valid.replace("base", "ba\u{202e}se"),
+        valid.replace("base", "base\ncommit id: base"),
+        valid.replace("base", "base\ncommit id: x\nrevert x"),
+        valid.replace("base", "base\nmerge other id: side"),
+        valid.replace("base", "base\n%%{init: {}}%%"),
+    ] {
+        let shown = drawing(&invalid, 70);
+        assert_eq!(
+            shown,
+            drawing(&invalid.replace("maid\n", "maid extra\n"), 70)
+        );
+        assert!(
+            shown.contains("gitGraph") && shown.contains("Following"),
+            "{shown}"
+        );
+        assert!(search_text(&invalid, false).contains("gitGraph"));
+    }
+}
+
+#[test]
 fn opening_mermaid_block_projects_only_when_closed_and_keeps_the_next_paragraph() {
     let partial = "```mermaid\nflowchart LR\n  A --> B\n";
     let text = format!("{partial}```\n\nThat is the flow.");
@@ -126,7 +202,7 @@ fn unsupported_or_nested_diagrams_always_leave_code_and_following_blocks_intact(
         "\n".repeat(diagram::MAX_BYTES)
     );
     let mut cursor = text.split('\n');
-    assert!(diagram_block("```mermaid", &mut cursor).is_none());
+    assert!(diagram_block("```mermaid", &mut cursor, 100, true).is_none());
     assert_eq!(cursor.next(), Some("flowchart LR"));
     assert_eq!(cursor.next(), Some("A --> B"));
     let md = "```mermaid\nflowchart LR\nA --> B\nC[bad\u{1b}[31m]\n```";

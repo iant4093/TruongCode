@@ -2058,6 +2058,88 @@ async function settleCommentFingerprint(action: () => Promise<unknown>) {
   }
 }
 
+const sourceTabA = '.file-tab-label[aria-label="src/sample.rs"]';
+const sourceTabB = '.file-tab-label[aria-label="src/b.rs"]';
+const sourceQuery = () => container.querySelector<HTMLInputElement>('.file-find-bar input');
+const sourceOrdinal = () => container.querySelector('.file-find-bar .find-status')?.textContent;
+
+async function searchedSourceTabs() {
+  await mount('[Second](src/b.rs)', true);
+  vi.stubGlobal('__TAURI_INTERNALS__', { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } } });
+  bridge.read.mockImplementation(async (path: string) => ({ ...source(path), copy_ticket: snapshotTicket }));
+  await activate(link);
+  await activate('.file-viewer-close');
+  bridge.read.mockResolvedValueOnce(source('src/sample.rs'));
+  await activate('.tool-summary-toggle');
+  await activate('.tool-open-file');
+  await activate('.file-find-toggle');
+  await settleCommentFingerprint(() => localInput(sourceQuery()!, 'e'));
+  await localKey(sourceQuery()!, 'Enter');
+  expect(sourceOrdinal()).toBe('2 of 3');
+  await activate(sourceTabB);
+  expect(sourceQuery()).toBeNull();
+}
+
+it('restores the exact source-tab Find occurrence passively and drops it immediately on dismissal', async () => {
+  await searchedSourceTabs();
+  await activate('.file-find-toggle');
+  await settleCommentFingerprint(() => localInput(sourceQuery()!, 'two'));
+  await settleCommentFingerprint(() => activate(sourceTabA));
+  expect(sourceQuery()?.value).toBe('e');
+  expect(sourceOrdinal()).toBe('2 of 3');
+  expect(document.activeElement).toBe(container.querySelector(sourceTabA));
+  expect(bridge.read).toHaveBeenCalledTimes(4);
+  await localKey(document.activeElement as HTMLElement, 'g', { ctrlKey: true, code: 'KeyG' });
+  expect(sourceOrdinal()).toBe('3 of 3');
+  await localKey(document.activeElement as HTMLElement, 'f', { ctrlKey: true, code: 'KeyF' });
+  expect(document.activeElement).toBe(sourceQuery());
+  expect(sourceQuery()?.selectionEnd).toBe(1);
+  await localKey(sourceQuery()!, 'Escape');
+  expect(sourceQuery()).toBeNull();
+  await settleCommentFingerprint(() => activate(sourceTabB));
+  expect(sourceQuery()?.value).toBe('two');
+  await activate(sourceTabA);
+  expect(sourceQuery()).toBeNull();
+  await activate('.file-viewer-close');
+  await activate(link);
+  expect(sourceQuery()).toBeNull();
+  expect(bridge.read).toHaveBeenCalledTimes(7);
+  expect(JSON.stringify(localStorage)).not.toContain('"two"');
+});
+
+it.each(['changed', 'partial', 'unsigned', 'hidden', 'removed'])(
+  'forgets a source query on %s access even if the original file later returns', async reason => {
+    await searchedSourceTabs();
+    const path = 'src/sample.rs';
+    if (reason === 'hidden') {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+      try {
+        await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+      } finally {
+        hidden.mockRestore();
+      }
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    } else if (reason === 'removed') {
+      await activate('[aria-label="Close file src/sample.rs"]');
+      expect(container.querySelector(sourceTabA)).toBeNull();
+      await localKey(document.activeElement as HTMLElement, 'T', { ctrlKey: true, shiftKey: true, code: 'KeyT' });
+      expect(container.querySelector(sourceTabA)).toBeTruthy();
+    } else {
+      bridge.read.mockResolvedValueOnce({
+        ...source(path), copy_ticket: reason === 'unsigned' ? undefined : snapshotTicket,
+        truncated: reason === 'partial', content: reason === 'changed' ? 'one\nsix\nthree\n' : source(path).content,
+      });
+    }
+    if (reason !== 'removed') await settleCommentFingerprint(() => activate(sourceTabA));
+    expect(sourceQuery()).toBeNull();
+    expect(container.querySelector('.file-find-highlights')).toBeNull();
+    await activate(sourceTabB);
+    await settleCommentFingerprint(() => activate(sourceTabA));
+    expect(sourceQuery()).toBeNull();
+    expect(bridge.read).toHaveBeenCalledTimes(6);
+  },
+);
+
 async function editSourceNote() {
   bridge.read.mockResolvedValueOnce(draftFile);
   await mount('[Notes](docs/notes.md)');

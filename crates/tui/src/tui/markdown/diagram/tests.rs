@@ -23,6 +23,105 @@ fn output(item: &Diagram, width: usize) -> String {
 }
 
 #[test]
+fn git_graph_tracks_exact_branches_both_parents_and_final_checkout() {
+    let source = r#"gitGraph
+        commit id: "A"
+        branch fix
+        commit id: "B"
+        checkout main
+        commit id: "C"
+        merge fix id: "M"
+        branch work/edge
+        commit id: "D"
+        switch fix
+        commit id: "E"
+        checkout main"#;
+    let graph = diagram(source);
+    assert_eq!(
+        output(&graph, 80),
+        "● main:A\n● fix:B ← main:A\n● main:C ← main:A\n\
+         ◆ main:M ← main:C + fix:B [HEAD]\n● work/edge:D ← main:M\n● fix:E ← fix:B"
+    );
+    for item in [
+        "main:A",
+        "fix:B",
+        "main:C",
+        "main:M",
+        "work/edge:D",
+        "fix:E",
+    ] {
+        assert!(graph.text().contains(item), "{item}");
+    }
+}
+
+#[test]
+fn git_graph_requires_a_bounded_unambiguous_history_without_inventing_ids() {
+    for bad in [
+        "",
+        "commit",
+        "commit id:",
+        "commit id: \"\"",
+        "commit id: a id: b",
+        "commit id: a\ncommit id: \"a\"",
+        "commit id: a\nbranch main",
+        "branch first\ncommit id: a",
+        "commit id: a\ncheckout lost",
+        "commit id: a\nbranch fix\nbranch fix",
+        "commit id: a\nswitch main extra",
+        "commit id: a\nbranch fix",
+        "commit id: a\nmerge missing id: b",
+        "commit id: a\nmerge main id: b",
+        "commit id: a\nbranch fix\nmerge main id: b",
+        "commit id: a\nbranch fix\ncommit id: b\nswitch main\nmerge fix",
+        "commit id: a\nbranch fix\ncommit id: b\nswitch main\nmerge fix id: a",
+        "commit id: a\nbranch fix\ncommit id: b\nswitch main\nmerge fix id: c\nmerge fix id: d",
+        "commit id: a\nbranch fix\ncommit id: b\nswitch main\ncommit id: c\ncherry-pick id: b",
+        "commit id: a\nbranch fix order: 3",
+        "commit id: a type: HIGHLIGHT",
+        "commit id: \"unterminated",
+        "commit id: \"a\" tag: \"release\"",
+        "commit id: \"\u{202e}right\"",
+        "commit id: a\u{1b}b",
+        "commit id: a\nbranch ../trunk\ncommit id: b",
+        "commit id: \"b; touch never\"",
+        "commit id: $(never)",
+        "commit id: https://invalid",
+    ] {
+        assert!(parse(&format!("gitGraph\n{bad}")).is_none(), "{bad:?}");
+    }
+    let mut history = String::from("gitGraph:");
+    for n in 0..MAX_NODES {
+        history.push_str(&format!("\ncommit id: {n}"));
+    }
+    assert!(parse(&history).is_some());
+    assert!(parse(&format!("{history}\ncommit id: extra")).is_none());
+    let switches = "\nswitch main".repeat(MAX_ROWS);
+    assert!(parse(&format!("gitGraph\ncommit id: a{switches}")).is_none());
+    let padding = " ".repeat(MAX_BYTES);
+    assert!(parse(&format!("gitGraph\n{padding}commit id: a")).is_none());
+    let long_id = "a".repeat(65);
+    assert!(parse(&format!("gitGraph\ncommit id: {long_id}")).is_none());
+}
+
+#[test]
+fn git_graph_uses_cell_width_and_preserves_independent_merge_ancestry() {
+    let graph = diagram(
+        "gitGraph:\ncommit id: 初\nbranch 変更\ncommit id: 修正\n\
+                         switch main\nmerge 変更 id: 統合\nswitch 変更\ncommit id: 次\n\
+                         checkout main\nmerge 変更 id: 再び",
+    );
+    let display = output(&graph, 100);
+    assert!(display.contains("◆ main:統合 ← main:初 + 変更:修正"));
+    assert!(display.contains("● 変更:次 ← 変更:修正"));
+    let last = "◆ main:再び ← main:統合 + 変更:次 [HEAD]";
+    assert!(display.ends_with(last), "{display}");
+    let width = layout::cells(last);
+    assert!(graph.fits(width, true));
+    assert!(!graph.fits(width - 1, true));
+    assert!(!graph.fits(100, false));
+}
+
+#[test]
 fn opening_lr_fixture_has_framed_nodes_no_leading_blank_and_reversible_direction() {
     let flow = diagram("flowchart LR\n  A --> B\n");
     assert_eq!(

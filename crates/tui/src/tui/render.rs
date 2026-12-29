@@ -2715,18 +2715,18 @@ fn search_projection<'a>(
     let clipped_diff = !state.view.markdown_source
         && state.view.diff_wrap == super::display::DiffWrap::Off
         && (text.contains("```") || text.contains("~~~"));
-    if !preview && !clipped_diff {
-        return markdown::search_projection(text, state.view.markdown_source, live);
-    }
     let width = if summary.is_none() && state.mini_replay.is_some() {
         width.saturating_sub(2).max(1)
     } else {
         width
     };
+    if !preview && !clipped_diff {
+        return markdown::search_projection(text, state.view.markdown_source, live, width);
+    }
     let theme = Theme::default();
     let body = projected_body(state, text, width, &theme, live);
     if !clipped_diff && body.len() <= MAX_COMPACTION_LINES {
-        return markdown::search_projection(text, state.view.markdown_source, live);
+        return markdown::search_projection(text, state.view.markdown_source, live, width);
     }
     let limit = if preview {
         MAX_COMPACTION_LINES

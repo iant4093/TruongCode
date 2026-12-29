@@ -220,6 +220,113 @@ async fn wait_for_jobs_streams_before_release_and_saves_only_the_followup() {
     }
 }
 
+// Subagent cleanup used to kill the process after its first answer.
+// No foreground --wait-for-jobs flag is needed for finite worker jobs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_settles_its_own_supervised_shell_before_reporting_to_the_parent() {
+    for yielded in [true, false] {
+        let env = TestEnv::new();
+        env.write_project_config("allow");
+        let mut command = json!({"command":COMMAND,"timeout_ms":30_000});
+        if yielded {
+            command["yield_ms"] = json!(1);
+        } else {
+            command["background"] = json!(true);
+        }
+        let turns = [
+            tool_use_turn(
+                "delegate",
+                "subagent",
+                &json!({"agent":"general","prompt":"Inspect the job","background":false}),
+            ),
+            tool_use_turn("job", "bash", &command),
+            text_turn("PROVISIONAL_WORKER_ANSWER"),
+            text_turn("FINAL_WORKER_ANSWER"),
+            text_turn("FINAL_PARENT_ANSWER"),
+        ];
+        let server = MockCassetteServer::start(write_cassette(&env, "worker-shell", &turns)).await;
+        env.write_models(server.base_url());
+        let mut child = temporary_command(
+            &env,
+            &[
+                "run",
+                "--ephemeral",
+                "--yes",
+                "--json",
+                "-o",
+                "answer.txt",
+                "Ask a worker to verify",
+            ],
+        )
+        .env("TRUONGCODE_SHELL", SHELL)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+        let prefix = through_wait(child.stdout.as_mut().unwrap(), false).await;
+        assert_eq!(server.request_count(), 3);
+        assert!(!env.workspace.join("answer.txt").exists());
+        env.write_workspace_file("release.txt", "PRIVATE_JOB_RESULT");
+        let mut output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        output.stdout.splice(..0, prefix);
+        assert_exit(&output, 0, "worker shell");
+        assert_eq!(
+            env.read_workspace_file("answer.txt").trim_end(),
+            "FINAL_PARENT_ANSWER"
+        );
+        let events = parse_events(&stdout_of(&output));
+        let parent = first_session_id(&events);
+        let children: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::SessionCreated {
+                    parent_id: Some(id),
+                    session_id,
+                    ..
+                } if *id == parent => Some(*session_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(children.len(), 1);
+        let waits: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::BackgroundWait {
+                    session_id,
+                    shell_ids,
+                    worker_ids,
+                } => {
+                    assert_eq!(*session_id, children[0]);
+                    assert!(worker_ids.is_empty());
+                    assert_eq!(shell_ids.len(), 1);
+                    Some(shell_ids[0].as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(waits.len(), 1);
+        assert!(waits[0].starts_with("sh_"));
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 5);
+        let child_request = &requests[3].body;
+        assert_eq!(child_request.matches("PRIVATE_JOB_RESULT").count(), 1);
+        assert_eq!(child_request.matches("Inspect the job").count(), 1);
+        assert!(child_request.contains(waits[0]));
+        let parent_request = &requests[4].body;
+        assert_eq!(parent_request.matches("FINAL_WORKER_ANSWER").count(), 1);
+        for private in ["PRIVATE_JOB_RESULT", "PROVISIONAL_WORKER_ANSWER", waits[0]] {
+            assert!(
+                !parent_request.contains(private),
+                "worker details reached parent: {private}"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_timeout_emits_one_failure_and_keeps_provisional_text_out_of_answer_file() {
     let (env, server, mut child) = fixture(3, "--wait-for-jobs=1", "opencode").await;

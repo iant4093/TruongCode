@@ -64,7 +64,7 @@ pub(in crate::agent) fn shorten(tool: &mut ToolDefinition) {
         "bash" => (
             "Execute a shell command. Foreground",
             "environment variable identifies the current session.",
-            "Run a command. Set yield_ms for a noninteractive job or background=true to detach, never both. Reuse the shell ID.",
+            "Use yield_ms for pipes or background=true, never both. Reuse the shell ID. Subagent shells stop on return.",
         ),
         "bash_output" => (
             "Read the status and current output tail of a background shell",

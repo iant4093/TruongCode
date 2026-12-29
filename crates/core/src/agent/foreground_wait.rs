@@ -1,5 +1,6 @@
-//! Optional, bounded waits at a foreground turn's existing step boundaries.
-//! No timer runs during model calls, user decisions or ordinary tool work.
+//! Bounded waits at a turn's existing step boundaries. The foreground
+//! budget measures only time spent waiting. Worker jobs keep their own
+//! launch deadlines, even while the worker is doing other work.
 use super::{delegation::Report, AgentError, AgentRunner, SteerMessage};
 use crate::{
     background_shells::{self, BackgroundNotice, ShellEntry},
@@ -10,7 +11,16 @@ use std::{collections::HashSet, future::Future, time::Duration};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+#[derive(Clone, Copy)]
+pub(super) enum Policy {
+    /// The caller asked to wait for all foreground-owned work.
+    Foreground(Duration),
+    /// Subagents clean up their shells on return. Join only finite jobs.
+    Worker,
+}
+
 pub(super) struct Wait {
+    worker: bool,
     remaining: Option<Duration>,
     final_join_started: bool,
     // Bound to freshly generated assistant message IDs, not tool names,
@@ -19,21 +29,35 @@ pub(super) struct Wait {
 }
 
 impl Wait {
-    pub(super) fn new(remaining: Option<Duration>) -> Self {
+    pub(super) fn new(policy: Option<Policy>) -> Self {
         Self {
-            remaining,
+            worker: matches!(policy, Some(Policy::Worker)),
+            remaining: match policy {
+                Some(Policy::Foreground(budget)) => Some(budget),
+                _ => None,
+            },
             final_join_started: false,
             steps: HashSet::new(),
         }
     }
 
+    fn enabled(&self) -> bool {
+        self.worker || self.remaining.is_some()
+    }
+
+    fn joins(&self, runner: &AgentRunner, entry: &ShellEntry) -> bool {
+        self.owns(runner, entry)
+            && !entry.notice_claimed()
+            && (!self.worker || entry.deadline().is_some())
+    }
+
     // Do not start a second wait if a steer interrupted the first one.
     pub(super) fn reserve_last_call(&self) -> bool {
-        self.remaining.is_some() && !self.final_join_started
+        self.enabled() && !self.final_join_started
     }
 
     pub(super) fn expect_step(&mut self, id: Uuid) {
-        if self.remaining.is_some() {
+        if self.enabled() {
             self.steps.insert(id);
         }
     }
@@ -46,18 +70,18 @@ impl Wait {
 
     pub(super) fn notices(&self, runner: &AgentRunner) -> Vec<BackgroundNotice> {
         let registry = background_shells::global();
-        if self.remaining.is_none() {
+        if !self.enabled() {
             return registry.take_pending_notices(runner.session_id());
         }
         registry.take_matching_notices(runner.session_id(), |entry| self.owns(runner, entry))
     }
 
     pub(super) fn outstanding(&self, runner: &AgentRunner) -> bool {
-        self.remaining.is_some()
+        self.enabled()
             && background_shells::global()
                 .list(runner.session_id())
                 .iter()
-                .any(|entry| self.owns(runner, entry) && !entry.notice_claimed())
+                .any(|entry| self.joins(runner, entry))
     }
 
     async fn timed<T>(&mut self, future: impl Future<Output = T>) -> Result<T, AgentError> {
@@ -102,14 +126,14 @@ impl Wait {
         last_answer: bool,
     ) -> Result<(), AgentError> {
         self.final_join_started |= last_answer;
-        if self.remaining.is_none() || runner.pending_steers() != 0 || runner.is_cancelled() {
+        if !self.enabled() || runner.pending_steers() != 0 || runner.is_cancelled() {
             return Ok(());
         }
         let session_id = runner.session_id();
         let shells = background_shells::global().list(session_id);
         let mut pending = Vec::new();
         for entry in &shells {
-            if !self.owns(runner, entry) || entry.notice_claimed() {
+            if !self.joins(runner, entry) {
                 continue;
             }
             if entry.completion().is_some() {
@@ -123,9 +147,23 @@ impl Wait {
         if pending.is_empty() {
             return Ok(());
         }
+        let worker = self.worker;
         let mut completions = pending
             .iter()
-            .map(|entry| entry.wait_for_completion())
+            .map(|entry| async move {
+                let wait = entry.wait_for_completion();
+                if let Some(deadline) = entry.deadline().filter(|_| worker) {
+                    // The process supervisor owns the timeout. Bound only
+                    // its subsequent termination and drain (as bash_kill
+                    // does), so a lost supervisor cannot hold the parent.
+                    tokio::time::timeout_at(deadline + Duration::from_secs(10), wait)
+                        .await
+                        .map_err(|_| AgentError::JobWaitTimeout)?;
+                } else {
+                    wait.await;
+                }
+                Ok::<_, AgentError>(())
+            })
             .collect::<FuturesUnordered<_>>();
         let shell_ids = pending.iter().map(|entry| entry.id().to_owned()).collect();
         runner.emit(AgentEvent::BackgroundWait {
@@ -141,10 +179,13 @@ impl Wait {
                     biased;
                     _=runner.config.cancel.cancelled()=>break,
                     _=runner.steer.wait_for_input()=>break,
-                    done=completions.next()=>if !last_answer || done.is_none(){break;},
+                    done=completions.next()=>{
+                        if done.transpose()?.is_none() || !last_answer { break; }
+                    },
                 }
             }
+            Ok(())
         })
-        .await
+        .await?
     }
 }

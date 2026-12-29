@@ -68,7 +68,7 @@
 // in FileViewer so Preview↔Source keeps it; a file switch/close resets it and
 // a T83/T105 refresh keeps sort/filter while the table stays valid (a sorted
 // column that disappeared clears the sort; malformed/empty snapshots reset).
-import { watchVisibility, windowVisible } from '../lib/visibility';
+import { useWindowVisible, watchVisibility, windowVisible } from '../lib/visibility';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   KeyboardEvent as ReactKeyboardEvent,
@@ -220,6 +220,7 @@ import { TablePages, useTablePages } from './TablePages';
 import { useFileViewerKeys, type ExpandedVideo } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
 import type { FilePosition } from '../lib/fileTabs';
+import type { FileFindMemory } from '../lib/fileFindMemory';
 import { snapshotFile, snapshotLine, type FileSnapshot } from '../lib/fileSnapshot';
 import { fileWrapLabel } from '../lib/fileWrap';
 import { useRoomBelowReview } from '../lib/workspaceDockOverlay';
@@ -267,6 +268,8 @@ export function FileViewer({
   onShowInFiles,
   onHeadingHandled,
   position,
+  findMemory,
+  findCaptureOnly = false,
   onRemember,
   path,
   file,
@@ -306,6 +309,9 @@ export function FileViewer({
   onShowInFiles?: (path: string, kind: 'file' | 'directory', current: () => boolean) => void;
   onHeadingHandled?: () => void;
   position?: FilePosition;
+  findMemory?: FileFindMemory;
+  /** An explicit source link is checked against the project, but is not a tab-return read. */
+  findCaptureOnly?: boolean;
   onRemember?: (position: FilePosition) => void;
   fileContext?: FileContextActions;
   wrapLines?: boolean;
@@ -659,6 +665,16 @@ export function FileViewer({
   const office = previewReady && previewKind === 'office' ? file.office : null;
   const officeIndex = useMemo(() => office ? indexOffice(office) : null, [office]);
   const tableFind = previewReady && !file.binary ? tableView : null;
+  const visible = useWindowVisible();
+  const sourceTab = sourceReady && !suspended && visible && mode === 'source' && findMemory?.owns(tabs.tabs);
+  // Reordering an unrelated tab must not recreate the live search.
+  const findSource = useMemo(() => sourceTab ? findMemory?.source(file, tabs.tabs, findCaptureOnly) : undefined,
+    [findMemory, file, findCaptureOnly, sourceTab]);
+  useLayoutEffect(() => {
+    if (!findMemory) return;
+    if (!visible || suspended) findMemory.clear();
+    else if (!loading && !findSource) findMemory.forget(path);
+  }, [findMemory, path, findSource, loading, suspended, visible]);
   const find = useFileFind(
     ready && (officeIndex || tableFind || diagram || (!file.binary && (mode === 'source' || markdownFind || readerFind))) ? file : null,
     tabs, markdownFind ? currentMarkdown : readerFind ? currentReader : diagram ? currentDiagram :
@@ -666,6 +682,7 @@ export function FileViewer({
     officeIndex, tableFind, diagram,
     () => !suspended && !refreshInFlightRef.current && !getContextMenuRequest() &&
       activePathRef.current === path && file?.path === path && (!tabs || sourceReady) && (currentFile?.() ?? true),
+    findSource,
   );
   const pages = useTablePages(tableView, tableColumns, find.tableMatch);
   const cellMenu = useTableCellMenu({

@@ -456,6 +456,14 @@ fn bash_definition_advertises_background_and_tools_keep_shell_permission() {
     assert!(definition.description.contains("bash_output"));
     assert!(definition.description.contains("bash_wait"));
     assert!(definition.description.contains("bash_kill"));
+    assert!(definition.description.contains("Subagent shells stop"));
+    let background = definition.parameters["properties"]["background"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(background.contains("Only a primary chat"));
+    assert!(background.contains("subagents"));
+    assert!(opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT
+        .contains("before the worker returns"));
 
     for (tool, name) in [
         (
@@ -2410,6 +2418,10 @@ async fn yielding_long_command_hands_off_same_process_and_retains_exactly_one_co
     assert!(is_hex_shell_id(id));
     let registry = BackgroundShells::global();
     let entry = registry.find(h.session, h.temp.path(), id).unwrap();
+    let deadline = entry.deadline().unwrap();
+    assert!(deadline <= tokio::time::Instant::now() + Duration::from_secs(120));
+    entry.set_deadline(deadline + Duration::from_secs(60));
+    assert_eq!(entry.deadline(), Some(deadline));
     let pid = entry.pid().unwrap();
     assert_eq!(result.metadata["pid"], pid);
     assert!(entry.status().is_running());
@@ -3006,6 +3018,7 @@ mod handoff {
         assert!(result.content.contains("Do not start another copy"));
         assert_eq!(registry.len(h.session), 1);
         let entry = registry.find(h.session, h.temp.path(), id).unwrap();
+        assert!(entry.deadline().is_none());
         let pid = entry.pid().unwrap();
         assert_eq!(result.metadata["pid"], pid);
         assert!(process_alive(pid));
@@ -3052,6 +3065,14 @@ mod handoff {
         assert_eq!(transfer(&host, &ctx).await, 1);
         let result = task.await.unwrap().unwrap();
         assert_eq!(result.metadata["timeout_ms"], 1000);
+        let entry = BackgroundShells::global()
+            .find(
+                h.session,
+                h.temp.path(),
+                result.metadata["shell_id"].as_str().unwrap(),
+            )
+            .unwrap();
+        assert!(entry.deadline().unwrap() <= tokio::time::Instant::now() + Duration::from_secs(1));
         let done = h
             .wait(json!({"shell_id": result.metadata["shell_id"], "timeout_ms": 6000}))
             .await

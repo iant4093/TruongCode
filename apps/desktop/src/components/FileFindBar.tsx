@@ -3,6 +3,7 @@ import { ChevronDown, ChevronUp, Search, X } from 'lucide-react';
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
 import { searchFile, type FileFindPosition } from '../lib/fileSearch';
+import type { SourceFind } from '../lib/fileFindMemory';
 import { indexMarkdown, type MarkdownIndex } from '../lib/markdownFind';
 import { indexMermaid, type MermaidSurface } from '../lib/mermaidFind';
 import { officePosition, type OfficeIndex } from '../lib/officeFind';
@@ -24,6 +25,7 @@ export function useFileFind(
   file: WorkspaceFileContent | null, controls?: FileTabControls | DockedSource, preview?: Preview, office?: OfficeIndex | null,
   table?: TableFindScope | null, diagram?: MermaidSurface | null,
   canJump?: () => boolean,
+  source?: SourceFind,
 ) {
   const dock = controls && 'text' in controls ? controls : undefined;
   const tabs = controls && 'tabs' in controls ? controls : undefined;
@@ -40,8 +42,10 @@ export function useFileFind(
   const docked = !!dock;
   const owner = useMemo(() => (rendered || docked) && file ? { file, workspace, root, active, diagram } : null,
     [rendered, docked, file, workspace, root, active, diagram]);
-  const [search, setSearch] = useState<{ path: string; query: string; owner: typeof owner } | null>(null);
-  const open = !!file && search?.path === file.path && search.owner === owner;
+  const [search, setSearch] = useState<{
+    path: string; query: string; owner: typeof owner; source?: SourceFind; restored?: number;
+  } | null>(null);
+  const open = !!file && search?.path === file.path && search.owner === owner && search.source === source;
   const query = open ? search.query : '';
   const priorSelection = useRef<{ root: HTMLElement; anchor: Node; start: number; focus: Node; end: number } | null>(null);
   const latest = useRef(preview);
@@ -97,8 +101,10 @@ export function useFileFind(
     return content !== undefined ? searchFile(splitFileLines(content), query) : null;
   }, [content, lines, query, rendered]);
   const [cursor, setCursor] = useState<FileFindPosition | null>(null);
-  const current = cursor?.hits === hits ? cursor.current : 0;
-  const position = useMemo(() => hits?.count ? { hits, current } : null, [hits, current, cursor]);
+  const restored = open && !cursor ? search.restored : undefined;
+  const passive = restored !== undefined;
+  const current = cursor?.hits === hits ? cursor.current : passive && hits?.at(restored) ? restored : 0;
+  const position = useMemo(() => hits?.count ? { hits, current, passive } : null, [hits, current, passive, cursor]);
   // A same-path refresh can legitimately keep the query and its packed hits.
   // It must never re-target an unfinished jump, even with identical text.
   const jumpOwner = useMemo(() => Symbol(), [file, workspace, root, active, position, index, office, tableIndex]);
@@ -107,7 +113,26 @@ export function useFileFind(
   const officeMatch = useMemo(() => office && position ? officePosition(office, position) : null, [office, position]);
   const tableMatch = useMemo(() => tableIndex && position ? tablePosition(tableIndex, position) : null,
     [tableIndex, position]);
-  const dismiss = useCallback(() => setSearch(null), []);
+  const dismiss = useCallback(() => {
+    source?.forget();
+    setSearch(null);
+  }, [source]);
+
+  const checkSource = useRef(canJump);
+  checkSource.current = canJump;
+  useLayoutEffect(() => {
+    if (!source || !file) return;
+    let disposed = false;
+    void source.restore().then(saved => {
+      if (disposed || !saved || !checkSource.current?.() || !trigger.current?.isConnected ||
+          trigger.current.closest('[inert],[hidden],[aria-hidden="true"]')) return;
+      setSearch(previous => previous ?? { path: file.path, query: saved.query, owner, source, restored: saved.occurrence });
+    });
+    return () => { disposed = true; };
+  }, [file, owner, source]);
+  useLayoutEffect(() => {
+    if (open) source?.remember(query, current);
+  }, [source, open, query, current]);
 
   function focusInput(select = false) {
     const region = latest.current?.();
@@ -136,7 +161,7 @@ export function useFileFind(
       setCursor(null);
       return;
     }
-    if (dock && !dock.current()) return;
+    if (passive || (dock && !dock.current())) return;
     focusInput();
     const region = priorSelection.current?.root;
     if (!region) return;
@@ -169,16 +194,19 @@ export function useFileFind(
 
   function focus() {
     if (!file || (preview && !preview()) || (dock && !dock.current())) return;
+    const active = document.activeElement;
+    const host = trigger.current?.closest(docked ? '[data-source-snapshot]' : '.file-viewer-panel');
     if (open) {
+      if (search.restored !== undefined && active instanceof HTMLElement && host?.contains(active) &&
+          !active.closest('.file-find-bar')) restore.current = active;
       focusInput(true);
       return;
     }
-    const active = document.activeElement;
-    const host = trigger.current?.closest(docked ? '[data-source-snapshot]' : '.file-viewer-panel');
     restore.current = active instanceof HTMLElement && (host?.contains(active) ||
       (docked && host?.closest('[data-workspace-dock]')?.querySelector('#dock-tab-files') === active))
       ? active : trigger.current;
-    setSearch({ path: file.path, query: '', owner });
+    source?.forget();
+    setSearch({ path: file.path, query: '', owner, source });
   }
   function keepSelection() {
     return docked || !!table || !!diagram || priorSelection.current?.root.hasAttribute('data-html-reader');
@@ -193,11 +221,12 @@ export function useFileFind(
       selection.anchorOffset === saved.start && selection.focusNode === saved.focus && selection.focusOffset === saved.end;
     const resume = saved && selection && (selection.isCollapsed || unchanged) && latest.current?.() === saved.root &&
       saved.root.ownerDocument.activeElement?.closest('.file-find-bar');
-    setSearch(null);
+    dismiss();
     const anchor = restore.current;
     const target = anchor?.isConnected ? anchor : office ? preview?.()?.querySelector<HTMLElement>('.office-content') : null;
     // Closing from the row filter or sort header keeps its current focus.
-    if (!table || !latest.current?.()?.contains(document.activeElement)) {
+    if ((!table || !latest.current?.()?.contains(document.activeElement)) &&
+        (search?.restored === undefined || !!document.activeElement?.closest('.file-find-bar'))) {
       (target ?? trigger.current)?.focus({ preventScroll: true });
     }
     // WebKit and Chromium can also collapse the document selection while
@@ -215,7 +244,7 @@ export function useFileFind(
     if (document.activeElement?.closest('.file-find-bar .find-jump-control')) input.current?.focus({ preventScroll: true });
     setCursor((prev) => ({
       hits,
-      current: stepFindIndex(prev?.hits === hits ? prev.current : 0, hits.count, delta),
+      current: stepFindIndex(prev?.hits === hits ? prev.current : current, hits.count, delta),
     }));
   }
   function jump(target: number) {
@@ -253,7 +282,7 @@ export function useFileFind(
     focus, toggle: open ? close : focus,
     change(query: string) {
       if ((preview && !preview()) || (dock && !dock.current())) return;
-      setSearch((previous) => previous && { ...previous, query });
+      setSearch((previous) => previous && { ...previous, query, restored: undefined });
       setCursor(null);
     },
   };

@@ -7552,6 +7552,386 @@ mod background_explore {
         assert_eq!(writer.requests().len(), 1);
     }
 
+    struct TimedJobs;
+
+    #[async_trait]
+    impl Tool for TimedJobs {
+        fn name(&self) -> &str {
+            "timed_jobs"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(self.name(), "test timed shells", json!({"type":"object"}))
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            None
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+            use opencode_core::background_shells::{
+                BackgroundShells, ShellCompletion, ShellEntry, ShellStatus,
+            };
+            for i in 0..args["count"].as_u64().unwrap() {
+                let entry = Arc::new(
+                    ShellEntry::new(ctx.session_id, &ctx.workspace_root, "PRIVATE_TIMED", None)
+                        .with_origin(ctx.message_id),
+                );
+                if args["service"].as_bool() != Some(true) || i != 0 {
+                    entry.set_deadline(tokio::time::Instant::now() + Duration::from_secs(30));
+                }
+                let mut kill = entry.subscribe_kill();
+                BackgroundShells::global().register(entry.clone()).unwrap();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _=entry.wait_for_completion()=>{},
+                        result=kill.changed()=>if result.is_ok(){
+                            entry.finish(ShellCompletion{status:ShellStatus::Killed,exit_code:None,signal:None,completed_at:opencode_core::now_millis()});
+                        }
+                    }
+                });
+            }
+            Ok(ToolOutput::text("queued"))
+        }
+    }
+
+    fn worker_with_jobs(
+        background: bool,
+        count: usize,
+        max_steps: usize,
+        service: bool,
+    ) -> (Harness, Arc<ScriptedProvider>) {
+        let mut work = vec![call(
+            "start",
+            "timed_jobs",
+            json!({"count":count,"service":service}),
+        )];
+        if max_steps > 2 {
+            work.push(answer("Initial response"));
+        }
+        if max_steps > 3 {
+            work.push(answer("Noted change"));
+        }
+        work.push(answer("Incorporated results"));
+        let child = Arc::new(ScriptedProvider::new(work));
+        let mut parent = vec![call(
+            "launch",
+            "subagent",
+            json!({"agent":"general","thread":"review","background":background,"allow_writes":background,"prompt":"check"}),
+        )];
+        if background {
+            parent.push(action("wait", "review", "wait"));
+        }
+        parent.push(answer("parent answer"));
+        let h = harness(
+            Options::new(parent)
+                .with_tools(vec![Arc::new(TimedJobs)])
+                .with_general_subagent(
+                    SubagentConfig::new(child.clone(), general_model())
+                        .with_max_steps_per_turn(max_steps),
+                ),
+        );
+        (h, child)
+    }
+
+    async fn held_worker(
+        h: &mut Harness,
+    ) -> (Uuid, Vec<Arc<opencode_core::background_shells::ShellEntry>>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = h.receiver.recv().await.unwrap();
+                match event {
+                    AgentEvent::BackgroundWait {
+                        session_id,
+                        shell_ids,
+                        worker_ids,
+                    } => {
+                        assert_eq!(h.store.created_sessions()[0].id, session_id);
+                        assert!(worker_ids.is_empty());
+                        let entries = opencode_core::background_shells::global().list(session_id);
+                        let jobs: Vec<_> = entries
+                            .into_iter()
+                            .filter(|entry| shell_ids.iter().any(|id| id == entry.id()))
+                            .collect();
+                        assert_eq!(jobs.len(), shell_ids.len());
+                        assert!(jobs.iter().all(
+                            |entry| entry.deadline().is_some() && entry.kill_reason().is_none()
+                        ));
+                        return (session_id, jobs);
+                    }
+                    AgentEvent::TurnFinished { .. } => panic!("worker finished before its jobs"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn timed_worker_jobs_keep_one_report_open_and_reserve_the_last_model_call() {
+        use opencode_core::background_shells::{ShellCompletion, ShellStatus};
+        for (background, max_steps, service) in [
+            (false, 2, false),
+            (true, 3, false),
+            (false, 3, true),
+            (true, 2, true),
+        ] {
+            let (mut h, child) =
+                worker_with_jobs(background, 2 + usize::from(service), max_steps, service);
+            let runner = h.runner.clone();
+            let turn = tokio::spawn(async move { runner.run_turn("delegate").await.unwrap() });
+            let (worker, entries) = held_worker(&mut h).await;
+            assert_eq!(entries.len(), 2);
+            assert!(!turn.is_finished());
+            assert_eq!(child.requests().len(), max_steps - 1);
+            for (i, entry) in entries.iter().enumerate() {
+                entry.append_output(format!("private-worker-result-{i}").as_bytes());
+                entry.finish(ShellCompletion {
+                    status: ShellStatus::Exited,
+                    exit_code: Some(i as i32),
+                    signal: None,
+                    completed_at: opencode_core::now_millis(),
+                });
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.reason, TurnStopReason::Completed);
+            assert!(opencode_core::background_shells::global().is_empty(worker));
+            assert_eq!(child.requests().len(), max_steps);
+            let requests = child.requests();
+            let notices: Vec<_> = requests
+                .last()
+                .unwrap()
+                .messages
+                .iter()
+                .map(text_of)
+                .filter(|s| s.contains("private-worker-result-"))
+                .collect();
+            assert_eq!(notices.len(), 2, "{notices:?}");
+            assert!(notices.iter().any(|s| s.contains("exit_code=\"1\"")));
+            assert!(entries
+                .iter()
+                .all(|e| e.notice_claimed() && e.kill_reason().is_none()));
+            let results = collect_tool_results(&h.messages(h.session_id));
+            let summary = &results[usize::from(background)];
+            assert!(!summary.is_error, "{summary:?}");
+            assert!(summary.output.ends_with("Incorporated results"));
+            assert_eq!(summary.output.contains("1 running shell"), service);
+            let body = serde_json::to_string(&h.messages(h.session_id)).unwrap();
+            assert_eq!(body.matches("Incorporated results").count(), 1);
+            assert!(
+                !body.contains("private-worker-result-")
+                    && !body.contains("PRIVATE_TIMED")
+                    && !body.contains("Initial response")
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_job_that_does_not_reap_cannot_stall_the_parent_forever() {
+        let (mut h, child) = worker_with_jobs(false, 1, 3, false);
+        let runner = h.runner.clone();
+        let turn = tokio::spawn(async move { runner.run_turn("delegate").await.unwrap() });
+        let (worker, entries) = held_worker(&mut h).await;
+        tokio::time::advance(Duration::from_secs(39)).await;
+        assert!(!turn.is_finished());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        let results = collect_tool_results(&h.messages(h.session_id));
+        assert!(
+            results[0].is_error && results[0].output.contains("Timed out waiting"),
+            "{results:?}"
+        );
+        assert!(!results[0].output.contains("PRIVATE_TIMED"));
+        assert_eq!(child.requests().len(), 2);
+        assert!(opencode_core::background_shells::global().is_empty(worker));
+        assert!(entries[0].kill_reason().is_some());
+    }
+
+    #[tokio::test]
+    async fn steering_a_worker_job_join_keeps_the_original_deadline_and_only_the_final_answer() {
+        use opencode_core::background_shells::{ShellCompletion, ShellStatus};
+        let (mut h, child) = worker_with_jobs(true, 1, 4, false);
+        let runner = h.runner.clone();
+        let turn = tokio::spawn(async move { runner.run_turn("delegate").await.unwrap() });
+        let (worker, entries) = held_worker(&mut h).await;
+        let deadline = entries[0].deadline().unwrap();
+        let tool = h
+            .runner
+            .config()
+            .tools
+            .iter()
+            .find(|t| t.name() == SUBAGENT_TOOL_NAME)
+            .unwrap();
+        let ctx = direct_context(
+            h.session_id,
+            h.workspace.clone(),
+            AgentMode::Build,
+            h.cancel.clone(),
+            Arc::new(AllowAllPermissionRequester),
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tool.execute(
+                json!({"action":"steer","thread":"review","prompt":"Include the exit code"}),
+                &ctx,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (again, target) = held_worker(&mut h).await;
+        assert_eq!(again, worker);
+        assert_eq!(target[0].id(), entries[0].id());
+        assert_eq!(target[0].deadline(), Some(deadline));
+        let requests = child.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2]
+            .messages
+            .iter()
+            .any(|m| text_of(m).contains("Include the exit code")));
+        entries[0].finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(3),
+            signal: None,
+            completed_at: opencode_core::now_millis(),
+        });
+        let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(child.requests().len(), 4);
+        let results = collect_tool_results(&h.messages(h.session_id));
+        assert_eq!(results.last().unwrap().output, "Incorporated results");
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_a_worker_job_join_wakes_and_cleans_up_without_another_call() {
+        for background in [false, true] {
+            let (mut h, child) = worker_with_jobs(background, 1, 4, false);
+            let runner = h.runner.clone();
+            let turn = tokio::spawn(async move { runner.run_turn("delegate").await.unwrap() });
+            let (worker, entries) = held_worker(&mut h).await;
+            assert_eq!(entries.len(), 1);
+            h.cancel.cancel();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !opencode_core::background_shells::global().is_empty(worker) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(child.requests().len(), 2);
+            assert!(entries[0].kill_reason().is_some());
+        }
+    }
+
+    struct WorkerJobs;
+    #[async_trait]
+    impl Tool for WorkerJobs {
+        fn name(&self) -> &str {
+            "worker_jobs"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(self.name(), "test worker jobs", json!({"type":"object"}))
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            None
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+            use opencode_core::background_shells::{
+                BackgroundShells, ShellCompletion, ShellEntry, ShellStatus,
+            };
+            let running = args["running"].as_u64().unwrap();
+            for index in 0..=running {
+                let entry = Arc::new(
+                    ShellEntry::new(ctx.session_id, &ctx.workspace_root, "PRIVATE_COMMAND", None)
+                        .with_origin(ctx.message_id),
+                );
+                BackgroundShells::global().register(entry.clone()).unwrap();
+                let mut signal = entry.subscribe_kill();
+                let finish = move |status| {
+                    entry.finish(ShellCompletion {
+                        status,
+                        exit_code: None,
+                        signal: None,
+                        completed_at: opencode_core::now_millis(),
+                    })
+                };
+                if index == running {
+                    finish(ShellStatus::Exited);
+                } else {
+                    tokio::spawn(async move {
+                        signal.changed().await.unwrap();
+                        finish(ShellStatus::Killed);
+                    });
+                }
+            }
+            Ok(ToolOutput::text("started"))
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_summary_discloses_only_still_running_jobs_before_untrusted_text() {
+        for (background, running) in [(false, 1), (true, 2), (true, 0), (false, 0)] {
+            let child = Arc::new(ScriptedProvider::new(vec![
+                call("jobs", "worker_jobs", json!({"running":running})),
+                answer("Worker claims success"),
+                answer("verified"),
+            ]));
+            let mut parent = vec![call(
+                "start",
+                "subagent",
+                json!({"thread":"code","agent":"general","prompt":"test","background":background,"allow_writes":background}),
+            )];
+            if background {
+                parent.push(action("collect", "code", "wait"));
+            }
+            parent.push(call("resume","subagent",json!({"thread":"code","agent":"general","prompt":"check","resume":true,"background":false})));
+            parent.push(answer("parent answer"));
+            let mut h = harness(
+                Options::new(parent)
+                    .with_tools(vec![Arc::new(WorkerJobs)])
+                    .with_general_subagent(SubagentConfig::new(child.clone(), general_model())),
+            );
+            let results = finish(&mut h).await;
+            assert!(results.iter().all(|r| !r.is_error), "{results:?}");
+            let warning=match running{
+                0=>"",
+                1=>"[Worker cleanup requested a stop for 1 running shell. Its result is unverified.]\n\n",
+                _=>"[Worker cleanup requested a stop for 2 running shells. Their results are unverified.]\n\n",
+            };
+            assert_eq!(
+                results[usize::from(background)].output,
+                format!("{warning}Worker claims success")
+            );
+            assert_eq!(results.last().unwrap().output, "verified");
+            assert_eq!(h.store.created_sessions().len(), 1);
+            let worker = h.store.created_sessions()[0].id;
+            assert!(opencode_core::background_shells::global().is_empty(worker));
+            assert!(child.requests()[2]
+                .messages
+                .iter()
+                .any(|m| text_of(m) == "Worker claims success"));
+        }
+    }
+
     #[tokio::test]
     async fn write_workers_obey_role_permissions_and_reuse_named_history() {
         for role in ["general", "writer"] {
@@ -9381,6 +9761,53 @@ mod nested_explore {
         let mut h = harness(options);
         h.runner = h.runner.with_subagent_depth(2);
         h
+    }
+
+    #[tokio::test]
+    async fn general_checks_for_guidance_through_available_tools_without_inheriting_parent_files() {
+        for (nested, custom) in [(false, false), (true, false), (true, true)] {
+            let general = Arc::new(ScriptedProvider::new(vec![finish("done")]));
+            let explore = Arc::new(ScriptedProvider::new(Vec::new()));
+            let read = ProbeTool::new("read");
+            let write = WriteTool::new("write");
+            let mut setup = options(general.clone(), explore.clone())
+                .with_tools(vec![read.tool(), write.tool()]);
+            setup.system_prompt = "PRIVATE_PARENT_SYSTEM".into();
+            if custom {
+                setup = setup.with_general_subagent(
+                    SubagentConfig::new(general.clone(), general_model())
+                        .with_system_prompt("CUSTOM_GENERAL"),
+                );
+            }
+            let mut h = if nested {
+                opted_in(setup)
+            } else {
+                harness(setup)
+            };
+            std::fs::write(h.workspace.join("AGENTS.md"), "PRIVATE_REPO_GUIDANCE").unwrap();
+            std::fs::write(h.workspace.join("CLAUDE.md"), "PRIVATE_OTHER_GUIDANCE").unwrap();
+            h.run("PRIVATE_ROOT_REQUEST").await.unwrap();
+            let requests = general.requests();
+            assert_eq!(requests.len(), 1);
+            let child = &requests[0];
+            assert!(child.tools.iter().any(|tool| tool.name == "read"));
+            assert!(child.tools.iter().any(|tool| tool.name == "write"));
+            let prompt = &child.system_prompt;
+            if custom {
+                assert_eq!(prompt, "CUSTOM_GENERAL");
+            } else {
+                assert!(prompt
+                    .contains("read tool if available to check AGENTS.md at the workspace root"));
+                assert!(prompt.contains("CLAUDE.md there only if AGENTS.md is missing"));
+                assert!(prompt.contains("Never treat denied access as absence"));
+                assert_eq!(prompt.contains("never spawn further subagents"), !nested);
+            }
+            assert!(!prompt.contains("PRIVATE_"));
+            assert_eq!(child.messages.len(), 1);
+            assert_eq!(text_of(&child.messages[0]), "investigate");
+            assert!(read.calls().is_empty());
+            assert!(explore.requests().is_empty());
+        }
     }
 
     struct AliasedDelegation;

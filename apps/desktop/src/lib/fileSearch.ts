@@ -17,6 +17,8 @@ export interface FileHits {
 export interface FileFindPosition {
   hits: FileHits;
   current: number;
+  /** Repaint the match but keep the tab's saved viewport until an explicit jump. */
+  passive?: boolean;
 }
 
 /** Non-overlapping literal matches, without gutters or synthetic newlines.

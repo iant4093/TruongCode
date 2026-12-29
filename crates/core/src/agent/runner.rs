@@ -866,7 +866,7 @@ pub struct AgentRunner {
     saved_message: Option<Arc<SavedMessage>>,
     skill_mentions: Option<Arc<SkillMentions>>,
     one_shot_titles: bool,
-    job_wait: Option<Duration>,
+    pub(super) job_wait: Option<super::foreground_wait::Policy>,
     output_schema: Option<serde_json::Value>,
     primary_mode_hint: bool,
     context_estimates: bool,
@@ -1070,10 +1070,10 @@ impl AgentRunner {
     /// Keep a foreground run open to incorporate its background shell
     /// completions. The time budget covers implicit waits for this prompt's
     /// jobs, including workers, across all steps. It never adds model steps
-    /// or grants permissions. Child runners retain the default behavior.
+    /// or grants permissions. Child runners keep their own shell deadlines.
     #[must_use]
     pub fn with_job_wait(mut self, budget: Duration) -> Self {
-        self.job_wait = Some(budget);
+        self.job_wait = Some(super::foreground_wait::Policy::Foreground(budget));
         self
     }
 

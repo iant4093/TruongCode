@@ -241,7 +241,7 @@ function FileHighlights({ find, tokens, suspended, wrapLines }: {
       const viewport = scroll.getBoundingClientRect();
       const scale = scroll.currentCSSZoom || (scroll.offsetWidth && viewport.width / scroll.offsetWidth) || 1;
       const active = bounds(current);
-      if (active && (find !== last.current?.find || wrapLines !== last.current.wrapLines)) {
+      if (active && !find.passive && (find !== last.current?.find || wrapLines !== last.current.wrapLines)) {
         last.current = { find, wrapLines };
         if (active.top < viewport.top + 6 || active.bottom > viewport.bottom - 6) {
           scroll.scrollTop += (active.top - viewport.top - Math.max(8, (viewport.height - active.height) / 2)) / scale;

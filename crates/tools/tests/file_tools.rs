@@ -4260,6 +4260,174 @@ async fn agent_read_directory_never_follows_escaping_links() {
 }
 
 #[tokio::test]
+async fn corrected_read_with_guidance_keeps_contiguous_numbered_pages() {
+    use opencode_core::agent::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
+    use opencode_tools::read::instructions;
+    let h = Harness::new(AgentMode::Explore);
+    let path = "notes/Ian's.txt";
+    h.write_fixture("notes/AGENTS.md", "Rule.");
+    h.write_fixture("notes/Ian’s.txt", "row🌿\n".repeat(300));
+    for start in [1, -289] {
+        let mut next = if start == 1 { 1 } else { 12 };
+        let mut offset = start;
+        let mut claimed = false;
+        for _ in 0..2 {
+            let mut output = ReadTool::for_agent()
+                .execute(json!({"path":path,"offset":offset}), &h.ctx)
+                .await
+                .unwrap();
+            instructions::attach(&h.ctx, &mut output, |_| {
+                !std::mem::replace(&mut claimed, true)
+            })
+            .await
+            .unwrap();
+            assert!(output.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+            assert!(output.content.lines().count() <= MAX_TOOL_OUTPUT_LINES);
+            assert_eq!(
+                output
+                    .content
+                    .matches("[Read matching workspace path \"notes/Ian’s.txt\"]")
+                    .count(),
+                1
+            );
+            assert_eq!(output.metadata["total_lines"], 300);
+            assert!(output.metadata.get("read_page_layout").is_none());
+            assert_eq!(output.metadata["offset"], next);
+            let first = next;
+            for row in output
+                .content
+                .lines()
+                .filter(|line| line.ends_with(": row🌿"))
+            {
+                assert_eq!(row, format!("{next}: row🌿"));
+                next += 1;
+            }
+            assert_eq!(output.metadata["lines_returned"], next - first);
+            assert_eq!(output.metadata["lines_omitted"], 0);
+            if next <= 300 {
+                assert_eq!(next, first + 194);
+                assert!(output.truncated && output.content.contains("Rule."));
+                assert_eq!(output.metadata["next_offset"], next);
+                assert!(output.content.ends_with(&format!("offset={next}]\n")));
+                offset = next;
+            } else {
+                assert!(!output.truncated && !output.content.contains("Rule."));
+                assert!(output.metadata.get("next_offset").is_none());
+            }
+        }
+        assert_eq!(next, 301);
+    }
+    // Every correction independently authorizes the requested spelling,
+    // the parent listing and the actual file. Guidance is asked once.
+    let fixture = [
+        path,
+        "notes",
+        "notes/Ian’s.txt",
+        "notes/AGENTS.md",
+        path,
+        "notes",
+        "notes/Ian’s.txt",
+    ]
+    .map(|name| {
+        // Guidance discovery walks physical ancestors, including on
+        // macOS where the temporary workspace may be an alias.
+        let file = h.resolve(name);
+        let target = if name == "notes/AGENTS.md" {
+            file.canonicalize().unwrap()
+        } else {
+            file
+        };
+        (PermissionAction::Read, normalize_path(&target))
+    });
+    assert_eq!(
+        h.permissions.requests(),
+        [fixture.clone(), fixture].concat()
+    );
+}
+
+#[tokio::test]
+async fn corrected_read_with_guidance_respects_denial_and_cancellation() {
+    use opencode_tools::read::instructions;
+    let h = Harness::new(AgentMode::Explore);
+    h.write_fixture("notes/AGENTS.md", "DENIED");
+    h.write_fixture("notes/Ian’s.txt", "row\n".repeat(300));
+    let mut out = ReadTool::for_agent()
+        .execute(json!({"path":"notes/Ian's.txt"}), &h.ctx)
+        .await
+        .unwrap();
+    let original = out.content.clone();
+    let requests = h.permissions.requests().len();
+    h.permissions.deny_target_containing("notes/AGENTS.md");
+    instructions::attach(&h.ctx, &mut out, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(h.permissions.requests().len(), requests + 1);
+    assert_eq!(out.content, original);
+    assert_eq!(out.metadata["next_offset"], 199);
+    assert!(out.metadata.get("read_page_layout").is_none());
+    h.ctx.cancel.cancel();
+    assert!(matches!(
+        instructions::attach(&h.ctx, &mut out, |_| true).await,
+        Err(ToolError::Cancelled)
+    ));
+    assert_eq!(h.permissions.requests().len(), requests + 1);
+    assert_eq!(out.content, original);
+}
+
+#[tokio::test]
+async fn corrected_read_with_guidance_uses_the_actual_byte_boundary_even_with_no_fitting_row() {
+    use opencode_core::agent::MAX_TOOL_OUTPUT_BYTES;
+    use opencode_tools::read::instructions;
+    let h = Harness::new(AgentMode::Build);
+    let path = "notes/Ian's.txt";
+    h.write_fixture("notes/AGENTS.md", "g".repeat(4_000));
+    for leading in ["", "[line too long for one page, omitted]\n"] {
+        let kept = usize::from(!leading.is_empty());
+        let wide = "🌿".repeat(7700);
+        h.write_fixture(
+            "notes/Ian’s.txt",
+            format!(
+                "{leading}{wide}\n{}\nend\n",
+                "y".repeat(MAX_TOOL_OUTPUT_BYTES)
+            ),
+        );
+        let mut page = ReadTool::for_agent()
+            .execute(json!({"path":path}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(page.metadata["lines_omitted"], 1);
+        instructions::attach(&h.ctx, &mut page, |_| true)
+            .await
+            .unwrap();
+        assert!(page.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(page
+            .content
+            .contains("[Read matching workspace path \"notes/Ian’s.txt\"]"));
+        assert!(!page.content.contains('🌿'));
+        assert_eq!(page.metadata["lines_returned"], kept);
+        assert_eq!(page.metadata["lines_omitted"], 0);
+        assert_eq!(page.metadata["next_offset"], kept + 1);
+        assert_eq!(page.metadata["total_lines"], kept + 3);
+        assert!(page.truncated);
+        assert_eq!(
+            page.content
+                .contains("1: [line too long for one page, omitted]"),
+            kept == 1
+        );
+        let mut next = ReadTool::for_agent()
+            .execute(json!({"path":path,"offset":kept+1}), &h.ctx)
+            .await
+            .unwrap();
+        instructions::attach(&h.ctx, &mut next, |_| false)
+            .await
+            .unwrap();
+        assert!(next.content.contains(&format!("{}: {wide}\n", kept + 1)));
+        assert_eq!(next.metadata["lines_omitted"], 1);
+        assert!(next.content.ends_with(&format!("{}: end\n", kept + 3)));
+    }
+}
+
+#[tokio::test]
 async fn directory_guidance_is_scoped_permission_checked_and_preserves_read_paging() {
     use opencode_tools::read::instructions;
     let h = Harness::new(AgentMode::Explore);

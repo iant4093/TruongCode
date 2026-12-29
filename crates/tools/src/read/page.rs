@@ -16,15 +16,34 @@ const BUFFER: usize = 64 * 1024;
 // Reserve one line for a continuation with two decimal usize values.
 const BODY_BYTES: usize = MAX_TOOL_OUTPUT_BYTES - 96;
 
+/// Generated page structure for the optional directory-guidance pass.
+/// Omission indices are relative to the source rows, excluding the notice.
+/// Never parse either kind of marker from user-controlled text.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Layout {
+    pub(super) notice_bytes: usize,
+    pub(super) omitted: Vec<usize>,
+}
+
+impl Layout {
+    pub(super) fn take(output: &mut ToolOutput) -> Self {
+        output
+            .metadata
+            .as_object_mut()
+            .and_then(|m| m.remove("read_page_layout"))
+            .and_then(|layout| serde_json::from_value(layout).ok())
+            .unwrap_or_default()
+    }
+}
+
 struct Page {
     agent: bool,
     offset: usize,
     limit: usize,
     returned: usize,
     content: String,
-    notice_bytes: usize,
+    layout: Layout,
     full: bool,
-    omitted: usize,
 }
 
 impl Page {
@@ -35,9 +54,8 @@ impl Page {
             agent,
             returned: 0,
             content: String::new(),
-            notice_bytes: 0,
+            layout: Layout::default(),
             full: false,
-            omitted: 0,
         }
     }
 
@@ -46,13 +64,15 @@ impl Page {
             && number >= self.offset
             && self.returned < self.limit
             && (!self.agent
-                || self.returned < MAX_TOOL_OUTPUT_LINES - 1 - usize::from(self.notice_bytes > 0))
+                || self.returned
+                    < MAX_TOOL_OUTPUT_LINES - 1 - usize::from(self.layout.notice_bytes > 0))
     }
 
     // Never cut a line in the middle, including a potential secret that
     // still needs to pass through the runtime's redaction wrapper.
     fn push(&mut self, mut row: String) {
-        let omitted = self.agent && row.len() + 1 > BODY_BYTES.saturating_sub(self.notice_bytes);
+        let omitted =
+            self.agent && row.len() + 1 > BODY_BYTES.saturating_sub(self.layout.notice_bytes);
         if omitted {
             let number = self.offset + self.returned;
             row = format!("{number}: [line too long for one page, omitted]");
@@ -61,7 +81,9 @@ impl Page {
             self.full = true;
             return;
         }
-        self.omitted += usize::from(omitted);
+        if omitted {
+            self.layout.omitted.push(self.returned);
+        }
         self.content.push_str(&row);
         self.content.push('\n');
         self.returned += 1;
@@ -83,7 +105,7 @@ impl Page {
                 ));
             }
         }
-        let truncated = more || self.omitted > 0;
+        let truncated = more || !self.layout.omitted.is_empty();
         let mut metadata = json!({
             "path": path, "offset": self.offset, "limit": self.limit, "truncated": truncated
         });
@@ -93,7 +115,10 @@ impl Page {
         } else {
             metadata["total_lines"] = json!(total);
             metadata["lines_returned"] = json!(self.returned);
-            metadata["lines_omitted"] = json!(self.omitted);
+            metadata["lines_omitted"] = json!(self.layout.omitted.len());
+            if self.layout.notice_bytes > 0 || !self.layout.omitted.is_empty() {
+                metadata["read_page_layout"] = json!(self.layout);
+            }
         }
         if more {
             metadata["next_offset"] = json!(next);
@@ -304,7 +329,7 @@ pub(super) async fn text(
     let mut page = Page::new(start, limit, agent);
     if let Some(name) = recovered {
         page.content = format!("[Read matching workspace path {}]\n", json!(name));
-        page.notice_bytes = page.content.len();
+        page.layout.notice_bytes = page.content.len();
     }
     let mut lines = Lines::default();
     let mut hash = blake3::Hasher::new();

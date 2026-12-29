@@ -16,7 +16,7 @@ use crate::snapshot::SnapshotError;
 /// self-heal on the next step.
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
-    /// The explicitly requested foreground wait budget ran out.
+    /// The foreground wait budget or a worker shell's cleanup deadline expired.
     #[error("Timed out waiting for this run's background jobs.")]
     JobWaitTimeout,
 

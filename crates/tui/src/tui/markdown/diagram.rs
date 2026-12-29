@@ -1,6 +1,7 @@
 //! Inert, bounded Markdown diagrams. Accept a complete supported diagram or
 //! leave the entire fence to the code renderer, including while streaming.
 mod flow;
+mod gitgraph;
 mod labels;
 mod layout;
 mod sequence;
@@ -27,6 +28,7 @@ pub(super) struct Diagram {
 enum Kind {
     Flow(flow::Direction),
     Sequence,
+    GitGraph,
 }
 
 struct Node {
@@ -96,6 +98,8 @@ pub(super) fn parse(body: &str) -> Option<Diagram> {
     let mut diagram = Diagram {
         kind: if header == "sequenceDiagram" {
             Kind::Sequence
+        } else if matches!(header, "gitGraph" | "gitGraph:") {
+            Kind::GitGraph
         } else {
             Kind::Flow(flow::direction(header.split(';').next()?)?)
         },
@@ -105,6 +109,7 @@ pub(super) fn parse(body: &str) -> Option<Diagram> {
     match diagram.kind {
         Kind::Flow(_) => flow::parse(&mut diagram, &rows)?,
         Kind::Sequence => sequence::parse(&mut diagram, &rows[1..])?,
+        Kind::GitGraph => gitgraph::parse(&mut diagram, &rows[1..])?,
     }
     // A single fan-out can multiply a long caption across many links.
     // Bound that expansion too, before any width-dependent layout.
@@ -161,6 +166,16 @@ impl Diagram {
         self.labels().collect::<Vec<_>>().join("\n")
     }
 
+    // A split or clipped parent list can suggest a different merge. Let
+    // the ordinary code renderer handle the entire fence in that case.
+    pub(super) fn fits(&self, width: usize, intact: bool) -> bool {
+        !matches!(self.kind, Kind::GitGraph)
+            || intact
+                && self
+                    .labels()
+                    .all(|row| layout::cells(row) + 2 <= width.min(MAX_COLUMNS))
+    }
+
     pub(super) fn render(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         let width = width.min(MAX_COLUMNS);
         if width == 0 {
@@ -169,6 +184,7 @@ impl Diagram {
         let lines = match self.kind {
             Kind::Flow(direction) => flow::render(self, direction, width, theme),
             Kind::Sequence => sequence::render(self, width, theme),
+            Kind::GitGraph => Some(gitgraph::render(self, theme)),
         };
         lines
             .filter(|rows| rows.iter().all(|row| row.width() <= width))

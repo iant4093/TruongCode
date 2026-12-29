@@ -413,6 +413,7 @@ import {
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
+import { FileFindMemory, verifiedFindOwner } from './lib/fileFindMemory';
 import { canPreviewSource, sourceFromRead, type DockRead, type FileSnapshot } from './lib/fileSnapshot';
 import { fileWrapPreference } from './lib/fileWrap';
 import type { TreePosition } from './lib/fileTree';
@@ -17077,6 +17078,8 @@ export function App() {
       return;
     }
     const tabs = changedTabs ?? changeFileTabs(filesForBoard(cur.fileTabs, cur.board), { type: 'open', path });
+    // Only a deliberate switch inside this live file strip may resume a search.
+    if (!changedTabs) fileFindMemory?.clear();
     const jump = heading && !line ? {
       heading, tabs, tab: cur.preferences.activeTabId, owner: cur.composerOwner, watch: cur.fileViewerWatch.seq, file: null,
     } : undefined;
@@ -17139,6 +17142,7 @@ export function App() {
     const before = filesForBoard(cur.fileTabs, cur.board);
     const after = changeFileTabs(before, action);
     if (before === after || (after.active !== before.active && editingSourceComment())) return;
+    fileFindMemory?.retain(after);
     if (after.active !== null && after.active !== cur.fileViewerPath) {
       void loadFileViewer(after.active, undefined, after);
       return;
@@ -22500,6 +22504,24 @@ export function App() {
   useLayoutEffect(() => () => pendingViewerJump.current?.abort(),
     [treeNavigation, state.fileViewerOpen, state.fileViewerFile]);
   const filePositionKey = JSON.stringify([openFiles.workspace, openFiles.root, state.fileViewerPath]);
+  const sourceChat = useMemo(() => state.fileViewerOpen && verifiedFindOwner(board.activeSession, board.sessions),
+    [state.fileViewerOpen, board.activeSession, board.sessions]);
+  const rememberSearch = isTauri() && sourceChat && fileLinkAvailable(state) && snapshotAllowed(state) &&
+    openFiles.root === board.activeSessionId && validAccessWorkspace(openFiles.workspace) &&
+    (state.fileViewerDiagnosticWorkspace === undefined || state.fileViewerDiagnosticWorkspace === board.workspacePath) &&
+    !state.fileViewerError &&
+    (!state.fileViewerFile || !changedSources.current.has(state.fileViewerFile));
+  const fileFindMemory = useMemo(() => rememberSearch && openFiles.root
+    ? new FileFindMemory(openFiles.workspace, openFiles.root) : undefined, [
+    rememberSearch, treeNavigation, openFiles.workspace, openFiles.root, board.mode, board.modelId,
+    state.accessModes, state.workspaceAccess, state.preferences.autoAcceptPermissions,
+    state.fileViewerWatch.seq, state.filesWatchTick,
+  ]);
+  useLayoutEffect(() => {
+    if (!fileFindMemory) return;
+    const stop = watchVisibility(() => { if (!windowVisible()) fileFindMemory.clear(); });
+    return () => { stop(); fileFindMemory.clear(); };
+  }, [fileFindMemory]);
   const sourceOwner = useMemo(() => ({
     workspace: board.workspacePath, session: board.activeSessionId, path: state.fileViewerPath,
   }), [board.workspacePath, board.activeSessionId, state.fileViewerPath]);
@@ -27220,6 +27242,8 @@ export function App() {
               onHeadingHandled={() => update((s) => s.fileViewerHeading === state.fileViewerHeading
                 ? { ...s, fileViewerHeading: undefined } : s)}
               position={filePositions.current.get(filePositionKey)}
+              findMemory={fileFindMemory}
+              findCaptureOnly={state.fileViewerDiagnosticWorkspace !== undefined}
               onRemember={(position) => rememberFilePosition(filePositions.current, filePositionKey, position)}
               tabs={{
                 tabs: openFiles,

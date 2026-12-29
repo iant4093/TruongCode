@@ -312,13 +312,14 @@ impl Tool for BashTool {
              combined stdout/stderr with ANSI escapes stripped followed by the exit code, and is \
              killed together with its process group on timeout or cancellation. Set `background: true` \
              to start a long-running command (dev server, watcher, slow build) and return immediately \
-             with a shell id and PID: the background shell survives the tool call and turn, has no \
+             with a shell id and PID: it can outlive a primary chat turn and has no \
              timeout unless `timeout_ms` is given, keeps only the last 64 KiB of output in memory, \
              and is managed with `bash_output` (read the output tail), `bash_wait` (block until exit) \
              and `bash_kill` (stop the process group). You are notified automatically when a \
              background shell exits; do not poll for it. Use `yield_ms` for a noninteractive command \
              that might take a while. It returns its result inline if it finishes within that window, \
              otherwise you get the running shell ID. The total timeout still applies from launch. \
+             Subagent shells stop when the worker returns. Collect their results first. \
              The OPENCODE_SESSION_ID environment variable identifies the current session.",
             json!({
                 "type": "object",
@@ -344,7 +345,7 @@ impl Tool for BashTool {
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "Run the command in the background and return immediately with a shell id, PID and status running (useful for dev servers and long-running builds). Default false (foreground: wait for exit). You will be notified when the background shell exits; use bash_output to read its output tail, bash_wait to block for the final result, or bash_kill to stop it. Stop temporary jobs you started once the task no longer needs them. Leave requested services running. Do not poll or sleep while waiting."
+                        "description": "Run the command in the background and return immediately with a shell id, PID and status running (useful for dev servers and long-running builds). Default false (foreground: wait for exit). You will be notified when the background shell exits; use bash_output to read its output tail, bash_wait to block for the final result, or bash_kill to stop it. Stop temporary jobs you started once the task no longer needs them. Only a primary chat can leave requested services running. In subagents, collect results before returning. Do not poll or sleep while waiting."
                     }
                 },
                 "required": ["command"]

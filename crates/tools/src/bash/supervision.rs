@@ -110,6 +110,9 @@ impl Foreground<'_> {
                     let steered = reply.is_steer();
                     let limit = if steered { Some(self.timeout()) } else { self.timeout_ms };
                     let deadline = limit.map(|_| timeout.deadline());
+                    if let Some(deadline) = deadline {
+                        entry.set_deadline(deadline);
+                    }
                     tokio::spawn(supervise(process, reader, entry.clone(), deadline));
                     reply.acknowledge();
                     return Ok(handed_off(render_spawn(&entry, self.workdir, limit), steered));

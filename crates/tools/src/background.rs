@@ -280,11 +280,13 @@ pub(crate) async fn spawn_background(
     if matches!(child.try_wait(), Ok(Some(_))) {
         exited.cancel();
     }
+    if let Some(timeout_ms) = timeout_ms {
+        entry.set_deadline(tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
+    }
     tokio::spawn(supervise(
         child,
         Arc::clone(&entry),
         log,
-        timeout_ms,
         group,
         exited.clone(),
     ));
@@ -518,7 +520,6 @@ async fn supervise(
     mut child: Child,
     entry: Arc<ShellEntry>,
     log: Option<Arc<ShellLog>>,
-    timeout_ms: Option<u64>,
     group: ShellGroup,
     exited: CancellationToken,
 ) {
@@ -528,10 +529,10 @@ async fn supervise(
     let stderr_reader = tokio::spawn(read_pipe(stderr, Arc::clone(&entry), log.clone()));
 
     let kill_task = tokio::spawn(handle_kill_requests(Arc::clone(&entry), group.clone()));
-    let timeout_task = timeout_ms.map(|timeout_ms| {
+    let timeout_task = entry.deadline().map(|deadline| {
         let entry = Arc::clone(&entry);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+            tokio::time::sleep_until(deadline).await;
             entry.request_kill(KillReason::TimedOut);
         })
     });

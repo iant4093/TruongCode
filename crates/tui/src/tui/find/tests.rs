@@ -601,6 +601,44 @@ fn committed_anchor_never_highlights_a_new_owner_or_hidden_mini_tool_turn() {
 }
 
 #[test]
+fn find_tracks_git_graph_labels_or_literal_source_after_resize_in_both_layouts() {
+    let text = concat!(
+        "~~~mermaid\ngitGraph\ncommit id: root\nbranch topic\ncommit id: change\n",
+        "checkout main\ncommit id: before\nmerge topic id: integrate\n~~~"
+    );
+    let label = "main:integrate";
+    let command = "merge topic";
+    for mini in [false, true] {
+        for wrap in [
+            crate::tui::display::DiffWrap::Column,
+            crate::tui::display::DiffWrap::Off,
+        ] {
+            let mut state = state();
+            state.mini_replay = mini.then_some(20);
+            state.view.diff_wrap = wrap;
+            state.transcript.push(TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: text.into(),
+            });
+            for (source, width, shown, hidden) in [
+                (false, 110, label, command),
+                (false, 48, command, label),
+                (false, 110, label, command),
+                (true, 110, command, label),
+            ] {
+                state.view.markdown_source = source;
+                assert!(search(&state, false, hidden, width).is_empty());
+                assert_eq!(search(&state, false, shown, width)[0].count, 1);
+                state.open_navigation(false, shown);
+                let frame = draw(&mut state, width as u16, 30);
+                assert_eq!(marked(&frame, 3), shown, "{}", screen(&frame));
+                assert!(!screen(&frame).contains(hidden));
+            }
+        }
+    }
+}
+
+#[test]
 fn count_occurrences_without_a_hit_allocation_per_character_or_timeline_duplicates() {
     let mut state = state();
     state.transcript.push(TranscriptEntry::User {

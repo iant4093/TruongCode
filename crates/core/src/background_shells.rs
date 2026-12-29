@@ -127,7 +127,7 @@ pub const BACKGROUND_SHELLS_PROMPT: &str = "\
 
 `bash` accepts `background: true` to start a long-running command (a dev server, watcher, or slow build) without blocking the turn. It returns immediately with a shell id and PID. A background command has **no timeout by default**; pass `timeout_ms` to stop it automatically and use `bash_kill { \"shell_id\": \"sh_…\" }` to stop it yourself. Background output is kept in a bounded in-memory tail (the last 64 KiB) and the full output is also written to a local log file (capped at 8 MiB) whose path is returned as `Full log: <path>`; older tail bytes are discarded from the model-visible tail, while the log keeps the earlier output until the cap.
 
-Use `bash_output { \"shell_id\": \"sh_…\" }` to read the current output tail while it runs, and `bash_wait { \"shell_id\": \"sh_…\" }` to block until it exits (or its timeout elapses). Do not poll with `bash_output` or sleep in a loop: when a background shell exits you receive a `<background-result shell_id=\"…\" status=\"…\" exit_code=\"…\">` message in the conversation automatically. `bash_wait` / `bash_kill` return the final result inline and suppress that notice. In the desktop app, a shell that finishes while its session is idle automatically resumes that session so you can react to the notice; keep working on anything that does not depend on the result, and only start a long-running server when the user asked for one.";
+Use `bash_output { \"shell_id\": \"sh_…\" }` to read the current output tail while it runs, and `bash_wait { \"shell_id\": \"sh_…\" }` to block until it exits (or its timeout elapses). Do not poll with `bash_output` or sleep in a loop: when a background shell exits you receive a `<background-result shell_id=\"…\" status=\"…\" exit_code=\"…\">` message in the conversation automatically. `bash_wait` / `bash_kill` return the final result inline and suppress that notice. A subagent must collect its results before the worker returns. Worker cleanup stops any remaining commands. Start requested services in the primary chat. In the desktop app, a shell that finishes while its primary session is idle can resume that session so you can react to the notice; keep working on anything that does not depend on the result, and only start a long-running server when the user asked for one.";
 
 /// Lifecycle state of one background shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -328,6 +328,9 @@ pub struct ShellEntry {
     // Set only on launches from an actual tool context. Neither a session
     // ID nor a matching creation time proves a shell belongs to this turn.
     origin: Option<Uuid>,
+    // Only the launcher can supply the real supervisor's monotonic deadline.
+    // Services without a watchdog do not hold a worker report open.
+    deadline: OnceLock<tokio::time::Instant>,
     session_id: Uuid,
     workspace_root: PathBuf,
     // Launch location for local removal protection. The workspace remains
@@ -375,6 +378,7 @@ impl ShellEntry {
         Self {
             id: new_shell_id(),
             origin: None,
+            deadline: OnceLock::new(),
             session_id,
             workdir: directory_key(&workspace_root),
             workspace_root,
@@ -430,6 +434,17 @@ impl ShellEntry {
 
     pub(crate) fn origin(&self) -> Option<Uuid> {
         self.origin
+    }
+
+    /// Record the actual supervisor timeout once. A foreground handoff may
+    /// have already spent part of it. This does not start or reset a timer.
+    pub fn set_deadline(&self, deadline: tokio::time::Instant) {
+        let _ = self.deadline.set(deadline);
+    }
+
+    /// Existing watchdog deadline, if this is a time-limited job.
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline.get().copied()
     }
 
     /// OS process id of the shell leader, when known.

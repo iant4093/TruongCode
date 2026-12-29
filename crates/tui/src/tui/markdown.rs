@@ -978,7 +978,12 @@ pub(super) fn fence_closing(trimmed: &str, marker: &str) -> bool {
 
 /// Leave the source iterator untouched until a complete supported diagram
 /// is available. Streaming, annotated and oversized fences stay code.
-fn diagram_block(line: &str, lines: &mut std::str::Split<'_, char>) -> Option<diagram::Diagram> {
+fn diagram_block(
+    line: &str,
+    lines: &mut std::str::Split<'_, char>,
+    width: usize,
+    intact: bool,
+) -> Option<diagram::Diagram> {
     if line.len() > 256 || !line.starts_with(['~', '`']) {
         return None;
     }
@@ -992,6 +997,9 @@ fn diagram_block(line: &str, lines: &mut std::str::Split<'_, char>) -> Option<di
     while let Some(raw) = probe.next() {
         if fence_closing(raw.trim_start(), &marker) {
             let diagram = diagram::parse(&body)?;
+            if !diagram.fits(width, intact) {
+                return None;
+            }
             *lines = probe;
             return Some(diagram);
         }
@@ -1053,11 +1061,17 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
 
 // Both projections must agree on visible definitions. Never form a new
 // Markdown token by deleting a control from an untrusted label or URL.
-fn document(text: &str, source: bool, live: bool) -> (std::borrow::Cow<'_, str>, bool) {
+fn document(text: &str, source: bool, live: bool) -> (std::borrow::Cow<'_, str>, bool, bool) {
     use std::borrow::Cow;
     let control = |ch: char| ch.is_control() && ch != '\n';
     let has_control = text.chars().any(control);
     let preview = live && !has_control;
+    // Tabs and CRLF are ordinary structural whitespace. Dropping a
+    // different control could silently join two IDs or invent a command.
+    let intact = !has_control
+        || text
+            .split("\r\n")
+            .all(|s| !s.chars().any(|c| control(c) && c != '\t'));
     let clean = if has_control {
         Cow::Owned(sanitize(text))
     } else {
@@ -1065,10 +1079,10 @@ fn document(text: &str, source: bool, live: bool) -> (std::borrow::Cow<'_, str>,
     };
     if !source && clean.contains("]:") && text.split("\r\n").all(|s| !s.chars().any(control)) {
         if let Some(resolved) = references::resolve(&clean) {
-            return (Cow::Owned(resolved), preview);
+            return (Cow::Owned(resolved), preview, intact);
         }
     }
-    (clean, preview)
+    (clean, preview, intact)
 }
 
 /// Plain text visible in normal Markdown mode. Reuse the renderer's
@@ -1076,11 +1090,16 @@ fn document(text: &str, source: bool, live: bool) -> (std::borrow::Cow<'_, str>,
 /// metadata is never rendered except for the displayed language.
 pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str> {
     // Clipboard checks must still see every displayed language label.
-    visible_text(text, source, false, true)
+    visible_text(text, source, false, true, usize::MAX)
 }
 
-pub(super) fn search_projection(text: &str, source: bool, live: bool) -> std::borrow::Cow<'_, str> {
-    visible_text(text, source, live, false)
+pub(super) fn search_projection(
+    text: &str,
+    source: bool,
+    live: bool,
+    width: usize,
+) -> std::borrow::Cow<'_, str> {
+    visible_text(text, source, live, false, width)
 }
 
 fn visible_text(
@@ -1088,9 +1107,10 @@ fn visible_text(
     source: bool,
     live: bool,
     include_languages: bool,
+    width: usize,
 ) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    let (clean, preview) = document(text, source, live);
+    let (clean, preview, intact) = document(text, source, live);
     let inline = |text: &str| {
         text.contains(['*', '`', '$', '\\']) || text.contains("~~") || text.contains("](")
     };
@@ -1123,7 +1143,7 @@ fn visible_text(
             }
             continue;
         }
-        if let Some(diagram) = diagram_block(trimmed, &mut lines) {
+        if let Some(diagram) = diagram_block(trimmed, &mut lines, width, intact) {
             shown.push_str(&diagram.text());
             continue;
         }
@@ -1220,7 +1240,7 @@ pub(super) fn render_with_panel<'a>(
     live: bool,
     selected: Option<usize>,
 ) -> (Vec<Line<'static>>, Option<CodePanel<'a>>) {
-    let (clean, preview) = document(text, false, live);
+    let (clean, preview, intact) = document(text, false, live);
     let width = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_fence = false;
@@ -1268,7 +1288,7 @@ pub(super) fn render_with_panel<'a>(
             }
             continue;
         }
-        if let Some(diagram) = diagram_block(trimmed, &mut lines) {
+        if let Some(diagram) = diagram_block(trimmed, &mut lines, width, intact) {
             out.extend(diagram.render(width, theme));
             previous_blank = false;
             continue;

@@ -8,6 +8,7 @@ use opencode_core::agent::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
 use serde_json::json;
 
+use super::page::Layout;
 use crate::path_guard::{guard_workspace_path, DenyFilter};
 
 const MAX_BYTES: usize = 12 * 1024;
@@ -54,6 +55,7 @@ pub async fn attach(
     output: &mut ToolOutput,
     mut claim: impl FnMut(&str) -> bool + Send,
 ) -> Result<(), ToolError> {
+    let layout = Layout::take(output);
     let Some(path) = output.metadata["path"].as_str() else {
         return Ok(());
     };
@@ -153,14 +155,14 @@ pub async fn attach(
             "{HEADER}{}]\n{guidance}[End directory guidance]\n",
             tags.join(",")
         );
-        prepend(output, prefix);
+        prepend(output, prefix, layout);
     }
     Ok(())
 }
 
 // Preserve contiguous paging even when a file already used the full read
 // budget. For media, leave the original payload intact for ordinary spillover.
-fn prepend(output: &mut ToolOutput, mut prefix: String) {
+fn prepend(output: &mut ToolOutput, mut prefix: String, layout: Layout) {
     let directory = output.metadata["total_entries"].is_number();
     let (total_key, count_key, unit) = if directory {
         ("total_entries", "entries_returned", "entries")
@@ -175,24 +177,28 @@ fn prepend(output: &mut ToolOutput, mut prefix: String) {
         if prefix.len() + output.content.len() > MAX_TOOL_OUTPUT_BYTES
             || prefix.lines().count() + output.content.lines().count() > MAX_TOOL_OUTPUT_LINES
         {
+            let Some((notice, body)) = output.content.split_at_checked(layout.notice_bytes) else {
+                return;
+            };
+            prefix.push_str(notice);
             let rows = MAX_TOOL_OUTPUT_LINES.saturating_sub(prefix.lines().count() + 1);
-            let mut kept = 0;
-            for row in output
-                .content
-                .split_inclusive('\n')
-                .take(rows.min(count as usize))
-            {
+            let mut kept = 0usize;
+            for row in body.split_inclusive('\n').take(rows.min(count as usize)) {
                 if prefix.len() + row.len() + 96 > MAX_TOOL_OUTPUT_BYTES {
                     break;
                 }
                 prefix.push_str(row);
                 kept += 1;
             }
-            let next = start + kept;
+            let next = start + kept as u64;
             prefix.push_str(&format!(
                 "[{total} {unit} total. Continue with offset={next}]\n"
             ));
             output.metadata[count_key] = json!(kept);
+            if !directory {
+                output.metadata["lines_omitted"] =
+                    json!(layout.omitted.partition_point(|&row| row < kept));
+            }
             output.metadata["next_offset"] = json!(next);
             output.metadata["truncated"] = json!(true);
             output.truncated = true;

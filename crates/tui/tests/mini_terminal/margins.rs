@@ -62,6 +62,86 @@ fn verify(term: &mut Pty, width: u16, parsed: usize) {
 }
 
 #[test]
+fn git_graph_private_replay_resizes_to_whole_fences_and_keeps_markdown_source() {
+    let body = concat!(
+        "~~~mermaid\ngitGraph\ncommit id: root\nbranch topic\ncommit id: change\n",
+        "checkout main\ncommit id: before\nmerge topic id: integrate\n~~~\n",
+        "~~~mermaid\ngitGraph\ncommit id: second\nmerge missing id: rejected\n~~~\n",
+        "~~~mermaid\ngitGraph\ncommit id: unfinished",
+    );
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        cmd.args(["-s", &id.to_string()]);
+        let paths = ConfigPaths::from_roots(
+            dir.join("config"),
+            dir.join("data"),
+            canonicalize_workspace(&dir.join("project")).unwrap(),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let now = opencode_core::now_millis();
+        db.append_message(&Message::text(id, Role::User, "Review changes", now))
+            .unwrap();
+        db.append_message(&Message::text(id, Role::Assistant, body, now + 1))
+            .unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach_with_size(cmd, false, geometry(50, 120));
+        let merge = "◆ main:integrate ← main:before + topic:change [HEAD]";
+        let raw = "merge topic id: integrate";
+        for width in [120, 48, 120] {
+            let parsed = term.bytes.len();
+            if parsed != 0 {
+                term.resize(50, width);
+            }
+            let mut screen = WorkbenchScreen {
+                parser: vt100::Parser::new(50.try_into().unwrap(), width.try_into().unwrap(), 0),
+                parsed,
+            };
+            let (present, absent) = if width == 120 {
+                (merge, raw)
+            } else {
+                (raw, merge)
+            };
+            screen.check(
+                &mut term,
+                &[
+                    present,
+                    "merge missing id: rejected",
+                    "commit id: unfinished",
+                ],
+                &[absent],
+            );
+            if width == 120 && parsed != 0 {
+                term.send(b"/settings markdown\r");
+                screen.wait(&mut term, &["Markdown", "Rendered"]);
+                term.send(b"\r\x1b[C");
+                screen.wait(&mut term, &["Markdown", "Source"]);
+                term.send(b"\x1b");
+                screen.check(
+                    &mut term,
+                    &["~~~mermaid", raw, "branch topic", "commit id: root"],
+                    &[merge],
+                );
+            }
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "gitGraph",
+            "topic:change",
+            "main:integrate",
+            "merge missing",
+            "unfinished",
+        ] {
+            assert!(!public.contains(private));
+        }
+        assert_eq!(db.load_messages(id).unwrap(), before);
+    }
+}
+
+#[test]
 fn narrow_replay_keeps_the_right_margin_and_fence_spacing_on_each_resize() {
     for mode in ["mini", "tui"] {
         let root = tempfile::tempdir().unwrap();
