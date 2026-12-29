@@ -513,11 +513,24 @@ impl Selection {
             painted.push_str(&row.text);
         }
         let shown = Zeroizing::new(text.replace('`', ""));
+        // Paragraph separators have no cells. Only a complete projection
+        // can bind a repeated ID to its standalone occurrence instead of a
+        // command argument. Never infer that position from a clipped suffix.
+        let complete = shown.chars().filter(|c| *c != '\n').eq(painted.chars());
         let mut targets = Vec::new();
         for token in tokens {
-            let literal = shown.get(token.visible)?;
-            let Some(offset) = painted.find(literal) else {
-                continue;
+            let literal = shown.get(token.visible.clone())?;
+            let offset = if complete {
+                let prefix = shown.get(..token.visible.start)?;
+                prefix.len() - prefix.bytes().filter(|b| *b == b'\n').count()
+            } else {
+                if shown.match_indices(literal).nth(1).is_some() {
+                    continue;
+                }
+                let Some(offset) = painted.find(literal) else {
+                    continue;
+                };
+                offset
             };
             let Some(&(start, n)) = offsets.iter().rev().find(|(at, _)| *at <= offset) else {
                 continue;
@@ -545,11 +558,7 @@ impl Selection {
             targets,
             // Empty paragraph separators have no cells. Any other difference
             // (e.g. clipped prose at either edge) keeps only the target list.
-            visible_reply: shown
-                .chars()
-                .filter(|c| *c != '\n')
-                .eq(painted.chars())
-                .then(|| blake3::hash(text.as_bytes())),
+            visible_reply: complete.then(|| blake3::hash(text.as_bytes())),
         })
     }
 

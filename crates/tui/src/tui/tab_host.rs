@@ -338,6 +338,35 @@ impl Host {
                 .is_some_and(|row| guard.automatic(&row.title))
     }
 
+    // A protected phrase can straddle the boundary between ordinary
+    // prose and a reviewed title. Check the entire projected sentence
+    // once, without keeping the text or loading other tabs' transcripts.
+    pub(super) fn guarded_reply_projection(
+        &self,
+        index: usize,
+        hash: blake3::Hash,
+        choices: &[Destination],
+    ) -> Option<blake3::Hash> {
+        let ("assistant", raw) = crate::tui::export::VisibleText::new(&self.state).part(index)?
+        else {
+            return None;
+        };
+        let targets = crate::tui::tabs::reply_targets(raw, self.state.view.markdown_source)?;
+        let mut projected = zeroize::Zeroizing::new(raw.replace('`', ""));
+        for target in targets.into_iter().rev() {
+            if choices.iter().any(|choice| choice.target.id == target.id) {
+                let title = &self.state.tabs.find(target.id)?.title;
+                projected.get(target.visible.clone())?;
+                projected.replace_range(target.visible, &format!("@{title}"));
+            }
+        }
+        let guard = super::Guard::new(&self.runtime, &self.secret_store).ok()?;
+        let safe = projected.split("\n\n").all(|paragraph| {
+            guard.automatic(&zeroize::Zeroizing::new(format!("Reply · {paragraph}")))
+        });
+        safe.then_some(hash)
+    }
+
     fn tab_title_allowed(&self) -> Option<()> {
         let (_, tab) = self.state.hovered_tab()?;
         self.check_tab_origin(self.session_id).ok()?;
@@ -353,6 +382,29 @@ impl Host {
     // the next paint if a concurrent write invalidated that exact review.
     // The revision check is nonblocking and never loads another title.
     pub(super) fn expire_compact_preview(&mut self) {
+        // The keyboard review can show several otherwise hidden titles.
+        // A write can invalidate a nonselected destination too. Decline the
+        // old review instead of looking up replacement text from a redraw.
+        if let Some(context) = self
+            .state
+            .tab_link
+            .as_ref()
+            .and_then(|link| link.visible_reply)
+        {
+            if self.active_agent != self.state.active_agent
+                || self.state.session_id != Some(self.session_id)
+                || !self.workspace_identity_matches()
+                || self.runtime.repository.saved_search_revision().ok() != Some(context.revision)
+            {
+                self.state.close_overlay();
+                self.state.suppress_repeat = true;
+                self.state.clipboard_barrier = true;
+                self.state.push_notice(
+                    NoticeKind::Warning,
+                    "Mention changed or unavailable. Your draft was kept.",
+                );
+            }
+        }
         if let Some(revision) = self.state.tab_pointer.compact_revision() {
             if self.state.hovered_tab().is_none()
                 || self.active_agent != self.state.active_agent

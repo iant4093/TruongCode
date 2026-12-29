@@ -105,6 +105,99 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     expect(container.querySelector('.permission-file-body')?.textContent).toBe('Empty file');
   });
 
+  it('expands only the visible edit and preserves the same target, proposal, line and focus', () => {
+    const request = { ...REQUEST, description: 'Proposed file change · Truncated\n- before\n+ after' };
+    const { onDecide, onAcceptAllInChat } = render({ request, accessMode: 'ask' });
+    const dialog = container.querySelector<HTMLElement>('[role="alertdialog"]')!;
+    const body = dialog.querySelector<HTMLElement>('pre')!;
+    const size = dialog.querySelector<HTMLButtonElement>('.permission-review-size')!;
+    const line = body.lastElementChild!;
+    const rect = (top: number) => new DOMRect(10, top, 150, 18);
+    body.getBoundingClientRect = () => rect(120);
+    body.firstElementChild!.getBoundingClientRect = () => rect(94);
+    line.getBoundingClientRect = () => rect(dialog.classList.contains('permission-reading') ? 151 : 112);
+    body.scrollTop = 60;
+    const press = (key: string, modifiers?: KeyboardEventInit, target: Element = body) => {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...modifiers });
+      act(() => { target.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(size.getAttribute('aria-keyshortcuts')).toBe('Control+F');
+    for (const modifier of [{ altKey: true }, { shiftKey: true }, { repeat: true }, { metaKey: true }, { isComposing: true }]) {
+      press('f', { ctrlKey: true, ...modifier });
+      expect(size.getAttribute('aria-expanded')).toBe('false');
+    }
+    expect(press('f', { ctrlKey: true }, document.body)).toBe(false);
+    expect(press('f', { ctrlKey: true })).toBe(true);
+    expect(size.getAttribute('aria-expanded')).toBe('true');
+    expect(dialog.classList.contains('permission-reading')).toBe(true);
+    expect(size.getAttribute('aria-controls')).toBe(body.id);
+    expect(size.getAttribute('aria-keyshortcuts')).toContain('Escape');
+    expect(size.querySelector('kbd')?.textContent).toBe('Esc');
+    expect(dialog.querySelector('#permission-preview')?.textContent).toContain('Truncated');
+    expect(dialog.querySelector('.permission-target')?.textContent).toBe(request.target);
+    expect(dialog.querySelector('pre')).toBe(body);
+    expect(document.activeElement).toBe(body);
+    expect(body.scrollTop).toBe(99);
+    expect(decisionButtons()).toEqual([]);
+    expect(dialog.querySelector('.permission-foot')).toBeNull();
+    for (const k of ['y', 'Y', 'a', 'n', 'c', 'Enter', ' ']) press(k);
+    press('Tab');
+    expect(document.activeElement).toBe(size);
+    press('Tab', undefined, size);
+    expect(document.activeElement).toBe(body);
+    press('Escape', { repeat: true });
+    expect(size.getAttribute('aria-expanded')).toBe('true');
+    expect(press('Escape')).toBe(true);
+    expect(size.getAttribute('aria-expanded')).toBe('false');
+    expect(body.scrollTop).toBe(60);
+    expect(document.activeElement).toBe(body);
+    expect(decisionButtons().map(b => b.dataset.decision)).toEqual(['allow', 'allow_always', 'accept-all', 'deny']);
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    press('n');
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
+  });
+
+  it('keeps the larger review with one proposal and does not pass a rapid answer through the toggle', () => {
+    const request = { ...REQUEST, description: 'Proposed file change · File\n+ example' };
+    const { onDecide } = render({ request });
+    const toggle = container.querySelector<HTMLButtonElement>('.permission-review-size')!;
+    const body = container.querySelector('pre')!;
+    act(() => {
+      toggle.click();
+      body.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', bubbles: true }));
+      toggle.click();
+    });
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    act(() => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    act(() => toggle.click());
+    render({ request: { ...request, id: 'test-change', target: 'next.txt' } });
+    expect(container.querySelector('.permission-reading')).toBeNull();
+    expect(container.querySelector('.permission-target')?.textContent).toBe('next.txt');
+    expect(onDecide).not.toHaveBeenCalled();
+    render();
+    expect(container.querySelector('.permission-review-size')).toBeNull();
+  });
+
+  it('keeps the stop control available during enlarged review and blocks duplicate answers', async () => {
+    const request = { ...REQUEST, description: 'Proposed file change · File\n+ text' };
+    const onStop = vi.fn(async () => false);
+    const onDecide = vi.fn(async () => ({ ok: true }));
+    act(() => root.render(createElement(PermissionModal, { request, onStop, onDecide })));
+    const size = container.querySelector<HTMLButtonElement>('.permission-review-size')!;
+    act(() => size.click());
+    const stop = container.querySelector<HTMLButtonElement>('.permission-stop')!;
+    expect(stop).toBeTruthy();
+    await act(async () => { stop.click(); stop.click(); });
+    expect(onStop).toHaveBeenCalledTimes(1);
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(stop);
+    expect(size.getAttribute('aria-expanded')).toBe('true');
+  });
+
   function decisionButtons(): HTMLButtonElement[] {
     return Array.from(container.querySelectorAll<HTMLButtonElement>('button[data-decision]'));
   }

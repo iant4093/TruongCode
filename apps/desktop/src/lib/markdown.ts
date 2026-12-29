@@ -200,7 +200,7 @@ function sessionMentionExtension(
       const aria = `Open session: ${label}`;
       // Every dynamic value is escaped; DOMPurify runs afterwards too.
       return (
-        `<button type="button" class="session-link md-session-link" aria-keyshortcuts="Shift+F10"` +
+        `<button type="button" class="session-link md-session-link${label === id ? ' session-link-id' : ''}" aria-keyshortcuts="Shift+F10"` +
         ` data-session-id="${escapeHtml(id)}"` +
         ` data-session-raw="${escapeHtml(raw)}"` +
         ` title="${escapeHtml(title)}"` +

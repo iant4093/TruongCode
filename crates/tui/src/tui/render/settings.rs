@@ -59,7 +59,7 @@ fn content(area: Rect, menu: &Menu, view: TranscriptDisplay, theme: &Theme) -> V
         lines.push(Line::raw(format!("Default · {default}")));
         lines.push(Line::default());
         lines.extend(render_text_block(
-            setting.hint(view),
+            menu.labels.hint(setting, view),
             width,
             theme.muted_style(),
             &[],
@@ -149,7 +149,12 @@ fn content(area: Rect, menu: &Menu, view: TranscriptDisplay, theme: &Theme) -> V
         ));
         return lines;
     };
-    let details = render_text_block(choice.hint(view), width, theme.muted_style(), &[]);
+    let details = render_text_block(
+        menu.labels.hint(choice, view),
+        width,
+        theme.muted_style(),
+        &[],
+    );
     let rows = usize::from(area.height)
         .saturating_sub(details.len() + 7)
         .clamp(1, 12);

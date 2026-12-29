@@ -999,6 +999,11 @@ impl AppState {
         (preview.chars, preview.cursor)
     }
 
+    pub(in crate::tui) fn editor_in_prompt(&self) -> Option<&crate::tui::editor_context::Context> {
+        self.current_editor()
+            .filter(|_| !self.composer.command_prefix())
+    }
+
     pub(in crate::tui) fn context_hint(&self) -> Option<String> {
         if self.user_shell != UserShell::Off || self.composer.command_prefix() {
             return None;
@@ -1007,7 +1012,7 @@ impl AppState {
         let mut hints = Vec::new();
         if self.view.file_context {
             if let Some(selection) = self.current_editor() {
-                hints.push(selection.hint());
+                hints.push(selection.hint(self));
             }
             let selected = composer
                 .files()

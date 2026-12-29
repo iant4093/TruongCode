@@ -1,9 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { buildTurnsFromMessages } from '../lib/ledger';
-import { capQuoteText, type MessageQuote } from '../lib/messageQuotes';
+import { capQuoteText, changeQuoteComment, MAX_FILE_CONTEXT_CHARS, type MessageQuote } from '../lib/messageQuotes';
+import {
+  checkSourceQuotes, hasSourceQuote, isDetachedExcerpt, keepSourceQuote, needsSourceReview, sourceQuoteReview,
+  sourceQuoteTarget, type SourceQuoteChecks,
+} from '../lib/sourceCommentQuotes';
+import { reviewQuoteTarget } from '../lib/reviewCommentReveal';
 import {
   canHoldQuotes, holdQuotes, inheritQuoteOrigin, isHeldQuote, parkQuotes, rememberQuoteOrigin,
-  sameQuoteSources, verifyHeldQuotes, verifyParkedQuotes,
+  rememberAddedExcerpt, sameQuoteSources, verifyHeldQuotes, verifyParkedQuotes,
 } from '../lib/parkedQuotes';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, reasoningPart, SESSION_ID_2, session,
@@ -153,4 +158,122 @@ it('requires the original body, saved owner and unique live quoted turn, allowin
   vi.stubGlobal('crypto', {});
   expect(await holdQuotes([card], base)).toBeUndefined();
   expect(await verifyHeldQuotes(saved, base)).toBe(false);
+});
+
+const root = () => {
+  const current = board();
+  return { ...current, activeSessionId: current.activeSession.id };
+};
+const fileCard = (): MessageQuote => ({
+  id: 'quote-3', role: 'file', turnId: '', messageId: null, detail: 'src/例.ts:12-13', text: '  const n = 3;\n    next(n);',
+});
+
+function annotate(card: MessageQuote) {
+  for (const action of [{ type: 'open' }, { type: 'edit', text: '  Look 🌲  ' }, { type: 'save' }] as const) {
+    const next = changeQuoteComment([card], card, action)[0];
+    inheritQuoteOrigin(card, next);
+    card = next;
+  }
+  return card;
+}
+
+it.each(['file', 'file-comment', 'review', 'review-comment'] as const)(
+  'restores only the exact added %s text as a detached excerpt with no privileges', async role => {
+    const source = root();
+    const card = { ...fileCard(), role, token: 'unused', grant: { action: 'read' }, link: '/another' };
+    expect(parkQuotes([card], source)).toBeUndefined();
+    rememberAddedExcerpt(card, source);
+    expect(parkQuotes([{ ...card }], source)).toBeUndefined();
+    const live = annotate(card);
+    expect(isDetachedExcerpt(live)).toBe(false);
+    const saved = parkQuotes([live], source)!;
+    const copy = saved.cards[0];
+    expect(copy).toEqual({ ...fileCard(), role, comment: 'Look 🌲' });
+    expect(Object.isFrozen(copy)).toBe(true);
+    expect(isDetachedExcerpt(copy)).toBe(true);
+    expect(isHeldQuote(copy)).toBe(true);
+    expect(await verifyHeldQuotes([copy], root())).toBe(true);
+    expect(await verifyHeldQuotes([{ ...copy }], root())).toBe(false);
+    expect(await verifyParkedQuotes(JSON.parse(JSON.stringify(saved)), root())).toBe(false);
+    expect(hasSourceQuote([copy], 'src/例.ts')).toBe(false);
+    expect(sourceQuoteTarget(undefined, copy)).toBeUndefined();
+    expect(reviewQuoteTarget(copy)).toBeUndefined();
+    for (const replacement of [
+      { workspacePath: 'C:/changed' }, { activeSessionId: SESSION_ID_2 },
+      { activeSession: session({ created_at: NOW + 5 }) }, { activeSession: session({ parent_id: SESSION_ID_2 }) },
+    ]) {
+      expect(await verifyHeldQuotes([copy], { ...root(), ...replacement })).toBe(false);
+      expect(parkQuotes([live], { ...root(), ...replacement })).toBeUndefined();
+    }
+    expect(await holdQuotes([live], source)).toEqual([copy]);
+  });
+
+it('observes existing source-specific limits, exact bodies, distinct labels and the complete set of quote proofs', async () => {
+  const source = root();
+  const file = { ...fileCard(), text: 'π'.repeat(MAX_FILE_CONTEXT_CHARS) };
+  rememberAddedExcerpt(file, source);
+  const next = { ...file, detail: 'src/second.ts:12-13', id: 'quote-4' };
+  rememberAddedExcerpt(next, source);
+  const message = { ...request };
+  rememberQuoteOrigin(message, source);
+  const mixed = (await holdQuotes([file, next, message], source))!;
+  expect(mixed).toEqual([file, next, message]);
+  expect(await verifyHeldQuotes(mixed, source)).toBe(true);
+  const missing = { ...source, turns: [] };
+  expect(await verifyHeldQuotes(mixed, missing)).toBe(false);
+  expect(await verifyHeldQuotes(mixed.slice(0, 2), missing)).toBe(true);
+  expect(sameQuoteSources(mixed, source, missing)).toBe(false);
+  expect(sameQuoteSources(mixed.slice(0, 2), source, missing)).toBe(true);
+  for (const invalid of [
+    { text: file.text + '!' }, { role: 'terminal' }, { role: 'browser' }, { role: 'review', text: 'x'.repeat(1201) },
+    { comment: 'not from this editor' }, { commentDraft: 'typing' }, { text: '/secret value' },
+    { detail: '../invalid\nsource' }, { detail: 'source\u202espoof' }, { detail: undefined }, { turnId: 'not empty' },
+  ] as Partial<MessageQuote>[]) {
+    const unsafe = { ...fileCard(), ...invalid };
+    rememberAddedExcerpt(unsafe, source);
+    expect(parkQuotes([unsafe], source)).toBeUndefined();
+  }
+  for (const tamper of [
+    { id: 'quote-2' }, { role: 'review' }, { messageId: MESSAGE_ID }, { text: 'modified' },
+    { detail: 'different.ts' }, { comment: 'forged' },
+  ] as Partial<MessageQuote>[]) {
+    const original = fileCard();
+    rememberAddedExcerpt(original, source);
+    const changed = { ...original, ...tamper };
+    inheritQuoteOrigin(original, changed);
+    expect(canHoldQuotes([changed])).toBe(false);
+    Object.assign(original, tamper);
+    expect(parkQuotes([original], source)).toBeUndefined();
+  }
+});
+
+it('requires a new Keep decision after a source signal, retry, comment edit, replacement or second recovery', async () => {
+  const source = root();
+  const card = fileCard();
+  rememberAddedExcerpt(card, source);
+  const quotes = (await holdQuotes([card], source))!;
+  const sourceChecks: SourceQuoteChecks = new Map();
+  const saved = vi.fn(() => ({ notes: [], blocked: false }));
+  const savedReview = vi.fn(() => []);
+  const initial = checkSourceQuotes({ board: source, sourceChecks, quotes, sourceComments: [] }, { saved, savedReview });
+  expect(saved).not.toHaveBeenCalled();
+  expect(savedReview).not.toHaveBeenCalled();
+  expect(needsSourceReview(initial)).toBe(true);
+  expect(sourceQuoteReview(initial.sourceChecks, quotes[0])?.message).toContain('Saved excerpt');
+  expect(keepSourceQuote(initial, { ...quotes[0] })).toBe(initial);
+  const confirmed = keepSourceQuote(initial, quotes[0]);
+  expect(needsSourceReview(confirmed)).toBe(false);
+  expect(checkSourceQuotes(confirmed)).toBe(confirmed);
+  for (const changed of [
+    { sourceChanged: true }, { externalReviewChange: true }, { retry: true }, { fileChanged: () => true },
+  ]) expect(needsSourceReview(checkSourceQuotes(confirmed, changed))).toBe(true);
+  const wrong = checkSourceQuotes({ ...confirmed, board: { ...source, activeSessionId: SESSION_ID_2 } });
+  expect(sourceQuoteReview(wrong.sourceChecks, quotes[0])?.canKeep).toBe(false);
+  const edited = annotate(quotes[0]);
+  expect(isDetachedExcerpt(edited)).toBe(true);
+  expect(await verifyHeldQuotes([edited], source)).toBe(true);
+  expect(needsSourceReview(checkSourceQuotes({ ...confirmed, quotes: [edited] }))).toBe(true);
+  const again = parkQuotes(quotes, source)!;
+  expect(needsSourceReview(checkSourceQuotes({ ...confirmed, quotes: again.cards }))).toBe(true);
+  expect(checkSourceQuotes({ ...confirmed, quotes: [] }).sourceChecks.size).toBe(0);
 });

@@ -225,6 +225,7 @@ impl Row {
             Action::Native(Builtin::Stats) => Edit::Stats,
             Action::Native(Builtin::Media) => Edit::Media,
             Action::Native(Builtin::Editor) => Edit::PromptEditor,
+            Action::Editor(super::editor_context::Action::Clear, _) => Edit::ClearEditorContext,
             Action::PromptMedia { .. } => Edit::PromptMedia,
             Action::Native(Builtin::Export) => Edit::Export,
             Action::Native(Builtin::Move) => Edit::Move,
@@ -354,10 +355,10 @@ impl Row {
         };
         if let Action::Setting(index) = self.action {
             let query = query.strip_prefix("settings ").unwrap_or(query);
-            if let Some(score) = Setting::ALL
-                .get(index)
-                .and_then(|entry| entry.navigation_score(query, &self.title))
-            {
+            if let Some(score) = Setting::ALL.get(index).and_then(|entry| {
+                let details = (*entry == Setting::FileContext).then(|| state.file_context_hint());
+                entry.navigation_score(query, &self.title, details.as_deref())
+            }) {
                 return Some(score);
             }
         }
@@ -406,6 +407,9 @@ impl Row {
             Action::Native(Reload) => &["config.reload"],
             Action::Native(Help) => &["help.show"],
             Action::ClearPrompt => &["prompt.clear", "input_clear", "clear input"],
+            Action::Editor(super::editor_context::Action::Clear, _) => {
+                &["prompt_editor_context_clear", "remove editor context"]
+            }
             Action::CycleVariant => &["variant cycle", "cycle variant", "variant.cycle"],
             _ => &[],
         };

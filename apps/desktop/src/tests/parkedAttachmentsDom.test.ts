@@ -885,6 +885,14 @@ it('holds completed quotes, comments and ordered files together until a separate
   expect(editor().value).toBe('Inspect @brief.pdf ');
   expect(read).toEqual(['brief.pdf', photo]);
   await editQuoteComment('Check pears instead');
+  await act(async () => {
+    editor().focus();
+    editor().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', altKey: true, bubbles: true, cancelable: true }));
+  });
+  await settle();
+  expect(direct).toEqual([]);
+  expect(quoted()).toHaveLength(2);
+  expect(tray()).toHaveLength(2);
   const persisted = JSON.stringify(localStorage);
   for (const value of [prompt, response, comment, 'Check pears instead', pdf, png, photo]) expect(persisted).not.toContain(value);
   expect(direct).toEqual([]);
@@ -1051,4 +1059,122 @@ it('reveals a new mixed hold once inside the compact tray without taking editor 
   expect(list.scrollTop).toBe(17);
   expect(requests).toEqual([]);
   expect(direct).toEqual([]);
+});
+
+const keepExcerpt = () => [...host.querySelectorAll<HTMLButtonElement>('.composer-quote-review button')]
+  .find(row => row.textContent === 'Keep quoted text');
+const snippet = '   api.showPreview(selected);';
+const annotation = 'Also check the compact view';
+async function busyExcerpt(withFile: boolean) {
+  displayed = { ...displayed, steer_turn_id: fileParent,
+    models: [model({ input_media: { images: ['image/png'], pdf: 'native' } })], messages: [
+      userMessage(MESSAGE_ID, prompt), assistantMessage(MESSAGE_ID_2, [textPart('Open [Source](src/preview.ts)')]),
+      userMessage('cccc3333-3333-4333-8333-333333333333', 'Currently running'),
+    ] };
+  const previous = bridge.invoke;
+  const reads: string[] = [];
+  const direct: { prompt: string; attachments?: unknown[] }[] = [];
+  const content = 'function preview() {\n' + snippet + '\n}';
+  bridge.invoke = async (name, args) => {
+    if (name === 'read_workspace_file') {
+      const path = (args as { path: string }).path;
+      reads.push(path);
+      return { path, name: 'preview.ts', dir: 'src', extension: 'ts', language: null,
+        size: content.length, mtime_ms: 11, binary: false, truncated: false, content };
+    }
+    if (name === 'workspace_file_stat') return { size: content.length, mtime_ms: 11 };
+    if (name === 'send_prompt') {
+      direct.push(args as typeof direct[number]);
+      return { session_id: first.id, turn_id: fileChild };
+    }
+    return previous(name, args);
+  };
+  await remount(true);
+  await type('What changed?');
+  if (withFile) await attach('brief.pdf', pdf, 'application/pdf');
+  await click(host.querySelector('.md-body .md-reply-link')!);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await click(host.querySelector('.file-viewer-line[data-line="2"] button')!);
+  await click(host.querySelector('.file-context-bar > button')!);
+  expect(quoted()[0].textContent).toBe(snippet);
+  await editQuoteComment(annotation);
+  expect(host.querySelector('.composer-hint')?.textContent === 'Send files when idle').toBe(withFile);
+  expect(fileAction('Queue after turn')).toBeUndefined();
+  expect(hold().textContent).toBe('Hold for review');
+  return { reads, direct };
+}
+
+it.each(['park', 'hold', 'park with PDF', 'hold with PDF'])(
+  'restores a detached file excerpt via %s, requiring Keep and a separate Send', async mode => {
+    const manual = mode.startsWith('hold');
+    const withFile = mode.includes('PDF');
+    const { reads, direct } = await busyExcerpt(withFile);
+    if (manual) {
+      await click(hold());
+      expect(returnHeld().disabled).toBe(true);
+      expect(editor().value).toBe('');
+      expect(quoted()).toHaveLength(0);
+    }
+    await pick(other.id);
+    expect(host.textContent).not.toContain(annotation);
+    await pick(first.id);
+    await completeFiles();
+    const action = manual ? returnHeld() : withFile ? mixed() : quotesOnly();
+    expect(action).toBeTruthy();
+    expect(host.textContent).not.toContain(annotation);
+    expect(host.textContent).not.toContain(snippet);
+    await click(action);
+    expect(editor().value).toBe('What changed?');
+    expect(quoted()[0].textContent).toBe(snippet);
+    expect(tray()).toHaveLength(withFile ? 1 : 0);
+    expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(annotation);
+    expect(host.querySelector('.composer-quote-reveal')).toBeNull();
+    expect(keepExcerpt()).toBeTruthy();
+    await click(host.querySelector('.composer-send')!);
+    expect(direct).toEqual([]);
+    await click(keepExcerpt()!);
+    expect(keepExcerpt()).toBeUndefined();
+    expect(direct).toEqual([]);
+    await act(async () => {
+      editor().focus();
+      for (const shiftKey of [false, true]) {
+        editor().dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter', altKey: true, shiftKey, bubbles: true, cancelable: true,
+        }));
+      }
+    });
+    expect(host.querySelector('[data-queue-item]')).toBeNull();
+    expect(direct).toEqual([]);
+    await click(host.querySelector('.composer-send')!);
+    expect(direct).toHaveLength(1);
+    for (const text of [snippet, annotation, 'File · src/preview.ts:2', 'What changed?']) {
+      expect(direct[0].prompt.split(text)).toHaveLength(2);
+    }
+    expect(direct[0].attachments).toEqual(withFile ? [{ name: 'brief.pdf', media_type: 'application/pdf', data: pdf }] : undefined);
+    expect(reads).toEqual(['src/preview.ts']);
+    const stored = JSON.stringify(localStorage);
+    for (const value of [snippet, annotation, pdf]) expect(stored).not.toContain(value);
+  });
+
+it('expires Keep after editing a restored comment, rejects old gestures and carries no previous decision on return', async () => {
+  const { reads, direct } = await busyExcerpt(false);
+  await click(hold());
+  await completeFiles();
+  await click(returnHeld());
+  const stale = keepExcerpt()!;
+  await click(stale);
+  await editQuoteComment('Check instead');
+  await click(stale);
+  expect(keepExcerpt()).toBeTruthy();
+  await click(host.querySelector('.composer-send')!);
+  expect(direct).toEqual([]);
+  await click(keepExcerpt()!);
+  await pick(other.id);
+  await pick(first.id);
+  await click(quotesOnly());
+  expect(keepExcerpt()).toBeTruthy();
+  await click(host.querySelector('.composer-send')!);
+  expect(direct).toEqual([]);
+  expect(reads).toEqual(['src/preview.ts']);
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe('Check instead');
 });

@@ -318,9 +318,23 @@ export function buildSessionLinkIndex(
 }
 
 export type SessionLinkLookup = Pick<ReadonlyMap<string, SessionLinkTarget>, 'get'> & {
+  /** Only the complete directory can distinguish an unknown ID from a blocked one. */
+  unresolved?: (id: string) => boolean;
   /** A plain label map cannot vouch for a sibling's ownership. */
   sibling?: (id: string, source: string, workspace: string) => number | undefined;
 };
+
+// A missing local title is no reason to collapse unrelated IDs to the
+// same short prefix. Keep the ID the user will review before lookup.
+// Suppressed and ambiguous rows keep their neutral fallback.
+export function sessionLinkPresentation(id: string, links?: SessionLinkLookup) {
+  const target = links?.get(id);
+  if (!target && links?.unresolved?.(id) && normalizeSessionId(id) === id) {
+    return { label: id, title: 'Open session: ' + id };
+  }
+  return { label: sessionLinkLabel(id, target?.title), title: sessionLinkTitle(id, target) };
+}
+
 export interface SiblingSource {
   owner: (id: string) => number | undefined;
   current: (anchor: HTMLElement) => boolean;
@@ -432,6 +446,9 @@ export function sessionMentionDirectory(
     get(id: string): SessionLinkTarget | undefined {
       const row = inventory().get(id);
       return row ? { id, title: row.title, workspacePath: row.workspace_path ?? local } : undefined;
+    },
+    unresolved(id: string) {
+      return !inventory().has(id);
     },
     owner(id: string) {
       const row = inventory().get(id);

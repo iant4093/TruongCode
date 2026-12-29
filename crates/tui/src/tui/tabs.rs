@@ -203,8 +203,9 @@ pub(super) struct ReplyTarget {
 }
 
 /// Admit the entire reply or none of it. The only syntax that can be
-/// stripped is one pair of backticks around a complete ID. The byte
-/// offsets address the corresponding projection with those pairs removed.
+/// stripped is one pair of backticks around a complete ID or its exact
+/// session command. A command alone is never a reference. The byte offsets
+/// address the projection with those pairs removed.
 pub(super) fn reply_targets(text: &str, source: bool) -> Option<Vec<ReplyTarget>> {
     if text.len() > 4096 || !text.contains(['@', '`']) || (source && text.contains('`')) {
         return None;
@@ -215,9 +216,27 @@ pub(super) fn reply_targets(text: &str, source: bool) -> Option<Vec<ReplyTarget>
         if !prose_paragraph(paragraph) {
             return None;
         }
-        for word in paragraph.split(' ') {
+        let mut words = paragraph.split(' ');
+        let mut command = None;
+        let mut paired = false;
+        while let Some(word) = words.next() {
+            // A copied invocation may precede a standalone inline ID in
+            // the same paragraph. Keep its words and UUID entirely inert.
+            if matches!(word, "`opencode" | "`opencode-rs" | "`truongcode") {
+                if command.is_some() || words.next()? != "--session" {
+                    return None;
+                }
+                let argument = words.next()?.strip_suffix('`')?;
+                if argument.len() != 36 {
+                    return None;
+                }
+                command = Some(Uuid::parse_str(argument).ok()?);
+                offset += word.len() - 1 + " --session ".len() + argument.len() + 1;
+                continue;
+            }
             if word.contains(['@', '`']) {
                 let reference = reply_reference(word)?;
+                paired |= reference.inline.is_some() && command == Some(reference.target);
                 if targets.len() >= 8
                     || targets
                         .iter()
@@ -242,6 +261,9 @@ pub(super) fn reply_targets(text: &str, source: bool) -> Option<Vec<ReplyTarget>
             }
             offset += 1;
         }
+        if command.is_some() && !paired {
+            return None;
+        }
         // The last word accounted for one separator. Paragraphs have two.
         offset += 1;
     }
@@ -254,6 +276,7 @@ pub(super) struct Destination {
     pub origin: Identity,
     pub target: Identity,
     updated: i64,
+    title: blake3::Hash,
 }
 
 impl Destination {
@@ -275,6 +298,7 @@ impl Destination {
             origin,
             target: tab.identity(),
             updated: tab.updated,
+            title: blake3::hash(tab.title.as_bytes()),
         })
     }
 
@@ -286,6 +310,14 @@ impl Destination {
     }
 }
 
+/// The storage generation in which the visible titles were checked.
+/// Only a fully painted, approved projection receives a source digest.
+#[derive(Clone, Copy)]
+pub(super) struct ReplyContext {
+    pub hash: Option<blake3::Hash>,
+    pub revision: (i64, u64),
+}
+
 /// A click owns an explicit chat review. A hover can only retain the
 /// read-only database revision. The types prevent promoting a hover
 /// directly to a click. Neither holds a draft, prompt or title.
@@ -295,7 +327,7 @@ pub(super) struct Link<Revision = Uuid> {
     pub choices: Box<[Destination]>,
     // Only a keyboard review made with the entire reply visible can
     // quote its context. Never snapshot the text or the target's title.
-    pub visible_reply: Option<blake3::Hash>,
+    pub visible_reply: Option<ReplyContext>,
     pub index: usize,
     pub message: Uuid,
     pub created: i64,

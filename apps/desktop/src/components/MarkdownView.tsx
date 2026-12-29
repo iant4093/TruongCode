@@ -43,6 +43,7 @@ import {
 import {
   MAX_SESSION_MENTIONS_PER_TEXT,
   sessionLinkLabel,
+  sessionLinkPresentation,
   sessionLinkTitle,
   SESSION_MENTION_PREFIX,
   type SessionLinkLookup,
@@ -107,9 +108,9 @@ class ReplyLinkFocus extends Component<ReplyLinks, object, LinkFocus | null> {
     const top = saved.viewport.scrollTop;
     if (top !== saved.top) saved.viewport.scrollTop = saved.top;
     const token = chips[saved.index];
-    const target = links.get(token.id);
     if (source.current(button)) {
-      refocusSessionChip(button, token, sessionLinkLabel(token.id, target?.title), sessionLinkTitle(token.id, target));
+      const { label, title } = sessionLinkPresentation(token.id, links);
+      refocusSessionChip(button, token, label, title);
     }
     if (top !== saved.top && !button.matches(':focus')) saved.viewport.scrollTop = top;
   }
@@ -210,8 +211,8 @@ const MarkdownViewImpl: FC<{
       ...(mentions
         ? {
             sessionMention: {
-              label: (id: string) => sessionLinkLabel(id, links?.get(id)?.title),
-              title: (id: string) => sessionLinkTitle(id, links?.get(id)),
+              label: (id: string) => sessionLinkPresentation(id, links).label,
+              title: (id: string) => sessionLinkPresentation(id, links).title,
             },
           }
         : {}),

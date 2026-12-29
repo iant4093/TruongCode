@@ -1,24 +1,27 @@
 import { savedQuoteTime, type TurnView } from './ledger';
 import {
   capQuoteText, MAX_QUOTES, MAX_QUOTE_CHARS, normalizeQuoteText, turnAssistantQuoteMessageId,
+  MAX_FILE_CONTEXT_CHARS, MAX_QUOTE_DETAIL_CHARS, normalizeQuoteDetail, normalizeQuoteTextForSource,
   validQuoteComment, type MessageQuote,
 } from './messageQuotes';
 import { attachmentDigest } from './recordings';
 import { draftTarget } from './requestDraft';
 import { isPrivateCommand, isPrivatePrefix } from './secretCommands';
 import { normalizeSessionId } from './sessionMentions';
+import { bindDetachedExcerpt, isDetachedExcerpt, type ExcerptOwner } from './sourceCommentQuotes';
+import { validAccessWorkspace } from './workspaceAccess';
 import type { WorkbenchState } from './workbench';
 
 type Source = Pick<WorkbenchState, 'activeSession' | 'workspacePath'> &
-  Partial<Pick<WorkbenchState, 'turns'>>;
+  Partial<Pick<WorkbenchState, 'turns' | 'activeSessionId'>>;
 
 export interface ParkedQuotes {
   readonly cards: readonly MessageQuote[];
 }
 
 const proofs = new WeakMap<MessageQuote, Promise<string | null>>();
-// Only a successful manual hold receives this provenance. An identical
-// text card, queued prompt or deserialized object cannot recreate it.
+// A manual hold or detached excerpt always needs another direct Send.
+// A copied text card, queued prompt or deserialized object cannot opt in.
 const held = new WeakSet<MessageQuote>();
 
 export function isHeldQuote(card: MessageQuote) {
@@ -34,6 +37,46 @@ const id = (value: string | null): value is string =>
 function safe(value: string) {
   return !isPrivateCommand(value) && !isPrivatePrefix(value) &&
     !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cs}\p{Bidi_Control}]/u.test(value);
+}
+
+// Capture only what the user deliberately added, never the viewer,
+// permission, complete file, comment record, diff or a navigation handle.
+type Excerpt = Readonly<Pick<MessageQuote, 'id' | 'role' | 'text' | 'detail' | 'comment'> & { owner: ExcerptOwner }>;
+const excerpts = new WeakMap<MessageQuote, Excerpt>();
+
+export function rememberAddedExcerpt(card: MessageQuote, board: Source) {
+  const { activeSession: chat, workspacePath: workspace } = board;
+  const { id: key, role, text, detail } = card;
+  const file = role === 'file' || role === 'file-comment';
+  if ((!file && role !== 'review' && role !== 'review-comment') || card.turnId !== '' || card.messageId !== null ||
+      card.comment !== undefined || card.commentDraft !== undefined || !chat || !id(chat.id) ||
+      board.activeSessionId !== chat.id || chat.parent_id !== null || !Number.isSafeInteger(chat.created_at) ||
+      chat.created_at <= 0 || !validAccessWorkspace(workspace)) return;
+  const limit = file ? MAX_FILE_CONTEXT_CHARS : MAX_QUOTE_CHARS;
+  if (!text || text.length > limit * 2 || !safe(text) || normalizeQuoteTextForSource(role, text) !== text ||
+      Array.from(text).length > limit || !detail || detail.length > MAX_QUOTE_DETAIL_CHARS * 2 ||
+      !safe(detail) || normalizeQuoteDetail(detail) !== detail) return;
+  const owner = Object.freeze({ workspace, session: chat.id, created: chat.created_at });
+  excerpts.set(card, Object.freeze({ owner, id: key, role, text, detail }));
+}
+
+function addedExcerpt(card: MessageQuote) {
+  const old = excerpts.get(card);
+  return old && old.id === card.id && old.role === card.role && old.text === card.text &&
+    old.detail === card.detail && old.comment === card.comment && card.turnId === '' && card.messageId === null
+    ? old : undefined;
+}
+
+export function hasAddedExcerpt(card: MessageQuote) {
+  return !!addedExcerpt(card);
+}
+
+function currentExcerpt(card: MessageQuote, board: Source) {
+  const old = addedExcerpt(card);
+  const chat = board.activeSession;
+  return old && chat && chat.parent_id === null && chat.id === board.activeSessionId &&
+    chat.id === old.owner.session && chat.created_at === old.owner.created && board.workspacePath === old.owner.workspace
+    ? old : undefined;
 }
 
 function source(card: MessageQuote, board: Source) {
@@ -89,12 +132,18 @@ export function rememberQuoteOrigin(card: MessageQuote, board: Source) {
 }
 
 export function inheritQuoteOrigin(before: MessageQuote, after: MessageQuote | undefined) {
-  const proof = proofs.get(before);
-  if (proof && after && before.id === after.id && before.role === after.role &&
-      before.turnId === after.turnId && before.messageId === after.messageId && before.text === after.text) {
-    proofs.set(after, proof);
-    if (held.has(before)) held.add(after);
+  if (!after || before.id !== after.id || before.role !== after.role || before.detail !== after.detail ||
+      before.turnId !== after.turnId || before.messageId !== after.messageId || before.text !== after.text) return;
+  const old = addedExcerpt(before);
+  if (old) {
+    if (after.comment !== old.comment && (before.commentDraft === undefined || after.commentDraft !== undefined ||
+        (before.commentDraft.replace(/\r\n?/g, '\n').trim() || undefined) !== after.comment)) return;
+    excerpts.set(after, after.comment === old.comment ? old : Object.freeze({ ...old, comment: after.comment }));
+    if (isDetachedExcerpt(before)) bindDetachedExcerpt(after, old.owner);
   }
+  const proof = proofs.get(before);
+  if (proof) proofs.set(after, proof);
+  if (held.has(before)) held.add(after);
 }
 
 function checked(card: MessageQuote, board: Source) {
@@ -112,11 +161,22 @@ export function parkQuotes(quotes: readonly MessageQuote[] | undefined, board: S
   const cards: MessageQuote[] = [];
   for (const card of quotes) {
     const { id, role, text, messageId, turnId, detail, comment, commentDraft } = card;
-    if ((role !== 'user' && role !== 'assistant') || detail !== undefined || commentDraft !== undefined ||
-        !/^quote-[1-9]\d{0,15}$/.test(id) || !text || text.length > 2 * MAX_QUOTE_CHARS ||
-        !safe(text) || normalizeQuoteText(text) !== text || Array.from(text).length > MAX_QUOTE_CHARS ||
+    if (commentDraft !== undefined || !/^quote-[1-9]\d{0,15}$/.test(id) ||
         (comment !== undefined && (!validQuoteComment(comment) || !safe(comment))) ||
-        cards.some(saved => saved.id === id || (saved.text === text && saved.role === role))) return;
+        cards.some(saved => saved.id === id ||
+          (saved.text === text && saved.role === role && saved.detail === detail))) return;
+    const excerpt = currentExcerpt(card, board);
+    if (excerpt) {
+      const saved = Object.freeze({ id, role, text, detail, turnId, messageId, ...(comment !== undefined && { comment }) });
+      excerpts.set(saved, excerpt);
+      bindDetachedExcerpt(saved, excerpt.owner);
+      held.add(saved);
+      cards.push(saved);
+      continue;
+    }
+    if ((role !== 'user' && role !== 'assistant') || detail !== undefined || !text ||
+        text.length > 2 * MAX_QUOTE_CHARS || !safe(text) || normalizeQuoteText(text) !== text ||
+        Array.from(text).length > MAX_QUOTE_CHARS) return;
     const proof = checked(card, board);
     if (!proof) return;
     const saved = Object.freeze({ id, role, text, turnId, messageId, ...(comment !== undefined && { comment }) });
@@ -129,7 +189,8 @@ export function parkQuotes(quotes: readonly MessageQuote[] | undefined, board: S
 
 export async function verifyParkedQuotes(saved: ParkedQuotes, board: Source) {
   if (!saved.cards.length || saved.cards.length > MAX_QUOTES) return false;
-  const results = await Promise.all(saved.cards.map(card => checked(card, board)));
+  const results = await Promise.all(saved.cards.map(card =>
+    isDetachedExcerpt(card) ? !!currentExcerpt(card, board) : checked(card, board)));
   return results.every(Boolean);
 }
 
@@ -137,7 +198,7 @@ export async function verifyParkedQuotes(saved: ParkedQuotes, board: Source) {
  * never for every token of the unrelated streaming reply. */
 export function canHoldQuotes(cards: readonly MessageQuote[]) {
   return cards.length > 0 && cards.length <= MAX_QUOTES && cards.every(card =>
-    proofs.has(card) && card.commentDraft === undefined && card.detail === undefined &&
+    (addedExcerpt(card) || (proofs.has(card) && card.detail === undefined)) && card.commentDraft === undefined &&
     (card.comment === undefined || (validQuoteComment(card.comment) && safe(card.comment))));
 }
 
@@ -145,7 +206,7 @@ export async function holdQuotes(cards: readonly MessageQuote[], board: Source) 
   if (!canHoldQuotes(cards)) return;
   const saved = parkQuotes(cards, board);
   if (!saved) return;
-  const results = await Promise.all(saved.cards.map(card => proofs.get(card)));
+  const results = await Promise.all(saved.cards.map(card => isDetachedExcerpt(card) || proofs.get(card)));
   if (!results.every(Boolean)) return;
   for (const card of saved.cards) held.add(card);
   return saved.cards;
@@ -165,6 +226,7 @@ export function sameQuoteSources(cards: readonly MessageQuote[], before: Source,
   if (before.turns === after.turns) return true;
   const a = before.turns, b = after.turns;
   return cards.every(card => {
+    if (addedExcerpt(card)) return !!currentExcerpt(card, before) && !!currentExcerpt(card, after);
     const original = a.find(turn => turn.id === card.turnId);
     const live = b.filter(turn => turn.id === card.turnId);
     return !!original && live.length === 1 && original === live[0];

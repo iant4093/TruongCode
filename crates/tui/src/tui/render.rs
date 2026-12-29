@@ -3754,7 +3754,8 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
         .len()
         .clamp(1, composer_row_limit(state));
     if compact_prompt(state) {
-        return visible as u16;
+        // Mini has no bottom border on which to show the current selection.
+        return visible as u16 + u16::from(state.editor_in_prompt().is_some());
     }
     let file_rows = if state.inline_attachments(inner) {
         0
@@ -3910,13 +3911,11 @@ fn render_composer(
     } else {
         block
     };
-    let block = if let Some(label) = state.context_hint() {
-        block.title_bottom(Line::styled(
+    let hint = |label: String| {
+        Line::styled(
             truncate_display(&label, usize::from(area.width.saturating_sub(2))),
             theme.muted_style(),
-        ))
-    } else {
-        block
+        )
     };
     let mut inner = if compact {
         let glyph = if state.user_shell == UserShell::Off {
@@ -3929,8 +3928,19 @@ fn render_composer(
             Span::styled(glyph, Style::new().fg(accent).add_modifier(Modifier::BOLD)),
             area,
         );
-        Rect::new(area.x + 2, area.y, area.width - 2, area.height)
+        let mut inner = Rect::new(area.x + 2, area.y, area.width - 2, area.height);
+        if let Some(selection) = state.editor_in_prompt().filter(|_| area.height > 1) {
+            inner.height -= 1;
+            let footer = Rect::new(inner.x, inner.bottom(), inner.width, 1);
+            frame.render_widget(hint(selection.hint(state)), footer);
+        }
+        inner
     } else {
+        let block = if let Some(label) = state.context_hint() {
+            block.title_bottom(hint(label))
+        } else {
+            block
+        };
         let inner = block.inner(area);
         frame.render_widget(block, area);
         inner
@@ -7413,7 +7423,7 @@ fn render_view(frame: &mut Frame, area: Rect, state: &AppState, selected: usize,
     if with_hint {
         if let Some(option) = Setting::ALL.get(selected) {
             lines.push(Line::default());
-            let mut hint = std::borrow::Cow::Borrowed(option.hint(state.view));
+            let mut hint = std::borrow::Cow::Borrowed(labels.hint(*option, state.view));
             if *option == Setting::FoldPrompts {
                 let key = state.fold_key("Ctrl+X J");
                 if !key.is_empty() {
@@ -8265,18 +8275,30 @@ fn linked_reply_context(
     width: u16,
     theme: &Theme,
 ) -> Option<Line<'static>> {
-    let stamp = link.visible_reply?;
+    let stamp = link.visible_reply?.hash?;
     if state.transcript_epoch != link.epoch
         || state.completed_reply != Some((link.message, link.created))
+        || !matches!(state.transcript.get(link.index),
+            Some(TranscriptEntry::Assistant {message_id, ..}) if *message_id == link.message)
+        || state.last_stop != Some(TurnStopReason::Completed)
+        || state.last_exit_code != 0
+        || !state.turn_finished_seen
         || state.stream_assistant.is_some()
         || state.partial_prompts.contains(&link.index)
         || state.directory_blurred
     {
         return None;
     }
-    reply_label(state, link.destination, area)?;
+    // Never highlight a different destination from the row Enter would
+    // open. The fixed review does not accept queries or reordered rows.
+    if !matches!(&state.overlay,
+        Overlay::Tabs { query, matches, selected, closed: false, filter_rejected: false, .. }
+        if query.is_empty() && link.choices.get(*selected) == Some(&link.destination)
+            && matches.iter().copied().eq(link.choices.iter().map(|choice| choice.target.id))
+    ) {
+        return None;
+    }
     let id = link.destination.target.id;
-    let title = &state.tabs.find(id)?.title;
     let ("assistant", raw) = super::export::VisibleText::new(state).part(link.index)? else {
         return None;
     };
@@ -8289,30 +8311,39 @@ fn linked_reply_context(
     let before = text.get(..span.start)?.rsplit("\n\n").next()?;
     let after = text.get(span.end..)?.split("\n\n").next()?;
     let paragraph = (span.start - before.len())..(span.end + after.len());
-    // One actionable chat can share the sentence with the current chat
-    // or an unresolved ID. Keep those visible literals exactly as painted.
-    // Multiple available destinations still use the ordered chooser.
-    if (before.is_empty() && after.is_empty())
-        || targets.iter().any(|other| {
-            other.id != id
-                && paragraph.contains(&other.visible.start)
-                && link
-                    .choices
-                    .iter()
-                    .any(|choice| choice.target.id == other.id)
-        })
-    {
+    if before.is_empty() && after.is_empty() {
         return None;
     }
-    let line = Line::from(vec![
-        Span::styled("Reply · ", theme.muted_style()),
-        Span::raw(before.to_owned()),
-        Span::styled(
-            format!("@{title}"),
-            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(after.to_owned()),
-    ]);
+    let mut pieces = vec![Span::styled("Reply · ", theme.muted_style())];
+    let mut cursor = paragraph.start;
+    for target in targets
+        .iter()
+        .filter(|t| paragraph.contains(&t.visible.start))
+    {
+        let Some(&choice) = link
+            .choices
+            .iter()
+            .find(|choice| choice.target.id == target.id)
+        else {
+            // Current, unknown and unavailable IDs remain part of the
+            // original prose. Do not look them up while drawing.
+            continue;
+        };
+        reply_label(state, choice, area)?;
+        let title = &state.tabs.find(target.id)?.title;
+        let style = if choice == link.destination {
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(theme.text)
+        };
+        pieces.push(Span::raw(
+            text.get(cursor..target.visible.start)?.to_owned(),
+        ));
+        pieces.push(Span::styled(format!("@{title}"), style));
+        cursor = target.visible.end;
+    }
+    pieces.push(Span::raw(text.get(cursor..paragraph.end)?.to_owned()));
+    let line = Line::from(pieces);
     (line.width() <= usize::from(width)).then_some(line)
 }
 
@@ -8335,18 +8366,19 @@ fn render_tab_picker(
     };
     let closed = *closed;
     let unread_count = state.tabs.open.iter().filter(|t| t.unread()).count();
+    let reviewed = state
+        .tab_link
+        .as_deref()
+        .filter(|link| !link.choices.is_empty());
+    let multiple = reviewed.is_some_and(|links| links.choices.len() > 1);
     let rect = centered_rect(
         area,
         area.width.saturating_sub(2).min(92),
         area.height
             .saturating_sub(2)
-            .min(matches.len().clamp(1, 12) as u16 + 4),
+            .min(matches.len().clamp(1, 12) as u16 + 4 + u16::from(multiple)),
     );
-    if let Some(links) = state
-        .tab_link
-        .as_deref()
-        .filter(|link| !link.choices.is_empty())
-    {
+    if let Some(links) = reviewed {
         let block = modal_block(
             format!("Linked chats · {}", links.choices.len()),
             theme.accent,
@@ -8358,11 +8390,19 @@ fn render_tab_picker(
         if !tab_picker_fits(area) || state.directory_blurred {
             return None;
         }
-        let rows = usize::from(inner.height.saturating_sub(2));
+        let room = usize::from(inner.height.saturating_sub(2));
+        // The preview must never reveal a title outside the visible list.
+        // Keep the rows in reading order above a multi-destination preview.
+        let mut context = if room >= links.choices.len() + usize::from(multiple) {
+            linked_reply_context(state, links, area, inner.width, theme)
+        } else {
+            None
+        };
+        let rows = room.min(links.choices.len());
         let start = visible_window(*selected, links.choices.len(), rows);
-        let context = linked_reply_context(state, links, area, inner.width, theme)
-            .unwrap_or_else(|| Line::styled("In reply order", theme.muted_style()));
-        let mut lines = vec![context];
+        let heading = if multiple { None } else { context.take() };
+        let mut lines =
+            vec![heading.unwrap_or_else(|| Line::styled("In reply order", theme.muted_style()))];
         for (index, &choice) in links.choices.iter().enumerate().skip(start).take(rows) {
             let (prefix, style) = if index == *selected {
                 ("› ", Style::new().fg(theme.text).bg(theme.selection_bg))
@@ -8374,6 +8414,7 @@ fn render_tab_picker(
                 None => Line::styled(format!("{prefix}Unavailable"), theme.muted_style()),
             });
         }
+        lines.extend(context);
         lines.push(Line::styled(
             "↑↓ Choose · Enter open · Esc back",
             theme.muted_style(),

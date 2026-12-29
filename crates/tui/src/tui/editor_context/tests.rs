@@ -19,8 +19,9 @@ fn editor_selection_is_zero_based_end_exclusive_and_never_copies_buffer_text() {
         ["#1", "#1-2", "#5"]
     );
     assert!(!format!("{ctx:?}").contains("main.rs"));
-    assert!(!ctx.hint().contains("sensitive buffer"));
-    assert!(ctx.hint().contains("1/3"));
+    let state = AppState::new(&root);
+    assert!(!ctx.hint(&state).contains("sensitive buffer"));
+    assert!(ctx.hint(&state).contains("1/3"));
     let legacy =
         json!({"filePath":file,"text":"sensitive buffer","selection":span(3,4,1)["selection"]});
     let decoded = parse_selection(legacy).unwrap();

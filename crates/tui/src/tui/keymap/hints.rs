@@ -118,6 +118,39 @@ impl Keymap {
 }
 
 impl AppState {
+    /// The prompt footer and File context settings have room for one chord.
+    pub(in crate::tui) fn editor_context_key(
+        &self,
+        action: crate::tui::editor_context::Action,
+    ) -> Option<String> {
+        use crate::tui::editor_context::Action as Context;
+        let prefix = self.leader_label();
+        let prefix = prefix.split(" / ").next()?;
+        let prefix = prefix.strip_suffix("/F11").unwrap_or(prefix);
+        let available = |key: &Stroke| {
+            (!key.leader || prefix != "Unbound")
+                && self
+                    .pip
+                    .as_ref()
+                    .is_none_or(|player| player.keys.bound(*key).is_none())
+        };
+        let key = match action {
+            Context::Clear => self
+                .keymap
+                .active(Action::ClearEditorContext)
+                .into_iter()
+                .find(available)?,
+            Context::Review | Context::Next => {
+                let suffix = if action == Context::Review { "a" } else { "n" };
+                if !self.keymap.free_suffix(suffix) {
+                    return None;
+                }
+                Stroke::parse(&format!("<leader>{suffix}")).filter(available)?
+            }
+        };
+        Some(key.label(prefix))
+    }
+
     pub(in crate::tui) fn attachment_review_key(&self) -> Option<String> {
         let prefix = self.leader_label();
         (prefix != "Unbound" && self.keymap.free_suffix("-")).then(|| format!("{prefix} -"))

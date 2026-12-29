@@ -75,8 +75,7 @@ import { compactionRef } from '../lib/compactionDisclosure';
 import { COMPACT, presentTimeline, type TimelineDetail } from '../lib/timelineDetail';
 import {
   mayContainSessionId,
-  sessionLinkLabel,
-  sessionLinkTitle,
+  sessionLinkPresentation,
   type SessionLinkLookup,
   type SiblingSource,
 } from '../lib/sessionMentions';
@@ -193,7 +192,7 @@ function SessionChip({
       type="button"
       ref={bind}
       aria-keyshortcuts="Shift+F10"
-      className="session-link turn-session-link"
+      className={label === id ? 'session-link turn-session-link session-link-id' : 'session-link turn-session-link'}
       data-session-id={id}
       data-session-raw={raw}
       title={title}
@@ -315,15 +314,14 @@ function UserMessageText({
         >{segment.raw}</span>
       );
     }
-    const target = sessionLinks.get(segment.id);
-    const label = sessionLinkLabel(segment.id, target?.title);
+    const { label, title } = sessionLinkPresentation(segment.id, sessionLinks);
     return (
       <SessionChip
         key={`session:${segment.id}:${index}`}
         id={segment.id}
         raw={segment.raw}
         label={label}
-        title={sessionLinkTitle(segment.id, target)}
+        title={title}
         onOpen={onOpenSessionLink}
       />
     );

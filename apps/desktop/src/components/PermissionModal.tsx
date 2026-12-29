@@ -9,7 +9,7 @@
 // `ask` requests in that chat are auto-approved without another modal. Deny
 // rules stay absolute in the Rust permission engine.
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { MessageSquare, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { Maximize2, MessageSquare, Minimize2, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { PermissionDecision, PermissionRequest } from '../contract';
 import {
   type AccessMode, accessModeLabel, isChatHandoff, mcpSkillReview, requiresOneTimeConsent, sessionReview,
@@ -112,6 +112,48 @@ export function PermissionModal({
   const panelRef = useRef<HTMLDivElement>(null);
   const allowRef = useRef<HTMLButtonElement>(null);
   const proposalRef = useRef<HTMLPreElement>(null);
+  const [reading, setReading] = useState<PermissionRequest | null>(null);
+  const expanded = reviewFile && reading === request && !editing;
+  // Moving between review sizes is never a permission decision. Block
+  // both surfaces until the new layout and its focus target are in place.
+  const resizing = useRef(false);
+  const anchor = useRef<{ line: Element; offset: number } | null>(null);
+
+  function toggleReview() {
+    const body = proposalRef.current;
+    if (!body?.isConnected || !reviewFile || resizing.current || document.hidden ||
+        composing.current || editing || opening.current || claimed.current || awaiting || submitting) return;
+    const top = body.getBoundingClientRect().top;
+    if (body.scrollTop > 0) {
+      // Preserve the visible line when changing the wrap width.
+      let low = 0;
+      let high = body.children.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (body.children[middle].getBoundingClientRect().bottom <= top) low = middle + 1;
+        else high = middle;
+      }
+      const line = body.children.item(low);
+      if (line) anchor.current = { line, offset: line.getBoundingClientRect().top - top };
+    }
+    resizing.current = true;
+    setReading(expanded ? null : request);
+  }
+
+  useLayoutEffect(() => {
+    const body = proposalRef.current;
+    const saved = anchor.current;
+    anchor.current = null;
+    const changed = resizing.current;
+    resizing.current = false;
+    if (reading && reading !== request) setReading(null);
+    if (!changed || !body || (reading && reading !== request)) return;
+    if (saved && body.contains(saved.line)) {
+      body.scrollTop += saved.line.getBoundingClientRect().top - body.getBoundingClientRect().top - saved.offset;
+    }
+    body.focus({ preventScroll: true });
+    if (panelRef.current) panelRef.current.scrollTop = 0;
+  }, [reading, request]);
   const previousFocus = useRef<HTMLElement | null>(null);
   const destroyed = useRef(false);
 
@@ -142,7 +184,7 @@ export function PermissionModal({
 
   async function decide(decision: PermissionDecision | 'accept-all', note?: string) {
     // Both keyboard and pointer events can arrive before React re-renders.
-    if (opening.current || claimed.current || submitting || awaiting ||
+    if (expanded || resizing.current || opening.current || claimed.current || submitting || awaiting ||
         (note === undefined ? !!editing : (!editing || editing !== token || !feedback ||
           composing.current || document.hidden || decision !== 'deny')) ||
         (approvalDisabled && decision !== 'deny') ||
@@ -177,7 +219,7 @@ export function PermissionModal({
   }
 
   async function stop() {
-    if (!onStop || editing || opening.current || claimed.current || composing.current ||
+    if (!onStop || editing || opening.current || resizing.current || claimed.current || composing.current ||
         submitting || awaiting || document.hidden || !stopTrigger.current?.isConnected ||
         stopTrigger.current.closest('[inert], [hidden], [aria-hidden="true"]')) return;
     claimed.current = true;
@@ -246,6 +288,14 @@ export function PermissionModal({
         }
         return;
       }
+      const plain = !event.altKey && !event.metaKey && !event.shiftKey && !event.getModifierState?.('AltGraph');
+      if (reviewFile && plain && ((event.ctrlKey && event.key.toLowerCase() === 'f') ||
+          (expanded && !event.ctrlKey && (event.key === 'Escape' || event.key === 'Esc')))) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) toggleReview();
+        return;
+      }
       if (onStop && event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey &&
           !event.getModifierState?.('AltGraph') && event.key.toLowerCase() === 'g') {
         event.preventDefault();
@@ -256,7 +306,7 @@ export function PermissionModal({
       // Holding Enter to send a message must not activate a newly focused
       // button, including the next request waiting behind this one.
       if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
-      if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+      if (expanded || resizing.current || event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
       if (submitting || awaiting) return;
       const choice = choiceForKey(event.key);
       if (choice) {
@@ -278,7 +328,7 @@ export function PermissionModal({
     // `decide` closes over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide, onAcceptAllInChat, batch, reviewedDeny, onStop, onceOnly, manualReview, approvalDisabled, editing, token]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat, batch, reviewedDeny, onStop, onceOnly, manualReview, approvalDisabled, editing, token, request, reviewFile, expanded]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime. Failed handoffs need another explicit decision.
@@ -304,7 +354,8 @@ export function PermissionModal({
       <div
         ref={panelRef}
         className={'panel confirm-dialog permission-dialog' +
-          (reviewFile ? ' permission-file' : classification ? ' permission-classification' : '')}
+          (reviewFile ? ' permission-file' : classification ? ' permission-classification' : '') +
+          (expanded ? ' permission-reading' : '')}
         role="alertdialog"
         onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={() => { composing.current = false; }}
@@ -349,7 +400,7 @@ export function PermissionModal({
           {proposal && (
             <div className="permission-file-preview">
               <div className="permission-file-summary" id="permission-preview">{proposal[0]}</div>
-              <pre aria-labelledby="permission-preview" ref={proposalRef} tabIndex={0}
+              <pre id="permission-file-body" aria-labelledby="permission-preview" ref={proposalRef} tabIndex={0}
                 className="permission-file-body diff-view" dir="ltr" role="region"
                 onKeyDown={(event) => {
                   if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -365,6 +416,21 @@ export function PermissionModal({
                     : line.startsWith('@@') ? 'permission-hunk' : undefined}>{line}</span>
                 ))}
               </pre>
+              {!editing && (
+                <button type="button" className="button button-quiet permission-review-size"
+                  aria-controls="permission-file-body" aria-expanded={expanded}
+                  aria-keyshortcuts={expanded ? 'Control+F Escape' : 'Control+F'}
+                  title={expanded ? 'Return to choices (Esc)' : 'Expand file review (Ctrl+F)'}
+                  disabled={submitting || awaiting}
+                  onClick={event => {
+                    if (event.detail > 1 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+                    toggleReview();
+                  }}>
+                  {expanded ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
+                  {expanded ? 'Back to choices' : 'Expand'}
+                  <kbd className="keycap" aria-hidden>{expanded ? 'Esc' : 'Ctrl+F'}</kbd>
+                </button>
+              )}
             </div>
           )}
           {!proposal && !classification && request.description && (
@@ -388,8 +454,9 @@ export function PermissionModal({
         {editing ? (
           <PermissionFeedback pending={submitting || awaiting} available={editing === token}
             onBack={back} onDeny={value => void decide('deny', value)} />
-        ) : <div className="permission-choices" role="group" aria-label="Permission decision">
-          {PERMISSION_CHOICES.map((choice) => {
+        ) : <div className="permission-choices" role="group"
+          aria-label={expanded ? 'File review actions' : 'Permission decision'}>
+          {!expanded && PERMISSION_CHOICES.map((choice) => {
             if (onceOnly && choice.decision === 'allow_always') return null;
             const pendingChoice = chosen === choice.decision && (submitting || awaiting);
             return (
@@ -453,12 +520,12 @@ export function PermissionModal({
               </Fragment>
             );
           })}
-          {(token || onStop) && <div className="permission-actions">
-            {token && (
+          {((!expanded && token) || onStop) && <div className="permission-actions">
+            {!expanded && token && (
               <button ref={noteTrigger} type="button" className="button button-quiet permission-note-trigger"
                 disabled={submitting || awaiting}
                 onClick={event => {
-                  if (event.detail > 1 || claimed.current || submitting || awaiting || document.hidden) return;
+                  if (event.detail > 1 || resizing.current || claimed.current || submitting || awaiting || document.hidden) return;
                   opening.current = true;
                   setError(null);
                   setEditing(token);
@@ -515,7 +582,7 @@ export function PermissionModal({
           </p>
         )}
 
-        {!editing && <div className="permission-foot">
+        {!editing && !expanded && <div className="permission-foot">
           {!manualReview && (
             <span>
               <kbd className="keycap">Y</kbd> allow once

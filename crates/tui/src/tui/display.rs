@@ -492,7 +492,7 @@ impl Setting {
                 Bell::Unfocused => "Ring for input and completed chats when your terminal reports losing focus.",
                 _ => "Ring for questions, approvals and successful chats in open tabs. Silent in Mini scrollback.",
             },
-            Self::FileContext => "Show file references and local editor selections. Ctrl+X A reviews saved lines. Ctrl+X H clears the selection.",
+            Self::FileContext => "Show file references and local editor selections.",
             Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
             Self::MiniReplay => "Next Mini launch shows up to 1000 recent messages or hides history. Model context stays intact. Scrollback needs --scrollback.",
             Self::MiniReplies => "Next Mini launch can hide tool steps until F12. Approvals and errors stay visible. --quiet or --show-steps overrides.",
@@ -1161,6 +1161,18 @@ impl Latest {
 }
 
 impl AppState {
+    pub(super) fn file_context_hint(&self) -> String {
+        use super::editor_context::Action;
+        let mut hint = Setting::FileContext.hint(self.view).to_owned();
+        if let Some(review) = self.editor_context_key(Action::Review) {
+            hint.push_str(&format!(" {review} reviews saved lines."));
+        }
+        if let Some(clear) = self.editor_context_key(Action::Clear) {
+            hint.push_str(&format!(" {clear} clears the selection."));
+        }
+        hint
+    }
+
     pub(super) fn fold_key(&self, default: &'static str) -> std::borrow::Cow<'static, str> {
         let hint = self.key_hint("", default);
         // With several custom leaders only the last label includes the

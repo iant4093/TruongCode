@@ -8,6 +8,168 @@ fn selection(path: &Path) -> Option<Incoming> {
     ]}))
 }
 
+async fn context_press(host: &mut Host, code: KeyCode) {
+    host.handle_terminal_event(Event::Key(KeyEvent::from(code)))
+        .await;
+}
+
+#[tokio::test]
+async fn editor_context_profile_clears_only_the_current_selection_without_reading_or_sending() {
+    let provider = MockAnthropic::start().await;
+    for mini in [None, Some(0)] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_workspace_file("first.rs", "saved first\n");
+        fixture.write_workspace_file("next.rs", "saved next\n");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini;
+        host.state.keymap = serde_json::from_str(
+            r#"{"keybinds":{
+            "leader":"f11","prompt.editor_context.clear":["f5","<leader>z"],
+            "session.list":"<leader>a","prompt.skills":"<leader>n"
+        }}"#,
+        )
+        .unwrap();
+        host_type(&mut host, "keep my draft").await;
+        let root = host.runtime.workspace_root.clone();
+        assert!(host.receive_editor_selection(selection(&root.join("first.rs"))));
+        let screen = fork_picker::draw(&mut host, 124, 28);
+        assert!(
+            screen.contains("Editor · first.rs#1 · 1/2") && screen.contains("F5 clear"),
+            "{screen}"
+        );
+        for stale in [
+            "Ctrl+X H clear",
+            "Ctrl+X A review",
+            "F11 A review",
+            "F11 N next",
+            "unsaved editor secret",
+        ] {
+            assert!(!screen.contains(stale), "{stale} in {screen}");
+        }
+        context_press(&mut host, KeyCode::F(11)).await;
+        context_press(&mut host, KeyCode::Char('h')).await;
+        assert!(host.state.current_editor().is_some());
+        context_press(&mut host, KeyCode::F(11)).await;
+        assert!(host.receive_editor_selection(selection(&root.join("next.rs"))));
+        context_press(&mut host, KeyCode::Char('z')).await;
+        assert_eq!(host.state.current_editor().unwrap().path, "next.rs");
+        std::fs::remove_file(root.join("next.rs")).unwrap();
+        assert!(fork_picker::draw(&mut host, 124, 28).contains("next.rs#1"));
+        context_press(&mut host, KeyCode::F(11)).await;
+        context_press(&mut host, KeyCode::Char('z')).await;
+        assert!(host.state.current_editor().is_none());
+        assert!(host.receive_editor_selection(selection(&root.join("first.rs"))));
+        fork_picker::draw(&mut host, 124, 28);
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::F(5),
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Repeat,
+        );
+        host.handle_terminal_event(Event::Key(repeat)).await;
+        assert!(host.state.current_editor().is_some());
+        context_press(&mut host, KeyCode::F(5)).await;
+        assert!(host.state.current_editor().is_none());
+        assert!(host.active_excerpt.is_none() && host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "keep my draft");
+        assert!(host.state.composer.history().is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn editor_context_clear_cannot_dismiss_hidden_context_or_cross_an_approval() {
+    use opencode_core::{PermissionAction, PermissionRequest};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    fixture.write_workspace_file("active.rs", "retained\n");
+    let mut host = test_host(&fixture).await;
+    host.state.mini_replay = Some(0);
+    host.state.keymap =
+        serde_json::from_str(r#"{"prompt.editor_context.clear":"f5,<leader>h"}"#).unwrap();
+    let path = host.runtime.workspace_root.join("active.rs");
+    assert!(host.receive_editor_selection(selection(&path)));
+    let id = host.state.current_editor().unwrap().id;
+    let draft = "first line\nsecond line";
+    host.state.composer.set_text(draft);
+    let screen = fork_picker::draw(&mut host, 96, 22);
+    for text in [
+        "first line",
+        "second line",
+        "Editor · active.rs",
+        "F5 clear",
+    ] {
+        assert!(screen.contains(text), "{text} in {screen}");
+    }
+    assert_eq!(host.state.composer.text(), draft);
+    host.state.composer.set_text("/unknown");
+    assert!(!fork_picker::draw(&mut host, 96, 22).contains("active.rs"));
+    context_press(&mut host, KeyCode::F(5)).await;
+    workspace_shortcut(&mut host, 'h').await;
+    assert_eq!(host.state.current_editor().unwrap().id, id);
+    assert_eq!(host.state.composer.text(), "/unknown");
+    host.state.composer.set_text(draft);
+    let session_id = host.state.session_id.unwrap();
+    host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id,
+        action: PermissionAction::Read,
+        target: "other".into(),
+        description: None,
+    });
+    fork_picker::draw(&mut host, 96, 22);
+    context_press(&mut host, KeyCode::Char('h')).await;
+    context_press(&mut host, KeyCode::F(5)).await;
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    assert_eq!(host.state.current_editor().unwrap().id, id);
+    assert_eq!(host.state.composer.text(), draft);
+    assert!(host.active_excerpt.is_none());
+}
+
+#[tokio::test]
+async fn editor_context_profile_preserves_the_checked_palette_when_the_chord_is_disabled() {
+    for query in [
+        "prompt.editor_context.clear",
+        "prompt_editor_context_clear",
+        "remove editor context",
+    ] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        fixture.write_workspace_file("file.rs", "disk\n");
+        let mut host = test_host(&fixture).await;
+        host.state.keymap =
+            serde_json::from_str(r#"{"prompt_editor_context_clear":"none"}"#).unwrap();
+        let file = host.runtime.workspace_root.join("file.rs");
+        host_type(&mut host, "draft").await;
+        host.receive_editor_selection(selection(&file));
+        let hint = host.state.context_hint().unwrap();
+        assert!(
+            hint.contains("Ctrl+X A review") && hint.contains("Ctrl+X N next"),
+            "{hint}"
+        );
+        assert!(!hint.contains("Ctrl+X H"));
+        workspace_shortcut(&mut host, 'h').await;
+        assert!(host.state.current_editor().is_some());
+        host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+        host_type(&mut host, query).await;
+        let Overlay::Palette(menu) = &host.state.overlay else {
+            panic!("palette")
+        };
+        assert_eq!(menu.rows[0].title, "Clear editor context");
+        assert!(menu.rows[0].shortcut_hint(&host.state).is_empty());
+        fork_picker::draw(&mut host, 126, 27);
+        context_press(&mut host, KeyCode::Enter).await;
+        assert!(host.state.current_editor().is_none());
+        assert_eq!(host.state.composer.text(), "draft");
+        assert!(host.active_excerpt.is_none());
+    }
+}
+
 #[tokio::test]
 async fn editor_context_reviews_saved_lines_under_permission_and_clears_without_touching_draft() {
     let provider = MockAnthropic::start().await;

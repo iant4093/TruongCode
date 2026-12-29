@@ -21,6 +21,7 @@ const LIMIT: usize = 96;
 pub(in crate::tui) struct Labels {
     thinking: String,
     tools: String,
+    file_context: String,
 }
 
 impl Labels {
@@ -36,7 +37,16 @@ impl Labels {
         Self {
             thinking: title("Thinking", Action::Thinking, "F6"),
             tools: title("Tool details", Action::Tools, "F7"),
+            file_context: state.file_context_hint(),
         }
+    }
+
+    fn details(&self, setting: Setting) -> Option<&str> {
+        (setting == Setting::FileContext).then_some(self.file_context.as_str())
+    }
+
+    pub(in crate::tui) fn hint(&self, setting: Setting, view: TranscriptDisplay) -> &str {
+        self.details(setting).unwrap_or_else(|| setting.hint(view))
     }
 
     pub(in crate::tui) fn get(&self, setting: Setting) -> &str {
@@ -135,24 +145,29 @@ impl Setting {
     }
 
     // The legacy ID is an exact navigation alias, never a prefix.
-    pub(in crate::tui) fn navigation_score(self, query: &str, label: &str) -> Option<i64> {
+    pub(in crate::tui) fn navigation_score(
+        self,
+        query: &str,
+        label: &str,
+        details: Option<&str>,
+    ) -> Option<i64> {
         let query = if query == "session.toggle.thinking" {
             Action::Thinking.id()
         } else {
             query
         };
-        if label == self.label() {
+        if details.is_none() && label == self.label() {
             self.score(query)
         } else {
-            self.score_label(query, label)
+            self.score_label(query, label, details)
         }
     }
 
     pub(in crate::tui) fn score(self, query: &str) -> Option<i64> {
-        self.score_label(query, self.label())
+        self.score_label(query, self.label(), None)
     }
 
-    fn score_label(self, query: &str, label: &str) -> Option<i64> {
+    fn score_label(self, query: &str, label: &str, details: Option<&str>) -> Option<i64> {
         if query.is_empty() {
             return Some(0);
         }
@@ -182,7 +197,9 @@ impl Setting {
         if query.split_whitespace().all(|word| names.contains(word)) {
             return Some(5_000);
         }
-        let details = self.hint(TranscriptDisplay::default()).to_lowercase();
+        let details = details
+            .unwrap_or_else(|| self.hint(TranscriptDisplay::default()))
+            .to_lowercase();
         query
             .split_whitespace()
             .all(|word| names.contains(word) || details.contains(word))
@@ -409,7 +426,11 @@ impl Menu {
             .enumerate()
             .filter_map(|(i, setting)| {
                 setting
-                    .navigation_score(&query, self.labels.get(*setting))
+                    .navigation_score(
+                        &query,
+                        self.labels.get(*setting),
+                        self.labels.details(*setting),
+                    )
                     .map(|score| (i, score))
             })
             .collect();

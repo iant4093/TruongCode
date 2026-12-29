@@ -1256,6 +1256,41 @@ fn pip_profile_recording_and_chat_shortcuts_stay_in_separate_scopes() {
 }
 
 #[test]
+fn editor_context_shortcuts_reflect_displaced_disabled_and_active_leaders() {
+    use crate::tui::editor_context::Action as Context;
+    let mut s = state(
+        r#"{"keybinds":{"leader":["f11","ctrl+x"],"prompt.editor_context.clear":"<leader>z","session.list":"<leader>n"}}"#,
+    );
+    assert_eq!(
+        s.editor_context_key(Context::Clear).as_deref(),
+        Some("F11 Z")
+    );
+    assert_eq!(
+        s.editor_context_key(Context::Review).as_deref(),
+        Some("F11 A")
+    );
+    assert!(s.editor_context_key(Context::Next).is_none());
+    assert!(!s.keymap.retain_help("Ctrl+X A / N / H"));
+    let rows = s.keymap.rows(s.view, false);
+    assert!(rows
+        .iter()
+        .any(|(shortcut, label)| *label == "Clear editor context" && shortcut.ends_with(" Z")));
+    assert!(!rows
+        .iter()
+        .any(|(_, label)| *label == "Clear editor selection" || *label == "Next editor selection"));
+    s.keymap = serde_json::from_str(
+        r#"{"keybinds":{"leader":"none","prompt.editor_context.clear":["<leader>z","f5"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(s.editor_context_key(Context::Clear).as_deref(), Some("F5"));
+    assert!(s.editor_context_key(Context::Review).is_none());
+    assert!(s.editor_context_key(Context::Next).is_none());
+    s.keymap = serde_json::from_str(r#"{"session.list":"<leader>h"}"#).unwrap();
+    assert!(s.editor_context_key(Context::Clear).is_none());
+    assert!(!s.file_context_hint().contains("clear"));
+}
+
+#[test]
 fn external_editor_profile_requires_a_live_leader_and_updates_the_guide() {
     use crate::tui::state::TerminalAction;
     use KeyCode::*;

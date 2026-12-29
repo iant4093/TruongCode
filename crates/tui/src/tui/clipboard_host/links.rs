@@ -25,12 +25,20 @@ impl Host {
         }
         // Validate the source before opening a review or looking up any
         // additional tab. A hidden title is not a cue to load a transcript.
+        let mut candidates = refs
+            .targets
+            .into_iter()
+            .filter_map(|id| Destination::capture(&self.state, id))
+            .peekable();
+        candidates.peek()?;
+        // Creating the transcript review may itself write the revision
+        // table. Capture the metadata fence after that, before the first
+        // title check. Never reuse a label across an intervening write.
+        let timeline = self.timeline_revision()?;
         let revision = self.runtime.repository.saved_search_revision().ok()?;
         let mut choices = Vec::new();
-        for id in refs.targets {
-            let Some(destination) = Destination::capture(&self.state, id) else {
-                continue;
-            };
+        for destination in candidates {
+            let id = destination.target.id;
             let source = Link {
                 destination,
                 index: refs.index,
@@ -48,6 +56,9 @@ impl Host {
             }
         }
         let destination = *choices.first()?;
+        let hash = refs
+            .visible_reply
+            .and_then(|hash| self.guarded_reply_projection(refs.index, hash, &choices));
         if self.runtime.repository.saved_search_revision().ok()? != revision {
             return None;
         }
@@ -57,11 +68,11 @@ impl Host {
             message: refs.message,
             created: refs.created,
             reply: true,
-            revision: self.timeline_revision()?,
+            revision: timeline,
             epoch,
             screen: None,
             choices: choices.into_boxed_slice(),
-            visible_reply: refs.visible_reply,
+            visible_reply: Some(crate::tui::tabs::ReplyContext { hash, revision }),
         }))
     }
 

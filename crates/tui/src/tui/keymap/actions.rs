@@ -73,6 +73,7 @@ impl AppState {
                         | Action::HistoryNext
                         | Action::PromptMedia
                         | Action::PromptEditor
+                        | Action::ClearEditorContext
                         | Action::Media
                 )
             ) || self.overlay.is_completion()
@@ -133,6 +134,7 @@ impl AppState {
         use Action::*;
         match action {
             PromptEditor => return self.editor_shortcut(),
+            ClearEditorContext => return self.clear_editor_shortcut(),
             Leader => {} // handled by the timed leader state before routing
             // These require the active diff viewer, Find, queue picker or a
             // freshly painted busy editor owned by the current host.

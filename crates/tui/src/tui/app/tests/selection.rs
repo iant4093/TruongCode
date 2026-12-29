@@ -2421,3 +2421,325 @@ async fn private_reply_sentence_preserves_current_and_unknown_ids_without_offeri
     assert_eq!(provider.turn_requests().len(), 2);
     provider.shutdown();
 }
+
+async fn multi_reply(
+    provider: &MockAnthropic,
+    mini: bool,
+    text: impl FnOnce(Uuid, Uuid, Uuid) -> String,
+) -> (TuiFixture, Host, Uuid, Uuid) {
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let first = host.session_id;
+    host.rename_session(first, "Alpha".into());
+    host.new_session();
+    let second = host.session_id;
+    host.rename_session(second, "Beta".into());
+    host.runtime
+        .repository
+        .append_message(&Message::text(
+            second,
+            Role::Assistant,
+            "NEVER_READ_BETA",
+            opencode_core::now_millis(),
+        ))
+        .unwrap();
+    host.new_session();
+    host.state.mini_replay = mini.then_some(10);
+    provider.queue(text_sse(&text(first, second, host.session_id)));
+    submit_draft(&mut host, "Choose a chat").await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    host.restore_open_tabs();
+    host.state.composer.set_text("retain my draft");
+    (fixture, host, first, second)
+}
+
+#[tokio::test]
+async fn same_paragraph_previews_all_reviewed_titles_and_highlights_only_the_selected_one() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, first, second) =
+            multi_reply(&provider, mini, |first, second, current| {
+                format!("Compare `{first}` and @session:{second}, not `{current}`.")
+            })
+            .await;
+        let source = host.session_id;
+        let stored = host.runtime.repository.load_messages(source).unwrap();
+        let summary = format!("Reply · Compare @Alpha and @Beta, not {source}.");
+        let original = paint(&mut host, 190);
+        assert!(!link_text(&original).contains(&summary));
+        host.handle_terminal_event(linked_chats_key()).await;
+        for target in [first, second] {
+            if target == second {
+                host.handle_terminal_event(Event::Key(KeyEvent::new(
+                    KeyCode::Down,
+                    KeyModifiers::NONE,
+                )))
+                .await;
+            }
+            assert!(focused_session(&host, target));
+            let frame = paint(&mut host, 190);
+            let (x, y) = at(&frame, &summary);
+            assert!(at(&frame, "@Alpha · ").1 < at(&frame, "@Beta · ").1);
+            for (label, id) in [("@Alpha", first), ("@Beta", second)] {
+                let start = summary.find(label).unwrap();
+                let width = ratatui::text::Span::raw(&summary[..start]).width() as u16;
+                assert_eq!(
+                    frame[(x + width, y)].modifier.contains(Modifier::BOLD),
+                    target == id
+                );
+            }
+            assert!(locate(&frame, "NEVER_READ_BETA").is_none());
+            let compact = paint(&mut host, 55);
+            at(&compact, "In reply order");
+            assert!(!link_text(&compact).contains("Reply · Compare"));
+            at(&paint(&mut host, 190), &summary);
+        }
+        // Changing the title in memory without changing its timestamp
+        // cannot substitute fresh text into an earlier review.
+        host.state
+            .tabs
+            .open
+            .iter_mut()
+            .find(|tab| tab.id == first)
+            .unwrap()
+            .title = "Injected".to_owned();
+        let stale = paint(&mut host, 190);
+        assert!(locate(&stale, "@Injected").is_none());
+        assert!(locate(&stale, "Reply · Compare").is_none());
+        at(&stale, "Unavailable");
+        host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .await;
+        assert_eq!(host.state.composer.text(), "retain my draft");
+        assert_eq!(
+            host.runtime.repository.load_messages(source).unwrap(),
+            stored
+        );
+    }
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn private_multi_preview_tracks_only_the_active_paragraph_and_expires_on_a_secondary_write() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, first, second) = multi_reply(&provider, mini, |a, b, _| {
+            format!("Check @session:{a}.\n\nTry `{b}` later.")
+        })
+        .await;
+        let source = host.session_id;
+        paint(&mut host, 158);
+        host.handle_terminal_event(linked_chats_key()).await;
+        assert!(focused_session(&host, first));
+        let first_frame = paint(&mut host, 158);
+        at(&first_frame, "Check @Alpha.");
+        assert!(locate(&first_frame, "Try @Beta later.").is_none());
+        host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)))
+            .await;
+        let next = paint(&mut host, 158);
+        at(&next, "Try @Beta later.");
+        assert!(locate(&next, "Check @Alpha.").is_none());
+        assert!(focused_session(&host, second));
+        host.expire_compact_preview();
+        assert!(focused_session(&host, second));
+        host.runtime
+            .repository
+            .set_session_archived(first, true)
+            .unwrap();
+        host.expire_compact_preview();
+        assert!(host.state.overlay.is_none() && host.state.tab_link.is_none());
+        let frame = paint(&mut host, 158);
+        assert!(locate(&frame, "@Alpha").is_none());
+        assert!(locate(&frame, "NEVER_READ_BETA").is_none());
+        assert_eq!(host.session_id, source);
+        assert_eq!(host.state.composer.text(), "retain my draft");
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn a_clipped_reply_cannot_supply_context_even_when_both_ids_are_fully_shown() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, first, second) = multi_reply(&provider, mini, |a, b, _| {
+            format!("Review `{a}` with `{b}`.\n\n{}end", "tail ".repeat(750))
+        })
+        .await;
+        paint(&mut host, 118);
+        host.state.scroll_up(999);
+        let original = paint(&mut host, 118);
+        at(&original, &first.to_string());
+        at(&original, &second.to_string());
+        assert!(locate(&original, "tail end").is_none());
+        host.handle_terminal_event(linked_chats_key()).await;
+        assert!(focused_session(&host, first));
+        let linked = paint(&mut host, 118);
+        at(&linked, "In reply order");
+        assert!(locate(&linked, "Review @Alpha with @Beta.").is_none());
+        assert!(locate(&linked, "NEVER_READ_BETA").is_none());
+    }
+    provider.shutdown();
+}
+
+#[test]
+fn paired_session_command_is_literal_and_requires_an_exact_standalone_id() {
+    use crate::tui::tabs::reply_targets;
+    let id = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    for name in ["opencode", "opencode-rs", "truongcode"] {
+        let raw = format!("東京 `{name} --session {id}` or open `{id}`.");
+        let shown = raw.replace('`', "");
+        let targets = reply_targets(&raw, false).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].visible.start,
+            shown.rfind(&id.to_string()).unwrap()
+        );
+        assert_eq!(&shown[targets[0].visible.clone()], id.to_string());
+        assert!(reply_targets(&raw, true).is_none());
+    }
+    for bad in [
+        format!("Run `opencode --session {id}`"),
+        format!("Run `opencode --session {id}` or open `{other}`."),
+        format!("Run `opencode --session {id}` or open @session:{id}."),
+        format!("Run `opencode --session {id}`\n\nOr open `{id}`."),
+        format!("Run `opencode --session {id} --option` or open `{id}`."),
+        format!("Run `opencode --session {id}` or open `{id}` and `{id}`."),
+        format!("Run `opencode --session {id}` or open `{id}`.txt"),
+        format!("Run `opencode --session {id}` or open `{id}"),
+        format!("Run `opencode --session {id}`;open `{id}`."),
+        format!("Run `other --session {id}` or open `{id}`."),
+        format!("Run `opencode --session {id}` `opencode --session {id}` `{id}`."),
+        format!("Run opencode --session {id} or open `{id}`."),
+    ] {
+        assert!(reply_targets(&bad, false).is_none(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn keyboard_and_pointer_leave_the_session_command_intact_and_link_only_its_standalone_id() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, id, _) = linked_reply_fixture(&provider, mini, |id| {
+            format!("Run `opencode --session {id}` or open `{id}`.")
+        })
+        .await;
+        host.restore_open_tabs();
+        host.rename_session(id, "Parser".into());
+        let source = host.session_id;
+        let original = host.runtime.repository.load_messages(source).unwrap();
+        let frame = paint(&mut host, 164);
+        let arg = at(&frame, "opencode --session ");
+        let command = (arg.0 + "opencode --session ".len() as u16, arg.1);
+        assert!(event(&mut host, mouse(MouseEventKind::Moved, command))
+            .await
+            .is_none());
+        assert!(host.state.selection.hover.is_none());
+        assert!(event(&mut host, mouse(Down(Left), command)).await.is_none());
+        paint(&mut host, 164);
+        assert!(event(&mut host, mouse(Up(Left), command)).await.is_none());
+        assert!(host.state.tab_link.is_none() && host.state.overlay.is_none());
+        paint(&mut host, 164);
+        host.handle_terminal_event(linked_chats_key()).await;
+        assert!(focused_session(&host, id));
+        let linked = paint(&mut host, 164);
+        at(
+            &linked,
+            &format!("Run opencode --session {id} or open @Parser."),
+        );
+        assert!(locate(&linked, "opencode --session @Parser").is_none());
+        host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .await;
+        let frame = paint(&mut host, 164);
+        let open = at(&frame, "or open ");
+        let token = (open.0 + "or open ".len() as u16, open.1);
+        assert!(event(&mut host, mouse(MouseEventKind::Moved, token))
+            .await
+            .is_none());
+        assert!(host.state.selection.hover.is_some());
+        assert!(event(&mut host, mouse(Down(Left), token)).await.is_none());
+        paint(&mut host, 164);
+        assert!(event(&mut host, mouse(Up(Left), token)).await.is_none());
+        assert!(focused_session(&host, id));
+        assert_eq!(host.session_id, source);
+        assert_eq!(
+            host.runtime.repository.load_messages(source).unwrap(),
+            original
+        );
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn private_reply_context_never_reveals_offscreen_unavailable_or_combined_protected_titles() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let mut ids = Vec::new();
+        for name in ["Alpha", "Beta", "Gamma"] {
+            let id = host.session_id;
+            host.rename_session(id, name.into());
+            ids.push(id);
+            host.new_session();
+        }
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        host.state.mini_replay = mini.then_some(10);
+        provider.queue(text_sse(&format!("Join `{a}` and `{b}` with `{c}`.")));
+        submit_draft(&mut host, "Choose a chat").await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        host.restore_open_tabs();
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        paint(&mut host, 188);
+        host.handle_terminal_event(linked_chats_key()).await;
+        let tall = paint(&mut host, 188);
+        at(&tall, "Join @Alpha and @Beta with @Gamma.");
+        let mut compact = Terminal::new(TestBackend::new(188, 8)).unwrap();
+        compact
+            .draw(|frame| render::draw_interactive(frame, &mut host.state))
+            .unwrap();
+        let short = compact.backend().buffer();
+        at(short, "@Alpha · ");
+        assert!(locate(short, "@Gamma").is_none());
+        assert!(locate(short, "Reply · ").is_none());
+        host.handle_terminal_event(esc.clone()).await;
+
+        host.runtime
+            .repository
+            .set_session_archived(c, true)
+            .unwrap();
+        paint(&mut host, 188);
+        host.handle_terminal_event(linked_chats_key()).await;
+        // Discovering that a numbered tab disappeared invalidates the
+        // whole selection. A fresh press sees only the remaining owners.
+        assert!(host.state.overlay.is_none() && host.state.tab_link.is_none());
+        assert!(host.state.tabs.find(c).is_none());
+        let stale = paint(&mut host, 188);
+        assert!(locate(&stale, "@Gamma").is_none());
+        at(&stale, "Mention unavailable");
+        host.handle_terminal_event(linked_chats_key()).await;
+        let archived = paint(&mut host, 188);
+        at(&archived, "Linked chats · 2");
+        at(&archived, &format!("Join @Alpha and @Beta with {c}."));
+        assert!(locate(&archived, "@Gamma").is_none());
+        host.handle_terminal_event(esc).await;
+
+        host.secret_store
+            .set(
+                &host.runtime.workspace_root,
+                "SAFE_TEST_MARKER",
+                "@Alpha and @Beta",
+                EnvSecretScope::Project,
+            )
+            .unwrap();
+        paint(&mut host, 188);
+        host.handle_terminal_event(linked_chats_key()).await;
+        let guarded = paint(&mut host, 188);
+        at(&guarded, "@Alpha · ");
+        at(&guarded, "@Beta · ");
+        assert!(locate(&guarded, "@Alpha and @Beta").is_none());
+        assert!(locate(&guarded, "Reply · ").is_none());
+    }
+    provider.shutdown();
+}

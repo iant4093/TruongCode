@@ -889,3 +889,138 @@ fn redirected_backup_preview_requires_the_private_keyboard_and_leaves_no_account
     assert!(text.contains("Would add 2 saved profiles and keep 0 matching profiles."));
     assert!(!target.paths.auth_file.exists());
 }
+
+const MIGRATION: &str = r#"[
+  {"id":"cred_work","integrationID":"openai","active":true,"label":"synthetic-private","value":{"type":"key","key":"synthetic-key","metadata":{"org":"synthetic-private"}}},
+  {"id":"cred_second","integrationID":"anthropic","active":true,"label":"synthetic-other","value":{"type":"key","key":"synthetic-other"}},
+  {"id":"cred_third","integrationID":"openai","active":false,"label":"synthetic-test","value":{"type":"oauth","access":"synthetic-session","refresh":"synthetic-token"}}
+]"#;
+
+fn opencode_import(lab: &Lab, pipe: bool, preview: bool) -> Pty {
+    let mut cmd = export_command(
+        lab.root.path(),
+        &lab.paths.workspace_root,
+        &["auth", "import", "--opencode", "openai"],
+    );
+    if preview {
+        cmd.arg("--dry-run");
+    }
+    if !pipe {
+        cmd.arg(lab.path());
+    }
+    Pty::attach_input(cmd, false, geometry(24, 120), pipe)
+}
+
+fn written_import(lab: &Lab, pipe: bool, preview: bool) -> Pty {
+    fs::write(lab.path(), MIGRATION).unwrap();
+    let mut term = opencode_import(lab, pipe, preview);
+    if pipe {
+        term.child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(MIGRATION.as_bytes())
+            .unwrap();
+    }
+    term
+}
+
+#[test]
+fn opencode_file_and_stdin_review_require_an_independent_confirmation_before_saving() {
+    for pipe in [false, true] {
+        let lab = Lab::new();
+        let preview = finish_pipe(written_import(&lab, pipe, true), 0);
+        assert!(
+            preview.contains("Would add 1 profile, keep 0 existing and ignore 2 other entries.")
+        );
+        assert!(preview.contains("No profiles changed."));
+        assert!(!preview.contains("Save these API keys") && !preview.contains("cred_work"));
+        assert!(!lab.paths.auth_file.exists());
+        for input in [b"\r".as_slice(), b"\x1b[200~y\r\x1b[201~".as_slice()] {
+            let mut declined = written_import(&lab, pipe, false);
+            declined.wait("Choice: No");
+            declined.send(input);
+            assert!(finish_pipe(declined, 1).contains("Cancelled."));
+            assert!(!lab.paths.auth_file.exists());
+        }
+        let mut approved = written_import(&lab, pipe, false);
+        approved.wait("Choice: No");
+        assert_ne!(flags(&approved.slave), approved.initial);
+        assert!(!lab.paths.auth_file.exists());
+        approved.send(b"y\r");
+        let text = finish_pipe(approved, 0);
+        assert!(
+            text.contains("Imported 1 profile. Kept 0 existing profiles.")
+                && text.contains("https://api.openai.com")
+        );
+        assert!(!text.contains("cred_work"));
+        let auth = lab.store().load().unwrap();
+        assert_eq!(auth.providers.len(), 1);
+        assert!(auth.providers["openai"]
+            .active_profile()
+            .starts_with("opencode-"));
+        assert!(auth.providers["openai"].api_key == "synthetic-key");
+        let before = fs::read(&lab.paths.auth_file).unwrap();
+        let repeated = finish_pipe(written_import(&lab, pipe, false), 0);
+        assert!(repeated.contains("Would add 0 profiles, keep 1 existing"));
+        assert!(!repeated.contains("Save these API keys"));
+        assert!(fs::read(&lab.paths.auth_file).unwrap() == before);
+    }
+}
+
+#[test]
+fn opencode_profile_review_rechecks_the_source_store_and_route_after_confirmation() {
+    for action in ["file", "replaced", "store", "route"] {
+        let lab = Lab::new();
+        let mut term = written_import(&lab, false, false);
+        term.wait("Choice: No");
+        match action {
+            "file" => fs::write(
+                lab.path(),
+                MIGRATION.replace("synthetic-key", "synthetic-new"),
+            )
+            .unwrap(),
+            "replaced" => {
+                fs::rename(lab.path(), lab.root.path().join("previous.json")).unwrap();
+                fs::write(lab.path(), MIGRATION).unwrap();
+            }
+            "store" => lab
+                .store()
+                .save_profile("openai", "mine", "synthetic-local")
+                .unwrap(),
+            _ => {
+                let catalog = lab.paths.user_model_catalog();
+                fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+                fs::write(catalog, CATALOG.replace("alpha", "openai")).unwrap();
+            }
+        }
+        let before = fs::read(&lab.paths.auth_file).ok();
+        term.send(b"y\r");
+        let text = finish_pipe(term, 1);
+        assert!(!text.contains("Imported ") && !text.contains("cred_work"));
+        assert!(fs::read(&lab.paths.auth_file).ok() == before);
+    }
+}
+
+#[test]
+fn malformed_opencode_stdin_never_prompts_or_prints_an_input_fragment() {
+    for source in [
+        "[synthetic-invalid",
+        r#"[{"value":"synthetic-raw"}]"#,
+        "[]",
+        "",
+    ] {
+        let lab = Lab::new();
+        let mut term = opencode_import(&lab, true, false);
+        term.child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+        let text = finish_pipe(term, 1);
+        assert!(text.contains("OpenCode export"));
+        assert!(!text.contains("Choice:") && !text.contains(RESTORE));
+        assert!(!lab.paths.auth_file.exists());
+    }
+}

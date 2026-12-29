@@ -13,6 +13,7 @@ type Check = {
   reviewRows?: ReviewComment[];
   savedReview?: () => ReviewRows;
   externalReviewChange?: boolean;
+  sourceChanged?: boolean;
   reviewRead?: ReviewObservation;
   fileChanged?: (path: string) => boolean;
   preview?: { path: string; digest: Promise<string>; result?: string };
@@ -25,7 +26,9 @@ interface FileOrigin {
   createdAt?: number;
 }
 
-type Origin = FileOrigin | ReviewQuoteOrigin;
+export type ExcerptOwner = Readonly<{ workspace: string; session: string; created: number }>;
+type ExcerptOrigin = { excerpt: ExcerptOwner };
+type Origin = FileOrigin | ReviewQuoteOrigin | ExcerptOrigin;
 interface Checkpoint {
   review?: ReviewEvidence;
   current?: Row;
@@ -48,6 +51,21 @@ type Staged = {
 // Only a real Add to chat gesture carries a source. Never infer a link from
 // the abbreviated label or a copy of the body. This data is never serialized.
 const origins = new WeakMap<QuoteDraft, FileOrigin>();
+// Restored text is deliberately detached. It grants neither navigation
+// nor a way to re-read a file, saved comment or comparison.
+const excerpts = new WeakMap<MessageQuote, ExcerptOrigin>();
+
+export function bindDetachedExcerpt(card: MessageQuote, owner: ExcerptOwner) {
+  excerpts.set(card, { excerpt: owner });
+}
+
+export function isDetachedExcerpt(card: MessageQuote) {
+  return excerpts.has(card);
+}
+
+function originOf(card: MessageQuote) {
+  return excerpts.get(card) ?? origins.get(card) ?? reviewQuoteOrigin(card);
+}
 
 export function sameSourceComment(a?: Row | false, b?: Row | false) {
   return a === b || (!!a && !!b && a.id === b.id && a.workspace === b.workspace &&
@@ -66,6 +84,7 @@ export function inheritSourceQuote(from: QuoteDraft, to: MessageQuote) {
 
 function warning(origin: Origin, check: Checkpoint) {
   if (check.wrongChat) return 'This quote belongs to an earlier chat. Remove it before sending.';
+  if ('excerpt' in origin) return 'Saved excerpt. It may be out of date.';
   if ('owner' in origin) {
     const stale = check.review && reviewQuoteWarning(origin, check.review);
     return stale ?? (check.retry ? 'Review the comment before retrying.' : null);
@@ -83,7 +102,7 @@ function warning(origin: Origin, check: Checkpoint) {
 }
 
 export function sourceQuoteReview(checks: SourceQuoteChecks | undefined, quote: MessageQuote) {
-  const origin = origins.get(quote) ?? reviewQuoteOrigin(quote);
+  const origin = originOf(quote);
   const check = origin && checks?.get(origin);
   if (!check) return null;
   const message = warning(origin, check);
@@ -108,7 +127,7 @@ export function needsSourceReview({ sourceChecks, quotes }: Staged) {
 }
 
 export function keepSourceQuote<S extends Staged>(state: S, quote: MessageQuote): S {
-  const origin = origins.get(quote) ?? reviewQuoteOrigin(quote);
+  const origin = originOf(quote);
   const check = origin && state.sourceChecks.get(origin);
   if (!check || check.approved === quote || !state.quotes.includes(quote) ||
       quote.commentDraft !== undefined || !sourceQuoteReview(state.sourceChecks, quote)?.canKeep) return state;
@@ -131,10 +150,23 @@ export function checkSourceQuotes<S extends Staged>(state: S, check: Check = {})
   let reviewRecord: ReviewRows | undefined;
   let count = 0;
   for (const quote of quotes) {
-    const origin = origins.get(quote) ?? reviewQuoteOrigin(quote);
+    const origin = originOf(quote);
     if (!origin) continue;
     count++;
     const before = sourceChecks.get(origin);
+    if ('excerpt' in origin) {
+      const { workspace, session, created } = origin.excerpt;
+      const wrongChat = board.workspacePath !== workspace || board.activeSessionId !== session ||
+        board.activeSession?.created_at !== created;
+      // A previous decision does not cover another restoration, a retry,
+      // a new source notification or a changed card.
+      if (before && before.wrongChat === wrongChat && (!before.approved || before.approved === quote) &&
+          !check.retry && !check.fileChanged && !check.externalReviewChange &&
+          !check.reviewRows && !check.sourceChanged) continue;
+      updated ??= new Map(sourceChecks);
+      updated.set(origin, { wrongChat });
+      continue;
+    }
     if ('owner' in origin) {
       const { owner } = origin;
       const wrongChat = board.workspacePath !== owner.workspace || board.activeSessionId !== owner.sessionId ||
@@ -189,7 +221,7 @@ export function checkSourceQuotes<S extends Staged>(state: S, check: Check = {})
   if (!updated && count === sourceChecks.size) return state;
   updated ??= new Map(sourceChecks);
   for (const origin of updated.keys()) {
-    if (!quotes.some(quote => (origins.get(quote) ?? reviewQuoteOrigin(quote)) === origin)) updated.delete(origin);
+    if (!quotes.some(quote => originOf(quote) === origin)) updated.delete(origin);
   }
   return { ...state, sourceChecks: updated };
 }

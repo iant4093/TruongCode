@@ -11,7 +11,7 @@ use crossterm::{
 };
 use std::{io, ops::ControlFlow, time::Duration};
 
-/// Both callers check all three terminals before requesting confirmation.
+/// Callers check all three terminals before requesting confirmation.
 /// Enter raw mode before displaying the question, then restore it before
 /// the caller rechecks the reviewed identity or performs any operation.
 pub(super) fn ask(question: &str) -> io::Result<bool> {

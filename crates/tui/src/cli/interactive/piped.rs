@@ -29,10 +29,11 @@ pub(super) fn take(flag: Option<String>) -> Result<(Keyboard, Option<String>, us
     Ok((keys, text, bytes))
 }
 
-/// Only a completed stream may be followed by a password prompt. Keep the
-/// ciphertext reader separate from Rust's process-wide buffered stdin.
+/// Only a completed stream may be followed by an interactive prompt. Keep
+/// the bounded reader separate from Rust's process-wide buffered stdin.
 pub(in crate::cli) fn with_backup_input<T>(
     limit: usize,
+    opencode: bool,
     restore: impl FnOnce(&[u8]) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     use std::time::{Duration, Instant};
@@ -43,9 +44,11 @@ pub(in crate::cli) fn with_backup_input<T>(
     use zeroize::Zeroizing;
 
     let terminal = || {
-        CliError::Message(
-            "Redirect an encrypted backup on stdin and keep stdout and stderr on the same interactive terminal for passphrase entry.".into(),
-        )
+        CliError::Message(if opencode {
+            "Redirect your OpenCode export on stdin and keep stdout and stderr on the same interactive terminal to review it."
+        } else {
+            "Redirect an encrypted backup on stdin and keep stdout and stderr on the same interactive terminal for passphrase entry."
+        }.into())
     };
     if io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal() {
         return Err(terminal());
@@ -56,7 +59,7 @@ pub(in crate::cli) fn with_backup_input<T>(
     let deadline = Instant::now() + Duration::from_secs(60);
     let timeout = || {
         CliError::Message(
-            "Timed out waiting for the encrypted backup. Finish writing it and close stdin.".into(),
+            "Timed out waiting for the backup. Finish writing it and close stdin.".into(),
         )
     };
     loop {
@@ -73,7 +76,7 @@ pub(in crate::cli) fn with_backup_input<T>(
                 io::ErrorKind::Interrupted => {
                     CliError::Message("Backup input was interrupted.".into())
                 }
-                _ => CliError::Message("Could not read the encrypted backup from stdin.".into()),
+                _ => CliError::Message("Could not read the backup from stdin.".into()),
             }
         })?;
         if count == 0 {
@@ -86,7 +89,12 @@ pub(in crate::cli) fn with_backup_input<T>(
     }
     if bytes.is_empty() {
         return Err(CliError::Message(
-            "No encrypted backup received on stdin.".into(),
+            if opencode {
+                "No OpenCode export received on stdin."
+            } else {
+                "No encrypted backup received on stdin."
+            }
+            .into(),
         ));
     }
     drop(source);

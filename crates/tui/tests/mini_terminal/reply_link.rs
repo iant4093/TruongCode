@@ -24,10 +24,16 @@ async fn a_single_open_destination_keeps_the_other_literal_in_private_review() {
     check_reply_set(true, Other::Sentence).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_live_destinations_in_one_sentence_stay_in_the_private_reply_picker() {
+    check_reply_set(true, Other::Both).await;
+}
+
 enum Other {
     None,
     Paragraph,
     Sentence,
+    Both,
 }
 
 async fn check_reply_set(inline: bool, location: Other) {
@@ -49,11 +55,38 @@ async fn check_reply_set(inline: bool, location: Other) {
         } else {
             shown.clone()
         };
-        let other = format!("@session:{}", uuid::Uuid::new_v4());
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(target).unwrap();
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let sibling = matches!(location, Other::Both).then(|| {
+            let row = db
+                .create_session(
+                    &NewSession::new(normalize_path(&local), "fixture").with_title("OTHER_DEST"),
+                )
+                .unwrap();
+            db.append_message(&Message::text(
+                row.id,
+                Role::Assistant,
+                "NEVER_INCLUDE_SIBLING_HISTORY",
+                row.created_at,
+            ))
+            .unwrap();
+            (row.id, db.load_messages(row.id).unwrap())
+        });
+        let other = sibling.as_ref().map_or_else(
+            || format!("@session:{}", uuid::Uuid::new_v4()),
+            |(id, _)| id.to_string(),
+        );
         let mut review = String::from("Review @private_title, please.");
         match location {
             Other::None => {}
             Other::Paragraph => reply = format!("東京 {other}.\n\n{reply}"),
+            Other::Both => {
+                reply.push_str(&format!(" Or `{other}`."));
+                review.push_str(" Or @OTHER_DEST.");
+            }
             Other::Sentence => {
                 let tail = format!(" Or {other}.");
                 reply.push_str(&tail);
@@ -74,11 +107,6 @@ async fn check_reply_set(inline: bool, location: Other) {
             .unwrap()
             .replace(placeholder, server.base_url());
         fs::write(&models, catalog).unwrap();
-        let paths =
-            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
-        let db = SqliteRepository::open(database_path(&paths)).unwrap();
-        let before = db.load_messages(target).unwrap();
-        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
         let source = db
             .create_session(
                 &NewSession::new(normalize_path(&local), "fixture").with_title("ANSWER_SOURCE"),
@@ -96,6 +124,18 @@ async fn check_reply_set(inline: bool, location: Other) {
         let mut term = Pty::attach(cmd, false);
         let mut screen = WorkbenchScreen::new();
         screen.wait(&mut term, &["RECENT_REPLY", "fixture"]);
+        if sibling.is_some() {
+            term.send(if mode == "mini" { b"\x12" } else { b"\x0c" });
+            screen.wait(&mut term, &["sessions ·"]);
+            term.send(b"\x1b[200~OTHER_DEST\x1b[201~");
+            screen.wait(&mut term, &["OTHER_DEST"]);
+            term.send(b"\r");
+            screen.check(
+                &mut term,
+                &["NEVER_INCLUDE_SIBLING_HISTORY", "ready"],
+                &["RECENT_REPLY"],
+            );
+        }
         term.send(if mode == "mini" { b"\x12" } else { b"\x0c" });
         screen.wait(&mut term, &["sessions ·"]);
         term.send(b"\x1b[200~ANSWER_SOURCE\x1b[201~");
@@ -124,6 +164,19 @@ async fn check_reply_set(inline: bool, location: Other) {
                 &["Linked chats", "@private_title", &review, "Enter open"],
                 &["RECENT_REPLY"],
             );
+            if sibling.is_some() {
+                screen.check(
+                    &mut term,
+                    &["› @private_title", &review],
+                    &["NEVER_INCLUDE_SIBLING_HISTORY"],
+                );
+                term.send(b"\x1b[B");
+                screen.check(
+                    &mut term,
+                    &["› @OTHER_DEST", &review],
+                    &["NEVER_INCLUDE_SIBLING_HISTORY", "RECENT_REPLY"],
+                );
+            }
             term.send(b"\x1b");
             screen.check(
                 &mut term,
@@ -148,6 +201,9 @@ async fn check_reply_set(inline: bool, location: Other) {
         term.shutdown();
         assert_eq!(server.request_count(), 1);
         assert_eq!(db.load_messages(target).unwrap(), before);
+        if let Some((id, messages)) = sibling {
+            assert_eq!(db.load_messages(id).unwrap(), messages);
+        }
         let rows = db.load_messages(source.id).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(
@@ -165,6 +221,8 @@ async fn check_reply_set(inline: bool, location: Other) {
             &reply,
             "Enter opens mentioned chat",
             "@private_title",
+            "@OTHER_DEST",
+            "NEVER_INCLUDE_SIBLING_HISTORY",
             &review,
             "Click to review",
             "RECENT_REPLY",

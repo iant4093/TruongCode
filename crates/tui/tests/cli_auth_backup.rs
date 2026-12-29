@@ -125,3 +125,62 @@ async fn auth_import_without_a_keyboard_refuses_a_held_stdin_before_reading() {
     assert!(!error.contains("synthetic-") && !error.contains("Backup passphrase:"));
     assert!(!config.exists() && !data.join("opencode-rs/auth.toml").exists());
 }
+
+#[test]
+fn opencode_import_requires_a_selected_provider_private_terminal_and_no_secret_flags() {
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            ["opencode-rs", "auth", "import"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(parse(&["--opencode", "openai", "--dry-run", "profiles.json"]).is_ok());
+    assert!(parse(&["--opencode", "anthropic"]).is_ok());
+    assert!(parse(&["--opencode"]).is_err());
+    for flag in [
+        "--key",
+        "--password",
+        "--passphrase",
+        "--yes",
+        "--all",
+        "--force",
+    ] {
+        assert!(parse(&["--opencode", "openai", flag, "unsafe"]).is_err());
+    }
+    let text = parse(&["--help"])
+        .unwrap_err()
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for expected in [
+        "--opencode <PROVIDER>",
+        "OpenCode auth export JSON",
+        "contains secrets",
+        "Existing selections stay",
+        "metadata",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    for source in [None, Some("synthetic-private-file.json")] {
+        let result = Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .args(["auth", "import", "--opencode", "openai", "--dry-run"])
+            .args(source)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let text = String::from_utf8(result.stderr).unwrap();
+        assert!(text.contains("interactive terminal"), "{text}");
+        assert!(!text.contains("synthetic-private"));
+        assert!(!tmp.path().join("data/opencode-rs/auth.toml").exists());
+    }
+}

@@ -156,6 +156,7 @@ import {
   type PendingAttachment,
 } from '../lib/attachments';
 import { HeldControl } from './UnsentMessages';
+import { isHeldQuote } from '../lib/parkedQuotes';
 import {
   attachmentChoices, changedRange, insertAttachmentMention, matchingAttachments,
   moveAttachmentMarks, removeAttachmentMentions,
@@ -226,7 +227,7 @@ import {
   type QuoteCommentAction,
 } from '../lib/messageQuotes';
 import { reviewQuoteTarget } from '../lib/reviewCommentReveal';
-import { sourceQuoteReview, sourceQuoteTarget, type SourceQuoteChecks } from '../lib/sourceCommentQuotes';
+import { isDetachedExcerpt, sourceQuoteReview, sourceQuoteTarget, type SourceQuoteChecks } from '../lib/sourceCommentQuotes';
 import { QuoteCommentEditor } from './QuoteCommentEditor';
 import type { CommentProject } from '../lib/commentFiles';
 import type { FollowUpBehavior } from '../lib/preferences';
@@ -362,7 +363,8 @@ function QuoteLocation({ quote, checks, onFile, onReview, disabled }: {
   );
 }
 
-function QuotePreview({ quote, checks, onKeep, disabled }: {
+function QuotePreview({ quote, checks, onKeep, disabled, controlKey }: {
+  controlKey?: string;
   quote: MessageQuote;
   checks?: SourceQuoteChecks;
   onKeep?: (quote: MessageQuote) => void;
@@ -376,11 +378,12 @@ function QuotePreview({ quote, checks, onKeep, disabled }: {
         <div className="composer-quote-review" data-review-needed={!review.approved || undefined}>
           <span role="status">{review.message}</span>
           {review.canKeep && onKeep && (
-            <button type="button" className="composer-quote-action" disabled={disabled}
+            <HeldControl guard={isDetachedExcerpt(quote)} key={isDetachedExcerpt(quote) ? controlKey : undefined}
+              className="composer-quote-action" disabled={disabled}
               aria-disabled={review.approved}
-              onPointerDown={() => { press.current = checks ?? null; }}
-              onPointerCancel={() => { press.current = null; }}
-              onKeyDown={event => {
+              onPointerDownCapture={() => { press.current = checks ?? null; }}
+              onPointerCancelCapture={() => { press.current = null; }}
+              onKeyDownCapture={event => {
                 if (event.key !== 'Enter' && event.key !== ' ') return;
                 if (event.repeat) event.preventDefault();
                 else press.current = checks ?? null;
@@ -391,7 +394,7 @@ function QuotePreview({ quote, checks, onKeep, disabled }: {
                 if (!review.approved && (!pressed || pressed === checks)) onKeep(quote);
               }}>
               {review.approved ? 'Quoted text kept' : 'Keep quoted text'}
-            </button>
+            </HeldControl>
           )}
         </div>
       )}
@@ -1879,7 +1882,7 @@ function ComposerImpl({
   const hold = busy && onHold && currentPrompt && mentionable && !workspaceReview && !sessionFindOpen;
   // Quotes and files share a small scroll area in compact windows. Expose
   // the new manual action once, leaving focus and subsequent scrolling alone.
-  const heldTray = hold && hasQuotes ? attachments[0]?.id : undefined;
+  const heldTray = hold && hasQuotes ? attachments[0]?.id ?? quotes[0]?.id : undefined;
   const revealedTray = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
     if (!heldTray || revealedTray.current === heldTray) return;
@@ -1896,7 +1899,8 @@ function ComposerImpl({
     </span>
   );
   const busyHint = queueReview ? 'Enter reviews the first queued prompt' :
-    hold ? 'Send files when idle' : keys.busy;
+    quotes.some(isHeldQuote) ? 'Send restored quotes when idle' :
+    hold && attachments.length ? 'Send files when idle' : keys.busy;
   // Quick Open covers the editor. Only inspect the selection while it is
   // covered. The ordinary insertion target below still owns the edit.
   useImperativeHandle(quickMentionField, () => () => {
@@ -2890,6 +2894,12 @@ function ComposerImpl({
       }
       return;
     }
+    // A recovered quote requires an explicit Send. Route queue keys to
+    // the app's guard before any idle attachment fallback can send instead.
+    if ((binding === 'composerQueue' || binding === 'composerQueueFirst') && quotes.some(isHeldQuote)) {
+      if (!locked && !cancelling && !attachmentBusy && !reader.current) onQueue();
+      return;
+    }
     if (review) {
       if ((goal || turn) && (binding === 'composerQueue' || binding === 'composerQueueFirst')) return;
       if (turn && (busy || !canSend || binding === 'composerInPlace')) return;
@@ -3323,7 +3333,7 @@ function ComposerImpl({
                       <X size={12} strokeWidth={2} aria-hidden="true" />
                     </button>
                   </div>
-                  <QuotePreview quote={quote} checks={sourceChecks} onKeep={onKeepSourceQuote}
+                  <QuotePreview quote={quote} checks={sourceChecks} onKeep={onKeepSourceQuote} controlKey={holdKey}
                     disabled={locked || quoteCommentLocked || editingComment} />
                   {onQuoteComment && quote.commentDraft !== undefined ? (
                     <QuoteCommentEditor
@@ -3361,27 +3371,28 @@ function ComposerImpl({
                 attachmentBusy === 'document' ? 'Reading PDF…' : 'Optimizing image…'}</span>
             </div>
           )}
-          {attachments.length > 0 && (
+          {(attachments.length > 0 || (hasQuotes && hold)) && (
             <div
               className="composer-attachments"
               role="group"
-              aria-label={`Attached files (${attachments.length} of ${MAX_ATTACHMENT_COUNT})`}
-              data-testid="composer-attachments"
+              aria-label={attachments.length ? `Attached files (${attachments.length} of ${MAX_ATTACHMENT_COUNT})` : 'Hold a quoted follow-up'}
+              data-testid={attachments.length ? 'composer-attachments' : 'composer-quote-hold'}
             >
               {hold && (
                 <span className="composer-hold" key={holdKey}>
                   <HeldControl className="button" aria-describedby={holdHint}
-                    title="Keep this draft and its attachments in this window for manual review"
+                    title={hasQuotes ? 'Keep this draft and its quotes in this window for manual review'
+                      : 'Keep this draft and its attachments in this window for manual review'}
                     onClick={() => { if (!reader.current && currentPrompt()) onHold(); }}>
                     Hold for review
                   </HeldControl>
-                  {onQueueFiles && <HeldControl className="button" aria-describedby={holdHint}
+                  {!hasQuotes && onQueueFiles && <HeldControl className="button" aria-describedby={holdHint}
                     title="Send with these files when this turn completes in the current chat"
                     onClick={() => { if (!reader.current && currentPrompt()) onQueueFiles(); }}>
                     Queue after turn
                   </HeldControl>}
                   <span id={holdHint}>Lost on close or reload</span>
-                  {attachmentCount}
+                  {attachments.length > 0 && attachmentCount}
                 </span>
               )}
               {choices.map(({ attachment, label, position }) =>

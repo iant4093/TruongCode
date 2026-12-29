@@ -1038,7 +1038,7 @@ pub enum AuthCommand {
         #[arg(short, long, value_name = "FILE")]
         output: PathBuf,
     },
-    /// Restore encrypted profiles in a terminal. Keeps existing profiles and active selections.
+    /// Restore encrypted profiles or import OpenCode keys. Keeps existing profiles and active selections.
     Import {
         /// File from auth export. Omit to read encrypted bytes from redirected stdin.
         ///
@@ -1048,7 +1048,17 @@ pub enum AuthCommand {
         /// the same terminal and enter the passphrase there only when prompted.
         /// Input must finish within one minute with no pause longer than five seconds.
         file: Option<PathBuf>,
-        /// Check the encrypted backup and count new and existing profiles without saving.
+        /// Import API keys for one bundled provider from your OpenCode auth export JSON.
+        ///
+        /// Use a trusted file or redirect the JSON on stdin. The input contains secrets.
+        /// Run auth import --opencode openai --dry-run accounts.json to preview.
+        /// Review the provider and counts in a terminal before saving. Custom routes and
+        /// environment-only providers are rejected. Each source ID gets a stable opencode-
+        /// profile name. New providers require an active key. Existing selections stay.
+        /// Labels, metadata, OAuth accounts and other providers are not imported.
+        #[arg(long, value_name = "PROVIDER")]
+        opencode: Option<String>,
+        /// Check the input and count new and existing profiles without saving.
         #[arg(long)]
         dry_run: bool,
     },
@@ -4715,7 +4725,11 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
             all,
             output,
         } => auth_backup::export(provider.as_deref(), all, &output),
-        AuthCommand::Import { file, dry_run } => auth_backup::import(file.as_deref(), dry_run),
+        AuthCommand::Import {
+            file,
+            dry_run,
+            opencode,
+        } => auth_backup::import(file.as_deref(), dry_run, opencode.as_deref()),
         AuthCommand::Login(args) => login_command(args).await,
         AuthCommand::Switch { provider, profile } => auth::switch_command(provider, profile),
         AuthCommand::Logout {

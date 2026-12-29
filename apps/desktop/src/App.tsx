@@ -407,7 +407,7 @@ import {
 } from './lib/sourceComments';
 import { useSourceCommentStorage } from './lib/sourceCommentStorage';
 import {
-  bindSourceQuote, checkSourceQuotes, hasSourceQuote, keepSourceQuote, needsSourceReview, sameSourceComment, sourceQuoteTarget,
+  bindSourceQuote, checkSourceQuotes, hasSourceQuote, isDetachedExcerpt, keepSourceQuote, needsSourceReview, sameSourceComment, sourceQuoteTarget,
   type SourceQuoteChecks,
 } from './lib/sourceCommentQuotes';
 import {
@@ -669,7 +669,7 @@ import {
 } from './lib/sidebarProjects';
 import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle, upsertSession, validateSessionTitle } from './lib/sessions';
 import {
-  copyableSessionTitle, normalizeSessionId, sessionLinkLabel, sessionLinkTitle, sessionMentionDirectory,
+  copyableSessionTitle, normalizeSessionId, sessionLinkPresentation, sessionMentionDirectory,
 } from './lib/sessionMentions';
 import {
   destination,
@@ -963,7 +963,8 @@ import {
   reconcileAttachments, stillSaved, visibleForHold, withoutQuotes, type ParkedFiles,
 } from './lib/parkedAttachments';
 import {
-  holdQuotes, inheritQuoteOrigin, isHeldQuote, rememberQuoteOrigin, sameQuoteSources, verifyHeldQuotes, verifyParkedQuotes,
+  holdQuotes, inheritQuoteOrigin, isHeldQuote, rememberAddedExcerpt, rememberQuoteOrigin,
+  sameQuoteSources, verifyHeldQuotes, verifyParkedQuotes,
 } from './lib/parkedQuotes';
 import type { WorkspaceContextRead } from './lib/workspaceContext';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
@@ -3368,7 +3369,9 @@ export function App() {
     }
     if (next.quotes !== previous.quotes || next.sourceComments !== previous.sourceComments || promptOwnerChanged) {
       const added = next.quotes.length > previous.quotes.length;
-      next = checkSourceQuotes(next, added ? { savedReview: readReviewQuoteRows } : undefined);
+      next = checkSourceQuotes(next, {
+        savedReview: added ? readReviewQuoteRows : undefined, sourceChanged: next.sourceComments !== previous.sourceComments,
+      });
     }
     const reveal = next.fileViewerComment;
     if (reveal && (!next.fileViewerOpen || next.fileViewerFile !== reveal.file ||
@@ -3910,7 +3913,7 @@ export function App() {
         update(s => checkSourceQuotes(s, { savedReview: readReviewQuoteRows, externalReviewChange: true }));
       }
       if (event.key === SOURCE_COMMENTS_KEY || event.key === LEGACY_SOURCE_COMMENTS_KEY || event.key === null) {
-        update(s => checkSourceQuotes(s, { saved: readSourceRecord }));
+        update(s => checkSourceQuotes(s, { saved: readSourceRecord, sourceChanged: true }));
       }
     };
     window.addEventListener('storage', onStorage);
@@ -10437,7 +10440,7 @@ export function App() {
 
   function offerAttachmentHold(s: AppState, primary = primaryComposerAvailable(s)) {
     const id = s.board.activeSessionId;
-    return !!id && s.board.busy && s.pendingAttachments.length > 0 && !s.fast && !s.mcpBinding &&
+    return !!id && s.board.busy && !s.fast && !s.mcpBinding &&
       !s.secretReview && !s.setupFromComposer && !queueControlsLocked(s) && primary &&
       snapshotAllowed(s) && runningSessionIdsOf(s.board).includes(id) && canHoldFiles(s);
   }
@@ -10740,6 +10743,7 @@ export function App() {
   async function handleSend(source?: DirectSubmit) {
     flushPendingDeltas();
     const cur = ref.current;
+    if (source === 'queue-fallback' && needsDirectSend(cur)) return;
     if (editingQuoteComment(cur.quotes) || cur.attachmentRead || cur.selection || cur.switchingEffort) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeDesktopAction(cur, source !== 'queue-fallback')) return;
     const speed = source !== 'queue-fallback' && !cur.draft.trimStart().startsWith('/') ? cur.fast : null;
@@ -14712,6 +14716,7 @@ export function App() {
     const owner = shown.owner(id);
     if (owner === null) return;
     const target = shown.get(id);
+    const { label, title: hint } = sessionLinkPresentation(id, shown);
     const { activeSessionId, activeSession, workspacePath } = ref.current.board;
     const mount = replyMount.current;
     const sequence = ++chipMenuSequence.current;
@@ -14727,8 +14732,8 @@ export function App() {
           s.board.activeSession?.created_at !== activeSession?.created_at ||
           !workbenchInputAvailable(s) || s.workspaceDock.expanded ||
           !s.board.turns.includes(turn) || !chip.current() ||
-          anchor.textContent !== sessionLinkLabel(id, target?.title) ||
-          anchor.title !== sessionLinkTitle(id, target) || !currentSessionLink(s, id, owner)) return false;
+          anchor.textContent !== label ||
+          anchor.title !== hint || !currentSessionLink(s, id, owner)) return false;
       const saved = readSessionState();
       if (!saved || saved.hidden.includes(id) || saved.archived.includes(id)) return false;
       if (shown.sameSources(s.board, s.overview)) return true;
@@ -19934,7 +19939,8 @@ export function App() {
    * strands on the menu/diff/page after the capture; transcript quotes keep
    * the T46 rule (only focus when the prompt is empty). Returns whether a
    * card was added.
-   * Quotes are in-memory only and never written to localStorage.
+   * The cards live in this window. Explicit text queueing stores the
+   * composed prompt, while restored excerpts require a direct send.
    */
   const handleAddQuote = useCallback((draft: QuoteDraft) => {
     const cur = ref.current;
@@ -19961,7 +19967,12 @@ export function App() {
       return false;
     }
     if (fromSurface && !revealWorkbench()) return false;
-    if (!fromSurface && result.quote) rememberQuoteOrigin(result.quote, cur.board);
+    if (result.quote) {
+      if (!fromSurface) rememberQuoteOrigin(result.quote, cur.board);
+      else if ((fromViewer || draft.role === 'review' || draft.role === 'review-comment') && snapshotAllowed(cur)) {
+        rememberAddedExcerpt(result.quote, cur.board);
+      }
+    }
     update((s) => ({
       ...s,
       quotes: result.quotes,
@@ -19986,6 +19997,7 @@ export function App() {
     if (cur.composerOwner !== state.composerOwner || cur.sourceChecks !== state.sourceChecks ||
         cur.preferences.activeTabId !== state.preferences.activeTabId || quoteCommentLocked(cur) ||
         !primaryComposerAvailable(cur) || editingQuoteComment(cur.quotes) || !cur.quotes.includes(quote)) return;
+    if (isDetachedExcerpt(quote) && (!visibleHoldEditor(cur) || !snapshotAllowed(cur) || sendInFlightRef.current)) return;
     const checked = checkSourceQuotes(cur, savedQuoteRecords);
     update(() => checked === cur ? keepSourceQuote(cur, quote) : checked);
     if (checked !== cur) pushToast('warning', 'The comment changed again. Review the quote.');
@@ -26674,6 +26686,7 @@ export function App() {
                   state.composerRevision, state.selectionRevision])}
                 count={parkedFiles.files.length}
                 quotes={parkedFiles.quotes?.cards.length}
+                excerpts={parkedFiles.quotes?.cards.some(isDetachedExcerpt)}
                 resolve={restore => resolveAttachments(parkedFiles, restore)}
               />
             )}

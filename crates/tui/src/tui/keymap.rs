@@ -122,6 +122,7 @@ actions! {
     HistoryNext => ("prompt.history.next","Next prompt at the bottom row","down"),
     PromptMedia => ("prompt.images.view","View draft attachments","none"),
     PromptEditor => ("prompt.editor","Edit draft in external editor","<leader>e"),
+    ClearEditorContext => ("prompt.editor_context.clear","Clear editor context","<leader>h"),
     QueuePrompt => ("prompt.queue","Queue prompt during a turn","<leader>return"),
     BusySteer => ("prompt.steer.busy","Steer an active turn with Enter","none"),
     QueuedSteer => ("prompt.steer.queued","Steer a queued line with Enter","none"),
@@ -314,6 +315,7 @@ impl Action {
             "opencode.settings" => "settings.open",
             "session.toggle.thinking" => "session.thinking.toggle",
             "editor_open" => "prompt.editor",
+            "prompt_editor_context_clear" => "prompt.editor_context.clear",
             "prompt_stash" => "prompt.stash",
             "input_clear" => "prompt.clear",
             "prompt_queue" => "prompt.queue",
@@ -622,6 +624,13 @@ impl Keymap {
     pub(super) fn editor_key(&self, key: KeyEvent, leader: bool) -> bool {
         self.bound(Stroke::pressed(key, leader))
             .is_some_and(Action::editor)
+    }
+
+    pub(super) fn clear_editor_suffix(&self, key: KeyEvent) -> bool {
+        let stroke = Stroke::pressed(key, true);
+        self.active(Action::ClearEditorContext)
+            .iter()
+            .any(|key| key.matches(stroke))
     }
 
     pub(super) fn prompt_editor_suffix(&self, key: KeyEvent) -> bool {

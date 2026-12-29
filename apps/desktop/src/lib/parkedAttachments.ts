@@ -13,7 +13,7 @@ import { normalizeSessionId } from './sessionMentions';
 import { readSessionState, SESSION_STATE_STORAGE_KEY, type SessionUiState } from './sessionState';
 import { validAccessWorkspace } from './workspaceAccess';
 import type { MessageQuote } from './messageQuotes';
-import { canHoldQuotes, parkQuotes, type ParkedQuotes } from './parkedQuotes';
+import { canHoldQuotes, hasAddedExcerpt, parkQuotes, type ParkedQuotes } from './parkedQuotes';
 import type { UnsentMessage } from './sendRecovery';
 import type { WorkbenchState } from './workbench';
 
@@ -101,7 +101,7 @@ export function heldAfterExternalEdit(rows: readonly UnsentMessage[], event: Sto
 
 export function canHoldFiles(s: Display) {
   const id = s.board.activeSessionId;
-  return !!id && s.pendingAttachments.length > 0 && !s.attachmentRead &&
+  return !!id && (s.pendingAttachments.length > 0 || !!s.quotes?.some(hasAddedExcerpt)) && !s.attachmentRead &&
     (!s.quotes?.length || canHoldQuotes(s.quotes)) &&
     !s.pendingSessionId && !s.shellMode && !s.setupReconfigure && !s.sendingTurnId &&
     !s.retainedSubmission && s.historyCursor === null && s.draft.length <= MAX_DRAFT_LENGTH &&
@@ -111,6 +111,7 @@ export function canHoldFiles(s: Display) {
 
 export function heldFiles(s: Display) {
   if (!canHoldFiles(s)) return;
+  if (!s.pendingAttachments.length) return [];
   const saved = snapshot(s.pendingAttachments, s.draft, saveMarks(s.pendingAttachments));
   if (!saved || saved.files.some((file, i) =>
       (file.mentions?.length ?? 0) !== (s.pendingAttachments[i].mentions?.length ?? 0))) return;

@@ -3,9 +3,10 @@ import { useEffect, useRef, type MouseEvent } from 'react';
 
 /** Only a count reaches this surface. The regular tray displays names and
  * thumbnails after an explicit restore, with the current model's checks. */
-export function ParkedAttachments({ count, quotes = 0, resolve }: {
+export function ParkedAttachments({ count, quotes = 0, excerpts = false, resolve }: {
   count: number;
   quotes?: number;
+  excerpts?: boolean;
   resolve: (restore: boolean) => void;
 }) {
   const press = useRef<HTMLButtonElement | null>(null);
@@ -46,7 +47,8 @@ export function ParkedAttachments({ count, quotes = 0, resolve }: {
     }}>
     <div role="status">
       <strong>{label}</strong>
-      <span className="muted">This window only. Restore before editing.</span>
+      <span className="muted">{excerpts ? 'This window only. Restore to check the quoted text.'
+        : 'This window only. Restore before editing.'}</span>
     </div>
     <button type="button" className="button" aria-label={'Restore unsent ' + kind}
       onClick={event => action(event, true)}>

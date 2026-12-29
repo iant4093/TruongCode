@@ -91,6 +91,47 @@ fn pip_profile_defaults_yield_to_other_keys_and_block_unreachable_media() {
 }
 
 #[test]
+fn editor_context_clear_preserves_the_imported_spelling_and_other_actions() {
+    let raw = r#"{"keybinds":{"prompt_editor_context_clear":["f5","<leader>z"],"editor_open":"<leader>e"}}"#;
+    let map: Keymap = serde_json::from_str(raw).unwrap();
+    let action = Action::ClearEditorContext;
+    assert_eq!(Action::from_id("prompt_editor_context_clear"), Some(action));
+    assert_eq!(action.id(), "prompt.editor_context.clear");
+    assert_eq!(map.label_for(action, "F11"), "F5 / F11 Z");
+    let saved = map
+        .1
+        .as_ref()
+        .unwrap()
+        .encoded(Some((action, Some(&[]))))
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(value["keybinds"]["prompt_editor_context_clear"], "none");
+    assert_eq!(value["keybinds"]["editor_open"], "<leader>e");
+    assert!(value["keybinds"].get(action.id()).is_none());
+    let saved: Keymap = serde_json::from_slice(&saved).unwrap();
+    assert!(saved.active(action).is_empty());
+    assert_eq!(
+        saved
+            .revised(action, None)
+            .unwrap()
+            .label_for(action, "Ctrl+X"),
+        "Ctrl+X H"
+    );
+    for invalid in [
+        r#"{"prompt.editor_context.clear":"none","prompt_editor_context_clear":"none"}"#,
+        r#"{"prompt.editor_context.clear":"<leader>z","session.list":"<leader>z"}"#,
+        r#"{"prompt.editor_context.clear":"h"}"#,
+        r#"{"prompt.editor_context.clear":"<leader>enter"}"#,
+        r#"{"prompt.editor_context.clear":"ctrl+c"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn external_editor_profile_preserves_opencode_alias_and_rejects_duplicate_routes() {
     let raw = r#"{"keybinds":{"editor_open":["<leader>e","<leader>z"],"session.list":"f4"}}"#;
     let map: Keymap = serde_json::from_str(raw).unwrap();

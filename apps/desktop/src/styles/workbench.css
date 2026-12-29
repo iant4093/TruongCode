@@ -4749,6 +4749,66 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
 
 .permission-file-preview {
   min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 8px;
+}
+
+.permission-file-preview .permission-file-summary {
+  grid-row: 1;
+  align-self: center;
+  margin: 0;
+}
+
+.permission-review-size {
+  grid-area: 1 / 2;
+  align-self: center;
+  min-height: 26px;
+  padding: 4px 7px;
+  font-size: 11.5px;
+}
+
+.permission-file-preview .permission-file-body {
+  grid-area: 2 / 1 / auto / -1;
+  min-width: 0;
+  overflow-anchor: none;
+}
+
+.permission-dialog.permission-reading {
+  width: calc(100% - 24px);
+  height: calc(100% - 24px);
+  max-height: calc(100% - 24px);
+  display: flex;
+  flex-direction: column;
+}
+
+.permission-reading > * {
+  flex: none;
+}
+
+.permission-reading .permission-detail {
+  flex: 1 0 236px;
+  min-height: 0;
+  overflow: auto;
+}
+
+.permission-reading .permission-row {
+  flex: none;
+}
+
+.permission-reading .permission-file-preview {
+  flex: 1;
+  min-height: 112px;
+  grid-template-rows: auto minmax(64px, 1fr);
+}
+
+.permission-reading .permission-file-body {
+  max-height: none;
+  min-height: 0;
+}
+
+.permission-reading .permission-choices:empty {
+  display: none;
 }
 
 .permission-file-summary {
@@ -27113,6 +27173,16 @@ html[data-resolved-scheme='light'] .browser-url-field.has-error {
   -webkit-user-select: text;
   user-select: text;
   transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+/* Distinguish unresolved UUIDs even in a narrow reply. */
+.session-link.session-link-id {
+  max-width: 100%;
+}
+
+.session-link-id .session-link-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .session-link::before {

@@ -5,6 +5,8 @@
 //! ciphertext, and authentication tag. The entire prefix is authenticated.
 //! KDF parameters are fixed by the version, never taken from the input file.
 
+mod opencode;
+
 use std::{
     collections::{btree_map::Entry, BTreeMap},
     num::NonZeroU32,

@@ -46,7 +46,10 @@ const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
 const command = Object.getOwnPropertyDescriptor(document, 'execCommand');
 const writeText = vi.fn();
 const exec = vi.fn();
-async function render(rows = [current, next], sessions = [recent], mention = next.id, mixed = false) {
+async function render(
+  rows = [current, next], sessions = [recent], mention = next.id, mixed = false,
+  example?: { question: string; answer: string; count: number },
+) {
   const token = '@session:' + mention;
   const reply = mixed
     ? [mention, mention.toUpperCase(), token, '`' + mention + '`', '`' + token + '`', '`cli ' + mention + '`'].join('\n\n')
@@ -56,8 +59,8 @@ async function render(rows = [current, next], sessions = [recent], mention = nex
       case 'bootstrap': return snapshot({
         workspace_path: here, session: current, sessions: rows,
         messages: [
-          userMessage(MESSAGE_ID, 'Review ' + token),
-          assistantMessage(MESSAGE_ID_2, [{ type: 'text', text: reply }]),
+          userMessage(MESSAGE_ID, example?.question ?? 'Review ' + token),
+          assistantMessage(MESSAGE_ID_2, [{ type: 'text', text: example?.answer ?? reply }]),
         ],
       });
       case 'get_home_overview': return { workspace_path: here, projects, sessions };
@@ -71,7 +74,7 @@ async function render(rows = [current, next], sessions = [recent], mention = nex
     }
   });
   await act(async () => root.render(createElement(App)));
-  expect(chips()).toHaveLength(mixed ? 6 : 2);
+  expect(chips()).toHaveLength(example?.count ?? (mixed ? 6 : 2));
   expect(calls('closed_chat_owners')).toEqual([]);
 }
 
@@ -737,4 +740,94 @@ it('uses the short ID for an unsafe title but only opens the exact reviewed targ
   expect(calls('open_session_anywhere')).toEqual([{
     sessionId: unsafe.id, expectedWorkspace: here, expectedCreatedAt: unsafe.created_at,
   }]);
+});
+
+it('labels only the exact live chat in a mixed reply and opens the renamed destination', async () => {
+  const archived = session({ id: '33333333-3333-4333-8333-333333333333', title: 'Old work' });
+  const unknown = '22222222-2222-4222-8222-444444444444';
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: [archived.id] }));
+  const command = 'opencode --session ' + next.id;
+  await render([current, next, archived], [], next.id, false, {
+    question: 'Which sessions touched the parser?',
+    answer: [
+      'This continues ' + next.id + ', not ' + current.id + '.',
+      '',
+      '- archived ' + archived.id,
+      '- unknown @session:' + unknown,
+      '',
+      'Run `' + command + '` or open `' + next.id + '`.',
+    ].join('\n'),
+    count: 3,
+  });
+  const review = (title: string) => {
+    const text = host.querySelector('.turn-feed .md-body')!.textContent;
+    expect(text).toContain('This continues ' + title + ', not ' + current.id + '.');
+    expect(text).toContain('archived ' + archived.id);
+    expect(text).not.toContain(archived.title);
+    expect(text).toContain('Run ' + command + ' or open ' + title + '.');
+    expect(chips().map(chip => chip.textContent)).toEqual([title, unknown, title]);
+    expect(chips().map(chip => chip.dataset.sessionRaw)).toEqual([
+      next.id, '@session:' + unknown, '`' + next.id + '`',
+    ]);
+    expect(chips()[1].title).toContain(unknown);
+    expect(calls('open_session_anywhere')).toEqual([]);
+    expect(calls('closed_chat_owners')).toEqual([]);
+  };
+  review(next.title);
+  const first = chips()[0];
+  const renamed = { ...next, title: 'Reconnect retries', updated_at: NOW + 3 };
+  await act(async () => events.receive!({ payload: {
+    type: 'session_updated', session_id: next.id, title: renamed.title, updated_at: renamed.updated_at,
+  } }));
+  await act(async () => first.click());
+  review(renamed.title);
+  opened.mockReturnValueOnce(snapshot({
+    workspace_path: here, session: renamed, sessions: [current, renamed],
+    messages: [userMessage(MESSAGE_ID, 'Why is reconnect flaky?', NOW, next.id)],
+  }));
+  const link = chips()[0];
+  act(() => link.focus());
+  expect(document.activeElement).toBe(link);
+  // An offscreen occurrence cannot activate. jsdom has no layout, so
+  // give the replacement its visible bounds only after that check.
+  await act(async () => link.click());
+  review(renamed.title);
+  previewSurface();
+  act(() => link.focus());
+  await act(async () => link.click());
+  expect(calls('open_session_anywhere')).toEqual([{
+    sessionId: next.id, expectedWorkspace: here, expectedCreatedAt: next.created_at,
+  }]);
+  expect(calls('closed_chat_owners')).toEqual([]);
+  expect(host.textContent).toContain('Why is reconnect flaky?');
+});
+
+
+it('keeps two unknown IDs with the same prefix distinct and looks up only the chosen one', async () => {
+  const other = '22222222-2222-4222-8222-333333333333';
+  await render([current], [], next.id, false, {
+    question: 'Review @session:' + next.id,
+    answer: 'Compare @session:' + other + ' with @session:' + next.id + '.',
+    count: 3,
+  });
+  const [promptChip, first, second] = chips();
+  for (const [index, chip] of chips().entries()) {
+    const id = [next.id, other, next.id][index];
+    expect(chip.textContent).toBe(id);
+    expect(chip.classList.contains('session-link-id')).toBe(true);
+    expect(chip.getAttribute('aria-label')).toContain(id);
+    expect(chip.dataset.sessionRaw).toBe('@session:' + id);
+  }
+  await openMenu(promptChip);
+  expect(actions()).toEqual(['session-chip-open']);
+  expect(calls('closed_chat_owners')).toEqual([]);
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  await openMenu(first);
+  lookup.mockReturnValueOnce([]);
+  await choose('open');
+  expect(calls('closed_chat_owners')).toEqual([{ sessionIds: [other] }]);
+  expect(calls('open_session_anywhere')).toEqual([]);
+  expect(second.textContent).toBe(next.id);
 });

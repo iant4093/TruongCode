@@ -4,6 +4,7 @@
 use std::{
     fmt,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use serde::Deserialize;
@@ -152,6 +153,7 @@ impl Incoming {
             path: relative.to_owned(),
             ranges: self.ranges,
             selected: 0,
+            leader: None,
         })
     }
 }
@@ -162,6 +164,8 @@ pub(super) struct Context {
     pub(super) path: String,
     ranges: Vec<Lines>,
     selected: usize,
+    // A selection notification can replace the target between prefix and suffix.
+    leader: Option<Instant>,
 }
 
 impl fmt::Debug for Context {
@@ -173,29 +177,39 @@ impl fmt::Debug for Context {
 }
 
 impl Context {
+    pub(super) fn armed_for(&self, leader: Option<Instant>) -> bool {
+        leader.is_some() && self.leader == leader
+    }
+
     pub(super) fn lines(&self) -> Lines {
         self.ranges[self.selected]
     }
     pub(super) fn multiple(&self) -> bool {
         self.ranges.len() > 1
     }
-    pub(super) fn hint(&self) -> String {
-        let count = if self.multiple() {
-            format!(
-                " · {}/{} · Ctrl+X N next",
-                self.selected + 1,
-                self.ranges.len()
-            )
-        } else {
-            String::new()
-        };
+    pub(super) fn hint(&self, state: &AppState) -> String {
         let file = self.path.rsplit('/').next().unwrap_or_default();
-        format!(
-            "Editor · {}{}{} · Ctrl+X A review · Ctrl+X H clear",
+        let mut hint = format!(
+            "Editor · {}{}",
             super::markdown::truncate_display(file, 48),
-            self.ranges[self.selected].label(),
-            count
-        )
+            self.lines().label()
+        );
+        if self.multiple() {
+            hint.push_str(&format!(" · {}/{}", self.selected + 1, self.ranges.len()));
+        }
+        for (action, label) in [
+            (Action::Next, "next"),
+            (Action::Review, "review"),
+            (Action::Clear, "clear"),
+        ] {
+            if action == Action::Next && !self.multiple() {
+                continue;
+            }
+            if let Some(key) = state.editor_context_key(action) {
+                hint.push_str(&format!(" · {key} {label}"));
+            }
+        }
+        hint
     }
 }
 
@@ -213,6 +227,24 @@ impl AppState {
             && self.user_shell == super::state::UserShell::Off)
             .then_some(())?;
         self.editor_context.as_ref()
+    }
+
+    pub(super) fn arm_editor_context(&mut self, now: Instant) {
+        let ready = self.editor_in_prompt().is_some() && self.prompt_shortcut_ready();
+        if let Some(ctx) = self.editor_context.as_mut() {
+            ctx.leader = ready.then_some(now);
+        }
+    }
+
+    pub(super) fn clear_editor_shortcut(&mut self) -> Vec<Effect> {
+        let Some(id) = self
+            .editor_in_prompt()
+            .map(|ctx| ctx.id)
+            .filter(|_| self.prompt_shortcut_ready())
+        else {
+            return Vec::new();
+        };
+        self.editor_action(Action::Clear, Some(id))
     }
 
     pub(super) fn editor_action(&mut self, action: Action, id: Option<Uuid>) -> Vec<Effect> {
@@ -233,6 +265,7 @@ impl AppState {
                 if let Some(ctx) = self.editor_context.as_mut() {
                     ctx.selected = (ctx.selected + 1) % ctx.ranges.len();
                     ctx.id = Uuid::new_v4();
+                    ctx.leader = None;
                 }
             }
             Action::Review => return vec![Effect::EditorLines(context.id)],

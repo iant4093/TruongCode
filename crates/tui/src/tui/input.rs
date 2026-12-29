@@ -532,6 +532,7 @@ impl AppState {
             return Vec::new();
         }
         use super::leader::NextKey;
+        let leader_at = self.leader_at;
         let leader = match self.take_leader(key, now) {
             NextKey::Ordinary => false,
             NextKey::Interrupted => return Vec::new(),
@@ -654,6 +655,13 @@ impl AppState {
             None => Err("Draft check unavailable."),
         };
         if leader {
+            if self.keymap.clear_editor_suffix(key)
+                && !self
+                    .current_editor()
+                    .is_some_and(|selection| selection.armed_for(leader_at))
+            {
+                return Vec::new();
+            }
             if let Some(effects) = self.mapped_key(key, true, &mut protect) {
                 return effects;
             }
@@ -693,6 +701,7 @@ impl AppState {
         if key.kind == KeyEventKind::Press && self.keymap.is_leader(self.view, key) {
             self.reset_interrupt();
             self.leader_at = Some(now);
+            self.arm_editor_context(now);
             self.suppress_repeat = true;
             if !self.leader_available() {
                 // Keep the final key from leaking into a draft while
@@ -1580,7 +1589,7 @@ impl AppState {
                 let action = match ch.to_ascii_lowercase() {
                     'a' => Action::Review,
                     'n' => Action::Next,
-                    _ => Action::Clear,
+                    _ => return self.clear_editor_shortcut(),
                 };
                 let id = self.current_editor().map(|selection| selection.id);
                 return self.editor_action(action, id);

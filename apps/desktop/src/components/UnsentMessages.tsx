@@ -2,6 +2,7 @@ import { RotateCcw, X } from 'lucide-react';
 import { useEffect, useRef, useState, type ComponentProps } from 'react';
 import { MAX_UNSENT_MEDIA_BYTES, MAX_UNSENT_MESSAGES, type UnsentMessage } from '../lib/sendRecovery';
 import { composePromptWithQuotes } from '../lib/messageQuotes';
+import { isDetachedExcerpt } from '../lib/sourceCommentQuotes';
 import type { QueuedFiles } from '../lib/queuedFiles';
 
 interface Props {
@@ -167,6 +168,7 @@ export function UnsentMessages({
           {!isNext && !locked && <span className="muted">{held && busy ? 'Wait for this turn to finish, then restore to edit or send.'
             : fast ? 'Turn off Fast mode before restoring.' : unavailable
             ? 'Finish or clear the current draft before restoring.'
+            : held && active.quotes.some(isDetachedExcerpt) ? 'Restore and check the saved excerpt before sending.'
             : 'Restore the earlier draft and its context to review before sending.'}</span>}
         </div>
       </div>}

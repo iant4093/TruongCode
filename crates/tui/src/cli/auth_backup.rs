@@ -225,15 +225,95 @@ fn read_backup(path: &Path) -> Result<BackupFile, CliError> {
     Ok(BackupFile { bytes, stamp })
 }
 
-pub(super) fn import(path: Option<&Path>, dry_run: bool) -> Result<i32, CliError> {
-    let Some(path) = path else {
-        return super::interactive::with_backup_input(AuthStore::BACKUP_MAX_BYTES, |bytes| {
-            restore(bytes, None, dry_run)
-        });
+pub(super) fn import(
+    path: Option<&Path>,
+    dry_run: bool,
+    opencode: Option<&str>,
+) -> Result<i32, CliError> {
+    let review = |bytes: &[u8], source| match opencode {
+        Some(provider) => migrate(bytes, source, dry_run, provider),
+        None => restore(bytes, source, dry_run),
     };
-    require_terminal()?;
+    let Some(path) = path else {
+        return super::interactive::with_backup_input(
+            AuthStore::BACKUP_MAX_BYTES,
+            opencode.is_some(),
+            |bytes| review(bytes, None),
+        );
+    };
+    if opencode.is_some() {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal()
+        {
+            return Err(CliError::Message(
+                "Open an interactive terminal to review the OpenCode import.".into(),
+            ));
+        }
+    } else {
+        require_terminal()?;
+    }
     let input = read_backup(path)?;
-    restore(&input.bytes, Some((path, input.stamp)), dry_run)
+    review(&input.bytes, Some((path, input.stamp)))
+}
+
+fn verify_source(bytes: &[u8], source: Option<(&Path, file::Stamp)>) -> Result<(), CliError> {
+    if let Some((path, stamp)) = source {
+        if file::stamp(path, false).ok() != Some(stamp) {
+            return Err(changed());
+        }
+        let checked = read_backup(path).map_err(|_| changed())?;
+        if checked.stamp != stamp || checked.bytes.as_slice() != bytes {
+            return Err(changed());
+        }
+    }
+    Ok(())
+}
+
+fn migrate(
+    bytes: &[u8],
+    source: Option<(&Path, file::Stamp)>,
+    dry_run: bool,
+    provider: &str,
+) -> Result<i32, CliError> {
+    let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
+    let destination = Destination::capture(&paths.auth_file)?;
+    let review = Review::capture(&paths)?;
+    let store = paths.auth_store();
+    let (added, kept, ignored) =
+        store.preview_opencode_if_current(&review.catalog, provider, bytes, &review.accounts)?;
+    // The preview matches the exact bundled route before displaying it.
+    // No labels, provider names or endpoint text come from the JSON.
+    let route = review.catalog.provider(provider).ok_or_else(changed)?;
+    eprintln!("OpenCode API keys for {provider} at {}", route.base_url);
+    let profiles = |n| if n == 1 { "profile" } else { "profiles" };
+    let entries = if ignored == 1 { "entry" } else { "entries" };
+    eprintln!(
+        "Would add {added} {}, keep {kept} existing and ignore {ignored} other {entries}.",
+        profiles(added)
+    );
+    if review.accounts.contains_key(provider) {
+        eprintln!("Your current profile stays selected.");
+    } else {
+        eprintln!("The active API key in the export becomes the selected profile.");
+    }
+    eprintln!("Profile names use opencode- and a stable ID. Labels and metadata are omitted.");
+    if dry_run || added == 0 {
+        eprintln!("No profiles changed.");
+        return Ok(EXIT_SUCCESS);
+    }
+    if !super::confirm::ask("Save these API keys locally?")? {
+        return Err(CliError::Message("Cancelled. No profiles changed.".into()));
+    }
+    verify_source(bytes, source)?;
+    destination.verify(&paths.auth_file)?;
+    let review = review.checked(&paths, false, None)?;
+    let (added, kept, _) =
+        store.restore_opencode_if_current(&review.catalog, provider, bytes, &review.accounts)?;
+    eprintln!(
+        "Imported {added} {}. Kept {kept} existing {}.",
+        profiles(added),
+        profiles(kept)
+    );
+    Ok(EXIT_SUCCESS)
 }
 
 fn restore(
@@ -246,15 +326,7 @@ fn restore(
     let review = Review::capture(&paths)?;
     let password = passphrase("Backup passphrase")?;
     let review = review.checked(&paths, false, None)?;
-    if let Some((path, stamp)) = source {
-        if file::stamp(path, false).ok() != Some(stamp) {
-            return Err(changed());
-        }
-        let checked = read_backup(path).map_err(|_| changed())?;
-        if checked.stamp != stamp || checked.bytes.as_slice() != bytes {
-            return Err(changed());
-        }
-    }
+    verify_source(bytes, source)?;
     destination.verify(&paths.auth_file)?;
     if dry_run {
         let (added, skipped) = paths.auth_store().preview_backup_if_current(

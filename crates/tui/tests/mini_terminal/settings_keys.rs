@@ -1545,6 +1545,79 @@ fn visibility_shortcuts_never_reveal_hidden_text_through_old_or_modified_keys() 
 }
 
 #[test]
+fn editor_context_profile_keeps_file_context_search_and_reset_hints_in_sync() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, id) = Pty::session_fixture(
+            dir,
+            "http://127.0.0.1:1",
+            &[mode],
+            Some("1"),
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile =
+            r#"{"leader":"f11","prompt_editor_context_clear":"f5","session.list":"<leader>a"}"#;
+        fs::write(&keys, profile).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"CONTEXT_DRAFT\x10file context f5");
+        screen.wait(&mut term, &["Commands", "file context f5▌", "File context"]);
+        term.send(b"\r");
+        let stale = [
+            "Ctrl+X H",
+            "Ctrl+X A",
+            "F11 H",
+            "F11 A",
+            "reviews saved lines",
+        ];
+        screen.check(
+            &mut term,
+            &["Transcript display", "› File context", "F5 clears"],
+            &stale,
+        );
+        term.send(b"/file context f5");
+        screen.check(
+            &mut term,
+            &[
+                "Search settings · 1 match",
+                "file context f5▏",
+                "› File context",
+                "F5 clears",
+            ],
+            &stale,
+        );
+        term.send(b"\x12");
+        screen.check(
+            &mut term,
+            &["Reset one setting", "File context", "F5 clears"],
+            &stale,
+        );
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["Search settings", "› File context"]);
+        term.send(b"\x15file context ctrl+x");
+        screen.wait(&mut term, &["file context ctrl+x▏", "No matching settings"]);
+        term.send(b"\x1bOR");
+        screen.check(&mut term, &["CONTEXT_DRAFT"], &["Search settings"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        assert!(!paths.data_dir.join("tui-view.json").exists());
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("CONTEXT_DRAFT") && !primary.contains("file context f5"));
+    }
+}
+
+#[test]
 fn remapped_visibility_search_shows_the_same_chord_in_commands_settings_and_reset() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();
