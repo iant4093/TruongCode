@@ -171,3 +171,90 @@ fn wide_emoji_uses_separate_terminal_cells_and_keeps_a_single_editable_grapheme(
         assert!(!Pty::primary(&term.bytes).contains("LEFT!"));
     }
 }
+
+#[test]
+fn live_emoji_width_correction_remeasures_the_same_draft_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let (command, _) = Pty::session_fixture(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["● ready"]);
+        fn caret(term: &mut Pty, screen: &mut WorkbenchScreen, symbol: &str) -> (u16, u16) {
+            term.wait_for_draft_frame(symbol);
+            term.wait("H");
+            screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+            screen.parsed = term.mark;
+            screen.parser.screen().cursor_position()
+        }
+        term.send(b"\x1b[200~UNSENT\x1b[201~");
+        let base = caret(&mut term, &mut screen, "UNSENT");
+        term.send("👍🏽".as_bytes());
+        assert_eq!(caret(&mut term, &mut screen, "🏽"), (base.0, base.1 + 2));
+
+        term.send(b"\x1bOR/emoji width");
+        screen.wait(
+            &mut term,
+            &["Prompt emoji width", "Clustered", "Find › emoji width"],
+        );
+        term.send(b"\x1b[C");
+        screen.wait(
+            &mut term,
+            &[
+                "Prompt emoji width",
+                "Default · Clustered",
+                "Wide",
+                "Emoji components",
+            ],
+        );
+        let read = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(paths.data_dir.join("tui-view.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(read()["wide_emoji"], true);
+        term.send(b"\x1bOR");
+        screen.check(&mut term, &["UNSENT", "● ready"], &["Find › emoji width"]);
+        term.send("λ".as_bytes());
+        assert_eq!(caret(&mut term, &mut screen, "λ"), (base.0, base.1 + 5));
+
+        term.send(b"\x1bOR/emoji width");
+        screen.wait(
+            &mut term,
+            &[
+                "Prompt emoji width",
+                "Default · Clustered",
+                "Find › emoji width",
+            ],
+        );
+        term.send(b"\x1b[D");
+        screen.check(
+            &mut term,
+            &["Prompt emoji width", "Clustered", "Try Wide"],
+            &["Emoji components"],
+        );
+        assert!(read().get("wide_emoji").is_none());
+        term.send(b"\x1bOR");
+        screen.check(&mut term, &["UNSENT", "● ready"], &["Find › emoji width"]);
+        term.send("β".as_bytes());
+        assert_eq!(caret(&mut term, &mut screen, "β"), (base.0, base.1 + 4));
+        term.send(b"\x7f\x7f\x7f!");
+        screen.check(&mut term, &["UNSENT!"], &["👍", "🏽", "λ", "β"]);
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("UNSENT"));
+    }
+}

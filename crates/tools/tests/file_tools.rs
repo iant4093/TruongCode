@@ -4019,6 +4019,195 @@ async fn agent_read_checks_invalid_bytes_beyond_the_page_and_respects_cancel() {
 }
 
 #[tokio::test]
+async fn agent_zero_offset_directory_returns_the_first_real_page() {
+    let h = Harness::new(AgentMode::Plan);
+    let read = ReadTool::for_agent();
+    h.write_fixture("src/index.ts", "one");
+    h.write_fixture("src/zzz.ts", "two");
+    let first = read
+        .execute(json!({"path":"src","offset":0,"limit":1}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.content,
+        "index.ts\n[2 entries total. Continue with offset=2]\n"
+    );
+    assert_eq!(first.metadata["offset"], 1);
+    assert_eq!(first.metadata["entries_returned"], 1);
+    assert_eq!(first.metadata["next_offset"], 2);
+    assert_eq!(first.metadata["total_entries"], 2);
+    assert!(first.truncated);
+    assert_eq!(
+        h.permissions.requests(),
+        vec![(PermissionAction::Read, normalize_path(&h.resolve("src")))]
+    );
+    assert!(h.tracker.get(&h.resolve("src")).is_none());
+    let last = read
+        .execute(
+            json!({"path":"src","offset":first.metadata["next_offset"],"limit":1}),
+            &h.ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(last.content, "zzz.ts\n");
+    assert!(!last.truncated);
+    std::fs::create_dir(h.root().join("empty")).unwrap();
+    let empty = read
+        .execute(json!({"path":"empty","offset":0}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(empty.content, "[End of directory. 0 entries total.]\n");
+    assert_eq!(empty.metadata["offset"], 1);
+    assert!(!empty.truncated);
+    let schema = &read.definition().parameters["properties"]["offset"];
+    assert_eq!(schema["type"], "integer");
+    assert!(schema.get("minimum").is_none());
+    assert!(schema["description"]
+        .as_str()
+        .unwrap()
+        .contains("Zero starts a directory"));
+    assert_eq!(
+        ReadTool::new().definition().parameters["properties"]["offset"]["minimum"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn agent_zero_offset_never_recovers_a_missing_path_or_prompts_for_a_file() {
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::for_agent();
+    h.write_fixture("notes/Ian’s.txt", "ordinary text");
+    h.write_fixture("notes/image.png", b"\x89PNG\r\n\x1a\n");
+    h.write_fixture("notes/paper.pdf", b"%PDF-1.2");
+    #[cfg(unix)]
+    {
+        for name in ["history:/search", "output:/x", "skill:/x"] {
+            h.write_fixture(&format!("{name}/private.txt"), "never listed");
+        }
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), h.root().join("escape")).unwrap();
+        assert!(read
+            .execute(json!({"path":"escape","offset":0}), &h.ctx)
+            .await
+            .is_err());
+    }
+    for path in [
+        "notes/Ian's.txt",
+        "notes/Ian’s.txt",
+        "notes/image.png",
+        "notes/paper.pdf",
+        "missing",
+        "history://search",
+        "output://x",
+        "skill://x",
+    ] {
+        let err = read
+            .execute(json!({"path":path,"offset":0}), &h.ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidInput(_)));
+        assert!(!err.to_string().contains("Ian"));
+        assert!(h.tracker.get(&h.resolve(path)).is_none());
+    }
+    for input in [
+        json!({"path":"notes","offset":0,"pages":"1"}),
+        json!({"path":"notes","offset":0,"native_pdf":false}),
+        json!({"path":"notes","offset":0,"limit":0}),
+    ] {
+        assert!(read.execute(input, &h.ctx).await.is_err());
+    }
+    assert!(ReadTool::new()
+        .execute(json!({"path":"notes","offset":0}), &h.ctx)
+        .await
+        .is_err());
+    h.ctx.cancel.cancel();
+    assert!(matches!(
+        read.execute(json!({"path":"notes","offset":0}), &h.ctx)
+            .await,
+        Err(ToolError::Cancelled)
+    ));
+    assert!(h.permissions.requests().is_empty());
+}
+
+#[tokio::test]
+async fn agent_zero_offset_checks_approval_and_rejects_stale_directories() {
+    struct Replace {
+        dir: PathBuf,
+        action: &'static str,
+        called: AtomicBool,
+        cancel: CancellationToken,
+    }
+    #[async_trait]
+    impl PermissionRequester for Replace {
+        fn is_explicitly_denied(&self, _: PermissionAction, target: &str) -> bool {
+            (self.action == "deny" && target.ends_with("src")) || target.ends_with("hidden.txt")
+        }
+        async fn request(
+            &self,
+            req: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            assert_eq!(req.action, PermissionAction::Read);
+            assert_eq!(req.target, normalize_path(&self.dir));
+            assert!(!self.called.swap(true, Ordering::SeqCst));
+            match self.action {
+                "cancel" => self.cancel.cancel(),
+                "deny" => panic!("a pre-denied zero offset must not prompt"),
+                "refuse" => return Ok(PermissionDecision::Deny),
+                "allow" => {}
+                action => {
+                    std::fs::rename(&self.dir, self.dir.with_extension("old")).unwrap();
+                    if action == "file" {
+                        std::fs::write(&self.dir, "replacement").unwrap();
+                    } else if action == "directory" {
+                        std::fs::create_dir(&self.dir).unwrap();
+                        std::fs::write(self.dir.join("new.txt"), "replacement").unwrap();
+                    }
+                }
+            }
+            Ok(PermissionDecision::Allow)
+        }
+    }
+    for action in [
+        "allow",
+        "deny",
+        "refuse",
+        "cancel",
+        "file",
+        "directory",
+        "missing",
+    ] {
+        let mut h = Harness::new(AgentMode::Explore);
+        h.write_fixture("src/hidden.txt", "hidden");
+        h.write_fixture("src/visible.txt", "visible");
+        let guard = Arc::new(Replace {
+            dir: h.resolve("src"),
+            action,
+            called: AtomicBool::new(false),
+            cancel: h.ctx.cancel.clone(),
+        });
+        h.ctx.permission_requester = guard.clone();
+        let result = ReadTool::for_agent()
+            .execute(json!({"path":"src","offset":0}), &h.ctx)
+            .await;
+        assert_eq!(guard.called.load(Ordering::SeqCst), action != "deny");
+        match action {
+            "allow" => assert_eq!(result.unwrap().content, "visible.txt\n"),
+            "cancel" => assert!(matches!(result, Err(ToolError::Cancelled))),
+            "deny" | "refuse" => {
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    !err.contains("hidden.txt")
+                        && !err.contains("visible.txt")
+                        && !err.contains("directory")
+                );
+            }
+            _ => assert!(matches!(result, Err(ToolError::StaleFile(_)))),
+        }
+        assert!(h.tracker.get(&guard.dir).is_none());
+    }
+}
+
+#[tokio::test]
 async fn agent_read_directory_is_sorted_paged_and_permission_checked() {
     let h = Harness::new(AgentMode::Plan);
     let read = ReadTool::for_agent();

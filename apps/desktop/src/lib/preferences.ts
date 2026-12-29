@@ -172,6 +172,8 @@ export interface UiPreferences extends TimelineDetail {
   terminalCursorStyle: TerminalCursorStyle;
   /** T109: blink the xterm cursor (default true = previous value). */
   terminalCursorBlink: boolean;
+  /** Use the Windows clipboard gesture instead of shell quoted insert. */
+  terminalCtrlVPaste: boolean;
   /** T114: curated terminal color palette (`auto` = follow the app scheme/preset). */
   terminalPalette: TerminalPalettePreference;
   /** Desktop notification toggles — only fire while the app is unfocused/hidden. */
@@ -261,6 +263,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   terminalLineHeight: TERMINAL_LINE_HEIGHT_DEFAULT,
   terminalCursorStyle: DEFAULT_TERMINAL_CURSOR_STYLE,
   terminalCursorBlink: DEFAULT_TERMINAL_CURSOR_BLINK,
+  terminalCtrlVPaste: false,
   terminalPalette: DEFAULT_TERMINAL_PALETTE,
   notifyAgent: true,
   notifyPermissions: true,
@@ -525,6 +528,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     terminalLineHeight: normalizeTerminalLineHeight(raw.terminalLineHeight),
     terminalCursorStyle: normalizeTerminalCursorStyle(raw.terminalCursorStyle),
     terminalCursorBlink: normalizeTerminalCursorBlink(raw.terminalCursorBlink),
+    terminalCtrlVPaste: raw.terminalCtrlVPaste === true,
     // T114: only curated palette ids round-trip; missing/corrupt → `auto`.
     terminalPalette: normalizeTerminalPalette(raw.terminalPalette),
     notifyAgent: boolOr(raw.notifyAgent, DEFAULT_PREFERENCES.notifyAgent),

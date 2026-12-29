@@ -2268,6 +2268,48 @@ describe('focused terminal clipboard events', () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it('copies visible macOS terminal text once with Ctrl+Shift+C and keeps Ctrl+C for the shell', async () => {
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true });
+    const write = vi.spyOn(await import('../lib/clipboard'), 'copyToClipboard').mockResolvedValue(true);
+    render();
+    await flush();
+    const { field, input } = attachInput();
+    const shortcut = { ...copy, shiftKey: true };
+    dispatchKey(field, shortcut);
+    expect(write).not.toHaveBeenCalled();
+    expect(input).not.toHaveBeenCalled();
+    visibleSelection('focused');
+    expect(dispatchKey(field, shortcut).defaultPrevented).toBe(true);
+    await flush();
+    expect(terminal().selection).toBe('focused');
+    expect(dispatchKey(field, { ...shortcut, repeat: true }).defaultPrevented).toBe(true);
+    expect(write).toHaveBeenCalledExactlyOnceWith('focused', expect.any(Function), field);
+    expect(input).not.toHaveBeenCalled();
+    dispatchKey(field, copy);
+    expect(input).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledOnce();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('keeps macOS Ctrl+Shift+C out of a hidden selection and respects a panel binding', async () => {
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true });
+    const write = vi.spyOn(await import('../lib/clipboard'), 'copyToClipboard').mockResolvedValue(true);
+    render();
+    await flush();
+    const { field, input } = attachInput();
+    const shortcut = { ...copy, shiftKey: true };
+    terminal().selection = 'not proven visible';
+    const raw = vi.spyOn(terminal(), 'getSelection');
+    expect(dispatchKey(field, shortcut).defaultPrevented).toBe(true);
+    expect(raw).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    visibleSelection('accessible');
+    render({ toggleChords: ['Ctrl+Shift+C'] });
+    expect(dispatchKey(field, shortcut).defaultPrevented).toBe(false);
+    expect(input).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('keeps the selection and the shell untouched on copy failure or held repeat', async () => {
     Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
     const write = vi.spyOn(await import('../lib/clipboard'), 'copyToClipboard').mockResolvedValue(false);
@@ -2400,6 +2442,84 @@ describe('focused terminal clipboard events', () => {
       expect(document.activeElement).toBe(field);
     },
   );
+
+  it.each(['Win32', 'MacIntel', 'Linux x86_64'])('opts into one native Ctrl+V paste on Windows only (%s)', async platform => {
+    Object.defineProperty(navigator, 'platform', { value: platform, configurable: true });
+    const clipboard = vi.spyOn(await import('../lib/clipboard'), 'readClipboardText').mockResolvedValue(null);
+    render({ terminalCtrlVPaste: true });
+    await flush();
+    const { field, paste, input, unreviewed } = attachInput();
+    const key = { ...ctrl, shiftKey: false };
+    expect(dispatchKey(field, key).defaultPrevented).toBe(false);
+    expect(clipboard).not.toHaveBeenCalled();
+    expect(paste).not.toHaveBeenCalled();
+    if (platform !== 'Win32') {
+      expect(input).toHaveBeenCalledOnce();
+      return;
+    }
+    expect(input).not.toHaveBeenCalled();
+    expect(deliver(field, 'one gesture')).toHaveBeenCalledExactlyOnceWith('text/plain');
+    await flush();
+    expect(paste).toHaveBeenCalledExactlyOnceWith('one gesture');
+    expect(clipboard).not.toHaveBeenCalled();
+    expect(dispatchKey(field, { ...key, repeat: true }).defaultPrevented).toBe(true);
+    expect(input).not.toHaveBeenCalled();
+    expect(unreviewed).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('retires an unconfirmed Windows Ctrl+V review when the option is disabled again', async () => {
+    Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+    render({ terminalCtrlVPaste: true });
+    await flush();
+    const { field, input, paste } = attachInput();
+    const key = { ...ctrl, shiftKey: false };
+    dispatchKey(field, key);
+    expect(deliver(field, 'one\ntwo')).toHaveBeenCalledOnce();
+    await flush();
+    const confirm = document.querySelector<HTMLButtonElement>('.terminal-paste-dialog .button-danger')!;
+    expect(confirm).not.toBeNull();
+    render({ terminalCtrlVPaste: false });
+    expect(document.querySelector('.terminal-paste-dialog')).toBeNull();
+    act(() => confirm.click());
+    expect(paste).not.toHaveBeenCalled();
+    act(() => field.focus());
+    dispatchKey(field, key);
+    expect(input).toHaveBeenCalledOnce();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it.each(['settings', 'focus', 'blocked', 'owner'])('revokes a queued Windows Ctrl+V after a %s round trip', async change => {
+    Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+    const clipboard = vi.spyOn(await import('../lib/clipboard'), 'readClipboardText').mockResolvedValue(null);
+    const props = { terminalCtrlVPaste: true };
+    render(props);
+    await flush();
+    const { field, input, paste, unreviewed } = attachInput();
+    const key = { ...ctrl, shiftKey: false };
+    dispatchKey(field, key);
+    if (change === 'settings') render({ ...props, terminalCtrlVPaste: false });
+    if (change === 'focus') act(() => { field.blur(); field.focus(); });
+    if (change === 'blocked') render({ ...props, pasteBlocked: true });
+    if (change === 'owner') render({ ...props, chat: { sessionId: 'other', createdAt: 9, parentId: null } });
+    render(props);
+    await flush();
+    expect(deliver(field, 'old')).not.toHaveBeenCalled();
+    expect(input).not.toHaveBeenCalled();
+    expect(paste).not.toHaveBeenCalled();
+    expect(unreviewed).not.toHaveBeenCalled();
+    act(() => field.focus());
+    dispatchKey(field, key);
+    expect(deliver(field, 'first\r\nsecond\n')).toHaveBeenCalledOnce();
+    await flush();
+    expect(document.activeElement?.textContent).toBe('Cancel');
+    expect(paste).not.toHaveBeenCalled();
+    const confirm = document.querySelector<HTMLButtonElement>('.terminal-paste-dialog .button-danger')!;
+    act(() => confirm.click());
+    expect(paste).toHaveBeenCalledExactlyOnceWith('first\rsecond');
+    expect(clipboard).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
 
   it('keeps quoted insert with the shell and reviews native Edit menu paste once', async () => {
     const clipboard = vi.spyOn(await import('../lib/clipboard'), 'readClipboardText').mockResolvedValue(null);

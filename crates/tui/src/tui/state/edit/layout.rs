@@ -186,7 +186,7 @@ impl Layout<'_> {
 impl AppState {
     pub(in crate::tui) fn draft_width(&self, line: &[char]) -> usize {
         let mut cells = 0;
-        measured(line, self.wide_emoji, |_, n| cells += n);
+        measured(line, self.view.wide_emoji, |_, n| cells += n);
         cells
     }
 
@@ -199,7 +199,7 @@ impl AppState {
         start: usize,
     ) -> Vec<(Range<usize>, usize)> {
         let mut groups = Vec::new();
-        if self.wide_emoji && !line.iter().all(char::is_ascii) {
+        if self.view.wide_emoji && !line.iter().all(char::is_ascii) {
             measured(line, true, |span, width| {
                 if width > 2 {
                     groups.push((start + span.start..start + span.end, width));
@@ -216,7 +216,7 @@ impl AppState {
         width: usize,
         spans: &mut Vec<Span<'static>>,
     ) {
-        if self.wide_emoji && !text.is_ascii() {
+        if self.view.wide_emoji && !text.is_ascii() {
             let span = Span::raw(&text);
             let mut start = 0;
             let mut offset = 0;
@@ -263,7 +263,7 @@ impl AppState {
         for line in preview.chars.split(|&ch| ch == '\n') {
             let mut row_start = start;
             used = 0;
-            measured(line, self.wide_emoji, |span, mut cells| {
+            measured(line, self.view.wide_emoji, |span, mut cells| {
                 let position = start + span.start;
                 if let Some(file) = markers.peek() {
                     let label = &file.label;
@@ -296,13 +296,18 @@ impl AppState {
         let mut row = rows
             .partition_point(|span| span.start <= preview.cursor)
             .saturating_sub(1);
-        if self.composer.edit.selection.wrap_end && row > 0 && rows[row - 1].end == preview.cursor {
+        let selection = &self.composer.edit.selection;
+        if selection.wide_emoji == self.view.wide_emoji
+            && selection.wrap_end
+            && row > 0
+            && rows[row - 1].end == preview.cursor
+        {
             row -= 1;
         }
         let mut column = 0;
         measured(
             &preview.chars[rows[row].start..preview.cursor],
-            self.wide_emoji,
+            self.view.wide_emoji,
             |_, cells| column += cells,
         );
         Layout {
@@ -310,7 +315,7 @@ impl AppState {
             rows,
             row,
             column,
-            wide_emoji: self.wide_emoji,
+            wide_emoji: self.view.wide_emoji,
         }
     }
 
@@ -331,6 +336,7 @@ impl AppState {
             .label_right(if end { row.end } else { row.start }, end);
         self.composer.place(target, extend);
         self.composer.edit.selection.right = right;
+        self.composer.edit.selection.wide_emoji = self.view.wide_emoji;
         self.composer.edit.selection.wrap_end = wrap_end;
     }
 
@@ -361,7 +367,11 @@ impl AppState {
 
     fn move_row(&mut self, down: bool, extend: bool, land_on_edge: bool) -> bool {
         let layout = self.visible_draft();
-        let preferred = self.composer.edit.selection.column.unwrap_or(layout.column);
+        let selection = &self.composer.edit.selection;
+        let preferred = selection
+            .column
+            .filter(|_| selection.wide_emoji == self.view.wide_emoji)
+            .unwrap_or(layout.column);
         let row = if down {
             (layout.row + 1 < layout.rows.len()).then_some(layout.row + 1)
         } else {
@@ -392,6 +402,7 @@ impl AppState {
         self.composer.place(target, extend);
         self.composer.edit.selection.right = right;
         self.composer.edit.selection.column = Some(preferred);
+        self.composer.edit.selection.wide_emoji = self.view.wide_emoji;
         self.composer.edit.selection.wrap_end = wrap_end;
         true
     }

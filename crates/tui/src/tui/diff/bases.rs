@@ -2,8 +2,9 @@
 //! the current review. Confirm only a complete, painted label with its original
 //! workspace, session and agent still attached.
 use super::{
-    files::Filter, AppState, Effect, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Menu, Overlay,
-    ReviewSource, Uuid,
+    files::{Choices, Filter},
+    AppState, Effect, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Menu, Overlay, ReviewSource,
+    Uuid,
 };
 use crate::worktrees::WorkspaceDirectory;
 use opencode_storage::{git_review::GitReviewBase, repository::SessionRecord};
@@ -120,6 +121,7 @@ impl Menu {
         picker.filter = Filter {
             query: String::new(),
             matches: (0..picker.items.len()).collect(),
+            remaining: false,
             cursor: picker
                 .items
                 .iter()
@@ -191,11 +193,9 @@ impl AppState {
             return Some(self.change_diff_source(source, selected));
         }
         if !picker.items.is_empty() {
-            picker.filter.key(
-                key,
-                menu.page,
-                picker.items.iter().map(|row| row.label.as_str()),
-            );
+            picker
+                .filter
+                .key(key, menu.page, Choices::Bases(&picker.items));
         }
         Some(Vec::new())
     }

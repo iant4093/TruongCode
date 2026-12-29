@@ -121,6 +121,25 @@ function click(button: HTMLButtonElement): void {
 }
 
 describe('Preferences — Terminal section (T96)', () => {
+  it.each(['Win32', 'MacIntel', 'Linux x86_64'])('offers Ctrl+V terminal paste only on Windows (%s)', async platform => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);
+    const changes = render();
+    await flush();
+    const control = container.querySelector<HTMLButtonElement>('[role=switch][aria-label="Paste with Ctrl+V"]');
+    if (platform !== 'Win32') {
+      expect(control).toBeNull();
+      expect(container.textContent).not.toContain('quoted insert');
+      return;
+    }
+    expect(control?.getAttribute('aria-checked')).toBe('false');
+    expect(container.textContent).toContain('send Ctrl+V to the shell');
+    click(control!);
+    expect(control?.getAttribute('aria-checked')).toBe('true');
+    click(control!);
+    expect(control?.getAttribute('aria-checked')).toBe('false');
+    expect(changes.mock.calls).toEqual([[{ terminalCtrlVPaste: true }], [{ terminalCtrlVPaste: false }]]);
+  });
+
   it('renders under its own Terminal heading with the static helper copy', async () => {
     render();
     await flush();

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionReview } from '../contract';
-import { matchesTimelineFile, timelineTargets, resolveToolChange, toolChangeTarget, type ToolChangeTarget } from '../lib/toolChange';
+import { currentToolChange, matchesTimelineFile, timelineTargets, resolveToolChange, toolChangeOpener, toolChangeTarget, type ToolChangeTarget } from '../lib/toolChange';
+import type { ToolStepView } from '../lib/ledger';
 
 const path = 'src/β file.rs';
 const workspace = 'D:\\My Repo';
@@ -17,6 +18,20 @@ const restored = {
   arguments: { path: 'D:\\My Repo\\src\\β file.rs', oldString: 'context\nold\n', newString: 'context\n  after\n' },
 };
 const target: ToolChangeTarget = { kind: 'change', path, side: 'new', line: 9, text: '  after' };
+
+it('binds an opener to one live step even if replacement calls repeat the same IDs and patch', () => {
+  const step: ToolStepView = {
+    ...tool, messageId: 'message', callId: 'call', resultId: 'result', argumentsText: '', progress: '',
+    images: [], durationMs: 2, startedAt: 1, finishedAt: 3, seq: 1,
+  };
+  const link = { ...target, opener: toolChangeOpener(step) };
+  expect(toolChangeOpener(step)).toBe(link.opener);
+  expect(toolChangeOpener({ ...step }).key).not.toBe(link.opener.key);
+  expect(currentToolChange([{ tools: [step] }], link)).toBe(true);
+  expect(currentToolChange([{ tools: [{ ...step }] }], link)).toBe(false);
+  expect(currentToolChange([{ tools: [step] }, { tools: [{ ...step }] }], link)).toBe(false);
+  expect(currentToolChange([{ tools: [step] }], target)).toBe(false);
+});
 const request = { sessionId, workspace, target };
 function review(diff = patch): SessionReview {
   return {

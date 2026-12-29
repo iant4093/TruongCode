@@ -19,6 +19,93 @@ fn location(screen: &WorkbenchScreen) -> String {
         .expect("review row and position")
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remaining_picker_distinguishes_two_writes_to_one_file_on_private_screens() {
+    for mode in ["mini", "tui"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cassette = root.join("writes.jsonl");
+        let write = |content| {
+            approval_cassette(
+                "write",
+                serde_json::json!({"path":"pin.rs","content":content}),
+            )
+        };
+        let first = write("first\n");
+        let second = write("second\n")
+            .replace("toolu_fixture", "toolu_again")
+            .replace("msg_fixture_request", "msg_again");
+        fs::write(
+            &cassette,
+            format!("{}\n{second}", first.lines().next().unwrap()),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(&cassette).await;
+        let cmd = Pty::fixture_command(root, server.base_url(), &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(&paths.global_config, "[permissions]\nedit = 'allow'\n").unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY", "ready"]);
+        term.send(b"Update twice\r");
+        screen.wait(&mut term, &["All done", "ready"]);
+        term.send(b"/diff session\r");
+        screen.wait(&mut term, &["1/2 [ ] write  pin.rs", "0 reviewed"]);
+        term.send(b"m");
+        screen.wait(&mut term, &["1/2 [x] write  pin.rs", "1 reviewed"]);
+        term.send(b"/");
+        screen.wait(&mut term, &["Find file · 2/2", "Ctrl+R Show remaining"]);
+        term.send(b"PIN rs");
+        screen.wait(&mut term, &["/ PIN rs", "1 [x] pin.rs", "2 [ ] pin.rs"]);
+        term.send(b"\x12");
+        screen.check(
+            &mut term,
+            &[
+                "Remaining · 1/1",
+                "› 2 [ ] pin.rs",
+                "1/2 reviewed",
+                "Ctrl+R Show all",
+            ],
+            &["1 [x] pin.rs"],
+        );
+        term.resize(12, 36);
+        screen
+            .parser
+            .set_size(12.try_into().unwrap(), 36.try_into().unwrap());
+        screen.wait(
+            &mut term,
+            &["Remaining · 1/1", "› 2 [ ] pin.rs", "/ PIN rs", "Esc Back"],
+        );
+        term.send(b"\r");
+        screen.wait(&mut term, &["2/2 [ ] write  pin.rs"]);
+        term.send(b"m");
+        screen.wait(&mut term, &["2/2 [x] write  pin.rs"]);
+        term.send(b"/");
+        screen.wait(&mut term, &["Find file · 2/2", "2/2 reviewed"]);
+        term.send(b"\x12");
+        screen.wait(&mut term, &["All files reviewed", "Ctrl+R Show all"]);
+        term.send(b"\r\x12");
+        screen.wait(
+            &mut term,
+            &["Find file · 2/2", "1 [x] pin.rs", "2 [x] pin.rs"],
+        );
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["2/2 [x] write  pin.rs"]);
+        term.send(b"q");
+        screen.check(&mut term, &[], &["2/2 [x] write  pin.rs"]);
+        term.shutdown();
+        assert_eq!(server.request_count(), 3);
+        assert_eq!(
+            fs::read_to_string(root.join("project/pin.rs")).unwrap(),
+            "second\n"
+        );
+        assert!(!Pty::primary(&term.bytes).contains("Ctrl+R Show remaining"));
+        server.shutdown().await;
+    }
+}
+
 #[test]
 fn physical_diff_hunk_wheel_mark_and_interrupt_return_to_the_same_prompt() {
     for mini in [false, true] {

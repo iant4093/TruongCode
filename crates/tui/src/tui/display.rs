@@ -180,6 +180,7 @@ pub(super) struct TranscriptDisplay {
     pub desktop_alerts: bool,
     pub cursor_shape: CursorShape,
     pub cursor_blink: bool,
+    pub wide_emoji: bool,
     pub bell: Bell,
     pub file_context: bool,
     pub paste_summary: bool,
@@ -239,6 +240,7 @@ impl Default for TranscriptDisplay {
             desktop_alerts: false,
             cursor_shape: CursorShape::Default,
             cursor_blink: false,
+            wide_emoji: false,
             bell: Bell::default(),
             file_context: true,
             paste_summary: true,
@@ -295,6 +297,7 @@ pub(super) enum Setting {
     CompactTabPreview,
     CursorShape,
     CursorBlink,
+    EmojiWidth,
     Title,
     FileContext,
     PasteSummary,
@@ -318,7 +321,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 51] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -367,6 +370,7 @@ impl Setting {
         Self::DiffSource,
         Self::DiffChat,
         Self::TurnTokens,
+        Self::EmojiWidth,
         // Keep the original Mini controls anchored to End and End, Up.
         Self::TurnSummary,
         Self::Colors,
@@ -410,6 +414,7 @@ impl Setting {
             Self::CompactTabPreview => "Compact tab preview",
             Self::CursorShape => "Cursor shape",
             Self::CursorBlink => "Cursor blink",
+            Self::EmojiWidth => "Prompt emoji width",
             Self::Title => "Terminal title",
             Self::Bell => "Terminal bell",
             Self::TerminalStatus => "Terminal status",
@@ -474,6 +479,8 @@ impl Setting {
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
             Self::Acceleration => "Quick wheel gestures scroll farther. Pickers still move one item at a time.",
             Self::CursorShape => "Set the typing cursor in full screen. Default leaves your terminal settings alone.",
+            Self::EmojiWidth if view.wide_emoji => "Emoji components use separate cells. Choose Clustered if the cursor moves too far. Other open terminals keep their own width.",
+            Self::EmojiWidth => "Try Wide if the cursor overlaps an emoji in your draft. --wide-emoji starts wide.",
             Self::CursorBlink => match view.cursor_shape {
                 CursorShape::Default => "Choose block, bar or underline to apply blinking. Default uses your terminal settings.",
                 _ => "Blink the typing cursor in terminals that support it.",
@@ -606,6 +613,7 @@ impl TranscriptDisplay {
             }
             for key in [
                 "cursor_blink",
+                "wide_emoji",
                 "sidebar_tasks_folded",
                 "sidebar_servers_folded",
                 "image_previews",
@@ -781,6 +789,13 @@ impl TranscriptDisplay {
                 CursorShape::Underline => "Underline",
             },
             Setting::CursorBlink => toggle(self.cursor_blink),
+            Setting::EmojiWidth => {
+                if self.wide_emoji {
+                    "Wide"
+                } else {
+                    "Clustered"
+                }
+            }
             Setting::TabWidth => match self.tab_width {
                 0 => "Auto",
                 n if n < TAB_WIDTH_NAMES => return format!("Compact {n}"),
@@ -1016,6 +1031,7 @@ impl TranscriptDisplay {
                 reverse,
             ),
             Setting::CursorBlink => self.cursor_blink = !self.cursor_blink,
+            Setting::EmojiWidth => self.wide_emoji = !self.wide_emoji,
             Setting::Leader => {
                 self.leader_ms = if reverse {
                     self.leader_ms.saturating_sub(250).max(250)

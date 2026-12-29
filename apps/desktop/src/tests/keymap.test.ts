@@ -1606,6 +1606,8 @@ describe('Settings → Shortcuts model', () => {
     expect(mac.has('composerQueue')).toBe(false);
     expect(mac.get('modelSlash')?.keys).toEqual(['/model']);
     expect(mac.get('terminalCopy')?.keys).toEqual(['⌘C']);
+    expect(mac.get('terminalCopy')?.description).toContain('Ctrl+Shift+C also copies');
+    expect(mac.get('terminalCopy')?.description).toContain('Ctrl+C interrupts');
     expect(mac.get('terminalPaste')?.keys).toEqual(['⌘V']);
     expect(mac.get('terminalKillLine')?.keys).toEqual(['⌘⌫']);
     const other = fixed(false);

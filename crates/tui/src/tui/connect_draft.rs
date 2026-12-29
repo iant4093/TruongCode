@@ -39,6 +39,7 @@ impl Draft {
         if let Some(paths) = &options.paths {
             state.view = TranscriptDisplay::load(&paths.data_dir);
         }
+        state.view.wide_emoji |= options.wide_emoji;
         state.view.prompt_hints = true;
         Ok(Self {
             signals,

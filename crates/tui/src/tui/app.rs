@@ -954,13 +954,13 @@ impl Host {
         state.install_agent_choices(agent_choices(&runtime), &runtime.loaded.paths);
         state.file_menu.guarded = true;
         state.mini_replay = options.mini_replay;
-        state.wide_emoji = options.wide_emoji;
         state.targets = options.targets;
         state.mini_quiet = options.mini_quiet && options.mini_replay.is_some();
         state.colors = options.colors;
         state.auto_approve = runtime.permission_engine.mode()
             == opencode_core::permission::engine::PermissionMode::AutoApprove;
         state.view = super::display::TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
+        state.view.wide_emoji |= options.wide_emoji;
         state.keymap =
             super::keymap::Keymap::read(&runtime.loaded.paths.data_dir, &runtime.workspace_root)
                 .unwrap_or_default();

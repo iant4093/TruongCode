@@ -673,11 +673,16 @@ fn filtered_list(
 ) -> Painted {
     let mut painted = Painted::default();
     let bases = menu.bases.as_ref();
-    let page = usize::from(
-        inner
-            .height
-            .saturating_sub(if bases.is_some() { 5 } else { 4 }),
-    );
+    let reviewed = menu.files.iter().filter(|f| f.reviewed).count();
+    let remaining = menu.files.len() - reviewed;
+    let toggle = if filter.remaining {
+        "Ctrl+R Show all"
+    } else {
+        "Ctrl+R Show remaining"
+    };
+    let progress = format!("{reviewed}/{} reviewed", menu.files.len());
+    let separate = bases.is_none() && toggle.len() + progress.len() + 3 > usize::from(inner.width);
+    let page = usize::from(inner.height.saturating_sub(5 + u16::from(separate)));
     let total = filter.matches.len();
     let start = filter
         .cursor
@@ -706,6 +711,8 @@ fn filtered_list(
                     ""
                 };
                 format!("Compare base · {total}/{}{scope}", picker.items.len())
+            } else if filter.remaining {
+                format!("Remaining · {total}/{remaining}")
             } else {
                 format!("Find file · {total}/{}", menu.files.len())
             },
@@ -759,6 +766,10 @@ fn filtered_list(
         lines.push(Line::styled(
             if bases.is_some() {
                 "No matching bases"
+            } else if filter.remaining && remaining == 0 {
+                "All files reviewed"
+            } else if filter.remaining {
+                "No remaining matches"
             } else {
                 "No matching files"
             },
@@ -769,12 +780,20 @@ fn filtered_list(
     if bases.is_some() {
         let note = if total != 0 && painted.selected.is_none() {
             "Widen to compare"
-        } else if menu.files.iter().any(|f| f.reviewed) {
+        } else if reviewed > 0 {
             "Switch clears marks"
         } else {
             "Local refs · no fetch"
         };
         lines.push(Line::styled(note, theme.muted_style()));
+    } else if separate {
+        lines.push(Line::styled(progress, theme.muted_style()));
+        lines.push(Line::styled(toggle, Style::new().fg(theme.accent_soft)));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(toggle, Style::new().fg(theme.accent_soft)),
+            Span::styled(format!(" · {progress}"), theme.muted_style()),
+        ]));
     }
     lines.push(Line::styled(
         "↑↓ Move  Enter Open",

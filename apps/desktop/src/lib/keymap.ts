@@ -2185,7 +2185,7 @@ const FIXED_SHORTCUT_ROWS: readonly FixedShortcutDef[] = [
     id: 'terminalCopy',
     group: 'terminal',
     label: 'Copy terminal text',
-    description: 'Copy selected terminal text (⌘C on macOS; Ctrl+C always interrupts)',
+    description: 'Copy selected terminal text',
     keys: { mac: ['⌘C'], other: ['Ctrl+Shift+C'] },
   },
   {
@@ -2235,7 +2235,11 @@ export function shortcutGroups(isMac: boolean, overrides: KeymapOverrides = {}):
         kind: 'fixed',
         id: fixed.id,
         label: fixed.label,
-        description: fixed.description,
+        description: isMac && fixed.id === 'terminalCopy'
+          ? effective.byChord['Ctrl+Shift+C']
+            ? 'Copy selected terminal text. Ctrl+C interrupts the shell.'
+            : 'Copy selected terminal text. Ctrl+Shift+C also copies. Ctrl+C interrupts the shell.'
+          : fixed.description,
         keys: [...(isMac ? fixed.keys.mac : fixed.keys.other)],
       });
     }

@@ -3,6 +3,8 @@ import { act, createElement, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { useFileViewerKeys, type ExpandedVideo } from '../lib/fileViewerKeys';
+import { FileTabsBar } from '../components/FileTabsBar';
+import type { KeymapOverrides } from '../lib/keymap';
 import { registerDiagram } from '../lib/mermaidView';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -124,5 +126,32 @@ it('traps only the registered video in this viewer and preserves image or prompt
     container.remove();
     external.remove();
     image.remove();
+  }
+});
+
+it.each([false, true])('shows only an available single key to open another file (Mac %s)', isMac => {
+  const holder = document.createElement('div');
+  document.body.append(holder);
+  const root = createRoot(holder);
+  function render(overrides: KeymapOverrides, suspended = false) {
+    act(() => root.render(createElement(FileTabsBar, {
+      isMac, overrides, suspended, onAction: vi.fn(), onNew: vi.fn(),
+      tabs: { workspace: '/work', root: null, paths: ['a'], active: 'a', closed: [] },
+    })));
+    const button = holder.querySelector<HTMLButtonElement>('[aria-label="Open another file"]')!;
+    return [button.title, button.getAttribute('aria-keyshortcuts')];
+  }
+  const taken = { newSession: [], toggleFiles: ['Mod+T'] };
+  const plain = ['Open another file', null];
+  try {
+    expect(render({})).toEqual(isMac ? ['Open another file ⌘T', 'Meta+T'] : ['Open another file Ctrl+T', 'Control+T']);
+    expect(render(taken)).toEqual(isMac ? ['Open another file ⌘P', 'Meta+P'] : ['Open another file Ctrl+P', 'Control+P']);
+    expect(render({ ...taken, quickOpen: ['F2 F3', 'F7'] })).toEqual(['Open another file F7', 'F7']);
+    expect(render({ ...taken, quickOpen: ['F2 F3'] })).toEqual(plain);
+    expect(render({ ...taken, quickOpen: [] })).toEqual(plain);
+    expect(render({}, true)).toEqual(plain);
+  } finally {
+    act(() => root.unmount());
+    holder.remove();
   }
 });

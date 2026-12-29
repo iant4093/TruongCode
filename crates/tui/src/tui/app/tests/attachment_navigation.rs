@@ -497,7 +497,7 @@ async fn wide_emoji_pointer_targets_whole_graphemes_and_the_following_document()
     for mini in [false, true] {
         let fixture = TuiFixture::new("http://127.0.0.1:1");
         let mut host = staged(&fixture, mini).await;
-        host.state.wide_emoji = true;
+        host.state.view.wide_emoji = true;
         host.state.view.mouse_capture = true;
         let (x, y) = label(&frame(&mut host, 100), "[PDF 2]");
         click(&mut host, (x + 1, y)).await;

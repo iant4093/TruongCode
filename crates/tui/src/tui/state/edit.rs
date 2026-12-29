@@ -16,6 +16,9 @@ const MAX_CHANGED_CHARS: usize = 128 * 1024;
 pub(super) struct Selection {
     pub(super) anchor: Option<usize>,
     pub(super) right: usize,
+    // Undo, history and other tabs can restore this selection under
+    // different measurements. Only source offsets survive a width change.
+    wide_emoji: bool,
     column: Option<usize>,
     wrap_end: bool,
 }

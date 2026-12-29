@@ -177,6 +177,9 @@ describe('terminal keyboard ownership', () => {
     // macOS: ⌘C / ⌘V; Ctrl+C still interrupts the shell.
     expect(isTerminalCopyShortcut(key({ key: 'c', metaKey: true }), true)).toBe(true);
     expect(isTerminalCopyShortcut(key({ key: 'c', ctrlKey: true }), true)).toBe(false);
+    expect(isTerminalCopyShortcut(key({ key: 'C', shiftKey: true, ctrlKey: true }), true)).toBe(true);
+    expect(isTerminalCopyShortcut(key({ key: 'C', shiftKey: true, ctrlKey: true, metaKey: true }), true)).toBe(false);
+    expect(isTerminalCopyShortcut(key({ key: 'C', shiftKey: true, ctrlKey: true, altKey: true }), true)).toBe(false);
     expect(isTerminalCopyShortcut(key({ key: 'c', metaKey: true, shiftKey: true }), true)).toBe(false);
     expect(isTerminalPasteShortcut(key({ key: 'v', metaKey: true }), true)).toBe(true);
     expect(isTerminalPasteShortcut(key({ key: 'v', ctrlKey: true }), true)).toBe(false);

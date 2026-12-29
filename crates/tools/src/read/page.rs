@@ -110,6 +110,26 @@ impl Page {
     }
 }
 
+/// Offset zero only applies to an already present, ordinary directory.
+/// Keep filesystem identities across review, never an open listing. An
+/// explicitly denied name must not reveal its kind through this fallback.
+pub(super) fn first_directory(
+    ctx: &ToolContext,
+    guarded: &GuardedPath,
+) -> Option<crate::search::Roots> {
+    if DenyFilter::new(ctx, PermissionAction::Read)
+        .ok()?
+        .blocked(guarded)
+    {
+        return None;
+    }
+    let meta = guarded.canonical.symlink_metadata().ok()?;
+    if !meta.is_dir() || crate::file_io::linked(&meta) {
+        return None;
+    }
+    crate::search::Roots::inspect(ctx, guarded).ok()
+}
+
 pub(super) async fn directory(
     directory: &GuardedPath,
     target: &str,
@@ -117,11 +137,13 @@ pub(super) async fn directory(
     limit: usize,
     ctx: &ToolContext,
 ) -> Result<ToolOutput, ToolError> {
-    let offset = usize::try_from(offset).map_err(|_| {
-        ToolError::InvalidInput(
-            "Directory offsets start at 1. Negative offsets apply only to text files.".into(),
-        )
-    })?;
+    let offset = usize::try_from(offset)
+        .map_err(|_| {
+            ToolError::InvalidInput(
+                "Directory offsets start at 1. Negative offsets apply only to text files.".into(),
+            )
+        })?
+        .max(1);
     let guarded = directory.clone();
     let worker = ctx.clone();
     let target = target.to_owned();

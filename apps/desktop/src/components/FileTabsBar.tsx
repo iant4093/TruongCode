@@ -2,7 +2,8 @@ import { useLayoutEffect, useMemo, useRef, type PointerEvent as ReactPointerEven
 import { ArrowLeft, ArrowRight, Plus, RotateCcw, Search, X } from 'lucide-react';
 import { fileTabDropIndex, guardFileTabAction, type FileTabAction, type FileTabs } from '../lib/fileTabs';
 import {
-  chordFromEvent, effectiveKeymap, formatChord, resolveKeymapAction, type EffectiveKeymap, type KeymapOverrides,
+  ariaKeyshortcutsForChord, chordFromEvent, effectiveKeymap, formatChord, resolveKeymapAction,
+  type EffectiveKeymap, type KeymapOverrides,
 } from '../lib/keymap';
 import { pointFromElement } from '../lib/fieldEdit';
 import type { TabScope } from '../lib/quickOpen';
@@ -23,6 +24,16 @@ export interface FileTabControls {
   onCloseSessionTab?: () => void;
 }
 
+// The file pane shares the default New session chord, but its aliases
+// must never override another configured action or a sequence stroke.
+function paneAlias(chord: string, { byChord }: EffectiveKeymap) {
+  const alias = chord === 'Mod+T' ? 'quickOpen'
+    : chord === 'Mod+Shift+[' ? 'prevTab'
+    : chord === 'Mod+Shift+]' ? 'nextTab' : null;
+  if (!alias || (byChord[chord] && !(alias === 'quickOpen' && byChord[chord] === 'newSession'))) return null;
+  return Object.keys(byChord).some(key => key.includes(' ') && key.split(' ').includes(chord)) ? null : alias;
+}
+
 /** Resolve the viewer's shortcuts before either the focus trap or session
  * navigation. Only the file pane owns the extra OpenCode tab chords. */
 export function handleFileTabKey(event: KeyboardEvent, controls: FileTabControls): boolean {
@@ -31,15 +42,15 @@ export function handleFileTabKey(event: KeyboardEvent, controls: FileTabControls
   if (!chord || event.defaultPrevented || !tabs.active || event.getModifierState?.('AltGraph') ||
       /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return false;
   const keymap = controls.keymap?.isMac === isMac ? controls.keymap : effectiveKeymap(overrides, isMac);
-  const action = resolveKeymapAction(event, keymap, isMac);
+  const action = paneAlias(chord, keymap) ?? resolveKeymapAction(event, keymap, isMac);
   if (action === 'addFileSelection') return false;
   const closeFile = controls.onCloseFileKey ?? ((path: string) => onAction({ type: 'close', path }));
   const run = action === 'closeTab' ? () => closeFile(tabs.active!)
     : action === 'closeSessionTab' ? controls.onCloseSessionTab
     : action === 'reopenClosedTab' ? () => onAction({ type: 'reopen' })
-    : action === 'quickOpen' || chord === 'Mod+T' ? onNew
-    : action === 'prevTab' || chord === 'Mod+Shift+[' ? () => onAction({ type: 'step', delta: -1 })
-    : action === 'nextTab' || chord === 'Mod+Shift+]' ? () => onAction({ type: 'step', delta: 1 })
+    : action === 'quickOpen' ? onNew
+    : action === 'prevTab' ? () => onAction({ type: 'step', delta: -1 })
+    : action === 'nextTab' ? () => onAction({ type: 'step', delta: 1 })
     : null;
   if (!run || controls.shortcutsCurrent?.() === false) return false;
   event.preventDefault();
@@ -175,11 +186,13 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
   const strip = useRef<HTMLDivElement>(null);
   const drag = useFileTabDrag(strip, controls, !!suspended);
   const { paths, active, closed } = tabs;
-  const keys = useMemo(() => keymap?.isMac === isMac ? keymap.bindings : effectiveKeymap(overrides, isMac).bindings,
+  const effective = useMemo(() => keymap?.isMac === isMac ? keymap : effectiveKeymap(overrides, isMac),
     [keymap, overrides, isMac]);
+  const { bindings: keys } = effective;
   const closeHint = keys.closeTab[0] ? formatChord(keys.closeTab[0], isMac) : '';
   const reopenHint = keys.reopenClosedTab[0] ? formatChord(keys.reopenClosedTab[0], isMac) : '';
-  const newHint = formatChord('Mod+T', isMac);
+  const newKey = !active || suspended ? undefined : paneAlias('Mod+T', effective) ? 'Mod+T'
+    : keys.quickOpen.find(key => !key.includes(' ') && effective.byChord[key] === 'quickOpen');
   const focusActive = () => strip.current?.querySelector<HTMLElement>('[aria-selected=true]')?.focus();
 
   useLayoutEffect(() => {
@@ -281,7 +294,8 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
         })}
       </div>
       <button type="button" className="icon-button" onClick={onNew}
-        aria-label="Open another file" title={'Open another file ' + newHint}>
+        aria-label="Open another file" title={newKey ? 'Open another file ' + formatChord(newKey, isMac) : 'Open another file'}
+        aria-keyshortcuts={newKey ? ariaKeyshortcutsForChord(newKey, isMac) ?? undefined : undefined}>
         <Plus size={15} aria-hidden="true" />
       </button>
       {closed[0] && (

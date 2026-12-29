@@ -246,6 +246,8 @@ export interface TerminalPanelProps {
   terminalCursorStyle?: TerminalCursorStyle;
   /** T109: blink the xterm cursor (default true). */
   terminalCursorBlink?: boolean;
+  /** Opt in to Windows Ctrl+V in addition to Ctrl+Shift+V. */
+  terminalCtrlVPaste?: boolean;
   /** T114: curated terminal palette (`auto` follows the app scheme/preset). */
   terminalPalette?: TerminalPalettePreference;
   /**
@@ -445,6 +447,7 @@ function TerminalPanelImpl({
   terminalLineHeight = TERMINAL_LINE_HEIGHT_DEFAULT,
   terminalCursorStyle = DEFAULT_TERMINAL_CURSOR_STYLE,
   terminalCursorBlink = DEFAULT_TERMINAL_CURSOR_BLINK,
+  terminalCtrlVPaste = false,
   terminalPalette = DEFAULT_TERMINAL_PALETTE,
 }: TerminalPanelProps) {
   const [listeners, setListeners] = useState<'pending' | 'failed' | 'ready'>('pending');
@@ -569,7 +572,11 @@ function TerminalPanelImpl({
   // A pending browser gesture owns no clipboard text. Keep the original
   // textarea weakly so a delayed event cannot target a recycled tab or
   // keep an entire closed xterm alive.
+  // Revoke an outstanding Ctrl+V on a settings round trip, even if it
+  // ends with the original value. Never retain clipboard data here.
+  const windowsPaste = useRef<object | null>(null);
   const pasteGesture = useRef<{
+    ctrlV: object | null;
     field: WeakRef<HTMLTextAreaElement>;
     owner: typeof owner;
     id: string;
@@ -583,6 +590,11 @@ function TerminalPanelImpl({
   const keymapRef = useRef(keymap);
   keymapRef.current = keymap;
   const map = keymap ?? leader?.keymap;
+  const ctrlVEnabled = terminalCtrlVPaste === true && isWindowsPlatform() &&
+    !map?.byChord['Mod+V'] && !toggleChords.includes('Mod+V');
+  useLayoutEffect(() => {
+    windowsPaste.current = ctrlVEnabled ? {} : null;
+  }, [ctrlVEnabled]);
   const regionKeys = useMemo(() => map && terminalFocusBindings(map), [map]);
   const regionRef = useRef({ keys: regionKeys, move: onMoveRegion });
   regionRef.current = { keys: regionKeys, move: onMoveRegion };
@@ -1019,7 +1031,7 @@ function TerminalPanelImpl({
   }, [answerPaste]);
 
   const pasteFromClipboard = useCallback(
-    async (key: number, nativeText?: string) => {
+    async (key: number, nativeText?: string, ctrlV?: object | null) => {
       const runtime = runtimesRef.current.get(key);
       if (!runtime || activeKeyRef.current !== key || pendingPaste.current || !openRef.current ||
           !visibleRef.current || pasteBlockedRef.current) return;
@@ -1034,6 +1046,7 @@ function TerminalPanelImpl({
       runtime.nativePasteFallback = false;
       const revision = ++actionRevision.current;
       const current = () => revision === actionRevision.current && runtimesRef.current.get(key) === runtime &&
+        (!ctrlV || ctrlV === windowsPaste.current) &&
         !pasteBlockedRef.current && owner === ownerRef.current && runtime.launch === launch &&
         openRef.current && visibleRef.current && activeKeyRef.current === key &&
         tabsRef.current.some((row) => row.key === key && row.id === tab.id && row.status === 'running');
@@ -1320,10 +1333,12 @@ function TerminalPanelImpl({
         }
         const insert = !mac && event.key === 'Insert' && event.shiftKey &&
           !event.altKey && !event.ctrlKey && !event.metaKey;
-        if (isTerminalPasteShortcut(event, mac) || insert) {
+        const ctrlV = !mac && event.ctrlKey && !event.shiftKey && !event.altKey &&
+          !event.metaKey && event.key.toLowerCase() === 'v' ? windowsPaste.current : null;
+        if (isTerminalPasteShortcut(event, mac) || insert || ctrlV) {
           // Decline xterm's key translation, but leave the WebView's paste
           // default intact. The paste capture below owns the only read.
-          if (term.textarea || event.target || insert) {
+          if (term.textarea || event.target || insert || ctrlV) {
             const field = focusedTerminalInput(runtime, event.target);
             const id = running();
             if (!field || !id || event.defaultPrevented || event.repeat || menuValueRef.current ||
@@ -1332,7 +1347,7 @@ function TerminalPanelImpl({
               if (field && !id) setNotice('Wait for a running terminal before pasting.');
               return false;
             }
-            pasteGesture.current = { field: new WeakRef(field), owner: ownerRef.current, id,
+            pasteGesture.current = { ctrlV, field: new WeakRef(field), owner: ownerRef.current, id,
               launch: runtime.launch, revision: ++actionRevision.current };
             return false;
           }
@@ -2709,6 +2724,7 @@ function TerminalPanelImpl({
                     const field = focusedTerminalInput(runtime, event.target);
                     if (!field || !tab.id || tab.status !== 'running' ||
                         (gesture && (gesture.field.deref() !== field || gesture.owner !== ownerRef.current ||
+                          (gesture.ctrlV && gesture.ctrlV !== windowsPaste.current) ||
                           gesture.launch !== runtime.launch || gesture.id !== tab.id ||
                           gesture.revision !== actionRevision.current))) return;
                   }
@@ -2719,7 +2735,7 @@ function TerminalPanelImpl({
                     setNotice('Could not read clipboard text.');
                     return;
                   }
-                  void pasteFromClipboard(tab.key, text);
+                  void pasteFromClipboard(tab.key, text, gesture?.ctrlV);
                 }}
                 onCompositionStartCapture={prefix.cancel}
                 ref={(element) => {

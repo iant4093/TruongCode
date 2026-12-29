@@ -1,7 +1,8 @@
+import type { KeyboardEvent } from 'react';
 import type { SessionReview } from '../contract';
 import { parseUnifiedDiff, type DiffFile, type DiffHunkLine } from './diff';
 import { fileTarget, toolFileTarget, type FileTarget } from './fileNavigation';
-import type { ToolStepView } from './ledger';
+import type { ToolStepView, TurnView } from './ledger';
 import { reviewAnchorKey } from './reviewComments';
 import { recordedChangeFiles } from './toolPatchSummary';
 
@@ -16,6 +17,40 @@ export interface ToolChangeTarget {
   /** Restored edits have no stored coordinates. Require the whole replacement. */
   replacement?: string[];
   restoredPatch?: PatchChange['status'];
+  /** An explicit timeline gesture only. Never retain the source transcript. */
+  opener?: ReturnType<typeof toolChangeOpener>;
+}
+
+// A restored tool can reuse a message and call ID. A fresh row must own a
+// fresh button too, even when the file and line look identical.
+const openers = new WeakMap<ToolStepView, { key: number; step: WeakRef<ToolStepView> }>();
+let nextOpener = 0;
+export function toolChangeOpener(tool: ToolStepView) {
+  let opener = openers.get(tool);
+  if (!opener) {
+    opener = { key: ++nextOpener, step: new WeakRef(tool) };
+    openers.set(tool, opener);
+  }
+  return opener;
+}
+
+export function guardToolChangeKey(event: KeyboardEvent<HTMLButtonElement>) {
+  if ((event.key === 'Enter' || event.key === ' ') && (event.repeat ||
+      event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) event.preventDefault();
+}
+
+export function currentToolChange(turns: readonly Pick<TurnView, 'tools'>[], target: ToolChangeTarget): boolean {
+  const step = target.opener?.step.deref();
+  if (!step?.messageId || !step.callId || step.status !== 'completed' || step.isError || step.truncated) return false;
+  let found = false;
+  for (const turn of turns) {
+    for (const row of turn.tools) {
+      if (row.messageId !== step.messageId || row.callId !== step.callId) continue;
+      if (found || row !== step) return false;
+      found = true;
+    }
+  }
+  return found;
 }
 
 export interface ToolChangeRequest {

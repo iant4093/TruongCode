@@ -9,13 +9,16 @@ struct Held {
 }
 
 async fn hold_connection(root: &Path, mode: &str) -> Held {
+    hold_with_args(root, &[mode]).await
+}
+
+async fn hold_with_args(root: &Path, args: &[&str]) -> Held {
     let path = root.join("held.jsonl");
     fs::write(&path, "{\"status\":400}\n").unwrap();
     let (arrived, ready) = tokio::sync::oneshot::channel();
     let (release, block) = tokio::sync::oneshot::channel();
     let server = MockCassetteServer::start_with_gate(path, Some((arrived, block))).await;
-    let (cmd, _) =
-        Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+    let (cmd, _) = Pty::session_fixture(root, "http://127.0.0.1:1", args, None, None, None, None);
     let paths =
         ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
     fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
@@ -139,6 +142,49 @@ async fn terminal_connecting_mcp_can_quit_before_any_new_session_without_waiting
         assert_eq!(db.list_sessions().unwrap().len(), 1);
         assert_eq!(server.request_count(), 1);
         let _ = release.send(());
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_connecting_mcp_uses_the_requested_emoji_cells_before_the_first_turn() {
+    for mode in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let Held {
+            mut term,
+            db,
+            server,
+            release,
+            mut screen,
+        } = hold_with_args(dir.path(), &[mode, "--wide-emoji"]).await;
+        term.send(b"\x1b[200~FIRST\x1b[201~");
+        term.wait_for_draft_frame("FIRST");
+        term.wait("H");
+        screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+        screen.parsed = term.mark;
+        let start = screen.parser.screen().cursor_position();
+        term.send("👍🏽".as_bytes());
+        term.wait_for_draft_frame("🏽");
+        term.wait("H");
+        screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+        screen.parsed = term.mark;
+        assert_eq!(
+            screen.parser.screen().cursor_position(),
+            (start.0, start.1 + 4),
+            "{mode}"
+        );
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        release.send(()).unwrap();
+        screen.check(
+            &mut term,
+            &["FIRST👍🏽", "MCP server unavailable"],
+            &["Connecting MCP"],
+        );
+        term.send(b"\x7f!");
+        screen.check(&mut term, &["FIRST!"], &["👍", "🏽"]);
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("FIRST"));
+        assert_eq!(server.request_count(), 1);
         server.shutdown().await;
     }
 }

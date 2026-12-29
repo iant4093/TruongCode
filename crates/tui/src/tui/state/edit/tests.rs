@@ -567,7 +567,7 @@ fn narrow_rows_move_past_folded_labels_without_getting_stuck_inside_them() {
 #[test]
 fn wide_emoji_changes_visual_columns_without_splitting_selection_or_history() {
     let mut state = AppState::new(".");
-    state.wide_emoji = true;
+    state.view.wide_emoji = true;
     for (text, width) in [
         ("👍🏽", 4),
         ("👩‍💻", 4),
@@ -627,4 +627,30 @@ fn wide_emoji_changes_visual_columns_without_splitting_selection_or_history() {
     assert_eq!(state.composer.cursor(), 3);
     assert_eq!(state.composer.selection(), Some(3..6));
     assert_eq!(state.editor_layout(6).column, 5);
+}
+
+#[test]
+fn changing_emoji_width_reflows_the_held_draft_and_discards_the_old_vertical_column() {
+    use crate::tui::display::Setting;
+    let mut state = AppState::new(".");
+    state.composer_width = 12;
+    let text = "abcdef\n👍🏽\nxy";
+    state.composer.set_text(text);
+    assert!(state.vertical(false, false));
+    assert_eq!(state.editor_layout(12).column, 2);
+    assert_eq!(state.composer.cursor(), 9);
+    state.change_view(Setting::EmojiWidth, false);
+    assert_eq!(state.editor_layout(12).column, 4);
+    assert_eq!(state.composer.cursor(), 9);
+    assert!(state.vertical(false, true));
+    assert_eq!(state.composer.cursor(), 4);
+    assert_eq!(state.composer.selection(), Some(4..9));
+    state.change_view(Setting::EmojiWidth, true);
+    assert_eq!(state.composer.selection(), Some(4..9));
+    assert_eq!(state.composer.text(), text);
+    state.composer.set_text("A👍🏽B");
+    assert_eq!(state.editor_layout(5).rows.len(), 1);
+    state.change_view(Setting::EmojiWidth, true);
+    assert_eq!(state.editor_layout(5).rows, [0..3, 3..4]);
+    assert_eq!(state.composer.text(), "A👍🏽B");
 }

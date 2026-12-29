@@ -75,59 +75,24 @@ fn restore_tabs(raw: &str, range: Range<usize>) -> Zeroizing<String> {
     selected
 }
 
-/// Match only ordinary code panels. Fenced diffs have their own geometry,
-/// including deliberately clipped lines, and are copied literally.
-fn code_panel(raw: &str, mut ordinal: usize) -> Option<&str> {
-    let mut lines = raw.split_inclusive('\n');
-    let mut cursor = 0;
-    while let Some(open) = lines.next() {
-        cursor += open.len();
-        let Some((marker, lang)) = markdown::fence_open(open.trim_start()) else {
-            continue;
-        };
-        let start = cursor;
-        let mut end = raw.len();
-        for line in lines.by_ref() {
-            let offset = cursor;
-            cursor += line.len();
-            if markdown::fence_closing(line.trim_start(), &marker) {
-                end = offset;
-                break;
-            }
-        }
-        if !matches!(lang.as_deref(), Some("diff" | "patch")) {
-            if ordinal == 0 {
-                return raw.get(start..end);
-            }
-            ordinal -= 1;
-        }
-    }
-    None
-}
-
+// Only restore source bytes if the renderer identified this exact panel,
+// including its ordinary, unclipped frame. A diff never owns such a panel.
 fn align_code(
-    raw: &str,
+    panel: markdown::CodePanel<'_>,
     body: &[Line<'_>],
     first: (usize, usize),
     last: (usize, usize),
 ) -> Option<Zeroizing<String>> {
-    let header = |line: &Line<'_>| {
-        line.spans
-            .first()
-            .is_some_and(|span| span.content == HEADER)
+    let start = panel.rows.start + 1;
+    let [header, code @ .., footer] = body.get(panel.rows)? else {
+        return None;
     };
-    let start = body[..first.0].iter().rposition(header)?;
-    let ordinal = body[..start].iter().filter(|line| header(line)).count();
-    let raw = code_panel(raw, ordinal)?;
-    let panel = &body[start + 1..];
-    let end = panel.iter().position(|line| {
-        line.spans
-            .first()
-            .is_some_and(|span| span.content == FOOTER)
-    })?;
-    let first = (first.0 - (start + 1), first.1);
-    let last = (last.0 - (start + 1), last.1);
-    align(raw, &panel[..end], first, last, true)
+    if header.spans.first()?.content != HEADER || footer.spans.first()?.content != FOOTER {
+        return None;
+    }
+    let first = (first.0.checked_sub(start)?, first.1);
+    let last = (last.0.checked_sub(start)?, last.1);
+    align(panel.source, code, first, last, true)
 }
 
 fn align(
@@ -208,10 +173,22 @@ pub(super) fn selected(
     let code = rows[0].code;
     let width = usize::from(map.area.right() - rows[0].x) + if code { 4 } else { 0 };
     let theme = Theme::default();
-    let body = if matches!(state.transcript[index], TranscriptEntry::User { .. }) {
-        markdown::render_text_block(&g.raw, width, theme.base(), &[])
+    let (body, panel) = if matches!(state.transcript[index], TranscriptEntry::User { .. }) {
+        (
+            markdown::render_text_block(&g.raw, width, theme.base(), &[]),
+            None,
+        )
+    } else if code && !state.view.markdown_source {
+        markdown::render_with_panel(
+            &g.raw,
+            width,
+            &theme,
+            state.view.diff_wrap,
+            false,
+            Some(rows[0].line),
+        )
     } else {
-        render::message_body(state, &g.raw, width, &theme)
+        (render::message_body(state, &g.raw, width, &theme), None)
     };
     let mut visible = Zeroizing::new(String::new());
     let mut flat = Zeroizing::new(String::new());
@@ -248,7 +225,7 @@ pub(super) fn selected(
     let start = (rows[0].line, first.from);
     let end = (map.rows[last.row].line, last.to);
     let result = if code {
-        align_code(&g.raw, &body, start, end)
+        panel.and_then(|panel| align_code(panel, &body, start, end))
     } else {
         align(&g.raw, &body, start, end, false).or_else(|| {
             let shown = markdown::search_text(

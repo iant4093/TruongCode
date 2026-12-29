@@ -78,6 +78,20 @@ describe('UI preference defaults', () => {
     expect(savePreferenceEdit(initial, enabled, storage)).toMatchObject({ rememberTranscriptPosition: true });
     expect(loadPreferences(storage)).toMatchObject({ rememberTranscriptPosition: true, wrapCodeBlocks: true });
   });
+  it('keeps quoted insert until a saved boolean enables Windows terminal Ctrl+V paste', () => {
+    const storage = memoryStorage();
+    for (const bad of [undefined, null, 'true', 1, false, {}, ['true']]) {
+      expect(parsePreferences({ terminalCtrlVPaste: bad }).terminalCtrlVPaste).toBe(false);
+    }
+    const original = defaultPreferences();
+    expect(original.terminalCtrlVPaste).toBe(false);
+    const paste = { ...original, terminalCtrlVPaste: true };
+    expect(savePreferenceEdit(original, paste, storage)).toEqual(paste);
+    expect(loadPreferences(storage).terminalCtrlVPaste).toBe(true);
+    expect(savePreferenceEdit(paste, original, storage)).toEqual(original);
+    expect(loadPreferences(storage).terminalCtrlVPaste).toBe(false);
+  });
+
   it('only opts into the Windows system tray with a saved boolean', () => {
     const storage = memoryStorage();
     expect(defaultPreferences().closeToTray).toBe(false);
@@ -223,6 +237,7 @@ describe('UI preference defaults', () => {
   terminalLineHeight: 1.2,
   terminalCursorStyle: 'bar',
   terminalCursorBlink: true,
+  terminalCtrlVPaste: false,
   terminalPalette: 'auto',
   notifyAgent: true,
       notifyPermissions: true,

@@ -111,6 +111,7 @@ import {
   pickReviewPatchPath,
   prepareReviewExport,
   reviewChanges,
+  validNativeTicket,
   type ReviewFile,
   type ReviewFileStatus,
   type ReviewSource,
@@ -265,6 +266,12 @@ export interface ReviewPanelProps {
   /** Preserve unmodified reading/navigation keys in screen reader mode. */
   readingKeys?: boolean;
   change?: ToolChangeRequest & { anchor: HTMLElement };
+  /** A live timeline opener may only navigate the patch actually on screen. */
+  toolJump?: {
+    authority: object;
+    current: (request: ToolChangeRequest) => boolean;
+    showing: { current: (() => ToolChangeRequest | null) | null };
+  };
   fileRequest?: FilesReviewRequest;
   onShowAll?: () => void;
   /** Bumped by the shell after undo / a finished turn so an open review refreshes. */
@@ -359,6 +366,7 @@ export function ReviewPanel({
   keymap,
   readingKeys = false,
   change,
+  toolJump,
   fileRequest,
   onShowAll,
   refreshKey,
@@ -412,7 +420,7 @@ export function ReviewPanel({
   const [revealing, setRevealing] = useState<ReviewCommentRequest | null>(null);
   const sourceOwner = useRef(owner);
   const [payload, setPayload] = useState<{
-    review: SessionReview; file?: FilesReviewRequest; native: boolean; owner: typeof owner;
+    review: SessionReview; file?: FilesReviewRequest; native: boolean; owner: typeof owner; display?: object;
   } | null>(null);
   const result = payload && payload.owner === owner && payload.native === native &&
     payload.file === fileRequest ? payload.review : null;
@@ -540,7 +548,9 @@ export function ReviewPanel({
   const imageChanged = useRef<(() => void) | null>(null);
   const watched = useMemo(() => {
     const files = watchReviewFiles(workspace);
-    return { ...files, record(event: Parameters<typeof files.record>[0]) {
+    let changed = false;
+    return { ...files, get dirty() { return changed; }, record(event: Parameters<typeof files.record>[0]) {
+      changed = true;
       files.record(event);
       imageChanged.current?.();
     } };
@@ -558,6 +568,9 @@ export function ReviewPanel({
     }
   }, [open, displayRefresh, refreshKey, owner, view, fileRequest, onReviewRead]);
   const requestRef = useRef(0);
+  // Review stays mounted behind the other tabs. Coming back is a new
+  // display even when every path and refresh counter appears unchanged.
+  const toolDisplay = useMemo(() => ({}), [open, view, displayRefresh, reloadKey, toolJump?.authority]);
   const consumedChange = useRef<ToolChangeRequest | undefined>(undefined);
   const [destination, setDestination] = useState<{ request: ToolChangeRequest; key: string | null } | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -719,6 +732,17 @@ export function ReviewPanel({
         setBase(null);
         return;
       }
+      // This is movement within the displayed result, like picking a row
+      // in its file list. Never transfer marks or permissions to a new read.
+      if (review && currentToolPatch(requested) && !collapsedPaths.has(requested.target.path)) {
+        const key = resolveToolChange(review, requested);
+        if (key) {
+          consumedChange.current = requested;
+          setDestination({ request: requested, key });
+          setSelectedPath(requested.target.path);
+          return;
+        }
+      }
     }
     const sequence = requestRef.current + 1;
     requestRef.current = sequence;
@@ -775,7 +799,7 @@ export function ReviewPanel({
         observed(next);
         const differentView = loadedFor.current?.view !== view;
         loadedFor.current = { view, refreshKey: displayRefresh, reloadKey };
-        setPayload({ review: next, file: fileRequest, native, owner });
+        setPayload({ review: next, file: fileRequest, native, owner, display: toolDisplay });
         setPhase('ready');
         if (fileRequest) {
           setSelectedPath(fileRequest.target.path);
@@ -1709,6 +1733,46 @@ export function ReviewPanel({
     keymap,
     context.view,
   );
+  // A watched edit, another approval or even a previously hidden comparison
+  // invalidates this shortcut. File/context/export actions keep their own
+  // native checks; this predicate only moves within an already visible patch.
+  function currentToolPatch(request: ToolChangeRequest) {
+    return markScope && native && isTauri() && review?.source === 'session' &&
+      review.session_id === sessionId && review.ignore_whitespace === false &&
+      validNativeTicket(review.review_ticket) && !reviewWatchUnavailable && !watched.dirty &&
+      payload?.display === toolDisplay && commentProject?.current() &&
+      !pathQuery && !composingPath.current && !find.open && !context.pending && !context.view &&
+      !pinnedComment && !patchBusyRef.current && !savingComment && !revealComment && !revealing &&
+      !selectionQuote && !hasCodeSelection(diffRef.current) && toolJump?.current(request);
+  }
+  // Moving away and back must not rearm the original opener. A different
+  // successful jump can establish a new one under the current receipt.
+  const retiredJump = useRef(new WeakSet<ToolChangeRequest>());
+  useLayoutEffect(() => {
+    if (!toolJump || !change || !destination?.key || destination.request !== change ||
+        retiredJump.current.has(change)) return;
+    if (!changeKey || selectedCollapsed || !inList || pathQuery || find.open || pinnedComment ||
+        expanded || context.pending || context.view || patchBusy || !markScope) {
+      retiredJump.current.add(change);
+      return;
+    }
+    const showing = () => {
+      if (!currentToolPatch(change)) return null;
+      const pane = diffRef.current;
+      const row = pane?.querySelector<HTMLElement>('[data-review-change]');
+      if (!pane || !row?.isConnected || row.dataset.reviewAnchor !== changeKey ||
+          row.closest('[inert],[hidden],[aria-hidden="true"]')) return null;
+      const bounds = row.getBoundingClientRect();
+      for (const region of [pane, panelRef.current]) {
+        const area = region?.getBoundingClientRect();
+        if (!area || !bounds.width || !bounds.height || bounds.bottom <= area.top || bounds.top >= area.bottom ||
+            bounds.left >= area.right || bounds.right <= area.left) return null;
+      }
+      return change;
+    };
+    toolJump.showing.current = showing;
+    return () => { if (toolJump.showing.current === showing) toolJump.showing.current = null; };
+  });
   const match = find.position;
   useLayoutEffect(() => {
     if (!match) return;

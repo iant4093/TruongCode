@@ -8,7 +8,7 @@
 // process exit alone never opens a collapsed group.
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronRight, CircleCheck, CircleSlash, CircleX, FileText, GitCompare, Loader2 } from 'lucide-react';
-import { timelineTargets, type PatchChange, type TimelineTargets } from '../lib/toolChange';
+import { guardToolChangeKey, timelineTargets, toolChangeOpener, type PatchChange, type TimelineTargets } from '../lib/toolChange';
 import { processFailed } from '../lib/toolOutcome';
 import { readRequestLabel } from '../lib/toolRead';
 import { patchCallSummary } from '../lib/toolPatchSummary';
@@ -316,11 +316,16 @@ export function ToolTimeline({
                   </button>
                   {change && navigation && (
                     <button
+                      key={toolChangeOpener(tool).key}
                       type="button"
                       className="icon-button tool-expand tool-open-change"
                       aria-label={'Show change in ' + change.path}
                       title={'Show change in ' + change.path}
-                      onClick={(event) => navigation.open(change, event.currentTarget)}
+                      onKeyDown={guardToolChangeKey}
+                      onClick={event => {
+                        if (event.defaultPrevented || event.button || event.detail > 1) return;
+                        navigation.open({ ...change, opener: toolChangeOpener(tool) }, event.currentTarget);
+                      }}
                     >
                       <GitCompare size={14} aria-hidden="true" />
                     </button>
@@ -513,11 +518,15 @@ function PatchChoices({ choices, navigation, tool }: {
         <ol className="tool-patch-list" id={id} ref={list} aria-label="Files changed by this patch">
           {choices.map(({ target, file, status }, index) => (
             <li key={target.path} onFocus={() => setActive(index)}>
-              <button type="button" className="tool-patch-path tool-open-change"
+              <button key={toolChangeOpener(tool).key} type="button" className="tool-patch-path tool-open-change"
                 tabIndex={index === tabStop ? 0 : -1}
                 title={'Show change in ' + target.path}
                 aria-label={'Show change in ' + target.path + ' (' + status + ')'}
-                onClick={(event) => navigation.open(target, event.currentTarget)}>
+                onKeyDown={guardToolChangeKey}
+                onClick={event => {
+                  if (event.defaultPrevented || event.button || event.detail > 1) return;
+                  navigation.open({ ...target, opener: toolChangeOpener(tool) }, event.currentTarget);
+                }}>
                 <span className={'review-mark review-mark-' + status} aria-hidden="true">
                   {status === 'added' ? 'A' : status === 'deleted' ? 'D' : 'M'}
                 </span>

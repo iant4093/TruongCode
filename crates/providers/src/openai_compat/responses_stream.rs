@@ -468,16 +468,7 @@ impl Decoder {
         if !response.is_object() || response.get("status").is_some_and(|s| s != expected) {
             return Err("Invalid terminal status in Responses stream.".into());
         }
-        let mut stop = match (
-            incomplete,
-            response["incomplete_details"]["reason"].as_str(),
-        ) {
-            (false, None) if response["incomplete_details"].is_null() => "stop",
-            (true, Some(reason)) => {
-                crate::interruption(reason)?.ok_or("Unrecognized incomplete Responses result.")?
-            }
-            _ => return Err("Unrecognized incomplete Responses result.".into()),
-        };
+        let mut stop = terminal_reason(&response["incomplete_details"], incomplete)?;
         // Some relays also carry Chat-style finish markers. No completed
         // envelope can override a failure, truncation or safety decision.
         let mut native = super::NativeFinish::default();
@@ -654,6 +645,24 @@ pub(super) fn response_usage(response: &Value) -> Option<StreamChunk> {
     }))
 }
 
+// A completed event may still describe an interrupted generation. Decide
+// before reconciling output so no pending calls or replay can escape.
+fn terminal_reason(details: &Value, incomplete: bool) -> Result<&'static str, &'static str> {
+    const UNKNOWN: &str = "Unrecognized incomplete Responses result.";
+    if !incomplete && details.is_null() {
+        return Ok("stop");
+    }
+    let fields = details.as_object().ok_or(UNKNOWN)?;
+    if !incomplete && fields.keys().any(|key| key != "reason") {
+        return Err(UNKNOWN);
+    }
+    match fields.get("reason") {
+        None | Some(Value::Null) if !incomplete => Ok("stop"),
+        Some(Value::String(reason)) => crate::interruption(reason)?.ok_or(UNKNOWN),
+        _ => Err(UNKNOWN),
+    }
+}
+
 fn item_id<'a>(item: &'a Value, mut id: Option<&'a str>) -> Result<Option<&'a str>, String> {
     for key in ["id", "item_id"] {
         if let Some(value) = item.get(key) {
@@ -685,6 +694,126 @@ mod tests {
 
     fn completed(output: Value) -> Value {
         json!({"type":"response.completed","response":{"status":"completed","output":output}})
+    }
+
+    #[test]
+    fn completed_details_with_no_reason_reconcile_whole_and_streamed_calls_once() {
+        for details in [Value::Null, json!({}), json!({"reason":null})] {
+            for streamed in [false, true] {
+                let mut decoder = Decoder::default();
+                let item = call("fc", "c", "{}");
+                if streamed {
+                    for event in [
+                        json!({"type":"response.output_item.added","output_index":0,"item":call("fc","c","")}),
+                        json!({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{"}),
+                        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                    ] {
+                        assert!(decoder.event(&event).unwrap().is_empty());
+                    }
+                }
+                let mut event = completed(json!([item]));
+                event["response"]["incomplete_details"] = details.clone();
+                assert_eq!(
+                    decoder.event(&event).unwrap(),
+                    [
+                        ToolCallStart {
+                            call_id: "c".into(),
+                            name: "read".into()
+                        },
+                        ToolCallArgsDelta {
+                            call_id: "c".into(),
+                            delta: "{}".into()
+                        },
+                        done("tool_calls")
+                    ]
+                );
+                assert!(decoder.event(&event).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn completed_details_interruption_preserves_text_and_usage_without_calls_or_replay() {
+        for (reason, stop) in [
+            ("max_output_tokens", "length"),
+            ("content_filter", "content_filter"),
+        ] {
+            let mut decoder = Decoder::new(
+                replay::Scope::new("provider", "endpoint", "model", "test-key"),
+                false,
+            );
+            let message = json!({"type":"message","id":"msg","content":[{"type":"output_text","text":"partial"}]});
+            let reasoning = json!({"type":"reasoning","id":"rs","encrypted_content":"opaque"});
+            let item = call("fc", "c", "{}");
+            let mut chunks = Vec::new();
+            for event in [
+                json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+                json!({"type":"response.output_text.delta","output_index":1,"item_id":"msg","delta":"part"}),
+                json!({"type":"response.output_item.done","output_index":2,"item":item}),
+                json!({"type":"response.output_item.added","output_index":3,"item":call("fc2","d","{")}),
+                json!({"type":"response.completed","response":{
+                    "status":"completed","id":"resp_1","incomplete_details":{"reason":reason},
+                    "usage":{"input_tokens":5,"output_tokens":8},
+                    "output":[reasoning,message,item,call("fc2","d","{"),call("fc3","e","{}")]
+                }}),
+            ] {
+                chunks.extend(decoder.event(&event).unwrap());
+            }
+            assert_eq!(
+                chunks,
+                [
+                    TextDelta("part".into()),
+                    TextDelta("ial".into()),
+                    Usage(TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 8,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0
+                    }),
+                    done(stop),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn completed_details_require_consistent_status_and_unambiguous_reasons() {
+        for details in [
+            json!([]),
+            json!(true),
+            json!("max_output_tokens"),
+            json!({"unknown":"private"}),
+            json!({"reason":null,"error":true}),
+            json!({"reason":false}),
+            json!({"reason":[]}),
+            json!({"reason":"private"}),
+            json!({"reason":"reasoning_deadline_exceeded"}),
+            json!({"reason":"tool_calls"}),
+            json!({"reason":"stop"}),
+        ] {
+            let mut event = completed(json!([call("fc", "c", "{}")]));
+            event["response"]["incomplete_details"] = details;
+            let error = Decoder::default().event(&event).unwrap_err();
+            assert!(!error.contains("private"));
+        }
+        for status in ["incomplete", "cancelled", "failed"] {
+            let mut event = completed(json!([call("fc", "c", "{}")]));
+            event["response"]["status"] = json!(status);
+            event["response"]["incomplete_details"] = json!({"reason":null});
+            assert!(Decoder::default().event(&event).is_err());
+        }
+        for details in [Value::Null, json!({}), json!({"reason":null})] {
+            let event = json!({"type":"response.incomplete","response":{"status":"incomplete",
+                "incomplete_details":details,"output":[call("fc","c","{}")]}});
+            assert!(Decoder::default().event(&event).is_err());
+        }
+        let mut event = completed(json!([call("fc", "c", "{}")]));
+        event["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        event["finish_reason"] = json!("content_filter");
+        assert!(Decoder::default().event(&event).is_err());
+        event["finish_reason"] = Value::Null;
+        event["response"]["native_finish_reason"] = json!("stop");
+        assert!(Decoder::default().event(&event).is_err());
     }
 
     #[test]

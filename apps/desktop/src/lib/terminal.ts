@@ -148,22 +148,22 @@ export function isTerminalToggleShortcut(event: TerminalShortcutEvent): boolean 
 }
 
 /**
- * Copy chord while the terminal has focus: ⌘C on macOS (Ctrl+C is always
- * SIGINT there); Ctrl+Shift+C on Windows/Linux. The conditional Windows
- * copy-and-clear shortcut is handled separately when a selection exists.
+ * Ctrl+Shift+C copies on every platform. macOS also uses ⌘C and keeps
+ * Ctrl+C for SIGINT. Windows copy-and-clear is handled separately.
  */
 export function isTerminalCopyShortcut(
   event: TerminalShortcutEvent,
   isMac: boolean,
 ): boolean {
   if (event.altKey || event.key.toLowerCase() !== 'c') return false;
-  if (isMac) return event.metaKey && !event.ctrlKey && !event.shiftKey;
-  return event.ctrlKey && event.shiftKey && !event.metaKey;
+  if (event.metaKey) return isMac && !event.ctrlKey && !event.shiftKey;
+  return event.ctrlKey && event.shiftKey;
 }
 
 /**
  * Paste chord while the terminal has focus: ⌘V on macOS, Ctrl+Shift+V on
- * Windows/Linux (leaving Ctrl+V for the shell, e.g. quoted-insert).
+ * Windows/Linux. The optional Windows Ctrl+V gesture also requires a live
+ * preference and is checked separately in the terminal panel.
  */
 export function isTerminalPasteShortcut(
   event: TerminalShortcutEvent,

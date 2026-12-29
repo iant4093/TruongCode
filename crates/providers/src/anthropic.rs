@@ -47,6 +47,7 @@
 mod binding;
 mod iterations;
 mod redacted;
+mod tool_ids;
 
 use crate::response_error::{self, Media};
 #[cfg(test)]
@@ -572,12 +573,13 @@ impl PreparedRequest {
                     .push(*part_index);
             }
         }
-        let messages = build_wire_messages(
+        let mut messages = build_wire_messages(
             &request.messages,
             &message_breakpoints,
             adaptive.is_some(),
             scope.as_ref(),
         );
+        tool_ids::normalize(&mut messages)?;
         if messages.is_empty() {
             return Err(ProviderError::Unsupported {
                 message: "anthropic request requires at least one non-empty message".to_owned(),
@@ -2784,6 +2786,118 @@ mod tests {
             serde_json::json!([{"type":"text","text":"visible response"}])
         );
         assert!(!body.to_string().contains("private"));
+    }
+
+    #[test]
+    fn tool_id_rewrites_keep_distinct_calls_paired_across_complete_exchanges() {
+        let mut req = request();
+        let ids = ["a.b", "a:b", "a_b", "a_b_1", "a/b", "a𐐀b", "valid-9"];
+        let calls = ids
+            .iter()
+            .map(|id| MessagePart::tool_call(*id, "read", json!({})))
+            .collect();
+        let results = ids
+            .iter()
+            .rev()
+            .map(|id| MessagePart::tool_result(*id, "read", *id, false, false))
+            .collect();
+        req.messages.extend([
+            message(2, Role::Assistant, calls),
+            message(3, Role::Tool, results),
+            message(
+                4,
+                Role::Assistant,
+                vec![
+                    MessagePart::tool_call("a.b", "read", json!({})),
+                    MessagePart::tool_result("a.b", "read", "new", true, false),
+                ],
+            ),
+        ]);
+        let original = req.messages.clone();
+        let build =
+            || serde_json::to_value(PreparedRequest::build(&config(), &req).unwrap().body).unwrap();
+        let wire = build();
+        assert_eq!(build(), wire);
+        assert_eq!(req.messages, original);
+        let rows = &wire["messages"];
+        let mut distinct = std::collections::HashSet::new();
+        for (i, id) in ids.iter().enumerate() {
+            let value = rows[1]["content"][i]["id"].as_str().unwrap();
+            assert!(value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')));
+            assert!(distinct.insert(value));
+            if matches!(*id, "a_b" | "a_b_1" | "valid-9") {
+                assert_eq!(value, *id);
+            }
+            let result = &rows[2]["content"][ids.len() - 1 - i];
+            assert_eq!(result["tool_use_id"], value);
+            assert_eq!(result["content"], *id);
+        }
+        assert_eq!(rows[3]["content"][0]["id"], rows[1]["content"][0]["id"]);
+        assert_eq!(
+            rows[4]["content"][0]["tool_use_id"],
+            rows[3]["content"][0]["id"]
+        );
+        assert_eq!(rows[4]["content"][0]["content"], "new");
+    }
+
+    #[test]
+    fn tool_id_rewrites_reject_ambiguous_history_without_echoing_identifiers() {
+        for raw in ["valid_id", "foreign.private"] {
+            let call = || MessagePart::tool_call(raw, "read", json!({}));
+            let result = || MessagePart::tool_result(raw, "read", "private-output", false, false);
+            for rows in [
+                vec![message(2, Role::Assistant, vec![call(), call()])],
+                vec![
+                    message(2, Role::Tool, vec![result()]),
+                    message(3, Role::Assistant, vec![call()]),
+                ],
+                vec![
+                    message(2, Role::Assistant, vec![call(), result()]),
+                    message(3, Role::Tool, vec![result()]),
+                ],
+                vec![
+                    message(2, Role::Assistant, vec![call()]),
+                    message(3, Role::User, vec![MessagePart::text("again")]),
+                    message(4, Role::Assistant, vec![call()]),
+                ],
+            ] {
+                let mut req = request();
+                req.messages.extend(rows);
+                let Err(ProviderError::Unsupported { message }) =
+                    PreparedRequest::build(&config(), &req)
+                else {
+                    panic!("ambiguous history accepted")
+                };
+                assert!(!message.contains(raw));
+                assert!(!message.contains("private"));
+            }
+        }
+    }
+
+    #[test]
+    fn tool_id_rewrites_preserve_a_single_window_edge_and_unknown_input() {
+        let mut req = request();
+        req.messages.extend([
+            message(
+                2,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "before.1", "read", "earlier", false, false,
+                )],
+            ),
+            message(
+                3,
+                Role::Assistant,
+                vec![MessagePart::tool_call("after.2", "read", Value::Null)],
+            ),
+        ]);
+        let body =
+            serde_json::to_value(PreparedRequest::build(&config(), &req).unwrap().body).unwrap();
+        assert_eq!(body["messages"][0]["content"][1]["tool_use_id"], "before_1");
+        assert_eq!(body["messages"][1]["content"][0]["id"], "after_2");
+        assert_eq!(body["messages"][1]["content"][0]["input"], json!({}));
     }
 
     #[test]

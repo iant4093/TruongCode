@@ -1,7 +1,7 @@
 import { SETTINGS_TABS, type SettingsTabId } from './settings';
 import { foldSearchText, literalAccents } from './textSearch';
 import type { InterfaceLayout } from './preferences';
-import { trayAvailable } from './tray';
+import { isWindowsPlatform, trayAvailable } from './tray';
 
 // Only static labels are searchable. Never include the DOM contents, user
 // configuration, project names or values from the Secrets panel in the index.
@@ -39,6 +39,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Line height', 'terminal spacing'],
     ['Cursor style', 'terminal block bar underline'],
     ['Cursor blink', 'terminal blinking'],
+    ['Paste with Ctrl+V', 'terminal clipboard windows control v shell quoted insert shortcut'],
     ['Color palette', 'terminal colours theme contrast'],
     ['Workspace', 'folder directory change setup open workspace'],
   ],
@@ -151,6 +152,7 @@ export function searchSettings(raw: string, showLanguageServers = false, display
   const matches = catalog.filter(({ fields, hit }) =>
     (hit.label !== 'Sidebar' || displayLayout !== 'top') &&
     (hit.label !== 'Language server navigation' || showLanguageServers) &&
+    (hit.label !== 'Paste with Ctrl+V' || isWindowsPlatform()) &&
     (hit.label !== 'Close to tray' || trayAvailable()) && words.every((word) => fields.includes(word)),
   );
   const rank = (name: string) => name === query ? 0 : name.startsWith(query) ? 1 : name.includes(query) ? 2 : 3;

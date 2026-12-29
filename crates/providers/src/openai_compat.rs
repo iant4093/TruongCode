@@ -11,6 +11,7 @@ use crate::replay_key;
 mod charge;
 mod chat_calls;
 mod chat_history;
+mod chat_ids;
 mod content;
 mod deepseek;
 mod framing;
@@ -69,6 +70,7 @@ enum Protocol {
 /// models use the same tool/media protocol without verified effort flags.
 #[derive(Clone, Copy)]
 enum ChatWire<'a> {
+    OpenAi,
     Responses,
     DeepSeek(&'a deepseek::Scope),
     Google(&'a google::Scope),
@@ -801,6 +803,12 @@ impl OpenAiCompatProvider {
             && mistral::history_only(&self.provider_id, &url, &request.model_id)
         {
             encode_for_endpoint(request, &url, Some(ChatWire::Mistral(None)))?
+        } else if matches!(protocol, Protocol::Chat)
+            && self.provider_id == "openai"
+            && url == "https://api.openai.com/v1/chat/completions"
+            && routes::direct_chat(&self.provider_id, &self.config.base_url).is_some()
+        {
+            encode_for_endpoint(request, &url, Some(ChatWire::OpenAi))?
         } else {
             protocol.encode(request, &url)?
         };
@@ -968,8 +976,10 @@ fn encode_for_endpoint(
         &request.model_id,
         protocol,
     );
-    if matches!(protocol, Some(ChatWire::Mistral(_))) {
-        mistral::project(&mut prepared.messages)?;
+    match protocol {
+        Some(ChatWire::OpenAi) => chat_ids::normalize(&mut prepared.messages)?,
+        Some(ChatWire::Mistral(_)) => mistral::project(&mut prepared.messages)?,
+        _ => {}
     }
     let mut body = serde_json::to_value(prepared).map_err(|error| {
         ProviderError::Other(format!("failed to encode completion request: {error}"))
@@ -1256,6 +1266,9 @@ fn append_messages(
             .any(|part| matches!(part, MessagePart::ToolResult { .. }));
         if !has_tool_results {
             flush_tool_result_images(wire, &mut pending_images);
+        }
+        if matches!(protocol, Some(ChatWire::OpenAi)) && chat_history::inert_assistant(message) {
+            continue;
         }
         convert_message(
             message,
@@ -2875,6 +2888,233 @@ mod image_wire_tests {
 
     fn body(messages: Vec<Message>) -> Value {
         serde_json::to_value(build_request_body(&request(messages), None)).expect("serialize body")
+    }
+
+    fn chat_client(id: &str, base: &str) -> super::OpenAiCompatProvider {
+        super::OpenAiCompatProvider::new(super::OpenAiCompatConfig {
+            base_url: base.into(),
+            api_key: "test-key".into(),
+        })
+        .with_provider_id(id)
+    }
+
+    #[test]
+    fn inert_chat_history_filter_does_not_hide_live_thought_whitespace_or_usage() {
+        use opencode_core::{StreamChunk, TokenUsage};
+        let client = chat_client("openai", "https://api.openai.com/v1");
+        let mut state =
+            super::ResponseState::new(Box::pin(futures::stream::empty()), "test-key".into());
+        state.configure(&client, client.protocol(&client.endpoint(), "gpt-4.1"));
+        for frame in [
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":" \t"},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":21,"completion_tokens":33}}),
+        ] {
+            state.handle_json(&frame);
+        }
+        state.finalize_on_eof();
+        assert_eq!(
+            state
+                .queue
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            [
+                StreamChunk::ReasoningDelta("thinking".into()),
+                StreamChunk::TextDelta(" \t".into()),
+                StreamChunk::Usage(TokenUsage {
+                    input_tokens: 21,
+                    output_tokens: 33,
+                    ..TokenUsage::default()
+                }),
+                StreamChunk::Done {
+                    stop_reason: "stop".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn inert_chat_history_skips_only_direct_empty_assistants_between_user_messages() {
+        let req = request(vec![
+            message(1, Role::User, vec![MessagePart::text("Before.")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![MessagePart::reasoning("hidden", None)],
+            ),
+            message(
+                3,
+                Role::Assistant,
+                vec![
+                    MessagePart::reasoning("still thinking", None),
+                    MessagePart::text(" \n\t "),
+                    MessagePart::step_meta("gpt-4.1", 21, 33, 4, 2, 0.05),
+                ],
+            ),
+            message(
+                4,
+                Role::Assistant,
+                vec![MessagePart::text("\u{2003}"), MessagePart::text("\n")],
+            ),
+            message(5, Role::User, vec![MessagePart::text(" \t ")]),
+            message(6, Role::User, vec![MessagePart::text("Retry.")]),
+        ]);
+        let original = req.messages.clone();
+        for base in [
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1/chat/completions/",
+        ] {
+            let (_, protocol, mut prepared) =
+                chat_client("openai", base).prepare(&req, false).unwrap();
+            protocol
+                .constrain(&mut prepared, &json!({"type":"object"}))
+                .unwrap();
+            assert_eq!(
+                prepared["messages"],
+                json!([
+                    {"role":"system","content":"You are helpful."},
+                    {"role":"user","content":"Before."},
+                    {"role":"user","content":" \t "},
+                    {"role":"user","content":"Retry."},
+                ])
+            );
+            assert_eq!(prepared["response_format"]["json_schema"]["strict"], true);
+        }
+        let ordinary = body(req.messages.clone());
+        assert_eq!(ordinary["messages"][2]["reasoning_content"], "hidden");
+        assert_eq!(ordinary["messages"][3]["content"], " \n\t ");
+        for (id, base) in [
+            ("relay", "https://api.openai.com/v1"),
+            ("openai", "https://api.openai.com/v1//"),
+            ("openai", "https://example.invalid/v1"),
+            ("gateway", "https://example.invalid/v1"),
+            ("opencode", "https://opencode.ai/inference/openai/v1"),
+        ] {
+            let (_, _, prepared) = chat_client(id, base).prepare(&req, false).unwrap();
+            assert_eq!(prepared["messages"], ordinary["messages"], "{id} {base}");
+        }
+        let (_, _, responses) = chat_client("openai", "https://api.openai.com/v1/responses")
+            .prepare(&req, false)
+            .unwrap();
+        assert!(responses["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["role"] == "assistant" && row["content"] == " \n\t "));
+        assert_eq!(req.messages, original);
+    }
+
+    #[test]
+    fn inert_chat_history_preserves_nonblank_and_provider_owned_rows_byte_for_byte() {
+        let req = request(vec![
+            message(1, Role::User, vec![MessagePart::text("inspect")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::reasoning("explanation", None),
+                    MessagePart::text(" \n"),
+                    MessagePart::text("  visible △ \t"),
+                ],
+            ),
+            message(
+                3,
+                Role::Assistant,
+                vec![
+                    MessagePart::reasoning("private", Some("signed".into())),
+                    MessagePart::text("\t"),
+                ],
+            ),
+            message(
+                4,
+                Role::Assistant,
+                vec![
+                    MessagePart::ProviderReplay(opencode_core::ProviderReplay {
+                        provider: "chat_content".into(),
+                        data: json!("thinking"),
+                    }),
+                    MessagePart::reasoning("private", None),
+                    MessagePart::text(" "),
+                ],
+            ),
+            message(
+                5,
+                Role::Assistant,
+                vec![MessagePart::compaction("\n", Uuid::from_u128(2))],
+            ),
+            message(6, Role::User, vec![MessagePart::text("next")]),
+        ]);
+        let (_, _, prepared) = chat_client("openai", "https://api.openai.com/v1")
+            .prepare(&req, false)
+            .unwrap();
+        let rows = &prepared["messages"];
+        assert_eq!(rows.as_array().unwrap().len(), 7);
+        assert_eq!(*rows, body(req.messages.clone())["messages"]);
+        assert_eq!(rows[2]["reasoning_content"], "explanation");
+        assert_eq!(rows[2]["content"], " \n\n  visible △ \t");
+        assert_eq!(rows[3]["content"], "\t");
+        assert_eq!(rows[4]["content"], " ");
+        assert_eq!(rows[5]["content"], "\n");
+        assert!(!prepared.to_string().contains("private"));
+        assert!(!prepared.to_string().contains("signed"));
+    }
+
+    #[test]
+    fn inert_chat_history_keeps_tool_batches_adjacent_and_flushes_attachments_in_order() {
+        let req = request(vec![
+            message(1, Role::User, vec![MessagePart::text("inspect")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::reasoning("plan", None),
+                    MessagePart::text("\n"),
+                    MessagePart::tool_call("shot", "browser_screenshot", json!({})),
+                    MessagePart::tool_call("read", "read", json!({"path":"a.txt"})),
+                ],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result_with_images(
+                    "shot",
+                    "browser_screenshot",
+                    "shot",
+                    false,
+                    false,
+                    vec![tool_image("image/png", None)],
+                )],
+            ),
+            message(
+                4,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "read", "read", "   ", false, false,
+                )],
+            ),
+            message(
+                5,
+                Role::Assistant,
+                vec![MessagePart::reasoning("no answer", None)],
+            ),
+            message(6, Role::User, vec![MessagePart::text("next")]),
+        ]);
+        let (_, _, prepared) = chat_client("openai", "https://api.openai.com/v1")
+            .prepare(&req, false)
+            .unwrap();
+        let rows = &prepared["messages"];
+        assert_eq!(rows.as_array().unwrap().len(), 7);
+        assert_eq!(rows[2]["reasoning_content"], "plan");
+        assert_eq!(rows[2]["content"], "\n");
+        assert_eq!(rows[2]["tool_calls"][0]["id"], "shot");
+        assert_eq!(rows[2]["tool_calls"][1]["id"], "read");
+        assert_eq!(rows[3]["tool_call_id"], "shot");
+        assert_eq!(rows[4]["tool_call_id"], "read");
+        assert_eq!(rows[4]["content"], "   ");
+        assert_eq!(rows[5]["role"], "user");
+        assert_eq!(rows[5]["content"][1]["type"], "image_url");
+        assert_eq!(rows[6], json!({"role":"user","content":"next"}));
     }
 
     #[test]

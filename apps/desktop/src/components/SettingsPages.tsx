@@ -42,7 +42,7 @@ import { sameProjectPath } from '../lib/projects';
 import { openExternalUrl } from '../lib/tauri';
 import type { DisplayPrefs } from '../lib/settingsWindow';
 import { activePreset, DETAIL_FIELDS, DETAIL_KEYS, DETAIL_PRESETS, placementLabel, validPlacement } from '../lib/timelineDetail';
-import { trayAvailable } from '../lib/tray';
+import { isWindowsPlatform, trayAvailable } from '../lib/tray';
 import {
   CODE_FONT_OPTIONS,
   COLOR_SCHEME_NOTE,
@@ -513,6 +513,16 @@ function TerminalPreferencesCard({
           </p>
         )}
       </div>
+      {isWindowsPlatform() && (
+        <Row title="Paste with Ctrl+V"
+          description="Use Ctrl+V to paste in the terminal. Leave this off to send Ctrl+V to the shell. You can still paste with Ctrl+Shift+V.">
+          <ToggleSwitch
+            checked={preferences.terminalCtrlVPaste === true}
+            onChange={terminalCtrlVPaste => onChangePreferences({ terminalCtrlVPaste })}
+            label="Paste with Ctrl+V"
+          />
+        </Row>
+      )}
       <Row title="Terminal font size" description={TERMINAL_FONT_SIZE_NOTE}>
         <div
           className="terminal-font-control"

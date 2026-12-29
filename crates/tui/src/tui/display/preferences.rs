@@ -723,3 +723,36 @@ fn recent_chat_in_reviews_is_opt_in_mergeable_and_omitted_after_reset() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
     }
 }
+
+#[test]
+fn emoji_width_saves_only_explicit_changes_and_keeps_other_terminal_preferences() {
+    let root = tempfile::tempdir().unwrap();
+    let initial = TranscriptDisplay::load(root.path());
+    assert_eq!(initial.value(Setting::EmojiWidth), "Clustered");
+    // --wide-emoji applies at startup, before the first edit.
+    let wide = TranscriptDisplay {
+        wide_emoji: true,
+        ..initial
+    };
+    let mut view = wide;
+    view.change(Setting::CursorBlink, false);
+    view.save(root.path(), Some(wide)).unwrap();
+    let saved = TranscriptDisplay::read(root.path()).unwrap();
+    assert!(saved.cursor_blink);
+    assert!(!saved.wide_emoji);
+    let mut other = initial;
+    other.change(Setting::EmojiWidth, false);
+    assert_eq!(other.value(Setting::EmojiWidth), "Wide");
+    other.save(root.path(), Some(initial)).unwrap();
+    let saved = TranscriptDisplay::read(root.path()).unwrap();
+    assert!(saved.cursor_blink && saved.wide_emoji);
+    initial.save(root.path(), Some(other)).unwrap();
+    let bytes = std::fs::read(root.path().join(SETTINGS)).unwrap();
+    assert_eq!(
+        TranscriptDisplay::decode(&bytes).unwrap().wide_emoji,
+        initial.wide_emoji
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(doc.get("wide_emoji").is_none());
+    assert!(TranscriptDisplay::decode(br#"{"wide_emoji":"false"}"#).is_err());
+}

@@ -11,15 +11,27 @@ async fn inline_session_links_need_the_same_private_review_in_both_layouts() {
 }
 
 async fn check_reply_choice(inline: bool) {
-    check_reply_set(inline, false).await;
+    check_reply_set(inline, Other::None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn distinct_chat_references_require_private_review_of_the_clicked_paragraph() {
-    check_reply_set(true, true).await;
+    check_reply_set(true, Other::Paragraph).await;
 }
 
-async fn check_reply_set(inline: bool, distinct: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_open_destination_keeps_the_other_literal_in_private_review() {
+    check_reply_set(true, Other::Sentence).await;
+}
+
+enum Other {
+    None,
+    Paragraph,
+    Sentence,
+}
+
+async fn check_reply_set(inline: bool, location: Other) {
+    let distinct = !matches!(location, Other::None);
     for mode in ["mini", "tui"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -38,8 +50,15 @@ async fn check_reply_set(inline: bool, distinct: bool) {
             shown.clone()
         };
         let other = format!("@session:{}", uuid::Uuid::new_v4());
-        if distinct {
-            reply = format!("東京 {other}.\n\n{reply}");
+        let mut review = String::from("Review @private_title, please.");
+        match location {
+            Other::None => {}
+            Other::Paragraph => reply = format!("東京 {other}.\n\n{reply}"),
+            Other::Sentence => {
+                let tail = format!(" Or {other}.");
+                reply.push_str(&tail);
+                review.push_str(&tail);
+            }
         }
         let path = root.join("reply.jsonl");
         let turn = approval_cassette("read", serde_json::Value::Null)
@@ -102,12 +121,7 @@ async fn check_reply_set(inline: bool, distinct: bool) {
             term.send(b"\x1bl");
             screen.check(
                 &mut term,
-                &[
-                    "Linked chats",
-                    "@private_title",
-                    "Review @private_title, please.",
-                    "Enter open",
-                ],
+                &["Linked chats", "@private_title", &review, "Enter open"],
                 &["RECENT_REPLY"],
             );
             term.send(b"\x1b");
@@ -151,6 +165,7 @@ async fn check_reply_set(inline: bool, distinct: bool) {
             &reply,
             "Enter opens mentioned chat",
             "@private_title",
+            &review,
             "Click to review",
             "RECENT_REPLY",
         ] {

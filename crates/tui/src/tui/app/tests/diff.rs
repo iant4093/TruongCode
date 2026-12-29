@@ -822,6 +822,82 @@ async fn file_navigation_uses_painted_tree_and_header_hits_and_confirms_each_rev
 }
 
 #[tokio::test]
+async fn remaining_file_picker_keeps_occurrences_private_and_requires_repaint_before_selection() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let hidden = EDIT.replace("+after", "+tui-test-key");
+    change(&mut host, "edit", &hidden);
+    change(&mut host, "edit", EDIT);
+    change(&mut host, "apply_patch", PATCH);
+    change(&mut host, "edit", EDIT);
+    submit_draft(&mut host, "/diff").await;
+    let start = screen(&mut host);
+    assert!(start.contains("1/6 [ ]"), "{start}");
+    key(&mut host, 'm').await;
+    key(&mut host, '/').await;
+    host.handle_terminal_event(Event::Paste("FiLe RS".into()))
+        .await;
+    let all = screen(&mut host);
+    assert!(
+        all.contains("Find file · 3/6") && all.contains("Ctrl+R Show remaining"),
+        "{all}"
+    );
+    let old = text_location(&all, "1 [x] file.rs");
+    let left = MouseEventKind::Down(MouseButton::Left);
+    host_key(&mut host, KeyCode::Char('r'), KeyModifiers::CONTROL).await;
+    assert!(!file_pointer(&mut host, left, old).await);
+    file_pointer(&mut host, MouseEventKind::ScrollDown, old).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(panel(&host).filter.is_some());
+    let filtered = screen_at(&mut host, 24, 9);
+    for expected in [
+        "Remaining · 2/5",
+        "› 5 [ ] file.rs",
+        "1/6 reviewed",
+        "Ctrl+R Show all",
+        "Esc Back",
+    ] {
+        assert!(
+            filtered.contains(expected),
+            "{expected} missing from {filtered}"
+        );
+    }
+    let pending = screen(&mut host);
+    assert!(pending.contains("6 [!] file.rs") && !pending.contains("tui-test-key"));
+    let row = text_location(&pending, "5 [ ] file.rs");
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert!(!file_pointer(&mut host, left, row).await);
+    assert!(screen(&mut host).contains("› 6 [!] file.rs"));
+    host_key(&mut host, KeyCode::Char('r'), KeyModifiers::CONTROL).await;
+    let again = screen(&mut host);
+    assert!(again.contains("› 6 [!] file.rs") && again.contains("1 [x] file.rs"));
+    host_key(&mut host, KeyCode::Char('r'), KeyModifiers::CONTROL).await;
+    screen(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(panel(&host).selected, 5);
+    screen(&mut host);
+    key(&mut host, 'm').await;
+    assert!(!panel(&host).files[5].reviewed);
+    key(&mut host, 'n').await;
+    assert_eq!(panel(&host).selected, 0);
+    key(&mut host, '/').await;
+    assert!(screen(&mut host).contains("Find file · 6/6"));
+    host_key(&mut host, KeyCode::Char('r'), KeyModifiers::CONTROL).await;
+    let point = text_location(&screen(&mut host), "5 [ ] file.rs");
+    host.handle_terminal_event(Event::Resize(34, 12)).await;
+    assert!(!file_pointer(&mut host, left, point).await);
+    let point = text_location(&screen(&mut host), "5 [ ] file.rs");
+    assert!(file_pointer(&mut host, left, point).await);
+    assert_eq!(panel(&host).selected, 4);
+    assert!(panel(&host).files[0].reviewed && !panel(&host).files[4].reviewed);
+    assert!(host.bg_rx.try_recv().is_err());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn file_navigation_disambiguates_shared_names_and_filters_only_the_current_review() {
     use crossterm::event::{MouseButton, MouseEventKind};
     let left = MouseEventKind::Down(MouseButton::Left);

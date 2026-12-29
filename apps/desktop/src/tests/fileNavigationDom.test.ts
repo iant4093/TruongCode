@@ -2883,6 +2883,149 @@ async function showChange() {
   await act(async () => { await vi.dynamicImportSettled(); });
 }
 
+async function shownToolReview() {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    return this.matches('button,[data-review-change]') ? new DOMRect(70, 70, 120, 24) : new DOMRect(0, 0, 600, 480);
+  });
+  review = {
+    ...review, source: 'session', ignore_whitespace: false, review_ticket: 'c5133a30-c6d6-4147-89ba-3363cf7652c6',
+    files: [review.files[0], { ...review.files[0], path: 'src/b.rs', diff: review.files[0].diff.replaceAll('a.rs', 'b.rs') }],
+    totals: { files: 2, additions: 2, deletions: 2, truncated: false },
+  };
+  const edits = ['a', 'b'].flatMap(key => [
+    assistantMessage('request' + key, [toolCallPart(key, 'edit', {
+      path: 'src/' + key + '.rs', old_string: 'old', new_string: 'two',
+    })]),
+    toolMessage('result' + key, [toolResultPart(key, 'edit', 'Edited src/' + key + '.rs (1 replacement)')]),
+  ]);
+  displayed = snapshot({ workspace_path: '/work/demo', messages: [
+    userMessage('user', 'Update two lines'), ...edits, assistantMessage('reply', [textPart('Done.')]),
+  ] });
+  // Other native commands are not under test. Enable the native bridge
+  // before the first guarded review request, after workbench startup.
+  await act(async () => root.render(createElement(App)));
+  await activate('.tool-summary-toggle');
+  await activate('.dock-trigger[aria-label="Open Inspector tab"]');
+  vi.stubGlobal('__TAURI_INTERNALS__', { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } } });
+  await showChange();
+  expect(container.querySelector('[data-review-change]')?.textContent).toContain('two');
+}
+
+const jumpB = '.tool-open-change[aria-label="Show change in src/b.rs"]';
+const reviewedFile = '[aria-label="Mark file reviewed"]';
+
+it('keeps hidden, clipped and held-key gestures from replaying a tool jump', async () => {
+  await shownToolReview();
+  const button = container.querySelector<HTMLElement>(jumpB)!;
+  for (const init of [{ key: 'Enter', repeat: true }, { key: ' ', isComposing: true }]) {
+    const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+    await act(async () => { button.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+  }
+  await activate(jumpB, 'click', { detail: 2 });
+  button.hidden = true;
+  await activate(jumpB);
+  button.hidden = false;
+  button.getBoundingClientRect = () => new DOMRect(100, -80, 22, 24);
+  await activate(jumpB);
+  expect(container.querySelector('[data-review-diff]')?.getAttribute('data-review-path')).toBe('src/a.rs');
+  expect(reviewCalls()).toHaveLength(1);
+});
+
+it('keeps marks across exact A, B, A tool jumps within the same displayed session patch', async () => {
+  await shownToolReview();
+  await activate(reviewedFile);
+  await activate(jumpB);
+  expect(container.querySelector('[data-review-diff]')?.getAttribute('data-review-path')).toBe('src/b.rs');
+  expect(container.querySelector(reviewedFile)?.getAttribute('aria-description')).toBe('1 of 2 files reviewed');
+  await activate(reviewedFile);
+  await showChange();
+  expect(container.querySelector<HTMLInputElement>(reviewedFile)?.checked).toBe(true);
+  expect(container.querySelector(reviewedFile)?.getAttribute('aria-description')).toBe('2 of 2 files reviewed');
+  expect(document.activeElement?.getAttribute('data-review-anchor')).toBe('new:2');
+  expect(reviewCalls()).toHaveLength(1);
+  expect(reads()).toEqual([]);
+});
+
+it.each(['same opener', 'Escape'])('returns to the previous Inspector via %s without another read', async how => {
+  await shownToolReview();
+  await activate(reviewedFile);
+  await act(async () => { container.querySelector<HTMLElement>('[data-review-change]')?.focus(); });
+  const trigger = container.querySelector<HTMLElement>('.tool-open-change')!;
+  if (how === 'Escape') await escapeReview();
+  else await showChange();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+  expect(container.querySelector('#dock-tab-inspector')?.getAttribute('aria-selected')).toBe('true');
+  expect(document.activeElement).toBe(trigger);
+  expect(reviewCalls()).toHaveLength(1);
+  expect(reads()).toEqual([]);
+  // Inspector keeps the hidden Review component mounted. A later jump
+  // still needs its own display approval and must start with no marks.
+  await showChange();
+  expect(reviewCalls()).toHaveLength(2);
+  expect(container.querySelector<HTMLInputElement>(reviewedFile)?.checked).toBe(false);
+  await activate(jumpB);
+  await escapeReview();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+  expect(container.querySelector('#dock-tab-inspector')?.getAttribute('aria-selected')).toBe('true');
+  expect(document.activeElement).toBe(container.querySelector(jumpB));
+  expect(reviewCalls()).toHaveLength(2);
+});
+
+it.each(['watch', 'collapsed', 'filtered', 'different file', 'refresh'])(
+  'retires the tool return guard after %s without a hidden navigation', async reason => {
+    await shownToolReview();
+    if (reason === 'watch') await changeSource('src/b.rs');
+    if (reason === 'collapsed') await activate('[data-testid="review-collapse-file"]');
+    if (reason === 'filtered') {
+      const input = container.querySelector<HTMLInputElement>('[aria-label="Filter changed files"]')!;
+      for (const value of ['b.rs', '']) {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+          input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+        });
+      }
+    }
+    if (reason === 'different file') {
+      await activate('[aria-label="Next changed file"]');
+      await activate('[aria-label="Previous changed file"]');
+    }
+    if (reason === 'refresh') await activate('[aria-label="Refresh changes"]');
+    const count = reviewCalls().length;
+    await act(async () => { container.querySelector<HTMLElement>('#dock-panel-review')!.focus(); });
+    await escapeReview();
+    expect(container.querySelector('#dock-tab-inspector')?.getAttribute('aria-selected')).not.toBe('true');
+    expect(container.querySelector('[data-review-change]')).toBeNull();
+    expect(reviewCalls()).toHaveLength(count);
+    expect(reads()).toEqual([]);
+  },
+);
+
+it.each(['watched', 'partial', 'missing line', 'unmatched', 'clipped', 'ambiguous'])(
+  'requests a fresh display when stepping through tool changes with a %s patch', async kind => {
+    const load = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (cmd, args) => {
+      const result = await load(cmd, args);
+      if (cmd !== 'review_changes' || reviewCalls().length !== 1) return result;
+      const initial = structuredClone(review);
+      if (kind === 'partial') initial.totals.truncated = true;
+      if (kind === 'clipped') initial.files[1].truncated = true;
+      if (kind === 'missing line') initial.files[1].diff = initial.files[1].diff.replace('+two', '+changed');
+      if (kind === 'unmatched') initial.files.pop();
+      if (kind === 'ambiguous') initial.files.push(initial.files[1]);
+      initial.totals.files = initial.files.length;
+      return initial;
+    });
+    await shownToolReview();
+    if (kind === 'watched') await changeSource('src/b.rs');
+    await activate(jumpB);
+    expect(reviewCalls()).toHaveLength(2);
+    expect(container.querySelector('[data-review-diff]')?.getAttribute('data-review-path')).toBe('src/b.rs');
+    expect(reads()).toEqual([]);
+  },
+);
+
 function reviewCalls() {
   return bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'review_changes');
 }

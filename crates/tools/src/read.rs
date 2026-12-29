@@ -94,7 +94,7 @@ struct ReadArgs {
 /// a tool-result image.
 ///
 /// * `offset` is the 1-based first line to return (default `1`). The runtime
-///   also accepts negative offsets for text and positive offsets for directories.
+///   also accepts negative offsets for text and zero for the first directory entry.
 /// * `limit` is the maximum number of lines requested (default [`DEFAULT_READ_LIMIT`]).
 ///   Agent results also fit the runner's byte and line budget.
 /// * A successful read records the BLAKE3 hex digest of the raw file bytes in
@@ -220,7 +220,7 @@ impl Tool for ReadTool {
             });
             fields["offset"] = json!({
                 "type": "integer",
-                "description": "First line or directory entry (1-based). Negative for text tails. Zero is invalid."
+                "description": "First line or directory entry (1-based). Negative for text tails. Zero starts a directory at entry 1 and is invalid for files."
             });
             fields["limit"]["description"] =
                 json!("Maximum lines or entries requested, subject to the page budget");
@@ -251,11 +251,6 @@ impl Tool for ReadTool {
         let pages = PageRange::parse(args.pages.as_deref(), args.page_char)?;
         let offset = args.offset.unwrap_or(1);
         let limit = args.limit.unwrap_or(DEFAULT_READ_LIMIT);
-        if self.agent_pages && offset == 0 {
-            return Err(ToolError::InvalidInput(
-                "offset cannot be zero. Use 1 for the start or -1 for the last text line.".into(),
-            ));
-        }
         if !self.agent_pages && offset <= 0 {
             return Err(ToolError::InvalidInput(
                 "offset must be a positive integer (1-based)".to_owned(),
@@ -270,7 +265,25 @@ impl Tool for ReadTool {
         // Validate the real (symlink-resolved) target before any permission
         // request: a workspace symlink that points outside is a containment
         // failure, not something a permission prompt can authorize.
-        let mut guarded = guard_workspace_path(ctx, &args.path)?;
+        let (mut guarded, first_directory) = if offset == 0 {
+            let invalid = || {
+                ToolError::InvalidInput(
+                    "offset cannot be zero. Use 1 for the start or -1 for the last text line."
+                        .into(),
+                )
+            };
+            if !ordinary || args.path.replace('\\', "/").contains("://") {
+                return Err(invalid());
+            }
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let guarded = guard_workspace_path(ctx, &args.path).map_err(|_| invalid())?;
+            let owner = page::first_directory(ctx, &guarded).ok_or_else(invalid)?;
+            (guarded, Some(owner))
+        } else {
+            (guard_workspace_path(ctx, &args.path)?, None)
+        };
         if args.native_pdf {
             guarded.check_document_read(ctx).await?;
         } else {
@@ -297,8 +310,13 @@ impl Tool for ReadTool {
         }
         let mut notice = None;
         if self.agent_pages {
+            // A zero-offset request must never fall through to a spelling
+            // suggestion, file read or document when the target changes.
+            let replaced = || ToolError::StaleFile("Directory changed. Read it again.".into());
             let kind = match tokio::fs::metadata(&guarded.canonical).await {
+                Ok(kind) if first_directory.is_some() && !kind.is_dir() => return Err(replaced()),
                 Ok(kind) => kind,
+                Err(_) if first_directory.is_some() => return Err(replaced()),
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     let recover = ordinary && !has_pdf_extension(&guarded.logical);
                     let found = suggestions::missing(ctx, &guarded, &requested, recover).await?;
@@ -315,13 +333,20 @@ impl Tool for ReadTool {
                 if pages.is_some() {
                     return Err(pdf_only());
                 }
+                let changed = || {
+                    first_directory.as_ref().is_some_and(|owner| {
+                        page::first_directory(ctx, &guarded).as_ref() != Some(owner)
+                    })
+                };
+                if changed() {
+                    return Err(replaced());
+                }
                 let output = page::directory(&guarded, &requested, offset, limit, ctx).await?;
                 if guard_workspace_path(ctx, &args.path)? != guarded
                     || DenyFilter::new(ctx, PermissionAction::Read)?.blocked(&guarded)
+                    || changed()
                 {
-                    return Err(ToolError::StaleFile(
-                        "Directory changed. Read it again.".into(),
-                    ));
+                    return Err(replaced());
                 }
                 return Ok(output);
             }

@@ -195,3 +195,71 @@ describe('Workspace file tabs', () => {
     expect(onNew).toHaveBeenCalledOnce();
   });
 });
+
+describe.each([true, false])('file shortcuts (macOS %s)', isMac => {
+  const typed = { metaKey: isMac, ctrlKey: !isMac };
+  function pane(overrides: keymaps.KeymapOverrides) {
+    const onAction = vi.fn();
+    const onNew = vi.fn();
+    const keymap = keymaps.effectiveKeymap(overrides, isMac);
+    const tabs = open(open(empty, 'a'), 'b');
+    const press = (key: string, init: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent('keydown', { key, cancelable: true, ...typed, ...init });
+      const handled = handleFileTabKey(event, { tabs, overrides, isMac, keymap, onAction, onNew });
+      expect(event.defaultPrevented).toBe(handled);
+      return handled;
+    };
+    return { press, onNew, onAction, keymap };
+  }
+  const left = { code: 'BracketLeft', shiftKey: true };
+  const right = { code: 'BracketRight', shiftKey: true };
+
+  it('moves both ways inside the file viewer and keeps the new-file alias local', () => {
+    const { press, onAction, onNew } = pane({});
+    expect(press('{', left)).toBe(true);
+    expect(press('}', right)).toBe(true);
+    expect(press('[', { ...left, repeat: true })).toBe(true);
+    expect(press('{', { ...left, isComposing: true })).toBe(false);
+    expect(press('Dead', left)).toBe(false);
+    expect(press(']', { ...right, ctrlKey: isMac, metaKey: !isMac })).toBe(false);
+    expect(press('t')).toBe(true);
+    expect(press('n')).toBe(false);
+    expect(onAction.mock.calls).toEqual([[{ type: 'step', delta: -1 }], [{ type: 'step', delta: 1 }]]);
+    expect(onNew).toHaveBeenCalledOnce();
+  });
+
+  it('never lets a pane alias shadow a different shortcut or a sequence stroke', () => {
+    const { keymap, press, onNew, onAction } = pane({
+      toggleReview: ['Mod+Shift+['], toggleFiles: ['Mod+Shift+]'],
+      newSession: ['Mod+N'], toggleSidebar: ['Mod+T'],
+    });
+    expect(keymap.byChord['Mod+Shift+[']).toBe('toggleReview');
+    expect(keymap.byChord['Mod+Shift+]']).toBe('toggleFiles');
+    expect(keymap.byChord['Mod+T']).toBe('toggleSidebar');
+    expect(press('{', left)).toBe(false);
+    expect(press('}', right)).toBe(false);
+    expect(press('t')).toBe(false);
+    expect(onAction).not.toHaveBeenCalled();
+    expect(onNew).not.toHaveBeenCalled();
+    for (const chord of ['Mod+T F2', 'F2 Mod+T']) {
+      const group = pane({ newSession: [], searchCommands: [chord] });
+      expect(group.keymap.byChord[chord]).toBe('searchCommands');
+      expect(group.press('t')).toBe(false);
+      expect(group.onNew).not.toHaveBeenCalled();
+    }
+  });
+
+  it('honors explicit navigation before opposite bracket or new-tab aliases', () => {
+    const { press, onNew, onAction, keymap } = pane({
+      prevTab: ['Mod+Shift+]'], nextTab: ['Mod+Shift+[', 'Mod+T'], newSession: [],
+    });
+    expect(keymap.bindings.nextTab).toEqual(['Mod+Shift+[', 'Mod+T']);
+    expect(press('{', left)).toBe(true);
+    expect(press('}', right)).toBe(true);
+    expect(press('t')).toBe(true);
+    expect(onNew).not.toHaveBeenCalled();
+    expect(onAction.mock.calls).toEqual([
+      [{ type: 'step', delta: 1 }], [{ type: 'step', delta: -1 }], [{ type: 'step', delta: 1 }],
+    ]);
+  });
+});

@@ -1,7 +1,7 @@
 //! Ephemeral file navigation. A gesture can act only on a target emitted by
 //! the last interactive draw of this review. Coordinate input never reads a
 //! repository or resolves paths again.
-use super::{parse::unsafe_text, Menu};
+use super::{bases::OptionRow, parse::unsafe_text, File, Menu};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -24,6 +24,12 @@ pub(in crate::tui) struct Filter {
     pub(in crate::tui) query: String,
     pub(in crate::tui) matches: Vec<usize>,
     pub(in crate::tui) cursor: usize,
+    pub(in crate::tui) remaining: bool,
+}
+
+pub(super) enum Choices<'a> {
+    Files(&'a [File], usize),
+    Bases(&'a [OptionRow]),
 }
 
 impl Filter {
@@ -33,17 +39,21 @@ impl Filter {
             .filter(|i| Some(i) == self.matches.get(self.cursor))
     }
 
-    pub(super) fn key<'a>(
-        &mut self,
-        key: KeyEvent,
-        page: usize,
-        labels: impl Iterator<Item = &'a str>,
-    ) {
+    pub(super) fn key(&mut self, key: KeyEvent, page: usize, choices: Choices<'_>) {
         use KeyCode::*;
         let plain = key.modifiers.is_empty();
         if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, Char('u' | 'U')) {
             self.query.clear();
-            self.update(labels);
+            self.update(choices);
+            // Explicit clear returns to the first match in the chosen scope.
+            self.cursor = 0;
+        } else if key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, Char('r' | 'R'))
+            && matches!(choices, Choices::Files(..))
+        {
+            self.remaining = !self.remaining;
+            self.update(choices);
         } else if plain || key.modifiers == KeyModifiers::SHIFT {
             match key.code {
                 Up | BackTab => self.step(false, 1),
@@ -52,27 +62,43 @@ impl Filter {
                 Home | End => self.step(key.code == End, usize::MAX),
                 Backspace => {
                     self.query.pop();
-                    self.update(labels);
+                    self.update(choices);
                 }
-                Char(ch) => self.edit(&ch.to_string(), labels),
+                Char(ch) => self.edit(&ch.to_string(), choices),
                 _ => {}
             }
         }
     }
 
-    fn update<'a>(&mut self, labels: impl Iterator<Item = &'a str>) {
+    fn update(&mut self, choices: Choices<'_>) {
         let query = self.query.to_lowercase();
-        self.matches = labels
-            .enumerate()
-            .filter_map(|(i, label)| {
-                let path = label.to_lowercase();
-                query
-                    .split_whitespace()
-                    .all(|word| path.contains(word))
-                    .then_some(i)
-            })
-            .collect();
-        self.cursor = 0;
+        let matches = |label: &str| {
+            let path = label.to_lowercase();
+            query.split_whitespace().all(|word| path.contains(word))
+        };
+        match choices {
+            Choices::Bases(rows) => {
+                self.matches = rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| matches(&row.label).then_some(i))
+                    .collect();
+                self.cursor = 0;
+            }
+            Choices::Files(files, selected) => {
+                // Index the original occurrence, even if two writes have the same path.
+                // If it drops out, advance to the next match and wrap once.
+                let current = self.matches.get(self.cursor).copied().unwrap_or(selected);
+                self.matches = files
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, file)| {
+                        ((!self.remaining || !file.reviewed) && matches(&file.path)).then_some(i)
+                    })
+                    .collect();
+                self.cursor = self.matches.iter().position(|&i| i >= current).unwrap_or(0);
+            }
+        }
     }
 
     fn step(&mut self, down: bool, distance: usize) {
@@ -85,13 +111,13 @@ impl Filter {
         };
     }
 
-    fn edit<'a>(&mut self, text: &str, labels: impl Iterator<Item = &'a str>) {
+    fn edit(&mut self, text: &str, choices: Choices<'_>) {
         if self.query.len().saturating_add(text.len()) <= 128
             && !unsafe_text(text)
             && !text.chars().any(char::is_control)
         {
             self.query.push_str(text);
-            self.update(labels);
+            self.update(choices);
         }
     }
 }
@@ -110,11 +136,9 @@ impl Menu {
         if self.find.is_some() {
             self.paste_find(text);
         } else if let Some(picker) = &mut self.bases {
-            picker
-                .filter
-                .edit(text, picker.items.iter().map(|i| i.label.as_str()));
+            picker.filter.edit(text, Choices::Bases(&picker.items));
         } else if let Some(filter) = &mut self.filter {
-            filter.edit(text, self.files.iter().map(|f| f.path.as_str()));
+            filter.edit(text, Choices::Files(&self.files, self.selected));
         }
         self.painted = Painted::default();
     }
@@ -126,7 +150,9 @@ impl Menu {
         if review && file.hidden != 0 {
             return;
         }
-        self.filter = None;
+        if self.filter.take().is_some() {
+            self.invalidate_files();
+        }
         self.select(index);
         self.confirm = review.then_some(index);
     }
@@ -183,6 +209,7 @@ impl Menu {
         if let Some(filter) = &mut self.filter {
             if plain && press && key.code == Esc {
                 self.filter = None;
+                self.invalidate_files();
             } else if plain && press && key.code == Enter {
                 if let Some(index) = filter.confirmed(&painted) {
                     self.open_file(index, false);
@@ -191,7 +218,7 @@ impl Menu {
                 filter.key(
                     key,
                     painted.rows.len().max(1),
-                    self.files.iter().map(|f| f.path.as_str()),
+                    Choices::Files(&self.files, self.selected),
                 );
             }
             return true;
@@ -220,6 +247,7 @@ impl Menu {
                 query: String::new(),
                 matches: (0..self.files.len()).collect(),
                 cursor: self.selected,
+                remaining: false,
             });
         } else if ((plain && key.code == Char('M'))
             || key.modifiers == KeyModifiers::SHIFT && matches!(key.code, Char('m' | 'M')))
@@ -234,7 +262,7 @@ impl Menu {
     }
 
     pub(super) fn scroll_files(&mut self, down: bool, distance: usize) -> bool {
-        self.painted = Painted::default();
+        let painted = std::mem::take(&mut self.painted);
         if self.find.is_some() {
             return true;
         }
@@ -243,7 +271,9 @@ impl Menu {
             return true;
         }
         if let Some(filter) = &mut self.filter {
-            filter.step(down, distance);
+            if filter.confirmed(&painted).is_some() {
+                filter.step(down, distance);
+            }
             return true;
         }
         self.confirm.is_some() || self.review_confirmation().is_some()

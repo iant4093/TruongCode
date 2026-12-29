@@ -1,6 +1,20 @@
-//! Alternating-role Chat templates. Only normalize the outgoing projection,
-//! after private history has been verified against the original conversation.
-use super::{ChatWire, WireContent, WireContentPart, WireMessage};
+//! Normalize only outgoing Chat history. Private replay always checks the
+//! original conversation, including messages omitted from a wire request.
+use super::{ChatWire, Message, MessagePart, Role, WireContent, WireContentPart, WireMessage};
+
+/// An empty-answer continuation can follow a billed, thought-only step.
+/// Check the typed parts before lowering would discard provenance.
+pub(super) fn inert_assistant(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message.parts.iter().all(|part| match part {
+            MessagePart::Text { text } => text.trim().is_empty(),
+            MessagePart::Reasoning {
+                signature: None, ..
+            }
+            | MessagePart::StepMeta { .. } => true,
+            _ => false,
+        })
+}
 
 fn alternating(model: &str, endpoint: &str, wire: Option<ChatWire<'_>>) -> bool {
     let Some(slug) = model.rsplit('/').next() else {

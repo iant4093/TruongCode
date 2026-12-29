@@ -8247,10 +8247,18 @@ fn linked_reply_context(
     let before = text.get(..span.start)?.rsplit("\n\n").next()?;
     let after = text.get(span.end..)?.split("\n\n").next()?;
     let paragraph = (span.start - before.len())..(span.end + after.len());
+    // One actionable chat can share the sentence with the current chat
+    // or an unresolved ID. Keep those visible literals exactly as painted.
+    // Multiple available destinations still use the ordered chooser.
     if (before.is_empty() && after.is_empty())
-        || targets
-            .iter()
-            .any(|target| target.id != id && paragraph.contains(&target.visible.start))
+        || targets.iter().any(|other| {
+            other.id != id
+                && paragraph.contains(&other.visible.start)
+                && link
+                    .choices
+                    .iter()
+                    .any(|choice| choice.target.id == other.id)
+        })
     {
         return None;
     }

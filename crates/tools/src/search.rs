@@ -81,14 +81,14 @@ fn metadata_identity(path: &Path) -> io::Result<(u64, u64)> {
 /// Only filesystem identities cross approval and queue waits. No directory
 /// pins or content handles are kept for queued or unanswered requests.
 #[derive(PartialEq, Eq)]
-struct Roots {
+pub(crate) struct Roots {
     workspace: PathBuf,
     owner: (u64, u64),
     target: Option<(u64, u64)>,
 }
 
 impl Roots {
-    fn inspect(ctx: &ToolContext, guarded: &GuardedPath) -> Result<Self, ToolError> {
+    pub(crate) fn inspect(ctx: &ToolContext, guarded: &GuardedPath) -> Result<Self, ToolError> {
         let workspace = ctx.workspace_root.canonicalize()?;
         if !guarded.canonical.starts_with(&workspace) {
             return Err(ToolError::InvalidInput("Search workspace changed".into()));

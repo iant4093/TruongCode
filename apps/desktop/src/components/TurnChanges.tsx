@@ -4,6 +4,7 @@ import { fileTargetLabel, type FileNavigation } from '../lib/fileNavigation';
 import type { InspectRecorded } from '../lib/inspectorDiff';
 import type { ToolStepView, TurnView } from '../lib/ledger';
 import { changeDestinations, turnChanges, type RecordedEdit } from '../lib/turnChanges';
+import { guardToolChangeKey, toolChangeOpener } from '../lib/toolChange';
 
 const previewCount = 5;
 const icons = { created: FilePlus, modified: FilePenLine, deleted: FileMinus };
@@ -178,9 +179,12 @@ export function TurnChanges({ turn, navigation, onSelectTool, onInspectRecorded,
                   {multiple && <span>{edits.length} edits</span>}
                   <Counts {...file} />
                 </button>
-                {review && <button className="icon-button" type="button" tabIndex={tabIndex}
+                {review && <button key={toolChangeOpener(edit.tool).key} className="icon-button" type="button" tabIndex={tabIndex}
                   aria-label={'Show change in ' + path} title={'Show change in ' + path}
-                  onClick={event => act(event, edit, () => navigation.open(review, event.currentTarget))}>
+                  onKeyDown={guardToolChangeKey}
+                  onClick={event => act(event, edit, () => navigation.open({
+                    ...review, opener: toolChangeOpener(edit.tool),
+                  }, event.currentTarget))}>
                   <GitCompare size={14} aria-hidden />
                 </button>}
                 {source && <button className="icon-button" type="button" tabIndex={tabIndex}

@@ -204,3 +204,18 @@ it('normalizes keyboard composition consistently across settings and the quick s
     expect(paletteSettings(query)).toEqual([]);
   }
 });
+
+it('advertises the Ctrl+V paste option only in Windows terminal settings', () => {
+  const platform = vi.spyOn(navigator, 'platform', 'get');
+  try {
+    platform.mockReturnValue('Win32');
+    expect(searchSettings('terminal quoted insert').flat()).toEqual([
+      { group: 'Preferences', tab: 'preferences', label: 'Paste with Ctrl+V' },
+    ]);
+    expect(searchSettings('terminal quoted insert', false, 'side')).toEqual([]);
+    platform.mockReturnValue('MacIntel');
+    expect(searchSettings('terminal quoted insert')).toEqual([]);
+  } finally {
+    platform.mockRestore();
+  }
+});

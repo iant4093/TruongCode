@@ -18,7 +18,8 @@ impl Setting {
         match self {
             Mouse | CopySelection | NewChatLocation | RememberTabs | Title | TerminalStatus
             | DesktopAlerts | FileContext | MiniReplay | MiniReplies | Bell | ImagePreviews
-            | SessionImages | CompactTabPreview | DiffSource | DiffChat | TurnTokens => false,
+            | SessionImages | CompactTabPreview | DiffSource | DiffChat | TurnTokens
+            | EmojiWidth => false,
             Verbosity | Scrollbar | Exploration | Summaries | Thinking | Tools | Markdown
             | Diffs | OnSend | Animations | Hints | Tabs | OutputRate | FoldPrompts | Speed
             | Acceleration | Leader | ExtraLeader | LeaderDigits | AltArrows | TabLayout
@@ -228,6 +229,7 @@ mod tests {
             f11_leader: true,
             mouse_capture: true,
             copy_on_select: true,
+            wide_emoji: true,
             terminal_title: true,
             file_context: true,
             mini_replay_limit: 100,

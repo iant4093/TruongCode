@@ -472,6 +472,155 @@ mod tests {
     }
 
     #[test]
+    fn openai_chat_history_limits_only_verified_direct_routes() {
+        let id = format!("call_{}", "a".repeat(48));
+        let mut req = request("gpt-4.1");
+        req.messages.extend([
+            message(
+                2,
+                Role::Assistant,
+                vec![MessagePart::tool_call(&id, "read", json!({"path":id}))],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result(&id, "read", &id, false, false)],
+            ),
+        ]);
+        let original = req.messages.clone();
+        for (provider, base, direct) in [
+            ("openai", "https://api.openai.com/v1", true),
+            ("openai", "https://api.openai.com/v1/", true),
+            ("openai", "https://api.openai.com/v1/chat/completions", true),
+            (
+                "openai",
+                "https://api.openai.com/v1/chat/completions/",
+                true,
+            ),
+            ("alias", "https://api.openai.com/v1", false),
+            ("openai", "https://api.openai.com/v1//", false),
+            (
+                "openai",
+                "https://api.openai.com/v1/chat/completions//",
+                false,
+            ),
+            ("openai", "https://example.invalid/v1", false),
+            ("openai", "https://api.openai.com/other", false),
+            ("gateway", "https://example.invalid/v1", false),
+            ("opencode", OPENCODE, false),
+        ] {
+            let client = client(provider, base, KEY);
+            let (_, protocol, body) = client.prepare(&req, false).unwrap();
+            assert!(matches!(protocol, Protocol::Chat));
+            let expected = if direct { &id[..40] } else { id.as_str() };
+            let rows = &body["messages"];
+            let call = &rows[2]["tool_calls"][0];
+            assert_eq!(call["id"], expected, "{provider} {base}");
+            assert_eq!(
+                serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap())
+                    .unwrap()["path"],
+                id
+            );
+            assert_eq!(rows[3]["tool_call_id"], expected);
+            assert_eq!(rows[3]["content"], id);
+        }
+        let responses = client("openai", "https://api.openai.com/v1/responses", KEY);
+        let (_, protocol, body) = responses.prepare(&req, false).unwrap();
+        assert!(matches!(protocol, Protocol::Responses { .. }));
+        assert_eq!(body["input"][1]["call_id"], id);
+        assert_eq!(body["input"][2]["call_id"], id);
+        let mistral = client("mistral", "https://api.mistral.ai/v1", KEY);
+        let mut other = req.clone();
+        other.model_id = "mistral-large-latest".into();
+        other.reasoning_effort = None;
+        let (_, _, ordinary) = mistral.prepare(&other, false).unwrap();
+        assert_eq!(ordinary["messages"][2]["tool_calls"][0]["id"], id);
+        assert_eq!(ordinary["messages"][3]["tool_call_id"], id);
+        // Only a verified native Mistral route uses nine-character IDs.
+        other.model_id = "mistral-medium-2604".into();
+        let (_, _, body) = mistral.prepare(&other, false).unwrap();
+        let projected = &body["messages"][2]["tool_calls"][0]["id"];
+        assert_eq!(projected.as_str().unwrap().len(), 9);
+        assert_eq!(*projected, body["messages"][3]["tool_call_id"]);
+        let direct = client("openai", "https://api.openai.com/v1", KEY);
+        let (_, _, other) = direct
+            .prepare_at(
+                &req,
+                false,
+                "https://example.invalid/v1/chat/completions".into(),
+            )
+            .unwrap();
+        assert_eq!(other["messages"][2]["tool_calls"][0]["id"], id);
+        assert_eq!(req.messages, original);
+    }
+
+    #[test]
+    fn openai_chat_history_reserves_short_ids_and_pairs_reused_or_colliding_prefixes() {
+        let client = client("openai", "https://api.openai.com/v1", KEY);
+        let prefix = "a".repeat(40);
+        let ids = [
+            format!("{prefix}1"),
+            format!("{prefix}2"),
+            prefix,
+            format!("{}_1", "a".repeat(38)),
+            "x".repeat(39),
+            "△".repeat(40),
+            "猫".repeat(41),
+        ];
+        let mut req = request("gpt-4.1");
+        req.messages.extend([
+            message(
+                2,
+                Role::Assistant,
+                ids.iter()
+                    .map(|id| MessagePart::tool_call(id, "read", json!({})))
+                    .collect(),
+            ),
+            message(
+                3,
+                Role::Tool,
+                ids.iter()
+                    .rev()
+                    .map(|id| MessagePart::tool_result(id, "read", id, false, false))
+                    .collect(),
+            ),
+            message(
+                4,
+                Role::Assistant,
+                vec![
+                    MessagePart::tool_call(&ids[0], "read", json!({})),
+                    MessagePart::tool_result(&ids[0], "read", "next", true, false),
+                ],
+            ),
+        ]);
+        let (_, _, body) = client.prepare(&req, false).unwrap();
+        assert_eq!(body, client.prepare(&req, false).unwrap().2);
+        let rows = body["messages"].as_array().unwrap();
+        let calls = rows[2]["tool_calls"].as_array().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for (i, id) in ids.iter().enumerate() {
+            let wire = calls[i]["id"].as_str().unwrap();
+            assert!(seen.insert(wire));
+            assert_eq!(wire.chars().count(), id.chars().count().min(40));
+            if id.chars().count() <= 40 {
+                assert_eq!(wire, id);
+            }
+            let result = &rows[2 + ids.len() - i];
+            assert_eq!(result["tool_call_id"], wire);
+            assert_eq!(result["content"], *id);
+        }
+        assert_eq!(calls[6]["id"], "猫".repeat(40));
+        assert_eq!(rows[rows.len() - 2]["tool_calls"][0]["id"], calls[0]["id"]);
+        assert_eq!(rows.last().unwrap()["tool_call_id"], calls[0]["id"]);
+        req.messages[1]
+            .parts
+            .push(MessagePart::tool_call(&ids[0], "read", json!({})));
+        assert!(
+            matches!(client.prepare(&req,false),Err(ProviderError::Unsupported {message}) if !message.contains(&ids[0]))
+        );
+    }
+
+    #[test]
     fn ordinary_tool_history_restores_omitted_arguments_and_keeps_string_results() {
         let call_id = "abc123456";
         for text in ["", "null", r#"{"count":0}"#, " /\\\" \nline\t△\r\n "] {

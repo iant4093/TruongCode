@@ -1193,6 +1193,33 @@ pub(super) fn render_projection(
     diff_wrap: DiffWrap,
     live: bool,
 ) -> Vec<Line<'static>> {
+    render_with_panel(text, width, theme, diff_wrap, live, None).0
+}
+
+/// Only the ordinary code panel containing a requested rendered row.
+/// Row bounds include the header and footer for the selection checks.
+pub(super) struct CodePanel<'a> {
+    pub(super) rows: std::ops::Range<usize>,
+    pub(super) source: &'a str,
+}
+
+// Sanitizing and resolving references preserve newline boundaries. Locate
+// the raw lines from the end once, only for the panel under selection.
+// Equal rendered contents do not imply equal tabs or line breaks.
+fn original_lines(text: &str, count: usize, after: usize) -> Option<&str> {
+    let through = text.rsplitn(after + 1, '\n').nth(after)?;
+    let before = through.rsplitn(count + 1, '\n').nth(count)?;
+    through.get(before.len() + 1..)
+}
+
+pub(super) fn render_with_panel<'a>(
+    text: &'a str,
+    width: usize,
+    theme: &Theme,
+    diff_wrap: DiffWrap,
+    live: bool,
+    selected: Option<usize>,
+) -> (Vec<Line<'static>>, Option<CodePanel<'a>>) {
     let (clean, preview) = document(text, false, live);
     let width = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -1202,20 +1229,37 @@ pub(super) fn render_projection(
     let mut code_buffer: Vec<String> = Vec::new();
     let mut previous_blank = true;
     let paragraph_style = Style::new().fg(theme.text);
+    let mut panel = None;
+    let mut draw_code = |out: &mut Vec<_>,
+                         buffer: &[String],
+                         language: Option<&str>,
+                         rest: Option<&std::str::Split<'_, char>>| {
+        let start = out.len();
+        out.extend(render_code_with(
+            &buffer.join("\n"),
+            language,
+            width,
+            theme,
+            diff_wrap,
+        ));
+        let rows = start..out.len();
+        if selected.is_some_and(|row| rows.contains(&row))
+            && !matches!(language, Some("diff" | "patch"))
+        {
+            // A closed fence has a closing marker and zero or more lines
+            // following it. An unfinished panel extends to the end of text.
+            let after = rest.map_or(0, |tail| 1 + tail.clone().count());
+            panel =
+                original_lines(text, buffer.len(), after).map(|source| CodePanel { rows, source });
+        }
+    };
 
     let mut lines = clean.split('\n');
     while let Some(raw) = lines.next() {
         let trimmed = raw.trim_start();
         if in_fence {
             if fence_closing(trimmed, &fence_marker) {
-                let code = code_buffer.join("\n");
-                out.extend(render_code_with(
-                    &code,
-                    fence_lang.as_deref(),
-                    width,
-                    theme,
-                    diff_wrap,
-                ));
+                draw_code(&mut out, &code_buffer, fence_lang.as_deref(), Some(&lines));
                 code_buffer.clear();
                 in_fence = false;
                 previous_blank = false;
@@ -1335,19 +1379,12 @@ pub(super) fn render_projection(
         out.extend(wrap_line(content, width, WrapMode::Word, &[]));
     }
     if in_fence {
-        let code = code_buffer.join("\n");
-        out.extend(render_code_with(
-            &code,
-            fence_lang.as_deref(),
-            width,
-            theme,
-            diff_wrap,
-        ));
+        draw_code(&mut out, &code_buffer, fence_lang.as_deref(), None);
     }
     if out.is_empty() {
         out.push(Line::default());
     }
-    out
+    (out, panel)
 }
 
 #[cfg(test)]
@@ -1359,6 +1396,31 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<String>()
+    }
+
+    #[test]
+    fn selection_source_is_bound_to_one_actual_rendered_code_panel() {
+        let theme = Theme::default();
+        for ending in ["", "\n~~~", "\n~~~\n\nMore"] {
+            let text = format!(
+                "[guide][link]\n[link]: https://hidden.invalid\n~~~diff\n+unrelated\n~~~\n\
+                 ~~~math\nx^2\n~~~\n~~~text\nselect_me{ending}"
+            );
+            let ordinary = render_markdown(&text, 32, &theme);
+            let target = ordinary
+                .iter()
+                .position(|line| plain(line).contains("select_me"))
+                .unwrap();
+            for row in 0..ordinary.len() {
+                let (body, panel) =
+                    render_with_panel(&text, 32, &theme, DiffWrap::Column, false, Some(row));
+                assert_eq!(body, ordinary);
+                assert_eq!(
+                    panel.map(|p| (p.rows, p.source)),
+                    (row.abs_diff(target) <= 1).then_some((target - 1..target + 2, "select_me")),
+                );
+            }
+        }
     }
 
     #[test]

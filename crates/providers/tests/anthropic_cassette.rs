@@ -1013,6 +1013,54 @@ async fn prompt_cache_breakpoints_are_applied_exactly_where_requested() {
 // =============================================================================
 
 #[tokio::test]
+async fn resumed_foreign_tool_ids_are_anthropic_safe_without_shortening_or_rewriting_payloads() {
+    let server = MockServer::start(load_cassette("same_role_merge.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let id = format!("functions.lookup:1|{}", "x".repeat(64));
+    let safe = format!("functions_lookup_1_{}", "x".repeat(64));
+    let messages = vec![
+        user_message(1, "start"),
+        message(
+            2,
+            Role::Assistant,
+            vec![
+                MessagePart::reasoning("signed", Some("sig.Δ".into())),
+                MessagePart::tool_call(id.clone(), "read", json!({"path":id})),
+                MessagePart::tool_call("prefix.猫✨-z", "read", json!({})),
+            ],
+        ),
+        message(
+            3,
+            Role::User,
+            vec![
+                MessagePart::tool_result("prefix.猫✨-z", "read", "first", false, false),
+                MessagePart::tool_result(id.clone(), "read", id.clone(), false, false),
+            ],
+        ),
+    ];
+    let chunks = collect_ok(
+        provider
+            .stream(request("claude-sonnet-4-5", messages, 1024))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(chunks[0], StreamChunk::TextDelta("merged-ok".into()));
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].json();
+    let assistant = &body["messages"][1]["content"];
+    let results = &body["messages"][2]["content"];
+    assert_eq!(assistant[0]["signature"], "sig.Δ");
+    assert_eq!(assistant[1]["id"], safe);
+    assert_eq!(assistant[1]["input"]["path"], id);
+    assert_eq!(assistant[2]["id"], "prefix___-z");
+    assert_eq!(results[0]["tool_use_id"], "prefix___-z");
+    assert_eq!(results[1]["tool_use_id"], safe);
+    assert_eq!(results[1]["content"], id);
+}
+
+#[tokio::test]
 async fn adjacent_same_role_messages_merge_into_alternating_wire_messages() {
     let server = MockServer::start(load_cassette("same_role_merge.jsonl")).await;
     let provider = provider_for(&server, API_KEY);

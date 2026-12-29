@@ -356,6 +356,61 @@ async fn selections_check_protected_source_entire_answer_and_synthetic_rows() {
 }
 
 #[tokio::test]
+async fn code_selection_after_rich_blocks_restores_only_the_painted_occurrence_in_full_and_mini() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let code = "§\t界🙂 alpha βeta wrapped example over multiple lines\n\n\tline two e\u{301} ¶";
+    let repeated = format!(
+        "~~~math\nx^2\n~~~\n~~~text\n{}\n~~~",
+        code.replace('\t', "    ")
+    );
+    let mut differences = Vec::new();
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(100);
+        for (case, prefix) in [
+            ("formula", "~~~math\nx^2\n~~~"),
+            ("diagram", "~~~mermaid\nflowchart LR\n A --> B\n~~~"),
+            (
+                "mixed",
+                "~~~TeX\nx+1\n~~~\n~~~patch\n+line\n~~~\n~~~rust\n0\n~~~",
+            ),
+            ("duplicate", repeated.as_str()),
+            ("unsupported", "~~~mermaid\nunknown edge\n~~~"),
+            ("incomplete", "~~~latex\n\\frac{1}\n~~~"),
+            ("annotated", "~~~mermaid extra\nflowchart LR\n A --> B\n~~~"),
+        ] {
+            host.state.transcript = vec![reply(&format!(
+                "{prefix}\n~~~text https://hidden.invalid\n{code}\n~~~\nafter"
+            ))];
+            let frame = paint(&mut host, 35);
+            let last = |marker| {
+                (0..frame.area.height)
+                    .rev()
+                    .find_map(|y| {
+                        (0..frame.area.width)
+                            .find(|&x| frame[(x, y)].symbol() == marker)
+                            .map(|x| (x, y))
+                    })
+                    .unwrap_or_else(|| panic!("missing {marker} for {case}, mini={mini}"))
+            };
+            let from = last("§");
+            let to = last("¶");
+            assert!(to.1 > from.1 + 2, "{case}, mini={mini}");
+            drag(&mut host, 35, from, to).await;
+            assert!(event(&mut host, mouse(Up(Left), to)).await.is_none());
+            let result = copy(&mut host).await;
+            if result.as_deref() != Some(code) {
+                differences.push((mini, case, result));
+            }
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+    assert!(differences.is_empty(), "{differences:?}");
+}
+
+#[tokio::test]
 async fn rendered_code_copy_preserves_tabs_and_source_lines_but_not_gutters_or_fence_metadata() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);
@@ -832,6 +887,14 @@ async fn linked_reply_fixture(
     mini: bool,
     reply: impl FnOnce(Uuid) -> String,
 ) -> (TuiFixture, Host, Uuid, Message) {
+    reply_from_open_tab(provider, mini, |id, _| reply(id)).await
+}
+
+async fn reply_from_open_tab(
+    provider: &MockAnthropic,
+    mini: bool,
+    reply: impl FnOnce(Uuid, Uuid) -> String,
+) -> (TuiFixture, Host, Uuid, Message) {
     let fixture = TuiFixture::new(&provider.base_url);
     let mut host = test_host(&fixture).await;
     let target = host.session_id;
@@ -848,7 +911,7 @@ async fn linked_reply_fixture(
     host.new_session();
     assert_ne!(host.session_id, target);
     host.state.mini_replay = mini.then_some(10);
-    let text = reply(target);
+    let text = reply(target, host.session_id);
     provider.queue(text_sse(&text));
     submit_draft(&mut host, "Which open chat should I review?").await;
     let outcome = next_turn(&mut host).await;
@@ -2306,5 +2369,55 @@ async fn private_reply_context_uses_the_displayed_paragraph_and_fresh_name_only(
             history
         );
     }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn private_reply_sentence_preserves_current_and_unknown_ids_without_offering_them() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let unknown = Uuid::new_v4();
+        let (_f, mut host, target, _) = reply_from_open_tab(&provider, mini, |known, current| {
+            if mini {
+                format!("Keep `{unknown}`, see `{known}`.")
+            } else {
+                format!("Use @session:{known}, not @session:{current}.")
+            }
+        })
+        .await;
+        host.restore_open_tabs();
+        let source = host.session_id;
+        let saved = host.runtime.repository.load_messages(source).unwrap();
+        for title in ["Mention target", "Revised"] {
+            let wanted = if mini {
+                format!("Keep {unknown}, see @{title}.")
+            } else {
+                format!("Use @{title}, not @session:{source}.")
+            };
+            let ordinary = paint(&mut host, 148);
+            assert!(!link_text(&ordinary).contains(&wanted));
+            host.handle_terminal_event(linked_chats_key()).await;
+            assert!(focused_session(&host, target));
+            let links = paint(&mut host, 148);
+            assert!(link_text(&links).contains(&wanted), "{}", link_text(&links));
+            at(&links, "Linked chats · 1");
+            assert!(locate(&links, "UNOPENED_BODY").is_none());
+            let narrow = paint(&mut host, 54);
+            at(&narrow, "In reply order");
+            assert!(!link_text(&narrow).contains("Reply · "));
+            host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+                .await;
+            assert_eq!(host.session_id, source);
+            assert_eq!(host.state.composer.text(), "unsent reply draft");
+            assert_eq!(
+                host.runtime.repository.load_messages(source).unwrap(),
+                saved
+            );
+            if title == "Mention target" {
+                host.rename_session(target, "Revised".into());
+            }
+        }
+    }
+    assert_eq!(provider.turn_requests().len(), 2);
     provider.shutdown();
 }

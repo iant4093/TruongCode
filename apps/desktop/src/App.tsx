@@ -1032,7 +1032,7 @@ import { replyMediaSlot } from './lib/replyMedia';
 import { ChatImageContext, type ChatImageScope } from './lib/chatImage';
 import { ChatRecordingContext, type ChatRecordingScope } from './lib/chatRecording';
 import { referenceQuery } from './lib/referenceSearch';
-import { matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
+import { currentToolChange, matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
 import type { ReviewFileMemory } from './lib/reviewFileMemory';
 import type { ReviewDraftMemory } from './lib/reviewDrafts';
@@ -1522,7 +1522,9 @@ interface AppState {
   /** T30: read-only session-wide Review + its refresh trigger. */
   reviewRefreshKey: number;
   /** Transient tool navigation belongs only to the originating conversation. */
-  reviewChange?: ToolChangeRequest & { tab: string | null; owner: number; anchor: HTMLElement };
+  reviewChange?: ToolChangeRequest & {
+    tab: string | null; owner: number; anchor: HTMLElement; returnInspector: boolean;
+  };
   reviewFile?: FilesReviewRequest & {
     tab: string | null; owner: number; agent: string; returnTo: HTMLElement;
   };
@@ -2216,6 +2218,18 @@ function reduceTranscriptMotion(setting: UiPreferences['reduceMotion']) {
 function workspacePanelOwner(s: AppState, view = s.view) {
   return JSON.stringify([s.composerOwner, s.preferences.activeTabId, s.board.workspacePath,
     s.board.activeSessionId, s.board.activeSession?.created_at, s.pendingSessionId, view]);
+}
+
+function visibleChangeButton(anchor: HTMLElement, viewport: HTMLElement | null) {
+  if (!anchor.isConnected || !viewport?.contains(anchor) ||
+      anchor.closest('[hidden],[inert],[aria-hidden="true"],[disabled]')) return false;
+  const rect = anchor.getBoundingClientRect();
+  const box = viewport.getBoundingClientRect();
+  if (!rect.width || !rect.height || rect.bottom <= box.top || rect.top >= box.bottom ||
+      rect.right <= box.left || rect.left >= box.right) return false;
+  // The item can still be clipped by a patch list or a pinned group heading.
+  const doc = anchor.ownerDocument;
+  return !doc.elementFromPoint || anchor.contains(doc.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
 }
 
 function showWorkerActivity(s: AppState) {
@@ -4456,6 +4470,7 @@ export function App() {
   // the callbacks read the latest state through `ref` and re-check both the
   // workspace and that the surface is still open before bumping a signal.
   const reviewWatch = useRef<ReviewFileWatch | null>(null);
+  const showingToolChange = useRef<(() => ToolChangeRequest | null) | null>(null);
   const [reviewWatchUnavailable, setReviewWatchUnavailable] = useState(false);
   const watchSchedulerRef = useRef<WorkspaceWatchScheduler | null>(null);
   if (watchSchedulerRef.current === null) {
@@ -19260,13 +19275,34 @@ export function App() {
     }));
   }
 
-  function closeReview(restoreFocus = true) {
+  function closeReview(restoreFocus = true, fromStep = false) {
     if (!dockTabOpen(ref.current.workspaceDock, 'review')) return;
     if (document.querySelector('[data-review-comment-input]')) {
       pushToast('info', 'Save or cancel the comment first');
       return;
     }
-    const jump = ref.current.reviewChange?.anchor;
+    const change = ref.current.reviewChange;
+    const jump = change?.anchor;
+    if (fromStep && change?.returnInspector && showingToolChange.current?.() === change) {
+      // Only Inspector can be restored without issuing another host request.
+      // Leave the dock's own original focus target intact until it closes.
+      const owner = workspacePanelOwner(ref.current);
+      const restore = restoreFocus && releasePanelFocus('dock');
+      update(s => s.reviewChange !== change ? s : {
+        ...s, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
+      });
+      if (restore) deferShellFocus(change.anchor, () => {
+        const cur = ref.current;
+        if (workspacePanelOwner(cur) !== owner || !dockTabOpen(cur.workspaceDock, 'inspector') ||
+            !windowVisible() || !workbenchInputAvailable(cur)) return;
+        const target = change.anchor;
+        if (!dockCoversWorkbench(cur.workspaceDock) && visibleChangeButton(target, scrollerRef.current) &&
+            currentToolChange(cur.board.turns, change.target)) {
+          target.focus({ preventScroll: true });
+        } else document.getElementById('dock-tab-inspector')?.focus({ preventScroll: true });
+      });
+      return;
+    }
     update((s) => {
       const next = closeWorkspaceDockTab(s.workspaceDock, 'review');
       return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
@@ -23487,16 +23523,30 @@ export function App() {
           const cur = ref.current;
           const sessionId = origin.activeSessionId;
           if (!sessionId || cur.composerOwner !== owner || cur.preferences.activeTabId !== tab) return;
+          if (target.opener && (!currentToolChange(cur.board.turns, target) ||
+              !scrollerRef.current?.contains(anchor) || anchor.closest('[hidden],[aria-hidden="true"]') ||
+              cur.board.activeSession?.created_at !== created || selectionTransition(cur) ||
+              isSessionArchived(cur.sessionUi, sessionId) || isSessionHidden(cur.sessionUi, sessionId) ||
+              cur.pendingDelete?.hiddenIds.includes(sessionId) || getContextMenuRequest() ||
+              isTauri() && (!windowVisible() || !visibleChangeButton(anchor, scrollerRef.current)))) return;
           if (document.querySelector('[data-review-comment-input], [data-review-comment-confirm]')) {
             pushToast('info', 'Save or cancel the comment first');
             return;
           }
           anchor.focus({ preventScroll: true });
+          const previous = cur.reviewChange;
+          const active = previous && showingToolChange.current?.() === previous ? previous : null;
+          if (active && active.anchor === anchor && active.target.opener === target.opener &&
+              active.target.path === target.path) {
+            closeReview(true, true);
+            return;
+          }
+          const returnInspector = dockTabOpen(cur.workspaceDock, 'inspector') || !!active?.returnInspector;
           rememberPanel('dock', anchor);
           update((s) => ({
             ...s,
             workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'review'),
-            reviewChange: { sessionId, workspace: origin.workspacePath, target, tab, owner, anchor },
+            reviewChange: { sessionId, workspace: origin.workspacePath, target, tab, owner, anchor, returnInspector },
             sessionMenu: null,
             projectMenuAnchor: null,
           }));
@@ -24633,6 +24683,9 @@ export function App() {
     ? state.fileViewerPath : null;
   const reviewDockActive = dockTabOpen(state.workspaceDock, 'review');
   const reviewProject = reviewDockActive ? commentProject('review') : undefined;
+  const reviewAuthority = useMemo(() => ({}), [commentOwner, board.mode, board.modelId,
+    board.busy, board.cancelling, state.accessModes, board.permissions.length, state.permissionPending,
+    state.resyncing, state.workspaceDock.split, state.workspaceDock.sourceBelow, reviewWatchUnavailable]);
   const browserDockActive = dockTabOpen(state.workspaceDock, 'browser');
   const inspectorDockActive = inspectorVisible(state.workspaceDock);
   const panelScope = workspacePanelOwner(state);
@@ -26761,6 +26814,20 @@ export function App() {
           workspacePath={board.workspacePath}
           refreshKey={state.reviewRefreshKey}
           change={state.reviewChange}
+          toolJump={{
+            showing: showingToolChange,
+            authority: reviewAuthority,
+            current(request) {
+              const cur = ref.current;
+              const jump = cur.reviewChange;
+              return !!jump && jump === request && primaryTranscript && !cur.board.busy && !cur.board.cancelling &&
+                !cur.pendingDelete && !cur.resyncing && !cur.workspaceDock.split && !cur.workspaceDock.sourceBelow &&
+                !cur.workspaceDock.expanded && !cur.reviewFile && snapshotAllowed(cur) && canUseWorkbenchOverlay() &&
+                !getContextMenuRequest() && jump.anchor.isConnected && !!scrollerRef.current?.contains(jump.anchor) &&
+                !jump.anchor.closest('[hidden]') && currentToolChange(cur.board.turns, jump.target) &&
+                (dockCoversWorkbench(cur.workspaceDock) || visibleChangeButton(jump.anchor, scrollerRef.current));
+            },
+          }}
           fileRequest={state.reviewFile}
           onShowAll={() => update(s => s.reviewFile === state.reviewFile ? { ...s, reviewFile: undefined } : s)}
           expanded={state.workspaceDock.expanded && reviewDockActive}
@@ -26771,7 +26838,7 @@ export function App() {
           reviewWatch={reviewWatch}
           reviewWatchUnavailable={reviewWatchUnavailable}
           onQuote={handleAddQuote}
-          onClose={() => state.reviewFile ? returnToFiles(state.reviewFile) : closeReview()}
+          onClose={() => state.reviewFile ? returnToFiles(state.reviewFile) : closeReview(true, true)}
         />
 
         <BrowserPanel
@@ -27120,6 +27187,7 @@ export function App() {
               terminalLineHeight={state.preferences.terminalLineHeight}
               terminalCursorStyle={state.preferences.terminalCursorStyle}
               terminalCursorBlink={state.preferences.terminalCursorBlink}
+              terminalCtrlVPaste={state.preferences.terminalCtrlVPaste}
               terminalPalette={state.preferences.terminalPalette}
               onQuote={handleAddQuote}
               onOpenFile={openTerminalFile}
