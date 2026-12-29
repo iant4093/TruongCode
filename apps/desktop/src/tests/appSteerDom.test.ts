@@ -348,6 +348,35 @@ it('rejects hidden activation and a changed stored row before steering', async (
   expect(sends()).toEqual([]);
 });
 
+it('requires a separate preview press after a saved queue change, leaving the draft and rows intact', async () => {
+  await mount();
+  await take('First');
+  await take('Second');
+  const before = queued();
+  await edit('My separate draft');
+  field().setSelectionRange(2, 7, 'backward');
+  const label = get('[data-queue-index="1"] [data-queue-text]');
+  const dispatch = (type: string) => {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1 });
+    Object.defineProperties(event, { pointerId: { value: 2 }, isPrimary: { value: true } });
+    label.dispatchEvent(event);
+  };
+  await act(async () => dispatch('pointerdown'));
+  await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: FOLLOWUPS_STORAGE_KEY })); });
+  await act(async () => { dispatch('pointerup'); dispatch('click'); });
+  expect(queueText()).toBeNull();
+  expect(document.activeElement).toBe(field());
+  await act(async () => { dispatch('pointerdown'); dispatch('pointerup'); dispatch('click'); });
+  expect(document.activeElement).toBe(queueText());
+  expect(queueText().value).toBe('Second');
+  await pickerKey('Escape');
+  expect(document.activeElement).toBe(get('[data-queue-index="1"] [data-queue-edit]'));
+  expect(field().value).toBe('My separate draft');
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([2, 7, 'backward']);
+  expect(queued()).toEqual(before);
+  expect(sends()).toEqual([]);
+});
+
 it('keeps the selected draft on queue presses and reorders, but focuses a requested review', async () => {
   await mount();
   await take('First');
@@ -1559,6 +1588,171 @@ it.each([DRAFTS_STORAGE_KEY, FOLLOWUPS_STORAGE_KEY])('does not overwrite a newer
   expect(field().value).toBe('Prior notes');
   expect(localStorage.getItem(storageKey)).toBe(snapshot);
   expect(queued().map(row => row.text)).toEqual(['Remain queued']);
+  expect(sends()).toEqual([]);
+});
+
+const editReviewButton = () => get('.followup-queue-edit-review') as HTMLButtonElement;
+const queueText = () => get('.followup-queue-edit-input') as HTMLTextAreaElement;
+const editRow = async (text: string, index = 0) => {
+  await act(async () => get('[data-queue-index="' + index + '"] [data-queue-edit]').click());
+  const textarea = queueText();
+  expect(document.activeElement).toBe(textarea);
+  await act(async () => setFieldValue(textarea, text, text.length));
+  return textarea;
+};
+
+it.each(['keyboard', 'button'])('saves exactly one edit for separate steering review by %s', async method => {
+  await mount();
+  await take('Before');
+  await take('Edit this');
+  await take('After');
+  await edit('Separate draft');
+  const before = queued();
+  const text = 'Revised 🦉\n  Keep this spacing';
+  const textarea = await editRow(text, 1);
+  expect(textarea.getAttribute('aria-keyshortcuts')).toBe('Alt+Enter');
+  expect(editReviewButton().textContent).toBe('Save and review');
+  for (const extra of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { shiftKey: true },
+    { ctrlKey: true }, { metaKey: true }, { altKey: false, ctrlKey: true }]) {
+    await pickerKey('Enter', { altKey: true, ...extra });
+    expect(document.activeElement).toBe(textarea);
+    expect(queued()).toEqual(before);
+    expect(sends()).toEqual([]);
+  }
+  if (method === 'keyboard') await pickerKey('Enter', { altKey: true });
+  else await act(async () => { editReviewButton().focus(); editReviewButton().click(); });
+  const preview = get('.followup-steer-preview');
+  expect(document.activeElement).toBe(preview);
+  expect(preview.textContent).toBe(text);
+  expect(queued().map(row => row.id)).toEqual(before.map(row => row.id));
+  expect(queued().map(row => row.text)).toEqual(['Before', text, 'After']);
+  expect(field().value).toBe('Separate draft');
+  const saved = queued();
+  await pickerKey('Enter');
+  await pickerKey('Enter', { altKey: true, repeat: true });
+  expect(sends()).toEqual([]);
+  if (method === 'keyboard') {
+    await pickerKey('Escape');
+    expect(confirm()).toBeNull();
+    expect(document.activeElement).toBe(choose(1));
+    expect(get('.followup-queue-note').textContent).toMatch(/paused/i);
+    displayed = idle();
+    await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 });
+    expect(queued()).toEqual(saved);
+    expect(get('.followup-queue-note').textContent).toMatch(/paused/i);
+    expect(sends()).toEqual([]);
+  } else {
+    await act(async () => confirm().click());
+    expect(sends()).toEqual([['steer_active_turn', { request: { ...owner, turn_id: run, prompt: text } }]]);
+    expect(queued()).toEqual(saved);
+    await inject(text);
+    expect(queued()).toEqual([before[0], before[2]]);
+  }
+  expect(field().value).toBe('Separate draft');
+});
+
+it.each(['turn', 'revision', 'write', 'changed', 'unchanged', 'review'] as const)(
+  'retains an edited prompt through a %s race without steering or falling through to Save', async kind => {
+    await mount();
+    await take('Original');
+    const before = queued();
+    const text = kind === 'unchanged' ? 'Original' : 'Still mine';
+    const textarea = await editRow(text);
+    expect(editReviewButton()).toBeTruthy();
+    const external = () => window.dispatchEvent(new StorageEvent('storage', { key: FOLLOWUPS_STORAGE_KEY }));
+    if (kind === 'turn') {
+      displayed = busy({ steer_turn_id: MESSAGE_ID_2 });
+      await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 });
+    }
+    if (kind === 'revision') await act(async () => { external(); });
+    if (kind === 'write') {
+      const set = Storage.prototype.setItem;
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+        if (key === FOLLOWUPS_STORAGE_KEY) throw new Error('unavailable');
+        set.call(this, key, value);
+      });
+    }
+    const changed = kind === 'changed' || kind === 'unchanged';
+    if (changed) saveQueueStore({});
+    await pickerKey('Enter', { altKey: true });
+    if (kind === 'review') {
+      const stale = confirm();
+      expect(stale).toBeTruthy();
+      await act(async () => { external(); stale.click(); });
+      expect(queued().map(row => row.text)).toEqual([text]);
+      expect(get('.followup-queue-note').textContent).toMatch(/paused/i);
+    } else {
+      expect(queueText()).toBe(textarea);
+      expect(document.activeElement).toBe(textarea);
+      expect(textarea.value).toBe(text);
+      expect(queued()).toEqual(changed ? [] : before);
+      if (kind === 'turn' || kind === 'revision') expect(editReviewButton()).toBeNull();
+      else expect(get('.followup-queue-error')).toBeTruthy();
+    }
+    expect(confirm()).toBeNull();
+    expect(sends()).toEqual([]);
+  },
+);
+
+it('keeps a saved edit paused and selected when a storage notification races the review handoff', async () => {
+  await mount();
+  await take('Original');
+  const textarea = await editRow('Save despite a race');
+  await act(async () => {
+    textarea.setSelectionRange(2, 7, 'backward');
+    textarea.dispatchEvent(new Event('select'));
+  });
+  const set = Storage.prototype.setItem;
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+    set.call(this, key, value);
+    if (key === FOLLOWUPS_STORAGE_KEY) window.dispatchEvent(new StorageEvent('storage', { key }));
+  });
+  await pickerKey('Enter', { altKey: true });
+  expect(queued().map(row => row.text)).toEqual(['Save despite a race']);
+  expect(document.activeElement).toBe(queueText());
+  expect([queueText().selectionStart, queueText().selectionEnd, queueText().selectionDirection]).toEqual([2, 7, 'backward']);
+  expect(get('.followup-queue-error').textContent).toMatch(/paused/i);
+  expect(editReviewButton()).toBeNull();
+  await pickerKey('Escape');
+  expect(get('.followup-queue-note').textContent).toMatch(/paused/i);
+  expect(sends()).toEqual([]);
+});
+
+it('leaves plain Save available but does not transfer an edit review to an expanded queue', async () => {
+  await mount();
+  await take('Original');
+  const textarea = await editRow('Edited');
+  expect(editReviewButton()).toBeTruthy();
+  await take('Additional prompt');
+  expect(editReviewButton()).toBeNull();
+  await act(async () => textarea.focus());
+  await pickerKey('Enter', { altKey: true });
+  expect(queued().map(row => row.text)).toEqual(['Original', 'Additional prompt']);
+  expect(queueText().value).toBe('Edited');
+  await pickerKey('Enter');
+  expect(queued().map(row => row.text)).toEqual(['Edited', 'Additional prompt']);
+  expect(sends()).toEqual([]);
+});
+
+it('rejects a changed input during a review press and preserves plain Save for a protected edit', async () => {
+  await mount();
+  await take('Original');
+  const textarea = await editRow('New version');
+  const button = editReviewButton();
+  await act(async () => { button.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+  await act(async () => setFieldValue(textarea, 'Later', 5));
+  await act(async () => { button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+  expect(queued()[0].text).toBe('Original');
+  expect(queueText().value).toBe('Later');
+  await act(async () => setFieldValue(textarea, 'token=example', 3));
+  expect(editReviewButton()).toBeNull();
+  await pickerKey('Enter', { altKey: true });
+  expect(queued()[0].text).toBe('Original');
+  expect(document.activeElement).toBe(textarea);
+  await pickerKey('Enter');
+  expect(queued()[0].text).toBe('token=example');
+  expect(queueText()).toBeNull();
+  expect(confirm()).toBeNull();
   expect(sends()).toEqual([]);
 });
 

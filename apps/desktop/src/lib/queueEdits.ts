@@ -1,10 +1,13 @@
 import type { QueueTarget } from '../contract';
-import { queuedQuestionStart, sameQueueTarget, type QueuedPrompt } from './followups';
+import { MAX_QUEUE_PROMPT_LENGTH, plainSteerText, queuedQuestionStart, sameQueueTarget, type QueuedPrompt } from './followups';
+import { ordinaryPrompt } from './promptHistory';
 
 export interface QueueEdit {
   readonly item: QueuedPrompt;
   readonly owner: QueueTarget;
   readonly questionStart?: number;
+  /** Opaque lifetime of the displayed queue and live turn when editing began. */
+  readonly reviewGroup?: object;
   draft: {
     text: string;
     full?: true;
@@ -20,9 +23,18 @@ export interface QueueEditor {
   start(item: QueuedPrompt): QueueEdit | undefined;
   remember(edit: QueueEdit, draft: QueueEdit['draft']): boolean;
   cancel(edit: QueueEdit): boolean;
+  review?(edit: QueueEdit, text: string): QueuedPrompt | string;
 }
 
 type Rows = readonly QueuedPrompt[];
+
+/** In addition to the app's original typed-row proof, both sides must be
+ * ordinary text. Never reinterpret a flattened quote or expanded command. */
+export function reviewableEdit(edit: QueueEdit, text: string): boolean {
+  const plain = (raw: string) => raw.length <= MAX_QUEUE_PROMPT_LENGTH &&
+    plainSteerText(raw.trim()) && !!ordinaryPrompt(raw) && !/^[\p{Cf}\s]*[!/]/u.test(raw);
+  return edit.questionStart === undefined && !edit.draft.full && plain(edit.item.text) && plain(text);
+}
 
 /** Expand only the original witnessed prefix. An explicit full-text edit can
  * remove or replace it, in which case the new prompt is just literal text. */
@@ -47,12 +59,12 @@ export class QueueEdits {
     return item && this.active.get(item);
   }
 
-  start(item: QueuedPrompt, owner: QueueTarget) {
+  start(item: QueuedPrompt, owner: QueueTarget, reviewGroup?: object) {
     const questionStart = queuedQuestionStart(item, owner);
     const text = item.text.slice(questionStart ?? 0);
     const end = text.length;
     const edit: QueueEdit = {
-      item, owner: { ...owner }, questionStart, draft: { text, start: end, end, direction: 'none', top: 0 },
+      item, owner: { ...owner }, questionStart, reviewGroup, draft: { text, start: end, end, direction: 'none', top: 0 },
     };
     this.active.set(item, edit);
     return edit;
@@ -102,7 +114,7 @@ export class QueueEdits {
           edit.owner.workspace === destination.workspace && (!next.target || sameQueueTarget(destination, next.target)) &&
           edit.questionStart === queuedQuestionStart(item, edit.owner) &&
           edit.questionStart === queuedQuestionStart(next, destination)) {
-        this.active.set(next, { ...edit, item: next, owner: { ...destination } });
+        this.active.set(next, { ...edit, item: next, owner: { ...destination }, reviewGroup: undefined });
       } else {
         this.missed.add(next);
       }

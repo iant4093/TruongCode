@@ -358,6 +358,15 @@ impl AppState {
             if self
                 .tabs
                 .rename
+                .as_mut()
+                .is_some_and(|edit| edit.stop_suggestion())
+            {
+                self.suppress_repeat = true;
+                return;
+            }
+            if self
+                .tabs
+                .rename
                 .take()
                 .is_some_and(|edit| edit.chat_draft.is_some())
             {
@@ -371,6 +380,7 @@ impl AppState {
             return;
         };
         let editor = &mut rename.editor;
+        let previous_len = editor.chars().len();
         if control && matches!(key.code, KeyCode::Char('u' | 'U')) {
             *editor = super::sessions::SessionTitleEditor::prefilled("");
         } else if let Some(ch) = altgr_candidate(key, windows) {
@@ -396,6 +406,16 @@ impl AppState {
             }
         } else {
             return;
+        }
+        // A manual edit owns the draft, even if the reply is already queued.
+        // Cursor motion alone cannot turn a clipped preview into a manual edit.
+        if editor.chars().len() != previous_len
+            || rename
+                .suggestion
+                .as_ref()
+                .is_some_and(|title| title.running())
+        {
+            rename.suggestion = None;
         }
         // Keep the editor safe to paint without reading the credential
         // store on every keystroke. The host rechecks a fresh guard on save.
@@ -2037,8 +2057,8 @@ impl AppState {
 
     fn handle_permission_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
-        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('f' | 'F')) {
-            if key.kind == KeyEventKind::Press {
+        if self.keymap.permission_shortcut(key) {
+            if self.permission_note.is_none() && self.permission_selection.is_none() {
                 self.toggle_permission_fullscreen();
             }
             return Vec::new();

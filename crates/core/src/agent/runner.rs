@@ -1721,7 +1721,7 @@ impl AgentRunner {
             .await
     }
 
-    fn observe_saved(&self, message: &Message) {
+    pub(super) fn observe_saved(&self, message: &Message) {
         if let Some(saved) = &self.saved_message {
             if message.session_id == self.config.session_id {
                 saved(message);
@@ -3197,14 +3197,33 @@ impl AgentRunner {
     /// Preview a requested title without updating the session or consuming
     /// its automatic title attempt. Failed completions return no suggestion.
     pub async fn suggest_title(&self) -> Result<Option<String>, AgentError> {
+        self.suggest_title_if_current(|_| true).await
+    }
+
+    /// Bind a preview to the actual source selected from saved history. A
+    /// declined source must not fall through to an unreviewed later prompt.
+    /// Check again after a completion so a stale title never leaves the runner.
+    pub async fn suggest_title_if_current(
+        &self,
+        current: impl Fn(&Message) -> bool + Send + Sync,
+    ) -> Result<Option<String>, AgentError> {
         let id = self.config.session_id;
-        let Some(prompt) = first_user_prompt(&self.config.store.load_messages(id)?) else {
+        let Some((source, prompt)) = self
+            .config
+            .store
+            .load_messages(id)?
+            .into_iter()
+            .find_map(|row| title_prompt(&row).map(|prompt| (row, prompt)))
+        else {
             return Ok(None);
         };
         let Some((provider, model)) = self.title_provider() else {
             return Ok(None);
         };
-        Ok(title::request_title(
+        if !current(&source) {
+            return Ok(None);
+        }
+        let title = title::request_title(
             provider,
             &model,
             &prompt,
@@ -3213,7 +3232,8 @@ impl AgentRunner {
             self.config.store.as_ref(),
             &self.config.events,
         )
-        .await)
+        .await;
+        Ok(title.filter(|_| current(&source)))
     }
 
     /// Title at most once after a completed turn. Skip named sessions and
@@ -3467,15 +3487,17 @@ fn message_text(message: &Message) -> Option<String> {
 /// Returns `None` only when no user message has non-whitespace text or an
 /// attachment (the title fallback then uses [`super::UNTITLED_FALLBACK_TITLE`]).
 fn first_user_prompt(history: &[Message]) -> Option<String> {
-    history.iter().find_map(|message| {
-        if message.role != Role::User {
-            return None;
-        }
-        message_text(message)
-            .filter(|text| !text.trim().is_empty())
-            .map(|text| super::local_context::auxiliary(&text).unwrap_or(text))
-            .or_else(|| attachment_title_hint(message))
-    })
+    history.iter().find_map(title_prompt)
+}
+
+fn title_prompt(message: &Message) -> Option<String> {
+    if message.role != Role::User {
+        return None;
+    }
+    message_text(message)
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| super::local_context::auxiliary(&text).unwrap_or(text))
+        .or_else(|| attachment_title_hint(message))
 }
 
 /// Short title hint for an attachment-only user message: `Image: <name>` /

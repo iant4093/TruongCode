@@ -41,6 +41,9 @@ pub(in crate::repository) fn ensure_table(db: &Connection) -> Result<(), Storage
     ] {
         for (table, owner) in [
             ("messages", format!("{side}.session_id")),
+            // A replacement private context changes provider-visible
+            // history without inserting a transcript message.
+            ("session_native_context", format!("{side}.session_id")),
             ("session_agents", format!("{side}.session_id")),
             ("session_efforts", format!("{side}.session_id")),
             ("session_cwd", format!("{side}.session_id")),

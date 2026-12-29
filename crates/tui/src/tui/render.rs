@@ -5004,8 +5004,18 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "Esc", "back", theme);
         }
         Overlay::Tabs { closed, query, .. } => {
-            if state.tabs.rename.is_some() {
-                add_key_hint(&mut spans, "Enter", "save name", theme);
+            if state
+                .tabs
+                .rename
+                .as_ref()
+                .and_then(|edit| edit.suggestion.as_ref())
+                .is_some_and(|title| title.running())
+            {
+                add_key_hint(&mut spans, "Esc", "stop suggesting", theme);
+            } else if let Some(edit) = &state.tabs.rename {
+                if !edit.review_clipped(width.saturating_sub(4)) {
+                    add_key_hint(&mut spans, "Enter", "save name", theme);
+                }
                 add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
                 add_key_hint(&mut spans, "Esc", "cancel", theme);
             } else if *closed {
@@ -8450,12 +8460,19 @@ fn render_tab_picker(
         .as_deref()
         .filter(|link| !link.choices.is_empty());
     let multiple = reviewed.is_some_and(|links| links.choices.len() > 1);
+    let modal_width = super::tabs::Rename::modal_width(area.width, state.tabs.rename.as_deref());
+    let suggestion = state
+        .tabs
+        .rename
+        .as_ref()
+        .and_then(|edit| edit.suggestion.as_ref())
+        .and_then(|title| title.line(usize::from(modal_width.saturating_sub(2))));
     let rect = centered_rect(
         area,
-        area.width.saturating_sub(2).min(92),
-        area.height
-            .saturating_sub(2)
-            .min(matches.len().clamp(1, 12) as u16 + 4 + u16::from(multiple)),
+        modal_width,
+        area.height.saturating_sub(2).min(
+            matches.len().clamp(1, 12) as u16 + 4 + u16::from(multiple || suggestion.is_some()),
+        ),
     );
     if let Some(links) = reviewed {
         let block = modal_block(
@@ -8585,7 +8602,12 @@ fn render_tab_picker(
             Style::new().fg(theme.accent),
         )]
     };
-    let rows = usize::from(inner.height.saturating_sub(2)).max(1);
+    if let Some(line) = suggestion {
+        lines.push(Line::styled(line, Style::new().fg(theme.accent)));
+    }
+    let rows = usize::from(inner.height)
+        .saturating_sub(lines.len() + 1)
+        .max(1);
     let start = visible_window(*selected, matches.len(), rows);
     let mut picker = if filter_fits && tab_picker_fits(area) {
         tab_picker::Frame::capture(
@@ -8667,9 +8689,19 @@ fn render_tab_picker(
         }
     }
     let hint = if let Some(rename) = &state.tabs.rename {
-        rename
-            .error
-            .unwrap_or("Enter saves · Ctrl+U clears · Esc cancels")
+        if rename
+            .suggestion
+            .as_ref()
+            .is_some_and(|title| title.running())
+        {
+            "Type to edit instead"
+        } else if rename.review_clipped(width) {
+            "Title clipped · widen or edit to save"
+        } else {
+            rename
+                .error
+                .unwrap_or("Enter saves · Ctrl+U clears · Esc cancels")
+        }
     } else if closed {
         "Enter reopens · Ctrl+L open tabs"
     } else if state
@@ -9454,19 +9486,26 @@ fn permission_bounds(area: Rect, expanded: bool) -> Rect {
     }
 }
 
-fn permission_shortcuts(width: u16, expanded: bool, offset: usize, max: usize) -> Line<'static> {
-    let toggle = if expanded {
-        "Ctrl+F Restore"
-    } else {
-        "Ctrl+F Full screen"
+fn permission_shortcuts(
+    width: u16,
+    expanded: bool,
+    offset: usize,
+    max: usize,
+    key: Option<&str>,
+) -> Line<'static> {
+    let toggle = match key {
+        Some(key) if expanded => format!("{key} Restore"),
+        Some(key) => format!("{key} Full screen"),
+        None => "Esc Deny".to_owned(),
     };
+    let short = key.unwrap_or("Esc Deny");
     let available = usize::from(width.saturating_sub(2));
     if max > 0 {
         let range = format!("{}/{}", offset + 1, max + 1);
         for hint in [
             format!(" ↑↓ PgUp/Dn {range} · {toggle} "),
-            format!(" PgUp/Dn {range} · Ctrl+F "),
-            String::from(" PgUp/Dn · Ctrl+F "),
+            format!(" PgUp/Dn {range} · {short} "),
+            format!(" PgUp/Dn · {short} "),
         ] {
             let line = Line::raw(hint);
             if line.width() <= available {
@@ -9503,6 +9542,7 @@ fn render_permission_modal(
     let allow_always = state.user_shell != UserShell::Running
         && !matches!(state.overlay, Overlay::Excerpt(_) | Overlay::Jobs(_));
     let expanded = state.permission_fullscreen();
+    let fullscreen_key = state.keymap.permission_hint();
     let chrome = compact_prompts::Chrome::new(state, area);
     let bounds = if chrome.compact() {
         area
@@ -9521,13 +9561,17 @@ fn render_permission_modal(
     );
     if jobs && (too_small || content.len() > usize::from(bounds.height.saturating_sub(2))) {
         frame.render_widget(Clear, area);
+        let mut hint = "Enlarge to review shell permission. Esc denies.".to_owned();
+        if let Some(key) = fullscreen_key
+            .as_deref()
+            .filter(|_| !expanded && !too_small && modal.answered.is_none())
+        {
+            hint.push_str(&format!("\n{key} Full screen"));
+        }
         frame.render_widget(
-            Paragraph::new(if expanded {
-                "Enlarge to review shell permission. Esc denies."
-            } else {
-                "Enlarge to review shell permission. Esc denies. Ctrl+F Full screen"
-            })
-            .style(theme.base()),
+            Paragraph::new(hint)
+                .wrap(ratatui::widgets::Wrap { trim: true })
+                .style(theme.base()),
             area,
         );
         return None;
@@ -9624,7 +9668,7 @@ fn render_permission_modal(
         } else if choice.is_some() {
             Line::raw(" ← → Select · Enter Choose ")
         } else {
-            permission_shortcuts(rect.width, expanded, offset, max)
+            permission_shortcuts(rect.width, expanded, offset, max, fullscreen_key.as_deref())
         };
         if !confirm && state.offers_note() {
             for hint in ["· R Deny with note ", "· R Note "] {
@@ -9639,7 +9683,8 @@ fn render_permission_modal(
         }
         if chrome.compact() {
             if menu.is_some() && choice.is_none() {
-                shortcuts = Line::raw(" Ctrl+F | R Note | < > Select ");
+                let key = fullscreen_key.as_deref().unwrap_or("Esc Deny");
+                shortcuts = Line::raw(format!(" {key} | R Note | < > Select "));
             } else {
                 shortcuts = Line::raw(chrome.label(&shortcuts.to_string()));
             }

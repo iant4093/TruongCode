@@ -113,3 +113,82 @@ fn terminal_active_rename_reviews_the_visible_title_and_leaves_a_palette_draft_i
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_active_rename_can_privately_suggest_then_edit_the_title() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let cassette = dir.join("title.jsonl");
+        let reply = include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{reply}\n")).unwrap();
+        let provider = MockCassetteServer::start(cassette).await;
+        let (mut cmd, session) =
+            Pty::session_fixture(dir, provider.base_url(), &[mode], None, None, None, None);
+        cmd.args(["-s", &session.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let saved = db.load_messages(session).unwrap();
+        let before = db.get_session(session).unwrap().unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"KEPT_RENAME_DRAFT\x10session.rename");
+        screen.wait(&mut term, &["session.rename", "Rename this chat"]);
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Rename › private_title",
+                "Ctrl+G Suggest title",
+                "sends first prompt to fixture",
+            ],
+        );
+        assert_eq!(provider.request_count(), 0);
+        term.send(b"\x07");
+        screen.wait(&mut term, &["Suggested title", "greeting.txt was read"]);
+        assert_eq!(db.get_session(session).unwrap().unwrap(), before);
+        term.send(b"\x15REFINED_TITLE");
+        screen.check(&mut term, &["Rename › REFINED_TITLE"], &["Suggested title"]);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["Tab renamed", "KEPT_RENAME_DRAFT"],
+            &["Rename ›"],
+        );
+        term.shutdown();
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        let body = &requests[0].body;
+        assert!(body.contains("You create short titles") && body.contains("private_question"));
+        for hidden in [
+            "private_title",
+            "older_reply",
+            "private_followup",
+            "RECENT_REPLY",
+            "KEPT_RENAME_DRAFT",
+            "REFINED_TITLE",
+        ] {
+            assert!(!body.contains(hidden), "{hidden}");
+        }
+        assert_eq!(
+            db.get_session(session).unwrap().unwrap().title,
+            "REFINED_TITLE"
+        );
+        assert_eq!(db.load_messages(session).unwrap(), saved);
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "greeting.txt was read",
+            "REFINED_TITLE",
+            "KEPT_RENAME_DRAFT",
+            "private_title",
+        ] {
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        provider.shutdown().await;
+    }
+}

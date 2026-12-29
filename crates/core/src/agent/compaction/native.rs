@@ -102,6 +102,8 @@ impl AgentRunner {
         projection: Option<&[Message]>,
         split: usize,
         compactor: &dyn NativeCompactor,
+        current: super::Current<'_>,
+        commit: Option<crate::agent::CompactionCommit<'_>>,
     ) -> CompactionAttempt {
         let config = self.config();
         if config.cancel.is_cancelled() {
@@ -164,6 +166,9 @@ impl AgentRunner {
                 reasoning_effort: None,
                 prompt_cache_breakpoints: Vec::new(),
             };
+            if !current() {
+                return CompactionAttempt::Failed(super::STALE_REVIEW.into());
+            }
             let mut meter = AuxiliaryMeter::new(
                 config.session_id,
                 AuxiliaryKind::Compaction,
@@ -203,7 +208,14 @@ impl AgentRunner {
         if config.cancel.is_cancelled() {
             return CompactionAttempt::Cancelled;
         }
-        if config.store.save_native_checkpoint(&checkpoint).is_err() {
+        if !current() {
+            return CompactionAttempt::Failed(super::STALE_REVIEW.into());
+        }
+        let saved = match commit {
+            Some(write) => write(crate::agent::CompactionWrite::Native(&checkpoint)),
+            None => config.store.save_native_checkpoint(&checkpoint),
+        };
+        if saved.is_err() {
             return CompactionAttempt::Failed(
                 "Could not save the private context window. The saved conversation is unchanged."
                     .into(),

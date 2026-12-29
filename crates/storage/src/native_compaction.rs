@@ -187,6 +187,104 @@ mod tests {
         (first, last, checkpoint)
     }
 
+    fn summary(first: &Message) -> Message {
+        Message::new(
+            first.session_id,
+            Role::User,
+            vec![opencode_core::MessagePart::compaction(
+                "Reviewed summary",
+                first.id,
+            )],
+            4,
+        )
+    }
+
+    #[test]
+    fn manual_compaction_commits_only_one_result_for_the_same_history_across_connections() {
+        use opencode_core::agent::CompactionWrite;
+        for native_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("concurrent.db");
+            let repo = SqliteRepository::open(&path).unwrap();
+            let peer = SqliteRepository::open(&path).unwrap();
+            let (first, _, checkpoint) = seed(&repo);
+            let row = repo.get_session(first.session_id).unwrap().unwrap();
+            let one = repo.runner_store(&row, "/project");
+            let two = peer.runner_store(&row, "/project");
+            let save_text = one.begin_compaction(row.id).unwrap().unwrap();
+            let save_native = two.begin_compaction(row.id).unwrap().unwrap();
+            // A manual title edit changes no provider-visible history.
+            peer.update_session_title(row.id, "Revised name").unwrap();
+            let text = summary(&first);
+            if native_first {
+                save_native(CompactionWrite::Native(&checkpoint)).unwrap();
+                assert!(save_text(CompactionWrite::Summary(&text)).is_err());
+                assert_eq!(one.load_messages(row.id).unwrap().len(), 2);
+                assert_eq!(one.native_checkpoint(row.id).unwrap(), Some(checkpoint));
+            } else {
+                save_text(CompactionWrite::Summary(&text)).unwrap();
+                assert!(save_native(CompactionWrite::Native(&checkpoint)).is_err());
+                assert_eq!(two.load_messages(row.id).unwrap().last(), Some(&text));
+                assert!(two.native_checkpoint(row.id).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn manual_compaction_refuses_rewritten_or_archived_history_even_if_identifiers_return() {
+        use opencode_core::agent::CompactionWrite;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let peer = SqliteRepository::open(&path).unwrap();
+        let (first, last, checkpoint) = seed(&repo);
+        let row = repo.get_session(first.session_id).unwrap().unwrap();
+        let store = repo.runner_store(&row, "/project");
+        for change in ["parts", "archive", "agent", "model"] {
+            let text = store.begin_compaction(row.id).unwrap().unwrap();
+            let native = store.begin_compaction(row.id).unwrap().unwrap();
+            match change {
+                "parts" => {
+                    let mut changed = last.clone();
+                    changed.parts =
+                        Message::text(row.id, Role::Assistant, "replacement", last.created_at)
+                            .parts;
+                    peer.save_message(&changed).unwrap();
+                    peer.save_message(&last).unwrap();
+                }
+                "archive" => {
+                    peer.set_session_archived(row.id, true).unwrap();
+                    assert!(store.begin_compaction(row.id).is_err());
+                    peer.set_session_archived(row.id, false).unwrap();
+                }
+                "agent" => {
+                    peer.set_session_agent(row.id, Some("other")).unwrap();
+                    peer.set_session_agent(row.id, None).unwrap();
+                }
+                _ => {
+                    peer.update_session_model(row.id, "other").unwrap();
+                    peer.update_session_model(row.id, &row.model_id).unwrap();
+                }
+            }
+            assert!(
+                text(CompactionWrite::Summary(&summary(&first))).is_err(),
+                "{change}"
+            );
+            assert!(
+                native(CompactionWrite::Native(&checkpoint)).is_err(),
+                "{change}"
+            );
+            assert_eq!(
+                store.load_messages(row.id).unwrap(),
+                [first.clone(), last.clone()]
+            );
+            assert!(store.native_checkpoint(row.id).unwrap().is_none());
+        }
+        let fresh = store.begin_compaction(row.id).unwrap().unwrap();
+        fresh(CompactionWrite::Summary(&summary(&first))).unwrap();
+        assert_eq!(store.load_messages(row.id).unwrap().len(), 3);
+    }
+
     #[test]
     fn private_window_survives_restart_but_is_never_forked_exported_or_logged() {
         let dir = tempfile::tempdir().unwrap();

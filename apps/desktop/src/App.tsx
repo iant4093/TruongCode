@@ -925,7 +925,7 @@ import {
   type QueuedPrompt,
 } from './lib/followups';
 import { acceptedDelivery, queueDelivery, writeSavedQueueChange } from './lib/queueDelivery';
-import { queueEditContent, QueueEdits, type QueueEdit } from './lib/queueEdits';
+import { queueEditContent, QueueEdits, reviewableEdit, type QueueEdit } from './lib/queueEdits';
 import { currentQueueChoice, firstQueueChoice, type QueueSource, type SelectQueued } from './lib/queueSearch';
 import { QUEUE_UNDO_MS, removeForUndo } from './lib/queueUndo';
 import { moveToDraft, ordinaryDraft } from './lib/queueDraft';
@@ -6026,10 +6026,13 @@ export function App() {
     syncWithdrawals();
   }
 
-  function queueSteerCurrent(entry: QueueSteer) {
+  type QueueReview = QueueSteer & { editedRevision?: number };
+
+  function queueSteerCurrent(entry: QueueReview) {
     const cur = ref.current;
     const { target, item, items } = entry;
     const id = target.turn.session_id;
+    if (entry.editedRevision !== undefined && entry.editedRevision !== queueClient.current.revision) return false;
     return agentAvailable(cur.board.agent, cur.board.agents) &&
       cur.composerOwner === entry.owner && cur.preferences.activeTabId === entry.tab &&
       !!cur.board.activeSession && sessionTitle(cur.board.activeSession) === entry.title &&
@@ -6041,7 +6044,7 @@ export function App() {
       canSteerQueued(item, target.turn);
   }
 
-  function reviewQueueSteer(entry: QueueSteer) {
+  function reviewQueueSteer(entry: QueueReview) {
     const id = entry.target.turn.session_id;
     if (!canSendWithAgent(ref.current)) return false;
     if (queueSteersRef.current.has(id) || !queueSteerCurrent(entry)) return false;
@@ -6139,7 +6142,7 @@ export function App() {
         observeQueueSteer(entry, entry.delivery.finished());
       }
     }
-  }, [state, queues, queueSteers, directSteers]);
+  }, [state, queues, queueSteers, directSteers, queueRevision]);
 
   /** "Send next" on the strip: resume a held queue (or retry a failed prompt). */
   function handleSendNext(reviewed?: QueuedPrompt) {
@@ -6311,8 +6314,9 @@ export function App() {
     commitQueues(moveQueuedPrompt(queuesRef.current, sessionId, id, direction));
   }
 
-  /** Inline edit save; returns a user-facing error or null on success. */
-  function handleEditQueued(edit: QueueEdit): string | null {
+  /** A review is a saved edit plus a pause. Delivery still requires the
+   * independent confirmation of the exact replacement shown in the preview. */
+  function handleEditQueued(edit: QueueEdit, review?: QueueReview): QueuedPrompt | string {
     const id = edit.item.id;
     const content = queueEditContent(edit);
     if (!content) return 'This queue changed. Review the prompt again.';
@@ -6327,10 +6331,24 @@ export function App() {
       if (result.reason === 'too-long') return 'Prompt is too long to queue.';
       return 'This prompt is no longer queued.';
     }
+    const items = allSessionPrompts(result.store, sessionId);
+    const item = items.find(row => row.id === id);
+    if (!item || (review && (items[review.items.indexOf(edit.item)] !== item ||
+        item.text !== edit.draft.text.trim() || !canSteerQueued(item, review.target.turn) ||
+        !queueSteerCurrent(review) || !matchesSavedQueues(withoutPending(queuesRef.current))))) {
+      return 'The queue or turn changed. Your edit is still here.';
+    }
     if (!commitQueues(result.store)) return 'Could not save the edited queue. Your changes are still here.';
-    queueEdits.finish(edit, allSessionPrompts(result.store, sessionId).find(item => item.id === id));
+    queueEdits.finish(edit, item);
     refreshQueueEdits(version => version + 1);
-    return null;
+    if (review && !reviewQueueSteer({ ...review, item, items })) {
+      // A storage change can land between the write and the review. Keep
+      // this draft and its selection attached to the replacement, paused.
+      queueEdits.pause(items);
+      queueEdits.start(item, edit.owner).draft = edit.draft;
+      return 'Edit saved. Could not verify the review. The queue is paused.';
+    }
+    return item;
   }
 
   // --- Composer menu (slash commands + @ workspace files) ------------------
@@ -23322,6 +23340,12 @@ export function App() {
     acceptsQueueDraft(state) && simpleDraft ? state.composerRevision : undefined;
   const queueEditOrigin = primaryAvailable && !state.draft && !queueLocked && !queueEntry &&
     draftRevision !== undefined ? ownsPrimaryPrompt : undefined;
+  // An edit can outlive a chat switch, reorder or the end of a turn.
+  // Only the original group may hand off to that turn's review.
+  const editReviewGroup = useMemo(() => queueTargetTurn && ({
+    target: queueTargetTurn, owner: queueOwner, tab: queueTab, title: queueTitle,
+    held: queueHeld, editedRevision: queueRevision,
+  }), [activeQueue, queueTargetTurn, queueOwner, queueTab, queueTitle, queueHeld, queueRevision]);
   const queueActions = useMemo(() => {
     if (!activeQueue.length) return null;
     // An item ID is only unique in its own immutable bucket. Check that
@@ -23400,7 +23424,11 @@ export function App() {
           for (const toast of ref.current.toasts) {
             if (toast.action?.queueUndo) dismissToast(toast.id);
           }
-          const edit = queueEdits.start(item, destination);
+          const group = editReviewGroup && canMove() && canSteerQueued(item, editReviewGroup.target.turn) &&
+            destination.kind === 'chat' && queueClient.current.revision === queueRevision &&
+            !activeQueue.some(row => row.sending || row.delivery || !sameQueueTarget(row.target, destination)) &&
+            new Set(activeQueue.map(row => row.id)).size === activeQueue.length ? editReviewGroup : undefined;
+          const edit = queueEdits.start(item, destination, group);
           const pending = pendingDrainRef.current;
           if (pending?.sessionId === queueSession) {
             queueEdits.defer(activeQueue);
@@ -23410,6 +23438,17 @@ export function App() {
           refreshQueueEdits(version => version + 1);
           return edit;
         },
+        review: editReviewGroup && queueEdit?.reviewGroup === editReviewGroup ?
+          (edit: QueueEdit, text: string) => {
+            const cur = ref.current;
+            if (edit !== queueEdit || edit.draft.text !== text || !reviewableEdit(edit, text) ||
+                !queueEdits.matches(edit, activeQueue, displayedQueueTarget(cur.board)) || !canMove() ||
+                !queueClient.current.mounted || !canUseWorkbenchOverlay() || streamDocumentHidden() ||
+                pendingStop.current || cur.queuedFiles || !document.hasFocus()) {
+              return 'The queue or turn changed. Your edit is still here.';
+            }
+            return handleEditQueued(edit, { ...editReviewGroup, item: edit.item, items: activeQueue });
+          } : undefined,
         remember(edit: QueueEdit, draft: QueueEdit['draft']) {
           const cur = ref.current;
           if (draft.full && !edit.draft.full && (!current(true) || getContextMenuRequest())) return false;
@@ -23455,9 +23494,12 @@ export function App() {
         if (canMove()) commitQueues(moveQueuedPromptTo(queuesRef.current, queueSession, item, position));
       },
       onEdit(id: string, text: string, edit?: QueueEdit) {
-        return edit && edit.item.id === id && edit.draft.text === text && current(true) &&
-          queueEdits.matches(edit, activeQueue, displayedQueueTarget(ref.current.board))
-          ? handleEditQueued(edit) : 'This queue changed. Review the prompt again.';
+        if (!edit || edit.item.id !== id || edit.draft.text !== text || !current(true) ||
+            !queueEdits.matches(edit, activeQueue, displayedQueueTarget(ref.current.board))) {
+          return 'This queue changed. Review the prompt again.';
+        }
+        const result = handleEditQueued(edit);
+        return typeof result === 'string' ? result : null;
       },
       onClear(keyboard?: boolean) { if (current()) handleRemoveQueued(undefined, keyboard); },
       onSendNext(reviewed?: QueuedPrompt) {
@@ -23468,7 +23510,7 @@ export function App() {
     };
   }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle,
     queueWithdrawal, withdrawalDisabled, queueHeld, queueBusy, queueTurn, queueEdits, queueEdit, queueDestination,
-    queueRevision, draftRevision, queueEditOrigin, state.preferences.keymapOverrides, composeInput.target]);
+    queueRevision, draftRevision, queueEditOrigin, editReviewGroup, state.preferences.keymapOverrides, composeInput.target]);
   const runningSessionIds = runningSessionIdsOf(board);
   const hasRunning = runningSessionIds.length > 0;
   // Index only the immutable local list. Running ownership and the mutable

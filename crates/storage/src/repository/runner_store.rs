@@ -7,7 +7,10 @@ use super::{
 };
 use crate::{auxiliary, native_compaction};
 use opencode_core::{
-    agent::{AgentError, AuxiliaryUsage, MessageStore, NativeCheckpoint, SessionInfo, SessionSpec},
+    agent::{
+        AgentError, AuxiliaryUsage, CompactionCommit, CompactionWrite, MessageStore,
+        NativeCheckpoint, SessionInfo, SessionSpec,
+    },
     AgentMode, Message,
 };
 use rusqlite::{Transaction, TransactionBehavior};
@@ -148,6 +151,22 @@ enum Access<'a> {
 }
 
 impl RunnerStore {
+    // The invalidation triggers run on every writer, including other
+    // processes. Check the revision and save in one immediate transaction.
+    fn commit_compaction(
+        &self,
+        id: Uuid,
+        revision: Uuid,
+        write: impl FnOnce(&Transaction<'_>) -> Result<(), AgentError>,
+    ) -> Result<(), AgentError> {
+        self.with_session(id, Access::Write, |tx, _| {
+            if super::current_revision(tx, id).map_err(storage)? != Some(revision) {
+                return Err(changed());
+            }
+            write(tx)
+        })
+    }
+
     fn with_session<T>(
         &self,
         id: Uuid,
@@ -230,6 +249,40 @@ impl MessageStore for RunnerStore {
         self.with_session(message.session_id, Access::Write, |tx, _| {
             save_message_on(tx, message).map(|_| ()).map_err(storage)
         })
+    }
+
+    fn begin_compaction(&self, id: Uuid) -> Result<Option<CompactionCommit<'_>>, AgentError> {
+        if id != self.anchor {
+            return Err(changed());
+        }
+        let created = self.with_session(id, Access::Read, |_, row| Ok(row.created_at))?;
+        let revision = self
+            .repository
+            .review_chat_revision(id, &self.workspace, created)
+            .map_err(storage)?
+            .ok_or_else(changed)?;
+
+        Ok(Some(Box::new(move |output| match output {
+            CompactionWrite::Native(checkpoint) if checkpoint.boundary.session_id == id => {
+                let bytes = native_compaction::encode(checkpoint)?;
+                self.commit_compaction(id, revision, |tx| {
+                    native_compaction::save_on(tx, checkpoint, &bytes)
+                })
+            }
+            CompactionWrite::Summary(message)
+                if message.session_id == id
+                    && message.role == opencode_core::Role::User
+                    && matches!(
+                        message.parts.as_slice(),
+                        [opencode_core::MessagePart::Compaction { .. }]
+                    ) =>
+            {
+                self.commit_compaction(id, revision, |tx| {
+                    save_message_on(tx, message).map(|_| ()).map_err(storage)
+                })
+            }
+            _ => Err(changed()),
+        })))
     }
 
     fn record_prompt_failure(

@@ -159,6 +159,52 @@ it('reports reply widths once per resize and keeps nested tables, selections and
   expect(read).toHaveBeenCalledTimes(2);
 });
 
+it('only remeasures changed tables when a header, frame or sibling resizes', () => {
+  host.className = 'workbench-shell';
+  const markup = '<table><thead><tr><th>Owner</th></tr></thead><tbody><tr><td>Me</td></tr></tbody></table>';
+  host.innerHTML = '<div class="turn-feed"><div class="md-body">' + markup +
+    '<div class="md-segment">' + markup + '</div><blockquote>' + markup + '</blockquote></div></div>';
+  const body = host.querySelector<HTMLElement>('.md-body')!;
+  const [first, second, nested] = body.querySelectorAll('table');
+  const a = dimensions(first, 600, 600);
+  const b = dimensions(second, 400, 500);
+  const c = dimensions(nested);
+  const calls = () => [a, b, c].map(cell => cell.read.mock.calls.length);
+  const entry = (target: Element, width = 671) => ({ target, contentRect: new DOMRect(0, 0, width, 800) });
+  const done = observeMarkdownTables(body)!;
+  try {
+    resize([entry(host)]);
+    expect(calls()).toEqual([1, 1, 1]);
+    const styles = vi.spyOn(first.style, 'setProperty');
+    b.size.content = 400;
+    resize([entry(second), entry(second.tHead!), entry(host)]);
+    expect(second.hasAttribute('tabindex')).toBe(false);
+    expect(styles).not.toHaveBeenCalled();
+    expect(calls()).toEqual([1, 2, 1]);
+    a.size.content = 902;
+    resize([entry(first.tHead!)]);
+    expect(first.tabIndex).toBe(0);
+    expect(calls()).toEqual([2, 2, 1]);
+    resize([entry(host, 760.25)]);
+    expect(second.style.getPropertyValue('--table-frame')).toBe('760.25px');
+    expect(nested.style.getPropertyValue('--table-frame')).toBe('');
+    expect(calls()).toEqual([2, 2, 1]);
+    // A wide reply picks up its actual width from the subsequent table
+    // observation after the browser applies the new frame constraint.
+    a.size.width = 690;
+    resize([entry(first)]);
+    expect(first.style.getPropertyValue('--table-width')).toBe('690px');
+    expect(calls()).toEqual([3, 2, 1]);
+    resize([entry(nested.tHead!)]);
+    expect(calls()).toEqual([3, 2, 2]);
+  } finally {
+    done();
+  }
+  resize([entry(first), entry(host)]);
+  expect(first.style.getPropertyValue('--table-frame')).toBe('');
+  expect(calls()).toEqual([3, 2, 2]);
+});
+
 it('pans RTL columns in visual order and leaves composition, link activation and app shortcuts alone', () => {
   const table = render();
   table.style.direction = 'rtl';

@@ -83,9 +83,9 @@ function formatTables(tables: HTMLTableElement[]) {
   };
 }
 
-function edges({ table, extent, rtl }: Scrollport) {
+function edges({ table, extent, rtl }: Scrollport, left = table.scrollLeft) {
   if (!extent) return;
-  const x = (rtl ? extent : 0) + table.scrollLeft;
+  const x = (rtl ? extent : 0) + left;
   const hint = x <= 1 ? 'right' : x >= extent - 1 ? 'left' : 'both';
   if (table.dataset.tableFade !== hint) table.dataset.tableFade = hint;
 }
@@ -98,7 +98,7 @@ function measure(table: HTMLTableElement): Scrollport {
   return { table, width, extent, rtl: !!extent && getComputedStyle(table).direction === 'rtl' };
 }
 
-function apply(port: Scrollport) {
+function apply(port: Scrollport, left: number) {
   const { table, extent } = port;
   if (extent) {
     if (table.tabIndex !== 0) {
@@ -106,7 +106,7 @@ function apply(port: Scrollport) {
       table.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End');
       table.setAttribute('aria-description', 'Scroll with Left and Right. Home and End jump to the first and last columns.');
     }
-    edges(port);
+    edges(port, left);
   } else if (table.hasAttribute('tabindex')) {
     // Removing focusability under a reader can drop focus back to the body.
     if (table === table.ownerDocument.activeElement) table.tabIndex = -1;
@@ -132,18 +132,40 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
   const ports = new Map<HTMLTableElement, Scrollport>();
   const controller = new AbortController();
   const { signal } = controller;
+  let lastFrame = 0;
+  function affected(entries: readonly ResizeObserverEntry[]) {
+    if (!ports.size || !entries.length) return tables;
+    // A shell resize may leave most tables at their intrinsic width. Wait
+    // for each changed box. A table and its header can arrive together.
+    const changed = new Set<HTMLTableElement>();
+    for (const { target } of entries) {
+      if (target === shell) continue;
+      const table = target instanceof HTMLTableElement ? target : target.parentElement;
+      if (table instanceof HTMLTableElement && ports.has(table)) changed.add(table);
+    }
+    return [...changed];
+  }
   function resize(entries: readonly ResizeObserverEntry[] = []) {
     if (signal.aborted) return;
     // Container units include app zoom in WebKit but not Chromium. The
     // observer reports the same logical width in both engines.
     const frame = shell && entries.find(entry => entry.target === shell)?.contentRect.width;
-    for (const port of tables.map(measure)) {
-      if (replies?.has(port.table)) {
-        if (frame) port.table.style.setProperty('--table-frame', frame + 'px');
-        if (ports.get(port.table)?.width !== port.width) port.table.style.setProperty('--table-width', port.width + 'px');
+    // Collect layout reads before changing a single width, fade or tab stop.
+    const measured = affected(entries).map(table => {
+      const port = measure(table);
+      return { port, left: port.extent ? table.scrollLeft : 0 };
+    });
+    if (frame && frame !== lastFrame) {
+      lastFrame = frame;
+      replies?.forEach(table => table.style.setProperty('--table-frame', frame + 'px'));
+    }
+    for (const { port, left } of measured) {
+      const { table, width } = port;
+      if (replies?.has(table) && ports.get(table)?.width !== width) {
+        table.style.setProperty('--table-width', width + 'px');
       }
-      ports.set(port.table, port);
-      apply(port);
+      ports.set(table, port);
+      apply(port, left);
     }
   }
   const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize);

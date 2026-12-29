@@ -495,6 +495,113 @@ fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
 }
 
 #[test]
+fn permission_fullscreen_profile_is_local_to_the_modal_and_round_trips_safely() {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers as Mods};
+    let ctrl_f = KeyEvent::new(KeyCode::Char('f'), Mods::CONTROL);
+    let f5 = KeyEvent::from(KeyCode::F(5));
+    let action = Action::PermissionFullscreen;
+    let ordinary = Keymap::default();
+    assert_eq!(ordinary.permission_hint().as_deref(), Some("Ctrl+F"));
+    assert!(ordinary.permission_shortcut(ctrl_f));
+    assert!(ordinary.default_find());
+    assert!(ordinary.retain_help("Ctrl+F in a permission prompt"));
+    let map: Keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "session.find":"ctrl+f",
+        "permission.prompt.fullscreen":[{"name":"f5"},"f10"],
+        "settings.open":"f5","session.find.next":"f5"
+    }}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        map.bound(Stroke::pressed(f5, false)),
+        Some(Action::Settings)
+    );
+    assert_eq!(
+        map.bound(Stroke::pressed(ctrl_f, false)),
+        Some(Action::Find)
+    );
+    assert_eq!(map.find_step(f5), Some(1));
+    assert_eq!(map.permission_hint().as_deref(), Some("F5"));
+    assert!(map.permission_shortcut(f5));
+    assert!(map.permission_shortcut(KeyEvent::from(KeyCode::F(10))));
+    assert!(!map.permission_shortcut(ctrl_f));
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        assert!(!map.permission_shortcut(KeyEvent::new_with_kind(KeyCode::F(5), Mods::NONE, kind,)));
+    }
+    assert_eq!(map.label_for(action, ""), "F5 / F10");
+    assert!(!map.retain_help("Ctrl+F in a permission prompt"));
+    let disabled = map.revised(action, Some(&[])).unwrap();
+    assert!(!disabled.permission_shortcut(ctrl_f) && !disabled.permission_shortcut(f5));
+    assert!(disabled.permission_hint().is_none());
+    assert_eq!(disabled.find_step(f5), Some(1));
+    let bytes = disabled.1.as_ref().unwrap().encoded(None).unwrap();
+    assert_eq!(serde_json::from_slice::<Keymap>(&bytes).unwrap(), disabled);
+    let reset = disabled.revised(action, None).unwrap();
+    assert!(reset.permission_shortcut(ctrl_f) && !reset.permission_shortcut(f5));
+    assert_eq!(reset.find_step(f5), Some(1));
+    assert!(reset.retain_help("Ctrl+F in a permission prompt"));
+    for shortcut in [
+        "none",
+        "ctrl+f",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f10",
+        "f2,ctrl+f",
+    ] {
+        let raw = format!(r#"{{"permission.prompt.fullscreen":"{shortcut}"}}"#);
+        let custom: Keymap = serde_json::from_str(&raw).unwrap();
+        assert!(custom.default_find(), "{shortcut}");
+        assert!(custom.retain_help("Ctrl+F / Super+F"), "{shortcut}");
+    }
+    for bad in [
+        "y",
+        "a",
+        "n",
+        "s",
+        "r",
+        "f",
+        "ctrl+r",
+        "ctrl+y",
+        "ctrl+c",
+        "ctrl+u",
+        "ctrl+alt+f",
+        "shift+f5",
+        "alt+f4",
+        "ctrl+f5",
+        "<leader>f",
+        "esc",
+        "enter",
+        "return",
+        "backspace",
+        "tab",
+        "home",
+        "down",
+        "pageup",
+        "f1",
+        "f8",
+        "f9",
+        "f11",
+        "f12",
+        "f4,f4",
+    ] {
+        let raw = format!(r#"{{"permission.prompt.fullscreen":"{bad}"}}"#);
+        assert!(serde_json::from_str::<Keymap>(&raw).is_err(), "{bad}");
+    }
+    for bad in [
+        r#"{"permission.prompt.fullscreen":"f5","permission.prompt.fullscreen":"f6"}"#,
+        r#"{"keybinds":{"permission.prompt.fullscreen":{"key":"f5","event":"release"}}}"#,
+        r#"{"permission_prompt_fullscreen":"f5"}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn find_match_keys_are_reserved_to_search_and_preserve_other_owners_and_profiles() {
     use crossterm::event::{KeyCode, KeyModifiers as Mods};
     let plain = KeyEvent::from(KeyCode::Enter);

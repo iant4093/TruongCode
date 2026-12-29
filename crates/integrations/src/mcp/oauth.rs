@@ -54,7 +54,6 @@
 //! rejected under the lease before storing or removing a sign-in.
 
 use std::collections::BTreeMap;
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
@@ -412,6 +411,7 @@ impl StoredServerAuth {
     }
 }
 
+mod browser;
 mod store;
 #[cfg(test)]
 mod store_tests;
@@ -2830,42 +2830,9 @@ impl HttpOAuth {
 /// aborts the sign-in cleanly.
 pub type OAuthBrowserOpener = Arc<dyn Fn(&str) -> Result<(), OAuthError> + Send + Sync>;
 
-/// Open a URL in the system browser: `open` on macOS, `xdg-open` on Linux,
-/// `cmd /C start "" <url>` on Windows. Only validated `http(s)` URLs are ever
-/// passed here; the child is reaped on a helper thread.
+/// Open a validated sign-in URL through the local operating system.
 pub fn system_browser_opener() -> OAuthBrowserOpener {
-    Arc::new(|url: &str| {
-        let validated = validate_browser_url(url)?;
-        let target = validated.as_str();
-        let mut command = if cfg!(target_os = "macos") {
-            let mut command = Command::new("open");
-            command.arg(target);
-            command
-        } else if cfg!(target_os = "windows") {
-            let mut command = Command::new("cmd");
-            command.args(["/C", "start", "", target]);
-            command
-        } else {
-            let mut command = Command::new("xdg-open");
-            command.arg(target);
-            command
-        };
-        crate::child_command::scrub_history_env(&mut command);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = command.spawn().map_err(|error| {
-            OAuthError::new(
-                OAuthErrorKind::Browser,
-                format!("Could not open the system browser for OAuth sign-in: {error}"),
-            )
-        })?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
-    })
+    Arc::new(browser::open)
 }
 
 /// One interactive OAuth sign-in for a remote MCP server.

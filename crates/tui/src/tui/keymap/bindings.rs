@@ -247,9 +247,27 @@ impl Stroke {
         self.token()
     }
 
+    // Approval, refusal, review navigation, help and text entry never
+    // become layout keys. The recorder displays this same allowlist.
+    pub(super) fn permission_keys() -> impl Iterator<Item = Self> {
+        let find = Self {
+            code: KeyCode::Char('f'),
+            mods: Mods::CONTROL,
+            leader: false,
+        };
+        std::iter::once(find).chain((2..=7).chain([10]).map(|n| Self {
+            code: KeyCode::F(n),
+            mods: Mods::NONE,
+            leader: false,
+        }))
+    }
+
     // Permit plain editing keys only within the editor. They must never
     // switch chats, move focus out of the prompt or become a prefix.
     pub(super) fn accepted_by(self, action: Action) -> bool {
+        if action == Action::PermissionFullscreen {
+            return Self::permission_keys().any(|key| key == self);
+        }
         if self.mods.contains(Mods::CONTROL | Mods::ALT) {
             return action.scope() == super::Scope::KeyBrowser
                 && !self.leader

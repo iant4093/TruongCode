@@ -44,7 +44,6 @@ pub use budget::CompactionBuffer;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::event::AgentEvent;
@@ -54,9 +53,14 @@ use crate::now_millis;
 use crate::provider::{CompletionRequest, Provider, ProviderError, StreamChunk};
 use crate::todo::TodoItem;
 
-use super::runner::AgentRunner;
+use super::runner::{AgentRunner, AgentRunnerConfig};
 use super::view::{has_uncompacted_messages, provider_visible_messages};
 use super::AgentError;
+
+// Explicit compaction may outlive the reviewed chat. Automatic runs are
+// already owned by the enclosing turn and do not consult a host callback.
+type Current<'a> = &'a (dyn Fn() -> bool + Sync);
+const STALE_REVIEW: &str = "The chat changed. Review it before compacting again.";
 
 /// Default automatic compaction threshold: 80% of the working window.
 pub const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.80;
@@ -434,14 +438,40 @@ impl AgentRunner {
     /// lock, so an explicit compaction can never interleave with a running
     /// turn's provider requests.
     pub async fn compact_now(&self) -> Result<Option<CompactionResult>, AgentError> {
+        self.compact_now_if_current(|| true).await
+    }
+
+    /// Like [`Self::compact_now`], with a host-owned check of the reviewed
+    /// chat, model route and history. The predicate runs after acquiring the
+    /// turn lock, after loading history, before every provider request and
+    /// again before saving. A false result stops this run with
+    /// [`AgentError::Compaction`]. A request already sent may still incur usage.
+    /// The predicate must not attempt to run another turn on this runner.
+    pub async fn compact_now_if_current(
+        &self,
+        current: impl Fn() -> bool + Send + Sync,
+    ) -> Result<Option<CompactionResult>, AgentError> {
         let _turn = self.turn_lock.lock().await;
+        if !current() {
+            return Err(AgentError::Compaction(STALE_REVIEW.into()));
+        }
         let session_id = self.config().session_id;
+        let commit = self.config().store.begin_compaction(session_id)?;
         let mut history = self.config().store.load_messages(session_id)?;
+        if !current() {
+            return Err(AgentError::Compaction(STALE_REVIEW.into()));
+        }
         super::tool_documents::strip_saved(&mut history);
         self.restore_tasks(&mut history);
         self.restore_native_context(&mut history);
         match self
-            .attempt_compaction(&mut history, CompactionTrigger::Explicit, None)
+            .attempt_reviewed_compaction(
+                &mut history,
+                CompactionTrigger::Explicit,
+                None,
+                &current,
+                commit,
+            )
             .await
         {
             CompactionAttempt::Compacted(result) => Ok(Some(result)),
@@ -484,6 +514,14 @@ impl AgentRunner {
     }
 
     async fn summarize_prefix(&self, prefix: &[Message]) -> SummarizerStop {
+        self.summarize_reviewed_prefix(prefix, &|| true).await
+    }
+
+    async fn summarize_reviewed_prefix(
+        &self,
+        prefix: &[Message],
+        current: Current<'_>,
+    ) -> SummarizerStop {
         let config = self.config();
         let (provider, model) = match &self.compaction.route {
             CompactionRoute::Custom { provider, model } => (provider, model.as_ref()),
@@ -493,16 +531,7 @@ impl AgentRunner {
                 None => (&config.provider, &config.model),
             },
         };
-        summarize(
-            provider,
-            model,
-            prefix,
-            config.session_id,
-            &config.cancel,
-            config.store.as_ref(),
-            &config.events,
-        )
-        .await
+        summarize(provider, model, prefix, config, current).await
     }
 
     /// Summarize and persist a compaction for `history`, appending the new
@@ -516,6 +545,18 @@ impl AgentRunner {
         history: &mut Vec<Message>,
         trigger: CompactionTrigger,
         prepared: Option<PreparedSummary>,
+    ) -> CompactionAttempt {
+        self.attempt_reviewed_compaction(history, trigger, prepared, &|| true, None)
+            .await
+    }
+
+    async fn attempt_reviewed_compaction(
+        &self,
+        history: &mut Vec<Message>,
+        trigger: CompactionTrigger,
+        prepared: Option<PreparedSummary>,
+        current: Current<'_>,
+        commit: Option<super::CompactionCommit<'_>>,
     ) -> CompactionAttempt {
         if !has_uncompacted_messages(history)
             || (trigger == CompactionTrigger::Explicit
@@ -547,7 +588,14 @@ impl AgentRunner {
         }
         if let Some(compactor) = self.native_compactor() {
             return self
-                .compact_natively(history, projection.as_deref(), prefix.len(), compactor)
+                .compact_natively(
+                    history,
+                    projection.as_deref(),
+                    prefix.len(),
+                    compactor,
+                    current,
+                    commit,
+                )
                 .await;
         }
         // Always prefer an intact exchange. A long task with no intervening
@@ -589,7 +637,10 @@ impl AgentRunner {
         let (cutoff, result) = match prepared {
             Some(result) => result,
             None if config.cancel.is_cancelled() => return CompactionAttempt::Cancelled,
-            None => (cutoff, self.summarize_prefix(prefix).await),
+            None => (
+                cutoff,
+                self.summarize_reviewed_prefix(prefix, current).await,
+            ),
         };
         if config.cancel.is_cancelled() {
             return CompactionAttempt::Cancelled;
@@ -610,11 +661,19 @@ impl AgentRunner {
             vec![MessagePart::compaction(summary.clone(), cutoff)],
             now_millis(),
         );
-        if let Err(error) = self.save_turn_message(&message) {
+        if !current() {
+            return CompactionAttempt::Failed(STALE_REVIEW.into());
+        }
+        let saved = match commit {
+            Some(write) => write(super::CompactionWrite::Summary(&message)),
+            None => config.store.save_message(&message),
+        };
+        if let Err(error) = saved {
             return CompactionAttempt::Failed(format!(
                 "failed to persist the compaction summary: {error}"
             ));
         }
+        self.observe_saved(&message);
         self.publish_compaction(history, message, summary, cutoff, todos)
     }
 
@@ -721,11 +780,11 @@ async fn summarize(
     provider: &Arc<dyn Provider>,
     model: &ModelSpec,
     view: &[Message],
-    session_id: Uuid,
-    cancel: &CancellationToken,
-    store: &dyn super::MessageStore,
-    events: &crate::EventBus,
+    config: &AgentRunnerConfig,
+    current: Current<'_>,
 ) -> SummarizerStop {
+    let session_id = config.session_id;
+    let cancel = &config.cancel;
     if let Some(message) = model.retirement_notice() {
         return SummarizerStop::Failed(message);
     }
@@ -763,6 +822,9 @@ async fn summarize(
             continue;
         }
 
+        if !current() {
+            return SummarizerStop::Failed(STALE_REVIEW.into());
+        }
         match tokio::select! {
             biased;
             _ = cancel.cancelled() => return SummarizerStop::Cancelled,
@@ -788,8 +850,8 @@ async fn summarize(
         super::AuxiliaryKind::Compaction,
         model,
         provider.as_ref(),
-        store,
-        events,
+        config.store.as_ref(),
+        &config.events,
     );
     let mut summary = String::new();
     loop {

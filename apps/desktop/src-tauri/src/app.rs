@@ -525,6 +525,37 @@ pub struct TitleTarget {
 }
 
 impl TitleTarget {
+    // Match the complete saved request, including its original part order.
+    // A user-channel report, mixed checkpoint or hidden tool response is
+    // never a title prompt, even when followed by a real question.
+    fn permits_source(&self, runtime: &Runtime, owner: &SessionRecord, source: &Message) -> bool {
+        if source.session_id != self.session_id || source.role != Role::User {
+            return false;
+        }
+        let safe = source.parts.iter().all(|part| match part {
+            MessagePart::Text { text } => {
+                !opencode_core::agent::starts_with_background_result(text)
+                    && runtime.can_forward_verbatim(text)
+            }
+            MessagePart::Image { name, .. }
+            | MessagePart::Document { name, .. }
+            | MessagePart::Recording { name, .. } => name
+                .as_deref()
+                .is_none_or(|name| runtime.can_forward_verbatim(name)),
+            _ => false,
+        });
+        safe && runtime
+            .repository
+            .read_user_request(
+                &self.workspace,
+                owner.id,
+                owner.created_at,
+                source.id,
+                source.created_at,
+            )
+            .is_ok_and(|request| request.is_some_and(|row| row.message() == source))
+    }
+
     fn check(&self, state: &Inner) -> Result<SessionRecord, String> {
         let changed = || "The chat changed. Request a new title suggestion.".to_owned();
         let runtime = state.runtime.as_ref().ok_or_else(changed)?;
@@ -1641,6 +1672,38 @@ fn apply_display(
         running_session_id: state.running_session_id,
         running_session_ids: state.running_session_ids(),
         foreground_shells: displayed_foreground_shells(state),
+    }
+}
+
+// A dropped IPC future must not strand the display behind a busy flag.
+// While this guard owns the transition, only shutdown can supersede it.
+struct CompactTransition<'a> {
+    inner: &'a Arc<Mutex<Inner>>,
+    active: bool,
+}
+
+impl CompactTransition<'_> {
+    async fn finish(mut self) {
+        let mut state = self.inner.lock().await;
+        state.transitioning = state.retired;
+        self.active = false;
+    }
+}
+
+impl Drop for CompactTransition<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut state) = self.inner.try_lock() {
+            state.transitioning = state.retired;
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let inner = Arc::clone(self.inner);
+            handle.spawn(async move {
+                let mut state = inner.lock().await;
+                state.transitioning = state.retired;
+            });
+        }
     }
 }
 
@@ -5695,27 +5758,47 @@ impl AppRuntime {
 
     /// Ask the existing title model for an editable suggestion, never a write.
     pub async fn generate_title(&self, target: TitleTarget) -> Result<String, String> {
-        let (runner, before) = {
+        let changed = || "The chat changed. Request a new title suggestion.".to_owned();
+        let window = self.review_window.load(Ordering::Acquire);
+        let (runner, runtime, before, revision) = {
             let state = self.inner.lock().await;
+            let runtime = state.runtime.clone().ok_or_else(changed)?;
+            let session = state.session.as_ref().ok_or_else(changed)?;
+            let revision = runtime
+                .repository
+                .review_chat_revision(session.id, &runtime.workspace_key, session.created_at)
+                .map_err(|_| changed())?
+                .ok_or_else(changed)?;
             let before = target.check(&state)?;
             let runner = state.runner.clone().ok_or("No active chat.")?;
-            (runner, before)
+            (runner, runtime, before, revision)
+        };
+        let current = || {
+            self.review_window.load(Ordering::Acquire) == window
+                && runtime
+                    .repository
+                    .chat_window_review_matches(before.id, revision)
+                    .unwrap_or(false)
         };
         let suggestion = runner
-            .suggest_title()
+            .suggest_title_if_current(|source| {
+                current() && target.permits_source(&runtime, &before, source) && current()
+            })
             .await
-            .map_err(|_| "Could not load the conversation.")?
-            .ok_or("Could not generate a title. Try again or enter a title manually.")?;
+            .map_err(|_| "Could not load the conversation.")?;
         let state = self.inner.lock().await;
         if target.check(&state)? != before
             || !state
                 .runner
                 .as_ref()
                 .is_some_and(|active| Arc::ptr_eq(active, &runner))
+            || !current()
         {
-            return Err("The chat changed. Request a new title suggestion.".to_owned());
+            return Err(changed());
         }
-        Ok(suggestion)
+        suggestion.ok_or_else(|| {
+            "Could not generate a title. Try again or enter a title manually.".to_owned()
+        })
     }
 
     /// Rename the active session.
@@ -9912,7 +9995,7 @@ impl AppRuntime {
         &self,
         target: Option<CompactTarget>,
     ) -> Result<bool, String> {
-        let runner = {
+        let (runner, runtime, id, revision) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -9937,13 +10020,21 @@ impl AppRuntime {
                 Some(session) => session,
                 None => return Err("Start a conversation before compacting.".to_owned()),
             };
-            if state.display_switching
-                || !target.is_some_and(|target| target.matches(&state, &runtime, &session))
-            {
-                return Err(
-                    "The chat changed. Check the active chat and model before compacting."
-                        .to_owned(),
-                );
+            let changed = || {
+                "The chat changed. Check the active chat and model before compacting.".to_owned()
+            };
+            let target = target
+                .filter(|_| !state.display_switching)
+                .ok_or_else(changed)?;
+            // Start the review before checking the saved route. A model
+            // change and restoration during a wait must still cancel it.
+            let revision = runtime
+                .repository
+                .review_chat_revision(session.id, &runtime.workspace_key, session.created_at)
+                .map_err(|_| changed())?
+                .ok_or_else(changed)?;
+            if !target.matches(&state, &runtime, &session) {
+                return Err(changed());
             }
             let runner = match state.runner.clone().filter(|runner| !runner.is_cancelled()) {
                 Some(runner) => runner,
@@ -9955,10 +10046,21 @@ impl AppRuntime {
                 }
             };
             state.transitioning = true;
-            runner
+            (runner, runtime, session.id, revision)
         };
-        let result = runner.compact_now().await;
-        self.inner.lock().await.transitioning = false;
+        let transition = CompactTransition {
+            inner: &self.inner,
+            active: true,
+        };
+        let result = runner
+            .compact_now_if_current(|| {
+                runtime
+                    .repository
+                    .chat_window_review_matches(id, revision)
+                    .unwrap_or(false)
+            })
+            .await;
+        transition.finish().await;
         match result {
             Ok(outcome) => Ok(outcome.is_some()),
             Err(error) => Err(format!("Could not compact the context: {error}")),
@@ -10192,7 +10294,11 @@ impl AppRuntime {
             state.forget_aside();
             state.goal_review = None;
             state.pending_import = None;
-            state.runner = None;
+            // A manual summary uses the displayed runner without entering
+            // the normal running-turn map. Cancel that request as well.
+            if let Some(runner) = state.runner.take() {
+                runner.cancel();
+            }
             state.busy = false;
             state.draft_effort = None;
             state.session = None;

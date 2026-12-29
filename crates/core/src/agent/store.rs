@@ -147,6 +147,20 @@ impl PromptFailure {
     }
 }
 
+/// One completed result of a manual review. Only one variant is persisted.
+pub enum CompactionWrite<'a> {
+    /// A visible summary message and its history cutoff.
+    Summary(&'a Message),
+    /// A private provider checkpoint, kept out of the visible transcript.
+    Native(&'a super::NativeCheckpoint),
+}
+
+/// A single-use commit for the exact history reviewed before summarizing.
+/// It must not retain a transaction, lock or other exclusive access while
+/// waiting for the provider.
+pub type CompactionCommit<'a> =
+    Box<dyn FnOnce(CompactionWrite<'_>) -> Result<(), AgentError> + Send + 'a>;
+
 /// Read/write access to a session's ordered conversation history.
 ///
 /// Both methods are synchronous to match the natural implementations: the
@@ -175,6 +189,16 @@ pub trait MessageStore: Send + Sync {
     ///
     /// Rewriting an existing message preserves its position in the history.
     fn save_message(&self, message: &Message) -> Result<(), AgentError>;
+
+    /// Capture a version before an explicit compaction loads its history.
+    /// A versioned store checks it atomically with the write. A refused
+    /// commit is final. Unversioned stores retain the ordinary save path.
+    fn begin_compaction(
+        &self,
+        _session_id: Uuid,
+    ) -> Result<Option<CompactionCommit<'_>>, AgentError> {
+        Ok(None)
+    }
 
     /// Optionally annotate an existing, still-current user message after a
     /// terminal provider error with no saved reply. Implementations must check

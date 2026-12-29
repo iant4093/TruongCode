@@ -150,6 +150,98 @@ it('rejects stale row and header presses even if an earlier item comes back unde
   expect(props.onRemove).toHaveBeenCalledExactlyOnceWith('first', false);
 });
 
+const previewLabel = (index = 0) => host.querySelectorAll<HTMLLabelElement>('[data-queue-text] > label')[index];
+function clickPreview(element: HTMLElement, detail = 1, modifiers: MouseEventInit = {}) {
+  const event = new MouseEvent('click', { detail, bubbles: true, cancelable: true, ...modifiers });
+  act(() => { element.dispatchEvent(event); });
+  expect(event.defaultPrevented).toBe(true);
+}
+
+it('uses the pencil as the single edit tab stop and only opens the chosen preview on a fresh press', () => {
+  render();
+  click('toggle');
+  const label = previewLabel(1);
+  const pencil = host.querySelector<HTMLButtonElement>('[data-queue-edit="second"]')!;
+  expect(label.control).toBe(pencil);
+  expect(label.tabIndex).toBe(-1);
+  expect(label.querySelector('button, [tabindex]')).toBeNull();
+  clickPreview(label, 0);
+  pointer(label, 'pointerdown', 22);
+  clickPreview(label);
+  expect(editor()).toBeNull();
+  pointer(label, 'pointerdown', 22);
+  pointer(label, 'pointerup', 22);
+  clickPreview(label);
+  expect(document.activeElement).toBe(editor());
+  expect(editor().value).toBe('Verify');
+  key('Escape');
+  expect(pencil.isConnected).toBe(false);
+  expect(document.activeElement).toBe(previewLabel(1).control);
+  expect(document.activeElement?.id).toBe(pencil.id);
+  expect(props.onEdit).not.toHaveBeenCalled();
+  expect(props.onSendNext).not.toHaveBeenCalled();
+});
+
+it.each(['switch', 'drag', 'cancel', 'modifier', 'release', 'repeated', 'scroll', 'blur', 'hide', 'resize',
+  'selection', 'pointer', 'other row', 'busy', 'owner', 'lift', 'keyboard'])(
+  'does not forward a queued preview click through a %s change', reason => {
+    short = false;
+    render();
+    const first = previewLabel();
+    pointer(first, 'pointerdown', 20);
+    if (reason === 'switch') render({ items: [{ ...props.items[0], text: 'Replacement' }, props.items[1]] });
+    if (reason === 'drag') pointer(first, 'pointermove', 36);
+    if (reason === 'cancel') pointer(first, 'pointercancel', 20);
+    if (reason === 'modifier') key('Alt', { altKey: true });
+    if (reason === 'scroll') act(() => { list().dispatchEvent(new Event('scroll')); });
+    if (reason === 'blur') act(() => { window.dispatchEvent(new Event('blur')); });
+    if (reason === 'hide') first.hidden = true;
+    if (reason === 'resize') {
+      resize(true);
+      expect(first.isConnected).toBe(false);
+      click('toggle');
+      expect(previewLabel()).not.toBe(first);
+    }
+    if (reason === 'keyboard') key('Escape');
+    if (reason === 'selection') window.getSelection()!.selectAllChildren(first);
+    if (reason === 'busy') render({ busy: false });
+    if (reason === 'owner') render({ onEdit: vi.fn(() => null) });
+    if (reason === 'lift') first.closest('li')!.dataset.queueLifted = '';
+    const next = previewLabel(reason === 'other row' ? 1 : 0);
+    pointer(next, 'pointerup', 20, reason === 'pointer' ? 5 : 4);
+    clickPreview(next, reason === 'repeated' ? 2 : 1, { altKey: reason === 'release' });
+    expect(editor()).toBeNull();
+    if (reason === 'selection') {
+      expect(window.getSelection()!.toString()).toBe('Review');
+      window.getSelection()!.removeAllRanges();
+    }
+    expect(props.onEdit).not.toHaveBeenCalled();
+    expect(props.onSendNext).not.toHaveBeenCalled();
+  },
+);
+
+it('requires a new gesture after disclosure, and leaves unconfirmed or clipped previews alone', () => {
+  render();
+  click('toggle');
+  clickPreview(previewLabel());
+  expect(editor()).toBeNull();
+  const label = previewLabel();
+  list().getBoundingClientRect = () => new DOMRect(0, 70, 200, 60);
+  button('edit').getBoundingClientRect = () => new DOMRect(20, 10, 30, 20);
+  pointer(label, 'pointerdown', 20);
+  pointer(label, 'pointerup', 20);
+  clickPreview(label);
+  expect(editor()).toBeNull();
+  button('edit').getBoundingClientRect = () => new DOMRect(20, 80, 30, 20);
+  const destination = { kind: 'chat' as const, sessionId: 'a', workspace: '/repo', createdAt: 1 };
+  render({ items: [{ ...props.items[0], delivery: { attempt: 'a'.repeat(32), destination } }] });
+  pointer(previewLabel(), 'pointerdown', 90);
+  pointer(previewLabel(), 'pointerup', 90);
+  clickPreview(previewLabel());
+  expect(editor()).toBeNull();
+  expect(props.onSendNext).not.toHaveBeenCalled();
+});
+
 it('blocks modified and repeated queue activations and a pointer cancelled or invalidated by scrolling', () => {
   short = false;
   render();
@@ -280,6 +372,30 @@ it('preserves the edited item and its selection across resize, then returns focu
   resize(false);
   expect(button('toggle')).toBeNull();
   expect(list().hidden).toBe(false);
+});
+
+it('keeps modified Enter in the editor without a live review and allows native Shift+Enter', () => {
+  render();
+  click('toggle');
+  click('edit');
+  const field = editor();
+  for (const init of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { altKey: true, ctrlKey: true }]) {
+    key('Enter', init);
+    expect(document.activeElement).toBe(field);
+  }
+  for (const init of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { repeat: true }]) {
+    key('Escape', init);
+    expect(document.activeElement).toBe(field);
+    button('edit-cancel').focus();
+    key('Escape', init);
+    expect(editor()).toBe(field);
+    field.focus();
+  }
+  const newline = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true });
+  act(() => { field.dispatchEvent(newline); });
+  expect(newline.defaultPrevented).toBe(false);
+  expect(props.onEdit).not.toHaveBeenCalled();
+  expect(props.onSendNext).not.toHaveBeenCalled();
 });
 
 it('keeps a rejected edit open, cancels from its buttons, and drops an auto-drained editor', () => {

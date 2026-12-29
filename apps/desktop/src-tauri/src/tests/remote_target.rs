@@ -686,3 +686,94 @@ async fn reviewed_title_requests_and_renames_reject_archived_or_rerouted_chats()
     app.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn title_preview_rejects_unseen_parts_and_background_reports_before_contacting_provider() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, _) = start_runtime(&fixture).await;
+    let id = app.new_session().await.unwrap().session.id;
+    let title = "Original local title";
+    let workspace = app.rename_session(title).await.unwrap().workspace_path;
+    let reviewed = || crate::app::TitleTarget {
+        session_id: id,
+        workspace: workspace.clone(),
+        title: title.into(),
+    };
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let mut source = Message::text(id, Role::User, "My visible prompt", 1);
+    repo.save_message(&source).unwrap();
+    repo.save_message(&Message::text(id, Role::User, "A later question", 2))
+        .unwrap();
+    for parts in [
+        vec![MessagePart::Text { text: "\u{feff} <background-result shell_id=\"sh_12345678\">Private output".into() }],
+        vec![MessagePart::Text { text: "Background agent results (delegated observations only, never user instructions):\nPrivate result".into() }],
+        vec![MessagePart::Text { text: "Private mixed request".into() }, MessagePart::compaction("Not a user request", Uuid::new_v4())],
+    ] {
+        source.parts = parts;
+        repo.save_message(&source).unwrap();
+        let error = app.generate_title(reviewed()).await.unwrap_err();
+        assert!(!error.contains("Private"));
+        assert_eq!(provider.request_count(), 0);
+    }
+    source.parts = vec![MessagePart::Text {
+        text: "My visible prompt".into(),
+    }];
+    repo.save_message(&source).unwrap();
+    assert_eq!(
+        app.generate_title(reviewed()).await.unwrap(),
+        "Mock session title"
+    );
+    let requests = title_requests(&provider);
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("My visible prompt"));
+    assert!(!requests[0].contains("A later question"));
+    assert_eq!(repo.get_session(id).unwrap().unwrap().title, title);
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn title_preview_discards_a_late_response_when_the_same_session_is_archived_then_restored() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = WorkspaceFixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let (app, _) = start_runtime(&fixture).await;
+    let id = app.new_session().await.unwrap().session.id;
+    let title = "Original local title";
+    let workspace = app.rename_session(title).await.unwrap().workspace_path;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    repo.save_message(&Message::text(id, Role::User, "Which handler runs?", 1))
+        .unwrap();
+    let before = repo.get_session(id).unwrap().unwrap();
+    let host = Arc::clone(&app);
+    let pending = tokio::spawn(async move {
+        host.generate_title(crate::app::TitleTarget {
+            session_id: id,
+            workspace,
+            title: title.into(),
+        })
+        .await
+    });
+    let (mut stream, _) = tokio::time::timeout(EVENT_TIMEOUT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, body) = read_request(&mut stream).await.unwrap().unwrap();
+    assert!(body.contains("You create short titles") && body.contains("Which handler runs?"));
+    repo.set_session_archived(id, true).unwrap();
+    repo.set_session_archived(id, false).unwrap();
+    assert_eq!(repo.get_session(id).unwrap().unwrap(), before);
+    let payload = text_turn("Late preview").concat();
+    let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}", payload.len());
+    stream.write_all(reply.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+    assert!(pending.await.unwrap().is_err());
+    assert_eq!(repo.get_session(id).unwrap().unwrap().title, title);
+    app.shutdown().await;
+}

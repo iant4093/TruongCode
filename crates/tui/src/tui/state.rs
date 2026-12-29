@@ -2702,6 +2702,20 @@ struct VariantRequest {
     command: Option<String>,
 }
 
+// The public effect has no arguments. Keep its exact source and draft
+// private until the host checks them, even if another modal intervenes.
+struct CompactionRequest {
+    owner: super::tabs::Row,
+    draft: stash::Stamp,
+    redo: Option<Uuid>,
+}
+
+impl std::fmt::Debug for CompactionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactionRequest").finish_non_exhaustive()
+    }
+}
+
 /// Identifies the destructive action shown to the input-owning terminal.
 /// Keep titles and stashed content out of the receipt and its diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2931,6 +2945,7 @@ pub struct AppState {
     pub(super) favorites: super::favorites::Favorites,
     pub(super) model_menu: super::models::ModelMenu,
     variant_request: Option<Box<VariantRequest>>,
+    compaction_request: Option<Box<CompactionRequest>>,
     pub(super) rename_request: Option<Box<super::navigation::RenameRequest>>,
     /// Display controls only, independent from model effort and tool execution.
     pub(super) view: super::display::TranscriptDisplay,
@@ -3322,6 +3337,7 @@ impl AppState {
             mini_turn: None,
             transcript_epoch: 0,
             variant_request: None,
+            compaction_request: None,
             rename_request: None,
             debug: Box::default(),
             workspace_root,
@@ -3548,6 +3564,7 @@ impl AppState {
     /// construction.
     pub fn set_active_agent(&mut self, agent: Option<String>) {
         self.variant_request = None;
+        self.compaction_request = None;
         self.rename_request = None;
         self.active_agent = agent;
     }
@@ -3795,6 +3812,7 @@ impl AppState {
         protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
     ) {
         self.variant_request = None;
+        self.compaction_request = None;
         self.rename_request = None;
         self.editor_context = None;
         self.debug.reset_session();
@@ -5245,6 +5263,19 @@ impl AppState {
                 }
             }
         }
+    }
+
+    pub(super) fn take_compaction_request(&mut self) -> bool {
+        self.compaction_request.take().is_some_and(|request| {
+            self.overlay.is_none()
+                && super::tabs::Row::active(self) == Some(request.owner)
+                && self.stash_stamp() == request.draft
+                && self.turn_redo == request.redo
+                && self
+                    .commands
+                    .iter()
+                    .any(|row| row.kind == SlashCommandKind::Builtin(BuiltinCommand::Compact))
+        })
     }
 
     /// Enter the busy state for an explicit `/compact` run.
@@ -6864,6 +6895,7 @@ impl AppState {
         self.goal_hint = None;
         self.selection.clear();
         self.variant_request = None;
+        self.compaction_request = None;
         self.rename_request = None;
         self.interrupt_queue();
         if matches!(&self.overlay, Overlay::Mcp(menu) if menu.status_only()) {
@@ -7751,6 +7783,7 @@ impl AppState {
 
     pub(super) fn clear_variant_request(&mut self) {
         self.variant_request = None;
+        self.compaction_request = None;
         self.rename_request = None;
     }
 
@@ -7837,6 +7870,7 @@ impl AppState {
                 if !matches!(
                     builtin,
                     BuiltinCommand::Fork
+                        | BuiltinCommand::Compact
                         | BuiltinCommand::Rename
                         | BuiltinCommand::Context
                         | BuiltinCommand::Init
@@ -8032,6 +8066,13 @@ impl AppState {
                             );
                             Vec::new()
                         } else {
+                            self.compaction_request = super::tabs::Row::active(self).map(|owner| {
+                                Box::new(CompactionRequest {
+                                    owner,
+                                    draft: self.stash_stamp(),
+                                    redo: self.turn_redo,
+                                })
+                            });
                             vec![Effect::Compact]
                         }
                     }

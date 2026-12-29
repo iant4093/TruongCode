@@ -5,13 +5,14 @@ use crate::tui::{
     lineage::{Picker, Row},
     navigation::RenameTarget,
     sessions::{validate_session_title, SessionTitleEditor},
-    state::TabAction,
+    state::{TabAction, TranscriptEntry},
     tabs::{
         persistence::{Entry, Store, LIMIT},
-        ActionFrame, Destination, Mention, Rename, Tab,
+        ActionFrame, Destination, Mention, Rename, Tab, TitleState, TitleSuggestion,
     },
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const STALE: &str = "That tab changed or left this workspace. Use /sessions to check saved chats.";
 
@@ -236,8 +237,11 @@ impl Host {
         let press = key.kind == KeyEventKind::Press;
         let copy =
             key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('y' | 'Y'));
+        let suggest = editing
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('g' | 'G'));
         if editing {
-            if key.code != KeyCode::Enter || !plain {
+            if !suggest && (key.code != KeyCode::Enter || !plain) {
                 self.state.edit_tab_name(key, windows);
                 return true;
             }
@@ -247,6 +251,24 @@ impl Host {
         let Some(frame) = frame.filter(|_| press) else {
             return true;
         };
+        let title = self
+            .state
+            .tabs
+            .rename
+            .as_ref()
+            .and_then(|edit| edit.suggestion.as_ref());
+        let width = usize::from(
+            Rename::modal_width(frame.screen.width, self.state.tabs.rename.as_deref())
+                .saturating_sub(2),
+        );
+        if title.is_some_and(TitleSuggestion::running)
+            || (suggest
+                && !title.is_some_and(|title| {
+                    matches!(title.state, TitleState::Ready) && title.line(width).is_some()
+                }))
+        {
+            return true;
+        }
         let Some((record, guard)) = self.checked_picker_row(&frame) else {
             self.end_picker_action(
                 NoticeKind::Warning,
@@ -254,7 +276,23 @@ impl Host {
             );
             return true;
         };
-        if editing {
+        if suggest {
+            if !self.start_title_suggestion(frame, record, guard) {
+                self.title_unavailable();
+            }
+        } else if editing {
+            if title.is_some_and(|title| matches!(title.state, TitleState::Review)) {
+                let Some(edit) = &self.state.tabs.rename else {
+                    return true;
+                };
+                if self.title_prompt(&record, &guard).is_none() {
+                    self.end_picker_action(NoticeKind::Warning, STALE);
+                    return true;
+                }
+                if edit.review_clipped(width) {
+                    return true;
+                }
+            }
             self.save_tab_name(record, &guard);
         } else if copy {
             let text = zeroize::Zeroizing::new(record.id.to_string());
@@ -273,6 +311,7 @@ impl Host {
                 editor: SessionTitleEditor::prefilled(&record.title),
                 original: record,
                 chat_draft: None,
+                suggestion: None,
                 guard,
                 error: None,
             }));
@@ -315,6 +354,7 @@ impl Host {
     ) -> Result<(), &'static str> {
         self.check_tab_origin(session)?;
         let (record, guard) = self.active_title_row(session).ok_or(STALE)?;
+        let prefilled = matches!(target, RenameTarget::Palette | RenameTarget::Editor);
         let (title, consume) = match target {
             RenameTarget::Palette => (record.title.as_str(), false),
             RenameTarget::Editor => (record.title.as_str(), true),
@@ -351,15 +391,240 @@ impl Host {
         if consume {
             self.state.composer.clear();
         }
+        let suggestion = if prefilled {
+            self.offer_title_suggestion(&record, &guard)
+        } else {
+            None
+        };
         self.state.tabs.rename = Some(Box::new(Rename {
             row,
             editor,
+            suggestion,
             original: record,
             chat_draft: Some(self.state.stash_stamp()),
             guard,
             error: None,
         }));
         Ok(())
+    }
+
+    fn title_model(&self) -> Option<&str> {
+        if !self.history_input_ready()
+            || !self.primary_route_current()
+            || self.state.directory_blurred
+        {
+            return None;
+        }
+        let config = self.runner.config();
+        let model = match (&config.title_model, &self.runtime.title_generation) {
+            (Some((provider, model)), Some((live, target)))
+                if Arc::ptr_eq(provider, live) && model == target =>
+            {
+                model
+            }
+            (None, None) if self.runtime.loaded.config.title_model.is_none() => {
+                let child = config.subagent.as_ref()?;
+                if !Arc::ptr_eq(&child.provider, &self.runtime.explore_provider)
+                    || child.model != self.runtime.explore_model
+                {
+                    return None;
+                }
+                &child.model
+            }
+            _ => return None,
+        };
+        (model.retired_replacement.is_none() && !model.id.chars().any(char::is_control))
+            .then_some(model.id.as_str())
+    }
+
+    // Only a complete visible first prompt is eligible. Do not skip a
+    // private or partial prompt to select a later one. The runner also
+    // compares this row against the first eligible row in saved history.
+    fn first_title_prompt(&self, guard: &super::Guard) -> Option<((Uuid, i64), &str)> {
+        let view = &self.state;
+        if view
+            .transcript
+            .iter()
+            .any(|row| matches!(row, TranscriptEntry::Compaction { .. }))
+        {
+            return None;
+        }
+        let (index, text) = view
+            .transcript
+            .iter()
+            .enumerate()
+            .find_map(|(index, row)| {
+                if let TranscriptEntry::User { text } = row {
+                    Some((index, text.as_str()))
+                } else {
+                    None
+                }
+            })?;
+        let id = *view.prompt_rows.get(&index)?;
+        let &(saved_index, created) = view.prompt_times.get(&id)?;
+        (saved_index == index
+            && !id.is_nil()
+            && !text.trim().is_empty()
+            && !opencode_core::agent::starts_with_background_result(text)
+            && guard.automatic(text)
+            && self.runtime.can_forward_verbatim(text))
+        .then_some(((id, created), text))
+    }
+
+    fn offer_title_suggestion(
+        &self,
+        record: &SessionRecord,
+        guard: &super::Guard,
+    ) -> Option<TitleSuggestion> {
+        let model = self.title_model().filter(|model| guard.automatic(model))?;
+        let (prompt, _) = self.first_title_prompt(guard)?;
+        let revision = self
+            .runtime
+            .repository
+            .review_chat_revision(record.id, &record.workspace_path, record.created_at)
+            .ok()??;
+        Some(TitleSuggestion {
+            revision,
+            prompt,
+            model: model.to_owned(),
+            state: TitleState::Ready,
+        })
+    }
+
+    fn title_prompt(&self, row: &SessionRecord, guard: &super::Guard) -> Option<&str> {
+        let edit = self.state.tabs.rename.as_ref()?;
+        let title = edit.suggestion.as_ref()?;
+        let (source, text) = self.first_title_prompt(guard)?;
+        (&edit.original == row
+            && &edit.guard == guard
+            && edit.chat_draft.is_some()
+            && edit.error.is_none()
+            && source == title.prompt
+            && self.title_model()? == title.model
+            && self
+                .runtime
+                .repository
+                .chat_window_review_matches(row.id, title.revision)
+                .ok()?)
+        .then_some(text)
+    }
+
+    fn start_title_suggestion(
+        &mut self,
+        frame: Box<ActionFrame>,
+        row: SessionRecord,
+        guard: super::Guard,
+    ) -> bool {
+        let Some(current) = self.reviewed_chat(row.clone()) else {
+            return false;
+        };
+        let Some(text) = self.title_prompt(&row, &guard) else {
+            return false;
+        };
+        let prompt = zeroize::Zeroizing::new(text.to_owned());
+        let Some(title) = self
+            .state
+            .tabs
+            .rename
+            .as_mut()
+            .and_then(|edit| edit.suggestion.as_mut())
+        else {
+            return false;
+        };
+        let source = title.prompt;
+        let ticket = Uuid::new_v4();
+        let (cancel, mut stop) = tokio::sync::watch::channel(());
+        title.state = TitleState::Running {
+            ticket,
+            _cancel: cancel,
+        };
+        let runner = self.runner.clone();
+        let store = self.secret_store.clone();
+        let repository = self.runtime.repository.clone();
+        let loaded = self.runtime.loaded.clone();
+        let workspace = self.runtime.workspace_root.clone();
+        let sender = self.bg_tx.clone();
+        tokio::spawn(async move {
+            use opencode_core::{MessagePart, Role};
+            let live = stop.clone();
+            let review = runner.suggest_title_if_current(|message| {
+                message.session_id == row.id && message.role == Role::User
+                    && (message.id, message.created_at) == source
+                    && matches!(message.parts.as_slice(), [MessagePart::Text { text }] if text == prompt.as_str())
+                    && !runner.is_cancelled() && current()
+                    && repository.read_user_request(&row.workspace_path, row.id, row.created_at, source.0, source.1)
+                        .is_ok_and(|saved| saved.is_some_and(|request| request.message() == message))
+                    && super::Guard::snapshot(&loaded, &workspace, &store).is_ok_and(|fresh| fresh == guard)
+                    && live.has_changed().is_ok()
+            });
+            let reply = tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                result = review => result.ok().flatten().map(zeroize::Zeroizing::new),
+            };
+            let _ = sender.send(super::Background::TitleSuggestion {
+                ticket,
+                frame,
+                reply,
+            });
+        });
+        true
+    }
+
+    fn title_unavailable(&mut self) {
+        if let Some(title) = self
+            .state
+            .tabs
+            .rename
+            .as_mut()
+            .and_then(|edit| edit.suggestion.as_mut())
+        {
+            title.state = TitleState::Unavailable;
+        }
+    }
+
+    pub(super) fn finish_title_suggestion(
+        &mut self,
+        ticket: Uuid,
+        frame: &ActionFrame,
+        reply: Option<&str>,
+    ) {
+        let Some(title) = self
+            .state
+            .tabs
+            .rename
+            .as_mut()
+            .and_then(|edit| edit.suggestion.as_mut())
+        else {
+            return;
+        };
+        if !matches!(title.state, TitleState::Running { ticket: active, .. } if active == ticket) {
+            return;
+        }
+        // Recheck the originally painted frame. Neither a pending frame
+        // nor the original Enter may save the newly generated text.
+        title.state = TitleState::Ready;
+        self.state.tabs.action_frame = None;
+        let preview = reply.and_then(|reply| {
+            let (row, guard) = self.checked_picker_row(frame)?;
+            let _review = self.reviewed_chat(row.clone())?;
+            self.title_prompt(&row, &guard)?;
+            let value = validate_session_title(reply).ok()?;
+            (guard.automatic(&value)
+                && self.runtime.can_forward_verbatim(&value)
+                && !value.chars().any(crate::tui::fork_picker::unsafe_character))
+            .then(|| SessionTitleEditor::prefilled(&value))
+        });
+        if let Some(editor) = preview {
+            if let Some(edit) = &mut self.state.tabs.rename {
+                edit.editor = editor;
+                if let Some(title) = &mut edit.suggestion {
+                    title.state = TitleState::Review;
+                }
+            }
+        } else {
+            self.title_unavailable();
+        }
     }
 
     fn end_picker_action(&mut self, kind: NoticeKind, message: &'static str) {

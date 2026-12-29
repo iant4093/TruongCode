@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use opencode_core::{
     agent::{
         AgentError, AgentRunner, AgentRunnerConfig, AuxiliaryKind, AuxiliaryMeter, AuxiliaryUsage,
-        CompactionOptions, InMemoryMessageStore, MessageStore, NativeBoundary, NativeCheckpoint,
-        NativeCompactor,
+        CompactionCommit, CompactionOptions, CompactionWrite, InMemoryMessageStore, MessageStore,
+        NativeBoundary, NativeCheckpoint, NativeCompactor,
     },
     AgentEvent, CompletionRequest, Message, MessagePart, ModelSpec, Provider, ProviderError,
     ProviderReplay, ProviderStream, Role, StreamChunk, TokenUsage,
@@ -26,8 +26,30 @@ struct Store {
     rows: InMemoryMessageStore,
     usage: Mutex<Vec<AuxiliaryUsage>>,
     reads: AtomicUsize,
+    reject_commit: AtomicBool,
+    rejected: Mutex<Vec<&'static str>>,
 }
 impl MessageStore for Store {
+    fn begin_compaction(&self, id: Uuid) -> Result<Option<CompactionCommit<'_>>, AgentError> {
+        if !self.reject_commit.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        assert_eq!(self.reads.load(Ordering::Relaxed), 0);
+        Ok(Some(Box::new(move |output| {
+            let kind = match output {
+                CompactionWrite::Summary(row) => {
+                    assert_eq!(row.session_id, id);
+                    "text"
+                }
+                CompactionWrite::Native(checkpoint) => {
+                    assert_eq!(checkpoint.boundary.session_id, id);
+                    "native"
+                }
+            };
+            self.rejected.lock().unwrap().push(kind);
+            Err(AgentError::Storage("competing edit".into()))
+        })))
+    }
     fn load_messages(&self, id: Uuid) -> Result<Vec<Message>, AgentError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.rows.load_messages(id)
@@ -197,6 +219,81 @@ fn seed(store: &Store, id: Uuid) -> Vec<Message> {
         store.save_message(row).unwrap()
     }
     rows
+}
+
+#[tokio::test]
+async fn manual_compaction_never_retries_an_atomic_rejection_as_an_unconditional_write() {
+    for kind in ["native", "text"] {
+        let id = Uuid::new_v4();
+        let provider = Arc::new(Adapter::default());
+        let store = Arc::new(Store::default());
+        let original = seed(&store, id);
+        store.reject_commit.store(true, Ordering::SeqCst);
+        let settings = config(id, &provider, &store);
+        let mut events = settings.events.subscribe();
+        let agent = if kind == "native" {
+            runner(settings, None)
+        } else {
+            AgentRunner::new(settings)
+        };
+        let result = agent.compact_now_if_current(|| true).await;
+        assert!(matches!(result, Err(AgentError::Compaction(_))), "{kind}");
+        assert_eq!(*store.rejected.lock().unwrap(), [kind]);
+        assert_eq!(
+            provider.main.lock().unwrap().len(),
+            usize::from(kind == "text")
+        );
+        assert_eq!(
+            provider.native.lock().unwrap().len(),
+            usize::from(kind == "native")
+        );
+        assert_eq!(store.load_messages(id).unwrap(), original);
+        assert!(store.native_checkpoint(id).unwrap().is_none());
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, AgentEvent::ContextCompacted { .. }));
+        }
+        store.reject_commit.store(false, Ordering::SeqCst);
+        assert!(agent.compact_now().await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn reviewed_compaction_checks_after_history_before_retries_and_before_checkpointing() {
+    for case in ["after load", "retry", "late"] {
+        let id = Uuid::new_v4();
+        let provider = Arc::new(Adapter::default());
+        let store = Arc::new(Store::default());
+        let original = if case == "retry" {
+            provider.requests_to_reject.lock().unwrap().push(oversize());
+            oversized_tool(&store, id)
+        } else {
+            seed(&store, id)
+        };
+        let settings = config(id, &provider, &store);
+        let mut events = settings.events.subscribe();
+        let agent = runner(settings, None);
+        let result = agent
+            .compact_now_if_current(|| {
+                if case == "after load" {
+                    store.reads.load(Ordering::Relaxed) == 0
+                } else {
+                    provider.native.lock().unwrap().is_empty()
+                }
+            })
+            .await;
+        assert!(matches!(result, Err(AgentError::Compaction(_))), "{case}");
+        assert_eq!(
+            provider.native.lock().unwrap().len(),
+            usize::from(case != "after load"),
+            "{case}"
+        );
+        assert!(provider.main.lock().unwrap().is_empty(), "{case}");
+        assert!(store.native_checkpoint(id).unwrap().is_none());
+        assert_eq!(store.load_messages(id).unwrap(), original);
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, AgentEvent::ContextCompacted { .. }));
+        }
+    }
 }
 
 #[tokio::test]

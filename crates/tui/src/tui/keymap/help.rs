@@ -19,6 +19,19 @@ impl Keymap {
         self.bound_in(Stroke::PLAIN_ENTER, super::Scope::Find) == Some(Action::FindNext)
     }
 
+    pub(in crate::tui) fn permission_shortcut(&self, key: crossterm::event::KeyEvent) -> bool {
+        key.kind == crossterm::event::KeyEventKind::Press
+            && self
+                .active(Action::PermissionFullscreen)
+                .contains(&Stroke::pressed(key, false))
+    }
+
+    pub(in crate::tui) fn permission_hint(&self) -> Option<String> {
+        self.active(Action::PermissionFullscreen)
+            .first()
+            .map(|key| key.label(""))
+    }
+
     pub(in crate::tui) fn find_shortcuts(&self) -> Option<(String, String)> {
         if self.get(Action::FindNext).is_none() && self.get(Action::FindPrevious).is_none() {
             return None;
@@ -197,6 +210,7 @@ impl Keymap {
             "Alt+PgUp / PgDn" => &[PreviousMessage, NextMessage],
             "Ctrl+Home / End" => &[First, Latest],
             "Ctrl+F / Super+F" => &[Find],
+            "Ctrl+F in a permission prompt" => &[PermissionFullscreen],
             "F2 / Shift+F2" => &[Recent, RecentReverse],
             // Single view overrides still use the compact group below.
             // A remapped restore removes the group's only fixed key.

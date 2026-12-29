@@ -63,6 +63,7 @@ pub(in crate::tui) enum Page<'a> {
         prefix: String,
         chord: bool,
         busy: bool,
+        permission_keys: Option<String>,
         find_hint: Option<&'static str>,
     },
     Review {
@@ -154,6 +155,12 @@ impl Editor {
                 operation: operation.title(),
                 chord: *chord,
                 busy: action.enter_steer(),
+                permission_keys: (action == Action::PermissionFullscreen).then(|| {
+                    Stroke::permission_keys()
+                        .map(|key| key.label(""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }),
                 find_hint: match action {
                     Action::FindNext => {
                         Some("Enter can cycle matches instead of jumping. Tab will jump.")
@@ -164,7 +171,7 @@ impl Editor {
                 prefix: if action == Action::Leader
                     || matches!(
                         action.scope(),
-                        super::Scope::Queue | super::Scope::Autocomplete
+                        super::Scope::Queue | super::Scope::Autocomplete | super::Scope::Permission
                     ) {
                     String::new()
                 } else {
@@ -209,6 +216,8 @@ impl Editor {
                     } else {
                         "With an empty draft, Enter pauses and reviews the queue."
                     }.to_owned());
+                } else if action == Action::PermissionFullscreen {
+                    lines.push("Only in permission prompts. Changing the view leaves the request unanswered.".to_owned());
                 } else if action.scope() == super::Scope::Pip {
                     lines.push("Only while a video is in picture-in-picture. The usual chat shortcut still works outside the player.".to_owned());
                 } else if action.scope() == super::Scope::Autocomplete {

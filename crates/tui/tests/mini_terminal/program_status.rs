@@ -181,6 +181,121 @@ async fn program_results_focus_tracks_both_screens_without_ringing_or_sending_te
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_fullscreen_profile_does_not_answer_a_note_or_a_confirmation() {
+    for mode in ["mini", "tui"] {
+        for enabled in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let cassette = dir.join("request.jsonl");
+            fs::write(
+                &cassette,
+                approval_cassette("read", serde_json::json!({"path":"greeting.txt"})),
+            )
+            .unwrap();
+            let server = MockCassetteServer::start(cassette).await;
+            let cmd =
+                Pty::fixture_command(dir, server.base_url(), &[mode], Some("1"), None, None, None);
+            let paths =
+                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+            let profile = if enabled {
+                r#"{"keybinds":{"permission.prompt.fullscreen":"f6","settings.open":"f6"}}"#
+            } else {
+                r#"{"keybinds":{"permission.prompt.fullscreen":false,"settings.open":"f6"}}"#
+            };
+            let keys = paths.data_dir.join("tui-keys.json");
+            fs::write(&keys, profile).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            term.send(b"Review the file\r");
+            let normal = if enabled {
+                "F6 Full screen"
+            } else {
+                "Esc Deny"
+            };
+            let expected = [
+                "permission required",
+                "greeting.txt",
+                "allow once",
+                "R Deny with note",
+                normal,
+            ];
+            let stale = [
+                "Ctrl+F Full screen",
+                "Ctrl+F Restore",
+                "F6 Restore",
+                "Transcript display",
+            ];
+            screen.check(&mut term, &expected, &stale);
+            term.send(b"\x06\x1b[17~");
+            if enabled {
+                screen.check(
+                    &mut term,
+                    &[
+                        "F6 Restore",
+                        "permission required",
+                        "allow once",
+                        "greeting.txt",
+                    ],
+                    &["Ctrl+F", "Transcript display", normal],
+                );
+                term.send(b"\x1b[17~");
+                screen.check(&mut term, &expected, &stale);
+            }
+            term.send(b"r");
+            screen.wait(&mut term, &["Deny with note", "Saved in chat"]);
+            term.send(b"\x1b[17~DISCARDED_NOTE");
+            screen.check(
+                &mut term,
+                &["DISCARDED_NOTE", "Esc Back"],
+                &["allow once", "Transcript display"],
+            );
+            term.send(b"\x1b");
+            screen.check(&mut term, &expected, &stale);
+            term.send(b"\x1b[C");
+            screen.wait(&mut term, &["> a  allow always", "Enter Choose"]);
+            term.send(b"\r");
+            screen.check(
+                &mut term,
+                &["Always allow this target here?", "S Save and run"],
+                &["allow once", "F6 Restore", "F6 Full screen"],
+            );
+            term.send(b"\x1b[17~\x1b");
+            screen.check(
+                &mut term,
+                &["> a  allow always", "Enter Choose"],
+                &["S Save and run", "Transcript display"],
+            );
+            term.send(b"\x1b[D");
+            screen.wait(&mut term, &["> y  allow once", "Enter Choose"]);
+            assert_eq!(server.request_count(), 1);
+            term.send(b"\r");
+            screen.check(&mut term, &["All done", "ready"], &["permission required"]);
+            term.send(b"\x1b[17~");
+            screen.wait(&mut term, &["Transcript display"]);
+            term.send(b"\x1b");
+            screen.check(&mut term, &["All done", "ready"], &["Transcript display"]);
+            term.shutdown();
+            let calls = server.recorded_requests();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].body.matches("private tool payload").count(), 1);
+            assert!(!calls[1].body.contains("DISCARDED_NOTE"));
+            assert_eq!(fs::read_to_string(&keys).unwrap(), profile);
+            let primary = Pty::primary(&term.bytes);
+            for private in [
+                "greeting.txt",
+                "private tool payload",
+                "DISCARDED_NOTE",
+                "S Save and run",
+            ] {
+                assert!(!primary.contains(private));
+            }
+            server.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_desktop_alerts_only_emit_generic_input_once_and_never_replay_on_focus() {
     for (mode, blurred) in [("mini", true), ("tui", true), ("tui", false)] {
         let root = tempfile::tempdir().unwrap();

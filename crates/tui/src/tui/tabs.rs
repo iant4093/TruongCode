@@ -524,9 +524,79 @@ pub(super) struct Rename {
     pub row: Row,
     pub original: SessionRecord,
     pub chat_draft: Option<super::state::stash::Stamp>,
+    pub suggestion: Option<TitleSuggestion>,
     pub editor: SessionTitleEditor,
     pub guard: super::app::Guard,
     pub error: Option<&'static str>,
+}
+
+// Present only in the active chat's local rename editor. Neither the
+// source prompt nor the generated text is copied into a paint receipt.
+pub(super) struct TitleSuggestion {
+    pub revision: Uuid,
+    pub prompt: (Uuid, i64),
+    pub model: String,
+    pub state: TitleState,
+}
+
+pub(super) enum TitleState {
+    Ready,
+    Running {
+        ticket: Uuid,
+        // Closing the editor drops the sender and the provider future.
+        _cancel: tokio::sync::watch::Sender<()>,
+    },
+    Review,
+    Unavailable,
+}
+
+impl TitleSuggestion {
+    pub(super) fn running(&self) -> bool {
+        matches!(self.state, TitleState::Running { .. })
+    }
+
+    pub(super) fn line(&self, width: usize) -> Option<String> {
+        let line = match self.state {
+            TitleState::Ready => format!(
+                "Ctrl+G Suggest title · sends first prompt to {}",
+                self.model
+            ),
+            TitleState::Running { .. } => "Suggesting a title… · Esc stops".to_owned(),
+            TitleState::Review => "Suggested title · review before saving".to_owned(),
+            TitleState::Unavailable => {
+                "No suggestion available · enter a title manually".to_owned()
+            }
+        };
+        (ratatui::text::Span::raw(&line).width() <= width).then_some(line)
+    }
+}
+
+impl Rename {
+    pub(super) fn modal_width(screen: u16, edit: Option<&Self>) -> u16 {
+        // Leave room for the full generated title, including wide glyphs.
+        let limit = if edit.is_some_and(|edit| edit.chat_draft.is_some()) {
+            172
+        } else {
+            92
+        };
+        screen.saturating_sub(2).min(limit)
+    }
+
+    pub(super) fn review_clipped(&self, width: usize) -> bool {
+        self.suggestion
+            .as_ref()
+            .is_some_and(|title| matches!(title.state, TitleState::Review))
+            && ratatui::text::Span::raw(self.editor.text()).width() + 10 > width
+    }
+
+    pub(super) fn stop_suggestion(&mut self) -> bool {
+        if let Some(title) = self.suggestion.as_mut().filter(|title| title.running()) {
+            title.state = TitleState::Ready;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Row {
@@ -621,6 +691,12 @@ impl ActionFrame {
             }
             let mut stamp = DefaultHasher::new();
             rename.chat_draft.is_some().hash(&mut stamp);
+            if let Some(title) = &rename.suggestion {
+                title.revision.hash(&mut stamp);
+                title.prompt.hash(&mut stamp);
+                title.model.hash(&mut stamp);
+                std::mem::discriminant(&title.state).hash(&mut stamp);
+            }
             rename.editor.chars().hash(&mut stamp);
             rename.editor.cursor().hash(&mut stamp);
             Some(stamp.finish())

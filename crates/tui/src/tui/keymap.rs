@@ -165,6 +165,7 @@ actions! {
     Find => ("session.find","Find messages","ctrl+f"),
     FindNext => ("session.find.next","Find · Next match","f3"),
     FindPrevious => ("session.find.previous","Find · Previous match","shift+f3"),
+    PermissionFullscreen => ("permission.prompt.fullscreen","Permission prompt · Toggle full screen","ctrl+f"),
     Diff => ("diff.open","Review session edits","none"),
     Aside => ("session.aside","Review a side question","none"),
     UndoTurn => ("session.undo","Review latest queued prompt or undo a turn","none"),
@@ -254,6 +255,7 @@ enum Scope {
     Busy,
     EmptyBusy,
     Find,
+    Permission,
     Autocomplete,
     KeyBrowser,
     Pip,
@@ -305,6 +307,7 @@ impl Action {
             Self::BusySteer => Scope::Busy,
             Self::QueuedSteer => Scope::EmptyBusy,
             Self::FindNext | Self::FindPrevious => Scope::Find,
+            Self::PermissionFullscreen => Scope::Permission,
             Self::AutocompletePrevious
             | Self::AutocompleteNext
             | Self::AutocompleteHide

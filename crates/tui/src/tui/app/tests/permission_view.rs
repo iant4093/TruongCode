@@ -236,6 +236,197 @@ async fn skill_host_validates_the_reviewed_request_before_delivering_one_explici
 }
 
 #[tokio::test]
+async fn permission_fullscreen_profile_never_grants_or_dispatches_a_chat_shortcut() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(30);
+        host.state.keymap = serde_json::from_str(
+            r#"{"keybinds":{
+            "permission.prompt.fullscreen":"f6", "session.thinking.toggle":"f6"
+        }}"#,
+        )
+        .unwrap();
+        let read = request(host.session_id);
+        let next = skill_request(host.session_id, "load");
+        host.state.composer.set_text("keep draft");
+        let view = host.state.view;
+        host.state.present_permission(read.clone());
+        host.state.present_permission(next.clone());
+        let first = draw(&mut host, 128, 36);
+        assert!(first.contains("F6 Full screen") && !first.contains("Ctrl+F Full screen"));
+        toggle(&mut host).await;
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::F(6),
+                KeyModifiers::NONE,
+                kind,
+            )))
+            .await;
+        }
+        host.handle_terminal_event(Event::Paste("F6 y".into()))
+            .await;
+        host_key(&mut host, KeyCode::F(6), KeyModifiers::SHIFT).await;
+        assert!(!host.state.permission_fullscreen());
+        assert_eq!(host.state.view, view);
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert!(host.state.permission_fullscreen() && host.state.permission_view.is_none());
+        assert!(answer(&mut host, 'y').is_empty() && answer(&mut host, 'a').is_empty());
+        let full = draw(&mut host, 128, 36);
+        assert!(full.contains("F6 Restore") && full.contains("private_permission.rs"));
+        assert!(!full.contains("Ctrl+F") && !full.contains("keep draft"));
+        assert_eq!(
+            answer(&mut host, 'y'),
+            vec![Effect::AnswerPermission {
+                request_id: read.id,
+                decision: PermissionDecision::Allow,
+            }]
+        );
+        host.state.apply_event(&AgentEvent::PermissionResolved {
+            request_id: read.id,
+            decision: PermissionDecision::Allow,
+        });
+        assert!(!host.state.permission_fullscreen());
+        let first = draw(&mut host, 46, 12);
+        assert!(first.contains("PgDn to review") && first.contains("F6"));
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert!(answer(&mut host, 'y').is_empty());
+        assert!(draw(&mut host, 46, 12).contains("PgDn to review"));
+        assert!(answer(&mut host, 'a').is_empty() && answer(&mut host, 'y').is_empty());
+        assert_eq!(
+            host.state
+                .handle_key(KeyEvent::from(KeyCode::Esc), Instant::now()),
+            vec![Effect::AnswerPermission {
+                request_id: next.id,
+                decision: PermissionDecision::Deny,
+            }]
+        );
+        assert_eq!(host.state.view, view);
+        assert_eq!(host.state.composer.text(), "keep draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn permission_fullscreen_profile_disable_keeps_review_navigation_deny_and_owner_checks() {
+    use crate::tui::theme::ColorMode;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(30);
+        host.state.colors.choice = Some(ColorMode::Never);
+        host.state.keymap =
+            serde_json::from_str(r#"{"permission.prompt.fullscreen":"none"}"#).unwrap();
+        host.state.composer.set_text("private draft");
+        let req = skill_request(host.session_id, "file");
+        host.state.present_permission(req.clone());
+        let narrow = draw(&mut host, 32, 9);
+        assert!(narrow.contains("PgUp/Dn") && narrow.contains("PgDn to review"));
+        assert!(!narrow.contains("Ctrl+F") && !narrow.contains("Unbound"));
+        toggle(&mut host).await;
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert!(!host.state.permission_fullscreen());
+        assert!(answer(&mut host, 'y').is_empty());
+        host_key_plain(&mut host, KeyCode::PageDown).await;
+        assert!(host.state.permission_view.unwrap().offset > 0);
+        host.state.keymap =
+            serde_json::from_str(r#"{"permission.prompt.fullscreen":"f7"}"#).unwrap();
+        let visible = draw(&mut host, 32, 9);
+        assert!(visible.contains("F7") && !visible.contains("Ctrl+F"));
+        host.state
+            .pending_permission
+            .as_mut()
+            .unwrap()
+            .request
+            .target = "changed".into();
+        host_key_plain(&mut host, KeyCode::F(7)).await;
+        assert!(!host.state.permission_fullscreen());
+        let stale = draw(&mut host, 100, 30);
+        assert!(!stale.contains("F7") && !stale.contains("private draft"));
+        assert!(answer(&mut host, 'a').is_empty());
+        assert_eq!(
+            answer(&mut host, 'n'),
+            vec![Effect::AnswerPermission {
+                request_id: req.id,
+                decision: PermissionDecision::Deny,
+            }]
+        );
+        assert_eq!(host.state.composer.text(), "private draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn permission_fullscreen_profile_keeps_compact_choices_and_job_resize_hints_current() {
+    use super::permission_feedback as feedback;
+    use crate::tui::theme::ColorMode;
+    for (profile, control) in [
+        (r#"{"permission.prompt.fullscreen":"f7"}"#, "F7"),
+        (r#"{"permission.prompt.fullscreen":"none"}"#, "Esc Deny"),
+    ] {
+        let (provider, fixture, mut host) = feedback::fixture().await;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        host.state.colors.choice = Some(ColorMode::Never);
+        let waiting = feedback::start(&mut host, true).await;
+        let controls = draw(&mut host, 50, 14);
+        assert!(
+            controls.contains(&format!("{control} | R Note | < > Select")),
+            "{controls}"
+        );
+        assert!(!controls.contains("Ctrl+F") && !waiting.is_finished());
+        feedback::key(&mut host, KeyCode::Esc).await;
+        assert_eq!(
+            feedback::finish(waiting).await,
+            (PermissionDecision::Deny, None)
+        );
+
+        // Exercise the shell review's unavailable geometry without
+        // dispatching the returned job request or running a process.
+        let mut host = test_host(&fixture).await;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        let mut review = request(host.session_id);
+        review.action = PermissionAction::Shell;
+        review.target = "bash_output list".into();
+        review.description = Some("A complete review requires every row\n".repeat(24));
+        assert!(!host.state.request_jobs(false).is_empty());
+        let Overlay::Jobs(menu) = &mut host.state.overlay else {
+            panic!()
+        };
+        menu.pending
+            .as_mut()
+            .unwrap()
+            .checks
+            .push((review.id, review.target.clone()));
+        host.state.present_permission(review.clone());
+        let narrow = draw(&mut host, 50, 12);
+        assert!(
+            narrow.contains("Enlarge to review shell permission") && narrow.contains("Esc denies"),
+            "{narrow}"
+        );
+        assert_eq!(narrow.contains("F7 Full screen"), control == "F7");
+        assert!(!narrow.contains("Ctrl+F") && !narrow.contains("allow once"));
+        assert!(answer(&mut host, 'y').is_empty());
+        host_key_plain(&mut host, KeyCode::F(7)).await;
+        assert_eq!(host.state.permission_fullscreen(), control == "F7");
+        assert!(!draw(&mut host, 50, 12).contains("F7 Full screen"));
+        assert!(answer(&mut host, 'y').is_empty());
+        assert_eq!(
+            answer(&mut host, 'n'),
+            vec![Effect::AnswerPermission {
+                request_id: review.id,
+                decision: PermissionDecision::Deny,
+            }]
+        );
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn expanded_permission_is_local_to_one_request_including_delegated_approvals() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

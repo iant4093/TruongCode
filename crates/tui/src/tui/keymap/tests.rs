@@ -1406,6 +1406,61 @@ fn live_attachment_hints_rank_the_current_session_draft_and_paste_shortcuts() {
 }
 
 #[test]
+fn permission_fullscreen_profile_shows_only_safe_modal_keys_in_the_recorder_and_help() {
+    use super::editor::{Decision, Editor, Page};
+    use KeyCode::*;
+    let mut s = state(r#"{"permission.prompt.fullscreen":"f5","session.thinking.toggle":"f5"}"#);
+    let view = s.view;
+    s.composer.set_text("never sent");
+    assert!(press(&mut s, F(5), NONE).is_empty());
+    assert_ne!(view, s.view);
+    assert_eq!(s.composer.text(), "never sent");
+    let rows = s.keymap.rows(s.view, false);
+    assert!(rows
+        .iter()
+        .any(|(key, action)| key == "F5" && *action == Action::PermissionFullscreen.label()));
+    assert!(s
+        .keymap
+        .rows(s.view, true)
+        .iter()
+        .all(|(_, action)| *action != Action::PermissionFullscreen.label()));
+    let mut editor = Editor::new(&s.keymap, s.view, s.session_id);
+    for ch in Action::PermissionFullscreen.id().chars() {
+        editor.input(KeyEvent::from(Char(ch)), true);
+    }
+    let enter = KeyEvent::from(Enter);
+    editor.input(enter, true);
+    let Page::Record {
+        permission_keys: Some(allowed),
+        prefix,
+        ..
+    } = editor.page()
+    else {
+        panic!("expected permission shortcut recorder")
+    };
+    assert!(prefix.is_empty());
+    assert_eq!(allowed, "Ctrl+F, F2, F3, F4, F5, F6, F7, F10");
+    editor.input(KeyEvent::from(Char('y')), true);
+    assert!(matches!(editor.page(), Page::Find { note: Some(_), .. }));
+    editor.input(enter, true);
+    editor.input(KeyEvent::from(F(6)), true);
+    let Page::Review {
+        lines,
+        opt_in: false,
+        ..
+    } = editor.page()
+    else {
+        panic!("expected permission shortcut review")
+    };
+    let review = lines.join(" ");
+    assert!(review.contains("Current · F5") && review.contains("New · F6"));
+    assert!(review.contains("leaves the request unanswered"));
+    assert!(!review.contains("Takes priority") && !review.contains("Toggle thinking"));
+    assert!(matches!(editor.input(enter, false), Decision::Stay));
+    assert!(matches!(editor.input(enter, true), Decision::Save));
+}
+
+#[test]
 fn editor_context_shortcuts_reflect_displaced_disabled_and_active_leaders() {
     use crate::tui::editor_context::Action as Context;
     let mut s = state(

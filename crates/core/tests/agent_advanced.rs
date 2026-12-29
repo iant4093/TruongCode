@@ -4452,6 +4452,61 @@ async fn compaction_updates_only_typed_checkpoints_after_a_restart_and_user_corr
 }
 
 #[tokio::test]
+async fn reviewed_compaction_admits_after_the_turn_lock_and_rechecks_before_delivery() {
+    let stalled = Arc::new(GatedStallProvider::new());
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("first answer"), done()])])
+            .with_subagent(SubagentConfig::new(stalled.clone(), cheap_model())),
+    );
+    h.run("first question").await.unwrap();
+    let original = h.messages(h.session_id);
+    let mut running = Box::pin(h.runner.compact_now());
+    assert!(futures::poll!(running.as_mut()).is_pending());
+    assert_eq!(stalled.requests().len(), 1);
+
+    let checks = AtomicUsize::new(0);
+    let mut waiting = Box::pin(h.runner.compact_now_if_current(|| {
+        checks.fetch_add(1, Ordering::SeqCst);
+        false
+    }));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    assert_eq!(checks.load(Ordering::SeqCst), 0);
+    drop(running);
+    assert!(matches!(waiting.await, Err(AgentError::Compaction(_))));
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    assert_eq!(stalled.requests().len(), 1);
+    assert_eq!(h.messages(h.session_id), original);
+}
+
+#[tokio::test]
+async fn reviewed_compaction_drops_a_late_summary_and_preserves_an_explicit_retry() {
+    let mut h = harness(Options::new(vec![
+        Script::ok(vec![text("first answer"), done()]),
+        Script::ok(vec![text("stale summary"), done()]),
+        Script::ok(vec![text("current summary"), done()]),
+    ]));
+    h.run("first question").await.unwrap();
+    let original = h.messages(h.session_id);
+    let result = h
+        .runner
+        .compact_now_if_current(|| h.provider.requests().len() == 1)
+        .await;
+    assert!(matches!(result, Err(AgentError::Compaction(_))));
+    h.drain_events();
+    assert_eq!(h.requests().len(), 2);
+    assert!(context_compacted(h.events()).is_empty());
+    assert_eq!(h.messages(h.session_id), original);
+    let result = h
+        .runner
+        .compact_now_if_current(|| true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.summary, "current summary");
+    assert_eq!(h.requests().len(), 3);
+}
+
+#[tokio::test]
 async fn explicit_compact_now_with_empty_history_returns_none() {
     let h = harness(Options::new(vec![]));
     let result = h
@@ -10504,6 +10559,71 @@ async fn reserved_final_step_uses_the_child_budget_independently_of_the_parent()
                 .output
                 .contains("reserved for the final response")
     );
+}
+
+#[tokio::test]
+async fn reviewed_title_binds_the_first_eligible_source_before_dispatch_and_after_reply() {
+    let id = Uuid::new_v4();
+    let store = Arc::new(TestStore::new());
+    store.seed_session(id, "Manual", AgentMode::Build);
+    let cheap = Arc::new(ScriptedProvider::new(vec![
+        Script::ok(vec![text("Late title"), done()]),
+        Script::ok(vec![text("Current title"), done()]),
+    ]));
+    let h = harness(
+        Options::new(vec![])
+            .with_store(store.clone())
+            .with_session_id(id)
+            .with_subagent(SubagentConfig::new(cheap.clone(), cheap_model())),
+    );
+    let first = Message::text(id, Role::User, "First visible prompt", 3);
+    let late = Message::text(id, Role::User, "Never use this instead", 4);
+    for row in [
+        Message::text(id, Role::Assistant, "An earlier answer", 1),
+        Message::text(id, Role::User, "  ", 2),
+        first.clone(),
+        late.clone(),
+    ] {
+        store.save_message(&row).unwrap();
+    }
+    let before = h.messages(id);
+    assert!(h
+        .runner
+        .suggest_title_if_current(|row| row == &late)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(cheap.requests().is_empty());
+    let calls = AtomicUsize::new(0);
+    assert!(h
+        .runner
+        .suggest_title_if_current(|row| {
+            assert_eq!(row, &first);
+            calls.fetch_add(1, Ordering::SeqCst) == 0
+        })
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(cheap.requests().len(), 1);
+    assert_eq!(
+        h.runner
+            .suggest_title_if_current(|row| row == &first)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Current title"),
+    );
+    assert_eq!(cheap.requests().len(), 2);
+    for request in cheap.requests() {
+        assert!(matches!(request.messages.as_slice(), [row] if matches!(
+            row.parts.as_slice(),
+            [MessagePart::Text { text }] if text == "First user message:\n\nFirst visible prompt"
+        )));
+        assert!(request.tools.is_empty());
+    }
+    assert_eq!(h.messages(id), before);
+    assert_eq!(store.title(id).as_deref(), Some("Manual"));
 }
 
 #[tokio::test]

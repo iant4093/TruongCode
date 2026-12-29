@@ -31,7 +31,10 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use super::terminal::input::Input;
@@ -243,6 +246,11 @@ enum Background {
     ProjectWorktrees(Box<workspace_host::ProjectReply>),
     OlderChats(Box<workspace_host::OlderReply>),
     Aside(aside_host::Reply),
+    TitleSuggestion {
+        ticket: Uuid,
+        frame: Box<super::tabs::ActionFrame>,
+        reply: Option<zeroize::Zeroizing<String>>,
+    },
     McpPrompt {
         ticket: Uuid,
         reply: Option<zeroize::Zeroizing<String>>,
@@ -702,6 +710,14 @@ impl ResumeHint {
     }
 }
 
+// A late refusal must not consume a reviewed undo. Keep its private
+// receipt inaccessible to all other actions while the runner is busy.
+struct CompactionRedo {
+    id: Uuid,
+    receipt: rewind_host::turns::Receipt,
+    stale: Arc<AtomicBool>,
+}
+
 /// Event-loop host owning the runtime, the current runner/session and state.
 pub(crate) struct Host {
     runtime: Runtime,
@@ -751,6 +767,7 @@ pub(crate) struct Host {
     steer_restart: Option<steer_restart::Intent>,
     // Native-only, bounded and destroyed on the next send or scope change.
     turn_redo: Option<rewind_host::turns::Receipt>,
+    compaction_redo: Option<Box<CompactionRedo>>,
     lagged_turn: Option<(Uuid, u64, u64)>,
     active_job: Option<u64>,
     shell_access: Option<Arc<crate::runtime::user_shell::ShellAccess>>,
@@ -1137,6 +1154,7 @@ impl Host {
             interrupted_prompt: None,
             steer_restart: None,
             turn_redo: None,
+            compaction_redo: None,
             lagged_turn: None,
             active_job: None,
             shell_access: None,
@@ -3300,6 +3318,9 @@ impl Host {
         ) {
             self.state.tab_mention = None;
             self.state.tabs.action_frame = None;
+            if let Some(edit) = &mut self.state.tabs.rename {
+                edit.stop_suggestion();
+            }
             if let Overlay::Debug(view) = &mut self.state.overlay {
                 view.disarm();
             }
@@ -4530,6 +4551,7 @@ impl Host {
     async fn execute_effect(&mut self, effect: Effect) {
         // Consume one-use selections even if a later host guard vetoes
         // them. A rejected intent must not revive after a modal closes.
+        let compact = matches!(effect, Effect::Compact) && self.state.take_compaction_request();
         let rename = if let Effect::Tab {
             action: super::state::TabAction::RenameActive(ticket),
             ..
@@ -4852,8 +4874,7 @@ impl Host {
         }
         if matches!(
             effect,
-            Effect::Compact
-                | Effect::RunShell { .. }
+            Effect::RunShell { .. }
                 | Effect::SetMode(_)
                 | Effect::SetAgent(_)
                 | Effect::ChangeDirectory { .. }
@@ -5275,7 +5296,14 @@ impl Host {
             Effect::RefreshSessions => self.refresh_sessions(),
             Effect::Undo => self.undo().await,
             Effect::Redo => self.redo().await,
-            Effect::Compact => self.start_compaction(),
+            Effect::Compact => {
+                if !compact || !self.start_compaction() {
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Chat or model changed. Review the active chat before compacting.",
+                    );
+                }
+            }
             Effect::ApplyModelEffort(_) => {
                 if let Some(pick) = model_effort {
                     Box::pin(self.apply_model_effort(&pick)).await;
@@ -6217,14 +6245,105 @@ impl Host {
         });
     }
 
-    fn start_compaction(&mut self) {
-        if !self.state.begin_compaction() {
-            return;
+    // Recheck the same project, profile, history (including hidden
+    // messages), role and model settings at the point of provider use.
+    fn reviewed_chat(
+        &self,
+        row: SessionRecord,
+    ) -> Option<impl Fn() -> bool + Send + Sync + 'static> {
+        let repo = self.runtime.repository.clone();
+        let snapshots = self.runtime.snapshot_manager.clone();
+        let root = crate::worktrees::WorkspaceDirectory::open(&self.runtime.workspace_root).ok()?;
+        let loaded = &self.runtime.loaded;
+        let paths = loaded.paths.clone();
+        if crate::runtime::strip_verbatim_prefix(crate::runtime::database_path(&paths))
+            != snapshots.db_path()
+        {
+            return None;
         }
-        self.turn_children.clear();
+        let config = loaded.config.clone();
+        let catalog = loaded.catalog.clone();
+        let agent = self.active_agent.clone();
+        let definition = agent
+            .as_ref()
+            .and_then(|name| loaded.custom_agents.get(name))
+            .cloned();
+        let revision = repo
+            .review_chat_revision(row.id, &row.workspace_path, row.created_at)
+            .ok()??;
+        let current = move || {
+            root.is_current()
+                && snapshots.history_matches(&repo)
+                && opencode_integrations::config::load_config(&paths)
+                    .is_ok_and(|live| live == config)
+                && crate::runtime::offline_catalog(&paths).as_ref() == Some(&catalog)
+                && agent.as_ref().is_none_or(|name| {
+                    definition.is_some()
+                        && opencode_integrations::config::load_custom_agents(&paths)
+                            .is_ok_and(|live| live.agents.get(name) == definition.as_ref())
+                })
+                && repo
+                    .try_primary_chat_pair(row.id, agent.as_deref(), row.id)
+                    .is_ok_and(|pair| pair.is_some_and(|(live, _)| live == row))
+                && repo
+                    .chat_window_review_matches(row.id, revision)
+                    .unwrap_or(false)
+        };
+        current().then_some(current)
+    }
+
+    // Build from the reviewed source only. An ordinary rebuild could
+    // accidentally write our mode into a replacement session.
+    fn refresh_reviewed_runner(&mut self, row: &SessionRecord) {
+        let generation = self.runtime.mcp.tool_generation();
+        self.runner = self
+            .runtime
+            .runner_for_agent(row, self.active_agent.as_deref());
+        self.runner_mcp_generation = generation;
+    }
+
+    fn start_compaction(&mut self) -> bool {
+        if self.check_tab_origin(self.session_id).is_err()
+            || !self.directory_owner()
+            || !self.history_input_ready()
+            || !self.live_tabs.is_empty()
+            || self.state.composer.has_recall_draft()
+        {
+            return false;
+        }
+        let Some(row) = self.prompt_owner(self.session_id).filter(|row| {
+            row.title == self.state.session_title
+                && self
+                    .state
+                    .tabs
+                    .find(row.id)
+                    .is_some_and(|tab| tab.current_mention(row))
+        }) else {
+            return false;
+        };
+        let Some(current) = self.reviewed_chat(row.clone()) else {
+            return false;
+        };
         if self.runner.is_cancelled() || self.mcp_runner_stale() {
-            self.rebuild_runner();
+            self.refresh_reviewed_runner(&row);
         }
+        if !self.primary_route_current() || !self.state.begin_compaction() {
+            return false;
+        }
+        self.state.composer.clear();
+        self.turn_children.clear();
+        let stale = Arc::new(AtomicBool::new(false));
+        self.compaction_redo =
+            self.turn_redo
+                .take()
+                .zip(self.state.turn_redo.take())
+                .map(|(receipt, id)| {
+                    Box::new(CompactionRedo {
+                        id,
+                        receipt,
+                        stale: stale.clone(),
+                    })
+                });
         self.job_seq = self.job_seq.wrapping_add(1);
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
@@ -6233,9 +6352,22 @@ impl Host {
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
         tokio::spawn(async move {
-            let result = runner.compact_now().await;
+            let result = runner
+                .compact_now_if_current(|| {
+                    let accepted = current();
+                    if !accepted {
+                        stale.store(true, Ordering::Release);
+                    }
+                    accepted
+                })
+                .await;
+            // Loading or persisting can also fail between two checks.
+            if result.is_err() && !current() {
+                stale.store(true, Ordering::Release);
+            }
             let _ = sender.send(Background::Compact { job_id, result });
         });
+        true
     }
 
     /// T90: start a normal turn that delivers pending background-shell
@@ -7111,6 +7243,7 @@ impl Host {
     }
 
     fn cancel_active_work(&mut self) {
+        self.compaction_redo = None;
         self.steer_restart = None;
         self.interrupted_prompt = None;
         self.checkout_owner = Arc::new(());
@@ -8055,6 +8188,11 @@ impl Host {
     async fn handle_background(&mut self, message: Background) {
         match message {
             Background::Clipboard { id, content } => self.finish_clipboard(id, content),
+            Background::TitleSuggestion {
+                ticket,
+                frame,
+                reply,
+            } => self.finish_title_suggestion(ticket, &frame, reply.as_deref().map(String::as_str)),
             Background::McpPrompt { ticket, reply } => self.finish_mcp_prompt(ticket, reply),
             Background::Mcp { ticket, outcome } => self.finish_mcp(ticket, *outcome),
             Background::SavedSearch(reply) => self.finish_saved(*reply),
@@ -8397,6 +8535,16 @@ impl Host {
                 self.state.busy = false;
                 self.state.cancelling = false;
                 let cancelled = self.runner.is_cancelled();
+                if let Some(reserved) = self.compaction_redo.take() {
+                    if reserved.stale.load(Ordering::Acquire)
+                        && self.turn_redo.is_none()
+                        && self.state.turn_redo.is_none()
+                    {
+                        self.turn_redo = Some(reserved.receipt);
+                        self.state.turn_redo = Some(reserved.id);
+                        self.expire_turn_redo();
+                    }
+                }
                 match result {
                     Ok(Some(summary)) => {
                         // The durable result can arrive even if the event
@@ -8420,8 +8568,10 @@ impl Host {
                         }
                     }
                 }
-                if cancelled {
-                    self.rebuild_runner();
+                if cancelled && self.directory_owner() {
+                    if let Some(row) = self.prompt_owner(self.session_id) {
+                        self.refresh_reviewed_runner(&row);
+                    }
                 }
             }
             Background::Subtask(outcome) => {
@@ -8527,6 +8677,7 @@ pub(in crate::tui) fn load_replay(
 mod tests {
     use futures::StreamExt;
 
+    mod active_compaction;
     mod active_rename;
     mod agent_picker;
     mod altgr;
@@ -8729,6 +8880,17 @@ mod tests {
                 tokio::sync::oneshot::Receiver<()>,
             )>,
         ) -> Self {
+            Self::scripted_mock(responses, gate, false).await
+        }
+
+        async fn scripted_mock(
+            responses: Vec<String>,
+            gate: Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+            script_titles: bool,
+        ) -> Self {
             let gate = Arc::new(Mutex::new(gate));
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -8793,8 +8955,11 @@ mod tests {
                         if let Ok(mut guard) = recorded.lock() {
                             guard.push(body.clone());
                         }
-                        let payload = if body.contains("You create short titles") {
+                        let is_title = body.contains("You create short titles");
+                        let payload = if is_title && !script_titles {
                             text_sse("Mock TUI title")
+                        } else if script_titles && !is_title {
+                            text_sse("TUI auto response")
                         } else {
                             let hold = gate.lock().unwrap().take();
                             let response = scripted
@@ -10958,6 +11123,7 @@ mod tests {
             }
             Background::Excerpt { .. } => panic!("expected a turn result, got file lines"),
             Background::Jobs { .. } => panic!("expected a turn result, got job review"),
+            Background::TitleSuggestion { .. } => panic!("unexpected title suggestion"),
             Background::McpPrompt { .. } | Background::Mcp { .. } => {
                 panic!("expected a turn result, got MCP")
             }
@@ -10999,6 +11165,7 @@ mod tests {
             }
             Background::Excerpt { .. } => panic!("expected a subtask result, got file lines"),
             Background::Jobs { .. } => panic!("expected a subtask result, got job review"),
+            Background::TitleSuggestion { .. } => panic!("unexpected title suggestion"),
             Background::McpPrompt { .. } | Background::Mcp { .. } => {
                 panic!("expected a subtask result, got MCP")
             }

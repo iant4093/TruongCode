@@ -725,3 +725,130 @@ async fn compact_now_ipc_requires_the_same_visible_chat_and_route_before_sending
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_now_rechecks_a_reverted_edit_while_awaiting_a_summary_and_keeps_title_changes() {
+    let (first, release) = ScriptedTurn::gated(text_turn("A stale summary."));
+    let (retry, finish) = ScriptedTurn::gated(text_turn("Reviewed summary."));
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("A private reply.")),
+        first,
+        retry,
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let id = runtime
+        .send_prompt("Summarize my change")
+        .await
+        .unwrap()
+        .session_id;
+    wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await;
+    let row = wait_until_idle(&runtime, EVENT_TIMEOUT)
+        .await
+        .session
+        .unwrap();
+    let db = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let before = db.load_messages(id).unwrap();
+    let begin = || {
+        let display = Arc::clone(&runtime);
+        tokio::spawn(async move { display.compact_now().await })
+    };
+    let pending = begin();
+    wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+    assert!(runtime
+        .compact_now()
+        .await
+        .unwrap_err()
+        .contains("in progress"));
+    db.update_session_model(id, "other").unwrap();
+    db.update_session_model(id, &row.model_id).unwrap();
+    release.send(()).unwrap();
+    let error = pending.await.unwrap().unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    assert_eq!(db.load_messages(id).unwrap(), before);
+    let pending = begin();
+    wait_for_turn_requests(&provider, 3, EVENT_TIMEOUT).await;
+    db.update_session_title(id, "A better title").unwrap();
+    finish.send(()).unwrap();
+    assert!(pending.await.unwrap().unwrap());
+    let saved = db.load_messages(id).unwrap();
+    assert_eq!(saved.len(), before.len() + 1);
+    assert_eq!(&saved[..before.len()], before);
+    assert!(
+        matches!(saved.last().unwrap().parts.as_slice(), [MessagePart::Compaction{summary, ..}] if summary == "Reviewed summary.")
+    );
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_now_dropping_inflight_request_releases_transition_and_keeps_chat_usable() {
+    let (pending, release) = ScriptedTurn::gated(text_turn("Cancelled summary."));
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("A reply.")),
+        pending,
+        ScriptedTurn::new(text_turn("New summary.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let id = runtime
+        .send_prompt("Existing context")
+        .await
+        .unwrap()
+        .session_id;
+    wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let display = Arc::clone(&runtime);
+    let task = tokio::spawn(async move { display.compact_now().await });
+    wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let _ = release.send(());
+    assert!(runtime.compact_now().await.unwrap());
+    wait_for_turn_requests(&provider, 3, EVENT_TIMEOUT).await;
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_now_shutdown_cancels_the_displayed_runner_without_accepting_a_late_summary() {
+    let (pending, release) = ScriptedTurn::gated(text_turn("Summary after shutdown."));
+    let provider =
+        MockProvider::start(vec![ScriptedTurn::new(text_turn("A reply.")), pending]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let id = runtime
+        .send_prompt("Keep this chat")
+        .await
+        .unwrap()
+        .session_id;
+    wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let db = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let original = db.load_messages(id).unwrap();
+    let display = Arc::clone(&runtime);
+    let task = tokio::spawn(async move { display.compact_now().await });
+    wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+    runtime.shutdown().await;
+    let outcome = tokio::time::timeout(EVENT_TIMEOUT, task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(outcome.is_err(), "{outcome:?}");
+    let _ = release.send(());
+    assert_eq!(db.load_messages(id).unwrap(), original);
+    assert!(runtime
+        .compact_now()
+        .await
+        .unwrap_err()
+        .contains("shut down"));
+    provider.shutdown().await;
+}

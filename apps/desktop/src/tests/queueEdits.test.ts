@@ -4,13 +4,27 @@ import {
   enqueuePrompt, migrateNewThreadQueue, moveQueuedPrompt, queueForSession,
   updateQueuedPrompt, type QueuedPrompt,
 } from '../lib/followups';
-import { QueueEdits } from '../lib/queueEdits';
+import { QueueEdits, reviewableEdit } from '../lib/queueEdits';
 
 const draft = { kind: 'draft', workspace: '/one' } as const;
 const chat = { kind: 'chat', workspace: '/one', sessionId: 'one', createdAt: 42 } as const;
 const row = (target: QueueTarget = chat): QueuedPrompt => ({ id: 'first', text: 'Original', createdAt: 1, target });
 
 describe('unfinished queue edits', () => {
+  it('offers steering review only for ordinary literal text on both sides of the edit', () => {
+    const edits = new QueueEdits();
+    const item = row();
+    const edit = edits.start(item, chat);
+    expect(reviewableEdit(edit, ' More details 🦜\n  here ')).toBe(true);
+    for (const text of ['', ' ', '!shell', ' /custom', '\u200d/run', 'token=sample', 'x'.repeat(50_001),
+      '[image 2]', 'Question\nLocal file "path"', 'Before @pasted-text-1.txt', '\u202eunknown']) {
+      expect(reviewableEdit(edit, text)).toBe(false);
+      expect(reviewableEdit(edits.start({ ...item, text }, chat), 'New')).toBe(false);
+    }
+    expect(reviewableEdit({ ...edit, questionStart: 2 }, 'New')).toBe(false);
+    expect(reviewableEdit({ ...edit, draft: { ...edit.draft, full: true } }, 'New')).toBe(false);
+  });
+
   it('verifies the exact item, lease and owner, including reused IDs, without changing persisted prompts', () => {
     const edits = new QueueEdits();
     const item = row();

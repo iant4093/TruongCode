@@ -5,7 +5,7 @@
 // reload). Auto-drain after a naturally finished turn is orchestrated by App;
 // this component is presentation + local edit state only.
 import { memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent, MouseEvent, Ref } from 'react';
+import type { KeyboardEvent, MouseEvent, PointerEvent as ReactPointerEvent, Ref } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -30,9 +30,9 @@ import {
 import { commandOverrideSummary } from '../lib/commands';
 import type { ActiveSteer } from '../lib/steering';
 import type { QueueSteer, Withdrawal } from '../lib/queueSteer';
-import { queueEditContent, type QueueEdit, type QueueEditor } from '../lib/queueEdits';
+import { queueEditContent, reviewableEdit, type QueueEdit, type QueueEditor } from '../lib/queueEdits';
 import { useQueueDrag } from './QueueDrag';
-import { firstPromptVisible, useQueueFocus } from '../lib/queueFocus';
+import { firstPromptVisible, useQueueFocus, visibleQueueAction } from '../lib/queueFocus';
 import { canReviewFromField, type ReviewFirstQueued } from '../lib/queueEnter';
 import type { SelectQueued } from '../lib/queueSearch';
 import { WithdrawSteer } from './PendingSteers';
@@ -99,16 +99,36 @@ export interface QueuedFollowUpsProps {
   onSendNext: (reviewed?: QueuedPrompt) => void;
 }
 
-const QueueLabel = memo(function QueueLabel({ item, check }: { item: QueuedPrompt; check: boolean }) {
+// The label and pencil are one control with one Tab stop. Let the browser
+// select text normally, but guard activation ourselves. WebKit also forwards
+// a label click to its button after dragging to select text.
+function previewLabel(target: EventTarget | null) {
+  return target instanceof Element ? target.closest('[data-queue-text]')?.querySelector('label') : null;
+}
+
+function plainPreviewPress(event: MouseEvent | ReactPointerEvent | PointerEvent) {
+  return !event.defaultPrevented && event.button === 0 &&
+    !event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey;
+}
+
+function previewAvailable(label: HTMLLabelElement, item: QueuedPrompt) {
+  const button = label.control;
+  const selected = window.getSelection();
+  return button instanceof HTMLButtonElement && button.dataset.queueEdit === item.id &&
+    button.closest('li') === label.closest('li') && visibleQueueAction(button) &&
+    !label.closest('[hidden],[inert],[aria-hidden="true"]') && label.checkVisibility?.({ visibilityProperty: true }) !== false &&
+    !label.closest('ol')?.querySelector('[data-queue-lifted]') &&
+    (!selected || selected.isCollapsed || !selected.rangeCount || !selected.getRangeAt(0).intersectsNode(label));
+}
+
+const QueueLabel = memo(function QueueLabel({ item, check, editId }: {
+  item: QueuedPrompt; check: boolean; editId: string;
+}) {
   const context = item.quotePreview;
   const preview = queuePreview(context ? item.text.slice(context.offset) : item.text);
   const summary = commandOverrideSummary(item.overrides);
-  return (
-    <div
-      className={'followup-queue-text' + (check ? ' is-checking' : context ? ' has-context' : '')}
-      title={item.text}
-      data-queue-text={preview}
-    >
+  const content = (
+    <>
       {item.delivery && <strong>{item.sending ? 'Sending… ' : 'Unconfirmed · '}</strong>}
       {check ? (
         <pre className="followup-steer-preview" tabIndex={0} role="region"
@@ -129,6 +149,17 @@ const QueueLabel = memo(function QueueLabel({ item, check }: { item: QueuedPromp
           {summary}
         </span>
       )}
+    </>
+  );
+  // Keep the same measured node through the first-prompt visibility check.
+  // Its focusable review region is separate from the edit label.
+  return (
+    <div
+      className={'followup-queue-text' + (check ? ' is-checking' : context ? ' has-context' : '')}
+      title={item.text}
+      data-queue-text={preview}
+    >
+      {check ? content : <label htmlFor={editId}>{content}</label>}
     </div>
   );
 });
@@ -177,6 +208,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const editingId = editingItem && items.includes(editingItem) ? editingItem.id : null;
   const [draft, setDraft] = useState<{ item: QueuedPrompt; text: string }>();
   const editText = draft && draft.item === editingItem ? draft.text : edit?.draft.text ?? '';
+  const offerReview = !!(edit && editor.review && busy && !cancelling && reviewableEdit(edit, editText));
   const focusEdit = useRef<QueuedPrompt | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
   const [resend, setResend] = useState<{ rows: typeof items; send: typeof onSendNext }>();
@@ -359,24 +391,47 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
     closeEdit(id, true);
   }
 
+  function saveAndReview() {
+    const field = editRef.current;
+    if (!offerReview || !edit || !editor?.review || locked || !field || field.dataset.composing ||
+        field.value !== editText || field.closest('[hidden],[inert],[aria-hidden="true"]')) return;
+    const result = editor.review(edit, editText);
+    if (typeof result === 'string') {
+      setEditError(result);
+      field.focus({ preventScroll: true });
+      return;
+    }
+    // Focus the preview, never its confirmation. Cancel should return to
+    // the saved replacement's steering button, not the old edit control.
+    restoreSteer.current = result;
+    sourceField.current = null;
+    setDraft(undefined);
+    setEditError(null);
+  }
+
   function handleEditKeyDown(event: KeyboardEvent<HTMLTextAreaElement>, id: string) {
     if ((event.key === 'Escape' || event.key === 'Enter') &&
-        (event.nativeEvent.isComposing || event.keyCode === 229)) {
+        (event.nativeEvent.isComposing || event.keyCode === 229 || event.currentTarget.dataset.composing)) {
       event.stopPropagation();
       return;
     }
+    if (event.key !== 'Escape' && event.key !== 'Enter') return;
+    const modified = event.altKey || event.ctrlKey || event.metaKey || event.getModifierState('AltGraph');
     if (event.key === 'Escape') {
-      event.preventDefault();
       event.stopPropagation();
+      if (event.repeat || event.defaultPrevented || modified || event.shiftKey) return;
+      event.preventDefault();
       closeEdit(id);
       return;
     }
-    if (event.key === 'Enter' && (!event.shiftKey || event.repeat)) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.repeat) return;
-      saveEdit(id);
-    }
+    if (event.defaultPrevented) return;
+    if (event.shiftKey && !modified && !event.repeat) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    if (!modified) saveEdit(id);
+    else if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+        !event.getModifierState('AltGraph') && document.activeElement === event.currentTarget) saveAndReview();
   }
 
   const editing = editingId !== null || reviewing || !!recovery;
@@ -396,16 +451,67 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   }, [steer, busy, cancelling, moveDisabled]);
   const drag = useQueueDrag(items, moveDisabled, onMove, onReorder, steerMove);
   const focus = useQueueFocus(rootRef, items, drag.pointerDrag);
+  const previewPress = useRef<{
+    item: QueuedPrompt; label: HTMLLabelElement; controller: AbortController; released: boolean;
+  } | null>(null);
+  function cancelPreview() {
+    previewPress.current?.controller.abort();
+    previewPress.current = null;
+  }
   // A release must still belong to the queue and operation that was pressed.
-  useLayoutEffect(() => focus.invalidate, [
-    items, moveDisabled, editor, steer, search, onSendNext, onRemove, onMove, onClear, onDraft, onEdit,
-  ]);
+  useLayoutEffect(() => () => {
+    focus.invalidate();
+    cancelPreview();
+  }, [items, busy, moveDisabled, compact, expanded, inspecting, editor, steer, search,
+    onSendNext, onRemove, onMove, onClear, onDraft, onEdit]);
   const browse = !editing && !locked;
   const canSendNext = !busy && !cancelling && !locked && !editing;
   const checkFirst = inspecting === items && canSendNext && visible;
   useLayoutEffect(() => {
     if (!checkFirst && inspecting) setInspecting(undefined);
   }, [checkFirst, inspecting]);
+  function pressPreview(event: ReactPointerEvent<HTMLLIElement>, item: QueuedPrompt) {
+    cancelPreview();
+    const label = previewLabel(event.target);
+    if (!label || moveDisabled || checkFirst || item.delivery || item.sending || !event.isPrimary ||
+        !plainPreviewPress(event) || !previewAvailable(label, item)) return;
+    const { clientX, clientY, pointerId } = event;
+    const controller = new AbortController();
+    const press = { item, label, controller, released: false };
+    previewPress.current = press;
+    const options = { capture: true, signal: controller.signal };
+    const track = (next: PointerEvent) => {
+      if (next.pointerId !== pointerId || previewLabel(next.target) !== label ||
+          Math.hypot(next.clientX - clientX, next.clientY - clientY) > 4 ||
+          (next.type === 'pointerup' && !plainPreviewPress(next))) cancelPreview();
+      else if (next.type === 'pointerup') {
+        press.released = true;
+        // A release without a click must never authorize a later gesture.
+        window.setTimeout(() => { if (previewPress.current === press) cancelPreview(); }, 0);
+      }
+    };
+    window.addEventListener('pointermove', track, options);
+    window.addEventListener('pointerup', track, options);
+    for (const name of ['pointerdown', 'pointercancel', 'keydown', 'dragstart', 'scroll', 'resize']) {
+      window.addEventListener(name, cancelPreview, options);
+    }
+    window.addEventListener('blur', cancelPreview, { signal: controller.signal });
+    document.addEventListener('visibilitychange', cancelPreview, options);
+  }
+
+  function activatePreview(event: MouseEvent<HTMLLIElement>, item: QueuedPrompt) {
+    const label = previewLabel(event.target);
+    if (!label) return;
+    const press = previewPress.current;
+    cancelPreview();
+    const plain = plainPreviewPress(event);
+    event.preventDefault();
+    if (plain && event.detail === 1 && press?.released && press.label === label && press.item === item &&
+        !moveDisabled && !checkFirst && !item.delivery && !item.sending && previewAvailable(label, item)) {
+      beginEdit(item);
+    }
+  }
+
   const sending = items.some(row => row.sending);
   const unconfirmed = items.some(row => row.delivery && !row.sending);
   const searchable = !!search && browse && !review && !cancelling && !sending && !checkFirst;
@@ -456,7 +562,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
         if (event.key !== 'Escape' || !visible || (!compact && !editing)) return;
         event.preventDefault();
         event.stopPropagation();
-        if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) return;
+        if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat ||
+            event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.getModifierState('AltGraph')) return;
         if (recovery) cancelResend();
         else if (reviewing) steer?.cancel();
         else if (editingId !== null) closeEdit(editingId);
@@ -630,13 +737,18 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   className="followup-queue-edit-input"
                   aria-label={`Edit queued prompt ${position}`}
                   aria-describedby={questionOnly ? listId + '-context' : undefined}
+                  aria-description={offerReview ? 'Alt+Enter saves and opens a review for this turn. Confirm separately to send.' : undefined}
+                  aria-keyshortcuts={offerReview ? 'Alt+Enter' : undefined}
                   value={editText}
                   rows={2}
                   spellCheck={false}
                   readOnly={locked}
+                  onCompositionStart={event => { event.currentTarget.dataset.composing = 'true'; }}
+                  onCompositionEnd={event => { delete event.currentTarget.dataset.composing; }}
                   onBlur={event => remember(event.currentTarget)}
                   onScroll={event => remember(event.currentTarget)}
                   onChange={(event) => {
+                    focus.invalidate();
                     remember(event.currentTarget);
                     setDraft({ item, text: event.currentTarget.value });
                     if (editError !== null) setEditError(null);
@@ -668,6 +780,13 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   >
                     Cancel
                   </button>
+                  {offerReview && (
+                    <button type="button" className="button button-quiet followup-queue-edit-review"
+                      title="Save and review for this turn · Alt+Enter · Confirm separately to send"
+                      onClick={saveAndReview} disabled={locked}>
+                      Save and review
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="button button-primary followup-queue-edit-save"
@@ -687,10 +806,12 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
               className="followup-queue-row"
               data-queue-item={item.id}
               data-queue-index={index}
+              onPointerDown={event => pressPreview(event, item)}
+              onClick={event => activatePreview(event, item)}
               {...drag.rowProps(index)}
             >
               {drag.handle(index)}
-              <QueueLabel item={item} check={checkFirst && index === 0} />
+              <QueueLabel item={item} check={checkFirst && index === 0} editId={listId + '-edit-' + index} />
               <div className="followup-queue-row-actions">
                 {steer?.target && busy && !cancelling && canSteerQueued(item, steer.target.turn) && (
                   <button type="button" className="followup-queue-icon followup-queue-steer"
@@ -751,6 +872,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                 <button
                   type="button"
                   className="followup-queue-icon followup-queue-edit"
+                  id={listId + '-edit-' + index}
                   data-queue-edit={item.id}
                   aria-label={`Edit queued prompt ${position}`}
                   title="Edit queued prompt"

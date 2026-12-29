@@ -3929,9 +3929,6 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
 .followup-queue-text {
   flex: 1 1 auto;
   min-width: 0;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
   overflow: hidden;
   overflow-wrap: anywhere;
   color: var(--text-primary);
@@ -3939,9 +3936,24 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   line-height: 1.35;
 }
 
+.followup-queue-text > label {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.followup-queue-row:has(.followup-queue-edit:enabled) .followup-queue-text > label:hover {
+  cursor: text;
+  background: var(--surface-hover, var(--border-subtle));
+  border-radius: 4px;
+}
+
 /* Give the question and the quote source separate lines. Long file paths
    and comments should never displace the action buttons or remaining count. */
-.followup-queue-text.has-context {
+.followup-queue-text.has-context > label {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
 }
@@ -4138,6 +4150,15 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   color: var(--text-secondary);
   font-size: 11px;
   white-space: nowrap;
+}
+
+.followup-queue-edit-actions:has(.followup-queue-edit-review) {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.followup-queue-edit-actions:has(.followup-queue-edit-review) .button {
+  padding-inline: 6px;
 }
 
 .followup-queue-edit-actions:has(.followup-queue-edit-context) {
