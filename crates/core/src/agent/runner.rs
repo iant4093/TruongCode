@@ -2277,7 +2277,8 @@ impl AgentRunner {
                     message.role == Role::Assistant && message.parts.iter().any(responses_replay)
                 });
             tool_documents.project(&mut request, config);
-            let (visible_media, omitted) = media.prepare(&mut request, config, &history);
+            let projection = media.prepare(&mut request, config, &history);
+            let omitted = projection.notify;
             if omitted {
                 self.emit(AgentEvent::Error {
                     session_id: Some(session_id),
@@ -2417,7 +2418,7 @@ impl AgentRunner {
                         });
                         continue;
                     }
-                    if steps < max_steps && media.recover(visible_media, &error) {
+                    if steps < max_steps && media.recover(projection.visible, &error, &history) {
                         self.emit(AgentEvent::Error{
                             session_id:Some(session_id),
                             message:"Provider media limit reached. Retrying with fewer history or tool attachments. The saved conversation is unchanged.".into(),
@@ -2425,11 +2426,18 @@ impl AgentRunner {
                         });
                         continue;
                     }
+                    // A second body-size rejection can now be text pressure.
+                    // Remain inside the one existing overflow recovery, only
+                    // on an ordinary prompt with no private replay to lose.
+                    let text_pressure = schema.is_none()
+                        && goal.is_none()
+                        && !self.compaction.native_models.contains(&config.model.id)
+                        && projection.rejected_as_text(&error, &history, submitted);
                     if !overflow_retried
                         && !compaction_failed
                         && config.auto_compaction != AutoCompaction::Manual
                         && steps < max_steps
-                        && is_context_overflow(&error)
+                        && (is_context_overflow(&error) || text_pressure)
                     {
                         // Recovery uses its own split and must not overlap
                         // a previous draft of the rejected context.

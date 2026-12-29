@@ -5,7 +5,16 @@
 // their keyboard shortcuts and their human labels so the modal and the event
 // reducer agree on them.
 
-import type { PermissionAction, PermissionDecision } from '../contract';
+import type { PermissionAction, PermissionDecision, PermissionRequest } from '../contract';
+
+/** Only limits the offer. The engine alone can identify queued siblings. */
+export function isBatchQuery(request: PermissionRequest): boolean {
+  if (request.action !== 'read' && request.action !== 'glob' && request.action !== 'grep') return false;
+  const utf8 = new TextEncoder();
+  return [request.target, request.description ?? ''].every(text =>
+    typeof text === 'string' && text.length <= 4096 && utf8.encode(text).length <= 4096 &&
+    !/[\p{C}\p{Zl}\p{Zp}]/u.test(text) && !/\[(?:hidden|redacted)\]|<(?:hidden|redacted)>/i.test(text));
+}
 
 export type PermissionTone = 'primary' | 'secondary' | 'danger';
 

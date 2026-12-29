@@ -4,6 +4,127 @@ use tokio::net::{TcpListener, TcpStream};
 
 const STOP_PEER: &str = "TRUONGCODE_TEST_PERMISSION_STOP";
 
+fn parallel_reads() -> String {
+    let cassette = approval_cassette("read", json!({"path":"greeting.txt"}));
+    let (calls, reply) = cassette.split_once('\n').unwrap();
+    let mut turn: Value = serde_json::from_str(calls).unwrap();
+    let frames = turn["sse_frames"].as_array_mut().unwrap();
+    let end = frames.split_off(4);
+    let block = frames[1..].to_vec();
+    for (index, id, path) in [
+        (1, "toolu_other", "different.txt"),
+        (2, "toolu_again", "greeting.txt"),
+    ] {
+        frames.extend(block.iter().map(|frame| {
+            Value::String(
+                frame
+                    .as_str()
+                    .unwrap()
+                    .replace("toolu_fixture", id)
+                    .replace("\"index\":0", &format!("\"index\":{index}"))
+                    .replace("greeting.txt", path),
+            )
+        }));
+    }
+    frames.extend(end);
+    format!("{turn}\n{reply}")
+}
+
+// Match the whole target area, including wrapped paths. Names elsewhere
+// in the terminal can belong to other pending calls.
+fn read_review(view: &mut WorkbenchScreen, term: &mut Pty, path: &str) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        view.parser.process(&term.bytes[view.parsed..]);
+        view.parsed = term.bytes.len();
+        let screen = view.parser.screen().contents();
+        if screen
+            .split_once("permission required")
+            .and_then(|(_, prompt)| prompt.split_once("target"))
+            .and_then(|(_, target)| target.split_once("allow once"))
+            .is_some_and(|(target, _)| target.contains(path))
+            && screen.contains("Ctrl+C Stop")
+            && screen.contains("R Deny with note")
+        {
+            term.mark = view.parsed;
+            return;
+        }
+        assert!(
+            Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
+            "Expected read {path}:\n{screen}"
+        );
+        term.pump();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewed_read_denial_skips_only_same_batch_duplicates_in_both_layouts() {
+    for (mode, response) in [("mini", b'n'), ("tui", 27), ("mini", b'r'), ("tui", b'y')] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("batch.jsonl");
+        fs::write(&cassette, parallel_reads()).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let (mut term, paths) = permission_terminal(root.path(), mode, server.base_url(), false);
+        fs::write(paths.workspace_root.join("different.txt"), "UNRELATED_READ").unwrap();
+        let mut view = WorkbenchScreen::new();
+        view.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"Read three files\r");
+        read_review(&mut view, &mut term, "greeting.txt");
+        term.send(&[response]);
+        if response == b'r' {
+            view.wait(&mut term, &["Deny with note", "Saved in chat"]);
+            term.send(b"ONE_PRIVATE_NOTE");
+            view.wait(&mut term, &["ONE_PRIVATE_NOTE", "Enter Deny and send"]);
+            term.send(b"\r");
+        }
+        read_review(&mut view, &mut term, "different.txt");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"y");
+        if matches!(response, b'r' | b'y') {
+            // A note and an approval apply to precisely one tool.
+            read_review(&mut view, &mut term, "greeting.txt");
+            term.send(b"n");
+        }
+        view.check(&mut term, &["All done", "ready"], &["permission required"]);
+        term.send(b"\x03\x03");
+        wait_for_export_exit(&mut term, 2);
+        let calls = server.recorded_requests();
+        assert_eq!(calls.len(), 2);
+        let request = calls[1].json();
+        let results = request["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        for (id, text, denied) in [
+            (
+                "toolu_fixture",
+                if response == b'y' {
+                    "private tool payload"
+                } else {
+                    "permission denied"
+                },
+                response != b'y',
+            ),
+            ("toolu_other", "UNRELATED_READ", false),
+            ("toolu_again", "permission denied", true),
+        ] {
+            let result = results.iter().find(|r| r["tool_use_id"] == id).unwrap();
+            assert_eq!(result["type"], "tool_result");
+            assert_eq!(result["is_error"].as_bool().unwrap_or(false), denied);
+            assert!(result["content"].as_str().unwrap().contains(text), "{id}");
+        }
+        assert_eq!(
+            calls[1].body.matches("ONE_PRIVATE_NOTE").count(),
+            usize::from(response == b'r')
+        );
+        let primary = Pty::primary(&term.bytes);
+        for private in ["private tool payload", "UNRELATED_READ", "ONE_PRIVATE_NOTE"] {
+            assert!(!primary.contains(private));
+        }
+        server.shutdown().await;
+    }
+}
+
 #[test]
 fn stop_stdio_peer() {
     use std::io::BufRead;

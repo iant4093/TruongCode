@@ -41,6 +41,7 @@ use crate::tool::{Tool, ToolContext, ToolError};
 
 mod batch;
 pub(super) mod feedback;
+mod repeated;
 
 use super::call::ParsedCall;
 use super::file_commit;
@@ -217,12 +218,16 @@ impl AgentRunner {
         // calls are interrupted. A completed launch may own background work.
         let stop = &self.config.cancel.child_token();
         let readers = &tokio::sync::Semaphore::new(batch::PARALLEL_READERS);
+        let skipped = match calls {
+            [call] => repeated_failure(history, call),
+            _ => repeated::batch(history, calls, session_id, assistant_id),
+        };
         let work = calls.iter().enumerate().map(|(index, call)| async move {
             let mut context = self.step_context(assistant_id, call.call_id.clone(), mode, directory);
             context.cancel = context.cancel.child_token();
-            let note = feedback::Note::new(&context);
+            let note = feedback::Note::new(&context, &call.name);
             let outcome = file_commit::interruptible(stop, &context.cancel, async {
-                if repeated_failure(history, call) {
+                if skipped {
                     self.error_outcome(
                         call,
                         "Skipped a call that failed three consecutive times with the same arguments. \

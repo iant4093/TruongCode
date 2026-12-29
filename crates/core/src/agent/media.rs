@@ -174,6 +174,77 @@ pub(super) struct MediaWindow {
     previous: HashSet<Uuid>,
     limits: limits::Limits,
     notified: bool,
+    payload_retry: Option<(usize, Uuid)>,
+}
+
+pub(super) struct Projection {
+    pub(super) visible: Kinds,
+    pub(super) notify: bool,
+    history_removed: bool,
+}
+
+impl Projection {
+    /// Only retry for the same ordinary prompt, with an older answered
+    /// exchange and no private provider state. Check the stored rows by
+    /// reference so even a large attachment is never cloned for this test.
+    pub(super) fn rejected_as_text(
+        &self,
+        error: &ProviderError,
+        history: &[Message],
+        submitted: Option<Uuid>,
+    ) -> bool {
+        use crate::Role;
+        if !self.history_removed || !payload_rejected(error) {
+            return false;
+        }
+        let Some(index) = history.iter().rposition(|m| m.role == Role::User) else {
+            return false;
+        };
+        let prompt = &history[index];
+        if Some(prompt.id) != submitted
+            || !matches!(prompt.parts.as_slice(), [MessagePart::Text { text }] if !text.trim().is_empty())
+            || history.iter().any(|row| {
+                row.session_id != prompt.session_id
+                    || row.parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            MessagePart::ProviderReplay(_)
+                                | MessagePart::Reasoning {
+                                    signature: Some(_),
+                                    ..
+                                }
+                        )
+                    })
+            })
+        {
+            return false;
+        }
+        let start = match super::view::latest_compaction(history) {
+            Some((_, cutoff)) => {
+                let Some(at) = history[..index].iter().position(|m| m.id == cutoff) else {
+                    return false;
+                };
+                at + 1
+            }
+            None => 0,
+        };
+        let mut older = history[start..index]
+            .iter()
+            .filter(|m| !super::view::summary_row(m));
+        older.any(|m| m.role == Role::User)
+            && older.any(|m| m.role == Role::Assistant && !super::view::accounting_only(m))
+    }
+}
+
+fn payload_rejected(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::Http {
+            status: 413,
+            retry_after: None,
+            ..
+        }
+    ) && super::InputLimit::from_error(error) == Some(super::InputLimit::Payload)
 }
 
 impl MediaWindow {
@@ -195,12 +266,24 @@ impl MediaWindow {
             previous,
             limits: limits::Limits::new(config, history),
             notified: false,
+            payload_retry: None,
         }
     }
 
     /// Trigger at most once per turn and only when visible data changes.
-    pub(super) fn recover(&mut self, visible: Kinds, error: &ProviderError) -> bool {
-        self.limits.recover(visible, error)
+    pub(super) fn recover(
+        &mut self,
+        visible: Kinds,
+        error: &ProviderError,
+        history: &[Message],
+    ) -> bool {
+        if !self.limits.recover(visible, error) {
+            return false;
+        }
+        if payload_rejected(error) {
+            self.payload_retry = history.last().map(|row| (history.len(), row.id));
+        }
+        true
     }
 
     pub(super) fn accepted(&mut self, config: &super::AgentRunnerConfig) {
@@ -376,7 +459,7 @@ impl MediaWindow {
         request: &mut CompletionRequest,
         config: &super::AgentRunnerConfig,
         history: &[Message],
-    ) -> (Kinds, bool) {
+    ) -> Projection {
         self.limits.refresh(config, history);
         let model = &config.model;
         let defaults = InputMedia::default();
@@ -385,6 +468,11 @@ impl MediaWindow {
         if model.input_media.is_some() {
             changed |= self.project(&mut request.messages, rules);
         }
+        // A repair applies only to this next projection. A steer, new
+        // checkpoint or accepted step cannot carry the failure forward.
+        let retry = self.payload_retry.take().is_some_and(|(len, id)| {
+            history.len() == len && history.last().is_some_and(|row| row.id == id)
+        });
         let (visible, trimmed) = self.limits.project(&mut request.messages, &self.previous);
         let notify = (changed || (trimmed && !self.limits.retried())) && !self.notified;
         self.notified |= notify;
@@ -392,7 +480,11 @@ impl MediaWindow {
             request.prompt_cache_breakpoints =
                 prompt_cache_breakpoints(model, request.tools.len(), &request.messages);
         }
-        (visible, notify)
+        Projection {
+            visible,
+            notify,
+            history_removed: retry && trimmed && self.limits.removed_only_history(),
+        }
     }
 }
 

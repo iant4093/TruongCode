@@ -2027,8 +2027,10 @@ export function checkPermissionPending(requestId: string): Promise<boolean> {
 }
 
 /** Probe one active tool call without submitting a decision or its preview. */
-export function canDenyPermissionWithFeedback(requestId: string, sessionId: string): Promise<boolean> {
-  return invoke<boolean>('can_deny_permission_with_feedback', { requestId, sessionId });
+export function canDenyPermissionWithFeedback(requestId: string, sessionId: string, reviewedBatch = false): Promise<boolean> {
+  return invoke<boolean>('can_deny_permission_with_feedback', {
+    requestId, sessionId, ...(reviewedBatch ? { reviewedBatch } : {}),
+  });
 }
 
 export function denyPermissionWithFeedback(requestId: string, sessionId: string, feedback: string): Promise<boolean> {
@@ -2042,6 +2044,11 @@ export function replyPermission(
   automatic = false,
 ): Promise<boolean> {
   return invoke<boolean>('reply_permission', { requestId, decision, ...(automatic ? { automatic } : {}) });
+}
+
+/** The visible main-window Deny action for a reviewed read batch only. */
+export function declineReviewedPermission(requestId: string, reviewedSessionId: string): Promise<boolean> {
+  return invoke<boolean>('reply_permission', { requestId, decision: 'deny', reviewedSessionId });
 }
 
 /**

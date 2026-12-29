@@ -44,6 +44,7 @@ export function PermissionModal({
   request,
   progress,
   onDecide,
+  reviewedDecline,
   onStop,
   stopping = false,
   onceOnly: explicitOnceOnly = false,
@@ -64,6 +65,10 @@ export function PermissionModal({
   onDecide: (
     decision: PermissionDecision,
   ) => Promise<{ ok: boolean; message?: string }>;
+  reviewedDecline?: {
+    check: () => Promise<boolean>;
+    deny: () => Promise<{ ok: boolean; message?: string }>;
+  };
   /** T60: effective access mode of the request's root chat, shown for context. */
   accessMode?: AccessMode;
   /**
@@ -93,6 +98,9 @@ export function PermissionModal({
   const [chosen, setChosen] = useState<PermissionDecision | 'accept-all' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const token = useFeedbackToken(request, feedback);
+  const batch = useFeedbackToken(request, reviewedDecline);
+  const [usedBatch, setUsedBatch] = useState<symbol | null>(null);
+  const reviewedDeny = batch && batch !== usedBatch && !onceOnly ? reviewedDecline?.deny : undefined;
   const [editing, setEditing] = useState<symbol | null>(null);
   const opening = useRef(false);
   const noteTrigger = useRef<HTMLButtonElement>(null);
@@ -141,8 +149,14 @@ export function PermissionModal({
     setChosen(decision);
     setError(null);
     try {
+      // A rejected or uncertain write never retries itself. Require a
+      // separate user choice and drop this review's expanded scope.
+      const batchDeny = decision === 'deny' && note === undefined && reviewedDeny && !document.hidden &&
+        panelRef.current?.isConnected && !panelRef.current.closest('[inert], [hidden], [aria-hidden="true"]');
+      if (batchDeny) setUsedBatch(batch);
       const result = note !== undefined ? await feedback?.deny(note)
-        : decision === 'accept-all' ? await onAcceptAllInChat?.() : await onDecide(decision);
+        : decision === 'accept-all' ? await onAcceptAllInChat?.()
+        : batchDeny && reviewedDeny ? await reviewedDeny() : await onDecide(decision);
       if (destroyed.current) return;
       if (result?.ok) {
         setSubmitting(false);
@@ -261,7 +275,7 @@ export function PermissionModal({
     // `decide` closes over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onStop, onceOnly, manualReview, approvalDisabled, editing, token]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat, batch, reviewedDeny, onStop, onceOnly, manualReview, approvalDisabled, editing, token]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime. Failed handoffs need another explicit decision.
@@ -420,7 +434,8 @@ export function PermissionModal({
                   <span className="choice-body">
                     <span className="choice-label">{choice.label}</span>
                     <span className="choice-desc">
-                      {skill && choice.decision === 'allow' ? 'Read once. Future requests still ask.' :
+                      {choice.decision === 'deny' && reviewedDeny ? 'Also deny any identical checks waiting in this batch.' :
+                        skill && choice.decision === 'allow' ? 'Read once. Future requests still ask.' :
                         classification && choice.decision === 'allow_always'
                         ? 'Save approval for future paid classifications with this model in this project.'
                         : choice.description}

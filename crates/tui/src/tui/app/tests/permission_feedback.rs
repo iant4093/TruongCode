@@ -90,6 +90,110 @@ async fn interrupt(host: &mut Host, kind: crossterm::event::KeyEventKind) {
 }
 
 #[tokio::test]
+async fn reviewed_read_decline_requires_a_fresh_key_and_an_entire_current_view() {
+    use crossterm::event::KeyEventKind::{Release, Repeat};
+    use PermissionAction::{Glob, Grep, Read};
+    for action in [Read, Glob, Grep] {
+        let (provider, _fixture, mut host) = fixture().await;
+        host.turn_runner = Some(host.runner.clone());
+        host.state.turn_finished_seen = false;
+        let reply = ask(&mut host, true, action, "scope.txt", None).await;
+        let id = host.state.pending_permission.as_ref().unwrap().request.id;
+        let n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(host.reviewed_read_decline(n), None);
+        draw(&mut host);
+        for key in [
+            n,
+            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ] {
+            assert_eq!(host.reviewed_read_decline(key), Some(id));
+            for kind in [Release, Repeat] {
+                assert_eq!(host.reviewed_read_decline(KeyEvent { kind, ..key }), None);
+            }
+        }
+        for key in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ] {
+            assert_eq!(host.reviewed_read_decline(key), None);
+        }
+        host.active_job = Some(43);
+        assert_eq!(host.reviewed_read_decline(n), None);
+        host.active_job = Some(42);
+        host.state.session_id = Some(Uuid::new_v4());
+        assert_eq!(host.reviewed_read_decline(n), None);
+        host.state.session_id = Some(host.session_id);
+        assert_eq!(host.reviewed_read_decline(n), Some(id));
+        fork_picker::draw(&mut host, 30, 8);
+        assert_eq!(host.reviewed_read_decline(n), None);
+        // Denial still works normally even without a full review.
+        key(&mut host, KeyCode::Char('n')).await;
+        assert_eq!(finish(reply).await, (PermissionDecision::Deny, None));
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn reviewed_read_decline_excludes_overrides_unread_notes_and_other_owners() {
+    use PermissionAction::{Edit, Mcp, Read};
+    let long = "segment/".repeat(300);
+    for (scenario, action, path) in [
+        ("override", Read, "sample"),
+        ("model", Read, "sample"),
+        ("standalone", Read, "sample"),
+        ("child", Read, "sample"),
+        ("note", Read, "sample"),
+        ("arrows", Read, "sample"),
+        ("unread", Read, long.as_str()),
+        ("once", Read, "history://calls/target"),
+        ("write", Edit, "sample"),
+        ("remote", Mcp, "fixture_scan"),
+    ] {
+        let (provider, _fixture, mut host) = fixture().await;
+        let mut runner = host.runner.clone();
+        if scenario == "override" {
+            let mut cfg = runner.config().clone();
+            cfg.permission_requester =
+                std::sync::Arc::new(opencode_core::agent::AllowAllPermissionRequester);
+            runner = AgentRunner::new(cfg);
+            host.runner = runner.clone();
+        } else if scenario == "model" {
+            let mut cfg = runner.config().clone();
+            cfg.model.id.push_str("-other");
+            runner = AgentRunner::new(cfg);
+        }
+        host.turn_runner = Some(runner);
+        host.state.turn_finished_seen = false;
+        let child = (scenario == "child").then(Uuid::new_v4);
+        if let Some(id) = child {
+            host.turn_children.insert(id);
+        }
+        let reply = ask(&mut host, scenario != "standalone", action, path, child).await;
+        draw(&mut host);
+        if scenario == "note" {
+            key(&mut host, KeyCode::Char('r')).await;
+            assert!(draw(&mut host).contains("Deny with note"));
+        } else if scenario == "arrows" {
+            key(&mut host, KeyCode::Right).await;
+            draw(&mut host);
+            assert!(host.state.permission_selection.is_some());
+        }
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(host.reviewed_read_decline(esc), None, "{scenario}");
+        assert!(!reply.is_finished());
+        reply.abort();
+        assert!(reply.await.unwrap_err().is_cancelled());
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn model_permission_stop_keeps_the_remote_and_delegation_choices_unchanged() {
     use crossterm::event::KeyEventKind::Press;
     use PermissionAction::{Mcp, Subagent};

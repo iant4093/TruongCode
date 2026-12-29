@@ -103,7 +103,7 @@
 //! best-effort to persist the approval; hook errors are ignored, the in-memory
 //! rule remains effective, and the decision is still reported as `AllowAlways`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -114,6 +114,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::agent::ReadReview;
 use crate::event::{AgentEvent, EventBus};
 use crate::path_util::normalize_path;
 use crate::permission::{
@@ -208,6 +209,7 @@ impl CompiledRule {
 struct QueuedPrompt {
     request: PermissionRequest,
     for_tool: bool,
+    review: Option<(ReadReview, usize)>,
     sender: oneshot::Sender<Reply>,
 }
 
@@ -217,6 +219,7 @@ struct ActivePrompt {
     /// `None` once a responder has claimed the prompt by taking the sender.
     sender: Option<oneshot::Sender<Reply>>,
     for_tool: bool,
+    review: Option<(ReadReview, usize)>,
     /// `true` while a responder owns finalization of this prompt.
     claimed: bool,
 }
@@ -282,6 +285,7 @@ impl EngineState {
             request: queued.request,
             sender: Some(queued.sender),
             for_tool: queued.for_tool,
+            review: queued.review,
             claimed: false,
         });
         self.events.publish(AgentEvent::PermissionRequested {
@@ -593,7 +597,7 @@ impl PermissionEngine {
                         "Send text or JSON to {model} for a separately billed classification. Always allow covers this model in this project."
                     ));
                 }
-                self.enqueue_and_wait(request, for_tool).await
+                self.enqueue_and_wait(request, for_tool, None).await
             }
             PermissionMode::AutoApprove if consent.is_some() || classifier.is_some() => {
                 Ok((PermissionDecision::Deny, None))
@@ -638,6 +642,108 @@ impl PermissionEngine {
     /// `PermissionResolved` is published.
     pub async fn respond(&self, request_id: Uuid, decision: PermissionDecision) -> bool {
         self.respond_checked(request_id, decision, false).await
+    }
+
+    /// Whether this presented tool query supports a reviewed batch denial.
+    /// This does not inspect the waiting queue or imply any siblings exist.
+    pub fn can_decline_reviewed(&self, request_id: Uuid, session_id: Uuid) -> bool {
+        let queue = self.state.lock_queue();
+        queue.active.as_ref().is_some_and(|active| {
+            active.for_tool
+                && !active.claimed
+                && active.request.id == request_id
+                && active.request.session_id == session_id
+                && active
+                    .sender
+                    .as_ref()
+                    .is_some_and(|sender| !sender.is_closed())
+                && active
+                    .review
+                    .as_ref()
+                    .is_some_and(|(owner, version)| self.same_rules(*version) && owner.is_live())
+        })
+    }
+
+    /// Decline a deliberately reviewed prompt. Also decline identical
+    /// unpresented read checks waiting from the very same tool batch.
+    /// Automatic refusals, cleanup and notes must use their own reply paths.
+    pub fn decline_reviewed(&self, request_id: Uuid, session_id: Uuid) -> bool {
+        let (sender, candidates) = {
+            let mut queue = self.state.lock_queue();
+            let QueueState { active, waiting } = &mut *queue;
+            let Some(active) = active.as_mut().filter(|p| {
+                !p.claimed && p.request.id == request_id && p.request.session_id == session_id
+            }) else {
+                return false;
+            };
+            let Some(sender) = active.sender.take() else {
+                return false;
+            };
+            active.claimed = true;
+            let mut candidates = HashMap::new();
+            if let Some((owner, version)) = &active.review {
+                if self.same_rules(*version) {
+                    for queued in waiting {
+                        let Some((other, rev)) = &queued.review else {
+                            continue;
+                        };
+                        if version == rev
+                            && queued.request.session_id == session_id
+                            && queued.request.action == active.request.action
+                            && queued.request.target == active.request.target
+                            && queued.request.description == active.request.description
+                            && !queued.sender.is_closed()
+                            && owner.sibling(other)
+                        {
+                            candidates.insert(queued.request.id, other.clone());
+                        }
+                    }
+                }
+            }
+            (sender, candidates)
+        };
+        // Never wake another task under the queue lock. The claimed active
+        // slot prevents promotion until its visible resolution is published.
+        let delivered = sender.send((PermissionDecision::Deny, None)).is_ok();
+        if delivered && !candidates.is_empty() {
+            let mut denied = Vec::new();
+            {
+                let mut queue = self.state.lock_queue();
+                for _ in 0..queue.waiting.len() {
+                    let Some(queued) = queue.waiting.pop_front() else {
+                        break;
+                    };
+                    let duplicate = candidates
+                        .get(&queued.request.id)
+                        .zip(queued.review.as_ref())
+                        .is_some_and(|(prior, (owner, version))| {
+                            owner.current(prior) && self.same_rules(*version)
+                        });
+                    if duplicate && !queued.sender.is_closed() {
+                        denied.push(queued.sender);
+                    } else {
+                        queue.waiting.push_back(queued);
+                    }
+                }
+            }
+            for sender in denied {
+                let _ = sender.send((PermissionDecision::Deny, None));
+            }
+        }
+        self.finalize_claimed(request_id, PermissionDecision::Deny);
+        delivered
+    }
+
+    // Rules on a live engine are append-only. A concurrent write or a
+    // poisoned lock leaves the original individual prompts intact.
+    fn same_rules(&self, count: usize) -> bool {
+        !self.is_cancelled()
+            && !self.state.queue.is_poisoned()
+            && self
+                .state
+                .rules
+                .try_read()
+                .is_ok_and(|rules| rules.len() == count)
     }
 
     /// As for `respond`, but validate a client's automatic reply against
@@ -787,6 +893,7 @@ impl PermissionEngine {
         &self,
         request: PermissionRequest,
         for_tool: bool,
+        review: Option<(ReadReview, usize)>,
     ) -> Result<Reply, PermissionError> {
         if self.is_cancelled() {
             return Err(PermissionError::Cancelled);
@@ -817,6 +924,7 @@ impl PermissionEngine {
                 request,
                 sender,
                 for_tool,
+                review,
             });
             self.state.promote_next_locked(&mut queue, true);
         }
@@ -884,9 +992,27 @@ impl PermissionEngine {
         request: PermissionRequest,
         for_tool: bool,
     ) -> Result<Reply, PermissionError> {
+        let review = if for_tool && self.mode == PermissionMode::Interactive {
+            ReadReview::capture(&request).and_then(|owner| {
+                self.state
+                    .rules
+                    .try_read()
+                    .ok()
+                    .map(|rules| (owner, rules.len()))
+            })
+        } else {
+            None
+        };
         match self.evaluate(request.action, &request.target) {
             PermissionEffect::Allow => Ok((PermissionDecision::Allow, None)),
             PermissionEffect::Deny => Ok((PermissionDecision::Deny, None)),
+            PermissionEffect::Ask
+                if review.is_some()
+                    && !requires_one_time_consent(request.action, &request.target)
+                    && paid_classification(request.action, &request.target).is_none() =>
+            {
+                self.enqueue_and_wait(request, true, review).await
+            }
             PermissionEffect::Ask => self.prompt_reply(request, for_tool).await,
         }
     }

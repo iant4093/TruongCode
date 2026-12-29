@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
   Activity,
   AlertTriangle,
@@ -152,6 +153,7 @@ import {
   type TitleTarget,
   pickWorkspaceDirectory,
   replyPermission,
+  declineReviewedPermission,
   removePermissionRule,
   removePermissionRuleHere,
   retryMcpAuth,
@@ -767,7 +769,7 @@ import {
   type SettingsTabId,
 } from './lib/settings';
 import { movedFamily, type MoveReview } from './lib/moveReview';
-import { permissionActionLabel } from './lib/permission';
+import { isBatchQuery, permissionActionLabel } from './lib/permission';
 import { permissionFeedback, visibleFeedbackRequest, type FeedbackOption } from './lib/permissionFeedback';
 import type { ProjectApprovalControls } from './lib/projectApprovals';
 import {
@@ -18958,10 +18960,26 @@ export function App() {
     return JSON.stringify([s.composerOwner, owner.workspace, session.id, session.created_at]);
   }
 
+  // The ordinary feedback capability also covers non-query tools. Require a
+  // separate positive probe for this exact visible model-tool review.
+  function reviewedDeclineOwner(s: AppState, request: PermissionRequest): string | null {
+    if (!isBatchQuery(request) || requiresOneTimeConsent(request) ||
+        manualGoals.current.has(request.session_id) || permissionStopTarget(s, request) !== request.session_id) return null;
+    const owner = feedbackOwner(s, request);
+    if (!owner) return null;
+    try {
+      const view = getCurrentWebview();
+      return view.label === 'main' && view.window.label === 'main' ? owner : null;
+    } catch {
+      return null;
+    }
+  }
+
   async function handlePermissionDecision(
     request: PermissionRequest,
     choice: PermissionDecision | 'accept-all',
     feedback?: string,
+    reviewedOwner?: string,
   ): Promise<{ ok: boolean; message?: string }> {
     const origin = ref.current;
     const mount = replyMount.current;
@@ -18989,10 +19007,15 @@ export function App() {
     }
 
     if (feedback !== undefined && choice !== 'deny') return { ok: false };
+    const reviewed = reviewedOwner !== undefined && choice === 'deny' && feedback === undefined &&
+      windowFocusedRef.current && !streamDocumentHidden() && !getContextMenuRequest() &&
+      state.preferences.activeTabId === origin.preferences.activeTabId &&
+      reviewedDeclineOwner(origin, request) === reviewedOwner;
     if (decision === 'deny' && origin.sessionJobs?.copyPermission === request) revokeJobCopy();
     const result = await permissionReplies.submit(request,
       () => feedback !== undefined
         ? denyPermissionWithFeedback(request.id, request.session_id, feedback)
+        : reviewed ? declineReviewedPermission(request.id, request.session_id)
         : replyPermission(request.id, decision),
       () => checkPermissionPending(request.id));
     if (result === 'discarded' || mount !== replyMount.current) return { ok: false };
@@ -23567,6 +23590,21 @@ export function App() {
   const permissionRequest = currentPermission(board.permissions);
   const permissionRunner = permissionRequest && permissionStopTarget(state, permissionRequest);
   const noteOwner = permissionRequest ? feedbackOwner(state, permissionRequest) : null;
+  const declineOwner = permissionRequest && noteOwner ? reviewedDeclineOwner(state, permissionRequest) : null;
+  const reviewedDecline = useMemo(() => {
+    if (!permissionRequest || !declineOwner) return;
+    const mount = replyMount.current;
+    const current = () => !document.hidden && replyMount.current === mount &&
+      reviewedDeclineOwner(ref.current, permissionRequest) === declineOwner;
+    return {
+      async check() {
+        return current() && await canDenyPermissionWithFeedback(
+          permissionRequest.id, permissionRequest.session_id, true,
+        ) === true && current();
+      },
+      deny: () => handlePermissionDecision(permissionRequest, 'deny', undefined, declineOwner),
+    };
+  }, [permissionRequest, declineOwner]);
   const feedbackOption = useMemo<FeedbackOption | undefined>(() => {
     if (!permissionRequest || noteOwner === null) return;
     const mount = replyMount.current;
@@ -27333,6 +27371,7 @@ export function App() {
           stopping={stoppingRun(state, permissionRunner)}
           onStop={permissionRunner ? () => stopPermissionTurn(permissionRequest, permissionRunner) : undefined}
           feedback={feedbackOption}
+          reviewedDecline={reviewedDecline}
           onceOnly={localShellRequest || permissionRoot === null}
           onAcceptAllInChat={localShellRequest || permissionRoot === null ? undefined : () => handlePermissionDecision(permissionRequest, 'accept-all')}
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}

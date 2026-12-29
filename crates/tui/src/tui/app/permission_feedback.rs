@@ -3,6 +3,7 @@ use crate::tui::state::feedback::Form;
 use crate::tui::state::permission::StopSource;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::sync::Arc;
+use uuid::Uuid;
 use zeroize::Zeroize;
 
 impl Host {
@@ -18,6 +19,50 @@ impl Host {
         })
     }
 
+    fn owns_painted_tool(&self, request: Uuid) -> bool {
+        self.permission_stop_source()
+            .is_some_and(|owner| self.state.permission_stop_matches(&owner))
+            && self.can_grant_tool()
+            && self
+                .runtime
+                .permission_engine
+                .can_deny_with_feedback(request, self.session_id)
+    }
+
+    pub(super) fn reviewed_read_decline(&self, key: KeyEvent) -> Option<Uuid> {
+        let plain = match key.code {
+            KeyCode::Esc => key.modifiers.is_empty(),
+            KeyCode::Char('n' | 'N') => (key.modifiers - KeyModifiers::SHIFT).is_empty(),
+            _ => false,
+        };
+        if !plain || key.kind != KeyEventKind::Press {
+            return None;
+        }
+        let request = self.state.reviewed_read_prompt()?;
+        let runner = self.turn_runner.as_ref()?;
+        (self.same_tab_route(runner)
+            && Arc::ptr_eq(
+                &runner.config().permission_requester,
+                &self.runtime.permission_requester,
+            )
+            && self.owns_painted_tool(request))
+        .then_some(request)
+    }
+
+    pub(super) fn finish_permission_answer(
+        &mut self,
+        request: Uuid,
+        decision: PermissionDecision,
+        accepted: bool,
+    ) {
+        if accepted && decision == PermissionDecision::Deny {
+            self.state.followups.pause();
+        }
+        if !accepted {
+            self.state.permission_response_lost(request);
+        }
+    }
+
     /// A stop is for the job that opened the displayed tool request. It
     /// sends no permission response. The cancelled tool drops its own wait.
     pub(super) fn stop_permission_turn(&mut self, key: KeyEvent) -> bool {
@@ -27,16 +72,7 @@ impl Host {
         let Some(request) = self.state.permission_stop_request() else {
             return false;
         };
-        if key.kind == KeyEventKind::Press
-            && self
-                .permission_stop_source()
-                .is_some_and(|owner| self.state.permission_stop_matches(&owner))
-            && self.can_grant_tool()
-            && self
-                .runtime
-                .permission_engine
-                .can_deny_with_feedback(request, self.session_id)
-        {
+        if key.kind == KeyEventKind::Press && self.owns_painted_tool(request) {
             self.state.reset_interrupt();
             self.state.cancelling = true;
             self.state.suppress_repeat = true;

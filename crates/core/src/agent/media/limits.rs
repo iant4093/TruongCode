@@ -123,12 +123,14 @@ impl Count {
 struct Sample {
     counts: [Count; 4],
     bytes: usize,
+    current_tool_media: bool,
 }
 
 impl Sample {
     fn measure(messages: &[Message], previous: &HashSet<Uuid>) -> Self {
         let mut counts = [Count::default(); 4];
         let mut bytes = 0usize;
+        let mut current_tool_media = false;
         for row in messages {
             let current = !previous.contains(&row.id);
             for part in &row.parts {
@@ -144,6 +146,8 @@ impl Sample {
                     ..
                 } = part
                 {
+                    current_tool_media |= current
+                        && (!images.is_empty() || !documents.is_empty() || !recordings.is_empty());
                     counts[Kind::Image as usize].total += images.len();
                     counts[Kind::Pdf as usize].total += documents.len();
                     for data in images
@@ -160,7 +164,11 @@ impl Sample {
                 }
             }
         }
-        Self { counts, bytes }
+        Self {
+            counts,
+            bytes,
+            current_tool_media,
+        }
     }
 
     fn visible(&self) -> Kinds {
@@ -222,6 +230,12 @@ impl Limits {
 
     pub(super) fn retried(&self) -> bool {
         self.retried
+    }
+
+    /// Current uploads are reserved and remain in the count. A current
+    /// tool attachment may itself have been omitted, so check its origin too.
+    pub(super) fn removed_only_history(&self) -> bool {
+        !self.sent.current_tool_media && self.sent.counts.iter().all(|count| count.total == 0)
     }
 
     /// Ignore weaker concurrent observations. Never retain history or raw

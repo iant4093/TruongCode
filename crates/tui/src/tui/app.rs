@@ -3721,6 +3721,13 @@ impl Host {
                 } else {
                     None
                 };
+                // Only the direct key and its own resulting plain denial
+                // can decline identical, still-unseen parallel reads.
+                let reviewed = if local && !selected && !clipboard && permission_press.is_none() {
+                    self.reviewed_read_decline(key)
+                } else {
+                    None
+                };
                 let effects = self.state.route_platform_key(
                     key,
                     Instant::now(),
@@ -3758,8 +3765,23 @@ impl Host {
                     self.state.recheck_todos(guard.as_ref());
                 }
                 self.persist_view(prior_view, reset, confirm_tabs && local && !clipboard);
+                let reviewed = reviewed.filter(|_| effects.len() == 1);
                 for effect in effects {
                     match effect {
+                        Effect::AnswerPermission {
+                            request_id,
+                            decision: PermissionDecision::Deny,
+                        } if reviewed == Some(request_id) => {
+                            let accepted = self
+                                .runtime
+                                .permission_engine
+                                .decline_reviewed(request_id, self.session_id);
+                            self.finish_permission_answer(
+                                request_id,
+                                PermissionDecision::Deny,
+                                accepted,
+                            );
+                        }
                         Effect::Media {
                             session,
                             action:
@@ -4994,12 +5016,7 @@ impl Host {
                     .permission_engine
                     .respond(request_id, decision)
                     .await;
-                if accepted && decision == PermissionDecision::Deny {
-                    self.state.followups.pause();
-                }
-                if !accepted {
-                    self.state.permission_response_lost(request_id);
-                }
+                self.finish_permission_answer(request_id, decision, accepted);
             }
             Effect::AnswerQuestion {
                 question_id,

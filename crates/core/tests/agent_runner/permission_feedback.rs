@@ -193,6 +193,117 @@ impl Tool for IdentityProbe {
 
 struct Forward(Arc<dyn PermissionRequester>);
 
+struct Query(&'static str, PermissionAction);
+
+#[async_trait]
+impl Tool for Query {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(self.name(), "check one target", json!({"type":"object"}))
+    }
+    fn permission_action(&self) -> Option<PermissionAction> {
+        Some(self.1)
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        ctx.check_permission_with_description(
+            self.1,
+            args["path"].as_str().unwrap(),
+            args["note"].as_str().map(str::to_owned),
+        )
+        .await?;
+        Ok(ToolOutput::text("allowed"))
+    }
+}
+
+#[tokio::test]
+async fn reviewed_decline_coalesces_only_unseen_exact_read_siblings() {
+    for (name, action) in [
+        ("read", PermissionAction::Read),
+        ("glob", PermissionAction::Glob),
+        ("grep", PermissionAction::Grep),
+    ] {
+        let events = EventBus::new(32);
+        let mut rx = events.subscribe();
+        let engine = Arc::new(
+            PermissionEngine::new(events, Vec::new(), PermissionMode::Interactive).unwrap(),
+        );
+        let mut chunks = Vec::new();
+        for (id, path, note) in [
+            ("a", "one", "same"),
+            ("b", "two", "same"),
+            ("c", "one", "same"),
+            ("d", "one", "different"),
+            ("e", "./one", "same"),
+        ] {
+            chunks.push(call_start(id, name));
+            chunks.push(call_args(id, &json!({"path":path,"note":note}).to_string()));
+        }
+        chunks.push(done());
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(chunks),
+                Script::ok(vec![text("done"), done()]),
+            ])
+            .with_tools(vec![Arc::new(Query(name, action))])
+            .with_permission_requester(Arc::new(Forward(engine.clone()))),
+        );
+        let session = h.session_id;
+        let answer = async {
+            for (path, note) in [
+                ("one", "same"),
+                ("two", "same"),
+                ("one", "different"),
+                ("./one", "same"),
+            ] {
+                let AgentEvent::PermissionRequested { request } = rx.recv().await.unwrap() else {
+                    panic!("missing prompt")
+                };
+                assert_eq!(request.target, path);
+                assert_eq!(request.description.as_deref(), Some(note));
+                assert!(!engine.can_decline_reviewed(request.id, Uuid::new_v4()));
+                assert!(!engine.can_decline_reviewed(Uuid::new_v4(), session));
+                assert!(engine.can_decline_reviewed(request.id, session));
+                assert!(engine.can_decline_reviewed(request.id, session));
+                assert!(rx.try_recv().is_err());
+                assert!(!engine.decline_reviewed(request.id, Uuid::new_v4()));
+                assert!(engine.decline_reviewed(request.id, session));
+                assert!(!engine.can_decline_reviewed(request.id, session));
+                assert!(!engine.decline_reviewed(request.id, session));
+                assert_eq!(
+                    rx.recv().await.unwrap(),
+                    AgentEvent::PermissionResolved {
+                        request_id: request.id,
+                        decision: PermissionDecision::Deny
+                    }
+                );
+            }
+        };
+        let (out, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(biased; h.run("check"),answer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.unwrap().reason, TurnStopReason::Completed);
+        assert!(rx.try_recv().is_err());
+        assert!(engine.rules().is_empty());
+        let rows = h.messages();
+        assert_tool_calls_paired(&rows);
+        assert_eq!(rows[2].parts.len(), 5);
+        assert_eq!(h.requests()[1].messages[2], rows[2]);
+        for part in &rows[2].parts {
+            assert!(
+                matches!(part,MessagePart::ToolResult{is_error:true,cancelled:false,output,..}
+                if output.contains("permission denied") && !output.contains("left this note"))
+            );
+        }
+    }
+}
+
 #[async_trait]
 impl PermissionRequester for Forward {
     async fn request(
@@ -206,6 +317,161 @@ impl PermissionRequester for Forward {
         request: PermissionRequest,
     ) -> Result<(PermissionDecision, Option<PermissionFeedback>), PermissionError> {
         self.0.request_for_tool(request).await
+    }
+}
+
+#[tokio::test]
+async fn batch_probe_requires_a_live_dispatch_even_for_a_single_unanswered_read() {
+    let events = EventBus::new(32);
+    let mut rx = events.subscribe();
+    let engine =
+        Arc::new(PermissionEngine::new(events, Vec::new(), PermissionMode::Interactive).unwrap());
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![
+            call_start("single", "read"),
+            call_args("single", r#"{"path":"same"}"#),
+            done(),
+        ])])
+        .with_tools(vec![Arc::new(Query("read", PermissionAction::Read))])
+        .with_permission_requester(engine.clone()),
+    );
+    let session = h.session_id;
+    let cancel = h.cancel.clone();
+    let turn = h.run("probe");
+    tokio::pin!(turn);
+    let event = tokio::select! {
+        _ = &mut turn => panic!("read ended before review"),
+        event = rx.recv() => event.unwrap(),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("read prompt missing"),
+    };
+    let AgentEvent::PermissionRequested { request } = event else {
+        panic!("missing request")
+    };
+    assert!(engine.can_decline_reviewed(request.id, session));
+    assert!(engine.can_deny_with_feedback(request.id, session));
+    assert!(engine.is_prompt_pending(request.id));
+    assert!(rx.try_recv().is_err());
+    cancel.cancel();
+    assert!(!engine.can_decline_reviewed(request.id, session));
+    tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!engine.can_decline_reviewed(request.id, session));
+    assert!(!engine.is_prompt_pending(request.id));
+}
+
+#[tokio::test]
+async fn ordinary_replies_notes_unknown_tools_and_policy_changes_leave_each_prompt_intact() {
+    use opencode_core::permission::{
+        engine::{AgentPermissionPolicy, AgentPermissionRequester},
+        PermissionEffect, PermissionRule, PermissionScope,
+    };
+    for case in [
+        "plain", "checked", "note", "allow", "always", "changed", "unknown", "forced",
+    ] {
+        let events = EventBus::new(32);
+        let mut rx = events.subscribe();
+        let engine = Arc::new(
+            PermissionEngine::new(events, Vec::new(), PermissionMode::Interactive).unwrap(),
+        );
+        let ask = PermissionRule {
+            action: PermissionAction::Read,
+            pattern: "*".into(),
+            scope: PermissionScope::Project,
+            effect: PermissionEffect::Ask,
+        };
+        let policy: Arc<dyn PermissionRequester> = if case == "forced" {
+            Arc::new(AgentPermissionRequester::new(
+                engine.clone(),
+                AgentPermissionPolicy::new(PermissionScope::Project, vec![ask.clone()]).unwrap(),
+            ))
+        } else {
+            engine.clone()
+        };
+        let name = if case == "unknown" { "probe" } else { "read" };
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("a", name),
+                    call_args("a", r#"{"path":"same"}"#),
+                    call_start("b", name),
+                    call_args("b", r#"{"path":"same"}"#),
+                    done(),
+                ]),
+                Script::ok(vec![text("done"), done()]),
+            ])
+            .with_tools(vec![Arc::new(Query(name, PermissionAction::Read))])
+            .with_permission_requester(policy),
+        );
+        let session = h.session_id;
+        let answer = async {
+            let AgentEvent::PermissionRequested { request } = rx.recv().await.unwrap() else {
+                panic!("missing first prompt")
+            };
+            let id = request.id;
+            assert_eq!(
+                engine.can_decline_reviewed(id, session),
+                !matches!(case, "unknown" | "forced")
+            );
+            if case == "changed" {
+                engine.add_rule(ask).unwrap();
+                assert!(!engine.can_decline_reviewed(id, session));
+            }
+            let decision = match case {
+                "allow" => PermissionDecision::Allow,
+                "always" => PermissionDecision::AllowAlways,
+                _ => PermissionDecision::Deny,
+            };
+            assert!(match case {
+                "plain" | "allow" | "always" => engine.respond(id, decision).await,
+                "checked" => engine.respond_checked(id, decision, false).await,
+                "note" => engine.deny_with_feedback(
+                    id,
+                    session,
+                    PermissionFeedback::parse("just one").unwrap()
+                ),
+                _ => engine.decline_reviewed(id, session),
+            });
+            assert_eq!(
+                rx.recv().await.unwrap(),
+                AgentEvent::PermissionResolved {
+                    request_id: id,
+                    decision
+                }
+            );
+            let AgentEvent::PermissionRequested { request } = rx.recv().await.unwrap() else {
+                panic!("missing second prompt")
+            };
+            assert_ne!(request.id, id);
+            assert!(!engine.can_decline_reviewed(id, session));
+            assert!(engine.decline_reviewed(request.id, session));
+            assert_eq!(
+                rx.recv().await.unwrap(),
+                AgentEvent::PermissionResolved {
+                    request_id: request.id,
+                    decision: PermissionDecision::Deny
+                }
+            );
+        };
+        let (out, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(biased;h.run("probe"),answer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.unwrap().reason, TurnStopReason::Completed);
+        let rows = h.messages();
+        assert_tool_calls_paired(&rows);
+        for (index, part) in rows[2].parts.iter().enumerate() {
+            let MessagePart::ToolResult {
+                output, is_error, ..
+            } = part
+            else {
+                panic!("expected result")
+            };
+            assert_eq!(output.contains("just one"), case == "note" && index == 0);
+            assert_eq!(*is_error, index != 0 || !matches!(case, "allow" | "always"));
+        }
     }
 }
 

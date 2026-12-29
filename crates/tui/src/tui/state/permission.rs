@@ -147,6 +147,24 @@ impl AppState {
         (model_tool || self.ordinary_permission()).then_some(id)
     }
 
+    /// The arrow menu is painted only when the entire request and all
+    /// choices fit. A scrolled, clipped or selected prompt keeps the
+    /// ordinary single-request denial.
+    pub(in crate::tui) fn reviewed_read_prompt(&self) -> Option<Uuid> {
+        let id = self.permission_stop_request()?;
+        let request = &self.pending_permission.as_ref()?.request;
+        let view = self.permission_view?;
+        let menu = view.menu?;
+        (matches!(
+            request.action,
+            PermissionAction::Read | PermissionAction::Glob | PermissionAction::Grep
+        ) && view.id == id
+            && view.press.is_none()
+            && menu.choice.is_none()
+            && self.permission_menu(menu.screen) == Some(menu))
+        .then_some(id)
+    }
+
     fn ordinary_permission(&self) -> bool {
         self.overlay.is_none()
             && !self.directory_blurred

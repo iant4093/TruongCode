@@ -115,6 +115,7 @@ pub(crate) mod markdown_export;
 pub(crate) mod opencode_export;
 pub(crate) mod opencode_settings;
 mod permission_feedback;
+pub(crate) use permission_feedback::ReviewedDecline;
 pub(crate) mod permission_settings;
 pub(crate) mod project_approvals;
 pub(crate) mod recording_export;

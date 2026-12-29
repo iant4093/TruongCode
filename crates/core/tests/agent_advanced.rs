@@ -8539,6 +8539,274 @@ async fn media_recovery_keeps_current_uploads_and_original_tool_images_without_r
     );
 }
 
+fn payload_limit() -> ProviderError {
+    ProviderError::Http {
+        status: 413,
+        message: "request entity too large".into(),
+        retry_after: None,
+    }
+}
+
+fn history_image() -> ImageAttachment {
+    ImageAttachment {
+        media_type: "image/png".into(),
+        data: TOOL_SHOT_PNG_B64.into(),
+        name: None,
+    }
+}
+
+#[tokio::test]
+async fn a_second_payload_rejection_after_removing_history_can_compact_once() {
+    let probe = ProbeTool::new("probe");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("first answer"), done()]),
+            Script::ok(vec![
+                call_start("unique", "probe"),
+                call_args("unique", "{}"),
+                done(),
+            ]),
+            Script::launch_error(payload_limit()),
+            Script::launch_error(payload_limit()),
+            Script::ok(vec![text("old summary"), done()]),
+            Script::ok(vec![text("recovered"), done()]),
+        ])
+        .with_tools(vec![probe.tool()]),
+    );
+    h.run_with_images("earlier", vec![history_image()])
+        .await
+        .unwrap();
+    let prior = h.messages(h.session_id);
+    let out = h.run("keep this prompt").await.unwrap();
+    assert_eq!(out.steps, 4);
+    assert_eq!(out.final_text.as_deref(), Some("recovered"));
+    assert_eq!(probe.calls().len(), 1);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 6);
+    let has_image = |i: usize| {
+        requests[i]
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, MessagePart::Image { .. }))
+    };
+    assert!(has_image(2));
+    assert!(text_of(&requests[3].messages[0]).contains("Earlier image"));
+    assert!((3..6).all(|i| !has_image(i)));
+    assert!(requests[4].tools.is_empty());
+    assert!(!serde_json::to_string(&requests[4].messages)
+        .unwrap()
+        .contains("keep this prompt"));
+    assert_eq!(requests[5].messages[1..], requests[2].messages[2..]);
+    assert_eq!(text_of(&requests[5].messages[1]), "keep this prompt");
+    assert_eq!(requests[5].messages[3].role, Role::Tool);
+    assert_eq!(context_compacted(h.events()).len(), 1);
+    assert_eq!(h.messages(h.session_id)[..2], prior);
+}
+
+#[tokio::test]
+async fn historical_payload_fallback_requires_newly_stripped_text_and_two_exact_launch_errors() {
+    use opencode_core::agent::{AutoCompaction, CompactionOptions};
+    let error = |message: &str, delay| ProviderError::Http {
+        status: 413,
+        message: message.into(),
+        retry_after: delay,
+    };
+    let count = || error("Too many images", None);
+    let deferred = || error("request entity too large", Some(Duration::ZERO));
+    for case in [
+        "count first",
+        "count last",
+        "delay first",
+        "delay last",
+        "other status",
+        "manual",
+        "exhausted",
+        "upload",
+        "retained",
+        "signed",
+        "private",
+        "unfinished",
+        "native",
+        "streamed",
+        "charged",
+    ] {
+        let first = match case {
+            "count first" => count(),
+            "delay first" => deferred(),
+            _ => payload_limit(),
+        };
+        let second = match case {
+            "count last" => Script::launch_error(count()),
+            "delay last" => Script::launch_error(deferred()),
+            "other status" => Script::launch_error(ProviderError::Http {
+                status: 400,
+                message: "request entity too large".into(),
+                retry_after: None,
+            }),
+            "streamed" => Script::Items(vec![Ok(text("partial")), Err(payload_limit())]),
+            "charged" => Script::Items(vec![Ok(usage(31, 4)), Err(payload_limit())]),
+            _ => Script::launch_error(payload_limit()),
+        };
+        let mut h = harness(
+            Options::new(vec![
+                if case == "unfinished" {
+                    Script::launch_error(ProviderError::Other("interrupted".into()))
+                } else {
+                    Script::ok(vec![text("old answer"), done()])
+                },
+                Script::launch_error(first),
+                second,
+            ])
+            .with_max_steps(if case == "exhausted" { 2 } else { 6 }),
+        );
+        let config = h.runner.config().clone();
+        match case {
+            "manual" => {
+                h.runner = AgentRunner::new(config.with_auto_compaction(AutoCompaction::Manual))
+            }
+            "native" => {
+                h.runner = AgentRunner::new_with_compaction(
+                    config.clone(),
+                    CompactionOptions {
+                        native_models: vec![config.model.id],
+                        ..Default::default()
+                    },
+                )
+            }
+            _ => {}
+        }
+        let earlier = if case == "retained" { 2 } else { 1 };
+        assert_eq!(
+            h.run_with_images("old", vec![history_image(); earlier])
+                .await
+                .is_err(),
+            case == "unfinished"
+        );
+        if matches!(case, "signed" | "private") {
+            let part = if case == "signed" {
+                MessagePart::Reasoning {
+                    text: "thought".into(),
+                    signature: Some("signature".into()),
+                }
+            } else {
+                MessagePart::ProviderReplay(opencode_core::message::ProviderReplay {
+                    provider: "openai_responses".into(),
+                    data: json!({}),
+                })
+            };
+            h.store
+                .save_message(&Message::new(h.session_id, Role::Assistant, vec![part], 1))
+                .unwrap();
+        }
+        let current = if case == "upload" {
+            vec![history_image()]
+        } else {
+            vec![]
+        };
+        assert!(
+            h.run_with_images("pending", current).await.is_err(),
+            "{case}"
+        );
+        let requests = h.requests();
+        assert_eq!(requests.len(), 3, "{case}");
+        assert!(context_compacted(h.events()).is_empty(), "{case}");
+        let retained = requests[2]
+            .messages
+            .iter()
+            .flat_map(|row| &row.parts)
+            .filter(|p| matches!(p, MessagePart::Image { .. }))
+            .count();
+        assert_eq!(
+            retained,
+            usize::from(matches!(case, "upload" | "retained")),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn media_repair_expires_on_success_and_never_compacts_current_tool_media() {
+    for current_tool in [false, true] {
+        let mut scripts = vec![Script::ok(vec![text("old answer"), done()])];
+        if !current_tool {
+            scripts.push(Script::launch_error(payload_limit()));
+        }
+        let name = if current_tool {
+            "browser_screenshot"
+        } else {
+            "probe"
+        };
+        scripts.push(Script::ok(vec![
+            call_start("only", name),
+            call_args("only", "{}"),
+            done(),
+        ]));
+        if current_tool {
+            scripts.push(Script::launch_error(payload_limit()));
+        }
+        scripts.push(Script::launch_error(payload_limit()));
+        let mut h = harness(Options::new(scripts).with_tools(vec![
+            ProbeTool::new("probe").tool(),
+            Arc::new(ScreenshotResultTool),
+        ]));
+        if current_tool {
+            h.run("earlier").await.unwrap();
+        } else {
+            h.run_with_images("earlier", vec![history_image()])
+                .await
+                .unwrap();
+        }
+        assert!(h.run("pending").await.is_err());
+        assert_eq!(h.requests().len(), 4);
+        assert!(context_compacted(h.events()).is_empty());
+        assert_eq!(collect_tool_results(&h.messages(h.session_id)).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn repeated_body_limits_and_cancellation_cannot_extend_the_overflow_budget() {
+    let reject = || Script::launch_error(payload_limit());
+    let old = || Script::ok(vec![text("old answer"), done()]);
+    let mut h = harness(Options::new(vec![
+        old(),
+        reject(),
+        reject(),
+        Script::ok(vec![text("summary"), done()]),
+        reject(),
+    ]));
+    h.run_with_images("earlier", vec![history_image()])
+        .await
+        .unwrap();
+    assert!(h.run("pending").await.is_err());
+    assert_eq!(h.requests().len(), 5);
+    assert_eq!(context_compacted(h.events()).len(), 1);
+
+    let stalled = Arc::new(GatedStallProvider::new());
+    let mut h = harness(
+        Options::new(vec![old(), reject(), reject()])
+            .with_subagent(SubagentConfig::new(stalled.clone(), cheap_model())),
+    );
+    h.run_with_images("earlier", vec![history_image()])
+        .await
+        .unwrap();
+    let runner = h.runner.clone();
+    let cancel = async {
+        stalled.started.notified().await;
+        runner.cancel();
+    };
+    let (out, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(h.run("pending"), cancel)
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.unwrap().reason, TurnStopReason::Cancelled);
+    assert_eq!(stalled.requests().len(), 1);
+    assert_eq!(h.requests().len(), 3);
+    assert!(context_compacted(h.events()).is_empty());
+    assert_eq!(h.messages(h.session_id).len(), 3);
+}
+
 #[tokio::test]
 async fn media_recovery_skips_current_only_requests_and_never_loops() {
     let failure = || {
@@ -8661,6 +8929,130 @@ async fn identical_failures_stop_reprompting_until_the_request_or_turn_changes()
     h.run("again").await.unwrap();
     assert_eq!(denied.requests().len(), 5);
     assert!(write.records().is_empty());
+}
+
+#[tokio::test]
+async fn only_three_identical_denied_batches_suppress_the_next_pair_of_writes() {
+    let denied = Arc::new(RecordingRequester::new(PermissionDecision::Deny));
+    let write = FileWriteTool::new();
+    let attempt = |id: &str, first: &str, second: &str| {
+        let other = format!("{id}-other");
+        Script::ok(vec![
+            call_start(id, "write"),
+            call_args(id, &json!({"path":first,"content":"x"}).to_string()),
+            call_start(&other, "write"),
+            call_args(&other, &json!({"path":second,"content":"y"}).to_string()),
+            done(),
+        ])
+    };
+    let mut h = harness(
+        Options::new(vec![
+            attempt("a", "one", "two"),
+            attempt("b", "one", "two"),
+            attempt("c", "one", "two"),
+            attempt("d", "one", "two"),
+            attempt("e", "one", "changed"),
+            attempt("f", "one", "two"),
+            attempt("g", "one", "two"),
+            attempt("h", "one", "two"),
+            Script::ok(vec![text("ask"), done()]),
+            attempt("i", "one", "two"),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_max_steps(12)
+        .with_tools(vec![write.tool()])
+        .with_permission_requester(denied.clone()),
+    );
+    h.run("attempt").await.unwrap();
+    let results = collect_tool_results(&h.messages(h.session_id));
+    assert_eq!(results.len(), 16);
+    for (index, pair) in results.chunks_exact(2).enumerate() {
+        let id = ["a", "b", "c", "d", "e", "f", "g", "h"][index];
+        assert_eq!(pair[0].call_id, id);
+        assert_eq!(pair[1].call_id, format!("{id}-other"));
+        for result in pair {
+            assert_eq!(result.name, "write");
+            assert!(result.is_error && !result.truncated);
+            assert_eq!(result.output.contains("three consecutive"), index == 3);
+        }
+    }
+    assert_eq!(denied.requests().len(), 14);
+    h.run("again").await.unwrap();
+    assert_eq!(denied.requests().len(), 16);
+    assert!(write.records().is_empty());
+}
+
+#[tokio::test]
+async fn repeated_batches_can_reuse_ids_on_distinct_assistant_messages() {
+    let denied = Arc::new(RecordingRequester::new(PermissionDecision::Deny));
+    let write = FileWriteTool::new();
+    let mut scripts = (0..4)
+        .map(|_| {
+            Script::ok(vec![
+                call_start("first", "write"),
+                call_args("first", r#"{"path":"one","content":"a"}"#),
+                call_start("second", "write"),
+                call_args("second", r#"{"path":"two","content":"b"}"#),
+                done(),
+            ])
+        })
+        .collect::<Vec<_>>();
+    scripts.push(Script::ok(vec![text("done"), done()]));
+    let mut h = harness(
+        Options::new(scripts)
+            .with_tools(vec![write.tool()])
+            .with_permission_requester(denied.clone()),
+    );
+    h.run("attempt").await.unwrap();
+    let requests = h.requests();
+    assert_eq!(requests.len(), 5);
+    let results = collect_tool_results(&requests[4].messages);
+    assert_eq!(results.len(), 8);
+    for (index, pair) in results.chunks_exact(2).enumerate() {
+        assert_eq!(pair[0].call_id, "first");
+        assert_eq!(pair[1].call_id, "second");
+        for result in pair {
+            assert!(result.is_error);
+            assert_eq!(result.output.contains("three consecutive"), index == 3);
+        }
+    }
+    assert_eq!(denied.requests().len(), 6);
+    assert!(write.records().is_empty());
+}
+
+#[tokio::test]
+async fn a_successful_read_beside_a_denied_write_leaves_repeated_batches_eligible() {
+    let denied = Arc::new(RecordingRequester::new(PermissionDecision::Deny));
+    let write = FileWriteTool::new();
+    let read = ProbeTool::new("read");
+    let mut scripts = (0..4)
+        .map(|step| {
+            let a = format!("write-{step}");
+            let b = format!("read-{step}");
+            Script::ok(vec![
+                call_start(&a, "write"),
+                call_args(&a, r#"{"path":"one","content":"x"}"#),
+                call_start(&b, "read"),
+                call_args(&b, r#"{"path":"two"}"#),
+                done(),
+            ])
+        })
+        .collect::<Vec<_>>();
+    scripts.push(Script::ok(vec![text("done"), done()]));
+    let mut h = harness(
+        Options::new(scripts)
+            .with_tools(vec![write.tool(), read.tool()])
+            .with_permission_requester(denied.clone()),
+    );
+    h.run("attempt").await.unwrap();
+    assert_eq!(denied.requests().len(), 4);
+    assert_eq!(read.calls().len(), 4);
+    assert!(write.records().is_empty());
+    let results = collect_tool_results(&h.messages(h.session_id));
+    assert_eq!(results.len(), 8);
+    assert!(results
+        .chunks_exact(2)
+        .all(|pair| pair[0].is_error && !pair[1].is_error));
 }
 
 #[tokio::test]
@@ -9912,6 +10304,73 @@ async fn early_summary_overlaps_a_tool_before_the_threshold_and_bounds_the_commi
             .messages
             .iter()
             .any(|m| text_of(m) == "current instructions"));
+        assert!(errors(h.events()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn automatic_summary_preserves_a_closed_parallel_tail_without_replaying_tools() {
+    use opencode_core::agent::CompactionOptions;
+    for keep_tokens in [None, Some(0), Some(100_000)] {
+        let probe = ProbeTool::new("inspect");
+        let mut h = harness(Options::new(Vec::new()).with_tools(vec![probe.tool()]));
+        let provider = Arc::new(ScriptedProvider {
+            direct: true,
+            ..ScriptedProvider::new(vec![
+                preparation_tool("initial", "inspect", 100),
+                preparation_tool("second", "inspect", 200),
+                Script::ok(vec![
+                    text("Checking both"),
+                    call_start("left", "inspect"),
+                    call_args("left", r#"{"side":"left"}"#),
+                    call_start("right", "inspect"),
+                    call_args("right", r#"{"side":"right"}"#),
+                    usage(79_999, 1),
+                    done(),
+                ]),
+                Script::ok(vec![text("prior work"), done()]),
+                Script::ok(vec![text("complete"), usage(100, 1), done()]),
+                Script::ok(vec![text("next answer"), done()]),
+            ])
+        });
+        let mut config = h.runner.config().clone();
+        config.provider = provider.clone();
+        config.model = ModelSpec {
+            id: "claude-haiku-5-5".into(),
+            provider: "anthropic".into(),
+            context_window: 1_000_000,
+            ..default_model()
+        };
+        h.runner = AgentRunner::new_with_compaction(
+            config,
+            CompactionOptions {
+                keep_tokens,
+                ..Default::default()
+            },
+        );
+        assert_eq!(h.runner.compaction_budget().unwrap().trigger_tokens, 80_000);
+        assert_eq!(h.run("Check both files").await.unwrap().steps, 4);
+        h.run("next").await.unwrap();
+        let history = h.messages(h.session_id);
+        assert_eq!(history.len(), 11);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 6);
+        assert!(requests[3].tools.is_empty());
+        let split = if keep_tokens.is_some() { 7 } else { 3 };
+        assert_eq!(requests[3].messages.len(), split + 1);
+        assert_eq!(&requests[3].messages[..split], &history[..split]);
+        let next = &requests[4].messages;
+        assert_eq!(next[0], history[7]);
+        // Messages requires a user first, even when retaining only tool batches.
+        assert_eq!(next[0].role, Role::User);
+        assert!(matches!(&next[0].parts[..], [MessagePart::Compaction {
+            summary, compacted_up_to_message_id
+        }] if summary == "prior work" && *compacted_up_to_message_id == history[split-1].id));
+        assert_eq!(&next[1..], &history[split..7]);
+        assert_eq!(&requests[5].messages[..next.len()], next);
+        assert_eq!(text_of(requests[5].messages.last().unwrap()), "next");
+        assert_eq!(probe.calls().len(), 4);
+        assert_eq!(context_compacted(h.events()).len(), 1);
         assert!(errors(h.events()).is_empty());
     }
 }

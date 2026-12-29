@@ -15,7 +15,7 @@ use opencode_core::permission::PermissionDecision;
 use opencode_integrations::config::discovery;
 use tauri::{Manager, State};
 
-use crate::app::AppRuntime;
+use crate::app::{AppRuntime, ReviewedDecline};
 use crate::attachments::{
     read_image_attachment as read_image_attachment_file,
     read_pdf_attachment as read_pdf_attachment_file, AttachmentInput, ReadImageAttachment,
@@ -527,12 +527,26 @@ pub async fn steer_session_prompt(
 
 /// Answer a pending permission request with `allow`, `allow_always` or `deny`.
 #[tauri::command]
-pub async fn reply_permission(
+pub async fn reply_permission<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
     request_id: String,
     decision: PermissionDecision,
     automatic: Option<bool>,
+    reviewed_session_id: Option<String>,
 ) -> Result<bool, String> {
+    if let Some(session) = reviewed_session_id {
+        // A stale reviewed denial must not fall through to a different
+        // runtime or retry as an ordinary reply.
+        return Ok(decision == PermissionDecision::Deny
+            && !automatic.unwrap_or(false)
+            && state
+                .inner()
+                .reviewed_decline(&request_id, &session, ReviewedDecline::Deny, || {
+                    visible_main_document(&webview)
+                })
+                .await);
+    }
     state
         .inner()
         .reply_checked_permission(&request_id, decision, automatic.unwrap_or(false))
@@ -541,11 +555,21 @@ pub async fn reply_permission(
 
 /// Probe only a displayed tool request. No prompt data leaves the host.
 #[tauri::command]
-pub async fn can_deny_permission_with_feedback(
+pub async fn can_deny_permission_with_feedback<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
     request_id: String,
     session_id: String,
+    reviewed_batch: Option<bool>,
 ) -> Result<bool, String> {
+    if reviewed_batch == Some(true) {
+        return Ok(state
+            .inner()
+            .reviewed_decline(&request_id, &session_id, ReviewedDecline::Probe, || {
+                visible_main_document(&webview)
+            })
+            .await);
+    }
     Ok(state
         .inner()
         .permission_feedback(&request_id, &session_id, None)

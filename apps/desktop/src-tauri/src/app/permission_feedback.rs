@@ -1,8 +1,101 @@
-//! Optional text on an explicit denial. No approval, remote-control,
-//! automatic reply or detached/background session uses these commands.
-use super::{AppRuntime, Ordering, Uuid};
+//! Explicit foreground denials, with either a note or a reviewed tool batch.
+//! No approval, remote-control, automatic reply or detached/background session
+//! uses either path.
+use super::{AppRuntime, Inner, Ordering, PermissionAction, PermissionRequest, RunningTurn, Uuid};
+use opencode_core::permission::engine::requires_one_time_consent;
+
+pub(crate) enum ReviewedDecline {
+    Probe,
+    Deny,
+}
+
+fn reviewed_read(request: &PermissionRequest) -> bool {
+    let target = request.target.trim();
+    matches!(
+        request.action,
+        PermissionAction::Read | PermissionAction::Glob | PermissionAction::Grep
+    ) && request.target.len() <= 4096
+        && request
+            .description
+            .as_ref()
+            .is_none_or(|text| text.len() <= 4096)
+        && !requires_one_time_consent(request.action, target)
+        && !target
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '*' | '•'))
+        && !matches!(
+            target.to_ascii_lowercase().as_str(),
+            "[hidden]" | "<hidden>" | "[redacted]" | "<redacted>"
+        )
+}
 
 impl AppRuntime {
+    /// Validate the displayed tool under the same lock as delivery. Manual
+    /// workspace requests have no active tool, even if the chat is busy.
+    fn reviewed_tool_turn<'a>(
+        &self,
+        state: &'a Inner,
+        request: Uuid,
+        session: Uuid,
+        eligible: impl Fn(&PermissionRequest) -> bool,
+    ) -> Option<&'a RunningTurn> {
+        let turn = state.steerable_turn()?;
+        let engine = &turn.runtime.permission_engine;
+        if session != turn.session_id
+            || state.display_switching
+            || state.transitioning
+            || turn.document != self.review_window.load(Ordering::Acquire)
+            || !engine.can_deny_with_feedback(request, session)
+            || !self.pending_permissions.lock().is_ok_and(|list| {
+                list.iter().any(|r| {
+                    r.id == request
+                        && r.session_id == session
+                        && !r.target.trim().is_empty()
+                        && eligible(r)
+                })
+            })
+            || state.check_local_root(&turn.runtime).is_err()
+            || turn.owner.read(&turn.runtime).is_err()
+        {
+            return None;
+        }
+        Some(turn)
+    }
+
+    pub(crate) async fn reviewed_decline(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        action: ReviewedDecline,
+        visible: impl Fn() -> bool,
+    ) -> bool {
+        let (Ok(request), Ok(session)) = (Uuid::parse_str(request_id), Uuid::parse_str(session_id))
+        else {
+            return false;
+        };
+        if request.is_nil()
+            || session.is_nil()
+            || request.to_string() != request_id
+            || session.to_string() != session_id
+            || !visible()
+        {
+            return false;
+        }
+        let state = self.inner.lock().await;
+        let Some(turn) = self.reviewed_tool_turn(&state, request, session, reviewed_read) else {
+            return false;
+        };
+        let engine = &turn.runtime.permission_engine;
+        visible()
+            && !turn.runner.is_cancelled()
+            && turn.document == self.review_window.load(Ordering::Acquire)
+            && engine.can_decline_reviewed(request, session)
+            && match action {
+                ReviewedDecline::Probe => true,
+                ReviewedDecline::Deny => engine.decline_reviewed(request, session),
+            }
+    }
+
     pub(crate) async fn permission_feedback(
         &self,
         request_id: &str,
@@ -13,28 +106,11 @@ impl AppRuntime {
         else {
             return false;
         };
-        // Hold the display lock through synchronous acceptance. A delayed
-        // reply must not cross an owner, workspace or main document change.
         let state = self.inner.lock().await;
-        let Some(turn) = state.steerable_turn() else {
+        let Some(turn) = self.reviewed_tool_turn(&state, request, session, |_| true) else {
             return false;
         };
         let engine = &turn.runtime.permission_engine;
-        if session != turn.session_id
-            || state.display_switching
-            || state.transitioning
-            || turn.document != self.review_window.load(Ordering::Acquire)
-            || !engine.can_deny_with_feedback(request, session)
-            || !self.pending_permissions.lock().is_ok_and(|list| {
-                list.iter().any(|r| {
-                    r.id == request && r.session_id == session && !r.target.trim().is_empty()
-                })
-            })
-            || state.check_local_root(&turn.runtime).is_err()
-            || turn.owner.read(&turn.runtime).is_err()
-        {
-            return false;
-        }
         let Some(text) = text else { return true };
         let Some(note) = turn.runtime.permission_feedback(text) else {
             return false;

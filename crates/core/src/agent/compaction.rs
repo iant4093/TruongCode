@@ -272,8 +272,12 @@ pub(super) fn is_context_overflow(error: &ProviderError) -> bool {
     super::InputLimit::from_error(error) == Some(super::InputLimit::Context)
 }
 
-/// Split only at a user boundary. In particular a tool call and its results
-/// can never land on opposite sides. A prior summary alone is not a useful
+/// Cap the serialized tail at one eighth of the token window in bytes.
+fn tail_budget(window: u32) -> usize {
+    (window as usize / 8).min(48 * 1024)
+}
+
+/// Split only at a user boundary. A prior summary alone is not a useful
 /// prefix to summarize again.
 fn summary_prefix(
     view: &[Message],
@@ -311,7 +315,7 @@ fn summary_prefix(
         // Use a conservative byte budget, not an assumed tokenizer. Writing
         // into a fixed slice stops oversized media without allocating a
         // second serialized transcript. Keep at most 48 KiB.
-        let budget = (window as usize / 8).min(48 * 1024);
+        let budget = tail_budget(window);
         let mut buffer = vec![0_u8; budget];
         if serde_json::to_writer(buffer.as_mut_slice(), &view[split..]).is_err() {
             return view;
@@ -537,16 +541,43 @@ impl AgentRunner {
             },
             _ => config.model.input_window(),
         };
-        let prefix = summary_prefix(view, trigger, window, self.compaction.keep_tokens);
+        let mut prefix = summary_prefix(view, trigger, window, self.compaction.keep_tokens);
+        if prefix.is_empty() {
+            return CompactionAttempt::NothingToCompact;
+        }
+        if let Some(compactor) = self.native_compactor() {
+            return self
+                .compact_natively(history, projection.as_deref(), prefix.len(), compactor)
+                .await;
+        }
+        // Always prefer an intact exchange. A long task with no intervening
+        // prompt may still have a useful, fully settled tool suffix.
+        if trigger == CompactionTrigger::Automatic
+            && self.compaction.keep_tokens.is_none()
+            && prefix.len() == view.len()
+        {
+            // A tool PDF or recording can still be live outside its saved
+            // receipt. Never retain a new reference to such a payload.
+            let media_tools = config
+                .tools
+                .iter()
+                .filter(|tool| {
+                    super::tool_documents::resource_call(tool.as_ref())
+                        || super::tool_documents::mcp_call(tool.as_ref())
+                })
+                .map(|tool| tool.name())
+                .collect::<std::collections::HashSet<_>>();
+            if let Some(split) =
+                retention::batch_split(view, session_id, tail_budget(window), |name| {
+                    media_tools.contains(name)
+                })
+            {
+                prefix = &view[..split];
+            }
+        }
         let Some(cutoff) = prefix.last().map(|message| message.id) else {
             return CompactionAttempt::NothingToCompact;
         };
-        if let Some(compactor) = self.native_compactor() {
-            let split = prefix.len();
-            return self
-                .compact_natively(history, projection.as_deref(), split, compactor)
-                .await;
-        }
         let prepared = match prepared {
             Some(draft) if trigger == CompactionTrigger::Automatic => {
                 draft

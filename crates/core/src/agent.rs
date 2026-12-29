@@ -149,7 +149,7 @@ mod continuation;
 mod delegation;
 pub use delegation::{contains_background_result, starts_with_background_result};
 mod dispatch;
-pub(crate) use dispatch::feedback::permission_reply;
+pub(crate) use dispatch::feedback::{permission_reply, ReadReview};
 mod error;
 mod file_commit;
 mod foreground_wait;

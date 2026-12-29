@@ -865,6 +865,53 @@ async fn dropping_queued_request_removes_it_without_events() {
 }
 
 #[tokio::test]
+async fn reviewed_decline_requires_the_exact_visible_identity_and_leaves_manual_siblings_alone() {
+    let (engine, mut rx) = interactive(vec![]);
+    let first = request(PermissionAction::Read, "same");
+    let second = PermissionRequest {
+        id: Uuid::new_v4(),
+        ..first.clone()
+    };
+    let third = PermissionRequest {
+        id: Uuid::new_v4(),
+        ..first.clone()
+    };
+    let mut one = Box::pin(engine.request_for_tool(first.clone()));
+    let mut two = Box::pin(engine.request_for_tool(second.clone()));
+    let mut three = Box::pin(engine.prompt(third.clone()));
+    assert!(futures::poll!(one.as_mut()).is_pending());
+    assert!(futures::poll!(two.as_mut()).is_pending());
+    assert!(futures::poll!(three.as_mut()).is_pending());
+    assert!(!engine.can_decline_reviewed(first.id, first.session_id));
+    assert!(!engine.can_decline_reviewed(second.id, second.session_id));
+    assert!(!engine.decline_reviewed(first.id, Uuid::new_v4()));
+    assert!(!engine.decline_reviewed(second.id, second.session_id));
+    for row in [&first, &second, &third] {
+        assert!(!engine.can_decline_reviewed(row.id, row.session_id));
+        assert_eq!(
+            next_event(&mut rx).await,
+            AgentEvent::PermissionRequested {
+                request: row.clone()
+            }
+        );
+        assert!(engine.decline_reviewed(row.id, row.session_id));
+        assert!(!engine.decline_reviewed(row.id, row.session_id));
+        assert_eq!(
+            next_event(&mut rx).await,
+            AgentEvent::PermissionResolved {
+                request_id: row.id,
+                decision: PermissionDecision::Deny
+            }
+        );
+    }
+    assert_eq!(one.await.unwrap(), (PermissionDecision::Deny, None));
+    assert_eq!(two.await.unwrap(), (PermissionDecision::Deny, None));
+    assert_eq!(three.await.unwrap(), PermissionDecision::Deny);
+    assert!(engine.rules().is_empty());
+    assert_no_event(&mut rx);
+}
+
+#[tokio::test]
 async fn cancellation_token_cancels_presented_and_queued_requests() {
     let events = EventBus::new(64);
     let mut receiver = events.subscribe();

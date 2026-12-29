@@ -45,6 +45,17 @@ async fn desktop_feedback_is_one_explicit_refusal_in_the_call_result_not_an_appr
     let probe = json!({"requestId":id,"sessionId":session});
     let args = |value: &str| json!({"requestId":id,"sessionId":session,"feedback":value});
     let guidance = "keep the draft in memory";
+    // A tool that supports a refusal note need not be a batch read.
+    assert_eq!(
+        invoke_ipc(
+            &main,
+            "reply_permission",
+            json!({
+                "requestId":id, "decision":"deny", "reviewedSessionId":session,
+            })
+        ),
+        Ok(json!(false))
+    );
     assert_eq!(invoke_ipc(&main, check, probe.clone()), Ok(json!(true)));
     assert!(invoke_ipc(&settings, check, probe.clone()).is_err());
     assert!(invoke_ipc(&settings, deny, args(guidance)).is_err());
@@ -165,4 +176,186 @@ async fn desktop_feedback_cannot_follow_a_background_turn_a_replaced_document_or
     assert_eq!(non_title_requests(&provider).len(), 1);
     runtime.shutdown().await;
     provider.shutdown().await;
+}
+
+fn paired_queries(name: &str) -> Vec<String> {
+    let args = match name {
+        "read" => json!({"path":"demo.txt"}),
+        "list" => json!({}),
+        "glob" => json!({"pattern":"*.txt"}),
+        "grep" => json!({"pattern":"sample"}),
+        _ => panic!("unexpected query"),
+    };
+    let mut frames = tool_use_turn("query-a", name, &args);
+    let second = tool_use_turn("query-b", name, &args);
+    frames.splice(
+        4..4,
+        second[1..4]
+            .iter()
+            .map(|frame| frame.replace(r#""index":0"#, r#""index":1"#)),
+    );
+    frames
+}
+
+async fn deny_pair(name: &str, reviewed: bool) {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(paired_queries(name)),
+        ScriptedTurn::new(text_turn("Done.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::write(fixture.workspace.join("demo.txt"), "sample text").unwrap();
+    std::fs::create_dir_all(fixture.paths.global_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nread = 'ask'\nglob = 'ask'\ngrep = 'ask'\n",
+    )
+    .unwrap();
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&runtime));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let settings = WebviewWindowBuilder::new(&app, "settings", Default::default())
+        .build()
+        .unwrap();
+    let session = runtime
+        .send_prompt("inspect examples")
+        .await
+        .unwrap()
+        .session_id;
+    let id = requested(&sink).await;
+    wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::ToolCallStarted { call_id, .. } if call_id == "query-b"),
+        EVENT_TIMEOUT,
+    ).await.unwrap();
+    let cmd = "reply_permission";
+    let args = json!({"requestId":id,"decision":"deny","reviewedSessionId":session});
+    assert!(invoke_ipc(&settings, cmd, args.clone()).is_err());
+    let probe = "can_deny_permission_with_feedback";
+    let batch = json!({"requestId":id,"sessionId":session,"reviewedBatch":true});
+    assert!(invoke_ipc(&settings, probe, batch.clone()).is_err());
+    assert_eq!(
+        invoke_ipc(&main, probe, json!({"requestId":id,"sessionId":session})),
+        Ok(json!(true))
+    );
+    // List uses the same Read action and supports a note, but does not
+    // participate in query batches. A forged reviewed write must not claim it.
+    for _ in 0..2 {
+        assert_eq!(
+            invoke_ipc(&main, probe, batch.clone()),
+            Ok(json!(name != "list"))
+        );
+    }
+    if name == "list" {
+        assert_eq!(invoke_ipc(&main, cmd, args.clone()), Ok(json!(false)));
+    }
+    for (key, value) in [
+        ("requestId", json!("malformed")),
+        ("requestId", json!(Uuid::new_v4())),
+        ("reviewedSessionId", json!(Uuid::nil())),
+        ("reviewedSessionId", json!(Uuid::new_v4())),
+        ("reviewedSessionId", json!(session.simple().to_string())),
+        ("decision", json!("allow")),
+        ("decision", json!("allow_always")),
+        ("automatic", json!(true)),
+    ] {
+        let mut invalid = args.clone();
+        invalid[key] = value;
+        assert_eq!(invoke_ipc(&main, cmd, invalid), Ok(json!(false)));
+    }
+    let visible = std::cell::Cell::new(true);
+    assert!(
+        !runtime
+            .reviewed_decline(
+                &id,
+                &session.to_string(),
+                crate::app::ReviewedDecline::Deny,
+                || visible.replace(false)
+            )
+            .await
+    );
+    if name == "read" {
+        runtime.new_session().await.unwrap();
+        assert_eq!(invoke_ipc(&main, probe, batch.clone()), Ok(json!(false)));
+        assert_eq!(invoke_ipc(&main, cmd, args.clone()), Ok(json!(false)));
+        runtime.load_session(&session.to_string()).await.unwrap();
+    }
+    assert!(runtime.check_permission_pending(&id).await.unwrap());
+    if reviewed {
+        assert_eq!(invoke_ipc(&main, cmd, args.clone()), Ok(json!(true)));
+    } else {
+        assert_eq!(
+            invoke_ipc(&main, cmd, json!({"requestId":id, "decision":"deny"})),
+            Ok(json!(true))
+        );
+        let second = wait_for_event(
+            &sink,
+            |event| matches!(event, AgentEvent::PermissionRequested {request} if request.id.to_string()!=id),
+            EVENT_TIMEOUT,
+        ).await.unwrap();
+        let AgentEvent::PermissionRequested { request } = second else {
+            unreachable!()
+        };
+        assert!(runtime
+            .reply_permission(&request.id.to_string(), PermissionDecision::Deny)
+            .await
+            .unwrap());
+    }
+    assert_eq!(invoke_ipc(&main, probe, batch), Ok(json!(false)));
+    assert_eq!(invoke_ipc(&main, cmd, args), Ok(json!(false)));
+    assert!(matches!(
+        wait_for_turn_finished(&sink, session, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            steps: 2,
+            ..
+        }
+    ));
+    let events = sink.events();
+    let count = if reviewed { 1 } else { 2 };
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::PermissionRequested { .. }))
+            .count(),
+        count
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                AgentEvent::PermissionResolved {
+                    decision: PermissionDecision::Deny,
+                    ..
+                }
+            ))
+            .count(),
+        count
+    );
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].matches("permission denied").count(), 2);
+    assert!(!requests[1].contains("sample text"));
+    assert!(runtime.pending_permissions().await.is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_reviewed_decline_finishes_queued_duplicate_tool_queries() {
+    for name in ["read", "glob", "grep"] {
+        deny_pair(name, true).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_read_denial_keeps_the_next_request_for_review() {
+    deny_pair("read", false).await;
+    deny_pair("list", false).await;
 }

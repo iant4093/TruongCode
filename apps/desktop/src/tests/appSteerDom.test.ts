@@ -1188,6 +1188,137 @@ it.each(['parent', 'child', 'replaced'])(
   },
 );
 
+async function reviewQuery(options: {
+  request?: Partial<Extract<AgentEvent, { type: 'permission_requested' }>['request']>;
+  capability?: boolean | Promise<boolean>; batch?: boolean | Promise<boolean>; label?: string; confirmed?: boolean;
+} = {}) {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  const metadata = { currentWindow: { label: 'main' }, currentWebview: { label: options.label ?? 'main' } };
+  vi.stubGlobal('__TAURI_INTERNALS__', { metadata });
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'can_deny_permission_with_feedback') {
+      return args.reviewedBatch ? options.batch ?? options.capability ?? true : options.capability ?? true;
+    }
+    if (name === 'reply_permission') return options.confirmed ?? true;
+    if (name === 'check_permission_pending') return true;
+    if (name === 'deny_permission_with_feedback') return true;
+    return invoke(name, args);
+  });
+  await mount(busy({ sessions: [session(), session({ id: SESSION_ID_2 }),
+    session({ id: CHILD_SESSION_ID, parent_id: SESSION_ID_2 })],
+    running_session_ids: [SESSION_ID, SESSION_ID_2, CHILD_SESSION_ID] }));
+  await emit({ type: 'permission_requested', request: { ...livePermission, ...options.request } });
+  return metadata;
+}
+
+const plainDeny = { requestId: livePermission.id, decision: 'deny' };
+const reviewedDeny = { ...plainDeny, reviewedSessionId: SESSION_ID };
+const denyQuery = () => get('[data-decision=deny]');
+const batchCopy = 'identical checks waiting in this batch';
+
+it.each([['read', 'click'], ['glob', 'n'], ['grep', 'Escape']] as const)(
+  'marks an explicit %s denial via %s as reviewed only once', async (action, key) => {
+    await reviewQuery({ request: { action } });
+    const deny = denyQuery();
+    expect(deny.textContent).toContain(batchCopy);
+    expect(bridge.invoke.mock.calls.filter(([name, args]) =>
+      name === 'can_deny_permission_with_feedback' && args.reviewedBatch)).toEqual([
+      ['can_deny_permission_with_feedback', { requestId: livePermission.id, sessionId: SESSION_ID, reviewedBatch: true }],
+    ]);
+    await act(async () => {
+      deny.focus();
+      for (const flags of [{ repeat: true }, { isComposing: true }]) {
+        deny.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true, ...flags }));
+      }
+    });
+    expect(permissionActions()).toEqual([]);
+    await act(async () => {
+      if (key === 'click') deny.click();
+      else deny.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+      deny.click();
+    });
+    expect(permissionActions()).toEqual([['reply_permission', reviewedDeny]]);
+    expect(denyQuery()).toBeNull();
+    expect(sends()).toEqual([]);
+  },
+);
+
+it.each([
+  ['secondary view', { label: 'settings' }], ['unverified tool', { capability: false }],
+  ['feedback-only tool', { batch: false }],
+  ['background chat', { request: { session_id: SESSION_ID_2 } }],
+  ['independent child', { request: { session_id: CHILD_SESSION_ID } }],
+  ['hidden target', { request: { target: '[hidden]' } }],
+  ['one time read', { request: { target: 'history://calls/example' } }],
+  ['MCP', { request: { target: 'mcp-skill://load/demo:example' } }],
+  ['manual preview', { request: { description: 'Preview the selected workspace file for a chat attachment.' } }],
+  ['edit', { request: { action: 'edit' } }],
+  ['oversized', { request: { target: '界'.repeat(1366) } }],
+] as const)('sends an ordinary single refusal for a %s', async (_label, options) => {
+  await reviewQuery(options);
+  const deny = denyQuery();
+  expect(deny.textContent).not.toContain(batchCopy);
+  await act(async () => deny.click());
+  expect(permissionActions()).toEqual([['reply_permission', plainDeny]]);
+});
+
+it('does not promote an early denial while the host is still identifying the tool', async () => {
+  let resolve!: (result: boolean) => void;
+  await reviewQuery({ capability: new Promise<boolean>(done => { resolve = done; }) });
+  expect(denyQuery().textContent).not.toContain(batchCopy);
+  await act(async () => denyQuery().click());
+  await act(async () => resolve(true));
+  expect(permissionActions()).toEqual([['reply_permission', plainDeny]]);
+});
+
+it('discards late query capability after a conflicting owner without disabling ordinary feedback', async () => {
+  let resolve!: (allowed: boolean) => void;
+  await reviewQuery({ batch: new Promise<boolean>(done => { resolve = done; }) });
+  expect(get('.permission-note-trigger')).not.toBeNull();
+  await emit({ type: 'permission_requested', request: { ...livePermission, session_id: CHILD_SESSION_ID } });
+  await act(async () => resolve(true));
+  expect(denyQuery().textContent).not.toContain(batchCopy);
+  expect(get('.permission-note-trigger')).not.toBeNull();
+  await act(async () => denyQuery().click());
+  expect(permissionActions()).toEqual([['reply_permission', plainDeny]]);
+});
+
+it('rechecks the reviewed surface between presentation and activation', async () => {
+  const source = await reviewQuery();
+  expect(denyQuery().textContent).toContain(batchCopy);
+  source.currentWindow.label = 'settings';
+  await act(async () => denyQuery().click());
+  expect(permissionActions()).toEqual([['reply_permission', plainDeny]]);
+});
+
+it('never silently retries a refused decline and reverts to ordinary Deny for a deliberate retry', async () => {
+  await reviewQuery({ confirmed: false });
+  expect(denyQuery().textContent).toContain(batchCopy);
+  await act(async () => denyQuery().click());
+  expect(permissionActions()).toEqual([['reply_permission', reviewedDeny]]);
+  expect(bridge.invoke.mock.calls).toContainEqual(['check_permission_pending', { requestId: livePermission.id }]);
+  expect(denyQuery()).toHaveProperty('disabled', false);
+  expect(denyQuery().textContent).not.toContain(batchCopy);
+  await act(async () => denyQuery().click());
+  expect(permissionActions()).toEqual([['reply_permission', reviewedDeny], ['reply_permission', plainDeny]]);
+});
+
+it('keeps the reviewed marker off approvals and notes on a query', async () => {
+  await reviewQuery();
+  expect(denyQuery().textContent).toContain(batchCopy);
+  await act(async () => get('[data-decision=allow]').click());
+  expect(permissionActions()).toEqual([['reply_permission', { requestId: livePermission.id, decision: 'allow' }]]);
+  await emit({ type: 'permission_requested', request: { ...livePermission, id: MESSAGE_ID_2 } });
+  await act(async () => get('.permission-note-trigger').click());
+  const note = get('#permission-note-input') as HTMLTextAreaElement;
+  await act(async () => setFieldValue(note, 'Skip this query', 15));
+  await act(async () => get('.permission-note-actions .button-danger').click());
+  expect(permissionActions().slice(1)).toEqual([['deny_permission_with_feedback', {
+    requestId: MESSAGE_ID_2, sessionId: SESSION_ID, feedback: 'Skip this query',
+  }]]);
+});
+
 it('withholds automatic decisions only from the stopped turn when another request races its cancellation', async () => {
   saveAccessModes({ [SESSION_ID]: 'acceptEdits', [SESSION_ID_2]: 'acceptEdits' });
   await mountPermission(CHILD_SESSION_ID);
