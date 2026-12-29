@@ -56,6 +56,10 @@ async fn reviewed_aside_ipc_sends_only_the_displayed_body_once_and_records_no_ch
     for text in [
         "/btw",
         "/BtW question",
+        "/SIDE",
+        "\u{200b}/SiDe=hidden",
+        "/side\nask",
+        "/side\u{202e}hidden",
         " \u{feff}/btw=forgotten",
         "/btw\nnext",
         "/btw\u{202e}",
@@ -64,6 +68,8 @@ async fn reviewed_aside_ipc_sends_only_the_displayed_body_once_and_records_no_ch
         assert!(runtime.send_prompt(text).await.is_err());
     }
     assert!(crate::app::chat_window::external_text("/btwitter"));
+    assert!(crate::app::chat_window::external_text("/sidecar"));
+    assert!(crate::app::chat_window::external_text("/side-help now"));
 
     let app = crate::with_commands(mock_builder())
         .build(mock_context_with_updater_plugin())
@@ -158,6 +164,189 @@ async fn reviewed_aside_ipc_sends_only_the_displayed_body_once_and_records_no_ch
     assert!(!report.to_string().contains("A brief answer"));
     runtime.shutdown().await;
     provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aside_follow_up_requires_the_last_successful_body_and_one_new_approval() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("First private answer.")),
+        ScriptedTurn::new(text_turn("Second private answer.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let row = runtime.new_session().await.unwrap().session;
+    let snapshot = runtime.bootstrap().await.unwrap();
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    db.append_message(&Message::text(row.id, Role::User, "Main context", 1))
+        .unwrap();
+    let before = db.load_messages(row.id).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(runtime.clone());
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let request = Uuid::new_v4();
+    let args = json!({"requestId":request,"target":target(&snapshot),"question":"First?","includeContext":true,"thread":{"kind":"new"}});
+    let mut forged = args.clone();
+    forged["thread"]["answers"] = json!(["Private injected answer"]);
+    assert!(invoke_ipc(&view, "prepare_aside", forged).is_err());
+    let first = invoke_ipc(&view, "prepare_aside", args).unwrap();
+    assert_eq!(first["exchanges"], 0);
+    assert_eq!(first["excerpts"], 1);
+    let accepted = json!({"requestId":request,"reviewId":first["review_id"]});
+    let next = Uuid::new_v4();
+    let follow = json!({"requestId":next,"target":target(&snapshot),"question":"What next?","includeContext":false,
+        "thread":{"kind":"follow","request_id":request,"review_id":first["review_id"]}});
+    // A still-pending review is never enough to mint history or replace it.
+    assert!(invoke_ipc(&view, "prepare_aside", follow.clone()).is_err());
+    assert!(provider.requests().is_empty());
+    assert_eq!(
+        invoke_ipc(&view, "ask_aside", accepted.clone()).unwrap(),
+        "First private answer."
+    );
+    assert!(invoke_ipc(&view, "ask_aside", accepted).is_err());
+    for (field, value) in [
+        ("/requestId", json!(request)),
+        ("/thread/request_id", json!(Uuid::new_v4())),
+        ("/thread/review_id", json!(Uuid::new_v4())),
+        ("/target/chat/session_id", json!(Uuid::new_v4())),
+        ("/target/created_at", json!(0)),
+    ] {
+        let mut bad = follow.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        let err = invoke_ipc(&view, "prepare_aside", bad).unwrap_err();
+        assert!(!err.to_string().contains("First private answer"));
+    }
+    let review = invoke_ipc(&view, "prepare_aside", follow.clone()).unwrap();
+    let body="Side question: \"What next?\"\n\nPrevious side exchanges, oldest first:\nuser: \"First?\"\nassistant: \"First private answer.\"";
+    assert_eq!(review["body"], body);
+    assert_eq!(review["excerpts"], 0);
+    assert_eq!(review["exchanges"], 1);
+    assert_eq!(provider.requests().len(), 1);
+    assert!(invoke_ipc(
+        &view,
+        "ask_aside",
+        json!({"requestId":next,"reviewId":first["review_id"]})
+    )
+    .is_err());
+    assert_eq!(
+        invoke_ipc(
+            &view,
+            "ask_aside",
+            json!({"requestId":next,"reviewId":review["review_id"]})
+        )
+        .unwrap(),
+        "Second private answer."
+    );
+    assert_eq!(provider.requests().len(), 2);
+    let wire: Value = serde_json::from_str(&provider.requests()[1]).unwrap();
+    assert_eq!(wire["messages"][0]["content"][0]["text"], body);
+    assert!(wire.get("tools").is_none_or(|t| t == &json!([])));
+    assert_eq!(db.load_messages(row.id).unwrap(), before);
+    assert!(!runtime.cancel_aside(request).await);
+    let mut stale = follow.clone();
+    stale["requestId"] = json!(Uuid::new_v4());
+    assert!(invoke_ipc(&view, "prepare_aside", stale).is_err());
+    let third = Uuid::new_v4();
+    let mut again = follow;
+    again["requestId"] = json!(third);
+    again["thread"]["request_id"] = json!(next);
+    again["thread"]["review_id"] = review["review_id"].clone();
+    let pending = invoke_ipc(&view, "prepare_aside", again.clone()).unwrap();
+    assert_eq!(pending["exchanges"], 2);
+    assert!(runtime.cancel_aside(next).await);
+    assert!(invoke_ipc(
+        &view,
+        "ask_aside",
+        json!({"requestId":third,"reviewId":pending["review_id"]})
+    )
+    .is_err());
+    assert!(invoke_ipc(&view, "prepare_aside", again).is_err());
+    assert_eq!(provider.requests().len(), 2);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aside_follow_ups_reject_document_switches_history_changes_and_new_credentials() {
+    use crate::app::aside::ThreadRequest;
+    for case in [
+        "document",
+        "history",
+        "credentials",
+        "session",
+        "legacy",
+        "denied",
+    ] {
+        let provider =
+            MockProvider::start(vec![ScriptedTurn::new(text_turn("Answer for this owner."))]).await;
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let (runtime, _) = start_runtime(&fixture).await;
+        let row = runtime.new_session().await.unwrap().session;
+        let snapshot = runtime.bootstrap().await.unwrap();
+        let id = Uuid::new_v4();
+        let review = runtime
+            .prepare_thread_question(
+                id,
+                owner(&snapshot),
+                "Why?".into(),
+                false,
+                (case != "legacy").then_some(ThreadRequest::New {}),
+            )
+            .await
+            .unwrap();
+        runtime.ask_aside(id, review.review_id).await.unwrap();
+        match case {
+            "document" => runtime.disconnect_aside(),
+            "history" => {
+                SqliteRepository::open(import_file_path(&fixture))
+                    .unwrap()
+                    .append_message(&Message::text(row.id, Role::Tool, "hidden change", 2))
+                    .unwrap();
+            }
+            "credentials" => {
+                fixture
+                    .paths()
+                    .auth_store()
+                    .save_api_key("anthropic", "rotated-private")
+                    .unwrap();
+            }
+            "session" => {
+                runtime.new_session().await.unwrap();
+                runtime.load_session(&row.id.to_string()).await.unwrap();
+            }
+            "denied" => {
+                let config = fixture.read_workspace_file("opencode.toml");
+                fixture.write_workspace_file(
+                    "opencode.toml",
+                    &format!("{config}\n[permissions]\nsubagent = \"deny\"\n"),
+                );
+            }
+            _ => {}
+        }
+        let result = runtime
+            .prepare_thread_question(
+                Uuid::new_v4(),
+                owner(&snapshot),
+                "Next?".into(),
+                false,
+                Some(ThreadRequest::Follow {
+                    request_id: id,
+                    review_id: review.review_id,
+                }),
+            )
+            .await;
+        let err = result
+            .err()
+            .unwrap_or_else(|| panic!("reused stale conversation for {case}"));
+        assert!(!err.contains("Answer for this owner.") && !err.contains("rotated-private"));
+        assert_eq!(provider.requests().len(), 1);
+        runtime.shutdown().await;
+        provider.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -284,6 +473,7 @@ async fn closing_an_aside_never_cancels_the_main_turn_and_an_approved_reply_can_
     let snapshot = runtime.bootstrap().await.unwrap();
     assert!(snapshot.busy);
     assert!(runtime.steer_prompt("/btw hidden question").await.is_err());
+    assert!(runtime.steer_prompt("/side hidden question").await.is_err());
     assert!(runtime
         .steer_session_prompt(&session.to_string(), "/BTW hidden question")
         .await
@@ -386,4 +576,154 @@ async fn aside_preview_matches_the_fitted_request_and_impossible_questions_do_no
     assert_eq!(wire["messages"][0]["content"][0]["text"], preview.body);
     runtime.shutdown().await;
     provider.shutdown().await;
+}
+
+#[tokio::test]
+async fn expired_side_history_releases_a_prepared_follow_up_without_sending() {
+    use crate::app::aside::ThreadRequest;
+    let provider =
+        MockProvider::start(vec![ScriptedTurn::new(text_turn("One private answer"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    runtime.new_session().await.unwrap();
+    let snapshot = runtime.bootstrap().await.unwrap();
+    let id = Uuid::new_v4();
+    let preview = runtime
+        .prepare_thread_question(
+            id,
+            owner(&snapshot),
+            "First?".into(),
+            false,
+            Some(ThreadRequest::New {}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.ask_aside(id, preview.review_id).await.unwrap(),
+        "One private answer"
+    );
+    let previous = Some(ThreadRequest::Follow {
+        request_id: id,
+        review_id: preview.review_id,
+    });
+    let follow = Uuid::new_v4();
+    let pending = runtime
+        .prepare_thread_question(follow, owner(&snapshot), "Second?".into(), false, previous)
+        .await
+        .unwrap();
+    assert_eq!(pending.exchanges, 1);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(901)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    assert!(!runtime.cancel_aside(id).await);
+    assert!(!runtime.cancel_aside(follow).await);
+    assert!(runtime.ask_aside(follow, pending.review_id).await.is_err());
+    assert!(runtime
+        .prepare_thread_question(
+            Uuid::new_v4(),
+            owner(&snapshot),
+            "Late?".into(),
+            false,
+            previous
+        )
+        .await
+        .is_err());
+    assert_eq!(provider.requests().len(), 1);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn side_history_survives_its_own_main_turn_finishing_without_inheriting_its_excerpts() {
+    use crate::app::aside::ThreadRequest;
+    for finish_first in [true, false] {
+        let (main, release_main) = ScriptedTurn::gated(text_turn("Primary answer"));
+        let (aside, release_aside) = ScriptedTurn::gated(text_turn("Independent answer"));
+        let provider = MockProvider::start(vec![
+            main,
+            aside,
+            ScriptedTurn::new(text_turn("Another answer")),
+        ])
+        .await;
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let (runtime, _) = start_runtime(&fixture).await;
+        let session = runtime
+            .send_prompt("Main question")
+            .await
+            .unwrap()
+            .session_id;
+        wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+        let snapshot = runtime.bootstrap().await.unwrap();
+        let id = Uuid::new_v4();
+        let preview = runtime
+            .prepare_thread_question(
+                id,
+                owner(&snapshot),
+                "Related?".into(),
+                true,
+                Some(ThreadRequest::New {}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.excerpts, 1);
+        let ask = runtime.clone();
+        let task = tokio::spawn(async move { ask.ask_aside(id, preview.review_id).await });
+        wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+        let complete = async {
+            release_main.send(()).unwrap();
+            let completed = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+            assert_eq!(completed.session.unwrap().id, session);
+        };
+        let reply = async {
+            release_aside.send(()).unwrap();
+            assert_eq!(task.await.unwrap().unwrap(), "Independent answer");
+        };
+        if finish_first {
+            complete.await;
+            reply.await;
+        } else {
+            reply.await;
+            complete.await;
+        }
+        let next = Uuid::new_v4();
+        let follow = runtime
+            .prepare_thread_question(
+                next,
+                owner(&snapshot),
+                "Details?".into(),
+                false,
+                Some(ThreadRequest::Follow {
+                    request_id: id,
+                    review_id: preview.review_id,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!((follow.exchanges, follow.excerpts), (1, 0));
+        assert!(follow.body.contains("Independent answer") && follow.body.contains("Related?"));
+        assert!(!follow.body.contains("Main question") && !follow.body.contains("Primary answer"));
+        assert_eq!(
+            runtime.ask_aside(next, follow.review_id).await.unwrap(),
+            "Another answer"
+        );
+        assert!(runtime.cancel_aside(next).await);
+        let turns = non_title_requests(&provider);
+        assert_eq!(turns.len(), 3);
+        let wire: Value = serde_json::from_str(&turns[2]).unwrap();
+        assert_eq!(wire["messages"][0]["content"][0]["text"], follow.body);
+        let titles = title_requests(&provider);
+        assert!(titles.len() <= 1);
+        for title in titles {
+            assert!(
+                !title.contains("Independent answer")
+                    && !title.contains("Related?")
+                    && !title.contains("Details?")
+            );
+        }
+        runtime.shutdown().await;
+        provider.shutdown().await;
+    }
 }

@@ -339,10 +339,17 @@ pub(crate) async fn prepare_aside(
     target: crate::app::aside::Target,
     question: String,
     include_context: bool,
+    thread: Option<crate::app::aside::ThreadRequest>,
 ) -> Result<crate::app::aside::Preview, String> {
-    state
-        .prepare_aside(request_id, target, question, include_context)
-        .await
+    if let Some(thread) = thread {
+        state
+            .prepare_thread_question(request_id, target, question, include_context, Some(thread))
+            .await
+    } else {
+        state
+            .prepare_aside(request_id, target, question, include_context)
+            .await
+    }
 }
 
 #[tauri::command]

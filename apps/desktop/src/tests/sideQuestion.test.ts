@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { AsidePreview } from '../contract';
 import { AttachmentHistory } from '../lib/attachmentHistory';
 import { chatPromptError } from '../lib/chatWindow';
-import { buildDesktopCommands, desktopAction } from '../lib/composer';
+import { buildDesktopCommands, desktopAction, filterCommandPopup } from '../lib/composer';
 import { parseDrafts, parsePromptHistory, recordPrompt, setDraftEntry } from '../lib/drafts';
 import { enqueuePrompt, parseQueueStore } from '../lib/followups';
 import { isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand } from '../lib/secretCommands';
@@ -106,6 +106,25 @@ describe('side question ownership and exact review', () => {
 });
 
 describe('private side commands', () => {
+  it('resolves /side as a private alias without matching longer commands or legacy templates', () => {
+    expect(sideCommand(' \t/SiDe\nAsk this\nnext')).toBe('Ask this\nnext');
+    expect(sideCommand('/side')).toBe('');
+    expect(sideCommand('/sidecar')).toBeNull();
+    expect(sideCommand('/side-test help')).toBeNull();
+    expect(sideCommand('explain /side')).toBeNull();
+    expect(desktopAction('/side question')).toBeNull();
+    for (const prefix of ['/si', '/SiD', '/SIDE']) expect(isPrivatePrefix(prefix)).toBe(true);
+    const commands = buildDesktopCommands({
+      commands: ['sIdE', 'sidecar'].map(name => ({
+        name, template: '$ARGUMENTS', description: 'shadow', builtin: false, hint: null,
+      })),
+      files: [], skills: [], mcp_prompts: [],
+    });
+    expect(commands.some(row => row.name.toLowerCase() === 'side')).toBe(false);
+    expect(filterCommandPopup(commands, 'side')[0]).toMatchObject({ name: 'btw', builtin: true });
+    expect(filterCommandPopup(commands, 'sidecar')[0]).toMatchObject({ name: 'sidecar', builtin: false });
+  });
+
   it('keeps setup, slash templates and side questions distinct', () => {
     expect(sideCommand(' \t/Btw\nWhat\nnext?')).toBe('What\nnext?');
     expect(sideCommand('/btw')).toBe('');
@@ -125,7 +144,7 @@ describe('private side commands', () => {
     ]);
   });
 
-  it.each(['/btw hidden', '/BtW=hidden', '\u200b/btw\thidden', '/btw\u202ehidden'])(
+  it.each(['/side hidden', '/SiDe=hidden', '\u200b/side\thidden', '/side\u202ehidden', '/btw hidden', '/BtW=hidden', '\u200b/btw\thidden', '/btw\u202ehidden'])(
     'keeps %j out of secondary windows, restored drafts, queues, media and prompt history', (text) => {
       expect(setupCommand(text)).toBeNull();
       expect(isPrivateCommand(text)).toBe(true);
@@ -144,4 +163,30 @@ describe('private side commands', () => {
       expect(media.lastNative('normal', files)).toBeUndefined();
     },
   );
+});
+
+it('allows only the latest contiguous whole side exchanges before optional chat excerpts', () => {
+  const history = [
+    { question: 'old "query"', answer: 'prior reply' },
+    { question: 'new\nquery', answer: 'last\nreply' },
+  ];
+  const rows = history.map((pair) => '\nuser: ' + JSON.stringify(pair.question) + '\nassistant: ' + JSON.stringify(pair.answer));
+  const start = head + '\n\nPrevious side exchanges, oldest first:';
+  const all = { ...plain, exchanges: 2, body: start + rows.join('') };
+  const some = { ...plain, exchanges: 1, body: start + rows[1] };
+  expect(validAsidePreview(all, target, question, false, history)).toBe(true);
+  expect(validAsidePreview(some, target, question, false, history)).toBe(true);
+  const both = { ...some, excerpts: 2, body: some.body + context.body.slice(head.length) };
+  expect(validAsidePreview(both, target, question, true, history)).toBe(true);
+  expect(validAsidePreview(both, target, question, false, history)).toBe(false);
+  expect(validAsidePreview(all, target, question, true)).toBe(false);
+  expect(validAsidePreview(plain, target, question, false, history)).toBe(false);
+  for (const changed of [
+    { exchanges: 0 }, { exchanges: 1 }, { exchanges: 3 }, { exchanges: 2.5 }, { exchanges: NaN },
+    { body: start + rows[1] + rows[0] }, { body: start + rows[1] + rows[1] },
+    { body: all.body + '\n' }, { body: all.body.replace('assistant:', 'tool:') },
+    { body: all.body.replace('prior reply', 'foreign') }, { exchanges: 1, body: start + rows[0] },
+  ]) {
+    expect(validAsidePreview({ ...all, ...changed }, target, question, true, history)).toBe(false);
+  }
 });

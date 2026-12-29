@@ -1109,7 +1109,7 @@ function ComposerImpl({
   const directoryQuery = canCompleteDirectory || (popupChoice?.kind === 'directory' && popupChoice.value === value);
   const trigger = useMemo(() => {
     if (historyCursor !== null || dismissed || composing || locked || (setup && !setup.bare) ||
-        (aside && value.toLowerCase() !== '/btw') ||
+        (aside && value.toLowerCase() !== '/btw' && value.toLowerCase() !== '/side') ||
         (goal && value.toLowerCase() !== '/goal')) return null;
     if (directoryQuery) {
       const query = directoryArgument(value);

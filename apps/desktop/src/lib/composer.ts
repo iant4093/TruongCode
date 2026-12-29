@@ -166,7 +166,7 @@ function commandScore(command: ComposerCommand, needle: string): number | null {
   const name = command.name.toLowerCase();
   const description = command.description.toLowerCase();
   let score: number | null = null;
-  if (name === needle) {
+  if (name === needle || (command.builtin && name === 'btw' && needle === 'side')) {
     score = 1000;
   } else if (name.startsWith(needle)) {
     score = 800 - (name.length - needle.length);
@@ -696,7 +696,7 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
   },
   btw: {
     name: 'btw',
-    description: 'Ask a side question without adding it to this chat',
+    description: 'Ask a side question without adding it to this chat (also /side)',
     hint: '[question]',
     template: null,
     builtin: true,
@@ -852,13 +852,13 @@ export function hasCommandControl(text: string): boolean {
  * A typed or pasted action can bypass the popup (Send button, Esc, queue,
  * steer, key remapping). Identify only exact local names. The caller resolves
  * workspace overrides before using the argument or showing a usage error.
- * /secret, /connect, /cd, /goal and /btw have their own parsers and privacy checks.
+ * /secret, /connect, /cd, /goal and /btw (/side) have their own parsers and privacy checks.
  */
 export function desktopAction(text: string): { name: string; words: string; error?: string } | null {
   const token = /^\s*\/([a-z0-9_-]+)(?=$|[\s=\p{Cc}\p{Cf}])/iu.exec(text);
   if (!token) return null;
   const name = token[1].toLowerCase();
-  if (name === 'secret' || name === 'connect' || name === 'cd' || name === 'btw' || name === 'goal') return null;
+  if (name === 'secret' || name === 'connect' || name === 'cd' || name === 'btw' || name === 'side' || name === 'goal') return null;
   if (!(Object.hasOwn(DESKTOP_COMMANDS, name) || name === 'speed' || name === 'fast')) return null;
   // Check the untrimmed input. Tabs, line breaks and directional controls
   // must never disappear silently from an inline title or agent id.
@@ -1105,7 +1105,7 @@ export function buildDesktopCommands(menu: ComposerMenu | null, offerSpeed = fal
   }
   // A template must never acquire a side question or goal objective.
   const customs = host.filter((command) =>
-    !command.builtin && !['btw', 'goal'].includes(command.name.trim().toLowerCase()));
+    !command.builtin && !['btw', 'side', 'goal'].includes(command.name.trim().toLowerCase()));
   const shadowed = new Set(customs.map((command) => command.name.trim().toLowerCase()));
   const commands: ComposerCommand[] = [];
   for (const name of DESKTOP_ORDER) {

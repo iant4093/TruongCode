@@ -497,7 +497,7 @@ impl BuiltinCommand {
             BuiltinCommand::Update => "Check for a signed CLI update",
             BuiltinCommand::Highlights => "What's new in this version",
             BuiltinCommand::Approvals => "Review project approvals for tools and paid requests",
-            BuiltinCommand::Aside => "Ask a side question · review context and cost first",
+            BuiltinCommand::Aside => "Ask a side question · /side · review context and cost first",
             BuiltinCommand::Context => {
                 "Preview local text · /context file PATH or /context dir PATH"
             }
@@ -715,24 +715,25 @@ pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> V
         commands
             .values()
             .filter(|definition| {
-                !BuiltinCommand::ALL.iter().any(|builtin| {
-                    !builtin.yields_to_custom()
-                        && (builtin.name() == definition.name
-                            || (matches!(
-                                builtin,
-                                BuiltinCommand::Connect
-                                    | BuiltinCommand::Secret
-                                    | BuiltinCommand::Handoffs
-                                    | BuiltinCommand::Approvals
-                                    | BuiltinCommand::Update
-                                    | BuiltinCommand::Terminal
-                                    | BuiltinCommand::Aside
-                                    | BuiltinCommand::Goal
-                                    | BuiltinCommand::Context
-                                    | BuiltinCommand::Reference
-                                    | BuiltinCommand::Copy
-                            ) && builtin.name().eq_ignore_ascii_case(&definition.name)))
-                })
+                !definition.name.eq_ignore_ascii_case("side")
+                    && !BuiltinCommand::ALL.iter().any(|builtin| {
+                        !builtin.yields_to_custom()
+                            && (builtin.name() == definition.name
+                                || (matches!(
+                                    builtin,
+                                    BuiltinCommand::Connect
+                                        | BuiltinCommand::Secret
+                                        | BuiltinCommand::Handoffs
+                                        | BuiltinCommand::Approvals
+                                        | BuiltinCommand::Update
+                                        | BuiltinCommand::Terminal
+                                        | BuiltinCommand::Aside
+                                        | BuiltinCommand::Goal
+                                        | BuiltinCommand::Context
+                                        | BuiltinCommand::Reference
+                                        | BuiltinCommand::Copy
+                                ) && builtin.name().eq_ignore_ascii_case(&definition.name)))
+                    })
             })
             .map(SlashCommand::from_definition),
     );
@@ -975,7 +976,12 @@ pub(super) fn filter_slash_by<'a>(
     for (index, command) in commands.iter().enumerate() {
         // An exact custom command such as /q must win over a longer built-in
         // prefix such as /queue even when the fuzzy scores are identical.
-        if command.name.eq_ignore_ascii_case(query) {
+        if command.name.eq_ignore_ascii_case(query)
+            || (matches!(
+                command.kind,
+                SlashCommandKind::Builtin(BuiltinCommand::Aside)
+            ) && query.eq_ignore_ascii_case("side"))
+        {
             ranked.push((index, i64::MAX));
         } else if let Some(matched) = fuzzy_match(query, &command.name) {
             ranked.push((index, matched.score));
@@ -2066,6 +2072,7 @@ mod tests {
             Some(&47)
         );
         assert_eq!(filter_slash_commands(&palette, "btw").first(), Some(&48));
+        assert_eq!(filter_slash_commands(&palette, "side").first(), Some(&48));
         assert_eq!(filter_slash_commands(&palette, "goal").first(), Some(&49));
         assert_eq!(filter_slash_commands(&palette, "diff").first(), Some(&45));
         assert_eq!(

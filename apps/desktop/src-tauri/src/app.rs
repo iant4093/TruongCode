@@ -796,6 +796,7 @@ struct Inner {
     project_approvals: project_approvals::Slot,
     pending_import: Option<session_imports::Review>,
     aside: Option<aside::Slot>,
+    aside_history: Option<aside::Conversation>,
     model_setup: model_setup::Slot,
     goal_review: Option<goal::Ticket>,
     stats: Option<Box<stats::View>>,
@@ -965,6 +966,7 @@ impl Inner {
             project_approvals: Default::default(),
             pending_import: None,
             aside: None,
+            aside_history: None,
             model_setup: model_setup::Slot::default(),
             goal_review: None,
             stats: None,
@@ -1151,6 +1153,13 @@ impl Inner {
             .is_some_and(|proposal| !proposal.owns(self))
         {
             self.proposed_move = None;
+        }
+        if self
+            .aside_history
+            .as_ref()
+            .is_some_and(|history| !history.owns(self))
+        {
+            self.forget_aside();
         }
         if self.aside.as_ref().is_some_and(|slot| !slot.owns(self)) {
             self.aside = None;
@@ -10044,6 +10053,7 @@ impl AppRuntime {
             state.auto_resumed.clear();
             state.running_session_id = None;
             state.aside = None;
+            state.forget_aside();
             state.goal_review = None;
             state.pending_import = None;
             state.runner = None;
@@ -12183,6 +12193,9 @@ async fn finish_running_turn(
     if let Some(turn) = turn.as_ref() {
         if let Some(slot) = state.aside.as_mut() {
             slot.finish(turn);
+        }
+        if let Some(conversation) = state.aside_history.as_mut() {
+            conversation.finish(turn);
         }
         if let Some(proposal) = state.proposed_move.as_mut() {
             proposal.finish(turn, completed);

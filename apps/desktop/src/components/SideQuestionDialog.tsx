@@ -1,17 +1,17 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
-import { askAside, cancelAside, prepareAside, type AsidePreview } from '../contract';
+import { askAside, cancelAside, prepareAside, type AsidePreview, type AsideThread } from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import {
-  asideFailure, questionError, reviewRates, safeAsideAnswer, validAsidePreview, type SideQuestion,
+  asideFailure, questionError, reviewRates, safeAsideAnswer, validAsidePreview, type SideExchange, type SideQuestion,
 } from '../lib/sideQuestion';
 import { getContextMenuRequest } from './ContextMenu';
 
 type Phase =
   | { kind: 'edit' | 'preparing' | 'asking' }
   | { kind: 'review'; preview: AsidePreview }
-  | { kind: 'answer'; text: string }
+  | { kind: 'answer'; text: string; canFollow: boolean }
   | { kind: 'failed'; message: string };
 
 interface Props {
@@ -30,6 +30,8 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
   const { target } = session;
   const [question, setQuestion] = useState(session.question);
   const [include, setInclude] = useState(false);
+  const [history, setHistory] = useState<SideExchange[]>([]);
+  const [expanded, setExpanded] = useState(false);
   const [phase, setPhase] = useState<Phase>({ kind: 'edit' });
   const [ready, setReady] = useState(false);
   const [copy, setCopy] = useState<'idle' | 'ok' | 'failed'>('idle');
@@ -38,6 +40,7 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
   const field = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
   const active = useRef<string | null>(null);
+  const source = useRef<Extract<AsideThread, { kind: 'follow' }> | null>(null);
   const sent = useRef(false);
   const mounted = useRef(false);
   const error = questionError(question);
@@ -51,9 +54,16 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
     if (request) release(request);
   }
 
+  function forget() {
+    const previous = source.current;
+    source.current = null;
+    if (previous) release(previous.request_id);
+  }
+
   function dismiss() {
     if (!owns()) return;
     revoke();
+    forget();
     onClose();
   }
 
@@ -63,6 +73,7 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
     return () => {
       mounted.current = false;
       revoke();
+      forget();
     };
   }, []);
 
@@ -89,6 +100,27 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
     return () => observer.disconnect();
   }, [phase]);
 
+  function editQuestion(independent: boolean) {
+    if (!owns() || pending || composing.current) return;
+    revoke();
+    if (independent) {
+      forget();
+      setHistory([]);
+      setInclude(false);
+    }
+    setExpanded(false);
+    setPhase({ kind: 'edit' });
+  }
+
+  function followUp() {
+    if (!owns() || phase.kind !== 'answer' || !phase.canFollow || !source.current) return;
+    setHistory([...history, { question, answer: phase.text }].slice(-6));
+    setQuestion('');
+    setInclude(false);
+    setExpanded(false);
+    setPhase({ kind: 'edit' });
+  }
+
   async function review() {
     if (!owns() || active.current || !question.trim() || error || composing.current) return;
     setCopy('idle');
@@ -97,16 +129,28 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
       setPhase({ kind: 'failed', message: 'A secure review could not be created.' });
       return;
     }
+    // Retrying a completed answer starts a separate request. Editing a
+    // pending review retains the last successful answer for follow-up.
+    const retry = phase.kind === 'answer';
+    const previous = retry ? [] : history;
+    if (retry) {
+      forget();
+      setHistory([]);
+      setInclude(false);
+    }
+    const thread: AsideThread | null = previous.length ? source.current : { kind: 'new' };
+    if (!thread) return;
+    const excerpts = !retry && include;
     const request = crypto.randomUUID();
     active.current = request;
     setPhase({ kind: 'preparing' });
     try {
-      const preview = await prepareAside(request, target, question, include);
+      const preview = await prepareAside(request, target, question, excerpts, thread);
       if (!owns() || request !== active.current) {
         release(request);
         return;
       }
-      if (!validAsidePreview(preview, target, question, include)) throw new Error();
+      if (!validAsidePreview(preview, target, question, excerpts, previous)) throw new Error();
       setPhase({ kind: 'review', preview });
     } catch (reason) {
       if (!owns() || request !== active.current) return;
@@ -122,11 +166,19 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
     setPhase({ kind: 'asking' });
     try {
       const answer = await askAside(request, phase.preview.review_id);
-      if (!owns() || request !== active.current) return;
+      if (!owns() || request !== active.current) {
+        release(request);
+        return;
+      }
       if (!safeAsideAnswer(answer)) throw new Error();
       active.current = null;
       sent.current = false;
-      setPhase({ kind: 'answer', text: answer });
+      const canFollow = phase.preview.exchanges !== undefined;
+      source.current = canFollow
+        ? { kind: 'follow', request_id: request, review_id: phase.preview.review_id }
+        : null;
+      setExpanded(false);
+      setPhase({ kind: 'answer', text: answer, canFollow });
     } catch (reason) {
       if (!owns() || request !== active.current) return;
       revoke();
@@ -135,6 +187,8 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
   }
 
   const answer = phase.kind === 'answer' ? phase.text : null;
+  const canFollow = phase.kind === 'answer' && phase.canFollow;
+  const hasHistory = history.length > 0;
   const preview = phase.kind === 'review' ? phase.preview : null;
   return (
     <div className="modal-backdrop" onMouseDown={(event) => {
@@ -143,7 +197,8 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
       <div role="dialog" aria-modal="true" aria-labelledby="aside-title"
         ref={dialog} className="panel confirm-dialog side-question" data-aside={phase.kind}>
         <header>
-          <h3 id="aside-title">{preview ? 'Review side question' : 'Side question'}</h3>
+          <h3 id="aside-title">{preview ? 'Review side question' :
+            hasHistory && !answer ? 'Follow up' : 'Side question'}</h3>
           <button type="button" className="icon-button" onClick={dismiss} aria-label="Close side question">
             <X size={16} aria-hidden="true" />
           </button>
@@ -156,7 +211,7 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
               <label htmlFor="aside-question">Ask {target.chat.model}</label>
               <textarea id="aside-question" ref={field} rows={4} className="text-input"
                 value={question} spellCheck={false} autoCorrect="off" autoComplete="off" autoCapitalize="none"
-                placeholder="What would you like to know?"
+                placeholder={hasHistory ? 'Ask a follow-up…' : 'What would you like to know?'}
                 aria-describedby="aside-privacy" aria-invalid={!!error}
                 onCompositionStart={() => { composing.current = true; }}
                 onCompositionEnd={() => { composing.current = false; }}
@@ -166,8 +221,10 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
                 <input type="checkbox" checked={include} onChange={(event) => setInclude(event.target.checked)} />
                 Include recent chat excerpts
               </label>
-              <p id="aside-privacy">You’ll review the exact text before sending. The answer stays here and won’t
-                enter chat history. No tools or attachments are used.</p>
+              <p id="aside-privacy">You’ll review the exact text before sending. This conversation stays out of
+                chat history. No tools or attachments are used.</p>
+              {hasHistory && <p>Follow-ups use recent questions and answers from this window.
+                You can continue for 15 minutes after each answer.</p>}
             </>
           )}
           {preview && (
@@ -175,8 +232,10 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
               <strong>{preview.provider} · {preview.model}</strong>
               <p>Standard request · up to {preview.output_limit.toLocaleString()} output tokens</p>
               <p>{reviewRates(preview)}</p>
+              {hasHistory && <p>Includes {preview.exchanges} of {history.length} recent side
+                {history.length === 1 ? ' exchange' : ' exchanges'}.</p>}
               <p>{preview.excerpts ? preview.excerpts + (preview.excerpts === 1 ? ' chat excerpt' : ' chat excerpts')
-                : include ? 'No eligible excerpts. Only your question will be sent.' : 'Question only'}</p>
+                : hasHistory ? 'No main chat excerpts' : include ? 'No eligible excerpts. Only your question will be sent.' : 'Question only'}</p>
               <pre aria-label="Exact text to send">{preview.body}</pre>
             </>
           )}
@@ -185,35 +244,57 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
           {phase.kind === 'failed' && <p role="alert" className="aside-error">{phase.message}</p>}
           {answer && (
             <>
-              <p>{question}</p>
+              <p className="aside-prompt">{question}</p>
               <pre aria-label="Side answer">{answer}</pre>
               {copy === 'failed' && <p role="alert" className="aside-error">Couldn’t copy. Select the answer to copy it manually.</p>}
             </>
           )}
+          {hasHistory && !pending && !preview && (
+            <div className="aside-transcript">
+              <button type="button" className="button" aria-expanded={expanded}
+                aria-controls="aside-previous" onClick={() => setExpanded(!expanded)}>
+                {expanded ? 'Hide' : 'Show'} previous exchanges ({history.length})
+              </button>
+              <ol id="aside-previous" hidden={!expanded}>
+                {expanded && history.map((pair, index) => (
+                  <li key={index}>
+                    <p className="aside-prompt">{pair.question}</p>
+                    <pre>{pair.answer}</pre>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
         </div>
         <footer>
+          {hasHistory && (phase.kind === 'edit' || phase.kind === 'failed') &&
+            <button type="button" className="button" onClick={() => editQuestion(true)}>Forget previous</button>}
           {phase.kind === 'edit' ? (
             <button type="button" className="button button-primary" disabled={!question.trim() || !!error} onClick={review}>Review request</button>
           ) : pending ? (
             <button type="button" className="button" onClick={dismiss}>{phase.kind === 'asking' ? 'Stop' : 'Cancel'}</button>
           ) : (
             <>
-              <button type="button" className="button" onClick={() => { revoke(); setPhase({ kind: 'edit' }); }}>Edit</button>
+              <button type="button" className="button" onClick={() => editQuestion(!!answer)}
+                title={answer ? 'Edit as a separate question' : undefined}>Edit</button>
               {preview ? (
                 <button type="button" className="button button-primary" disabled={!ready} onClick={ask}>
                   {ready ? 'Ask once' : 'Scroll to review'}
                 </button>
               ) : (
-                <button type="button" className="button" onClick={review} title="Review the request again">Retry</button>
+                <button type="button" className="button" onClick={review}
+                  title={answer ? 'Review as a separate question' : 'Review the request again'}>Retry</button>
               )}
-              {answer && <button type="button" className="button button-primary" onClick={async () => {
+              {answer && <button type="button" className="button" onClick={async () => {
                 if (!owns()) return;
+                const receipt = source.current;
                 const ok = await copyToClipboard(answer);
-                if (owns()) setCopy(ok ? 'ok' : 'failed');
+                if (owns() && receipt === source.current) setCopy(ok ? 'ok' : 'failed');
               }}>
                 {copy === 'ok' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
                 {copy === 'ok' ? 'Copied' : 'Copy answer'}
               </button>}
+              {canFollow && <button type="button" className="button button-primary" onClick={followUp}>Follow up</button>}
             </>
           )}
         </footer>

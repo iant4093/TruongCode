@@ -97,6 +97,7 @@ async fn steering_uses_the_visible_primary_turn_and_never_redirects_to_a_later_t
     assert!(invoke_ipc(&main, DELIVER, extra).is_err());
     assert!(invoke_ipc(&main, DELIVER, args(first, "/goal pause")).is_err());
     assert!(invoke_ipc(&main, DELIVER, args(first, "/btw status")).is_err());
+    assert!(invoke_ipc(&main, DELIVER, args(first, "/side status")).is_err());
     assert_eq!(
         invoke_ipc(&main, DELIVER, args(Uuid::new_v4(), "wrong turn")).unwrap_err(),
         STALE
@@ -215,7 +216,7 @@ fn steering_setup_actions_reject_credentials_without_shadowing_longer_names() {
         "\u{1d173}",
         "\u{e007f}",
     ] {
-        for name in ["/secret", "/connect", "/btw", "/goal"] {
+        for name in ["/secret", "/connect", "/btw", "/side", "/goal"] {
             assert!(!external_text(&format!("{sep}{name}{sep}private")));
             assert!(!external_text(&format!("{sep}{name}=private")));
         }

@@ -2,6 +2,11 @@ import type { AsidePreview, AsideTarget } from '../contract';
 import { formatTokenRate } from './format';
 import type { WorkbenchState } from './workbench';
 
+export interface SideExchange {
+  question: string;
+  answer: string;
+}
+
 export interface SideQuestion {
   target: AsideTarget;
   generation: number;
@@ -65,6 +70,7 @@ export function reviewRates(rates: Rates): string {
  * replies before showing any text, especially if excerpts were disabled. */
 export function validAsidePreview(
   preview: AsidePreview, target: AsideTarget, question: string, include: boolean,
+  history: readonly SideExchange[] = [],
 ): boolean {
   if (!preview || preview.session_id !== target.chat.session_id ||
       preview.provider !== target.provider || preview.model !== target.chat.model ||
@@ -73,7 +79,18 @@ export function validAsidePreview(
       !Number.isInteger(preview.output_limit) || preview.output_limit < 1 || preview.output_limit > 1024 ||
       !validReviewRates(preview) ||
       !safeAsideAnswer(preview.body) || encoder.encode(preview.body).length > 8192) return false;
-  const head = 'Side question: ' + JSON.stringify(question);
+  const { exchanges = 0 } = preview;
+  if (!Number.isInteger(exchanges) || exchanges < (history.length ? 1 : 0) ||
+      exchanges > Math.min(6, history.length)) return false;
+  let head = 'Side question: ' + JSON.stringify(question);
+  // A follow-up may use a suffix of the visible transcript. Reject any
+  // omitted latest answer, reordered pair or extra text, even on retry.
+  if (exchanges) {
+    head += '\n\nPrevious side exchanges, oldest first:';
+    for (const pair of history.slice(-exchanges)) {
+      head += '\nuser: ' + JSON.stringify(pair.question) + '\nassistant: ' + JSON.stringify(pair.answer);
+    }
+  }
   if (!preview.excerpts) return preview.body === head;
   const prefix = head + '\n\nVisible chat excerpts, oldest first:\n';
   if (!preview.body.startsWith(prefix)) return false;
@@ -98,6 +115,8 @@ const publicErrors = new Set([
   'Side questions are blocked by the current permissions.',
   'Finish the pending decision or side question first.',
   'This question is too long for the active model.',
+  'This side question does not fit the active model.',
+  'The last side exchange cannot be included safely in this request. Shorten the question or start a new one.',
   'The answer timed out. The provider may have charged for this request.',
 ]);
 

@@ -12,21 +12,38 @@ use zeroize::Zeroizing;
 use super::state::{AppState, Effect, NoticeKind, Overlay};
 use crate::worktrees::WorkspaceDirectory;
 
-pub(super) const MAX_QUESTION: usize = 2048;
+pub(super) use crate::runtime::aside::MAX_QUESTION;
 pub(super) const STALE: &str = "The chat, model or permissions changed. Close and reopen /btw.";
 const IDLE: &str = "Use /btw in a primary chat without --auto. Finish any pending decisions first.";
 const QUESTION: &str = "Enter a question up to 2 KiB without terminal controls.";
 
+const SPELLINGS: [&str; 2] = ["/btw", "/side"];
+
+fn hidden(c: char) -> bool {
+    matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
+}
+
+// Recognize private input before validating it. A pasted assignment or a
+// formatting control must not route a question through an ordinary prompt.
+fn argument(text: &str) -> Option<&str> {
+    let separator = |c: char| c.is_whitespace() || c.is_control() || hidden(c);
+    let text = text.trim_start_matches(separator);
+    let end = text
+        .find(|c| separator(c) || c == '=')
+        .unwrap_or(text.len());
+    SPELLINGS
+        .iter()
+        .any(|name| text[..end].eq_ignore_ascii_case(name))
+        .then(|| text[end..].trim())
+}
+
 pub(super) fn command(text: &str) -> bool {
-    text.split_whitespace()
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("/btw"))
+    argument(text).is_some()
 }
 
 pub(super) fn printable(text: &str) -> bool {
-    text.chars().all(|c|(!c.is_control()||matches!(c,'\n'|'\t'))&&!matches!(c,
-        '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'
-    ))
+    text.chars()
+        .all(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !hidden(c))
 }
 
 /// The prompt is visible before the main runner starts. A side question
@@ -66,6 +83,7 @@ pub(super) struct Review {
     pub pricing_known: bool,
     pub body: Zeroizing<String>,
     pub entries: usize,
+    pub exchanges: usize,
     pub limit: u32,
 }
 
@@ -147,6 +165,7 @@ pub struct Menu {
     mode: AgentMode,
     pub(super) slash: Option<Zeroizing<String>>,
     pub(super) question: Zeroizing<String>,
+    pub(super) history: crate::runtime::aside::SideHistory,
     pub(super) cursor: usize,
     pub(super) include: bool,
     pub(super) phase: Phase,
@@ -217,6 +236,17 @@ impl Menu {
                     return self.request();
                 }
             }
+            KeyCode::Char('n' | 'N')
+                if key.modifiers == KeyModifiers::CONTROL
+                    && key.kind == KeyEventKind::Press
+                    && self.paint.visible
+                    && !self.history.is_empty() =>
+            {
+                self.history = Default::default();
+                self.error =
+                    Some("Previous side answers removed. Your current question is unchanged.");
+                self.invalidate();
+            }
             KeyCode::Char('u' | 'U') if key.modifiers == KeyModifiers::CONTROL => {
                 self.question.clear();
                 self.cursor = 0;
@@ -254,7 +284,7 @@ impl Menu {
             && match key.code {
                 KeyCode::Char('c' | 'C') => *view == AnswerView::Markdown || self.paint.complete,
                 KeyCode::Char('s' | 'S') => *view != AnswerView::Plain,
-                KeyCode::Char('r' | 'R') => true,
+                KeyCode::Char('r' | 'R' | 'f' | 'F') => true,
                 _ => false,
             }
     }
@@ -381,7 +411,11 @@ impl AppState {
             if self.composer.has_recall_draft()
                 || self.composer.selection().is_some()
                 || self.composer.cursor() != self.composer.chars().len()
-                || !command(line) && !"/btw".starts_with(&line.to_ascii_lowercase())
+                || !command(line)
+                    && !SPELLINGS.iter().any(|name| {
+                        name.get(..line.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(line))
+                    })
             {
                 self.push_notice(
                     NoticeKind::Warning,
@@ -389,10 +423,7 @@ impl AppState {
                 );
                 return Vec::new();
             }
-            let body = line
-                .trim_start()
-                .split_once(char::is_whitespace)
-                .map_or("", |(_, body)| body.trim());
+            let body = argument(line).unwrap_or_default();
             if body.len() > MAX_QUESTION || !printable(body) {
                 self.push_notice(NoticeKind::Warning, QUESTION);
                 return Vec::new();
@@ -409,6 +440,7 @@ impl AppState {
             slash: draft,
             cursor: question.len(),
             question,
+            history: Default::default(),
             include: true,
             phase: Phase::Edit,
             error: None,

@@ -841,7 +841,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   }
   if (input.sideQuestion) {
     add('side-question', 'Ask a side question', 'Review a one-time request without adding it to this chat',
-      ['btw', '/btw', 'aside', 'temporary', 'question'], undefined, input.sideQuestion.blocked ?? locked);
+      ['btw', '/btw', 'side', '/side', 'aside', 'temporary', 'question'], undefined, input.sideQuestion.blocked ?? locked);
   }
   if (input.contextUsage) {
     add('view-context-usage', 'View context usage', 'Inspect recent model steps, cache counts and chat totals',

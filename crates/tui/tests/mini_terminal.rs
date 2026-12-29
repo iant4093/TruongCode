@@ -13261,6 +13261,86 @@ async fn mini_pty_only_spends_on_a_painted_goal_and_never_prints_private_reviews
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn side_follow_up_keeps_two_approved_answers_out_of_scrollback_in_both_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("fixture.jsonl");
+        let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(
+            &cassette,
+            format!(
+                "{}\n{}\n",
+                turn.replace("All done", "PRIVATE_FIRST_REPLY"),
+                turn.replace("All done", "PRIVATE_SECOND_REPLY")
+            ),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--no-replay"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"\x1b[200~/side PRIVATE_FIRST_ASK\x1b[201~\r");
+        screen.wait(&mut term, &["Review side question", "Ctrl+Y"]);
+        assert_eq!(server.request_count(), 0);
+        term.send(b"\x19");
+        screen.wait(&mut term, &["PRIVATE_FIRST_REPLY", "F Follow up"]);
+        term.send(b"f");
+        screen.wait(&mut term, &["Follow up", "Enter Review"]);
+        term.send(b"\x1b[200~PRIVATE_NEXT_ASK\x1b[201~\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Review side question",
+                "PRIVATE_FIRST_ASK",
+                "PRIVATE_FIRST_REPLY",
+                "PRIVATE_NEXT_ASK",
+                "Ctrl+Y",
+            ],
+        );
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\x19");
+        screen.wait(&mut term, &["PRIVATE_SECOND_REPLY", "F Follow up"]);
+        term.send(b"\x1b");
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "PRIVATE_FIRST_REPLY",
+            "PRIVATE_SECOND_REPLY",
+            "PRIVATE_NEXT_ASK",
+            "Recent side exchanges",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        for expected in [
+            "PRIVATE_FIRST_ASK",
+            "PRIVATE_FIRST_REPLY",
+            "PRIVATE_NEXT_ASK",
+        ] {
+            assert_eq!(requests[1].body.matches(expected).count(), 1);
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn side_answer_source_is_a_separate_private_view_in_both_terminal_layouts() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

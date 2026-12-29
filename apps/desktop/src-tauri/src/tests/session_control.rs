@@ -283,6 +283,8 @@ async fn invalid_worker_foreign_archived_self_credentials_and_unsafe_text_never_
         json!({"action":"prompt","session_id":target,"text":"  /Goal   never delegate\nNext line"}),
         json!({"action":"create","title":"Test","prompt":"\n/GOAL\nNo handoff"}),
         json!({"action":"create","title":"Test","prompt":"/btw\nDo not send"}),
+        json!({"action":"create","title":"Test","prompt":" /sIdE\nDo not send"}),
+        json!({"action":"prompt","session_id":target,"text":"/side QUESTION"}),
         json!({"action":"prompt","session_id":target,"text":"/secret hidden"}),
         json!({"action":"prompt","session_id":target,"text":"\t/connect saved"}),
         json!({"action":"create","title":"Do\u{202e} not approve"}),

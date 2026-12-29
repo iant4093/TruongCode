@@ -2,7 +2,7 @@
 
 use super::{excerpt_host, EnvSecretStore, Runtime};
 use crate::{
-    runtime::aside::{PrivateText, MAX_BODY},
+    runtime::aside::{PrivateText, SideHistory, SideReview, MAX_BODY},
     tui::{
         aside::{printable, MAX_QUESTION},
         editor,
@@ -76,7 +76,14 @@ impl Guard {
         context_newest_first: impl IntoIterator<Item = (&'r str, &'a str)>,
         budget: usize,
     ) -> Result<(PrivateText, usize), &'static str> {
-        self.compose(question, context_newest_first, budget, budget)
+        let (text, count, _) = self.compose(
+            question,
+            &SideHistory::default(),
+            context_newest_first,
+            budget,
+            budget,
+        )?;
+        Ok((text, count))
     }
 
     /// Prepare the exact body and maximum reply together, for both hosts.
@@ -87,19 +94,44 @@ impl Guard {
         question: &str,
         context_newest_first: impl IntoIterator<Item = (&'r str, &'a str)>,
     ) -> Result<(PrivateText, usize, u32), &'static str> {
+        let review = self.review_thread(
+            model,
+            question,
+            &SideHistory::default(),
+            context_newest_first,
+        )?;
+        Ok((review.body, review.excerpts, review.output_limit))
+    }
+
+    /// Quote recent answers as reference text. Always include the last complete
+    /// exchange on follow-up, or refuse before asking for another charge.
+    pub fn review_thread<'r, 'a>(
+        &self,
+        model: &opencode_core::ModelSpec,
+        question: &str,
+        history: &SideHistory,
+        context_newest_first: impl IntoIterator<Item = (&'r str, &'a str)>,
+    ) -> Result<SideReview, &'static str> {
         let (normal, _) = crate::runtime::aside::limits(model);
-        let (body, count) = self.compose(question, context_newest_first, MAX_BODY, normal)?;
-        let output = crate::runtime::aside::fitted_output(model, &body)?;
-        Ok((body, count, output))
+        let (body, excerpts, exchanges) =
+            self.compose(question, history, context_newest_first, MAX_BODY, normal)?;
+        let output_limit = crate::runtime::aside::fitted_output(model, &body)?;
+        Ok(SideReview {
+            body,
+            excerpts,
+            exchanges,
+            output_limit,
+        })
     }
 
     fn compose<'r, 'a>(
         &self,
         question: &str,
+        history: &SideHistory,
         context_newest_first: impl IntoIterator<Item = (&'r str, &'a str)>,
         question_limit: usize,
         excerpt_limit: usize,
-    ) -> Result<(PrivateText, usize), &'static str> {
+    ) -> Result<(PrivateText, usize, usize), &'static str> {
         let budget = question_limit.min(MAX_BODY);
         if question.trim().is_empty() || question.len() > MAX_QUESTION || !self.safe(question) {
             return Err(PRIVATE);
@@ -108,6 +140,37 @@ impl Guard {
         text.push_str(&quote(question)?);
         if text.len() > budget {
             return Err("This question is too long for the active model.");
+        }
+        // Prioritize recent side exchanges over optional main excerpts.
+        // Keep pairs whole and contiguous. Neither may consume the reply
+        // allowance or bypass the new question's current safety checks.
+        let mut exchanges = Vec::new();
+        if !history.is_empty() {
+            text.push_str("\n\nPrevious side exchanges, oldest first:");
+            let mut room = budget.min(excerpt_limit).saturating_sub(text.len());
+            for (prompt, answer) in history.exchanges.iter().rev() {
+                if prompt.len() + answer.len() > room
+                    || !self.safe(prompt)
+                    || !self.automatic(answer)
+                {
+                    break;
+                }
+                let mut pair = PrivateText::new(String::from("\nuser: "));
+                pair.push_str(&quote(prompt)?);
+                pair.push_str("\nassistant: ");
+                pair.push_str(&quote(answer)?);
+                if pair.len() > room {
+                    break;
+                }
+                room -= pair.len();
+                exchanges.push((pair, prompt.as_str(), answer.as_str()));
+            }
+            if exchanges.is_empty() {
+                return Err("The last side exchange cannot be included safely in this request. Shorten the question or start a new one.");
+            }
+            for (pair, _, _) in exchanges.iter().rev() {
+                text.push_str(pair);
+            }
         }
         let mut remaining = budget.min(excerpt_limit).saturating_sub(text.len() + 64);
         let mut context = Vec::new();
@@ -133,15 +196,20 @@ impl Guard {
             remaining -= size;
             context.push((role, quoted, value));
         }
+        // Check unquoted boundaries in both display and chronological
+        // order. Include the question-to-chat boundary even if an exchange
+        // separates them in this review.
+        let side = exchanges.iter().rev().flat_map(|(_, q, a)| [*q, *a]);
+        let chat = context.iter().rev().map(|(_, _, value)| *value);
+        let ask = std::iter::once(question);
+        if protected_fragments(&self.0, ask.clone().chain(side.clone()).chain(chat.clone()))
+            || protected_fragments(&self.0, chat.clone().chain(side.clone()).chain(ask.clone()))
+            || protected_fragments(&self.0, ask.clone().chain(chat.clone()))
+            || protected_fragments(&self.0, chat.chain(ask))
+        {
+            return Err(PRIVATE);
+        }
         if !context.is_empty() {
-            // The review prints the question first. In chat order it follows
-            // the latest excerpt. Check both boundaries without the quotes.
-            let parts = context.iter().rev().map(|(_, _, value)| *value);
-            if protected_fragments(&self.0, std::iter::once(question).chain(parts.clone()))
-                || protected_fragments(&self.0, parts.chain(std::iter::once(question)))
-            {
-                return Err(PRIVATE);
-            }
             text.push_str("\n\nVisible chat excerpts, oldest first:");
             for (role, excerpt, _) in context.iter().rev() {
                 text.push('\n');
@@ -153,6 +221,6 @@ impl Guard {
         if !self.safe(&text) {
             return Err(PRIVATE);
         }
-        Ok((text, context.len()))
+        Ok((text, context.len(), exchanges.len()))
     }
 }

@@ -105,12 +105,13 @@ describe('custom command validation (T79)', () => {
         'review',
         'sessions',
         'settings',
+        'side',
         'terminal',
         'todos',
         'undo',
       ].sort(),
     );
-    expect(RESERVED_COMMAND_NAMES).toHaveLength(23);
+    expect(RESERVED_COMMAND_NAMES).toHaveLength(24);
     for (const name of RESERVED_COMMAND_NAMES) {
       expect(isReservedCommandName(name)).toBe(true);
       const error = validateCommandName(name);
@@ -124,7 +125,7 @@ describe('custom command validation (T79)', () => {
     expect(validateCommandName('review2')).toBeNull();
   });
 
-  it.each(['btw', 'goal', 'todos'])('protects /%s from template saves and preserves its legacy row', (name) => {
+  it.each(['btw', 'side', 'goal', 'todos'])('protects /%s from template saves and preserves its legacy row', (name) => {
     const legacy = setting({ name, path: '/work/.opencode/commands/' + name + '.md' });
     expect(customCommandEditable(legacy)).toBe(false);
     expect(commandNameFormatError(name)).toBeNull();

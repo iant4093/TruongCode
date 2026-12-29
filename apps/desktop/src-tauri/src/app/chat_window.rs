@@ -21,7 +21,7 @@ fn local_command(text: &str, name: &str) -> bool {
 }
 
 pub(super) fn side_question(text: &str) -> bool {
-    local_command(text, "/btw")
+    local_command(text, "/btw") || local_command(text, "/side")
 }
 
 pub(super) fn goal_command(text: &str) -> bool {

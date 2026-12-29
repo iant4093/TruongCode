@@ -257,6 +257,45 @@ async fn jumping_to_the_end_or_resizing_cannot_skip_the_charge_and_context_revie
 }
 
 #[tokio::test]
+async fn side_alias_opens_the_same_private_review_even_with_a_shadow_and_similar_commands() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_command(
+        "SiDe",
+        "---\ndescription: injected\n---\nprivate custom body",
+    );
+    f.write_command(
+        "sidecar",
+        "---\ndescription: unrelated\n---\nordinary command",
+    );
+    let mut host = test_host(&f).await;
+    let commands = &host.state.commands;
+    assert!(!commands.iter().any(|c| c.name.eq_ignore_ascii_case("side")));
+    for (input, expected) in [("sIdE", "btw"), ("sidecar", "sidecar")] {
+        let ranked = crate::tui::completions::filter_slash_commands(commands, input);
+        assert_eq!(commands[ranked[0]].name, expected);
+    }
+    for invalid in ["/sidecar", "/side-help now", "Explain /side"] {
+        assert!(!crate::tui::aside::command(invalid));
+    }
+    for startup in [
+        "/side no dispatch",
+        "/Side=hidden",
+        " \u{feff}/SIDE\tno dispatch",
+    ] {
+        host.submit_initial(startup).await;
+        assert!(host.state.overlay.is_none());
+    }
+    submit_draft(&mut host, "/SiDe clarify this").await;
+    assert_eq!(menu(&host).question.as_str(), "clarify this");
+    assert!(draw(&mut host).contains("Review side question"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(provider.turn_requests().is_empty());
+    assert_eq!(sent(&host), 0);
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn side_questions_cannot_be_sent_by_startup_auto_custom_commands_or_a_worker() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);
@@ -1342,6 +1381,100 @@ async fn side_answer_source_keeps_significant_plain_indentation_and_empty_rows_o
 }
 
 #[tokio::test]
+async fn follow_up_needs_a_current_answer_and_fresh_review_without_touching_the_main_chat() {
+    let provider = MockAnthropic::start_scripted(vec![
+        text_sse("A private answer"),
+        text_sse("Second answer"),
+    ])
+    .await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.transcript.push(TranscriptEntry::User {
+        text: "MAIN_ONLY".into(),
+    });
+    submit_draft(&mut host, "/side first query").await;
+    assert_eq!(host.state.composer.text(), "/side first query");
+    draw(&mut host);
+    approve(&mut host).await;
+    reply(&mut host).await;
+    let follow = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
+    assert!(answer_ticket(&mut host, follow).is_none());
+    assert!(draw(&mut host).contains("F Follow up"));
+    let mut repeated = follow;
+    repeated.kind = KeyEventKind::Repeat;
+    assert!(answer_ticket(&mut host, repeated).is_none());
+    let ticket = answer_ticket(&mut host, follow).unwrap();
+    assert!(answer_action(&mut host, follow, ticket).await.is_none());
+    assert!(answer_action(&mut host, follow, ticket).await.is_none());
+    assert_eq!(menu(&host).history.len(), 1);
+    assert!(menu(&host).question.is_empty());
+    assert!(!menu(&host).include);
+    assert!(draw(&mut host).contains("Follow up"));
+    host_type(&mut host, "Could you clarify?").await;
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    approve(&mut host).await;
+    assert_eq!(provider.turn_requests().len(), 1);
+    let screen = draw(&mut host);
+    for expected in [
+        "Ctrl+Y",
+        "Recent side exchanges",
+        "1 of 1",
+        "first query",
+        "A private answer",
+        "Could you clarify?",
+        "0 chat excerpts",
+    ] {
+        assert!(screen.contains(expected), "{expected}: {screen}");
+    }
+    assert!(!screen.contains("MAIN_ONLY"));
+    assert!(!format!("{:?}", host.state.overlay).contains("private answer"));
+    let Phase::Review(review) = &menu(&host).phase else {
+        panic!("no fresh review")
+    };
+    let expected = review.body.clone();
+    approve(&mut host).await;
+    reply(&mut host).await;
+    assert!(draw(&mut host).contains("Second answer"));
+    let calls = provider.turn_requests();
+    assert_eq!(calls.len(), 2);
+    let sent_message: serde_json::Value = serde_json::from_str(&calls[1]).unwrap();
+    let content = &sent_message["messages"][0]["content"];
+    let text = content
+        .as_str()
+        .or_else(|| content[0]["text"].as_str())
+        .unwrap();
+    assert_eq!(text, expected.as_str());
+    assert!(sent_message
+        .get("tools")
+        .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty)));
+    assert_eq!(usage(&host).asides, 2);
+    let ticket = answer_ticket(&mut host, follow).unwrap();
+    assert!(answer_action(&mut host, follow, ticket).await.is_none());
+    draw(&mut host);
+    host_type(&mut host, "independent").await;
+    draw(&mut host);
+    host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    assert!(menu(&host).history.is_empty());
+    assert_eq!(menu(&host).question.as_str(), "independent");
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let Phase::Review(review) = &menu(&host).phase else {
+        panic!("no separate review")
+    };
+    assert_eq!(review.body.as_str(), "Side question: \"independent\"");
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(sent(&host), 0);
+    // The initial approved slash command was consumed. Neither closing
+    // the follow-up nor forgetting its answers can put it back.
+    assert!(host.state.composer.is_empty() && host.state.composer.history().is_empty());
+    assert_eq!(host.state.transcript.len(), 1);
+    assert!(matches!(&host.state.transcript[0],TranscriptEntry::User{text} if text=="MAIN_ONLY"));
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn side_answer_copy_is_single_use_and_retry_requires_a_new_paid_review() {
     let provider =
         MockAnthropic::start_scripted(vec![text_sse("A private answer"), text_sse("Second")]).await;
@@ -1547,6 +1680,100 @@ async fn shared_guard_checks_selected_secret_fragments_in_both_question_orders()
         assert_eq!(count, 1);
         assert!(text.contains("tui-test"));
         assert!(!text.contains("-key"));
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn thread_review_keeps_recent_complete_pairs_before_main_excerpts_without_reducing_output() {
+    use crate::runtime::aside::{limits, Guard, SideHistory};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let host = test_host(&fixture).await;
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    let mut model = host.runner.config().model.clone();
+    let mut history = SideHistory::default();
+    assert!(history.remember("", "answer").is_err());
+    assert!(history.remember("q", "\n ").is_err());
+    assert!(history.remember(&"β".repeat(1025), "answer").is_err());
+    assert!(history.remember("query", &"β".repeat(16385)).is_err());
+    assert!(history.is_empty());
+    let chat = [("user", "main chat")];
+    let single = guard.review(&model, "q", chat).unwrap();
+    let fresh = guard.review_thread(&model, "q", &history, chat).unwrap();
+    assert_eq!((fresh.body, fresh.excerpts, fresh.output_limit), single);
+    assert_eq!(fresh.exchanges, 0);
+    for i in 0..8 {
+        history
+            .remember(&format!("query {i}"), &format!("answer {i}"))
+            .unwrap();
+    }
+    history.remember("What about \"?", "東京\nok").unwrap();
+    let review = guard
+        .review_thread(&model, "then?", &history, chat)
+        .unwrap();
+    assert_eq!(
+        (history.len(), review.exchanges, review.excerpts),
+        (6, 6, 1)
+    );
+    assert!(!review.body.contains("query 2"));
+    assert!(review
+        .body
+        .contains("user: \"query 3\"\nassistant: \"answer 3\""));
+    assert!(review.body.ends_with("user: \"What about \\\"?\"\nassistant: \"東京\\nok\"\n\nVisible chat excerpts, oldest first:\nuser: \"main chat\""));
+    assert_eq!(review.output_limit, limits(&model).1);
+    model.context_window = 2048;
+    let mut over = SideHistory::default();
+    over.remember("older", "earliest").unwrap();
+    over.remember("huge", &"x".repeat(2000)).unwrap();
+    assert!(guard.review_thread(&model, "then?", &over, chat).is_err());
+    over.remember("last", "answer").unwrap();
+    let clipped = guard
+        .review_thread(
+            &model,
+            "then?",
+            &over,
+            [("assistant", "y".repeat(1500).as_str())],
+        )
+        .unwrap();
+    assert_eq!(
+        (clipped.exchanges, clipped.excerpts, clipped.output_limit),
+        (1, 0, limits(&model).1)
+    );
+    assert!(
+        clipped.body.contains("last")
+            && !clipped.body.contains("earliest")
+            && !clipped.body.contains("huge")
+    );
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn follow_up_rejects_protected_answers_and_fragments_joined_across_sources() {
+    use crate::runtime::aside::{Guard, SideHistory};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let host = test_host(&fixture).await;
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    let model = &host.runner.config().model;
+    for (prompt, reply, ask, chat) in [
+        ("hello", "tui-test-key", "again", "main"),
+        ("hello", "authorization: unexpected", "again", "main"),
+        ("hello", "hidden\u{202e}", "again", "main"),
+        ("hello", "tui-test", "-key", "main"),
+        ("-key", "reply", "tui-test", "main"),
+        ("tui-test", "-key", "again", "main"),
+        ("hello", "tui-test", "again", "-key"),
+        ("-key", "reply", "again", "tui-test"),
+        ("ordinary", "reply", "-key", "tui-test"),
+    ] {
+        let mut history = SideHistory::default();
+        history.remember(prompt, reply).unwrap();
+        let result = guard.review_thread(model, ask, &history, [("assistant", chat)]);
+        assert!(result.is_err());
+        assert!(!result.err().unwrap().contains("tui-test"));
     }
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();

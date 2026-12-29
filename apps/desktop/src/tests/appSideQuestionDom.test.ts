@@ -49,7 +49,7 @@ const key = (target: EventTarget, key: string, init: KeyboardEventInit = {}) => 
 });
 const emit = (payload: AgentEvent) => act(async () => native.receive!({ payload }));
 const checkPrivate = () => {
-  expect(JSON.stringify(localStorage)).not.toMatch(/PRIVATE|\/btw/i);
+  expect(JSON.stringify(localStorage)).not.toMatch(/PRIVATE|\/(?:btw|side)\b/i);
   expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe(parked);
   expect(loadPromptHistory()).toEqual([]);
   expect(loadQueueStore()).toEqual({});
@@ -75,6 +75,7 @@ beforeEach(() => {
       case 'get_composer_menu': return {
         files: [], skills: [], mcp_prompts: [], commands: [
           { name: 'btw', builtin: false, template: 'SHADOW $ARGUMENTS', hint: null, description: 'shadow' },
+          { name: 'SiDe', builtin: false, template: 'SHADOW $ARGUMENTS', hint: null, description: 'shadow' },
         ],
       };
       case 'pending_questions': case 'pending_secret_requests': case 'list_projects': case 'list_empty_sessions':
@@ -83,7 +84,10 @@ beforeEach(() => {
         session_id: SESSION_ID, review_id: nonce, provider: model().provider, model: model().id,
         output_limit: 128, input_cost_per_mtok: 3, output_cost_per_mtok: 15,
         ...(unpriced && { pricing_unknown: true, input_cost_per_mtok: 0, output_cost_per_mtok: 0 }),
-        body: 'Side question: ' + JSON.stringify(args.question), excerpts: 0,
+        exchanges: args.thread?.kind === 'follow' ? 1 : 0, excerpts: 0,
+        body: 'Side question: ' + JSON.stringify(args.question) + (args.thread?.kind === 'follow'
+          ? '\n\nPrevious side exchanges, oldest first:\nuser: ' + JSON.stringify(question) + '\nassistant: "PRIVATE answer"'
+          : ''),
       };
       case 'ask_aside': return new Promise<string>((resolve) => { finish = resolve; });
       case 'cancel_aside': return true;
@@ -120,11 +124,13 @@ it('shows an unpublished side question rate before asking for consent and sends 
   checkPrivate();
 });
 
-it.each([false, true])('opens /btw without sending, steering, cancelling or recording a prompt (busy %s)', async (busy) => {
+it.each([
+  ['/btw', false], ['/btw', true], ['/side', false], ['/SiDe', true],
+] as const)('opens %s without sending, steering, cancelling or recording a prompt (busy %s)', async (command, busy) => {
   if (busy) instance = snapshot({ busy, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] });
   await mount();
   await type(field(), parked);
-  await type(field(), '/btw ' + question);
+  await type(field(), command + ' ' + question);
   expect(find('[aria-label="Review side question"]')).toBeTruthy();
   checkPrivate();
   await key(field(), 'Enter', { altKey: busy });
@@ -135,7 +141,7 @@ it.each([false, true])('opens /btw without sending, steering, cancelling or reco
   await click('Review request');
   const [review] = calls('prepare_aside');
   expect(review).toMatchObject({
-    question, includeContext: false, target: {
+    question, includeContext: false, thread: { kind: 'new' }, target: {
       created_at: session().created_at, base_model: session().model_id, mode: 'build', provider: model().provider,
       chat: { session_id: SESSION_ID, workspace: '/work/demo', model: model().id, agent: 'build' },
     },
@@ -193,5 +199,37 @@ it('consumes an unavailable /btw in place without dispatching the question as an
   expect(modal()).toBeNull();
   expect(calls('prepare_aside')).toHaveLength(0);
   expect(field().value).toBe('/BtW ' + question);
+  checkPrivate();
+});
+
+it('keeps an entire side thread outside the main draft, history, queue and interrupted turn', async () => {
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/side ' + question);
+  await key(field(), 'Enter');
+  await click('Review request');
+  await click('Ask once');
+  await act(async () => finish!('PRIVATE answer'));
+  await click('Follow up');
+  const next = 'PRIVATE follow-up';
+  await type(host.querySelector<HTMLTextAreaElement>('#aside-question')!, next);
+  checkPrivate();
+  await click('Review request');
+  const [first, second] = calls('prepare_aside');
+  expect(second).toEqual({
+    requestId: expect.any(String), target: first.target, question: next, includeContext: false,
+    thread: { kind: 'follow', request_id: first.requestId, review_id: nonce },
+  });
+  expect(second.requestId).not.toBe(first.requestId);
+  expect(modal().textContent).toContain('PRIVATE answer');
+  expect(calls('ask_aside')).toHaveLength(1);
+  await click('Ask once');
+  await act(async () => finish!('PRIVATE second answer'));
+  expect(modal().textContent).toContain('PRIVATE second answer');
+  await key(window, 'Escape');
+  expect(calls('cancel_aside')).toEqual([{ requestId: second.requestId }]);
+  expect(modal()).toBeNull();
+  expect(field().value).toBe(parked);
+  expect(host.textContent).not.toContain('PRIVATE');
   checkPrivate();
 });

@@ -43,7 +43,12 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
     let mut lines = Vec::new();
     let title = match &menu.phase {
         Phase::Edit => {
-            lines.extend(render_text_block("Ask about this chat without adding a turn. Review the exact text and cost before sending.",columns,theme.muted_style(),&[]));
+            let hint = if menu.history.is_empty() {
+                "Ask about this chat without adding a turn. Review the exact text and cost before sending."
+            } else {
+                "Recent side answers will be quoted for review. Ctrl+N removes them. Closing forgets this conversation."
+            };
+            lines.extend(render_text_block(hint, columns, theme.muted_style(), &[]));
             lines.push(Line::default());
             let (before, after) = menu.question.split_at(menu.cursor);
             cursor = Some(lines.len() + render_text_block(before, columns, text, &[]).len());
@@ -53,7 +58,11 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
                 text,
                 &[],
             ));
-            "Side question · /btw"
+            if menu.history.is_empty() {
+                "Side question · /btw"
+            } else {
+                "Follow up · /btw"
+            }
         }
         Phase::Review(review) => {
             let model = &review.model;
@@ -93,6 +102,18 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
                 accent,
                 &[],
             ));
+            if review.exchanges > 0 {
+                lines.extend(render_text_block(
+                    &format!(
+                        "Recent side exchanges · {} of {}",
+                        review.exchanges,
+                        menu.history.len()
+                    ),
+                    columns,
+                    accent,
+                    &[],
+                ));
+            }
             lines.extend(render_text_block(&review.body, columns, text, &[]));
             "Review side question"
         }
@@ -171,7 +192,11 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             menu.error
                 .unwrap_or("Shift+Enter New line · Ctrl+U Clear")
                 .to_owned(),
-            "Enter Review · Esc Close",
+            if menu.history.is_empty() {
+                "Enter Review · Esc Close"
+            } else {
+                "Enter Review · Ctrl+N New · Esc Close"
+            },
         ),
         Phase::Review(_) => {
             let status = if !paint.visible {
@@ -197,7 +222,7 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             } else {
                 scroll
             },
-            "S Source · C Review · R Edit · Esc Close",
+            "F Follow up · S Source · C Review · R Edit · Esc Close",
         ),
         Phase::Answer(_, _, view) => {
             let detail = if !paint.visible {
@@ -210,10 +235,12 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
                 menu.error.map_or(scroll, str::to_owned)
             };
             let keys = match (view, paint.complete) {
-                (AnswerView::Source, true) => "C Copy · S Markdown · R Edit · Esc Close",
-                (AnswerView::Source, false) => "S Markdown · R Edit · Esc Close",
-                (_, true) => "C Copy · R Edit and retry · Esc Close",
-                (_, false) => "R Edit and retry · Esc Close",
+                (AnswerView::Source, true) => {
+                    "F Follow up · C Copy · S Markdown · R Edit · Esc Close"
+                }
+                (AnswerView::Source, false) => "F Follow up · S Markdown · R Edit · Esc Close",
+                (_, true) => "F Follow up · C Copy · R Edit · Esc Close",
+                (_, false) => "F Follow up · R Edit · Esc Close",
             };
             (detail, keys)
         }

@@ -28,7 +28,7 @@ export function isSetupPrefix(raw: string): boolean {
 
 // Keep side questions out of persistent composer history as well. This
 // parser never interprets a question as a setup command or credentials.
-const sidePrefix = /^[\s\p{Cc}\p{Cf}\u2065]*\/btw(?=$|[\s=\p{Cc}\p{Cf}\u2065])/iu;
+const sidePrefix = /^[\s\p{Cc}\p{Cf}\u2065]*\/(?:btw|side)(?=$|[\s=\p{Cc}\p{Cf}\u2065])/iu;
 
 export function sideCommand(raw: string): string | null {
   const match = sidePrefix.exec(raw);
@@ -53,7 +53,7 @@ export function isPrivateCommand(raw: string): boolean {
 
 export function isPrivatePrefix(raw: string): boolean {
   const input = raw.replace(leading, '').toLowerCase();
-  return isSetupPrefix(raw) || (!!input && ('/btw'.startsWith(input) || '/goal'.startsWith(input)));
+  return isSetupPrefix(raw) || (!!input && ('/btw'.startsWith(input) || '/side'.startsWith(input) || '/goal'.startsWith(input)));
 }
 
 export function setupCommand(raw: string): SetupCommand | null {

@@ -129,7 +129,7 @@ impl Host {
             .take(128)
             .take_while(|(_, row)| !matches!(row, TranscriptEntry::Compaction { .. }))
             .filter_map(|(index, _)| visible.as_ref()?.part(index));
-        let (body, entries, limit) = guard.review(model, &menu.question, excerpts)?;
+        let request = guard.review_thread(model, &menu.question, &menu.history, excerpts)?;
         if menu.turn.is_some() {
             // Auto-titling and recency can advance during a running turn.
             // Neither is sent. Keep every ownership field for comparison.
@@ -147,9 +147,10 @@ impl Host {
                     &runtime.loaded.catalog,
                     model,
                 ),
-                body,
-                entries,
-                limit,
+                body: request.body,
+                entries: request.excerpts,
+                exchanges: request.exchanges,
+                limit: request.output_limit,
             },
             guard,
         ))
@@ -268,14 +269,27 @@ impl Host {
             menu.set_phase(Phase::Failed(STALE));
             return;
         }
-        if matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R')) {
+        let follow = matches!(key.code, crossterm::event::KeyCode::Char('f' | 'F'));
+        if follow || matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R')) {
+            if follow {
+                if let Err(reason) = menu.history.remember(&menu.question, answer) {
+                    menu.set_phase(Phase::Failed(reason));
+                    return;
+                }
+                menu.question = Zeroizing::new(String::new());
+                // Reusing a side answer never opts the next question into
+                // sharing more of the foreground conversation.
+                menu.include = false;
+            }
             if menu.settled {
                 menu.turn = None;
                 menu.settled = false;
             }
             menu.cursor = menu.question.len();
             menu.set_phase(Phase::Edit);
-            menu.error = Some("Edit the question. Enter for a fresh review.");
+            if !follow {
+                menu.error = Some("Edit the question. Enter for a fresh review.");
+            }
         } else if *view == AnswerView::Markdown
             || matches!(key.code, crossterm::event::KeyCode::Char('s' | 'S'))
         {

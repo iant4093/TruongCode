@@ -1846,6 +1846,10 @@ export function pauseGoal(target: AsideTarget, turn: string) {
   return invoke<boolean>('pause_goal', { target, turn });
 }
 
+export type AsideThread =
+  | { kind: 'new' }
+  | { kind: 'follow'; request_id: string; review_id: string };
+
 export interface AsidePreview {
   review_id: string;
   session_id: string;
@@ -1853,6 +1857,7 @@ export interface AsidePreview {
   model: string;
   body: string;
   excerpts: number;
+  exchanges?: number;
   output_limit: number;
   pricing_unknown?: boolean;
   input_cost_per_mtok: number;
@@ -1860,9 +1865,9 @@ export interface AsidePreview {
 }
 
 export function prepareAside(
-  requestId: string, target: AsideTarget, question: string, includeContext: boolean,
+  requestId: string, target: AsideTarget, question: string, includeContext: boolean, thread?: AsideThread,
 ): Promise<AsidePreview> {
-  return invoke<AsidePreview>('prepare_aside', { requestId, target, question, includeContext });
+  return invoke<AsidePreview>('prepare_aside', { requestId, target, question, includeContext, thread });
 }
 
 export function askAside(requestId: string, reviewId: string): Promise<string> {

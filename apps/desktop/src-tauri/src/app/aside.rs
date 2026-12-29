@@ -11,7 +11,7 @@ use opencode_integrations::{
     env_secrets::EnvSecretStore,
 };
 use opencode_storage::repository::ChatWindowMessage;
-use opencode_tui::runtime::aside::{collect, Guard, PrivateText};
+use opencode_tui::runtime::aside::{collect, Guard, PrivateText, SideHistory};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -48,6 +48,7 @@ pub(crate) struct Preview {
     pub model: String,
     pub body: String,
     pub excerpts: usize,
+    pub exchanges: usize,
     pub output_limit: u32,
     #[serde(flatten)]
     rates: ReviewedRates,
@@ -72,9 +73,82 @@ impl ReviewedRates {
     }
 }
 
+/// A follow-up identifies a completed response. The WebView cannot add
+/// earlier user messages, assistant answers, or a pre-approved body.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ThreadRequest {
+    New {},
+    Follow { request_id: Uuid, review_id: Uuid },
+}
+
 struct Question {
     text: PrivateText,
     include_context: bool,
+    previous: Option<(Arc<Source>, Option<Uuid>)>,
+}
+
+// Keep only explicitly continued questions and successful answers. Never
+// retain an earlier request body, its main excerpts or its permission.
+struct Source {
+    history: SideHistory,
+    revision: Uuid,
+    directory: WorkspaceDirectory,
+    route: Route,
+    auth: Option<AuthRevision>,
+    rules: Vec<PermissionRule>,
+    rates: ReviewedRates,
+}
+
+pub(super) struct Conversation {
+    slot: Slot,
+    source: Arc<Source>,
+    until: tokio::time::Instant,
+}
+
+impl Conversation {
+    pub(super) fn owns(&self, state: &Inner) -> bool {
+        tokio::time::Instant::now() < self.until && self.slot.owns(state)
+    }
+
+    pub(super) fn finish(&mut self, turn: &RunningTurn) {
+        self.slot.finish(turn);
+    }
+
+    fn accepts(&self, state: &Inner, owner: &Owner) -> bool {
+        let Some(ThreadRequest::Follow {
+            request_id,
+            review_id,
+        }) = owner.thread
+        else {
+            return false;
+        };
+        let parent = &self.slot.owner;
+        parent.request == request_id
+            && parent.nonce == review_id
+            && request_id != owner.request
+            && parent.window == owner.window
+            && parent.target == owner.target
+            && self.owns(state)
+    }
+}
+
+impl Inner {
+    pub(super) fn forget_aside(&mut self) {
+        let Some(memory) = self.aside_history.take() else {
+            return;
+        };
+        if self.aside.as_ref().is_some_and(|slot| {
+            matches!(
+                slot.owner.thread,
+                Some(ThreadRequest::Follow { review_id, .. }) if review_id == memory.slot.owner.nonce
+            )
+        }) {
+            // Closing a conversation also cancels its in-flight follow-up,
+            // but never the primary chat or a newer, unrelated request.
+            self.aside = None;
+        }
+    }
 }
 
 /// Keep credentials and native routes out of IPC. A display replacement
@@ -83,6 +157,7 @@ struct Owner {
     window: u64,
     request: Uuid,
     nonce: Uuid,
+    thread: Option<ThreadRequest>,
     target: Target,
     session: Uuid,
     runtime: Weak<Runtime>,
@@ -94,6 +169,7 @@ enum Phase {
     Preparing,
     Reviewed(Box<Review>),
     Sending(oneshot::Sender<()>),
+    Answered,
 }
 
 pub(super) struct Slot {
@@ -151,7 +227,7 @@ impl Slot {
     /// revision before any new send or display transition can acquire the lock.
     pub(super) fn finish(&mut self, turn: &RunningTurn) {
         if self.owner.turn == Some(turn.id)
-            && matches!(self.phase, Phase::Sending(_))
+            && matches!(self.phase, Phase::Sending(_) | Phase::Answered)
             && !turn.runner.is_cancelled()
         {
             let db = &turn.runtime.repository;
@@ -221,6 +297,7 @@ struct Stamp {
     horizon: Option<Uuid>,
     body: PrivateText,
     excerpts: usize,
+    exchanges: usize,
     output_limit: u32,
 }
 
@@ -337,12 +414,30 @@ impl Read {
             None => messages.len(),
         };
         let horizon = messages[..end].last().map(|m| m.id);
-        let (body, excerpts, output_limit) = guard.review(
+        let rates = ReviewedRates::new(&loaded.catalog, &self.runner.config().model);
+        let empty = SideHistory::default();
+        let history = if let Some((source, expected)) = &question.previous {
+            if source.directory != directory
+                || !source.directory.is_current()
+                || source.route != route
+                || source.auth != auth
+                || source.rules != rules
+                || source.rates != rates
+                || expected.is_some_and(|id| id != revision)
+            {
+                return Err(STALE);
+            }
+            &source.history
+        } else {
+            &empty
+        };
+        let reviewed = guard.review_thread(
             &self.runner.config().model,
             &question.text,
+            history,
             messages[..end].iter().rev().take(128).filter_map(visible),
         )?;
-        if !runtime.can_forward_verbatim(&body)
+        if !runtime.can_forward_verbatim(&reviewed.body)
             || !db
                 .chat_window_review_matches(owner.session, revision)
                 .unwrap_or(false)
@@ -352,15 +447,16 @@ impl Read {
         Ok((
             Stamp {
                 directory,
-                rates: ReviewedRates::new(&loaded.catalog, &self.runner.config().model),
+                rates,
                 route,
                 auth,
                 rules,
                 revision,
                 horizon,
-                body,
-                excerpts,
-                output_limit,
+                body: reviewed.body,
+                excerpts: reviewed.excerpts,
+                exchanges: reviewed.exchanges,
+                output_limit: reviewed.output_limit,
             },
             guard,
         ))
@@ -432,6 +528,13 @@ impl AppRuntime {
                 state.goal_review = None;
             }
             if state
+                .aside_history
+                .as_ref()
+                .is_some_and(|memory| memory.slot.owner.window == previous)
+            {
+                state.forget_aside();
+            }
+            if state
                 .aside
                 .as_ref()
                 .is_some_and(|slot| slot.owner.window == previous)
@@ -458,6 +561,11 @@ impl AppRuntime {
             .ok_or(STALE)?;
         if owner.window != self.review_window.load(Ordering::Acquire)
             || !slot.owns(state)
+            || matches!(owner.thread, Some(ThreadRequest::Follow { .. }))
+                && !state
+                    .aside_history
+                    .as_ref()
+                    .is_some_and(|memory| memory.accepts(state, owner))
             || state.check_worktree_removal().is_err()
         {
             return Err(STALE);
@@ -539,15 +647,24 @@ impl AppRuntime {
         question: String,
         include_context: bool,
     ) -> Result<Preview, String> {
-        let question = Arc::new(Question {
-            text: PrivateText::new(question),
-            include_context,
-        });
-        if question.text.len() > 2048 || question.text.trim().is_empty() {
+        self.prepare_thread_question(request_id, target, question, include_context, None)
+            .await
+    }
+
+    pub(crate) async fn prepare_thread_question(
+        &self,
+        request_id: Uuid,
+        target: Target,
+        question: String,
+        include_context: bool,
+        thread: Option<ThreadRequest>,
+    ) -> Result<Preview, String> {
+        let text = PrivateText::new(question);
+        if text.len() > 2048 || text.trim().is_empty() {
             return Err("Enter a side question up to 2 KiB.".to_owned());
         }
         let window = self.review_window.load(Ordering::Acquire);
-        let owner = {
+        let (owner, question) = {
             let mut state = self.inner.lock().await;
             if state.goal_review.is_some() {
                 return Err(BUSY.into());
@@ -566,6 +683,7 @@ impl AppRuntime {
                 window,
                 request: request_id,
                 nonce: Uuid::new_v4(),
+                thread,
                 session: target.chat.session_id.ok_or(STALE)?,
                 target,
                 runtime: Arc::downgrade(state.runtime.as_ref().ok_or(STALE)?),
@@ -580,8 +698,32 @@ impl AppRuntime {
             if !slot.owns(&state) {
                 return Err(STALE.into());
             }
+            let previous = if matches!(thread, Some(ThreadRequest::Follow { .. })) {
+                let memory = state
+                    .aside_history
+                    .as_ref()
+                    .filter(|memory| memory.accepts(&state, &owner))
+                    .ok_or(STALE)?;
+                // A still-running parent may advance. Once settled, only
+                // the exact final revision can authorize a fresh review.
+                let expected = owner
+                    .turn
+                    .is_none()
+                    .then(|| memory.slot.settled.unwrap_or(memory.source.revision));
+                Some((memory.source.clone(), expected))
+            } else {
+                state.forget_aside();
+                None
+            };
             state.aside = Some(slot);
-            owner
+            (
+                owner,
+                Arc::new(Question {
+                    text,
+                    include_context,
+                    previous,
+                }),
+            )
         };
         let result = self.inspect_aside(&owner, &question, None).await;
         let mut state = self.inner.lock().await;
@@ -601,6 +743,7 @@ impl AppRuntime {
             model: model.id.clone(),
             body: stamp.body.to_string(),
             excerpts: stamp.excerpts,
+            exchanges: stamp.exchanges,
             output_limit: stamp.output_limit,
             rates: stamp.rates,
         };
@@ -681,13 +824,73 @@ impl AppRuntime {
             return Err(CANCELLED.into());
         }
         let checked = self.check_aside(&state, &owner).map(|_| ());
-        state.aside = None;
+        let mut slot = state.aside.take().ok_or(CANCELLED)?;
         checked?;
-        result.map_err(str::to_owned)
+        let answer = result.map_err(str::to_owned)?;
+        if owner.thread.is_some() {
+            let mut history = review
+                .question
+                .previous
+                .as_ref()
+                .map(|(source, _)| source.history.clone())
+                .unwrap_or_default();
+            history.remember(&review.question.text, &answer)?;
+            let Stamp {
+                directory,
+                route,
+                auth,
+                rules,
+                rates,
+                revision,
+                ..
+            } = review.stamp;
+            let source = Arc::new(Source {
+                history,
+                directory,
+                route,
+                auth,
+                rules,
+                rates,
+                revision,
+            });
+            slot.phase = Phase::Answered;
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+            state.aside_history = Some(Conversation {
+                slot,
+                source,
+                until,
+            });
+            // An idle or lost frontend must not retain private answers
+            // indefinitely. Do not keep the application or chat alive.
+            let weak = Arc::downgrade(&self.inner);
+            let nonce = owner.nonce;
+            tokio::spawn(async move {
+                tokio::time::sleep_until(until).await;
+                if let Some(inner) = weak.upgrade() {
+                    let mut state = inner.lock().await;
+                    if state
+                        .aside_history
+                        .as_ref()
+                        .is_some_and(|memory| memory.slot.owner.nonce == nonce)
+                    {
+                        state.forget_aside();
+                    }
+                }
+            });
+        }
+        Ok(answer)
     }
 
     pub(crate) async fn cancel_aside(&self, request_id: Uuid) -> bool {
         let mut state = self.inner.lock().await;
+        if state
+            .aside_history
+            .as_ref()
+            .is_some_and(|memory| memory.slot.owner.request == request_id)
+        {
+            state.forget_aside();
+            return true;
+        }
         if state
             .aside
             .as_ref()

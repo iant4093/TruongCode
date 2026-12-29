@@ -24,7 +24,7 @@ const answer = 'Example <img src="https://example.invalid">\n[a](file:///tmp/fil
 const review = (include = false): AsidePreview => ({
   review_id: crypto.randomUUID(), session_id: target.chat.session_id, model: target.chat.model,
   provider: target.provider, output_limit: 512, input_cost_per_mtok: 1, output_cost_per_mtok: 2,
-  excerpts: include ? 1 : 0,
+  exchanges: 0, excerpts: include ? 1 : 0,
   body: 'Side question: ' + JSON.stringify(question) +
     (include ? '\n\nVisible chat excerpts, oldest first:\nuser: "safe text"' : ''),
 });
@@ -86,7 +86,7 @@ it('needs two deliberate actions, sends once, renders inert text and reviews aga
   expect(host.prepare).not.toHaveBeenCalled();
   await click('Review request');
   expect(phase()).toBe('review');
-  expect(host.prepare).toHaveBeenCalledWith(expect.any(String), target, question, false);
+  expect(host.prepare).toHaveBeenCalledWith(expect.any(String), target, question, false, { kind: 'new' });
   expect(panel.querySelector('pre')?.textContent).toBe(preview.body);
   expect(panel.querySelector('a')).toBeNull();
   expect(panel.textContent).toContain(preview.provider + ' · ' + preview.model);
@@ -110,7 +110,7 @@ it('needs two deliberate actions, sends once, renders inert text and reviews aga
   expect(phase()).toBe('review');
   expect(host.ask).toHaveBeenCalledOnce();
   await click('Edit');
-  expect(host.cancel).toHaveBeenCalledExactlyOnceWith(host.prepare.mock.calls[1][0]);
+  expect(host.cancel.mock.calls).toEqual([[request], [host.prepare.mock.calls[1][0]]]);
   expect(panel.querySelector('textarea')?.value).toBe(question);
 });
 
@@ -123,7 +123,7 @@ it('waits for the end of a long review and cancels an in-flight reply on Escape'
   Object.defineProperties(node, { scrollHeight: { value: 320 }, clientHeight: { value: 100 } });
   await act(async () => panel.querySelector('input')!.click());
   await click('Review request');
-  expect(host.prepare).toHaveBeenCalledWith(expect.any(String), target, question, true);
+  expect(host.prepare).toHaveBeenCalledWith(expect.any(String), target, question, true, { kind: 'new' });
   expect(panel.querySelector('pre')?.textContent).toBe(preview.body);
   expect(button('Scroll to review').disabled).toBe(true);
   await click('Scroll to review');
@@ -200,4 +200,102 @@ it('discards an off-owner or unrequested preview and hides raw bridge and provid
   await click('Ask once');
   expect(phase()).toBe('failed');
   expect(panel.textContent).not.toContain('hidden');
+});
+
+const typeQuestion = (text: string) => act(async () => {
+  const field = panel.querySelector('textarea')!;
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text);
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+});
+const more = 'Can you explain "that"?';
+const follow = (): AsidePreview => ({
+  ...review(), exchanges: 1,
+  body: 'Side question: ' + JSON.stringify(more) + '\n\nPrevious side exchanges, oldest first:' +
+    '\nuser: ' + JSON.stringify(question) + '\nassistant: ' + JSON.stringify(answer),
+});
+
+it('retains only completed answers across review edits and asks again with fresh consent', async () => {
+  const first = review(true);
+  const last = follow();
+  host.prepare.mockResolvedValueOnce(first).mockResolvedValueOnce(follow()).mockResolvedValueOnce(last);
+  await act(async () => panel.querySelector('input')!.click());
+  await click('Review request');
+  await click('Ask once');
+  const original = host.prepare.mock.calls[0][0];
+  await click('Follow up');
+  expect(phase()).toBe('edit');
+  expect(document.activeElement).toBe(panel.querySelector('textarea'));
+  expect(panel.querySelector('textarea')!.value).toBe('');
+  expect(panel.querySelector('input')!.checked).toBe(false);
+  expect(button('Review request').disabled).toBe(true);
+  await click('Show previous exchanges (1)');
+  expect(panel.querySelector('#aside-previous pre')?.textContent).toBe(answer);
+  expect(panel.querySelector('img,a')).toBeNull();
+  expect(host.prepare).toHaveBeenCalledTimes(1);
+  await typeQuestion(more);
+  await click('Review request');
+  const receipt = { kind: 'follow', request_id: original, review_id: first.review_id };
+  expect(host.prepare.mock.calls[1]).toEqual([expect.any(String), target, more, false, receipt]);
+  expect(body().querySelector('pre')?.textContent).toBe(last.body);
+  expect(body().textContent).toContain('Includes 1 of 1 recent side exchange');
+  expect(host.ask).toHaveBeenCalledOnce();
+  await click('Edit');
+  expect(host.cancel).toHaveBeenCalledExactlyOnceWith(host.prepare.mock.calls[1][0]);
+  expect(panel.querySelector('textarea')!.value).toBe(more);
+  await click('Review request');
+  const latest = host.prepare.mock.calls[2][0];
+  expect(new Set(host.prepare.mock.calls.map((call) => call[0])).size).toBe(3);
+  expect(host.prepare.mock.calls[2]).toEqual([latest, target, more, false, receipt]);
+  host.ask.mockResolvedValueOnce('Second answer');
+  await click('Ask once');
+  expect(host.ask.mock.calls).toEqual([[original, first.review_id], [latest, last.review_id]]);
+  await click('Follow up');
+  expect(button('Show previous exchanges (2)')).toBeTruthy();
+  await typeQuestion('independent question');
+  await click('Forget previous');
+  expect(host.cancel.mock.calls).toEqual([[host.prepare.mock.calls[1][0]], [latest]]);
+  expect(panel.textContent).not.toContain('Second answer');
+  expect(panel.querySelector('#aside-previous')).toBeNull();
+  expect(panel.querySelector('textarea')?.value).toBe('independent question');
+  expect(document.activeElement).toBe(panel.querySelector('textarea'));
+  await click('Review request');
+  expect(host.prepare.mock.calls[3]).toEqual([expect.any(String), target, 'independent question', false, { kind: 'new' }]);
+  expect(host.ask).toHaveBeenCalledTimes(2);
+});
+
+it('rejects unreviewed history, keeps the draft and releases stale receipts', async () => {
+  await click('Review request');
+  await click('Ask once');
+  await click('Follow up');
+  await typeQuestion(more);
+  host.prepare.mockResolvedValueOnce({ ...follow(), body: follow().body.replace('Example', 'FOREIGN') });
+  await click('Review request');
+  expect(phase()).toBe('failed');
+  expect(panel.textContent).not.toContain('FOREIGN');
+  expect(host.ask).toHaveBeenCalledOnce();
+  expect(host.cancel).toHaveBeenCalledExactlyOnceWith(host.prepare.mock.calls[1][0]);
+  await click('Forget previous');
+  expect(panel.querySelector('textarea')?.value).toBe(more);
+  expect(host.cancel.mock.calls).toEqual([[host.prepare.mock.calls[1][0]], [host.prepare.mock.calls[0][0]]]);
+  await escape();
+  expect(host.cancel).toHaveBeenCalledTimes(2);
+});
+
+it('drops a completed conversation with its owner and releases an outstanding follow-up', async () => {
+  await click('Review request');
+  await click('Ask once');
+  await click('Follow up');
+  await typeQuestion(more);
+  host.prepare.mockResolvedValueOnce(follow());
+  await click('Review request');
+  let done!: (text: string) => void;
+  host.ask.mockReturnValueOnce(new Promise<string>((resolve) => { done = resolve; }));
+  await click('Ask once');
+  const [original, followUp] = host.prepare.mock.calls.map((call) => call[0]);
+  current = false;
+  await act(async () => root.render(null));
+  expect(host.cancel.mock.calls).toEqual([[followUp], [original]]);
+  await act(async () => done('late private answer'));
+  expect(host.cancel.mock.calls).toEqual([[followUp], [original], [followUp]]);
+  expect(panel.textContent).toBe('');
 });

@@ -281,11 +281,15 @@ mod tests {
         for line in [
             "/btw hidden",
             "/BTW\nanother",
+            "/SIDE hidden",
+            "/Side=hidden",
+            " \u{feff}/side\thidden",
             "/secret NAME=value",
             "/Connect=raw",
         ] {
             assert!(!super::prompt_text(line));
         }
         assert!(super::prompt_text("Explain /goal without starting it"));
+        assert!(super::prompt_text("/sidecar ordinary"));
     }
 }
