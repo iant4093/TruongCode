@@ -96,6 +96,7 @@ mod failure;
 mod fast;
 #[path = "fork_host.rs"]
 mod fork_host;
+pub(super) use fork_host::ReuseOrigin;
 #[path = "git_diff_host.rs"]
 mod git_diff_host;
 #[path = "jobs_host.rs"]
@@ -3290,6 +3291,11 @@ impl Host {
                     *page = Default::default();
                     menu.offset = 0;
                 }
+                if let Some(reuse) = &mut menu.reuse {
+                    reuse.page = Default::default();
+                    reuse.confirming = false;
+                    menu.offset = 0;
+                }
             }
             if let Overlay::PendingSteers(menu) = &mut self.state.overlay {
                 menu.invalidate();
@@ -3503,6 +3509,9 @@ impl Host {
                 if self.state.delete_confirmation_key(key) && !self.take_delete_frame() {
                     return true;
                 }
+                if self.reuse_key(key, selected || clipboard || permission_press.is_some()) {
+                    return true;
+                }
                 if matches!(&self.state.overlay, Overlay::Fork(menu) if menu.undo.is_some())
                     && self.state.prompt_available()
                     && key.modifiers == crossterm::event::KeyModifiers::CONTROL
@@ -3668,6 +3677,21 @@ impl Host {
                         self.state.leader_pending()
                             && (key.modifiers - crossterm::event::KeyModifiers::SHIFT).is_empty(),
                     );
+                // The completion owns literal /fork input until this
+                // Enter. A synthetic effect or pasted command has no chain.
+                let typed_fork = local
+                    && !selected
+                    && !clipboard
+                    && completion_press.is_none()
+                    && key.kind == crossterm::event::KeyEventKind::Press
+                    && key.code == crossterm::event::KeyCode::Enter
+                    && key.modifiers.is_empty()
+                    && self.state.composer.chars() == ['/', 'f', 'o', 'r', 'k']
+                    && self
+                        .state
+                        .command_input
+                        .as_deref()
+                        .is_some_and(|typed| typed.current(self));
                 let plain_send = direct_key
                     && key.code == crossterm::event::KeyCode::Enter
                     && key.modifiers.is_empty()
@@ -3802,6 +3826,13 @@ impl Host {
                             if let Some(receipt) = attachment.as_deref().filter(|_| direct_key) {
                                 self.review_file_from_key(receipt, session, index, batch, forward);
                             }
+                        }
+                        Effect::ForkPicker {
+                            session,
+                            action: super::fork_picker::Action::Open { slash },
+                        } if (slash && typed_fork) || (!slash && direct_key) => {
+                            self.execute_effect(effect).await;
+                            self.bind_reuse_origin(session, slash);
                         }
                         Effect::Queue(ref request)
                             if direct_key

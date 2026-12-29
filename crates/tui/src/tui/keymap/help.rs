@@ -78,18 +78,29 @@ impl Keymap {
 
     pub(super) fn active(&self, action: Action) -> Vec<Stroke> {
         if let Some(binding) = self.get(action) {
+            // Two explicitly assigned media actions may share a chord.
+            // A single draft binding still displaces the session default.
             return binding
                 .keys
                 .iter()
                 .copied()
-                .filter(|s| self.bound_in(*s, action.scope()) == Some(action))
+                .filter(|s| {
+                    self.bound_in(*s, action.scope()).is_some_and(|owner| {
+                        owner == action
+                            || action.shares_media_key(owner)
+                            || s.shares_arrow(owner, action)
+                    })
+                })
                 .collect();
         }
         action
             .parse(action.defaults())
             .unwrap_or_default()
             .into_iter()
-            .filter(|key| self.bound_in(*key, action.scope()).is_none())
+            .filter(|key| {
+                self.bound_in(*key, action.scope())
+                    .is_none_or(|owner| key.shares_arrow(owner, action))
+            })
             .collect()
     }
 
@@ -187,6 +198,12 @@ impl Keymap {
     ) -> (&'a str, &'static str) {
         if !self.0.is_empty() {
             match key {
+                "Up / Down"
+                    if self.changed(Action::HistoryPrevious)
+                        || self.changed(Action::HistoryNext) =>
+                {
+                    return ("Up / Down", "Move by row or select tools")
+                }
                 "Enter or Ctrl+U in /queue" if self.changed(Action::QueueUndo) => {
                     return ("Enter in /queue", action)
                 }
@@ -251,6 +268,8 @@ impl Keymap {
                 // Preserve the remaining half of an abbreviated pair
                 // when its shared help row no longer describes both keys.
                 self.changed(*action)
+                    || (*action == Action::HistoryPrevious && self.changed(Action::HistoryNext))
+                    || (*action == Action::HistoryNext && self.changed(Action::HistoryPrevious))
                     || crate::tui::input::EDIT_BINDINGS
                         .iter()
                         .chain(crate::tui::input::KEY_BINDINGS)

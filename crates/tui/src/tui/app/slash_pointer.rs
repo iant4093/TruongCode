@@ -259,7 +259,7 @@ impl Typed {
                 .is_some_and(|tab| tab.identity() == self.owner.tab)
     }
 
-    fn current(&self, host: &Host) -> bool {
+    pub(super) fn current(&self, host: &Host) -> bool {
         self.matches(&host.state) && Owner::completion(host).as_ref() == Some(&self.owner)
     }
 

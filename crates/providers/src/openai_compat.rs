@@ -604,17 +604,20 @@ impl OpenAiCompatProvider {
         private_errors: bool,
         tools_requested: bool,
     ) -> ProviderStream {
-        let mut state = ResponseState::streamed(
+        stream_limits::decode_sse(
+            stream_limits::reusable(&response),
             Box::pin(response.bytes_stream()),
-            self.config.api_key.clone(),
-        );
-        state.configure(self, protocol);
-        state.tools_requested = tools_requested;
-        state.private_errors |= private_errors;
-        Box::pin(futures::stream::unfold(state, |mut state| async move {
-            let item = state.next_item().await?;
-            Some((item, state))
-        }))
+            |body| {
+                let mut state = ResponseState::streamed(body, self.config.api_key.clone());
+                state.configure(self, protocol);
+                state.tools_requested = tools_requested;
+                state.private_errors |= private_errors;
+                Box::pin(futures::stream::unfold(state, |mut state| async move {
+                    let item = state.next_item().await?;
+                    Some((item, state))
+                }))
+            },
+        )
     }
 }
 
@@ -829,12 +832,13 @@ impl OpenAiCompatProvider {
 
     async fn stream_request(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
         fast: bool,
         on_retry: Option<&RetryObserver>,
         schema: Option<&Value>,
     ) -> Result<ProviderStream, ProviderError> {
         self.timeouts.validate()?;
+        crate::tool_ids::across_models(&mut request)?;
         // Retain the selected local route for eligibility, replay and
         // caching. Change only the serialized wire field, exactly once.
         let remote = self.model_aliases.get(&request.model_id);

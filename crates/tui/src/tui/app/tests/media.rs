@@ -297,6 +297,142 @@ async fn zoom_and_pan_are_clamped_to_visible_pixels_and_do_not_consume_a_removal
 }
 
 #[tokio::test]
+async fn prompt_navigation_profile_limits_the_draft_gallery_and_leaves_session_browsing_intact() {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+        host.state.mini_replay = mini.then_some(30);
+        host.state.begin_session(
+            &row,
+            &[Message::new(
+                id,
+                Role::User,
+                vec![MessagePart::document(
+                    "application/pdf",
+                    "JVBERi0xLjc=",
+                    Some("sent.pdf".into()),
+                )],
+                1,
+            )],
+        );
+        host.state.keymap = serde_json::from_str(
+            r#"{"keybinds":{
+            "prompt.images.view":["f5","<leader>i"],
+            "session.media.view":["f6","<leader>i"]
+        }}"#,
+        )
+        .unwrap();
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert!(host.state.overlay.is_none());
+        workspace_shortcut(&mut host, 'i').await;
+        assert!(display(&mut host, 110, 32).contains("Your prompt · sent.pdf"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        fixture.write_workspace_file("draft.pdf", "%PDF-1.7\ndraft body\n%%EOF");
+        submit_draft(&mut host, "/attach draft.pdf").await;
+        std::fs::remove_file(fixture.workspace.join("draft.pdf")).unwrap();
+        host.state.composer.set_text("still editing");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        for shortcut in [0, 1, 2] {
+            match shortcut {
+                0 => workspace_shortcut(&mut host, 'i').await,
+                1 => host_key_plain(&mut host, KeyCode::F(5)).await,
+                _ => {
+                    host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+                    host.state.handle_paste("prompt.images.view");
+                    let frame = display(&mut host, 110, 32);
+                    assert!(
+                        frame.contains("View draft attachments") && frame.contains("F5"),
+                        "{frame}"
+                    );
+                    host_key_plain(&mut host, KeyCode::Enter).await;
+                }
+            }
+            let Overlay::Media(menu) = &host.state.overlay else {
+                panic!("missing draft gallery for {shortcut}");
+            };
+            assert_eq!(menu.rows.len(), 1);
+            assert!(matches!(menu.rows[0].source, Source::Staged(0)));
+            host_key_plain(&mut host, KeyCode::Right).await;
+            let screen = display(&mut host, 110, 32);
+            assert!(screen.contains("Staged #1 · draft.pdf") && !screen.contains("draft body"));
+            host_key_plain(&mut host, KeyCode::Esc).await;
+        }
+        host_key_plain(&mut host, KeyCode::F(6)).await;
+        assert!(matches!(&host.state.overlay, Overlay::Media(menu) if menu.rows.len() == 2));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        host_key_plain(&mut host, KeyCode::Delete).await;
+        assert!(host.state.has_files());
+        assert!(display(&mut host, 110, 32).contains("Del again to detach"));
+        host_key_plain(&mut host, KeyCode::Delete).await;
+        assert!(host.state.overlay.is_none() && !host.state.has_files());
+        assert_eq!(host.state.composer.text(), "still editing");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert!(host.active_preview.is_none());
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_navigation_profile_expires_on_replacement_consent_epoch_and_session_changes() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    host.state.keymap = serde_json::from_str(r#"{"prompt.images.view":"f5"}"#).unwrap();
+    let path = fixture.workspace.join("draft.pdf");
+    fixture.write_workspace_file("draft.pdf", "%PDF-1.7\nsame\n%%EOF");
+    submit_draft(&mut host, "/attach draft.pdf").await;
+    let request = |state: &mut AppState| press_key(state, KeyCode::F(5)).pop().unwrap();
+    let old = request(&mut host.state);
+    host.state.pending_files = Default::default();
+    host.state.pending_files.append(&path).unwrap();
+    host.execute_effect(old).await;
+    assert!(host.state.overlay.is_none() && host.state.has_files());
+    let old = request(&mut host.state);
+    host.state.transcript_epoch += 1;
+    host.execute_effect(old).await;
+    assert!(host.state.overlay.is_none());
+    host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    host.state.handle_paste("prompt.images.view");
+    display(&mut host, 110, 32);
+    host.state.pending_files = Default::default();
+    host.state.pending_files.append(&path).unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    let old = request(&mut host.state);
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: id,
+        action: PermissionAction::Read,
+        target: "example".into(),
+        description: None,
+    });
+    host.execute_effect(old).await;
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert!(host.state.pending_permission.is_some() && host.state.overlay.is_none());
+    host.state.pending_permission = None;
+    let old = request(&mut host.state);
+    host.new_session();
+    host.execute_effect(old).await;
+    assert!(host.state.overlay.is_none() && !host.state.has_files());
+    host.load_session(id).await;
+    assert!(host.state.has_files());
+    prepare_queue_job(&mut host);
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert!(host.state.overlay.is_none() && host.state.has_files());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn staged_browsing_uses_snapshots_and_visible_confirmations_without_losing_edits() {
     let _media = MEDIA_TEST.lock().await;
     let endpoint = MockAnthropic::start().await;

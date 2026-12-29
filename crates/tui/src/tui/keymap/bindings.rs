@@ -243,9 +243,15 @@ impl Stroke {
                 _ => true,
             };
         }
+        if !self.leader && self.mods.is_empty() {
+            match self.code {
+                KeyCode::Up => return matches!(action, Action::HistoryPrevious | Action::MoveUp),
+                KeyCode::Down => return matches!(action, Action::HistoryNext | Action::MoveDown),
+                _ => {}
+            }
+        }
         if !self.leader
             && (matches!(self.code, KeyCode::Char(_)) && (self.mods - Mods::SHIFT).is_empty()
-                || matches!(self.code, KeyCode::Up | KeyCode::Down) && self.mods.is_empty()
                 || self.code == KeyCode::Char('b') && self.mods == Mods::CONTROL)
         {
             return false;
@@ -269,6 +275,21 @@ impl Stroke {
             }
             _ => true,
         }
+    }
+
+    // Only an unmodified matching arrow may do both jobs. Editor shortcuts
+    // on any other key retain their normal priority over prompt history.
+    pub(super) fn shares_arrow(self, left: Action, right: Action) -> bool {
+        use Action::{HistoryNext, HistoryPrevious, MoveDown, MoveUp};
+        !self.leader
+            && self.mods.is_empty()
+            && matches!(
+                (self.code, left, right),
+                (KeyCode::Up, MoveUp, HistoryPrevious)
+                    | (KeyCode::Up, HistoryPrevious, MoveUp)
+                    | (KeyCode::Down, MoveDown, HistoryNext)
+                    | (KeyCode::Down, HistoryNext, MoveDown)
+            )
     }
 
     // Direct popup navigation owns these keys, including modified forms.

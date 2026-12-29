@@ -2,6 +2,13 @@ import { validNativeTicket, type WorkspaceFileContent } from '../contract';
 import { isMediaPreviewKind, previewKindByExtension, type FilePreviewKind } from './fileKind';
 import { completeFileText, filePaths, matchesFileLabel } from './filePathCopy';
 import { validTabPath } from './fileTabs';
+import type { TreePosition } from './fileTree';
+
+/** Only a deliberate preview from a visible row can keep its own live
+ * listing. Never infer this from a saved path or a viewer snapshot. */
+export interface DockTreePosition extends TreePosition {
+  readonly beside?: true;
+}
 
 export interface FileSnapshot {
   file: WorkspaceFileContent;

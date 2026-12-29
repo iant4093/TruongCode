@@ -16917,6 +16917,85 @@ impl WorkbenchScreen {
 }
 
 #[test]
+fn fork_attachment_reuse_is_a_private_editable_draft_in_both_layouts() {
+    use opencode_core::{encode_base64, MessagePart};
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.get_session(id).unwrap().unwrap();
+        db.append_message(&Message::new(
+            id,
+            Role::User,
+            vec![
+                MessagePart::text("REUSE_PRIVATE"),
+                MessagePart::document(
+                    "application/pdf",
+                    encode_base64(b"%PDF-1.7\nbody\n%%EOF"),
+                    Some("../../unused/private.pdf".into()),
+                ),
+            ],
+            row.created_at + 4,
+        ))
+        .unwrap();
+        db.append_message(&Message::text(
+            id,
+            Role::Assistant,
+            "REUSE_RECENT",
+            row.created_at + 5,
+        ))
+        .unwrap();
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["REUSE_RECENT"]);
+        term.send(b"/fork\r");
+        screen.wait(&mut term, &["Fork session", "REUSE_PRIVATE"]);
+        term.send(b"\x1b[B");
+        screen.wait(&mut term, &["› #3  REUSE_PRIVATE"]);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &[
+                "Fork before prompt #3?",
+                "PDF · private.pdf",
+                "R reuse here",
+            ],
+            &["unused", "JVBER"],
+        );
+        term.send(b"r");
+        screen.check(
+            &mut term,
+            &[
+                "Reuse prompt #3 here?",
+                "Ctrl+D reuse",
+                "Nothing will be sent",
+            ],
+            &["Ctrl+Y fork"],
+        );
+        term.send(b"\x04");
+        screen.check(
+            &mut term,
+            &["Restored prompt", "REUSE_PRIVATE"],
+            &["Reuse prompt #3", "Ctrl+D reuse", "JVBER"],
+        );
+        term.send(b"_edited");
+        screen.wait(&mut term, &["REUSE_PRIVATE_edited", "private.pdf"]);
+        term.shutdown();
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert!(db.list_snapshots(id).unwrap().is_empty());
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("REUSE_PRIVATE") && !public.contains("private.pdf"));
+    }
+}
+
+#[test]
 fn empty_terminal_picker_from_slash_and_palette_needs_a_separate_launch_review() {
     for mode in ["mini", "tui"] {
         let root = tempfile::tempdir().unwrap();

@@ -2175,3 +2175,57 @@ async fn message_stop_finishes_without_waiting_for_http_eof_or_consuming_late_er
         );
     }
 }
+
+#[tokio::test]
+async fn switching_models_shortens_foreign_tool_ids_but_keeps_own_and_unknown_steps_intact() {
+    let server = MockServer::start(load_cassette("same_role_merge.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    let model = "claude-sonnet-4-5";
+    let long = format!("foreign_{}", "q".repeat(49));
+    let alias = "call_9095b60b28ca460e22b0bd42cc8c936b";
+    let mut messages = vec![user_message(1, "first")];
+    for (i, source) in ["remote/model", model, ""].into_iter().enumerate() {
+        let mut parts = vec![MessagePart::tool_call(
+            long.clone(),
+            "read",
+            json!({"path":long}),
+        )];
+        if !source.is_empty() {
+            parts.push(MessagePart::step_meta(source, 1, 2, 0, 0, 0.0));
+        }
+        messages.push(message(2 + i as u128 * 2, Role::Assistant, parts));
+        messages.push(message(
+            3 + i as u128 * 2,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                long.clone(),
+                "read",
+                long.clone(),
+                false,
+                false,
+            )],
+        ));
+    }
+    let result = collect_ok(
+        provider
+            .stream(request(model, messages, 1024))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(result[0], StreamChunk::TextDelta("merged-ok".into()));
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].json();
+    for (i, wire) in [alias, long.as_str(), long.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let call = &body["messages"][1 + i * 2]["content"][0];
+        let result = &body["messages"][2 + i * 2]["content"][0];
+        assert_eq!(call["id"], wire);
+        assert_eq!(result["tool_use_id"], wire);
+        assert_eq!(call["input"]["path"], long);
+        assert_eq!(result["content"], long);
+    }
+}

@@ -355,6 +355,60 @@ function key(target: HTMLElement, key: string, extra: KeyboardEventInit = {}, ty
   return event.defaultPrevented;
 }
 
+function checkPlayerVolume(media: HTMLMediaElement, speed: HTMLSelectElement) {
+  const keys = media.getAttribute('aria-keyshortcuts')?.split(' ');
+  expect(keys).toContain('ArrowUp');
+  expect(keys).toContain('ArrowDown');
+  const help = document.getElementById(media.getAttribute('aria-describedby')!);
+  expect(help?.textContent).toContain('volume by 5%');
+  media.volume = 0.4;
+  speed.focus();
+  expect(key(media, 'ArrowDown')).toBe(false);
+  expect(key(speed, 'ArrowUp')).toBe(false);
+  media.focus();
+  for (const init of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true },
+    { isComposing: true }, { keyCode: 229 }]) expect(key(media, 'ArrowUp', init)).toBe(false);
+  expect(media.volume).toBe(0.4);
+  const native = vi.fn();
+  media.addEventListener('keydown', native);
+  media.addEventListener('keyup', native);
+  expect(key(media, 'ArrowUp')).toBe(true);
+  expect(key(media, 'ArrowUp', {}, 'keyup')).toBe(true);
+  expect(media.volume).toBeCloseTo(0.45);
+  key(media, 'ArrowUp', { repeat: true });
+  expect(media.volume).toBeCloseTo(0.5);
+  key(media, 'm');
+  key(media, 'ArrowDown');
+  key(media, 'ArrowDown', {}, 'keyup');
+  expect(media.volume).toBeCloseTo(0.45);
+  expect(media.muted).toBe(true);
+  media.volume = 0.02;
+  key(media, 'ArrowDown');
+  expect(media.volume).toBe(0);
+  key(media, 'ArrowUp');
+  expect(media.volume).toBeCloseTo(0.05);
+  expect(media.muted).toBe(true);
+  key(media, 'm');
+  media.volume = 0.98;
+  key(media, 'ArrowUp');
+  expect(media.volume).toBe(1);
+  expect(media.muted).toBe(false);
+  act(() => { window.dispatchEvent(new Event('blur')); });
+  key(media, 'ArrowDown');
+  expect(media.volume).toBe(1);
+  act(() => { window.dispatchEvent(new Event('focus')); });
+  key(media, 'ArrowDown');
+  expect(media.volume).toBeCloseTo(0.95);
+  media.setAttribute('src', 'blob:replacement');
+  key(media, 'ArrowDown');
+  expect(media.volume).toBeCloseTo(0.95);
+  expect(native).not.toHaveBeenCalled();
+  expect(media.currentTime).toBe(0);
+  expect(media.playbackRate).toBe(1);
+  expect(media.paused).toBe(true);
+  expect(readWorkspaceMedia).toHaveBeenCalledTimes(1);
+}
+
 describe('Audio controls and interruption', () => {
   const file = fileOf('song.mp3');
   async function preview() {
@@ -372,6 +426,12 @@ describe('Audio controls and interruption', () => {
     });
     return { audio, speed, start, play, pause };
   }
+
+  it('adjusts the current audio volume one step at a time without unmuting or playing', async () => {
+    const { audio, speed, play } = await preview();
+    checkPlayerVolume(audio, speed);
+    expect(play).not.toHaveBeenCalled();
+  });
 
   it('makes playback and speed reachable, consuming each shortcut once on the focused player', async () => {
     const { audio, speed, start, play, pause } = await preview();
@@ -511,6 +571,12 @@ describe('Video controls and interruption', () => {
     });
     return { video, play, pause, start };
   }
+  it('adjusts the current video volume one step at a time without unmuting or playing', async () => {
+    const { video, play } = await preview();
+    checkPlayerVolume(video, q<HTMLSelectElement>('[data-video-speed]'));
+    expect(play).not.toHaveBeenCalled();
+  });
+
   it('captures native arrow and Space actions once, only on the focused player', async () => {
     const { video, play, pause, start } = await preview();
     expect(video.autoplay).toBe(false);

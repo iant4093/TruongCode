@@ -44,6 +44,15 @@ pub(super) struct Preview {
     pub(super) files: Vec<String>,
 }
 
+/// Only the text and safe labels already displayed on this page.
+/// Storage supplies and validates the actual files again on each gesture.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Reuse {
+    shown: Preview,
+    pub(super) page: Page,
+    pub(super) confirming: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Picker {
     pub(super) session: Uuid,
@@ -63,6 +72,8 @@ pub struct Picker {
     // cancelled, saved prompt whose other recovery option is still a fork.
     pub(super) interruption: Option<Uuid>,
     pub(super) undo: Option<Page>,
+    pub(super) origin: Option<super::app::ReuseOrigin>,
+    pub(super) reuse: Option<Reuse>,
     pub(super) armed: Option<Action>,
     pub(super) warning: Option<&'static str>,
 }
@@ -201,6 +212,8 @@ impl Picker {
             preview: None,
             interruption: None,
             undo: None,
+            origin: None,
+            reuse: None,
             armed: None,
             warning: None,
         }
@@ -210,6 +223,35 @@ impl Picker {
         self.matches
             .get(self.selected)
             .and_then(|&index| self.rows.get(index))
+    }
+
+    pub(super) fn offer_reuse(&mut self, preview: &Preview) {
+        self.reuse = Some(Reuse {
+            shown: preview.clone(),
+            page: Page::default(),
+            confirming: false,
+        });
+    }
+
+    pub(super) fn confirming_reuse(&self) -> bool {
+        self.reuse.as_ref().is_some_and(|offer| offer.confirming)
+    }
+
+    pub(super) fn reuse_ready(&self) -> bool {
+        self.visible
+            && self.armed.is_none()
+            && self.interruption.is_none()
+            && self.undo.is_none()
+            && self.warning.is_none()
+            && self.origin.is_some()
+            && self.reuse.as_ref().is_some_and(|offer| {
+                offer.page.complete()
+                    && offer.page.top == self.offset
+                    && self.preview.as_ref() == Some(&offer.shown)
+                    && self
+                        .current()
+                        .is_some_and(|row| row.available && row.before == offer.shown.before)
+            })
     }
 
     pub(super) fn reset(&mut self, warning: Option<&'static str>) {
@@ -226,6 +268,7 @@ impl Picker {
         self.armed = None;
         self.warning = warning;
         self.preview = None;
+        self.reuse = None;
         self.interruption = None;
         self.undo = None;
         self.offset = 0;
@@ -346,7 +389,10 @@ impl AppState {
         } else if key.code == KeyCode::BackTab {
             menu.navigate(KeyCode::BackTab);
         } else if plain && key.code == KeyCode::Backspace {
-            if menu.undo.take().is_some() {
+            if let Some(offer) = menu.reuse.as_mut().filter(|offer| offer.confirming) {
+                offer.confirming = false;
+                menu.visible = false;
+            } else if menu.undo.take().is_some() {
                 menu.visible = false;
                 menu.armed = None;
                 menu.offset = 0;
@@ -365,7 +411,12 @@ impl AppState {
             if let KeyCode::Char(ch) = key.code {
                 menu.edit(Some(&ch.to_string()));
             }
-        } else if press && menu.visible && menu.warning != Some(FILTER) && menu.undo.is_none() {
+        } else if press
+            && menu.visible
+            && menu.warning != Some(FILTER)
+            && menu.undo.is_none()
+            && !menu.confirming_reuse()
+        {
             if menu.interruption.is_some()
                 && menu.preview.is_some()
                 && ctrl

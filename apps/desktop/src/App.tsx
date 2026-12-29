@@ -414,7 +414,7 @@ import {
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
 import { FileFindMemory, verifiedFindOwner } from './lib/fileFindMemory';
-import { canPreviewSource, sourceFromRead, type DockRead, type FileSnapshot } from './lib/fileSnapshot';
+import { canPreviewSource, sourceFromRead, type DockRead, type DockTreePosition, type FileSnapshot } from './lib/fileSnapshot';
 import { fileWrapPreference } from './lib/fileWrap';
 import type { TreePosition } from './lib/fileTree';
 import type { CommentProject } from './lib/commentFiles';
@@ -1662,7 +1662,7 @@ interface AppState {
   sourceSnapshot?: FileSnapshot;
   sourceRead?: DockRead;
   /** One in-memory return point. Never an authority to list or read. */
-  treePosition?: TreePosition;
+  treePosition?: DockTreePosition;
   fileViewerPath: string;
   fileViewerLine?: number;
   fileViewerColumn?: number;
@@ -4492,6 +4492,12 @@ export function App() {
         if (cur.board.workspacePath !== workspace) return;
         if (surface === 'tree') {
           if (cur.view !== 'workbench' || !dockTabOpen(cur.workspaceDock, 'files')) return;
+          // Do not refresh a parked tree behind a narrow snapshot. A later
+          // explicit return can request a fresh listing in the usual way.
+          if (cur.treePosition?.beside && !document.querySelector('#dock-files-tree:not([hidden])')) {
+            update(s => s.treePosition === cur.treePosition ? { ...s, treePosition: undefined } : s);
+            return;
+          }
           update((s) => ({ ...s, filesWatchTick: s.filesWatchTick + 1 }));
         } else if (surface === 'quickOpen') {
           if (!cur.quickOpenOpen) return;
@@ -8794,7 +8800,8 @@ export function App() {
       currentWorkspace: cur.board.workspacePath,
       viewerOpen: cur.view === 'workbench' && cur.fileViewerOpen,
       viewerPath: cur.fileViewerPath,
-      filesTabOpen: cur.view === 'workbench' && !dockSource(cur) && dockTabOpen(cur.workspaceDock, 'files'),
+      filesTabOpen: cur.view === 'workbench' && (!dockSource(cur) || !!cur.treePosition?.beside) &&
+        dockTabOpen(cur.workspaceDock, 'files'),
       quickOpenOpen: cur.quickOpenOpen,
       paletteOpen: cur.paletteOpen,
       event,
@@ -21820,6 +21827,11 @@ export function App() {
     },
     onOpenFile(path: string) {
       fileViewerReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      // A normal activation from the retained tree opens the modal with
+      // that same tree as its return target, cancelling any pending read.
+      if (ref.current.treePosition?.beside) {
+        update(s => ({ ...s, sourceRead: undefined, sourceSnapshot: undefined, treePosition: undefined }));
+      }
       void loadFileViewer(path);
     },
     onOpenInEditor: (path: string | null, editorId: string | null) => void handleOpenInEditor(path, editorId),
@@ -22672,7 +22684,7 @@ export function App() {
     // A deliberate return, unlike revocation, requests the project tree.
     update(s => {
       const path = s.sourceSnapshot?.file.path ?? s.sourceRead?.path;
-      const treePosition = path && filePaths(s.board.workspacePath, path)
+      const treePosition = !s.treePosition?.beside && path && filePaths(s.board.workspacePath, path)
         ? s.treePosition?.path === path ? s.treePosition : { path, expanded: [], offset: null }
         : undefined;
       return { ...s, sourceSnapshot: undefined, sourceRead: undefined, treePosition, workspaceDock: { ...s.workspaceDock } };
@@ -22767,7 +22779,7 @@ export function App() {
     };
     return {
       tabs: openFiles, compact: coveredWorkbench, current,
-      preview(path, origin) {
+      preview(path, origin?: DockTreePosition) {
         if (!available() || !validTabPath(path) || !filePaths(workspace, path)) return;
         if (path === current) {
           document.querySelector<HTMLElement>('.source-snapshot .file-viewer-code')?.focus({ preventScroll: true });
@@ -22781,8 +22793,8 @@ export function App() {
         }
         const request: DockRead = { path, phase: 'loading' };
         update(s => {
-          const treePosition = origin?.path === path && !dockSource(s) ? origin :
-            { path, expanded: dockSource(s) ? s.treePosition?.expanded ?? [] : [], offset: null };
+          const treePosition = origin?.path === path ? origin :
+            { path, expanded: s.treePosition?.expanded ?? [], offset: null, beside: s.treePosition?.beside };
           return { ...s, sourceSnapshot: undefined, sourceRead: request, treePosition };
         });
         void readDockFile(workspace, path, request);
@@ -22795,10 +22807,15 @@ export function App() {
       close(path) {
         if (!available() || (path !== current && !openFiles.paths.includes(path))) return;
         const next = changeFileTabs(openFiles, { type: 'close', path });
+        if (path === current && ref.current.treePosition?.beside &&
+            document.activeElement?.closest('#dock-panel-files')) {
+          document.getElementById('dock-tab-files')?.focus({ preventScroll: true });
+        }
         update(s => ({
           ...s, fileTabs: next === openFiles ? s.fileTabs : putFileTabs(s.fileTabs, next),
           ...(path === current ? {
-            sourceSnapshot: undefined, treePosition: undefined, sourceRead: { phase: 'closed' as const, path: null },
+            sourceSnapshot: undefined, treePosition: undefined,
+            sourceRead: s.treePosition?.beside ? undefined : { phase: 'closed' as const, path: null },
           } : {}),
         }));
       },
@@ -24700,6 +24717,7 @@ export function App() {
   // T72: the unified dock's transient state, shared by the top-right controls
   // and the dock itself. The lower Inspector shares the primary panel's owner.
   const filesDockActive = dockTabOpen(state.workspaceDock, 'files');
+  const keepFileTree = !!dockSource(state) && !!state.treePosition?.beside;
   const viewerSource = state.fileViewerOpen && !state.fileViewerError &&
     (!state.fileViewerDiagnosticWorkspace || state.fileViewerDiagnosticWorkspace === board.workspacePath)
     ? state.fileViewerPath : null;
@@ -26759,6 +26777,24 @@ export function App() {
         inspectorReady={hasSelectedTool}
         sourceBelow={sourceBelowReview(state.workspaceDock)}
         onSourceClose={closeReviewSnapshot}
+        filesPanel={roomy => (!dockSource(state) || keepFileTree) && <FilesPanel
+          roomy={roomy}
+          beside={keepFileTree}
+          key={dockScope && 'files-' + dockScope}
+          dockFiles={dockFiles}
+          returnPosition={keepFileTree ? undefined : state.treePosition}
+          treeNavigation={treeNavigation}
+          open={filesDockActive}
+          statusScope={JSON.stringify([board.activeSessionId, board.agent])}
+          prepareMention={prepareFileMention}
+          workspacePath={board.workspacePath}
+          pendingPath={state.fileViewerLoading ? viewerSource : null}
+          activePath={!state.fileViewerLoading && state.fileViewerFile?.path === viewerSource ? viewerSource : null}
+          watchTick={state.filesWatchTick}
+          editors={state.openInEditors}
+          revealLabel={REVEAL_LABEL}
+          {...filePanelActions}
+        />}
         sourcePanel={state.sourceSnapshot && <SourceSnapshot snapshot={state.sourceSnapshot} files={dockFiles}
           wrapLines={state.preferences[dockWrap]}
           onWrapLinesChange={value => { if (activeSnapshot()) changeFileWrap(dockWrap, value); }}
@@ -26791,24 +26827,8 @@ export function App() {
         onTabChange={handleDockTabChange}
         onClose={() => closeDock(true)}
       >
-        {state.sourceSnapshot ? null : state.sourceRead ?
-          (dockFiles && <DockReadPanel files={dockFiles} read={state.sourceRead}
-            showTree={() => showSnapshotTarget()} viewer={() => showSnapshotTarget(1)} />) : <FilesPanel
-          key={dockScope && 'files-' + dockScope}
-          dockFiles={dockFiles}
-          returnPosition={state.treePosition}
-          treeNavigation={treeNavigation}
-          open={filesDockActive}
-          statusScope={JSON.stringify([board.activeSessionId, board.agent])}
-          prepareMention={prepareFileMention}
-          workspacePath={board.workspacePath}
-          pendingPath={state.fileViewerLoading ? viewerSource : null}
-          activePath={!state.fileViewerLoading && state.fileViewerFile?.path === viewerSource ? viewerSource : null}
-          watchTick={state.filesWatchTick}
-          editors={state.openInEditors}
-          revealLabel={REVEAL_LABEL}
-          {...filePanelActions}
-        />}
+        {state.sourceRead && dockFiles && <DockReadPanel files={dockFiles} read={state.sourceRead}
+          showTree={() => showSnapshotTarget()} viewer={() => showSnapshotTarget(1)} />}
 
         <ReviewPanel
           key={dockScope && 'review-' + dockScope}

@@ -30,8 +30,8 @@ export interface SnapshotProps {
   reopen: (line: number) => void;
 }
 
-/** Inert text only. The tree and the live viewer (including its stat poll,
- * definition shortcuts and quote actions) are both unmounted while reading. */
+/** Inert text only. A wide Files dock can retain its own tree. The live
+ * viewer, including its stat poll and quote actions, stays unmounted. */
 export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showTree, reopen, belowReview,
   wrapLines: wrap, onWrapLinesChange }: SnapshotProps) {
   const panel = useRef<HTMLElement>(null);
@@ -116,7 +116,7 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
     {!belowReview && files && <DockFileTabs {...files} />}
     <header className="source-snapshot-tools">
       {!belowReview && <button type="button" className="icon-button" aria-label="Show file tree"
-        title="Show file tree and reveal this file if listed"
+        title="Return to the full file tree"
         onClick={() => { if (current()) showTree(); }}><FolderTree size={15} aria-hidden="true" /></button>}
       <div className="source-snapshot-title">
         <strong className="mono" dir="auto" title={snapshot.file.path}>{snapshot.file.path}</strong>

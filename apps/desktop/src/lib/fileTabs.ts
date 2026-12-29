@@ -5,6 +5,7 @@ import type { KeyboardEvent, MouseEvent } from 'react';
 import type { WorkspaceFileMatch } from '../contract';
 import type { WorkbenchState } from './workbench';
 import type { FileViewModeChoice } from './filePreview';
+import type { MarkdownPosition } from './markdownPosition';
 import { rootSessionIdFor } from './accessMode';
 import { normalizeRelativeWatchPath } from './workspaceWatch';
 
@@ -200,6 +201,7 @@ export function saveFileTabs(tabs: readonly FileTabs[]): void {
 // Position is a bounded in-memory hint. No DOM nodes, snapshots or media.
 export interface FilePosition {
   mode: FileViewModeChoice | 'reader';
+  markdown?: MarkdownPosition;
   left: number;
   top: number;
 }

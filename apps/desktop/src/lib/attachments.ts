@@ -993,21 +993,33 @@ export function transferHasFiles(transfer: FileTransferLike | null | undefined):
   return transferFiles(transfer).length > 0;
 }
 
-/** Every file in a drop/paste transfer (items first, then `files`), deduped. */
+/** Items and FileList may wrap the same file in different JS objects.
+ * Match across the two views one-for-one, never by name within a view.
+ * This step reads no bytes and never consults string items or paths. */
 export function transferFiles(transfer: FileTransferLike | null | undefined): File[] {
-  if (!transfer) return [];
-  const files: File[] = [];
-  const items = transfer.items ? Array.from(transfer.items) : [];
-  for (const item of items) {
-    if (!item || item.kind !== 'file' || typeof item.getAsFile !== 'function') continue;
-    const file = item.getAsFile();
-    if (file && !files.includes(file)) files.push(file);
+  if (!transfer || typeof File === 'undefined') return [];
+  const files = new Set<File>();
+  const listed = Array.from(transfer.files ?? []);
+  const items = Array.from(transfer.items ?? []).filter(item => item?.kind === 'file');
+  const mirrors = new Map<string, number>();
+  const key = (file: File) => JSON.stringify([file.name, file.type, file.size, file.lastModified]);
+  for (const [i, item] of items.entries()) {
+    let file: File | null | undefined;
+    try { file = item.getAsFile?.(); } catch { /* A protected item may still have a FileList entry. */ }
+    if (!(file instanceof File) && listed.length === items.length) file = listed[i];
+    if (!(file instanceof File) || files.has(file)) continue;
+    files.add(file);
+    const id = key(file);
+    mirrors.set(id, (mirrors.get(id) ?? 0) + 1);
   }
-  const listed = transfer.files ? Array.from(transfer.files) : [];
   for (const file of listed) {
-    if (file && !files.includes(file)) files.push(file);
+    if (!(file instanceof File)) continue;
+    const id = key(file);
+    const copies = mirrors.get(id) ?? 0;
+    if (copies) mirrors.set(id, copies - 1);
+    else files.add(file);
   }
-  return files;
+  return [...files];
 }
 
 /** Whether a File looks like an image by declared MIME or filename extension. */
@@ -1030,16 +1042,15 @@ export function clipboardImageFiles(transfer: FileTransferLike | null | undefine
   return transferFiles(transfer).filter(isImageFile);
 }
 
-/**
- * T115: image and PDF files from a clipboard transfer. A paste that carries
- * plain text (or only unsupported files) is left to the browser's normal paste
- * handling; a clipboard carrying both text and a PDF/image attaches the files
- * and suppresses the text.
- */
+/** The prompt editor can also accept explicit text files. Other form
+ * controls retain the media-only behavior. Recordings require a drop or
+ * picker and never grant permission through clipboard representations. */
 export function clipboardAttachmentFiles(
   transfer: FileTransferLike | null | undefined,
+  includeContext = false,
 ): File[] {
-  return transferFiles(transfer).filter((file) => !isRecordingFile(file) && (isImageFile(file) || isPdfFile(file)));
+  return transferFiles(transfer).filter(file => !isRecordingFile(file) &&
+    (isImageFile(file) || isPdfFile(file) || (includeContext && canReadTextDrop(file))));
 }
 
 /** Explicit file drops may also carry local UTF-8 text. */

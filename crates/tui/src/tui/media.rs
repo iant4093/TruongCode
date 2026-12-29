@@ -494,6 +494,10 @@ pub enum MediaAction {
     Open {
         slash: bool,
     },
+    OpenDraft {
+        epoch: u64,
+        batch: Uuid,
+    },
     ReviewStaged {
         index: usize,
         batch: Uuid,
@@ -574,7 +578,46 @@ impl AppState {
         }]
     }
 
-    fn media_items(&self) -> Vec<Item> {
+    pub(super) fn request_draft_media(&mut self) -> Vec<Effect> {
+        let Some(session) = self.session_id else {
+            return Vec::new();
+        };
+        if self.worker_parent.is_some() || !self.overlay.is_none() || !self.has_files() {
+            return Vec::new();
+        }
+        if !self.tab_idle() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Wait for the current turn to finish before viewing attachments.",
+            );
+            return Vec::new();
+        }
+        self.suppress_repeat = true;
+        vec![Effect::Media {
+            session,
+            action: MediaAction::OpenDraft {
+                epoch: self.transcript_epoch,
+                batch: self.pending_files.batch_id(),
+            },
+        }]
+    }
+
+    /// A deferred draft shortcut never falls back to sent or returned media,
+    /// including after the last file is removed from the open gallery.
+    pub(super) fn open_draft_media(&mut self, session: Uuid, epoch: u64, batch: Uuid) {
+        if self.session_id == Some(session)
+            && self.transcript_epoch == epoch
+            && self.pending_files.batch_id() == batch
+            && self.overlay.is_none()
+            && self.worker_parent.is_none()
+            && self.tab_idle()
+            && self.has_files()
+        {
+            self.show_media(session, self.draft_media_items(), None);
+        }
+    }
+
+    fn draft_media_items(&self) -> Vec<Item> {
         let mut rows = Vec::new();
         if self.worker_parent.is_none() {
             rows.extend(
@@ -584,6 +627,11 @@ impl AppState {
                     .map(|(index, file)| Item::staged(index, file)),
             );
         }
+        rows
+    }
+
+    fn media_items(&self) -> Vec<Item> {
+        let mut rows = self.draft_media_items();
         let first_saved = rows.len();
         for (entry, message) in self.transcript.iter().enumerate().rev() {
             if rows.len() - first_saved >= HISTORY_ITEMS {
@@ -653,7 +701,15 @@ impl AppState {
             self.composer.clear();
             self.close_overlay();
         }
-        let rows = self.media_items();
+        self.show_media(session, self.media_items(), clicked);
+    }
+
+    fn show_media(
+        &mut self,
+        session: Uuid,
+        rows: Vec<Item>,
+        clicked: Option<(Source, Arc<Thumbnail>)>,
+    ) {
         if rows.is_empty() {
             self.push_notice(
                 NoticeKind::Info,

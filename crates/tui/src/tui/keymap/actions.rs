@@ -7,7 +7,7 @@ use crate::tui::{
     state::{AppState, Effect, NoticeKind, TabAction},
     terminal_commands::{Control, Request as TerminalRequest},
 };
-use crossterm::event::{KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 impl AppState {
     pub(in crate::tui) fn completion_skill_hint(&self) -> Option<String> {
@@ -40,14 +40,36 @@ impl AppState {
         if self.keymap.0.is_empty() || self.overlay.is_modal() {
             return None;
         }
+        // Only matching motion and history actions accept a plain vertical arrow.
+        // The physical path also owns visual rows, tool selection and popups.
+        if !leader && key.modifiers.is_empty() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            return None;
+        }
         let stroke = Stroke::pressed(key, leader);
-        let picked = self.keymap.bound(stroke);
+        let mut picked = self.keymap.bound(stroke);
+        if picked == Some(Action::PromptMedia)
+            && !self.has_files()
+            && self
+                .keymap
+                .get(Action::Media)
+                .is_some_and(|binding| binding.keys.iter().any(|k| k.matches(stroke)))
+        {
+            picked = Some(Action::Media);
+        }
         if !self.prompt_available() {
-            // A disabled enqueue cannot become an unrelated default command
+            // A blocked shortcut cannot become an unrelated default command
             // (for example F5 opening Skills) while a turn is cancelling.
             return (matches!(
                 picked,
-                Some(Action::QueuePrompt | Action::UndoTurn | Action::RedoTurn)
+                Some(
+                    Action::QueuePrompt
+                        | Action::UndoTurn
+                        | Action::RedoTurn
+                        | Action::HistoryPrevious
+                        | Action::HistoryNext
+                        | Action::PromptMedia
+                        | Action::Media
+                )
             ) || self.overlay.is_completion()
                 && (picked == Some(Action::Skills)
                     || self.keymap.get(Action::Skills).is_some_and(|binding| {
@@ -192,6 +214,16 @@ impl AppState {
             Debug => return self.shortcut_picker(B::Debug),
             Stats => return self.shortcut_picker(B::Stats),
             Media => return self.shortcut_picker(B::Media),
+            PromptMedia => return self.request_draft_media(),
+            HistoryPrevious | HistoryNext => {
+                let next = action == HistoryNext;
+                if self.worker_parent.is_none()
+                    && self.overlay.is_none()
+                    && !self.move_prompt_row(next, true)
+                {
+                    self.recall_prompt(next, !next, protect);
+                }
+            }
             Export => return self.shortcut_picker(B::Export),
             ExportProject => return self.shortcut_export(crate::tui::export::Preset::Project),
             ExportTemp => return self.shortcut_export(crate::tui::export::Preset::Temporary),

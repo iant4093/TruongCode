@@ -268,6 +268,7 @@ impl Editor {
             if let Some(binding) = self.base.0.iter().find(|b| {
                 b.action != action
                     && b.action.overlaps(action)
+                    && !key.shares_arrow(b.action, action)
                     && b.keys.iter().any(|k| k.matches(key) || key.matches(*k))
             }) {
                 self.note = Some(format!(

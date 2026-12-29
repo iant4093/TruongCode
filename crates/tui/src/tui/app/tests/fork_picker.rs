@@ -231,6 +231,449 @@ async fn first_prompt_becomes_an_unsent_editable_draft_in_a_new_empty_tab() {
     provider.shutdown();
 }
 
+async fn fork_press(host: &mut Host, code: KeyCode, modifiers: KeyModifiers) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(code, modifiers)))
+        .await;
+}
+
+async fn open_saved_prompt(host: &mut Host, command: bool) {
+    if command {
+        for ch in "/fork".chars() {
+            fork_press(host, KeyCode::Char(ch), KeyModifiers::NONE).await;
+        }
+        fork_press(host, KeyCode::Enter, KeyModifiers::NONE).await;
+    } else {
+        fork_press(host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        fork_press(host, KeyCode::Char('b'), KeyModifiers::NONE).await;
+    }
+    assert!(matches!(host.state.overlay, Overlay::Fork(_)));
+    fork_press(host, KeyCode::Down, KeyModifiers::NONE).await;
+    draw(host, 110, 26);
+    fork_press(host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert!(menu(host).preview.is_some(), "{:?}", menu(host).warning);
+}
+
+fn saved_media(host: &mut Host, text: &str) -> Vec<Message> {
+    seed(
+        host,
+        vec![vec![
+            MessagePart::text(text),
+            MessagePart::document(
+                "application/pdf",
+                encode_base64(b"%PDF-1.7\nsaved contents\n%%EOF"),
+                Some("../../elsewhere/report.pdf".into()),
+            ),
+            MessagePart::image(
+                "image/png",
+                encode_base64(b"\x89PNG\r\n\x1a\nbody"),
+                Some(r"C:\outside\screen.png".into()),
+            ),
+        ]],
+    )
+}
+
+#[tokio::test]
+async fn reuse_here_stages_the_exact_reviewed_media_without_forking_or_sending() {
+    let provider = MockAnthropic::start().await;
+    for command in [true, false] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = (!command).then_some(6);
+        let id = host.session_id;
+        let original = saved_media(&mut host, "review this\r\nquestion");
+        let repo = host.runtime.repository.clone();
+        let saved = repo.get_session(id).unwrap().unwrap();
+        f.write_workspace_file("report.pdf", "different file");
+        open_saved_prompt(&mut host, command).await;
+        let frame = draw(&mut host, 110, 26);
+        for label in [
+            "PDF · report.pdf",
+            "Image · screen.png",
+            "review this",
+            "question",
+            "R reuse here",
+            "Ctrl+Y fork",
+        ] {
+            assert!(frame.contains(label), "{label} in {frame}");
+        }
+        assert!(
+            !frame.contains("JVBER") && !frame.contains("elsewhere") && !frame.contains("outside")
+        );
+        fork_press(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+        fork_press(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+        assert!(!host.state.has_files());
+        let frame = draw(&mut host, 110, 26);
+        for label in [
+            "Reuse prompt #1 here?",
+            "Nothing will be sent",
+            "Ctrl+D reuse",
+            "PDF · report.pdf",
+            "Image · screen.png",
+        ] {
+            assert!(frame.contains(label), "{label} in {frame}");
+        }
+        assert!(!frame.contains("Ctrl+Y fork"));
+        host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+        fork_press(&mut host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+        assert_eq!(
+            host.state.composer.text(),
+            if command { "/fork" } else { "" }
+        );
+        assert!(!host.state.has_files());
+        fork_press(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+        fork_press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host.state.overlay.is_none() && !host.state.busy);
+        assert_eq!(host.state.composer.text(), "review this\nquestion");
+        assert!(!host.state.composer.plain_queue_input());
+        assert_eq!(
+            host.state.file_labels().collect::<Vec<_>>(),
+            [("PDF", "report.pdf"), ("image", "screen.png")]
+        );
+        let mut files = host.state.pending_files.iter();
+        assert!(
+            matches!(files.next(),Some(UserAttachment::Document(file)) if file.data==encode_base64(b"%PDF-1.7\nsaved contents\n%%EOF"))
+        );
+        assert!(
+            matches!(files.next(),Some(UserAttachment::Image(file)) if file.data==encode_base64(b"\x89PNG\r\n\x1a\nbody"))
+        );
+        assert_eq!(host.session_id, id);
+        assert_eq!(repo.list_sessions().unwrap(), [saved]);
+        assert_eq!(repo.load_messages(id).unwrap(), original);
+        assert!(repo.list_snapshots(id).unwrap().is_empty());
+        assert_eq!(f.read_workspace_file("report.pdf"), "different file");
+        assert!(host.turn_redo.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn reuse_here_requires_contiguous_text_and_label_pages_and_new_confirmation_after_resize() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let text = format!("{}last line", "review private lines\n".repeat(60));
+    let rows = saved_media(&mut host, &text);
+    open_saved_prompt(&mut host, true).await;
+    fork_press(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+    assert!(!draw(&mut host, 30, 6).contains("R reuse here"));
+    let first = draw(&mut host, 74, 18);
+    assert!(first.contains("PDF · report.pdf") && !first.contains("R reuse here"));
+    fork_press(&mut host, KeyCode::End, KeyModifiers::NONE).await;
+    let last = draw(&mut host, 74, 18);
+    assert!(
+        last.contains("last line")
+            && last.contains("Skipped rows")
+            && !last.contains("R reuse here"),
+        "{last}"
+    );
+    fork_press(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+    assert!(!draw(&mut host, 74, 18).contains("Ctrl+D reuse"));
+    fork_press(&mut host, KeyCode::Home, KeyModifiers::NONE).await;
+    for _ in 0..16 {
+        let frame = draw(&mut host, 74, 18);
+        if frame.contains("R reuse here") {
+            break;
+        }
+        fork_press(&mut host, KeyCode::PageDown, KeyModifiers::NONE).await;
+    }
+    assert!(draw(&mut host, 74, 18).contains("R reuse here"));
+    fork_press(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+    assert!(draw(&mut host, 74, 18).contains("Ctrl+D reuse"));
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('d'),
+            KeyModifiers::CONTROL,
+            kind,
+        )))
+        .await;
+    }
+    assert!(!host.state.has_files());
+    host.handle_terminal_event(Event::Resize(100, 22)).await;
+    fork_press(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(!draw(&mut host, 100, 22).contains("Ctrl+D reuse"));
+    fork_press(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+    assert_eq!(host.state.composer.text(), "/fork");
+    assert!(!host.state.has_files());
+    assert_eq!(
+        host.runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap(),
+        rows
+    );
+    assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn reuse_here_checks_model_policy_saved_bytes_and_draft_ownership_at_confirmation() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "changed",
+        "reverted",
+        "mode",
+        "model",
+        "owner",
+        "session",
+        "epoch",
+        "job",
+        "draft",
+        "retyped",
+        "label",
+        "busy",
+        "policy",
+        "protected",
+        "paste",
+        "permission",
+        "focus",
+        "cancel",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let id = host.session_id;
+        let repo = host.runtime.repository.clone();
+        let original = saved_media(&mut host, "a saved marker");
+        open_saved_prompt(&mut host, true).await;
+        assert!(draw(&mut host, 110, 26).contains("R reuse here"));
+        fork_press(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+        assert!(draw(&mut host, 110, 26).contains("Ctrl+D reuse"));
+        let permission = Uuid::new_v4();
+        match case {
+            "changed" | "reverted" => {
+                let mut changed = original[0].clone();
+                let MessagePart::Document { data, .. } = &mut changed.parts[1] else {
+                    panic!("PDF")
+                };
+                *data = encode_base64(b"%PDF-1.7\nother contents\n%%EOF");
+                repo.save_message(&changed).unwrap();
+                if case == "reverted" {
+                    repo.save_message(&original[0]).unwrap();
+                }
+            }
+            "mode" => host.state.mode = AgentMode::Plan,
+            "model" => host.state.catalog_models.clear(),
+            "owner" => host.checkout_owner = Arc::new(()),
+            "session" => host.state.session_id = Some(Uuid::new_v4()),
+            "epoch" => host.state.transcript_epoch += 1,
+            "job" => host.job_seq += 1,
+            "draft" => host.state.composer.set_text("unrelated draft"),
+            "retyped" => host.state.composer.set_text("/fork"),
+            "label" => {
+                let Overlay::Fork(menu) = &mut host.state.overlay else {
+                    panic!("fork")
+                };
+                menu.preview.as_mut().unwrap().files.swap(0, 1);
+            }
+            "busy" => host.state.busy = true,
+            "policy" => f.write_global_config("[permissions]\nread='deny'\n"),
+            "protected" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "FORK_PROTECTED",
+                        "a saved marker",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("paste".into()))
+                    .await;
+            }
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: permission,
+                session_id: id,
+                action: PermissionAction::Read,
+                target: "note.txt".into(),
+                description: None,
+            }),
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "cancel" => fork_press(&mut host, KeyCode::Esc, KeyModifiers::NONE).await,
+            _ => unreachable!(),
+        }
+        let before = repo.load_messages(id).unwrap();
+        let draft = host.state.composer.text();
+        fork_press(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+        if case == "permission" {
+            assert_eq!(
+                host.state.pending_permission.as_ref().unwrap().request.id,
+                permission
+            );
+        }
+        assert_eq!(host.session_id, id, "{case}");
+        assert_eq!(host.state.composer.text(), draft, "{case}");
+        assert!(!host.state.has_files(), "{case}");
+        assert_eq!(repo.list_sessions().unwrap().len(), 1, "{case}");
+        assert_eq!(repo.load_messages(id).unwrap(), before, "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn reuse_here_never_borrows_fork_effects_live_drafts_or_command_like_prompts() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "effect", "replaced", "draft", "slash", "shell", "context", "handoff", "plain",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let text = match case {
+            "slash" => "ordinary\n/new",
+            "shell" => "ordinary\n!echo unsafe",
+            "context" => "see @private",
+            "handoff" => "[Forwarded from chat 1] private",
+            _ => "saved marker",
+        };
+        if case == "plain" {
+            two_prompts(&mut host);
+        } else {
+            saved_media(&mut host, text);
+        }
+        match case {
+            "effect" => {
+                workspace_shortcut(&mut host, 'b').await;
+                preview(&mut host, 1).await;
+            }
+            "replaced" => {
+                for ch in "/fork".chars() {
+                    fork_press(&mut host, KeyCode::Char(ch), KeyModifiers::NONE).await;
+                }
+                host.checkout_owner = Arc::new(());
+                fork_press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+                preview(&mut host, 1).await;
+            }
+            "draft" => {
+                host.state.composer.set_text("keep my draft");
+                open_saved_prompt(&mut host, false).await;
+            }
+            _ => open_saved_prompt(&mut host, true).await,
+        }
+        let draft = host.state.composer.text();
+        let screen = draw(&mut host, 110, 26);
+        assert!(
+            screen.contains("Ctrl+Y fork") && !screen.contains("R reuse here"),
+            "{case} {screen}"
+        );
+        fork_press(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+        assert!(!draw(&mut host, 110, 26).contains("Ctrl+D reuse"), "{case}");
+        fork_press(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.state.composer.text(), draft, "{case}");
+        assert!(!host.state.has_files(), "{case}");
+        assert_eq!(
+            host.runtime.repository.list_sessions().unwrap().len(),
+            1,
+            "{case}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn reuse_here_media_only_waits_for_a_render_then_allows_a_fresh_send() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let pdf = encode_base64(b"%PDF-1.7\nunchanged\n%%EOF");
+    let original = seed(
+        &mut host,
+        vec![vec![MessagePart::document(
+            "application/pdf",
+            &pdf,
+            Some("report.pdf".into()),
+        )]],
+    );
+    open_saved_prompt(&mut host, false).await;
+    let first = draw(&mut host, 110, 26);
+    assert!(first.contains("R reuse here") && first.contains("Attachments only"));
+    fork_press(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+    assert!(draw(&mut host, 110, 26).contains("Ctrl+D reuse"));
+    fork_press(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    fork_press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert!(host.state.composer.is_empty() && host.state.has_files() && !host.state.busy);
+    assert_eq!(
+        host.runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap(),
+        original
+    );
+    assert!(provider.turn_requests().is_empty());
+    let frame = draw(&mut host, 110, 26);
+    assert!(
+        frame.contains("report.pdf") && !frame.contains("JVBER"),
+        "{frame}"
+    );
+    fork_press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert!(host.state.busy);
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 1);
+    let body = request_json(&requests[0]);
+    let sent = body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(sent["content"][0]["source"]["data"], pdf);
+    assert!(!host.state.has_files());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn reuse_here_only_stages_recordings_on_the_reviewed_capable_route() {
+    use crate::cli::attachments::recording_fixture::{VIDEO, WAVE};
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let id = host.session_id;
+    let audio = encode_base64(WAVE);
+    let video = encode_base64(VIDEO);
+    let original = seed(
+        &mut host,
+        vec![vec![
+            MessagePart::text("Explain the token budget in this recording"),
+            MessagePart::recording("audio/wav", &audio, Some("../old/voice.wav".into())),
+            MessagePart::recording("video/webm", &video, Some("clip.webm".into())),
+        ]],
+    );
+    // A mock endpoint never receives these bytes. Keep its displayed
+    // capabilities in sync with the runner, as a compatible route does.
+    host.runtime
+        .model
+        .input_media
+        .get_or_insert_with(Default::default)
+        .recordings = Some(opencode_core::RecordingInput::AudioVideo);
+    let model = &host.runtime.model;
+    *host
+        .state
+        .catalog_models
+        .iter_mut()
+        .find(|m| m.id == model.id)
+        .unwrap() = model.clone();
+    host.rebuild_runner();
+    open_saved_prompt(&mut host, true).await;
+    let screen = draw(&mut host, 110, 26);
+    assert!(
+        screen.contains("R reuse here")
+            && screen.contains("Audio · voice.wav")
+            && screen.contains("Video · clip.webm"),
+        "{screen}"
+    );
+    assert!(!screen.contains("../old") && !screen.contains("UklG"));
+    fork_press(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+    assert!(draw(&mut host, 110, 26).contains("Ctrl+D reuse"));
+    fork_press(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(
+        matches!(&host.state.pending_files.iter().collect::<Vec<_>>()[..],
+        [UserAttachment::Recording(a), UserAttachment::Recording(b)] if a.data==audio && b.data==video)
+    );
+    assert_eq!(host.runtime.repository.load_messages(id).unwrap(), original);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn fork_restores_stored_media_without_paths_and_parks_the_original_tab_input() {
     let provider = MockAnthropic::start().await;

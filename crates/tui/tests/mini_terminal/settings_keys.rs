@@ -1,5 +1,83 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_navigation_profile_keeps_recall_and_staged_files_private_in_both_layouts() {
+    const PROFILE: &str = r#"{"keybinds":{
+        "prompt.history.previous":"f5",
+        "prompt.history.next":"<leader>n",
+        "prompt.images.view":["f6","<leader>i"],
+        "session.media.view":"<leader>i"
+    }}"#;
+    for mode in ["mini", "tui"] {
+        let QueueFixture {
+            _root,
+            server,
+            release,
+            keys,
+            mut term,
+            mut screen,
+        } = held_queue_with_profile(mode, PROFILE).await;
+        release.send(()).unwrap();
+        screen.wait(&mut term, &["● ready", "All done"]);
+        let path = _root.path().join("project").join("local.pdf");
+        fs::write(&path, b"%PDF-1.7\nHIDDEN_DATA\n%%EOF").unwrap();
+        term.send(b"/attach local.pdf\r");
+        screen.wait(&mut term, &["1 staged", "1 local.pdf"]);
+        fs::remove_file(path).unwrap();
+        term.send(b"PARKED_DRAFT");
+        screen.wait(&mut term, &["PARKED_DRAFT"]);
+        term.send(b"\x1b[17~");
+        screen.check(
+            &mut term,
+            &["Staged #1 · local.pdf", "PDF document"],
+            &["HIDDEN_DATA"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["PARKED_DRAFT"], &["PDF document"]);
+        term.send(b"\x1b[15~\r");
+        term.wait_for_draft_frame("hold this response");
+        screen.check(&mut term, &["hold this response"], &["PARKED_DRAFT"]);
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\x18n\r");
+        term.wait_for_draft_frame("PARKED_DRAFT");
+        // Short text uses inline attachment marks. A folded paste moves the
+        // same approved snapshot back to the named attachment strip.
+        screen.check(
+            &mut term,
+            &["[PDF 1]PARKED_DRAFT", "1 staged"],
+            &["HIDDEN_DATA"],
+        );
+        term.send(b"\x1b[200~ONE\nHIDDEN_PASTE\nTHREE\x1b[201~");
+        screen.check(
+            &mut term,
+            &["PARKED_DRAFT[Pasted 3 lines]", "1 local.pdf"],
+            &["HIDDEN_DATA", "HIDDEN_PASTE"],
+        );
+        term.send(b"\x18i");
+        screen.check(
+            &mut term,
+            &["Staged #1 · local.pdf", "PDF document"],
+            &["HIDDEN_DATA"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["PARKED_DRAFT"], &["PDF document"]);
+        term.shutdown();
+        assert_eq!(fs::read_to_string(keys).unwrap(), PROFILE);
+        assert_eq!(server.request_count(), 1);
+        let primary = Pty::primary(&term.bytes);
+        for private in [
+            "PARKED_DRAFT",
+            "local.pdf",
+            "hold this response",
+            "HIDDEN_DATA",
+            "HIDDEN_PASTE",
+        ] {
+            assert!(!primary.contains(private), "mode={mode}");
+        }
+        server.shutdown().await;
+    }
+}
+
 #[test]
 fn find_match_keys_saved_disabled_and_reset_in_both_private_layouts() {
     for mode in ["mini", "tui"] {

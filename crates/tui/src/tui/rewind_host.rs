@@ -37,7 +37,7 @@ fn allowed(access: Option<Access>, review: &RewindReview) -> bool {
 }
 
 impl Host {
-    fn check_rewind_idle(&self) -> Result<(), &'static str> {
+    pub(super) fn check_rewind_idle(&self) -> Result<(), &'static str> {
         if self.state.followups.delivery_pending(self.session_id)
             || self.state.followups.has_direct(self.session_id)
             || self.state.followups.waiting(self.session_id)

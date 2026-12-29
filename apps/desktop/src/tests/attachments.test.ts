@@ -10,6 +10,7 @@ import {
   MAX_TOTAL_IMAGE_BYTES,
   attachmentInputs,
   base64FromDataUrl,
+  clipboardAttachmentFiles,
   clipboardImageFiles,
   displayImageName,
   droppedFiles,
@@ -351,6 +352,39 @@ describe('clipboard / drop extraction', () => {
     expect(isImageFile(image)).toBe(true);
     expect(isImageFile(fileOf('x.svg', 'image/svg+xml'))).toBe(false);
     expect(isImageFile(fileOf('x.jpg', ''))).toBe(true);
+  });
+
+  it('pairs distinct clipboard wrappers one-to-one without collapsing same-name siblings', () => {
+    const file = (body: string) => new File([body], 'note.md', { type: 'text/markdown', lastModified: 12 });
+    const a = file('A'), b = file('B'), extra = file('C');
+    const transfer = {
+      items: [a, b].map(item => ({ kind: 'file', getAsFile: () => item })),
+      files: [file('A'), file('B'), extra],
+    };
+    const files = clipboardAttachmentFiles(transfer, true);
+    expect(files).toHaveLength(3);
+    expect(files[0]).toBe(a);
+    expect(files[1]).toBe(b);
+    expect(files[2]).toBe(extra);
+    expect(clipboardAttachmentFiles(transfer)).toEqual([]);
+  });
+
+  it('uses the corresponding listed file on protected items and ignores strings and non-File lookalikes', () => {
+    const a = fileOf('a.md', 'text/markdown');
+    const b = fileOf('b.pdf', 'application/pdf');
+    const c = fileOf('c.ts', 'video/mp2t');
+    const items = [
+      { kind: 'file', getAsFile: () => a },
+      { kind: 'string', getAsFile: () => fileOf('hidden.txt', 'text/plain') },
+      { kind: 'file', getAsFile: () => { throw new Error('Clipboard item inaccessible'); } },
+      { kind: 'file', getAsFile: () => null },
+    ];
+    expect(clipboardAttachmentFiles({ items, files: [a, b, c] }, true).map(file => file.name))
+      .toEqual(['a.md', 'b.pdf', 'c.ts']);
+    expect(clipboardAttachmentFiles({ items }, true)).toEqual([a]);
+    const fake = { name: a.name, type: a.type, size: a.size, lastModified: a.lastModified } as File;
+    expect(clipboardAttachmentFiles({ files: [fake] }, true)).toEqual([]);
+    expect(clipboardAttachmentFiles({ items: [{ kind: 'file', getAsFile: () => fake }], files: [a] }, true)[0]).toBe(a);
   });
 
   it('returns no files for a transfer without files', () => {

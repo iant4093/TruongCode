@@ -112,6 +112,9 @@ actions! {
     DebugPanel => ("app.debug","Debug panel","none"),
     Console => ("app.console","Debug console","none"),
     ClearPrompt => ("prompt.clear","Clear prompt","none"),
+    HistoryPrevious => ("prompt.history.previous","Previous prompt at the top row","up"),
+    HistoryNext => ("prompt.history.next","Next prompt at the bottom row","down"),
+    PromptMedia => ("prompt.images.view","View draft attachments","none"),
     QueuePrompt => ("prompt.queue","Queue prompt during a turn","<leader>return"),
     BusySteer => ("prompt.steer.busy","Steer an active turn with Enter","none"),
     QueuedSteer => ("prompt.steer.queued","Steer a queued line with Enter","none"),
@@ -254,8 +257,17 @@ impl Action {
         }
     }
 
+    // In OpenCode these can share one shortcut. The draft browser owns
+    // it while attachments are staged and the session browser otherwise.
+    fn shares_media_key(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::PromptMedia, Self::Media) | (Self::Media, Self::PromptMedia)
+        )
+    }
+
     fn overlaps(self, other: Self) -> bool {
-        self.scope() == other.scope()
+        self.scope() == other.scope() && !self.shares_media_key(other)
             || self == Self::Leader && other.scope() == Scope::Queue
             || other == Self::Leader && self.scope() == Scope::Queue
     }
@@ -417,6 +429,20 @@ impl Keymap {
     fn replaced(&self, stroke: Stroke) -> bool {
         self.0.iter().any(|b| {
             b.action.scope() == Scope::Prompt && b.previous.iter().any(|key| key.matches(stroke))
+        })
+    }
+
+    /// Remapping a history action replaces only the edge fallback. Plain
+    /// arrows always keep visual movement, popup and tool-card navigation.
+    pub(super) fn history_arrow(&self, key: KeyEvent, next: bool) -> bool {
+        let action = if next {
+            Action::HistoryNext
+        } else {
+            Action::HistoryPrevious
+        };
+        self.get(action).is_none_or(|binding| {
+            let stroke = Stroke::pressed(key, false);
+            binding.keys.iter().any(|k| k.matches(stroke))
         })
     }
 

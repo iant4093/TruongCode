@@ -422,12 +422,13 @@ impl AnthropicProvider {
 
     async fn stream_request(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
         fast: bool,
         on_retry: Option<&RetryObserver>,
         schema: Option<&Value>,
     ) -> Result<ProviderStream, ProviderError> {
         self.timeouts.validate()?;
+        crate::tool_ids::across_models(&mut request)?;
         let (mut prepared, report_speed) = self.prepare(&request, fast)?;
         if let Some(schema) = schema {
             prepared
@@ -446,19 +447,21 @@ impl AnthropicProvider {
             .and_then(|scope| redacted::Capture::new(scope, request.messages.last()?));
         drop(request);
         let response = self.send_with_retry(&mut prepared, on_retry).await?;
-        Ok(self.timeouts.guard_stream(scoped_stream(
-            Box::pin(
-                stream_limits::event_lines(
-                    Box::pin(response.bytes_stream()),
-                    stream_limits::MAX_EVENT,
+        Ok(self.timeouts.guard_stream(stream_limits::decode_sse(
+            stream_limits::reusable(&response),
+            Box::pin(response.bytes_stream()),
+            |body| {
+                scoped_stream(
+                    Box::pin(
+                        stream_limits::event_lines(body, stream_limits::MAX_EVENT).eventsource(),
+                    ),
+                    &self.config.api_key,
+                    report_speed,
+                    capture,
+                    prepared.private,
+                    self.is_direct(),
                 )
-                .eventsource(),
-            ),
-            &self.config.api_key,
-            report_speed,
-            capture,
-            prepared.private,
-            self.is_direct(),
+            },
         )))
     }
 }

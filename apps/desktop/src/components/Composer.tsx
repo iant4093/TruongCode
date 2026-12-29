@@ -1907,7 +1907,7 @@ function ComposerImpl({
       ? openReference : null);
   useImperativeHandle(composeTarget, () => ({
     field: locked || attachmentBusy || plusBusy || dragActive ? null : textareaRef.current,
-    addFiles: addAttachmentFiles,
+    addFiles: addPastedFiles,
   }));
 
   function startRead(context = false): AttachmentRead | null {
@@ -1969,22 +1969,37 @@ function ComposerImpl({
     }
   }
 
+  // Both native field paste and unclaimed transcript paste share this
+  // guard. A permission or a local command can interrupt a slow file read
+  // even when the prompt is back in the editor by the time it finishes.
+  const pasteGeneration = useRef(0);
+  useLayoutEffect(() => () => { pasteGeneration.current++; }, [pasteOwner, locked, permissionOpen, local, editingComment]);
+  async function addPastedFiles(files: readonly File[], stillAllowed?: () => boolean) {
+    const field = textareaRef.current;
+    if (!files.some(canReadTextDrop)) return addAttachmentFiles(files, stillAllowed);
+    if (!pasteReady(field) || permissionOpen || historyCursor !== null) return;
+    const generation = pasteGeneration.current;
+    return addAttachmentFiles(files, () => generation === pasteGeneration.current &&
+      field === textareaRef.current && field.isConnected && !field.closest('[inert]') &&
+      !isPrivatePrefix(field.value) && !isPrivateCommand(field.value) && (!stillAllowed || stillAllowed()), true);
+  }
+
   /** Read browser `File`s (drop, paste, browser-preview picker) and stage them. */
-  async function addAttachmentFiles(files: readonly File[], stillAllowed?: () => boolean, drop = false): Promise<void> {
+  async function addAttachmentFiles(files: readonly File[], stillAllowed?: () => boolean, allowContext = false): Promise<void> {
     if (files.length === 0 || locked || attachmentBusy) return;
-    const textDrop = drop && files.some(canReadTextDrop);
-    if (textDrop && !contextEnabled) {
+    const textContext = allowContext && files.some(canReadTextDrop);
+    if (textContext && !contextEnabled) {
       if (attachments.length >= MAX_ATTACHMENT_COUNT) onAttachError(ATTACHMENT_ERRORS.tooMany);
       return;
     }
     const recordings = files.some(isRecordingFile);
     if (recordings && (local || editingComment || composing || dictation.recording)) return;
-    const read = startRead(textDrop || recordings);
+    const read = startRead(textContext || recordings);
     if (!read) return;
-    setAttachmentBusy(recordings ? 'recording' : textDrop ? 'context' : files.some(isPdfFile) ? 'document' : 'image');
+    setAttachmentBusy(recordings ? 'recording' : textContext ? 'context' : files.some(isPdfFile) ? 'document' : 'image');
     try {
       const result = await stageAttachmentFiles(
-        attachmentsRef.current, files, nextAttachmentId, textDrop,
+        attachmentsRef.current, files, nextAttachmentId, textContext,
         recordings && isTauri() ? inspectRecordingAttachment : undefined,
         () => stillReading(read) && (!stillAllowed || stillAllowed()),
       );
@@ -1992,7 +2007,7 @@ function ComposerImpl({
     } catch (reason) {
       if (stillReading(read) && (!stillAllowed || stillAllowed())) {
         onAttachError(recordings ? recordingError(reason) :
-          textDrop ? contextPickError(reason) : `Could not attach the file: ${describeError(reason)}`);
+          textContext ? contextPickError(reason) : `Could not attach the file: ${describeError(reason)}`);
       }
     } finally {
       finishRead(read);
@@ -2375,7 +2390,7 @@ function ComposerImpl({
   });
 
   function handleComposerPaste(event: ReactClipboardEvent<HTMLFormElement>): void {
-    if (event.defaultPrevented) return;
+    if (event.defaultPrevented || !event.cancelable) return;
     if (locked) {
       if (keepFocusWhileLocked) event.preventDefault();
       return;
@@ -2386,10 +2401,10 @@ function ComposerImpl({
       : { files: clipboardAttachmentFiles(event.clipboardData), text: '' };
     if (files.length) {
       event.preventDefault();
-      void addAttachmentFiles(files);
+      void addPastedFiles(files);
       return;
     }
-    if (!inEditor || !text || !event.cancelable) return;
+    if (!inEditor || !text) return;
     if (pasteText(text, { start: field.selectionStart, end: field.selectionEnd }, event.clipboardData, true)) {
       event.preventDefault();
     }

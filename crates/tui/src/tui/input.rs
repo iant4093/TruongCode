@@ -932,7 +932,7 @@ impl AppState {
         if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Up | KeyCode::Down)
         {
             if self.overlay.is_none() {
-                self.recall_prompt(key, protect);
+                self.recall_prompt(key.code == KeyCode::Down, false, protect);
             }
             return Vec::new();
         }
@@ -1410,13 +1410,19 @@ impl AppState {
                     } else {
                         self.select_prev_tool();
                     }
-                } else if !self.composer.is_empty()
-                    && (self.vertical(down, false)
-                        || down && key.modifiers.is_empty() && self.move_to_draft_edge(true))
+                } else if !self.move_prompt_row(down, key.modifiers.is_empty())
+                    && key.modifiers.is_empty()
                 {
-                    self.refresh_completion_overlay();
-                } else if key.modifiers.is_empty() {
-                    self.recall_prompt(key, protect);
+                    let plain_up = !down && key.kind == KeyEventKind::Press;
+                    if self.keymap.history_arrow(key, down) {
+                        self.recall_prompt(down, plain_up, protect);
+                    } else if plain_up
+                        && self.worker_parent.is_none()
+                        && self.prompt_available()
+                        && self.overlay.is_none()
+                    {
+                        self.move_to_draft_edge(false);
+                    }
                 }
             }
             KeyCode::PageUp => self.scroll_page_up(),

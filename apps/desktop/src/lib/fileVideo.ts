@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState, type KeyboardEvent as PlayerKey, typ
 import { watchVisibility, windowVisible } from './visibility';
 
 /** Match the file panel's keyboard controls without taking editor or IME
- * chords. Only seek is repeatable. */
+ * chords. Seeking and volume adjustments are repeatable. */
 export function videoKey(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' |
   'isComposing' | 'keyCode' | 'defaultPrevented'>) {
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
@@ -13,9 +13,14 @@ export function videoKey(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey
     case 'm': case 'M': return 'mute';
     case 'ArrowLeft': return 'back';
     case 'ArrowRight': return 'forward';
+    case 'ArrowUp': return 'louder';
+    case 'ArrowDown': return 'quieter';
     default: return null;
   }
 }
+
+export const playerShortcuts = 'Space M ArrowLeft ArrowRight ArrowUp ArrowDown';
+export const playerHint = 'Space to play or pause · M to mute · ← → to seek 5s · ↑ ↓ to adjust volume by 5%';
 
 export const videoRates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
@@ -36,8 +41,15 @@ export function playerKey(event: PlayerKey<HTMLMediaElement>, actions: {
   if (document.activeElement !== media || !key || event.defaultPrevented || (key === 'expand' && !actions.expand)) return;
   event.preventDefault();
   event.stopPropagation();
-  if (event.type === 'keyup' || (event.repeat && key !== 'back' && key !== 'forward') ||
-      (actions.allowed && !actions.allowed())) return;
+  if (event.type === 'keyup' || (actions.allowed && !actions.allowed())) return;
+  if (key === 'louder' || key === 'quieter') {
+    // Volume and mute are independent. Leave an explicit mute in place
+    // even when adjusting the level for the next unmute.
+    const percent = media.volume * 100 + (key === 'louder' ? 5 : -5);
+    media.volume = Math.max(0, Math.min(100, percent)) / 100;
+    return;
+  }
+  if (event.repeat && key !== 'back' && key !== 'forward') return;
   if (key === 'expand') return actions.expand?.();
   if (key === 'mute') media.muted = !media.muted;
   else if (key === 'play') {
@@ -61,24 +73,24 @@ export function playbackBlocked(surface: HTMLElement) {
  * Only an explicit new play action may resume after the owner returns. */
 export function useFilePlayback<T extends HTMLMediaElement>(src: string, suspended: boolean, interrupt?: () => void) {
   const player = useRef<T>(null);
+  const blurred = useRef(false);
   const [speed, setSpeed] = useState(1);
   const [warning, setWarning] = useState('');
   useLayoutEffect(() => {
     const media = player.current;
     if (!media) return;
-    let blurred = false;
     const pause = () => {
       if (!media.paused) media.pause();
       if (media instanceof HTMLVideoElement) leaveNativeVideo(media);
     };
     const verify = () => {
-      if (blurred || suspended || playbackBlocked(media)) {
+      if (blurred.current || suspended || playbackBlocked(media)) {
         interrupt?.();
         pause();
       }
     };
-    const away = () => { blurred = true; verify(); };
-    const back = () => { blurred = false; verify(); };
+    const away = () => { blurred.current = true; verify(); };
+    const back = () => { blurred.current = false; verify(); };
     const events = new AbortController();
     const options = { signal: events.signal };
     const unwatch = watchVisibility(verify);
@@ -99,9 +111,10 @@ export function useFilePlayback<T extends HTMLMediaElement>(src: string, suspend
 
   function handleKey(event: PlayerKey<T>, expand?: () => void) {
     const media = event.currentTarget;
-    if (suspended || player.current !== media || playbackBlocked(media)) return;
     playerKey(event, {
       expand,
+      allowed: () => !suspended && !blurred.current && player.current === media &&
+        media.getAttribute('src') === src && !playbackBlocked(media),
       failed: () => {
         if (player.current === media) setWarning('Use the player controls to start playback.');
       },

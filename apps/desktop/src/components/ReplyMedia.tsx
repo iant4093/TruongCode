@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { FileAudio, FileVideo, Loader2 } from 'lucide-react';
-import { playerKey, videoRates, watchNativeVideo } from '../lib/fileVideo';
+import { playerHint, playerKey, playerShortcuts, videoRates, watchNativeVideo } from '../lib/fileVideo';
 import { watchVisibility } from '../lib/visibility';
 import { clipSession, type ReplyClip, type ReplyMediaSlot, type SavedClip, type replyClipIndex } from '../lib/replyMedia';
 
@@ -138,12 +138,13 @@ export function Clip({ item, slot, onResize, children }: Playback & {
     }
   }
 
+  const instructions = playerHint + (saved ? ' · Esc to hide' : '');
   const controls = blob && {
     controls: true, preload: 'metadata', tabIndex: 0, disableRemotePlayback: true,
     controlsList: 'nofullscreen noremoteplayback nodownload', 'x-webkit-airplay': 'deny',
     'aria-label': kind + ' preview of ' + name,
-    title: 'Space to play or pause · M to mute · ← → to seek 5s' + (saved ? ' · Esc to hide' : ''),
-    'aria-keyshortcuts': 'Space M ArrowLeft ArrowRight' + (saved ? ' Escape' : ''),
+    title: instructions, 'aria-description': instructions,
+    'aria-keyshortcuts': playerShortcuts + (saved ? ' Escape' : ''),
     onKeyDownCapture: playKey, onKeyUpCapture: playKey,
     onRateChange: (event: { currentTarget: HTMLMediaElement }) => {
       if (session.bound(event.currentTarget)) setSpeed(event.currentTarget.playbackRate);

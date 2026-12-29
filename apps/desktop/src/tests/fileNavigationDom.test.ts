@@ -1852,6 +1852,48 @@ it('opens a local reply at a decoded heading without adding the fragment to the 
   expect(window.open).not.toHaveBeenCalled();
 });
 
+it('restores the visible Markdown block on a fresh read without taking focus or overriding a heading', async () => {
+  await mount('[Guide](src/help.md) [Beginning](src/help.md#first)');
+  vi.stubGlobal('__TAURI_INTERNALS__', { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } } });
+  const text = '# First\n\nEarlier words\n\n## Second\n\nMore text';
+  const guide = { ...markdown('src/help.md', text), size: text.length, copy_ticket: snapshotTicket };
+  bridge.read.mockImplementation(async () => ({ ...guide }));
+  const view = () => container.querySelector<HTMLElement>('.file-preview-scroll')!;
+  let height = 100;
+  const original = HTMLElement.prototype.getBoundingClientRect;
+  const measure = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function(this: HTMLElement) {
+    if (this.matches('.file-preview-scroll')) return new DOMRect(0, 0, 500, 140);
+    if (!this.matches('[data-markdown-preview] .md-body > *')) return original.call(this);
+    const index = Array.from(this.parentElement!.children).indexOf(this);
+    return new DOMRect(0, height * index - view().scrollTop, 500, height);
+  });
+  try {
+    await activate(link);
+    view().scrollTop = 208;
+    await activate('.file-viewer-close');
+    height = 160;
+    await activate(link);
+    expect(view().scrollTop).toBe(328);
+    expect(document.activeElement).toBe(container.querySelector('.file-tabs [aria-selected=true]'));
+    await activate('.file-find-toggle');
+    view().scrollTop = 190;
+    await activate('.file-find-bar .find-close');
+    expect(view().scrollTop).toBe(190);
+    await activate('.file-viewer-close');
+    await activate(link + '[data-reply-link$="#first"]');
+    expect(view().scrollTop).toBe(0);
+    expect(document.activeElement).toBe(view().querySelector('h1'));
+    view().scrollTop = 332;
+    await activate('.file-viewer-close');
+    bridge.read.mockResolvedValueOnce({ ...guide, mtime_ms: 13 });
+    await activate(link);
+    expect(view().scrollTop).toBe(0);
+    expect(bridge.read.mock.calls).toEqual(Array.from({ length: 4 }, () => ['src/help.md']));
+  } finally {
+    measure.mockRestore();
+  }
+});
+
 it('retains the source jump for Markdown line links and opens a second reply at the requested duplicate', async () => {
   const guide = markdown('docs/guide.md', '# Usage\n\nBody\n\n## Usage');
   await mount('[Lines](docs/guide.md#L3-L4) [Again](docs/guide.md#usage-1)');

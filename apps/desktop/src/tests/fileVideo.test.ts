@@ -11,11 +11,16 @@ describe('File preview keyboard controls', () => {
     for (const [input, action] of [
       [' ', 'play'], ['m', 'mute'], ['M', 'mute'], ['F', 'expand'],
       ['ArrowLeft', 'back'], ['ArrowRight', 'forward'],
+      ['ArrowUp', 'louder'], ['ArrowDown', 'quieter'],
     ]) expect(videoKey({ ...key, key: input! })).toBe(action);
     for (const skip of [
       { ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true },
       { keyCode: 229 }, { isComposing: true }, { defaultPrevented: true }, { key: 'Tab' }, { key: 'Escape' },
-    ]) expect(videoKey({ ...key, ...skip })).toBeNull();
+    ]) {
+      expect(videoKey({ ...key, ...skip })).toBeNull();
+      expect(videoKey({ ...key, key: 'ArrowUp', ...skip })).toBeNull();
+      expect(videoKey({ ...key, key: 'ArrowDown', ...skip })).toBeNull();
+    }
   });
 
   it('keeps five-second seeks in bounds and leaves unknown or live timelines alone', () => {

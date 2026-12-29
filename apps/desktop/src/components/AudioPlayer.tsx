@@ -1,6 +1,6 @@
 import { useId, type SyntheticEvent } from 'react';
 import { Music2 } from 'lucide-react';
-import { useFilePlayback, videoRates } from '../lib/fileVideo';
+import { playerHint, playerShortcuts, useFilePlayback, videoRates } from '../lib/fileVideo';
 
 export function AudioPlayer({ name, meta, src, suspended, onLoadedMetadata, onError }: {
   name: string;
@@ -26,7 +26,7 @@ export function AudioPlayer({ name, meta, src, suspended, onLoadedMetadata, onEr
         </div>
         <audio {...controls} className="file-preview-audio" data-audio-preview
           aria-label={'Audio preview: ' + name} aria-describedby={shortcuts}
-          aria-keyshortcuts="Space M ArrowLeft ArrowRight"
+          aria-keyshortcuts={playerShortcuts}
           onKeyDownCapture={handleKey} onKeyUpCapture={handleKey}
           onLoadedMetadata={onLoadedMetadata} onError={onError} />
       </div>
@@ -39,7 +39,7 @@ export function AudioPlayer({ name, meta, src, suspended, onLoadedMetadata, onEr
           {videoRates.map(rate => <option key={rate} value={rate}>{rate}×</option>)}
         </select>
       </figcaption>
-      <span id={shortcuts} className="file-video-keys">Space to play or pause · M to mute · ← → to seek 5s</span>
+      <span id={shortcuts} className="file-video-keys">{playerHint}</span>
       {warning && <span className="file-video-keys" role="status">{warning}</span>}
     </figure>
   );

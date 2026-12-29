@@ -22,6 +22,8 @@ import { FileDiff, FolderTree, Globe2, Rows2, Wrench, X } from 'lucide-react';
 import {
   DEFAULT_WORKSPACE_DOCK_WIDTH,
   MIN_WORKSPACE_DOCK_WIDTH,
+  MIN_TREE_PREVIEW_WIDTH,
+  WORKSPACE_DOCK_OVERLAY_BREAKPOINT,
   WORKSPACE_DOCK_TABS,
   WORKSPACE_DOCK_TAB_LABELS,
   WORKSPACE_DOCK_TAB_TITLES,
@@ -66,6 +68,8 @@ export interface WorkspaceDockProps {
   /** A tool/diff is selected and the Inspector tab is not the active one (dot). */
   inspectorReady?: boolean;
   inspectorPanel?: ReactNode;
+  /** The tree can stay mounted across resizes without rerendering chat. */
+  filesPanel?: (roomy: boolean) => ReactNode;
   sourcePanel?: ReactNode;
   sourceBelow?: boolean;
   onSourceClose?: () => void;
@@ -111,6 +115,7 @@ export function WorkspaceDock({
   inspectorHasFocusTarget = false,
   inspectorReady = false,
   inspectorPanel,
+  filesPanel,
   sourcePanel,
   sourceBelow = false,
   onSourceClose,
@@ -140,6 +145,8 @@ export function WorkspaceDock({
   const source = !!sourcePanel && sourceBelow && primary === 'review' && !!space;
   const below = canShowSplit && split && !sourceBelow;
   const lower = source || below;
+  const roomyFiles = open && tab === 'files' && !expanded && !split &&
+    viewport > WORKSPACE_DOCK_OVERLAY_BREAKPOINT && effectiveWidth >= MIN_TREE_PREVIEW_WIDTH;
   const lowerSelector = source
     ? '[data-source-snapshot], [data-dock-split-head]'
     : '[data-dock-panel="inspector"], [data-dock-split-head]';
@@ -425,6 +432,7 @@ export function WorkspaceDock({
         </header>
         <div className="workspace-dock-body" data-inspector-below={below || undefined}
           data-source-below={source || undefined}>
+          {filesPanel?.(roomyFiles)}
           {children}
           {source && space && <DockSplit key={'source-' + splitOwner} primary="review" source space={space} scale={scale}
             onClose={() => onSourceClose?.()} />}

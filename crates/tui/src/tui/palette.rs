@@ -45,6 +45,7 @@ enum Action {
     RedoTurn(Option<Uuid>),
     Stash,
     ClearPrompt,
+    PromptMedia { epoch: u64, batch: Uuid },
     StashPrompt,
     RestorePrompt,
     Output,
@@ -223,6 +224,7 @@ impl Row {
             Action::Native(Builtin::Status) => Edit::Status,
             Action::Native(Builtin::Stats) => Edit::Stats,
             Action::Native(Builtin::Media) => Edit::Media,
+            Action::PromptMedia { .. } => Edit::PromptMedia,
             Action::Native(Builtin::Export) => Edit::Export,
             Action::Native(Builtin::Move) => Edit::Move,
             Action::Native(Builtin::Open) => Edit::Open,
@@ -462,6 +464,14 @@ impl Row {
         if !state.prompt_available() {
             return Some("Finish the pending decision first.");
         }
+        if let Action::PromptMedia { epoch, batch } = self.action {
+            if !state.has_files()
+                || state.transcript_epoch != epoch
+                || state.pending_files.batch_id() != batch
+            {
+                return Some("Draft attachments changed. Reopen the palette.");
+            }
+        }
         if self.action == Action::Output && !state.can_inspect_output() {
             return Some("Select a visible, completed tool first.");
         }
@@ -638,6 +648,7 @@ impl Row {
             Action::Transcript(TranscriptCommand::OpenGroup) => "Show the tool headings in the visible group. Results stay folded.",
             Action::Transcript(TranscriptCommand::CollapseGroup) => "Fold the open tool group at the top of the transcript.",
             Action::StashPrompt => "Keep this prompt and staged files in memory for this workspace.",
+            Action::PromptMedia { .. } => "Browse only files staged in this draft. Delete asks before detaching.",
             Action::ClearPrompt => "Move the entire draft and staged files to memory. Restore from stashed drafts.",
             Action::RestorePrompt => "Move the latest stash to the empty composer for editing.",
             Action::Setting(_) => "Open the setting without changing it.",
@@ -982,6 +993,17 @@ impl AppState {
                 }
                 _ => {}
             }
+        }
+        if self.has_files() && self.worker_parent.is_none() {
+            add(Row::new(
+                Action::PromptMedia {
+                    epoch: self.transcript_epoch,
+                    batch: self.pending_files.batch_id(),
+                },
+                "View draft attachments",
+                "Prompt",
+                "",
+            ));
         }
         add(Row::new(
             Action::McpPrompts,
@@ -1638,6 +1660,7 @@ impl AppState {
             Action::RedoTurn(Some(id)) => return vec![Effect::ReviewTurnRedo(id)],
             Action::RedoTurn(None) => return Vec::new(),
             Action::ClearPrompt => self.clear_prompt(protect),
+            Action::PromptMedia { .. } => return self.request_draft_media(),
             Action::StashPrompt => self.stash_draft(),
             Action::RestorePrompt => self.restore_stash(0),
             Action::Stash => self.open_stash(),

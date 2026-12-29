@@ -225,13 +225,23 @@ impl Composer {
 }
 
 impl AppState {
+    /// Handle visual movement before consulting protected prompt history.
+    pub(in crate::tui) fn move_prompt_row(&mut self, next: bool, land_on_end: bool) -> bool {
+        if self.composer.is_empty()
+            || !(self.vertical(next, false) || next && land_on_end && self.move_to_draft_edge(true))
+        {
+            return false;
+        }
+        self.refresh_completion_overlay();
+        true
+    }
+
     pub(in crate::tui) fn recall_prompt(
         &mut self,
-        key: crossterm::event::KeyEvent,
+        next: bool,
+        fallback_start: bool,
         protect: impl FnOnce() -> Result<ProtectedValues, &'static str>,
     ) {
-        use crossterm::event::{KeyCode, KeyEventKind};
-        let next = key.code == KeyCode::Down;
         if self.worker_parent.is_some()
             || !self.prompt_available()
             || !self.overlay.is_none()
@@ -269,10 +279,7 @@ impl AppState {
             // that draft, including staged files. Drain buffered submission
             // shortcuts until the new selection has reached the terminal.
             self.picker_barrier |= !self.composer.is_empty() || self.has_files();
-        } else if key.code == KeyCode::Up
-            && key.kind == KeyEventKind::Press
-            && key.modifiers.is_empty()
-        {
+        } else if fallback_start {
             // Projected vertical motion already handled multi-row drafts
             // and selections. The first row of a wrapped draft can reach
             // here only when its cursor is already at the source start.

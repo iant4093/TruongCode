@@ -62,8 +62,8 @@ export function contextError(file: ReadLocalContext, directory: boolean) {
       (body.startsWith('RIFF') && body.slice(8, 12) === 'WEBP')) return error;
 }
 
-/** A dropped File is an explicit byte source. Never reinterpret a paste, URL,
- * directory handle or failed image/PDF as a grant to read a local path. */
+/** A dropped or pasted File is an explicit byte source. Never reinterpret
+ * clipboard text, URLs, handles or failed media as a grant to read a path. */
 export function canReadTextDrop(file: File) {
   if (!file || typeof file.name !== 'string' || typeof file.type !== 'string' || isRecordingFile(file)) return false;
   const mime = file.type.toLowerCase().split(';', 1)[0].trim();

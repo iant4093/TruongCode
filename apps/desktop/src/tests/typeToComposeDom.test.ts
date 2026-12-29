@@ -279,6 +279,44 @@ it('appends a large editable selection without invoking slow per-line execComman
   }
 });
 
+it('routes explicit transcript file pastes through the same text-context reader without consuming a string', async () => {
+  await mount();
+  const file = new File(['draft'], 'example.md', { type: 'text/markdown' });
+  const bytes = vi.fn(async () => new TextEncoder().encode('draft').buffer);
+  Object.defineProperty(file, 'arrayBuffer', { value: bytes });
+  const { read, handled } = await paste('file:///example.md', document.body, [file]);
+  expect(handled).toBe(true);
+  expect(read).not.toHaveBeenCalled();
+  expect(bytes).toHaveBeenCalledTimes(1);
+  expect(get('.composer-attachment').textContent).toContain('example.md');
+  expect(input().value).toBe('');
+});
+
+it.each(['switch', 'permission'])('stops a mixed text-file paste interrupted by a %s before reading the next file',
+  async change => {
+    await mount(true);
+    const first = new File(['one'], 'one.md', { type: 'text/markdown' });
+    const second = new File(['two'], 'two.ts', { type: 'text/plain' });
+    let finish!: () => void;
+    Object.defineProperty(first, 'arrayBuffer', { value: () => new Promise(resolve => {
+      finish = () => resolve(new TextEncoder().encode('one').buffer);
+    }) });
+    const next = vi.fn(async () => new TextEncoder().encode('two').buffer);
+    Object.defineProperty(second, 'arrayBuffer', { value: next });
+    expect((await paste('alternative', document.body, [first, second])).handled).toBe(true);
+    if (change === 'switch') {
+      await act(async () => get('.session-row[data-session-id="' + SESSION_ID_2 + '"]').click());
+      expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: SESSION_ID_2 });
+    } else {
+      await act(async () => permission());
+      expect(get('[role=alertdialog]')).not.toBeNull();
+    }
+    await act(async () => finish());
+    expect(next).not.toHaveBeenCalled();
+    expect(get('.composer-attachment')).toBeNull();
+    expect(input().value).toBe('');
+  });
+
 it('pastes media exactly once via the existing attachment pipeline and preserves the draft', async () => {
   await mount();
   await key('m');

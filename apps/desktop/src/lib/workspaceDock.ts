@@ -59,6 +59,8 @@ export const WORKSPACE_DOCK_TAB_STORAGE_KEY = historyKey('truongcode.ui.workspac
 
 export const DEFAULT_WORKSPACE_DOCK_WIDTH = 520;
 export const MIN_WORKSPACE_DOCK_WIDTH = 360;
+/** Leave a full-width source toolbar and Find bar beside a 224px tree. */
+export const MIN_TREE_PREVIEW_WIDTH = 640;
 export const MAX_WORKSPACE_DOCK_WIDTH = 860;
 /** Keyboard resize step; Shift uses the larger step. */
 export const WORKSPACE_DOCK_WIDTH_STEP = 24;

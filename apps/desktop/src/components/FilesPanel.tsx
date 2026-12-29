@@ -11,6 +11,7 @@ import type {
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
   RefObject,
+  SyntheticEvent,
 } from 'react';
 import {
   ChevronRight,
@@ -33,7 +34,7 @@ import { workspaceBasename } from '../lib/view';
 import type { PrepareFileMention } from '../lib/fileMention';
 import { useFileMention } from './FileMention';
 import { DockFileTabs, type DockFiles } from './DockFileTabs';
-import { canPreviewSource } from '../lib/fileSnapshot';
+import { canPreviewSource, type DockTreePosition } from '../lib/fileSnapshot';
 import { validTabPath } from '../lib/fileTabs';
 import { watchVisibility, windowVisible } from '../lib/visibility';
 import { FileTreeFilter } from './FileTreeFilter';
@@ -90,6 +91,14 @@ function isTreeKey(key: string): boolean {
   );
 }
 
+// A queued activation may arrive after resize, a split or a chat switch.
+// Inert prevents new input but cannot retract an already dispatched event.
+function guardHiddenTree(event: SyntheticEvent<HTMLElement>) {
+  if (!event.currentTarget.closest('[hidden],[inert]')) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
 function rowOffset(view: HTMLElement, row: HTMLElement) {
   const box = view.getBoundingClientRect();
   if (!box.height) return null;
@@ -116,6 +125,8 @@ function revealRow(view: HTMLElement, row: HTMLElement, offset: number | null) {
 
 interface FilesPanelProps {
   dockFiles?: DockFiles;
+  roomy?: boolean;
+  beside?: boolean;
   returnPosition?: TreePosition;
   treeNavigation?: TreeNavigation;
   onPositionHandled?: (position: TreePosition, missing?: boolean) => void;
@@ -153,6 +164,8 @@ export function FilesPanel(props: FilesPanelProps) {
 function WorkspaceFiles({
   open,
   dockFiles,
+  roomy,
+  beside,
   returnPosition,
   treeNavigation,
   onPositionHandled,
@@ -171,6 +184,14 @@ function WorkspaceFiles({
   onOpenInEditor,
   onReveal,
 }: FilesPanelProps) {
+  const parked = !!beside && !roomy;
+  const panel = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (parked && open && panel.current?.contains(document.activeElement) &&
+        !document.hidden && !document.querySelector('[aria-modal="true"],dialog[open]')) {
+      document.getElementById('dock-tab-files')?.focus({ preventScroll: true });
+    }
+  }, [parked, open]);
   const [filter, setFilter] = useState('');
   // A shared dock may survive a session or agent change. Retire its search
   // before displaying the new owner's controls, but retain tree expansion.
@@ -237,15 +258,18 @@ function WorkspaceFiles({
     return () => { delete treeNavigation.listed; };
   }, [treeNavigation, open, showGit, loading, filter, error, answer, request, scope, workspacePath, files, limit]);
   const preview = open && !dockFiles?.compact ? dockFiles?.preview : undefined;
-  const previewHere = useCallback((path: string) => {
+  const previewHere = useCallback((path: string, fromRow = false) => {
     if (!preview) return;
     if (filter.trim() || loading || error || answer?.request !== request) return preview(path);
     const view = viewport.current;
     const row = rowRefs.current.get(path);
     const offset = view && row && view.contains(row) ? rowOffset(view, row) : null;
-    preview(path, treePosition(path, rows, offset,
-      folder => validTabPath(folder) && !!filePaths(workspacePath, folder)));
-  }, [preview, filter, loading, error, request, answer, rows, workspacePath]);
+    const position: DockTreePosition = {
+      ...treePosition(path, rows, offset, folder => validTabPath(folder) && !!filePaths(workspacePath, folder)),
+      ...(fromRow && roomy ? { beside: true } : {}),
+    };
+    preview(path, position);
+  }, [preview, filter, loading, error, request, answer, rows, workspacePath, roomy]);
   const previewable = useMemo(() => {
     if (!preview || loading || error || answer?.request !== request || filter.trim()) return null;
     return new Set(files.filter(file => matchesFileLabel(file) &&
@@ -254,7 +278,7 @@ function WorkspaceFiles({
   const previewRow = useCallback((path: string, anchor: HTMLElement) => {
     if (previewable?.has(path) && copyListingRef.current === copyListing &&
         anchor.isConnected && !anchor.closest('[hidden],[inert]') &&
-        rowRefs.current.get(path) === anchor && anchor.dataset.treePath === path) previewHere(path);
+        rowRefs.current.get(path) === anchor && anchor.dataset.treePath === path) previewHere(path, true);
   }, [previewable, copyListing, previewHere]);
 
   // Do not expand a single branch until the first fresh listing verifies
@@ -542,7 +566,7 @@ function WorkspaceFiles({
     const copy = filePathMenu(listed ? filePaths(workspacePath, row.path) : null, current, focus);
     const peek: ContextMenuItem | null = isFile && listed && preview && canPreviewSource(workspacePath, row.path)
       ? { id: 'file-preview-source', label: 'Preview beside chat', icon: Eye,
-          shortcut: filtered ? undefined : 'Alt+Enter', onSelect: () => { if (current()) previewHere(row.path); } }
+          shortcut: filtered ? undefined : 'Alt+Enter', onSelect: () => { if (current()) previewHere(row.path, !filtered); } }
       : null;
     const inspect: ContextMenuItem | null = isFile && focus && review && git?.files.has(row.path)
       ? {
@@ -632,16 +656,20 @@ function WorkspaceFiles({
 
   return (
     <section
+      ref={panel}
       className="dock-panel files-panel"
-      id="dock-panel-files"
-      role="tabpanel"
-      aria-labelledby="dock-tab-files"
-      hidden={!open}
-      inert={!open}
-      data-dock-panel="files"
-      data-files-panel={open ? 'open' : 'closed'}
+      id={beside ? 'dock-files-tree' : 'dock-panel-files'}
+      role={beside ? 'region' : 'tabpanel'}
+      aria-label={beside ? 'File tree' : undefined}
+      aria-labelledby={beside ? undefined : 'dock-tab-files'}
+      hidden={!open || parked}
+      inert={!open || parked}
+      data-dock-panel={beside ? undefined : 'files'}
+      data-files-panel={open && !parked ? 'open' : 'closed'}
       data-files-workspace={workspacePath}
-      onKeyDownCapture={stopFollowing}
+      onClickCapture={guardHiddenTree}
+      onContextMenuCapture={guardHiddenTree}
+      onKeyDownCapture={event => { guardHiddenTree(event); stopFollowing(); }}
       onPointerDownCapture={stopFollowing}
       onWheelCapture={stopFollowing}
       onKeyDown={(event) => {
@@ -675,7 +703,7 @@ function WorkspaceFiles({
         } else if (!event.repeat) closeRef.current();
       }}
     >
-      {open && dockFiles && <DockFileTabs {...dockFiles} preview={preview ? previewHere : dockFiles.preview} />}
+      {open && !beside && dockFiles && <DockFileTabs {...dockFiles} preview={preview ? path => previewHere(path) : dockFiles.preview} />}
       <div className="files-toolbar">
         <span className="files-toolbar-path" title={workspacePath}>
           <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
@@ -743,7 +771,7 @@ function WorkspaceFiles({
         gitFiles={git?.files}
         onReview={review}
         inputRef={filterRef}
-        open={open}
+        open={open && !parked}
         value={filter}
         onChange={setFilter}
         activePath={activePath}
@@ -796,7 +824,7 @@ function WorkspaceFiles({
                   <TreeItem key={row.path} row={row} active={row.path === activeTreePath}
                     status={row.kind === 'file' ? git?.files.get(row.path)
                       : git?.folders.has(row.path) ? changedFolder : undefined}
-                    selected={row.path === activePath} nodes={rowRefs}
+                    selected={row.path === (beside ? dockFiles?.current : activePath)} nodes={rowRefs}
                     preview={row.kind === 'file' && previewable?.has(row.path) ? previewRow : undefined}
                     review={row.kind === 'file' && git?.files.has(row.path) ? review : undefined}
                     mentions={prepareMention && row.kind === 'file' ? mentions : undefined}

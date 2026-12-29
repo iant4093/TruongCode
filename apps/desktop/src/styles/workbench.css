@@ -30946,6 +30946,18 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   overflow: hidden;
 }
 
+.workspace-dock-body:has(> #dock-files-tree:not([hidden])) {
+  display: grid;
+  grid-template-columns: clamp(224px, 33%, 280px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+#dock-files-tree {
+  border-inline-end: 1px solid var(--border);
+}
+
+#dock-files-tree .files-toolbar-count { display: none; }
+
 .workspace-dock-body:is([data-inspector-below], [data-source-below]) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

@@ -4008,3 +4008,53 @@ async fn structured_chat_does_not_echo_schemas_in_stream_failures() {
     let error = items.iter().find_map(|i| i.as_ref().err()).unwrap();
     assert!(!format!("{error:?}").contains("schema-private-name"));
 }
+
+#[tokio::test]
+async fn changed_model_chat_reserves_short_ids_and_matches_reversed_parallel_results_on_a_gateway()
+{
+    let server = MockServer::from_cassette("basic_text.jsonl").await;
+    let provider = provider(&format!("{}/v1/", server.base_url));
+    let long = format!("foreign_{}", "q".repeat(49));
+    let reserved = "call_9095b60b28ca460e22b0bd42cc8c936b";
+    let short = "call_7dc1c0b7d160f88dbd7dddee3d7a007b";
+    let limit = "i".repeat(40);
+    let mut req = base_request();
+    let ids = [long.as_str(), reserved, limit.as_str()];
+    let mut parts = ids
+        .iter()
+        .map(|id| MessagePart::tool_call(*id, "read", json!({"path":id})))
+        .collect::<Vec<_>>();
+    parts.push(MessagePart::step_meta("other", 5, 2, 0, 0, 0.0));
+    req.messages
+        .push(Message::new(Uuid::nil(), Role::Assistant, parts, 1001));
+    for id in ids.iter().rev() {
+        req.messages.push(Message::new(
+            Uuid::nil(),
+            Role::Tool,
+            vec![MessagePart::tool_result(*id, "read", *id, false, false)],
+            1002,
+        ));
+    }
+    let replies = collect_chunks(&provider, req).await;
+    assert!(matches!(
+        ok_chunks(&replies).last(),
+        Some(StreamChunk::Done { .. })
+    ));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let rows = requests[0].body["messages"].as_array().unwrap();
+    let start = rows
+        .iter()
+        .position(|row| row["role"] == "assistant")
+        .unwrap();
+    for (i, expected) in [short, reserved, limit.as_str()].iter().enumerate() {
+        let call = &rows[start]["tool_calls"][i];
+        let result = &rows[start + 3 - i];
+        assert_eq!(call["id"], *expected);
+        assert_eq!(result["tool_call_id"], *expected);
+        let args: Value =
+            serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["path"], ids[i]);
+        assert_eq!(result["content"], ids[i]);
+    }
+}

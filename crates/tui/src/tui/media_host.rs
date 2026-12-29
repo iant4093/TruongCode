@@ -126,6 +126,18 @@ impl Host {
         }
         match action {
             MediaAction::Open { slash } => self.state.open_media(session, slash),
+            MediaAction::OpenDraft { epoch, batch } => {
+                if !self.state.overlay.is_none()
+                    || self.active_preview.is_some()
+                    || self.active_clipboard.is_some()
+                    || !self.primary_route_current()
+                    || !self.directory_owner()
+                    || !self.directory_policy_current()
+                {
+                    return;
+                }
+                self.state.open_draft_media(session, epoch, batch);
+            }
             MediaAction::Remove(approval)
                 if self.state.worker_parent.is_none()
                     && self.wheel_owner(session)

@@ -48,15 +48,28 @@ fn preview_lines(preview: &Preview, width: usize, theme: &Theme) -> Vec<Line<'st
     rows
 }
 
-fn undo_rows(
+fn reviewed_rows(
     menu: &Picker,
     width: usize,
     size: usize,
     theme: &Theme,
 ) -> Option<(Vec<Line<'static>>, Page)> {
+    let preview = menu.preview.as_ref()?;
+    if let Some(reuse) = &menu.reuse {
+        let mut page = reuse.page.clone();
+        page.top = menu.offset;
+        let mut text = preview.files.join("\n");
+        text.push_str("\n\n");
+        text.push_str(if preview.text.is_empty() {
+            "Attachments only"
+        } else {
+            &preview.text
+        });
+        return super::timeline::prompt_page(&text, width, size, &page, theme);
+    }
     let mut page = menu.undo.clone()?;
     page.top = menu.offset;
-    super::timeline::prompt_page(&menu.preview.as_ref()?.text, width, size, &page, theme)
+    super::timeline::prompt_page(&preview.text, width, size, &page, theme)
 }
 
 pub(super) fn prepare(area: Rect, menu: &mut Picker, unobscured: bool) {
@@ -64,19 +77,28 @@ pub(super) fn prepare(area: Rect, menu: &mut Picker, unobscured: bool) {
     menu.visible = unobscured && page >= 3;
     menu.armed = None;
     menu.page = page.max(1);
-    if menu.undo.is_some() {
+    if menu.undo.is_some() || menu.reuse.is_some() {
         let width = usize::from(rect.width.saturating_sub(2));
         if let Some((_, receipt)) = menu
             .visible
-            .then(|| undo_rows(menu, width, page, &Theme::default()))
+            .then(|| reviewed_rows(menu, width, page, &Theme::default()))
             .flatten()
         {
             menu.height = receipt.total;
             menu.offset = receipt.top;
-            menu.undo = Some(receipt);
+            if let Some(reuse) = &mut menu.reuse {
+                reuse.page = receipt;
+            } else {
+                menu.undo = Some(receipt);
+            }
         } else {
             menu.visible = false;
-            menu.undo = Some(Page::default());
+            if let Some(reuse) = &mut menu.reuse {
+                reuse.page = Page::default();
+                reuse.confirming = false;
+            } else {
+                menu.undo = Some(Page::default());
+            }
             menu.offset = 0;
         }
         return;
@@ -98,6 +120,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
     let (rect, page) = layout(area);
     let title = match &menu.preview {
         Some(p) if menu.undo.is_some() => format!("Move prompt #{} to this draft?", p.number),
+        Some(p) if menu.confirming_reuse() => format!("Reuse prompt #{} here?", p.number),
         Some(p) if p.before.is_none() => "Fork full session?".to_owned(),
         Some(p) => format!("Fork before prompt #{}?", p.number),
         None => format!(
@@ -128,7 +151,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
         .add_modifier(Modifier::BOLD);
     let mut rows = Vec::new();
     if menu.undo.is_some() {
-        let Some((body, receipt)) = undo_rows(menu, width, page, theme) else {
+        let Some((body, receipt)) = reviewed_rows(menu, width, page, theme) else {
             frame.render_widget(Paragraph::new("Enlarge to review. Esc cancels."), inner);
             return;
         };
@@ -160,7 +183,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
             accent,
         ));
     } else if let Some(preview) = &menu.preview {
-        let header = if preview.before.is_some() {
+        let header = if menu.confirming_reuse() {
+            "Current draft only. Nothing will be sent.".to_owned()
+        } else if preview.before.is_some() {
             let n = preview.files.len();
             format!(
                 "Restore an unsent draft · {n} {}",
@@ -171,20 +196,42 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
         };
         rows.push(Line::styled(header, accent));
         rows.push(Line::default());
-        let body = preview_lines(preview, width, theme);
+        let body = if menu.reuse.is_some() {
+            let Some((body, _)) = reviewed_rows(menu, width, page, theme) else {
+                frame.render_widget(Paragraph::new("Enlarge to review. Esc cancels."), inner);
+                return;
+            };
+            body
+        } else {
+            preview_lines(preview, width, theme)
+        };
         let count = body.len();
         let start = menu.offset.min(count.saturating_sub(page));
         rows.extend(body.into_iter().skip(start).take(page));
         rows.resize(page + 2, Line::default());
         rows.push(Line::default());
-        let hint = if count > page {
+        let hint = if menu
+            .reuse
+            .as_ref()
+            .is_some_and(|r| r.page.top > r.page.seen)
+        {
+            "Skipped rows. Home to review from the start.".into()
+        } else if count > page {
             format!("Rows {}–{} of {count} · PgUp/Dn", start + 1, start + page)
         } else {
             "Original chat remains unchanged.".into()
         };
         rows.push(Line::styled(hint, theme.muted_style()));
         rows.push(Line::styled(
-            if menu.interruption.is_some() {
+            if menu.confirming_reuse() {
+                if menu.reuse_ready() {
+                    "Ctrl+D reuse   Backspace back   Esc cancel"
+                } else {
+                    "PgUp/Dn read   Backspace back   Esc cancel"
+                }
+            } else if menu.reuse_ready() {
+                "Ctrl+Y fork   R reuse here   Esc cancel"
+            } else if menu.interruption.is_some() {
                 "Ctrl+Y fork   Ctrl+U review undo   Esc cancel"
             } else {
                 "Ctrl+Y fork   Backspace back   Esc cancel"

@@ -1,6 +1,6 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject, type SyntheticEvent } from 'react';
 import { Maximize2, Minimize2 } from 'lucide-react';
-import { playbackBlocked, useFilePlayback, videoRates } from '../lib/fileVideo';
+import { playbackBlocked, playerHint, playerShortcuts, useFilePlayback, videoRates } from '../lib/fileVideo';
 import type { ExpandedVideo } from '../lib/fileViewerKeys';
 
 /** Keep a single native player and URL. Top-layer presentation moves the
@@ -73,7 +73,7 @@ export function VideoPlayer({ name, meta, src, suspended, expansion, onLoadedMet
       <div className="file-preview-video-stage" data-video-stage>
         <video {...controls} className="file-preview-video" data-video-preview playsInline disablePictureInPicture
           aria-label={'Video preview: ' + name} aria-describedby={shortcuts}
-          aria-keyshortcuts="Space F M ArrowLeft ArrowRight"
+          aria-keyshortcuts={playerShortcuts + ' F'}
           onKeyDownCapture={onKey} onKeyUpCapture={onKey} onDoubleClick={event => event.preventDefault()}
           onLoadedMetadata={onLoadedMetadata} onError={onError} />
       </div>
@@ -96,7 +96,7 @@ export function VideoPlayer({ name, meta, src, suspended, expansion, onLoadedMet
         </button>
       </figcaption>
       <span id={shortcuts} className={expanded ? 'file-video-keys' : 'sr-only'}>
-        Space to play or pause · M to mute · ← → to seek 5s · F to toggle expansion
+        {playerHint} · F to toggle expansion
       </span>
       {warning && <span className="file-video-keys" role="status">{warning}</span>}
     </figure>

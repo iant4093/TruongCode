@@ -1,7 +1,8 @@
 //! A fork review is bound to one current, primary chat. Attachment data is
 //! validated from stored bytes at both review and confirmation. No filesystem
 //! lookup, command dispatch, permission answer or model call is involved.
-use std::sync::Arc;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::sync::{Arc, Weak};
 
 use opencode_core::{
     agent::{validate_model_attachments, UserAttachment},
@@ -22,6 +23,45 @@ use crate::{
         media::safe_name,
     },
 };
+
+// A physical picker opening can offer a separate, in-place draft.
+// A synthetic picker, timeline fork or interruption has no such receipt.
+// Keep neither attachment bytes nor their original names in this binding.
+struct Origin {
+    checkout: Weak<()>,
+    editor: Weak<()>,
+    draft: crate::tui::state::stash::Stamp,
+    review: ForkReview,
+    revision: (i64, u64),
+    job: u64,
+    queue: Uuid,
+    model: opencode_core::ModelSpec,
+    provider: Weak<dyn opencode_core::Provider>,
+    mini: Option<usize>,
+    slash: bool,
+}
+
+#[derive(Clone)]
+pub(in crate::tui) struct ReuseOrigin(Arc<Origin>);
+impl PartialEq for ReuseOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for ReuseOrigin {}
+
+impl Preview {
+    fn reusable_media(&self) -> bool {
+        self.before.is_some()
+            && !self.files.is_empty()
+            && crate::tui::find::timeline::reusable_prompt_text(&self.text)
+            && !self.text.contains(['@', '$', '\u{fffd}', '\u{00ad}'])
+            && !self
+                .text
+                .lines()
+                .any(|line| line.trim_start().starts_with(['/', '!']))
+    }
+}
 
 fn history_error(error: HistoryError) -> &'static str {
     match error {
@@ -148,6 +188,163 @@ impl Host {
             .redaction_values(&self.runtime.workspace_root)
             .map_err(|_| "Could not check saved secrets. The chat was kept.")?;
         editor::protected_values(&self.runtime.loaded, stored)
+    }
+
+    fn reuse_destination(&self, session: Uuid, slash: bool) -> bool {
+        let state = &self.state;
+        let draft = &state.composer;
+        state.session_id == Some(session)
+            && self.session_id == session
+            && state.tab_idle()
+            && state.worker_parent.is_none()
+            && self.active_job.is_none()
+            && self.check_rewind_idle().is_ok()
+            && !state.selection.active()
+            && !state.directory_blurred
+            && !state.history_barrier
+            && !state.clipboard_barrier
+            && !state.picker_barrier
+            && !state.terminals.focused()
+            && !state.has_files()
+            && draft.plain_queue_input()
+            && !draft.has_recall_draft()
+            && if slash {
+                draft.cursor() == 5 && draft.chars() == ['/', 'f', 'o', 'r', 'k']
+            } else {
+                draft.is_empty() && !draft.has_draft_edits()
+            }
+    }
+
+    pub(super) fn bind_reuse_origin(&mut self, session: Uuid, slash: bool) {
+        let Overlay::Fork(menu) = &self.state.overlay else {
+            return;
+        };
+        if menu.session != session
+            || menu.preview.is_some()
+            || menu.interruption.is_some()
+            || menu.command.as_deref() != slash.then_some("/fork")
+            || !self.reuse_destination(session, slash)
+        {
+            return;
+        }
+        let Ok(revision) = self.runtime.repository.saved_search_revision() else {
+            return;
+        };
+        let config = self.runner.config();
+        let origin = ReuseOrigin(Arc::new(Origin {
+            checkout: Arc::downgrade(&self.checkout_owner),
+            editor: self.state.composer.projection_revision(),
+            draft: self.state.stash_stamp(),
+            review: menu.review.clone(),
+            revision,
+            job: self.job_seq,
+            queue: self.state.followups.revision(),
+            model: config.model.clone(),
+            provider: Arc::downgrade(&config.provider),
+            mini: self.state.mini_replay,
+            slash,
+        }));
+        if let Overlay::Fork(menu) = &mut self.state.overlay {
+            menu.origin = Some(origin);
+        }
+    }
+
+    fn reuse_current(&self, menu: &Picker) -> bool {
+        let Some(ReuseOrigin(origin)) = &menu.origin else {
+            return false;
+        };
+        let config = self.runner.config();
+        menu.interruption.is_none()
+            && menu.undo.is_none()
+            && menu.review == origin.review
+            && menu.command.as_deref() == origin.slash.then_some("/fork")
+            && self.reuse_destination(menu.session, origin.slash)
+            && origin
+                .checkout
+                .ptr_eq(&Arc::downgrade(&self.checkout_owner))
+            && origin
+                .editor
+                .ptr_eq(&self.state.composer.projection_revision())
+            && origin.draft == self.state.stash_stamp()
+            && origin.mini == self.state.mini_replay
+            && origin.job == self.job_seq
+            && origin.queue == self.state.followups.revision()
+            && origin.model == config.model
+            && origin.provider.ptr_eq(&Arc::downgrade(&config.provider))
+            && self.primary_route_current()
+            && self.directory_owner()
+            && crate::runtime::aside::settings_current(&self.runtime.loaded)
+            && self.runtime.repository.saved_search_revision().ok() == Some(origin.revision)
+    }
+
+    fn checked_reuse(&self, menu: &Picker) -> Option<(Preview, PendingFiles)> {
+        if !self.reuse_current(menu) {
+            return None;
+        }
+        let source = self.fork_source(menu.session).ok()?;
+        let (preview, files) = self.stage_fork(menu, &source).ok()?;
+        (menu.preview.as_ref() == Some(&preview)
+            && preview.reusable_media()
+            && self.reuse_current(menu))
+        .then_some((preview, files))
+    }
+
+    /// The host accepts only the physical review and confirmation keys.
+    /// Neither a picker effect nor a second fork confirmation can stage files.
+    pub(super) fn reuse_key(&mut self, key: KeyEvent, blocked: bool) -> bool {
+        let Overlay::Fork(menu) = &self.state.overlay else {
+            return false;
+        };
+        if menu.reuse.is_none() || !self.state.prompt_available() {
+            return false;
+        }
+        let confirm =
+            key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('d' | 'D'));
+        let review = (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && matches!(key.code, KeyCode::Char('r' | 'R'));
+        if !review && !confirm {
+            return false;
+        }
+        if blocked
+            || key.kind != KeyEventKind::Press
+            || menu.confirming_reuse() != confirm
+            || !menu.reuse_ready()
+        {
+            return true;
+        }
+        let Some((preview, files)) = self.checked_reuse(menu) else {
+            self.state.close_overlay();
+            self.state.picker_barrier = true;
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Could not verify this saved prompt. Your draft was kept.",
+            );
+            return true;
+        };
+        self.state.suppress_repeat = true;
+        if confirm {
+            self.state.close_overlay();
+            if preview.text.is_empty() {
+                // An attachment-only draft paints its file chips, not
+                // the restored text footer, before the next input.
+                self.state.composer.set_external_prompt("");
+            } else {
+                self.unsent_rewind_prompt(&preview.text);
+            }
+            self.state.pending_files = files;
+            self.state.note_staged_files();
+            self.state.picker_barrier = true;
+            self.state.push_notice(
+                NoticeKind::Success,
+                "Saved attachments added to this draft. Nothing was sent.",
+            );
+        } else if let Overlay::Fork(menu) = &mut self.state.overlay {
+            menu.visible = false;
+            if let Some(reuse) = &mut menu.reuse {
+                reuse.confirming = true;
+            }
+        }
+        true
     }
 
     fn open_fork_picker(&mut self, session: Uuid, slash: bool) -> Result<(), &'static str> {
@@ -307,11 +504,16 @@ impl Host {
         match action {
             Action::Preview(_) if menu.preview.is_none() => {
                 menu.reset(None);
+                if preview.reusable_media() && self.reuse_current(menu) {
+                    menu.offer_reuse(&preview);
+                }
                 menu.preview = Some(preview);
                 return Ok(false);
             }
             Action::Confirm(_)
-                if menu.undo.is_none() && menu.preview.as_ref() == Some(&preview) => {}
+                if menu.undo.is_none()
+                    && !menu.confirming_reuse()
+                    && menu.preview.as_ref() == Some(&preview) => {}
             _ => return Err(STALE),
         }
         self.check_fork_route(&source)?;

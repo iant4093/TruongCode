@@ -11,6 +11,43 @@ const PROFILE: &str = r#"{"keybinds":{
 }}"#;
 
 #[test]
+fn prompt_navigation_profile_accepts_history_and_contextual_media_bindings() {
+    let raw = r#"{"keybinds":{
+        "prompt.history.previous":["up",{"name":"f5"}],
+        "prompt.history.next":["down","<leader>n"],
+        "prompt.images.view":["<leader>i","f6"],
+        "session.media.view":["<leader>i","f7"]
+    }}"#;
+    let map: Keymap = serde_json::from_str(raw).unwrap();
+    for (name, keys) in [
+        ("prompt.history.previous", ["up", "f5"]),
+        ("prompt.history.next", ["down", "<leader>n"]),
+        ("prompt.images.view", ["<leader>i", "f6"]),
+        ("session.media.view", ["<leader>i", "f7"]),
+    ] {
+        let action = Action::from_id(name).unwrap();
+        assert_eq!(
+            map.active(action),
+            keys.map(|key| Stroke::parse(key).unwrap())
+        );
+    }
+    for invalid in [
+        r#"{"prompt.history.previous":"down"}"#,
+        r#"{"prompt.history.next":"shift+down"}"#,
+        r#"{"prompt.images.view":"up"}"#,
+        r#"{"prompt.images.view":"ctrl+q"}"#,
+        r#"{"prompt.history.previous":"f6","prompt.history.next":"f6"}"#,
+        r#"{"prompt.images.view":"f6","prompt.history.next":"f6"}"#,
+        r#"{"prompt.images.view":"f6","session.media.view":"f6","session.new":"f6"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn profile_supports_names_alternates_disabling_and_legacy_identifiers() {
     let map: Keymap = serde_json::from_str(PROFILE).unwrap();
     for (token, action) in [

@@ -197,6 +197,7 @@ import { useReaderOutline } from './ReaderOutline';
 import { HtmlReader } from './HtmlReader';
 import { readHtml } from '../lib/htmlReader';
 import { scrollToMarkdownHeading } from '../lib/markdownHeadings';
+import { captureMarkdownPosition, markdownRevision, markdownScrollTop } from '../lib/markdownPosition';
 import { MermaidPreview, useMermaidSurface } from './MermaidPreview';
 import { currentDrawing } from '../lib/mermaidFind';
 import {
@@ -689,18 +690,27 @@ export function FileViewer({
     viewport: tableViewport, view: tableFind, match: pages.active, offset: pages.page.offset, file,
     source: currentFile ? paths : null, current: copyCurrent, selection: bodySelection,
   });
+  const readingMarkdown = mode === 'preview' && previewKind === 'markdown';
+  const rememberReading = readingMarkdown && copyReady && visible && paths && !findCaptureOnly && findMemory?.owns(tabs.tabs);
+  const readingRevision = useMemo(() => rememberReading && file ? markdownRevision(file) : undefined,
+    [rememberReading, file]);
   useLayoutEffect(() => {
     if (!ready || !onRemember) return;
     const scroll = panelRef.current?.querySelector<HTMLElement>('.file-viewer-code-wrap, .file-preview-scroll');
-    if (!restored.current && !initialLine && position && scroll && position.mode === positionMode) {
-      scroll.scrollTop = position.top;
-      scroll.scrollLeft = position.left;
+    if (!restored.current && !initialLine && !headingTarget && position && scroll && position.mode === positionMode) {
+      const top = readingMarkdown ? markdownScrollTop(scroll, readingRevision, position.markdown) : position.top;
+      if (top !== undefined) {
+        scroll.scrollTop = top;
+        scroll.scrollLeft = position.left;
+      }
     }
     restored.current = true;
     return () => {
-      if (scroll) onRemember({ mode: positionMode, top: scroll.scrollTop, left: scroll.scrollLeft });
+      if (!scroll) return;
+      const place = readingRevision && captureMarkdownPosition(scroll, readingRevision);
+      onRemember({ mode: positionMode, top: scroll.scrollTop, left: scroll.scrollLeft, markdown: place });
     };
-  }, [ready, positionMode, path]);
+  }, [ready, positionMode, path, readingRevision]);
 
   function currentMarkdown() { return currentPreview('markdown'); }
   function currentReader() { return readerFind ? currentPreview('html') : null; }

@@ -25,6 +25,7 @@ import { Inspector } from '../components/Inspector';
 import { ReviewPanel } from '../components/ReviewPanel';
 import { WorkspaceDock } from '../components/WorkspaceDock';
 import {
+  MIN_TREE_PREVIEW_WIDTH,
   closeWorkspaceDock,
   openWorkspaceDockTab,
   readChatDocks,
@@ -34,6 +35,7 @@ import {
   toggleWorkspaceDockTab,
   writeChatDocks,
   writeWorkspaceDockTab,
+  writeWorkspaceDockWidth,
   type WorkspaceDockState,
   type WorkspaceDockTab,
 } from '../lib/workspaceDock';
@@ -405,6 +407,123 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text);
     field.dispatchEvent(new Event('input', { bubbles: true }));
   });
+
+  async function previewTree(width = MIN_TREE_PREVIEW_WIDTH, holdFirst = false) {
+    const resize = responsiveDock();
+    writeWorkspaceDockWidth(width);
+    await mount(false);
+    const normal = native.invoke.getMockImplementation()!;
+    const reads: string[] = [];
+    let release!: () => void;
+    native.invoke.mockImplementation(async (name, args) => {
+      if (name !== 'read_workspace_file') return normal(name, args);
+      reads.push(args.path);
+      if (reads.length === 1 && holdFirst) await new Promise<void>(resolve => { release = resolve; });
+      const file = FILES.files.find(row => row.path === args.path)!;
+      const content = 'preview ' + file.path;
+      return { ...file, content, size: content.length, binary: false, truncated: false, mtime_ms: 1,
+        extension: file.name.split('.').pop(), language: 'TypeScript',
+        copy_ticket: '88888888-1111-4111-8111-111111111111' };
+    });
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-tree-path="src"]');
+    const first = element('[data-tree-path="src/app.tsx"]');
+    const second = element('[data-tree-path="src/main.ts"]');
+    act(() => first.focus());
+    press(first, 'Enter', { altKey: true });
+    await settle();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    return { first, second, reads, resize, resolve: () => act(async () => release()) };
+  }
+
+  it('keeps one tree and file strip at the wide boundary, parks without reading and returns to the newer row', async () => {
+    const { first, second, reads, resize } = await previewTree();
+    expect(visiblePanels()).toEqual([panel('files')]);
+    expect(container.querySelectorAll('#dock-panel-files')).toHaveLength(1);
+    expect(container.querySelectorAll('.dock-file-strip')).toHaveLength(1);
+    expect(element('#dock-files-tree').getAttribute('role')).toBe('region');
+    expect(first.getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(first);
+    press(first, 'ArrowDown');
+    expect(document.activeElement).toBe(second);
+    const code = element('.source-snapshot .file-viewer-code');
+    expect(code.textContent).toContain('preview src/app.tsx');
+    await resize(1359);
+    expect(element('#dock-files-tree').hidden).toBe(true);
+    expect(document.activeElement).toBe(tabButton('files'));
+    click(second.querySelector('[data-files-preview]')!);
+    click(first);
+    press(second, 'Enter');
+    click(element('#dock-files-tree [aria-label="Refresh files"]'));
+    await resize(1360);
+    expect(element('#dock-files-tree').hidden).toBe(false);
+    expect(second.tabIndex).toBe(0);
+    expect(element('.source-snapshot .file-viewer-code')).toBe(code);
+    await activate('[aria-label="Show file tree"]');
+    expect(element('[data-tree-path="src/main.ts"]')).toBe(second);
+    expect(second.tabIndex).toBe(0);
+    expect(document.activeElement).toBe(tabButton('files'));
+    expect(reads).toEqual(['src/app.tsx']);
+    expect(listWorkspaceTree).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the single preview layout below the wide boundary, even after growing', async () => {
+    const { first, resize, reads } = await previewTree(MIN_TREE_PREVIEW_WIDTH - 1);
+    expect(first.isConnected).toBe(false);
+    press(separator(), 'End');
+    await resize(1690);
+    expect(element('[data-files-tree]')).toBeNull();
+    expect(panel('files').textContent).toContain('preview src/app.tsx');
+    expect(listWorkspaceTree).toHaveBeenCalledTimes(1);
+    expect(reads).toEqual(['src/app.tsx']);
+  });
+
+  it('hides the companion tree for an Inspector split without discarding its row or source', async () => {
+    const { first, reads, resize } = await previewTree();
+    const source = element('[data-source-snapshot]');
+    Object.defineProperty(element('.workspace-dock-body'), 'clientHeight', { configurable: true, value: 700 });
+    await resize(1440);
+    await activate('.dock-split-toggle');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(element('#dock-files-tree').hidden).toBe(true);
+    expect(panel('inspector').hidden).toBe(false);
+    expect(panel('files')).toBe(source);
+    await activate('.dock-split-toggle');
+    expect(element('#dock-files-tree').hidden).toBe(false);
+    expect(element('[data-tree-path="src/app.tsx"]')).toBe(first);
+    expect(element('[data-source-snapshot]')).toBe(source);
+    expect(reads).toEqual(['src/app.tsx']);
+    expect(listWorkspaceTree).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['another row', 'different chat', 'close preview'])(
+    'drops a delayed tree preview after %s without extra reads', async reason => {
+      const { first, second, reads, resolve } = await previewTree(MIN_TREE_PREVIEW_WIDTH, true);
+      expect(first.isConnected).toBe(true);
+      expect(element('.dock-read-panel')).not.toBeNull();
+      if (reason === 'different chat') {
+        await choose(SESSION_ID_2);
+        click(first);
+        press(second, 'Enter');
+      } else if (reason === 'close preview') await activate('.dock-file-close');
+      else await activate('[data-tree-path="src/main.ts"] [data-files-preview]');
+      await resolve();
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(container.textContent).not.toContain('preview src/app.tsx');
+      if (reason === 'another row') {
+        expect(second.getAttribute('aria-selected')).toBe('true');
+        expect(panel('files').textContent).toContain('preview src/main.ts');
+      } else {
+        expect(element('[data-source-snapshot]')).toBeNull();
+        expect(element('#dock-files-tree')).toBeNull();
+        if (reason === 'close preview') expect(first.isConnected).toBe(true);
+      }
+      expect(reads).toEqual(reason === 'another row' ? ['src/app.tsx', 'src/main.ts'] : ['src/app.tsx']);
+      expect(listWorkspaceTree).toHaveBeenCalledTimes(1);
+      expect(native.invoke.mock.calls.some(([name]) => ['send_prompt', 'reply_permission'].includes(name))).toBe(false);
+    });
 
   async function splitFiles(recall = false) {
     const resize = responsiveDock();

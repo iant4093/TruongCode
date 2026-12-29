@@ -5,7 +5,7 @@ import {
   pasteAttachmentMarks, selectedAttachmentMarks, type SavedMarks,
 } from './attachmentMentions';
 import {
-  clipboardAttachmentFiles, stageLocalContext, type AttachmentStageResult, type PendingAttachment,
+  clipboardAttachmentFiles, isImageFile, isPdfFile, stageLocalContext, type AttachmentStageResult, type PendingAttachment,
 } from './attachments';
 import { isPrivateCommand, isPrivatePrefix } from './secretCommands';
 
@@ -30,9 +30,18 @@ export function longDraft(text: string): { lines: number; bytes: number } | null
  * Prefer the actual selected text without ever inspecting RTF or HTML.
  * Ordinary file pastes keep their previous media-first behavior. */
 export function composerClipboard(transfer: DataTransfer, nativeField = false) {
-  const files = clipboardAttachmentFiles(transfer);
-  const types = transfer?.types ?? [];
+  const files = clipboardAttachmentFiles(transfer, true);
+  const types = Array.from(transfer?.types ?? []);
   const rich = types.some((type) => /^(?:text|application)\/rtf$/i.test(type));
+  // A plain selection can also be exposed as a single text-file rendition.
+  // Without an explicit file item or file-list hint, leave that ambiguous
+  // representation to native paste. Never inspect a secondary path or URI.
+  const only = files.length === 1 ? files[0] : undefined;
+  if (!rich && only && !isImageFile(only) && !isPdfFile(only) &&
+      types.includes('Files') && types.includes('text/plain') && !types.includes('text/uri-list') &&
+      !Array.from(transfer.items ?? []).some(item => item.kind === 'file')) {
+    return { files: [], text: '' };
+  }
   if ((!rich && files.length) || (nativeField && !types.includes('text/plain'))) return { files, text: '' };
   try {
     const text = transfer.getData('text/plain');

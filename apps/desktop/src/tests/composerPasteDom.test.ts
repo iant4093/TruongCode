@@ -8,6 +8,8 @@ import { loadQueueStore, queueForSession } from '../lib/followups';
 import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import * as clipboardApi from '../lib/clipboard';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { MAX_ATTACHMENT_COUNT } from '../lib/attachments';
+import { MAX_CONTEXT_BYTES } from '../lib/localContext';
 import { session, snapshot, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -542,6 +544,99 @@ it('retains the same copied link on a cut and paste within this live composer', 
   expect(send()).toHaveLength(0);
 });
 
+function explicitFile(name: string, body: string, type = 'text/plain') {
+  const file = new File([body], name, { type });
+  const read = vi.fn(async () => new TextEncoder().encode(body).buffer);
+  Object.defineProperty(file, 'arrayBuffer', { value: read });
+  return { file, read };
+}
+
+it('stages explicit Markdown and source bytes in order without pasting file paths, replacing a range or sending', async () => {
+  await mount();
+  await edit('Treat this as context');
+  field().setSelectionRange(6, 10, 'backward');
+  const md = explicitFile('readme.md', 'Sensitive note 🪴\r\n', 'text/markdown');
+  const ts = explicitFile('a.ts', 'export const count = 2;', 'video/mp2t');
+  const data = clipboard('file:///private/readme.md');
+  Object.assign(data, { files: [md.file, ts.file], types: ['Files', 'text/plain', 'text/uri-list'] });
+  const read = vi.spyOn(data, 'getData');
+  expect(await dispatch('paste', data)).toBe(true);
+  expect(read).not.toHaveBeenCalled();
+  expect(md.read).toHaveBeenCalledTimes(1);
+  expect(ts.read).toHaveBeenCalledTimes(1);
+  expect(field().value).toBe('Treat this as context');
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([6, 10, 'backward']);
+  expect(host.querySelectorAll('[data-testid="composer-local-context"]')).toHaveLength(2);
+  expect(send()).toEqual([]);
+  expect(JSON.stringify(localStorage)).not.toContain('Sensitive note');
+  expect(JSON.stringify(localStorage)).not.toContain('file:///');
+  await key('Enter');
+  expect(send()[0][1].attachments).toEqual([
+    { name: 'readme.md', media_type: 'text/plain', data: 'Sensitive note 🪴\r\n' },
+    { name: 'a.ts', media_type: 'text/plain', data: 'export const count = 2;' },
+  ]);
+});
+
+it('refuses oversized and unsafe clipboard files while preserving safe neighbors and the busy draft', async () => {
+  await mount(true);
+  await edit('Keep me');
+  const big = explicitFile('oversized.md', 'x'.repeat(MAX_CONTEXT_BYTES + 1));
+  const broken = explicitFile('bad.txt', 'data\u0000');
+  const small = explicitFile('one.txt', 'safe bytes');
+  const data = clipboard('alternate text');
+  Object.assign(data, { files: [big.file, broken.file, small.file] });
+  expect(await dispatch('paste', data)).toBe(true);
+  expect(big.read).not.toHaveBeenCalled();
+  expect(broken.read).toHaveBeenCalledTimes(1);
+  expect(small.read).toHaveBeenCalledTimes(1);
+  expect(card().textContent).toContain('one.txt');
+  expect(host.querySelectorAll('.composer-attachment')).toHaveLength(1);
+  await key('Enter', { altKey: true });
+  expect(loadQueueStore()).toEqual({});
+  expect(send()).toEqual([]);
+  expect(field().value).toBe('Keep me');
+});
+
+it('leaves a noncancelable file paste to its original recipient', async () => {
+  await mount();
+  await edit('keep');
+  const { file, read } = explicitFile('note.md', 'not claimed');
+  const event = new Event('paste', { bubbles: true, cancelable: false });
+  Object.defineProperty(event, 'clipboardData', { value: { files: [file] } });
+  await act(async () => { field().dispatchEvent(event); });
+  expect(read).not.toHaveBeenCalled();
+  expect(card()).toBeNull();
+  expect(field().value).toBe('keep');
+});
+
+it('checks the shared attachment count before reading a clipboard file', async () => {
+  await mount();
+  await edit('keep');
+  const entries = Array.from({ length: MAX_ATTACHMENT_COUNT + 1 }, (_, i) => explicitFile(i + '.txt', 'a'));
+  const data = clipboard();
+  Object.assign(data, { files: entries.map(entry => entry.file) });
+  expect(await dispatch('paste', data)).toBe(true);
+  expect(host.querySelectorAll('.composer-attachment')).toHaveLength(MAX_ATTACHMENT_COUNT);
+  expect(entries.at(-1)!.read).not.toHaveBeenCalled();
+  expect(await dispatch('paste', data)).toBe(true);
+  expect(entries[0]!.read).toHaveBeenCalledTimes(1);
+  expect(field().value).toBe('keep');
+  expect(send()).toEqual([]);
+});
+
+it.each(['/secret', '/btw check', '/goal'])('does not import clipboard files into a %s action', async value => {
+  await mount();
+  await edit(value);
+  const { file, read } = explicitFile('private.txt', 'private payload');
+  const data = clipboard('private fallback');
+  Object.assign(data, { files: [file] });
+  expect(await dispatch('paste', data)).toBe(true);
+  expect(read).not.toHaveBeenCalled();
+  expect(field().value).toBe(value);
+  expect(card()).toBeNull();
+  expect(send()).toEqual([]);
+});
+
 it('uses original Office text without reading its RTF or image rendition', async () => {
   await mount();
   const data = clipboard(large);
@@ -648,5 +743,44 @@ it('keeps an ordinary menu paste separate from typing the original draft', async
   await key('y', { ctrlKey: true });
   expect(field().value).toBe('before replacement after');
   expect(read).toHaveBeenCalledOnce();
+  expect(send()).toEqual([]);
+});
+
+
+it('leaves ambiguous plain selections to native paste and stages a verified clipboard file item once', async () => {
+  await mount();
+  await edit('Do not replace');
+  const note = explicitFile('notes.md', 'Reviewed document', 'text/markdown');
+  const data = clipboard('alternate text');
+  Object.assign(data, { files: [note.file], types: ['Files', 'text/plain'] });
+  const getData = vi.spyOn(data, 'getData');
+  // Observe the app before the default action. dispatch() also simulates
+  // the browser reading text/plain and editing the field after this event.
+  const native = new Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(native, 'clipboardData', { value: data });
+  await act(async () => { field().dispatchEvent(native); });
+  expect(native.defaultPrevented).toBe(false);
+  expect(getData).not.toHaveBeenCalled();
+  expect(note.read).not.toHaveBeenCalled();
+  expect(host.querySelectorAll('.composer-attachment')).toHaveLength(0);
+  Object.assign(data, { items: [{ kind: 'file', getAsFile: () => note.file }] });
+  expect(await dispatch('paste', data)).toBe(true);
+  expect(getData).not.toHaveBeenCalled();
+  expect(note.read).toHaveBeenCalledTimes(1);
+  expect(host.querySelectorAll('[data-testid="composer-local-context"]')).toHaveLength(1);
+  expect(field().value).toBe('Do not replace');
+  expect(send()).toEqual([]);
+});
+
+it('preserves native plain text exactly once when a clipboard file is only a rendition', async () => {
+  await mount();
+  await edit('Start');
+  const note = explicitFile('notes.md', 'not the plain text', 'text/markdown');
+  const data = clipboard(' here');
+  Object.assign(data, { files: [note.file], types: ['Files', 'text/plain'] });
+  expect(await dispatch('paste', data)).toBe(false);
+  expect(field().value).toBe('Start here');
+  expect(note.read).not.toHaveBeenCalled();
+  expect(host.querySelectorAll('.composer-attachment')).toHaveLength(0);
   expect(send()).toEqual([]);
 });

@@ -33,6 +33,230 @@ const USER: &str = r#"{
 }"#;
 
 #[test]
+fn prompt_navigation_profile_skips_untrusted_entries_and_restores_the_edit() {
+    use crate::tui::editor::ProtectedValues;
+    use KeyCode::*;
+    let mut s = state(r#"{"prompt.history.previous":"f5","prompt.history.next":"<leader>n"}"#);
+    s.composer.record_prompt("safe @draft");
+    s.composer.record_prompt("/new");
+    s.composer.record_prompt("!echo unsafe");
+    s.composer.record_prompt("name with hidden-key");
+    s.composer.inherit_prompt("foreign");
+    s.composer.set_text("first\nsecond");
+    assert!(press(&mut s, F(5), NONE).is_empty());
+    assert_eq!(s.composer.cursor(), 5);
+    assert!(press(&mut s, F(5), NONE).is_empty());
+    assert_eq!(s.composer.cursor(), 0);
+    assert!(s
+        .handle_key_with_recall(KeyEvent::from(F(5)), Instant::now(), || Err("blocked"))
+        .is_empty());
+    assert_eq!(s.composer.text(), "first\nsecond");
+    assert!(s
+        .handle_key_with_recall(KeyEvent::from(F(5)), Instant::now(), || {
+            Ok(ProtectedValues::from_values(vec!["hidden-key".into()]))
+        })
+        .is_empty());
+    assert_eq!(s.composer.text(), "safe @draft");
+    assert!(s.overlay.is_none() && s.picker_barrier);
+    s.picker_barrier = false;
+    assert!(press(&mut s, Char('x'), CTRL).is_empty());
+    assert!(s
+        .handle_key_with_recall(KeyEvent::from(Char('n')), Instant::now(), || {
+            Ok(ProtectedValues::from_values(vec!["hidden-key".into()]))
+        })
+        .is_empty());
+    assert_eq!(s.composer.text(), "first\nsecond");
+    assert_eq!(s.composer.cursor(), 0);
+    assert!(s.overlay.is_none() && s.picker_barrier);
+}
+
+#[test]
+fn prompt_navigation_profile_respects_wrapping_popup_ownership_and_repeat_guards() {
+    use KeyCode::*;
+    for key in [F(5), Up] {
+        let mut s = state(r#"{"prompt.history.previous":"f5,up","prompt.history.next":"f6,down"}"#);
+        s.composer_width = 4;
+        s.composer.record_prompt("prior");
+        s.composer.set_text("abcdefghij");
+        for cursor in [6, 2, 0] {
+            assert!(press(&mut s, key, NONE).is_empty());
+            assert_eq!(s.composer.cursor(), cursor);
+        }
+        assert!(s
+            .handle_key_with_recall(KeyEvent::from(key), Instant::now(), || Ok(
+                Default::default()
+            ))
+            .is_empty());
+        assert_eq!(s.composer.text(), "prior");
+        assert!(press(&mut s, Enter, NONE).is_empty());
+        assert_eq!(s.composer.text(), "prior");
+        s.picker_barrier = false;
+        s.composer_width = 80;
+        assert!(s
+            .handle_key_with_recall(KeyEvent::from(Down), Instant::now(), || Ok(
+                Default::default()
+            ))
+            .is_empty());
+        assert_eq!(s.composer.text(), "abcdefghij");
+        assert_eq!(s.composer.cursor(), 0);
+        s.picker_barrier = false;
+        s.composer.set_text("/rev");
+        s.refresh_completion_overlay();
+        assert!(press(&mut s, key, NONE).is_empty());
+        assert!(matches!(s.overlay, Overlay::Slash { .. }));
+        assert_eq!(s.composer.text(), "/rev");
+    }
+    let mut s = state(r#"{"prompt.history.previous":"f5"}"#);
+    s.composer.record_prompt("hidden");
+    s.composer.set_text("draft");
+    for blocked in ["worker", "cancelling", "approval", "repeat", "barrier"] {
+        s.worker_parent = (blocked == "worker").then(Uuid::new_v4);
+        s.cancelling = blocked == "cancelling";
+        s.picker_barrier = blocked == "barrier";
+        if blocked == "approval" {
+            s.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: s.session_id.unwrap(),
+                action: PermissionAction::Read,
+                target: "example".into(),
+                description: None,
+            });
+        }
+        let kind = if blocked == "repeat" {
+            KeyEventKind::Repeat
+        } else {
+            KeyEventKind::Press
+        };
+        assert!(s
+            .handle_key_with_recall(
+                KeyEvent::new_with_kind(F(5), NONE, kind),
+                Instant::now(),
+                || panic!("blocked history guard")
+            )
+            .is_empty());
+        assert_eq!(s.composer.text(), "draft");
+        assert!(s.overlay.is_none());
+        s.pending_permission = None;
+    }
+}
+
+#[test]
+fn prompt_navigation_profile_never_inherits_a_displaced_media_default() {
+    let mut s = state(r#"{"prompt.images.view":"<leader>i"}"#);
+    assert_eq!(s.key_hint("prompt.images.view", ""), "Ctrl+X I");
+    assert!(s.key_hint("session.media.view", "Ctrl+X I").is_empty());
+    assert!(press(&mut s, KeyCode::Char('x'), CTRL).is_empty());
+    assert!(press(&mut s, KeyCode::Char('i'), NONE).is_empty());
+    assert!(s.overlay.is_none() && s.composer.is_empty());
+}
+
+#[test]
+fn prompt_navigation_profile_pairs_only_matching_plain_motion_and_history_keys() {
+    use editor::{Decision, Editor, Page};
+    use KeyCode::*;
+    let shared = r#"{"keybinds":{
+        "input.move.up":"up", "prompt.history.previous":"up",
+        "input.move.down":"down", "prompt.history.next":"down"
+    }}"#;
+    let mut s = state(shared);
+    for (action, key) in [
+        (Action::MoveUp, Up),
+        (Action::MoveDown, Down),
+        (Action::HistoryPrevious, Up),
+        (Action::HistoryNext, Down),
+    ] {
+        assert_eq!(
+            s.keymap.active(action),
+            [Stroke::pressed(KeyEvent::from(key), false)]
+        );
+        let base = s.keymap.revised(action, None).unwrap();
+        let mut edit = Editor::new(&base, s.view, s.session_id);
+        for letter in action.id().chars() {
+            edit.input(KeyEvent::from(Char(letter)), true);
+        }
+        let enter = KeyEvent::from(Enter);
+        edit.input(enter, true);
+        edit.input(KeyEvent::from(key), true);
+        assert!(matches!(edit.page(), Page::Review { .. }), "{action:?}");
+        assert!(matches!(edit.input(enter, false), Decision::Stay));
+        assert!(matches!(edit.input(enter, true), Decision::Save));
+    }
+    s.composer.record_prompt("old");
+    s.composer.set_text("row\nrow");
+    assert!(press(&mut s, Up, NONE).is_empty());
+    assert_eq!(s.composer.cursor(), 3);
+    assert!(press(&mut s, Up, NONE).is_empty());
+    assert_eq!(s.composer.cursor(), 0);
+    assert!(s
+        .handle_key_with_recall(
+            KeyEvent::from(Up),
+            Instant::now(),
+            || Ok(Default::default())
+        )
+        .is_empty());
+    assert_eq!(s.composer.text(), "old");
+    s.picker_barrier = false;
+    assert!(s
+        .handle_key_with_recall(KeyEvent::from(Down), Instant::now(), || Ok(
+            Default::default()
+        ))
+        .is_empty());
+    assert_eq!(s.composer.text(), "row\nrow");
+    assert_eq!(s.composer.cursor(), 0);
+    for bad in [
+        r#"{"input.move.up":"down"}"#,
+        r#"{"input.move.down":"up"}"#,
+        r#"{"input.move.up":"up","prompt.history.next":"up"}"#,
+        r#"{"input.move.up":"up","session.list":"up"}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
+    }
+    // Ordinary shortcuts still give the explicit editor action priority.
+    let mut s = state(r#"{"input.move.up":"f5","prompt.history.previous":"f5"}"#);
+    s.composer.record_prompt("unavailable");
+    s.composer.set_text("edit");
+    assert!(press(&mut s, F(5), NONE).is_empty());
+    assert_eq!(s.composer.text(), "edit");
+    assert_eq!(s.composer.cursor(), 4);
+    assert!(s.keymap.active(Action::HistoryPrevious).is_empty());
+}
+
+#[test]
+fn prompt_navigation_profile_disables_history_without_taking_away_visual_arrows() {
+    use KeyCode::*;
+    for value in ["none", "f5"] {
+        let mut s = state(&format!(
+            r#"{{"prompt.history.previous":"{value}","prompt.history.next":"none"}}"#
+        ));
+        s.composer.record_prompt("previous");
+        s.composer.set_text("one\nnext");
+        for (key, cursor) in [(Up, 3), (Up, 0), (Up, 0), (Down, 4), (Down, 8)] {
+            assert!(press(&mut s, key, NONE).is_empty());
+            assert_eq!(s.composer.cursor(), cursor);
+            assert_eq!(s.composer.text(), "one\nnext");
+        }
+        s.composer.set_text("line");
+        assert!(press(&mut s, Up, NONE).is_empty());
+        assert_eq!(s.composer.cursor(), 0);
+        assert!(s
+            .handle_key_with_recall(KeyEvent::new(Up, CTRL), Instant::now(), || Ok(
+                Default::default()
+            ))
+            .is_empty());
+        assert_eq!(s.composer.text(), "previous");
+        s.picker_barrier = false;
+        assert!(press(&mut s, Down, NONE).is_empty());
+        assert_eq!(s.composer.text(), "previous");
+        assert!(s
+            .handle_key_with_recall(KeyEvent::new(Down, CTRL), Instant::now(), || Ok(
+                Default::default()
+            ))
+            .is_empty());
+        assert_eq!(s.composer.text(), "line");
+    }
+}
+
+#[test]
 fn leader_and_user_tab_keys_preserve_the_focused_draft_and_legacy_controls() {
     let mut state = state(USER);
     let session = state.session_id.unwrap();

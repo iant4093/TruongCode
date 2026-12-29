@@ -4545,7 +4545,16 @@ fn footer_with_hint(
                 }
                 add_key_hint(&mut spans, "Backspace", "back", theme);
             } else if menu.preview.is_some() {
-                add_key_hint(&mut spans, "Ctrl+Y", "fork", theme);
+                if menu.confirming_reuse() {
+                    if menu.reuse_ready() {
+                        add_key_hint(&mut spans, "Ctrl+D", "reuse", theme);
+                    }
+                } else {
+                    add_key_hint(&mut spans, "Ctrl+Y", "fork", theme);
+                    if menu.reuse_ready() {
+                        add_key_hint(&mut spans, "R", "reuse here", theme);
+                    }
+                }
                 add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
                 add_key_hint(&mut spans, "Backspace", "back", theme);
             } else {

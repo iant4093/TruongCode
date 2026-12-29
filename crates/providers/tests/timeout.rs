@@ -432,3 +432,90 @@ async fn observed_transport_retries_have_no_status_and_cancellation_drops_the_ti
         .unwrap();
     }
 }
+
+async fn answer_on_connection(socket: &mut tokio::net::TcpStream, terminal: &str) {
+    let mut reader = tokio::io::BufReader::new(socket);
+    let mut size = None;
+    loop {
+        let mut line = String::new();
+        assert_ne!(
+            reader.read_line(&mut line).await.unwrap(),
+            0,
+            "the previous HTTP/1.1 connection closed"
+        );
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            size = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    reader
+        .read_exact(&mut vec![0; size.unwrap()])
+        .await
+        .unwrap();
+    let headers =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n";
+    reader
+        .into_inner()
+        .write_all(format!("{headers}{:x}\r\n{terminal}\r\n", terminal.len()).as_bytes())
+        .await
+        .unwrap();
+}
+
+async fn receive_terminal(provider: &dyn Provider) {
+    let mut stream = provider.stream(request()).await.unwrap();
+    let mut done = false;
+    while let Some(item) = stream.next().await {
+        assert!(!done);
+        match item.unwrap() {
+            StreamChunk::Done { .. } => done = true,
+            StreamChunk::Usage(_) => {}
+            other => panic!("unexpected item {other:?}"),
+        }
+    }
+    assert!(done);
+}
+
+#[tokio::test]
+async fn finished_sse_reuses_the_socket_even_when_the_final_http_chunk_arrives_later() {
+    for adapter in [Adapter::Anthropic, Adapter::Chat] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = adapter.provider(
+            format!("http://{}", listener.local_addr().unwrap()),
+            ProviderTimeouts::default(),
+        );
+        let end=match adapter{
+            Adapter::Anthropic=>concat!(
+                "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+                "event: message_stop\ndata: {}\n\n"
+            ),
+            Adapter::Chat=>"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        };
+        tokio::time::timeout(LONG, async {
+            let (_, mut socket) = tokio::join!(receive_terminal(&*provider), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                answer_on_connection(&mut socket, end).await;
+                socket
+            });
+            // The caller already observed Done and EOF. A later HTTP chunk
+            // must never be parsed as a new model event.
+            let ignored = "data: {\"error\":{\"message\":\"late\"}}\n\n";
+            socket
+                .write_all(format!("{:x}\r\n{ignored}\r\n0\r\n\r\n", ignored.len()).as_bytes())
+                .await
+                .unwrap();
+            // Give the local HTTP driver a chance to return its idle connection.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::join!(receive_terminal(&*provider), async {
+                tokio::select! {
+                    _=listener.accept()=>panic!("opened a second {adapter:?} connection"),
+                    ()=answer_on_connection(&mut socket,end)=>{}
+                }
+                socket.write_all(b"0\r\n\r\n").await.unwrap();
+            });
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{adapter:?} waited for the HTTP terminator"));
+    }
+}
