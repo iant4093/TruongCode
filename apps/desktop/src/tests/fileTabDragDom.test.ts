@@ -50,16 +50,122 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function pointer(type: string, x: number, options: Partial<PointerEventInit> = {}) {
+function pointer(type: string, x: number, options: PointerEventInit = {}, target = origin) {
   const event = new MouseEvent(type, {
     clientX: x, clientY: 16, button: 0, buttons: type === 'pointerup' ? 0 : 1, bubbles: true, cancelable: true, ...options,
   });
   Object.assign(event, {
     pointerId: options.pointerId ?? 1, pointerType: options.pointerType ?? 'mouse', isPrimary: options.isPrimary ?? true,
   });
-  act(() => { origin.dispatchEvent(event); });
+  act(() => { target.dispatchEvent(event); });
   return event;
 }
+
+function middle(type: string, options: PointerEventInit = {}, target = origin) {
+  return pointer(type, 150, {
+    detail: 1, button: 1, buttons: type.endsWith('down') || type === 'pointermove' ? 4 : 0, ...options,
+  }, target);
+}
+
+function hold(options?: PointerEventInit) {
+  middle('pointerdown', options);
+  expect(middle('mousedown', options).defaultPrevented).toBe(true);
+}
+
+function release(options?: PointerEventInit) {
+  middle('pointerup', options);
+  middle('mouseup', options);
+  expect(middle('auxclick', options).defaultPrevented).toBe(true);
+}
+
+it('closes only the matching path once on middle release and returns focus if that label had it', () => {
+  origin.focus();
+  hold();
+  expect(action).not.toHaveBeenCalled();
+  release();
+  expect(action).toHaveBeenCalledExactlyOnceWith({ type: 'close', path: 'tests/main.rs' });
+  expect(document.activeElement).toBe(strip.querySelector('[aria-selected="true"]'));
+  release();
+  expect(action).toHaveBeenCalledOnce();
+});
+
+it('retains the Find selection when middle-closing a different tab', () => {
+  const field = document.createElement('input');
+  strip.after(field);
+  field.value = 'needle';
+  field.focus();
+  field.setSelectionRange(2, 5, 'backward');
+  hold();
+  release();
+  expect(action).toHaveBeenCalledExactlyOnceWith({ type: 'close', path: 'tests/main.rs' });
+  expect(document.activeElement).toBe(field);
+  expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([2, 5, 'backward']);
+});
+
+it('refuses a modified press or release, non-mouse pointers and repeated or incomplete gestures', () => {
+  for (const options of [{ ctrlKey: true }, { shiftKey: true }, { altKey: true }, { metaKey: true },
+    { detail: 2 }, { isPrimary: false }, { pointerType: 'touch' }, { pointerType: 'pen' }]) {
+    hold(options);
+    release();
+    hold();
+    release(options);
+  }
+  hold();
+  middle('auxclick');
+  hold();
+  release({ pointerId: 12 });
+  hold();
+  middle('pointerup');
+  middle('auxclick', { pointerId: 12 });
+  hold();
+  middle('pointerup');
+  middle('auxclick', { shiftKey: true });
+  hold();
+  middle('pointerup', {}, strip.querySelector<HTMLButtonElement>('[aria-selected="true"]')!);
+  middle('auxclick');
+  expect(action).not.toHaveBeenCalled();
+});
+
+it('expires an unmatched release before a delayed auxiliary click', () => {
+  vi.useFakeTimers();
+  try {
+    hold();
+    middle('pointerup');
+    vi.advanceTimersByTime(1);
+    middle('auxclick');
+    expect(action).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['switched', 'replaced', 'owner', 'workspace', 'overlay', 'menu', 'stale', 'inert', 'scroll', 'drag',
+  'blur', 'pointercancel', 'escape'])('drops a held middle press after %s', kind => {
+  hold();
+  switch (kind) {
+    case 'switched': render({ ...tabs, active: 'notes.md' }); render(); break;
+    case 'replaced': render({ ...tabs, paths: ['src/main.rs'] }); render(); break;
+    case 'owner': render({ ...tabs, root: 'other' }); render(); break;
+    case 'workspace': render({ ...tabs, workspace: '/other' }); render(); break;
+    case 'overlay': render(tabs, true); render(); break;
+    case 'menu': {
+      const menu = document.createElement('div');
+      menu.setAttribute('role', 'menu');
+      strip.after(menu);
+      break;
+    }
+    case 'stale': current.mockReturnValue(false); break;
+    case 'inert': container.setAttribute('inert', ''); break;
+    case 'scroll': strip.dispatchEvent(new Event('scroll')); break;
+    case 'drag': middle('pointermove', { clientX: 170 }); break;
+    case 'escape': window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); break;
+    case 'pointercancel': middle('pointercancel'); break;
+    default: window.dispatchEvent(new Event(kind));
+  }
+  origin = strip.querySelector<HTMLButtonElement>('[aria-label="tests/main.rs"]')!;
+  release();
+  expect(action).not.toHaveBeenCalled();
+});
 
 function drag() {
   pointer('pointerdown', 150);

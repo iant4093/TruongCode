@@ -14,28 +14,44 @@ export function verifiedFindOwner(chat: SessionDto | null, rows: readonly Sessio
     matches[0].created_at === chat.created_at;
 }
 
-interface Entry {
-  query: string;
-  occurrence: number;
+interface Entry<T> {
+  value: T;
   modified: number;
   fingerprint: Promise<string>;
 }
 
+interface Query { query: string; occurrence: number }
+export interface LinkedLines { line: number; endLine?: number }
+
 export type SourceFind = {
-  restore: () => Promise<{ query: string; occurrence: number } | null>;
+  restore: () => Promise<Query | null>;
   remember: (query: string, occurrence: number) => void;
   forget: () => void;
+  reference: {
+    restore: () => Promise<LinkedLines | null>;
+    remember: (line: number, endLine?: number) => void;
+    forget: () => void;
+  };
 };
 
 /** Owned by a single open viewer, never by the persistent file tab list.
- * Retain at most 24 short queries, never the document, a native ticket, hits or a DOM range. */
+ * A short query and a link's line numbers expire independently. Neither
+ * retains the document, a native ticket, hits, selections or a DOM range. */
 export class FileFindMemory {
-  private readonly entries = new Map<string, Entry>();
+  private readonly searches = new Map<string, Entry<Query>>();
+  private readonly references = new Map<string, Entry<LinkedLines>>();
 
   constructor(private readonly workspace: string, private readonly root: string) {}
 
-  clear() { this.entries.clear(); }
-  forget(path: string) { this.entries.delete(path); }
+  clear() {
+    this.searches.clear();
+    this.references.clear();
+  }
+
+  forget(path: string) {
+    this.searches.delete(path);
+    this.references.delete(path);
+  }
 
   owns(tabs: FileTabs) {
     return !!this.root && tabs.workspace === this.workspace && tabs.root === this.root &&
@@ -47,7 +63,9 @@ export class FileFindMemory {
       this.clear();
       return;
     }
-    for (const path of this.entries.keys()) if (!tabs.paths.includes(path)) this.forget(path);
+    for (const entries of [this.searches, this.references]) {
+      for (const path of entries.keys()) if (!tabs.paths.includes(path)) entries.delete(path);
+    }
   }
 
   /** This capability lives with the current, already-authorized source view.
@@ -62,29 +80,51 @@ export class FileFindMemory {
     if (kind !== previewKindByExtension(file) || !completeFileText(file, kind)) return;
     let digest: Promise<string> | undefined;
     const proof = () => digest ??= loadedSourceFingerprint(file).catch(() => '');
-    const forget = () => this.forget(path);
+    const slot = <T>(entries: Map<string, Entry<T>>) => {
+      const forget = () => { entries.delete(path); };
+      return {
+        forget,
+        remember: (value: T) => {
+          if (entries.has(path) || entries.size < FILE_TAB_LIMIT) {
+            entries.set(path, { value, modified, fingerprint: proof() });
+          }
+        },
+        restore: async () => {
+          const item = entries.get(path);
+          if (!item || captureOnly) return null;
+          const [previous, current] = await Promise.all([item.fingerprint, proof()]);
+          // A newer query, selection, dismissal or removal wins even if hashing finished late.
+          if (entries.get(path) !== item) return null;
+          if (modified !== item.modified || !/^[0-9a-f]{64}$/.test(current) || current !== previous) {
+            forget();
+            return null;
+          }
+          return { ...item.value };
+        },
+      };
+    };
+    const search = slot(this.searches);
+    const reference = slot(this.references);
     return {
-      forget,
+      ...search,
       remember: (query, occurrence) => {
         if (!query || query.length > 512 || /[\p{Cc}\p{Cs}]/u.test(query) ||
-            !Number.isSafeInteger(occurrence) || occurrence < 0 || occurrence >= file.size ||
-            (!this.entries.has(path) && this.entries.size >= FILE_TAB_LIMIT)) {
-          forget();
+            !Number.isSafeInteger(occurrence) || occurrence < 0 || occurrence >= file.size) {
+          search.forget();
           return;
         }
-        this.entries.set(path, { query, occurrence, modified, fingerprint: proof() });
+        search.remember({ query, occurrence });
       },
-      restore: async () => {
-        const item = this.entries.get(path);
-        if (!item || captureOnly) return null;
-        const [previous, current] = await Promise.all([item.fingerprint, proof()]);
-        // A newer query, dismissal or removal wins even if hashing finished late.
-        if (this.entries.get(path) !== item) return null;
-        if (modified !== item.modified || !/^[0-9a-f]{64}$/.test(current) || current !== previous) {
-          forget();
-          return null;
-        }
-        return { query: item.query, occurrence: item.occurrence };
+      reference: {
+        ...reference,
+        remember: (line, endLine) => {
+          if (!Number.isSafeInteger(line) || line < 1 || line > file.size ||
+              (endLine !== undefined && (!Number.isSafeInteger(endLine) || endLine < line || endLine > 0xffff_ffff))) {
+            reference.forget();
+            return;
+          }
+          reference.remember({ line, endLine });
+        },
       },
     };
   }

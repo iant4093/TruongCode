@@ -2,6 +2,7 @@ import { PureComponent, useEffect, useLayoutEffect, useMemo, useRef, useState, t
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
 import type { FileFindPosition, FileHit } from '../lib/fileSearch';
+import type { LinkedLines, SourceFind } from '../lib/fileFindMemory';
 import type { FindOverlayRect } from '../lib/findDom';
 import { reviewLanguageForPath, tokenizeLines } from '../lib/reviewHighlight';
 import { HighlightedLine, useCodeHighlight } from './CodeTokens';
@@ -353,7 +354,7 @@ function selectedRange(root: HTMLElement): SourceRange | null {
 
 export function FileSource({
   file, context, initialLine, initialColumn, initialEndLine, suspended, find, wrapLines = false, commentsReady,
-  onSelectionCommands, symbolJump, onCommentOpen, passiveJump,
+  onSelectionCommands, symbolJump, onCommentOpen, passiveJump, tabReference, currentSource,
 }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
@@ -361,6 +362,8 @@ export function FileSource({
   onCommentOpen?: (open: boolean) => void;
   /** In the dock, scroll to the source but let the caller transfer focus. */
   passiveJump?: boolean;
+  tabReference?: SourceFind['reference'];
+  currentSource?: () => boolean;
   onSelectionCommands?: (command: FileSelectionCommand | null) => void;
   commentsReady?: () => boolean;
   initialLine?: number;
@@ -401,13 +404,43 @@ export function FileSource({
   const [fromOutline, setFromOutline] = useState(false);
   const [requestedLine, setRequestedLine] = useState(suspended ? undefined : initialLine);
   const complete = file.truncated && !file.content.endsWith('\n') ? lines.length - 1 : lines.length;
+  // The explicit jump is consumed on mount. A tab return may only repaint
+  // the old marker. It must not move focus, change the gutter cursor, scroll,
+  // or create a selection that could be quoted or annotated.
+  const tab = useMemo(() => Symbol(), [tabReference]);
+  const [returned, setReturned] = useState<{ owner: symbol; lines: LinkedLines }>();
+  const linked = returned?.owner === tab && !suspended && !fromOutline && !selection
+    ? returned.lines : undefined;
+  const target = requestedLine ?? linked?.line;
+  const targetEnd = initialEndLine ?? linked?.endLine;
+  useLayoutEffect(() => {
+    if (!tabReference || suspended || !currentSource?.()) return;
+    if (initialLine !== undefined) {
+      if (initialLine <= complete) tabReference.remember(initialLine, initialEndLine);
+      return;
+    }
+    let disposed = false;
+    void tabReference.restore().then(saved => {
+      if (disposed || !saved || !currentSource() || !root.current?.isConnected ||
+          root.current.closest('[inert],[hidden],[aria-hidden="true"]') || selectedRange(root.current)) return;
+      setReturned({ owner: tab, lines: saved });
+    });
+    return () => { disposed = true; };
+  }, []);
+  useLayoutEffect(() => {
+    if (tabReference && (selection || fromOutline)) {
+      tabReference.forget();
+      setReturned(undefined);
+      if (!fromOutline) setRequestedLine(undefined);
+    }
+  }, [selection, fromOutline, tabReference]);
   // The unterminated tail of a capped read is visible, but it cannot
   // establish a source location or become a keyboard jump target.
-  const jump = requestedLine && requestedLine <= complete ? requestedLine : undefined;
+  const jump = target && target <= complete ? target : undefined;
   const [cursor, setCursor] = useState(jump ?? 1);
-  const referenceEnd = !fromOutline && !selection && jump && jump <= complete && initialEndLine &&
-    Number.isSafeInteger(initialEndLine) && initialEndLine > jump && initialEndLine <= 0xffff_ffff
-    ? Math.min(initialEndLine, complete, jump + MAX_REFERENCE_LINES - 1) : undefined;
+  const referenceEnd = !fromOutline && !selection && jump && jump <= complete && targetEnd &&
+    Number.isSafeInteger(targetEnd) && targetEnd > jump && targetEnd <= 0xffff_ffff
+    ? Math.min(targetEnd, complete, jump + MAX_REFERENCE_LINES - 1) : undefined;
   const [column, setColumn] = useState(initialColumn);
   const destination = useMemo(() => jump && column && !selection && !find && jump <= complete
     ? columnPosition(lines[jump - 1] ?? '', jump, column) : undefined,
@@ -420,7 +453,7 @@ export function FileSource({
     ? 'Line ' + jump + ', column ' + column + (destination ? ' highlighted' : ' unavailable')
     : referenceEnd === undefined ? undefined :
     (jump === referenceEnd ? 'Line ' + jump : 'Lines ' + jump + '–' + referenceEnd) + ' highlighted' +
-    (referenceEnd === initialEndLine ? '' : ' (requested through ' + initialEndLine + ')');
+    (referenceEnd === targetEnd ? '' : ' (requested through ' + targetEnd + ')');
   const previousFile = useRef(file);
   // Jump once on opening. A subsequent disk refresh or a selection must
   // never move keyboard focus back to this line or silently quote it.
@@ -507,11 +540,19 @@ export function FileSource({
   }, [file]);
 
   useEffect(() => {
-    if (!interactive || suspended) return;
+    if ((!interactive && !tabReference) || suspended) return;
     const change = () => {
       if (!root.current) return;
       const next = selectedRange(root.current);
       if (next) {
+        // The viewer may have no composer (for example in shell mode).
+        // A real text selection still replaces the link in that case.
+        if (!interactive) {
+          tabReference?.forget();
+          setReturned(undefined);
+          if (!fromOutline) setRequestedLine(undefined);
+          return;
+        }
         setSelection((old) =>
           old?.anchor === next.anchor && old.focus === next.focus ? old : next,
         );
@@ -520,7 +561,7 @@ export function FileSource({
     };
     document.addEventListener('selectionchange', change);
     return () => document.removeEventListener('selectionchange', change);
-  }, [interactive, suspended]);
+  }, [interactive, suspended, tabReference, fromOutline]);
 
   // App also renders while the agent streams. Reuse the source rows until
   // a line or selection changes, even if the toolbar callbacks are replaced.

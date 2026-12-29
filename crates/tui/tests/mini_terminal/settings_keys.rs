@@ -511,6 +511,59 @@ async fn queue_picker_respects_modal_shortcuts_and_disable_in_both_layouts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_undo_reviews_the_last_waiting_prompt_in_both_layouts() {
+    let profile = r#"{"keybinds":{"session.undo":"<leader>u"}}"#;
+    for mode in ["tui", "mini"] {
+        let QueueFixture {
+            _root,
+            server,
+            release,
+            keys,
+            mut term,
+            mut screen,
+        } = held_queue_with_profile(mode, profile).await;
+        term.send(b"PRIVATE_FIRST\x11PRIVATE_SECOND\x11\x18u");
+        screen.wait(
+            &mut term,
+            &[
+                "Queued prompts",
+                "2 paused",
+                "PRIVATE_FIRST",
+                "› 2  PRIVATE_SECOND",
+            ],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["1 paused", "PRIVATE_FIRST", "PRIVATE_SECOND"],
+            &["Queued prompts"],
+        );
+        term.send(b"_edited");
+        screen.wait(&mut term, &["PRIVATE_SECOND_edited", "1 paused"]);
+        release.send(()).unwrap();
+        screen.wait(
+            &mut term,
+            &[
+                if mode == "mini" {
+                    "1 step"
+                } else {
+                    "Turn complete"
+                },
+                "1 paused",
+                "PRIVATE_SECOND_edited",
+                "PRIVATE_FIRST",
+            ],
+        );
+        term.shutdown();
+        assert_eq!(server.request_count(), 1);
+        assert!(!server.recorded_requests()[0].body.contains("PRIVATE_"));
+        assert!(!Pty::primary(&term.bytes).contains("PRIVATE_"));
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_first_shortcut_requires_ctrl_k_before_restoring_or_pausing_in_both_layouts() {
     for mode in ["tui", "mini"] {
         let QueueFixture {

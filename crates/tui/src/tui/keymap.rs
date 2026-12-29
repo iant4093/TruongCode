@@ -140,6 +140,8 @@ actions! {
     FindPrevious => ("session.find.previous","Find · Previous match","shift+f3"),
     Diff => ("diff.open","Review session edits","none"),
     Aside => ("session.aside","Review a side question","none"),
+    UndoTurn => ("session.undo","Review latest queued prompt or undo a turn","none"),
+    RedoTurn => ("session.redo","Review redoing the last undone turn","none"),
     Queue => ("session.queued_prompts","Inspect queued prompts","<leader>q"),
     QueueUndo => ("queued_prompt.undo","Queue · Restore or append to draft","ctrl+u"),
     QueueDelete => ("queued_prompt.delete","Queue · Review removal","ctrl+d"),
@@ -421,6 +423,10 @@ impl Keymap {
     pub(super) fn editor_key(&self, key: KeyEvent, leader: bool) -> bool {
         self.bound(Stroke::pressed(key, leader))
             .is_some_and(Action::editor)
+    }
+
+    pub(super) fn redo_binding(&self, key: KeyEvent, leader: bool) -> bool {
+        self.bound(Stroke::pressed(key, leader)) == Some(Action::RedoTurn)
     }
 
     pub(super) fn queue_binding(&self, key: KeyEvent, leader: bool) -> bool {

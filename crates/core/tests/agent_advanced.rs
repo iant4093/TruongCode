@@ -5558,6 +5558,130 @@ fn overflow_error() -> ProviderError {
 }
 
 #[tokio::test]
+async fn turn_prompt_is_resolved_once_for_retries_and_tools_then_refreshed() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let probe = ProbeTool::new("probe");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("first"), done()]),
+            Script::ok(vec![
+                call_start("one", "probe"),
+                call_args("one", "{}"),
+                done(),
+            ]),
+            Script::launch_error(overflow_error()),
+            Script::ok(vec![text("summary"), done()]),
+            Script::ok(vec![text("second"), done()]),
+        ])
+        .with_tools(vec![probe.tool()]),
+    );
+    h.runner = h.runner.with_turn_system_prompt(move || {
+        Some(format!(
+            "snapshot-{}",
+            counter.fetch_add(1, Ordering::SeqCst)
+        ))
+    });
+    h.run("hello").await.unwrap();
+    h.run("again").await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.calls().len(), 1);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[0].system_prompt.contains("snapshot-0"));
+    for index in [1, 2, 4] {
+        assert!(requests[index].system_prompt.contains("snapshot-1"));
+        assert!(!requests[index].system_prompt.contains("snapshot-0"));
+    }
+    assert!(!requests[3].system_prompt.contains("snapshot-"));
+    assert!(!format!("{:?}", h.messages(h.session_id)).contains("snapshot-"));
+    h.runner.run_background_resume_turn().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn turn_prompt_is_not_resolved_for_an_invalid_fast_mode_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mut h = harness(Options::new(vec![]));
+    h.runner = h.runner.with_turn_system_prompt(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Some("unexpected".into())
+    });
+    let result = h.runner.run_turn_with_fast_mode("", vec![]).await;
+    assert!(matches!(result, Err(AgentError::Unsupported(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(h.messages(h.session_id).is_empty());
+    assert!(h.requests().is_empty());
+}
+
+#[tokio::test]
+async fn turn_prompt_preserves_review_and_save_callbacks_without_reusing_them() {
+    let mut h = harness(Options::new(vec![
+        Script::ok(vec![text("reviewed"), done()]),
+        Script::ok(vec![text("observed"), done()]),
+        Script::ok(vec![text("ordinary"), done()]),
+    ]));
+    h.runner = h
+        .runner
+        .with_turn_system_prompt(|| Some("fresh context".into()));
+    let reviewed = AtomicUsize::new(0);
+    h.runner
+        .run_reviewed_turn("first", &|msg| {
+            reviewed.fetch_add(1, Ordering::SeqCst);
+            h.store.save_message(msg)
+        })
+        .await
+        .unwrap();
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let callback = ids.clone();
+    h.runner
+        .clone()
+        .run_turn_with_saved_messages("second", move |msg| callback.lock().unwrap().push(msg.id))
+        .await
+        .unwrap();
+    h.run("third").await.unwrap();
+    let history = h.messages(h.session_id);
+    assert_eq!(history.len(), 6);
+    assert_eq!(reviewed.load(Ordering::SeqCst), 1);
+    assert_eq!(*ids.lock().unwrap(), [history[2].id, history[3].id]);
+    assert!(h
+        .requests()
+        .iter()
+        .all(|request| request.system_prompt.contains("fresh context")));
+}
+
+#[tokio::test]
+async fn turn_prompt_failure_and_cancellation_precede_persistence() {
+    for case in ["before", "during", "unreadable"] {
+        let mut h = harness(Options::new(vec![]));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let cancel = h.cancel.clone();
+        if case == "before" {
+            cancel.cancel();
+        }
+        h.runner = h.runner.with_turn_system_prompt(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            if case == "during" {
+                cancel.cancel();
+                return Some("unused".into());
+            }
+            None
+        });
+        let result = h.run("must not persist").await;
+        if case == "unreadable" {
+            assert!(matches!(result, Err(AgentError::Unsupported(_))));
+        } else {
+            assert_eq!(result.unwrap().reason, TurnStopReason::Cancelled);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(case != "before"));
+        assert!(h.messages(h.session_id).is_empty());
+        assert!(h.requests().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn auto_compaction_keeps_latest_exchange_and_replaces_prior_summaries() {
     let mut h = harness(Options::new(vec![
         Script::ok(vec![text("first answer"), usage(20, 1), done()]),

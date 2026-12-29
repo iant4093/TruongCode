@@ -3660,6 +3660,14 @@ impl Host {
                     && key.kind == crossterm::event::KeyEventKind::Press
                     && self.state.overlay.is_none()
                     && self.state.prompt_available();
+                // Routing consumes a leader. Check the actual physical
+                // stroke first, without translating a shortcut to Enter.
+                let redo_binding = direct_key
+                    && self.state.keymap.redo_binding(
+                        key,
+                        self.state.leader_pending()
+                            && (key.modifiers - crossterm::event::KeyModifiers::SHIFT).is_empty(),
+                    );
                 let plain_send = direct_key
                     && key.code == crossterm::event::KeyCode::Enter
                     && key.modifiers.is_empty()
@@ -3859,7 +3867,7 @@ impl Host {
                             .await
                         }
                         Effect::ReviewTurnRedo(id) if !clipboard && local => {
-                            self.review_turn_redo(key, id)
+                            self.review_turn_redo(key, id, redo_binding)
                         }
                         Effect::PendingSteer(id) if !clipboard && local => {
                             self.pending_steer_from_key(key, id)
@@ -5705,6 +5713,22 @@ impl Host {
     }
 
     fn start_submission(&mut self, submission: Submission, source: TurnSource) {
+        self.start_submission_after(submission, source, None);
+    }
+
+    fn start_submission_after(
+        &mut self,
+        submission: Submission,
+        source: TurnSource,
+        completed_job: Option<u64>,
+    ) {
+        // A Queue tag alone cannot establish a history boundary. Only the
+        // checked drain of the just-completed job supplies this receipt.
+        let drained = matches!(source, TurnSource::Queue)
+            && completed_job == Some(self.job_seq)
+            && self.state.turn_finished_seen
+            && self.state.last_stop == Some(TurnStopReason::Completed)
+            && !self.state.busy;
         self.state.close_pip();
         let Submission {
             text: prompt,
@@ -5801,8 +5825,13 @@ impl Host {
         // must not infer ownership from an identical string.
         self.live_prompt = None;
         self.interrupted_prompt = None;
-        let observe = if matches!(source, TurnSource::Prompt) && files.is_empty() {
-            self.record_live_prompt(job_id, &prompt)
+        let observe = if drained
+            || matches!(
+                source,
+                TurnSource::Prompt | TurnSource::Recording | TurnSource::ConfirmedFast
+            ) {
+            let editable = matches!(source, TurnSource::Prompt) && files.is_empty();
+            self.record_live_prompt(job_id, &prompt, &files, editable)
         } else {
             None
         };
@@ -5812,12 +5841,22 @@ impl Host {
                 TurnSource::Reviewed(commit) => {
                     runner.run_reviewed_turn(&prompt, commit.as_ref()).await
                 }
-                TurnSource::ConfirmedFast => runner.run_turn_with_fast_mode(&prompt, files).await,
-                TurnSource::Prompt | TurnSource::Recording | TurnSource::Queue => {
-                    if let Some(observe) = observe {
-                        runner.run_turn_with_saved_messages(&prompt, observe).await
-                    } else {
-                        runner.run_turn_with_attachments(&prompt, files).await
+                TurnSource::Prompt
+                | TurnSource::Recording
+                | TurnSource::Queue
+                | TurnSource::ConfirmedFast => {
+                    let fast = matches!(source, TurnSource::ConfirmedFast);
+                    match observe {
+                        Some(saved) if !fast && files.is_empty() => {
+                            runner.run_turn_with_saved_messages(&prompt, saved).await
+                        }
+                        Some(saved) => {
+                            runner
+                                .run_turn_with_observed_attachments(&prompt, files, fast, saved)
+                                .await
+                        }
+                        None if fast => runner.run_turn_with_fast_mode(&prompt, files).await,
+                        None => runner.run_turn_with_attachments(&prompt, files).await,
                     }
                 }
             };
@@ -7962,7 +8001,7 @@ impl Host {
                     .state
                     .finish_followups(self.session_id, job_id, eligible)
                 {
-                    self.start_submission(prompt, TurnSource::Queue);
+                    self.start_submission_after(prompt, TurnSource::Queue, Some(job_id));
                 } else if notify
                     && !denied
                     && self.state.last_exit_code == 0

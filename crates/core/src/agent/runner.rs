@@ -799,6 +799,7 @@ impl TurnOutcome {
 // belongs to a consumed runner, never its shared config or child registry.
 type SavedMessage = dyn Fn(&Message) + Send + Sync;
 type SkillMentions = dyn Fn(&str) -> Vec<String> + Send + Sync;
+type TurnSystemPrompt = dyn Fn() -> Option<String> + Send + Sync;
 
 fn excluding_skill_mentions(
     resolve: Arc<SkillMentions>,
@@ -863,6 +864,7 @@ pub struct AgentRunner {
     pub(crate) todos: Arc<std::sync::Mutex<Option<Vec<TodoItem>>>>,
     /// One-shot guard: titling is attempted at most once per runner.
     pub(crate) title_attempted: Arc<AtomicBool>,
+    turn_system_prompt: Option<Arc<TurnSystemPrompt>>,
     saved_message: Option<Arc<SavedMessage>>,
     skill_mentions: Option<Arc<SkillMentions>>,
     one_shot_titles: bool,
@@ -1031,6 +1033,18 @@ impl AgentRunner {
             }
             _ => 0,
         };
+        self
+    }
+
+    /// Supply the primary system prompt once per validated explicit turn.
+    /// The source runs on a blocking worker before persistence. Returning
+    /// None refuses the turn instead of substituting an older prompt.
+    /// Resumes without input and separately built children never invoke it.
+    pub fn with_turn_system_prompt(
+        mut self,
+        source: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.turn_system_prompt = Some(Arc::new(source));
         self
     }
 
@@ -1391,6 +1405,7 @@ impl AgentRunner {
             mode: Arc::new(RwLock::new(mode)),
             todos: Arc::new(std::sync::Mutex::new(None)),
             title_attempted: Arc::new(AtomicBool::new(false)),
+            turn_system_prompt: None,
             saved_message: None,
             skill_mentions: None,
             one_shot_titles: false,
@@ -1679,6 +1694,22 @@ impl AgentRunner {
         self.run_turn(prompt).await
     }
 
+    /// Observe the exact durable rows from one submitted attachment turn.
+    /// As with [Self::run_turn_with_saved_messages], this consumes the runner
+    /// clone and never enables observation on the session's other turns.
+    /// Set `fast` only after the user approved Fast processing for this turn.
+    pub async fn run_turn_with_observed_attachments(
+        mut self,
+        prompt: &str,
+        attachments: Vec<UserAttachment>,
+        fast: bool,
+        saved: impl Fn(&Message) + Send + Sync + 'static,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.saved_message = Some(Arc::new(saved));
+        self.run_turn_inner(Some(prompt), attachments, fast, PromptWrite::Normal)
+            .await
+    }
+
     fn observe_saved(&self, message: &Message) {
         if let Some(saved) = &self.saved_message {
             if message.session_id == self.config.session_id {
@@ -1872,8 +1903,6 @@ impl AgentRunner {
         write: PromptWrite<'_>,
     ) -> Result<TurnOutcome, AgentError> {
         let config = &self.config;
-        let session_id = config.session_id;
-
         // A pre-cancelled turn must not call the provider and persists nothing.
         if config.cancel.is_cancelled() {
             return Ok(self.finish_turn(0, TurnStopReason::Cancelled, None));
@@ -1895,7 +1924,7 @@ impl AgentRunner {
         if let Err(error) = super::validate_model_attachments(&config.model, &attachments) {
             return Err(self.abort_turn(0, AgentError::Provider(error)));
         }
-        let mut goal = if let PromptWrite::Goal(approved) = &write {
+        let goal = if let PromptWrite::Goal(approved) = &write {
             match super::goal::ActiveGoal::new(*approved, self) {
                 Ok(active) => Some(active),
                 Err(error) => return Err(self.abort_turn(0, error)),
@@ -1924,6 +1953,58 @@ impl AgentRunner {
             return Err(self.abort_turn(0, error));
         }
 
+        // Keep the idle runner unchanged. Every step and retry observes the
+        // same snapshot even if project instructions change during a tool.
+        let active = if let (Some(_), Some(source)) = (prompt, &self.turn_system_prompt) {
+            let source = Arc::clone(source);
+            let cancel = config.cancel.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if cancel.is_cancelled() {
+                    None
+                } else {
+                    source()
+                }
+            })
+            .await;
+            if config.cancel.is_cancelled() {
+                return Ok(self.finish_turn(0, TurnStopReason::Cancelled, None));
+            }
+            let Ok(Some(system_prompt)) = result else {
+                return Err(self.abort_turn(
+                    0,
+                    AgentError::Unsupported(
+                        "Could not verify project instructions. Check the workspace and try again."
+                            .into(),
+                    ),
+                ));
+            };
+            // A config shadow alone would leave native compaction reading
+            // the original instructions via self.config(). A runner clone
+            // shares this turn's locks, control channels and child registry.
+            let mut active = Box::new(self.clone());
+            active.config.system_prompt = system_prompt;
+            Some(active)
+        } else {
+            None
+        };
+        active
+            .as_deref()
+            .unwrap_or(self)
+            .run_validated_turn(prompt, attachments, fast, write, goal, supports_fast)
+            .await
+    }
+
+    async fn run_validated_turn(
+        &self,
+        prompt: Option<&str>,
+        attachments: Vec<UserAttachment>,
+        fast: bool,
+        write: PromptWrite<'_>,
+        mut goal: Option<super::goal::ActiveGoal<'_>>,
+        supports_fast: bool,
+    ) -> Result<TurnOutcome, AgentError> {
+        let config = &self.config;
+        let session_id = config.session_id;
         let max_steps = u32::try_from(config.max_steps_per_turn).unwrap_or(u32::MAX);
         // T55: open the steering channel for this turn. The RAII guard closes
         // it (and drops any un-injected steer) on every exit path: completion,

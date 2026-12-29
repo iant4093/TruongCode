@@ -70,6 +70,159 @@ fn read_error_path(error: &ConfigError) -> Option<&Path> {
 }
 
 #[test]
+fn turn_instructions_only_refresh_the_approved_project_root() {
+    use opencode_core::PermissionEffect::Allow;
+    let f = Fixture::new();
+    let root = f.workspace();
+    let agents = root.join("AGENTS.md");
+    let fallback = root.join("CLAUDE.md");
+    let nested = root.join("src/AGENTS.md");
+    f.write(&f.paths.global_instructions, "global-only");
+    f.write(&nested, "nested-only");
+    let loaded = f.load_from(Path::new("src"));
+    let source = loaded.turn_instructions(root, |_, _| Allow);
+    f.write(&f.paths.global_instructions, "changed-global");
+    f.write(&nested, "changed-child");
+    f.write(&fallback, "fallback-only");
+    assert!(source().unwrap().contains("fallback-only"));
+    f.write(&agents, "primary-one");
+    let text = source().unwrap();
+    assert!(text.find("global-only").unwrap() < text.find("primary-one").unwrap());
+    assert!(text.find("primary-one").unwrap() < text.find("nested-only").unwrap());
+    assert!(!text.contains("fallback-only") && !text.contains("changed-"));
+    f.write(&agents, "primary-two");
+    let text = source().unwrap();
+    assert!(text.contains("primary-two") && !text.contains("primary-one"));
+    f.write(&agents, "");
+    let text = source().unwrap();
+    assert!(!text.contains("fallback-only") && !text.contains("primary-two"));
+    fs::remove_file(&agents).unwrap();
+    assert!(source().unwrap().contains("fallback-only"));
+    fs::remove_file(&fallback).unwrap();
+    assert_eq!(source().unwrap(), loaded.instructions.text);
+}
+
+#[test]
+fn turn_instructions_keep_only_matching_preloaded_text_on_ask_and_drop_denied_content() {
+    use opencode_core::PermissionEffect::{Ask, Deny};
+    let f = Fixture::new();
+    let root = f.workspace();
+    let agents = root.join("AGENTS.md");
+    f.write(&agents, "primary");
+    f.write(&root.join("CLAUDE.md"), "must-not-fall-back");
+    let loaded = f.load();
+    let ask = loaded.turn_instructions(root, |_, _| Ask);
+    let deny = loaded.turn_instructions(root, |_, _| Deny);
+    assert_eq!(ask().unwrap(), loaded.instructions.text);
+    assert_eq!(deny().unwrap(), "");
+    fs::rename(&agents, root.join("retired")).unwrap();
+    fs::write(&agents, [0xff; 7]).unwrap();
+    assert_eq!(ask().unwrap(), "");
+    assert_eq!(deny().unwrap(), "");
+    fs::remove_file(&agents).unwrap();
+    assert_eq!(ask().unwrap(), "");
+    assert_eq!(deny().unwrap(), "");
+}
+
+#[test]
+fn turn_instructions_refuse_unreadable_changed_or_ambiguous_replacements() {
+    use opencode_core::PermissionEffect::Allow;
+    let f = Fixture::new();
+    let root = f.workspace();
+    let agents = root.join("AGENTS.md");
+    f.write(&agents, "startup");
+    f.write(&root.join("CLAUDE.md"), "never on error");
+    let loaded = f.load();
+    let source = loaded.turn_instructions(root, |_, _| Allow);
+    f.write(&agents, &"x".repeat(1024 * 1024 + 1));
+    assert!(source().is_none());
+    fs::write(&agents, [0xff]).unwrap();
+    assert!(source().is_none());
+    fs::remove_file(&agents).unwrap();
+    fs::create_dir(&agents).unwrap();
+    assert!(source().is_none());
+    fs::remove_dir(&agents).unwrap();
+    fs::hard_link(root.join("CLAUDE.md"), &agents).unwrap();
+    assert!(source().is_none());
+    fs::remove_file(&agents).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = f.dir.path().join("outside");
+        f.write(&outside, "not approved");
+        std::os::unix::fs::symlink(&outside, &agents).unwrap();
+        assert!(source().is_none());
+        fs::remove_file(&agents).unwrap();
+    }
+    f.write(&agents, "valid");
+    let swap = loaded.turn_instructions(root, |path, _| {
+        if !path.with_extension("moved").exists() {
+            fs::rename(path, path.with_extension("moved")).unwrap();
+            fs::write(path, "other").unwrap();
+        }
+        Allow
+    });
+    assert!(swap().is_none());
+    assert!(source().unwrap().contains("other"));
+    fs::rename(root, f.dir.path().join("old-workspace")).unwrap();
+    f.write(&agents, "different workspace");
+    assert!(source().is_none());
+}
+
+#[test]
+fn turn_instructions_missing_or_changed_workspace_identity_never_asks_for_a_read() {
+    let f = Fixture::new();
+    f.write(&f.workspace().join("AGENTS.md"), "old");
+    let loaded = f.load();
+    let other = f.dir.path().join("other");
+    f.write(&other.join("AGENTS.md"), "other");
+    let verify = loaded.turn_instructions(&other, |_, _| panic!("wrong root"));
+    assert!(verify().is_none());
+    let verify = loaded.turn_instructions(f.workspace(), |_, _| panic!("unverified root"));
+    fs::rename(f.workspace(), f.dir.path().join("was-workspace")).unwrap();
+    assert!(verify().is_none());
+    let missing = f.load();
+    fs::rename(other, f.workspace()).unwrap();
+    assert!(verify().is_none());
+    assert!(
+        missing.turn_instructions(f.workspace(), |_, _| panic!("missing startup identity"))()
+            .is_none()
+    );
+}
+
+#[test]
+fn turn_instructions_recheck_permission_after_sampling_before_returning_any_bytes() {
+    use opencode_core::PermissionEffect::{Allow, Deny};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = Fixture::new();
+    f.write(&f.workspace().join("AGENTS.md"), "before");
+    let loaded = f.load();
+    let first = AtomicBool::new(true);
+    let read = loaded.turn_instructions(f.workspace(), move |_, _| {
+        if first.swap(false, Ordering::SeqCst) {
+            Allow
+        } else {
+            Deny
+        }
+    });
+    f.write(&f.workspace().join("AGENTS.md"), "after");
+    assert!(read().is_none());
+    assert_eq!(read().unwrap(), "");
+}
+
+#[test]
+fn turn_instructions_keep_a_shared_global_file_frozen_and_unique() {
+    use opencode_core::PermissionEffect::Allow;
+    let mut f = Fixture::new();
+    f.paths.global_instructions = f.workspace().join("AGENTS.md");
+    f.write(&f.paths.global_instructions, "shared");
+    let loaded = f.load();
+    let source = loaded.turn_instructions(f.workspace(), |_, _| Allow);
+    f.write(&f.paths.global_instructions, "replacement");
+    assert_eq!(source().unwrap(), loaded.instructions.text);
+    assert_eq!(loaded.instructions.files.len(), 1);
+}
+
+#[test]
 fn instructions_are_layered_global_then_project_with_source_paths() {
     let fixture = Fixture::new();
     fixture.write(&fixture.paths.global_instructions, "Global rules\n");

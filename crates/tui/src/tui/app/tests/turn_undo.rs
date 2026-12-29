@@ -472,6 +472,93 @@ async fn undo_and_redo_review_exact_inverse_paths_and_only_the_original_window()
 }
 
 #[tokio::test]
+async fn session_turn_shortcuts_only_review_the_latest_prompt_and_owned_redo() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (f, mut host, rows) = fixture(&provider, mini, true).await;
+        host.state.keymap = serde_json::from_str(
+            r#"{"keybinds":{"session.undo":["<leader>u","f5"],"session.redo":["<leader>r","f6"]}}"#,
+        )
+        .unwrap();
+        if mini {
+            plain(&mut host, KeyCode::F(5)).await;
+        } else {
+            control(&mut host, 'x').await;
+            plain(&mut host, KeyCode::Char('u')).await;
+        }
+        assert!(
+            host.state.timeline_menu().is_some(),
+            "{mini} {:?}",
+            host.state.transcript.last()
+        );
+        assert!(draw(&mut host, 104, 22).contains("Tab Preview"));
+        plain(&mut host, KeyCode::Tab).await;
+        let preview = draw(&mut host, 104, 22);
+        assert!(
+            preview.contains(CELLS) && preview.contains("U Undo"),
+            "{preview}"
+        );
+        assert_eq!(
+            host.state
+                .visible_timeline_review()
+                .unwrap()
+                .source
+                .text
+                .as_str(),
+            PROMPT
+        );
+        plain(&mut host, KeyCode::Char('u')).await;
+        let result = reply(&mut host).await;
+        host.handle_background(result).await;
+        control(&mut host, 'u').await;
+        assert_eq!(stored(&host), rows);
+        assert_eq!(f.read_workspace_file(PATH), "edited");
+        assert!(draw(&mut host, 104, 22).contains("Ctrl+U Undo"));
+        control(&mut host, 'u').await;
+        let receipt = host.state.turn_redo.unwrap();
+        plain(&mut host, KeyCode::F(6)).await;
+        assert!(host.state.overlay.is_none());
+        draw(&mut host, 104, 22);
+        host.execute_effect(Effect::ReviewTurnRedo(receipt)).await;
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::F(6),
+                KeyModifiers::NONE,
+                kind,
+            )))
+            .await;
+        }
+        assert!(host.state.overlay.is_none());
+        plain(&mut host, KeyCode::F(5)).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.turn_redo, Some(receipt));
+        typed(&mut host, "keep this draft").await;
+        if mini {
+            control(&mut host, 'x').await;
+            plain(&mut host, KeyCode::Char('r')).await;
+        } else {
+            plain(&mut host, KeyCode::F(6)).await;
+        }
+        assert!(host.awaiting_confirmation_frame());
+        control(&mut host, 'y').await;
+        assert_eq!(stored(&host), rows[..2]);
+        assert_eq!(f.read_workspace_file(PATH), "original");
+        let page = draw(&mut host, 104, 22);
+        assert!(
+            page.contains("Keep the current draft.") && page.contains("Ctrl+Y Redo"),
+            "{page}"
+        );
+        control(&mut host, 'y').await;
+        assert_eq!(stored(&host), rows);
+        assert_eq!(f.read_workspace_file(PATH), "edited");
+        assert_eq!(host.state.composer.text(), "keep this draft");
+        assert!(host.state.turn_redo.is_none() && host.turn_redo.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn prompt_reuse_is_opt_in_and_redo_only_clears_an_untouched_restored_draft() {
     let provider = MockAnthropic::start().await;
     for edit in [false, true] {
@@ -947,6 +1034,170 @@ async fn turn_undo_explains_an_oversize_review_without_revealing_a_path_or_commi
 
 /// Exercise the same event order as a real compact → failure → new turn.
 /// A replay or a second model call must not stand in for the saved inverse.
+async fn history_after_retained_turn(prefix: &str, mini: bool) {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.mini_replay = mini.then_some(3);
+    host.rename_session(host.session_id, "Undo history".into());
+    let queued = prefix == "queue";
+    if queued {
+        direct(&mut host, "start").await;
+        queue_text(&mut host, "next request").await;
+        next_turn(&mut host).await;
+        assert!(host.state.busy);
+    } else {
+        fixture.write_workspace_file("brief.pdf", "%PDF-1.7\nbody\n%%EOF");
+        submit_draft(&mut host, "/attach brief.pdf").await;
+        if prefix == "mixed" {
+            std::fs::write(fixture.workspace.join("pic.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+            submit_draft(&mut host, "/attach pic.png").await;
+        }
+        assert!(host.state.has_files());
+        submit_draft(
+            &mut host,
+            if prefix == "mixed" {
+                "describe these"
+            } else {
+                ""
+            },
+        )
+        .await;
+    }
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    let before = stored(&host);
+    let request = &before[before.len() - 2];
+    assert_eq!(request.role, Role::User);
+    assert!(!host.state.prompt_rows.values().any(|id| *id == request.id));
+    assert!(!host.state.prompt_times.contains_key(&request.id));
+    assert!(!host.state.has_files());
+    direct(&mut host, PROMPT).await;
+    next_turn(&mut host).await;
+    let complete = stored(&host);
+    assert!(complete.starts_with(&before));
+    assert_eq!(complete.len(), before.len() + 2);
+    undo(&mut host, false).await;
+    assert_eq!(stored(&host), before);
+    assert!(host.state.composer.is_empty() && !host.state.has_files());
+    assert!(!host.state.prompt_rows.values().any(|id| *id == request.id));
+    assert!(!host.state.prompt_times.contains_key(&request.id));
+    let visible = draw(&mut host, 112, 40);
+    assert!(
+        visible.contains(if queued { "next request" } else { "brief.pdf" }),
+        "{visible}"
+    );
+    assert!(!visible.contains("JVBER") && !visible.contains("iVBOR"));
+    direct(&mut host, "/redo turn").await;
+    assert!(draw(&mut host, 112, 40).contains("Ctrl+Y Redo"));
+    control(&mut host, 'y').await;
+    assert_eq!(stored(&host), complete);
+    assert!(host.state.composer.is_empty() && !host.state.has_files());
+    assert!(!host.state.prompt_rows.values().any(|id| *id == request.id));
+    assert!(!host.state.prompt_times.contains_key(&request.id));
+    assert_eq!(provider.turn_requests().len(), if queued { 3 } else { 2 });
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn queued_turn_keeps_the_next_direct_prompt_undoable_without_a_new_live_anchor() {
+    for mini in [false, true] {
+        history_after_retained_turn("queue", mini).await;
+    }
+}
+
+#[tokio::test]
+async fn attached_turn_keeps_the_next_direct_prompt_undoable_without_restaging_files() {
+    for prefix in ["mixed", "pdf"] {
+        for mini in [false, true] {
+            history_after_retained_turn(prefix, mini).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn retained_turn_rejects_changed_visible_rows_lost_ownership_and_missing_history() {
+    let provider = MockAnthropic::start().await;
+    for change in [
+        "queue_text",
+        "queue_lag",
+        "queue_epoch",
+        "queue_owner",
+        "caption",
+        "typed_marker",
+        "partial",
+        "prefix",
+        "failed",
+        "cancelled",
+        "answer_id",
+        "unknown_row",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        host.rename_session(session, "Retained history".into());
+        let queued = change.starts_with("queue_");
+        if queued {
+            direct(&mut host, "start").await;
+            queue_text(&mut host, "pending instruction").await;
+            next_turn(&mut host).await;
+        } else {
+            if change == "unknown_row" {
+                host.state.transcript.push(TranscriptEntry::User {
+                    text: "unknown".into(),
+                });
+            }
+            fixture.write_workspace_file("brief.pdf", "%PDF-1.7\nPRIVATE\n%%EOF");
+            submit_draft(&mut host, "/attach brief.pdf").await;
+            submit_draft(&mut host, "describe").await;
+        }
+        let submitted = host.state.transcript.len() - 1;
+        assert!(host.state.busy && host.live_prompt.is_some(), "{change}");
+        let mut response = tokio::time::timeout(Duration::from_secs(15), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Background::Turn { result, .. } = &mut response else {
+            panic!("missing turn");
+        };
+        match change {
+            "queue_text" | "caption" => {
+                host.state.transcript[submitted] = TranscriptEntry::User {
+                    text: "different".into(),
+                }
+            }
+            "queue_lag" => host.missed_events(1),
+            "queue_epoch" => host.state.transcript_epoch += 1,
+            "queue_owner" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "typed_marker" => host.state.media_history = Default::default(),
+            "partial" => {
+                assert!(host.state.partial_prompts.remove(&(submitted - 1)));
+            }
+            "prefix" => {
+                host.state
+                    .rewind_window
+                    .include(&[Message::text(session, Role::User, "new", 10)])
+            }
+            "failed" => *result = Err(AgentError::Storage("synthetic error".into())),
+            "cancelled" => result.as_mut().unwrap().reason = TurnStopReason::Cancelled,
+            "answer_id" => result.as_mut().unwrap().final_message_id = Some(Uuid::new_v4()),
+            "unknown_row" => {}
+            _ => unreachable!(),
+        }
+        let before = host.state.rewind_window.clone();
+        let anchors = host.state.prompt_rows.clone();
+        let times = host.state.prompt_times.clone();
+        host.handle_background(response).await;
+        assert_eq!(host.state.rewind_window, before, "{change}");
+        assert_eq!(host.state.prompt_rows, anchors, "{change}");
+        assert_eq!(host.state.prompt_times, times, "{change}");
+        assert!(
+            host.live_prompt.is_none() && host.turn_redo.is_none(),
+            "{change}"
+        );
+    }
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn manual_compaction_and_a_failed_step_survive_reviewed_undo_and_redo_of_the_next_turn() {
     const OBJECTIVE: &str = "## Objective\n- Fix the **parser**.";

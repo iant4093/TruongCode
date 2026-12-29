@@ -626,6 +626,57 @@ async fn automatic_drain_stops_on_mode_change_or_external_session_edits() {
 }
 
 #[tokio::test]
+async fn session_undo_reviews_the_latest_waiting_line_only_at_its_exact_revision() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(r#"{"session.undo":"f5,<leader>u"}"#).unwrap();
+    prepare_queue_job(&mut host);
+    queue_text(&mut host, "first").await;
+    queue_text(&mut host, "second").await;
+    let mut stale = host
+        .state
+        .handle_key(KeyEvent::from(KeyCode::F(5)), Instant::now());
+    assert!(matches!(stale.as_slice(), [Effect::Queue(_)]));
+    queue_text(&mut host, "third").await;
+    host.execute_effect(stale.remove(0)).await;
+    assert!(host.state.overlay.is_none() && host.state.followups.running(host.session_id));
+
+    host.state.composer.set_text("keep me");
+    host.state.composer.move_left();
+    workspace_shortcut(&mut host, 'u').await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Queue(menu) if menu.click_wait && menu.selection()==Some(2))
+    );
+    assert!(host.state.awaiting_queue_frame());
+    assert!(display(&mut host, 32, 8).contains("Enlarge to review"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    ctrl_key(&mut host, 'u').await;
+    host_key_plain(&mut host, KeyCode::Up).await;
+    assert_eq!(waiting(&host), ["first", "second", "third"]);
+    assert_eq!(host.state.composer.text(), "keep me");
+    assert_eq!(host.state.composer.cursor(), 6);
+    assert!(display(&mut host, 116, 27).contains("› 3  third"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.cursor(), 6);
+
+    workspace_shortcut(&mut host, 'q').await;
+    assert!(display(&mut host, 116, 27).contains("› 1  first"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.composer.clear();
+    complete(&mut host).await;
+    physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.composer.is_empty());
+    assert!(display(&mut host, 116, 27).contains("› 3  third"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(waiting(&host), ["first", "second"]);
+    assert_eq!(host.state.composer.text(), "third");
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn disabled_queued_prompt_shortcuts_leave_no_append_ticket_or_stale_confirm() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);
@@ -2888,6 +2939,19 @@ mod pointer {
             screen.contains("2 paused") && !screen.contains("selected private"),
             "{screen}"
         );
+        host.state.keymap = serde_json::from_str(r#"{"session.undo":"<leader>u"}"#).unwrap();
+        workspace_shortcut(&mut host, 'u').await;
+        assert!(host.state.browsing_waiting() && host.state.awaiting_queue_frame());
+        let latest = display(&mut host, 116, 27);
+        assert!(
+            latest.contains("› 2  last waiting") && !latest.contains("selected private"),
+            "{latest}"
+        );
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.followups.revision(), revision);
+        assert_eq!(host.state.followups.reserved_row(id), Some(slot));
+        assert_eq!(waiting(&host), original);
+        host_key_plain(&mut host, KeyCode::Esc).await;
         let p = point(&mut host, 3, "2 paused");
         left(&mut host, Down(Left), p).await;
         left(&mut host, Up(Left), p).await;

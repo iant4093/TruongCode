@@ -4329,8 +4329,8 @@ async fn corrected_read_with_guidance_keeps_contiguous_numbered_pages() {
         "notes/Ian’s.txt",
     ]
     .map(|name| {
-        // Guidance discovery walks physical ancestors, including on
-        // macOS where the temporary workspace may be an alias.
+        // Ordinary guidance keeps its canonical permission target even
+        // where the temporary workspace has a platform-specific prefix.
         let file = h.resolve(name);
         let target = if name == "notes/AGENTS.md" {
             file.canonicalize().unwrap()
@@ -4487,6 +4487,233 @@ async fn directory_guidance_refuses_symlinks_and_ignores_unreadable_content() {
         .unwrap();
     assert_eq!(output.content, "1: ok\n");
     assert_eq!(h.permissions.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn directory_guidance_follows_lexical_parents_and_deduplicates_physical_versions() {
+    use opencode_tools::read::instructions;
+    use std::collections::HashSet;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_dir;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as link_dir;
+
+    let h = Harness::new(AgentMode::Explore);
+    h.write_fixture("AGENTS.md", "ROOT_ONLY");
+    h.write_fixture("apps/AGENTS.md", "APP_RULES");
+    h.write_fixture("apps/mobile/AGENTS.md", "MOBILE_RULES");
+    h.write_fixture("vendor/AGENTS.md", "VENDOR_ONLY");
+    h.write_fixture("vendor/lib/AGENTS.md", "LIB_RULES");
+    h.write_fixture("vendor/lib/CLAUDE.md", "NO_FALLBACK");
+    h.write_fixture("vendor/lib/sub/CLAUDE.md", "SUB_RULES");
+    h.write_fixture("vendor/lib/sub/source", "example");
+    link_dir(h.resolve("vendor/lib"), h.resolve("apps/mobile/deps")).unwrap();
+    link_dir(h.resolve("vendor/lib"), h.resolve("other")).unwrap();
+    link_dir(h.root(), h.resolve("apps/mobile/root")).unwrap();
+
+    let mut seen = HashSet::new();
+    for (path, expected) in [
+        (
+            "apps/mobile/deps/sub/source",
+            vec!["APP_RULES", "MOBILE_RULES", "LIB_RULES", "SUB_RULES"],
+        ),
+        ("other/sub/source", vec![]),
+        ("vendor/lib/sub/source", vec!["VENDOR_ONLY"]),
+    ] {
+        let mut out = ReadTool::for_agent()
+            .execute(json!({"path":path}), &h.ctx)
+            .await
+            .unwrap();
+        instructions::attach(&h.ctx, &mut out, |tag| seen.insert(tag.to_owned()))
+            .await
+            .unwrap();
+        let lines = out
+            .content
+            .lines()
+            .filter(|line| line.ends_with("_RULES") || line.ends_with("_ONLY"))
+            .collect::<Vec<_>>();
+        assert_eq!(lines, expected);
+        assert!(!out.content.contains("NO_FALLBACK"));
+        assert!(out.content.ends_with("1: example\n"));
+        if path.starts_with("apps/") {
+            assert!(out
+                .content
+                .contains("Instructions from apps/mobile/deps/sub/CLAUDE.md"));
+        }
+    }
+
+    for (path, expected) in [
+        (
+            "apps/mobile/deps",
+            vec!["APP_RULES", "MOBILE_RULES", "LIB_RULES"],
+        ),
+        (
+            "apps/mobile/deps/AGENTS.md",
+            vec!["APP_RULES", "MOBILE_RULES"],
+        ),
+        ("apps/mobile/root", vec![]),
+    ] {
+        let mut out = ReadTool::for_agent()
+            .execute(json!({"path":path}), &h.ctx)
+            .await
+            .unwrap();
+        instructions::attach(&h.ctx, &mut out, |_| true)
+            .await
+            .unwrap();
+        let rules = out
+            .content
+            .lines()
+            .filter(|line| line.ends_with("_RULES") && !line.starts_with("1: "))
+            .collect::<Vec<_>>();
+        assert_eq!(rules, expected);
+        assert!(
+            !out.content.contains("ROOT_ONLY")
+                && !out.content.contains("VENDOR_ONLY")
+                && !out.content.contains("NO_FALLBACK")
+        );
+    }
+    h.write_fixture("vendor/lib/AGENTS.md", "CHANGED_LIB_RULES");
+    let mut out = ReadTool::for_agent()
+        .execute(json!({"path":"other/sub/source"}), &h.ctx)
+        .await
+        .unwrap();
+    instructions::attach(&h.ctx, &mut out, |tag| seen.insert(tag.to_owned()))
+        .await
+        .unwrap();
+    assert!(out.content.contains("CHANGED_LIB_RULES") && !out.content.contains("SUB_RULES"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_guidance_excludes_file_link_target_parents_and_unsafe_leaves() {
+    use opencode_tools::read::instructions;
+    use std::os::unix::fs::symlink;
+
+    let mut h = Harness::new(AgentMode::Plan);
+    h.write_fixture("apps/AGENTS.md", "ACTIVE_RULES");
+    h.write_fixture("apps/package/AGENTS.md", "PACKAGE_RULES");
+    h.write_fixture("vendor/AGENTS.md", "WRONG_TREE");
+    h.write_fixture("vendor/lib/source", "example");
+    h.write_fixture("apps/package/src/CLAUDE.md", "NO_FALLBACK");
+    symlink(
+        h.resolve("vendor/lib/source"),
+        h.resolve("apps/package/src/file"),
+    )
+    .unwrap();
+    symlink(
+        h.resolve("vendor/AGENTS.md"),
+        h.resolve("apps/package/src/AGENTS.md"),
+    )
+    .unwrap();
+    symlink(h.resolve("apps"), h.resolve("alias")).unwrap();
+    h.ctx.working_dir = h.root().join("apps");
+    for path in ["package/src/file", "../alias/package/src/file"] {
+        let mut out = ReadTool::for_agent()
+            .execute(json!({"path":path}), &h.ctx)
+            .await
+            .unwrap();
+        instructions::attach(&h.ctx, &mut out, |_| true)
+            .await
+            .unwrap();
+        assert!(out.content.contains("PACKAGE_RULES"));
+        assert!(
+            !out.content.contains("ACTIVE_RULES")
+                && !out.content.contains("WRONG_TREE")
+                && !out.content.contains("NO_FALLBACK")
+        );
+        assert!(out.content.ends_with("1: example\n"));
+    }
+}
+
+#[tokio::test]
+async fn directory_guidance_drops_replaced_files_after_approval_even_with_identical_metadata() {
+    use opencode_tools::read::instructions;
+    struct Replace(PathBuf);
+    #[async_trait]
+    impl PermissionRequester for Replace {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            assert!(request.target.ends_with("/pkg/AGENTS.md"));
+            let time = self.0.metadata().unwrap().modified().unwrap();
+            std::fs::rename(&self.0, self.0.with_extension("old")).unwrap();
+            std::fs::write(&self.0, "REPLACED").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.0)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            Ok(PermissionDecision::Allow)
+        }
+    }
+    let mut h = Harness::new(AgentMode::Explore);
+    let path = h.write_fixture("pkg/AGENTS.md", "ORIGINAL");
+    h.write_fixture("pkg/CLAUDE.md", "NO_FALLBACK");
+    h.write_fixture("pkg/source", "result");
+    let mut out = ReadTool::for_agent()
+        .execute(json!({"path":"pkg/source"}), &h.ctx)
+        .await
+        .unwrap();
+    h.ctx.permission_requester = Arc::new(Replace(path.clone()));
+    instructions::attach(&h.ctx, &mut out, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "REPLACED");
+    assert_eq!(out.content, "1: result\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_guidance_discards_the_chain_when_an_alias_changes_during_review() {
+    use opencode_tools::read::instructions;
+    use std::os::unix::fs::symlink;
+    struct Redirect {
+        alias: PathBuf,
+        destination: PathBuf,
+    }
+    #[async_trait]
+    impl PermissionRequester for Redirect {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            if request.target.ends_with("/app/deps/AGENTS.md") {
+                std::fs::remove_file(&self.alias).unwrap();
+                symlink(&self.destination, &self.alias).unwrap();
+            } else {
+                assert!(request.target.ends_with("/app/AGENTS.md"));
+            }
+            Ok(PermissionDecision::Allow)
+        }
+    }
+
+    let mut h = Harness::new(AgentMode::Plan);
+    h.write_fixture("app/AGENTS.md", "STALE_PARENT");
+    h.write_fixture("lib/AGENTS.md", "STALE_CHILD");
+    h.write_fixture("lib/file", "original");
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("AGENTS.md"), "EXTERNAL").unwrap();
+    std::fs::write(outside.path().join("file"), "unexpected").unwrap();
+    let alias = h.resolve("app/deps");
+    symlink(h.resolve("lib"), &alias).unwrap();
+    let mut out = ReadTool::for_agent()
+        .execute(json!({"path":"app/deps/file"}), &h.ctx)
+        .await
+        .unwrap();
+    h.ctx.permission_requester = Arc::new(Redirect {
+        alias: alias.clone(),
+        destination: outside.path().to_owned(),
+    });
+    instructions::attach(&h.ctx, &mut out, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(
+        alias.canonicalize().unwrap(),
+        outside.path().canonicalize().unwrap()
+    );
+    assert_eq!(out.content, "1: original\n");
 }
 
 #[tokio::test]

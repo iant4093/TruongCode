@@ -158,6 +158,15 @@ async fn fast_and_recording_file_skill_collisions_keep_only_typed_mentions() {
         }
         assert!(host.state.busy, "{}", rendered_screen(&host.state));
         next_turn(&mut host).await;
+        let rows = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap();
+        let mut expected = opencode_storage::history::RewindWindow::default();
+        expected.include(&rows);
+        assert_eq!(host.state.rewind_window, expected, "{route}");
+        assert!(host.state.prompt_rows.is_empty() && host.state.prompt_times.is_empty());
     }
     assert_eq!(*provider.tiers.lock().unwrap(), [true, true, false]);
     let descriptions = provider.skill_descriptions.lock().unwrap();
@@ -251,6 +260,18 @@ async fn only_rendered_confirmation_can_send_once_and_followups_are_standard() {
         .repository
         .load_messages(host.session_id)
         .unwrap();
+    let mut expected = opencode_storage::history::RewindWindow::default();
+    expected.include(&messages);
+    assert_eq!(host.state.rewind_window, expected);
+    let plain = messages[messages.len() - 2].id;
+    assert_eq!(
+        host.state.prompt_rows.values().copied().collect::<Vec<_>>(),
+        [plain]
+    );
+    assert_eq!(
+        host.state.prompt_times.keys().copied().collect::<Vec<_>>(),
+        [plain]
+    );
     assert!(messages[0]
         .parts
         .iter()

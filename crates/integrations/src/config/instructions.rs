@@ -10,11 +10,14 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use opencode_core::PermissionEffect;
 use serde::{Deserialize, Serialize};
 
 use super::error::ConfigError;
-use super::fs_util::{read_optional_text, read_project_text};
+use super::fs_util::definition::{instruction_identity, FileId};
+use super::fs_util::{read_optional_text, read_project_text, DirectoryPin, PROJECT_FILE_LIMIT};
 use super::paths::ConfigPaths;
 
 /// Instruction filename looked up in the global config directory and in the
@@ -138,6 +141,173 @@ pub fn load_instructions_for(
     }
 
     Ok(combine(files))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Candidate {
+    name: &'static str,
+    physical: PathBuf,
+    id: FileId,
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl Candidate {
+    // Only a missing AGENTS.md permits a CLAUDE.md fallback. Never read
+    // either file while identifying the current source.
+    fn inspect(root: &Path) -> Result<Option<Self>, ()> {
+        for name in [AGENTS_FILENAME, "CLAUDE.md"] {
+            let path = root.join(name);
+            let (meta, id) = match instruction_identity(&path) {
+                Ok(value) => value,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(()),
+            };
+            if !meta.is_file() || meta.len() > PROJECT_FILE_LIMIT {
+                return Err(());
+            }
+            // Case-insensitive filesystems can accept AGENTS.md for an
+            // on-disk agents.md. Check both spellings against the policy
+            // and notice a rename even if the file ID stayed the same.
+            let physical = path.canonicalize().map_err(|_| ())?;
+            if physical.parent() != Some(root)
+                || !physical
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .is_some_and(|f| f.eq_ignore_ascii_case(name))
+            {
+                return Err(());
+            }
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            return Ok(Some(Self {
+                name,
+                physical,
+                id,
+                size: meta.len(),
+                modified: meta.modified().map_err(|_| ())?,
+                #[cfg(unix)]
+                changed: (meta.ctime(), meta.ctime_nsec()),
+            }));
+        }
+        Ok(None)
+    }
+}
+
+/// Retain identities only. No open handles or new source paths survive a turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RootInstructions {
+    logical: PathBuf,
+    canonical: PathBuf,
+    id: FileId,
+    startup: Option<Candidate>,
+}
+
+impl RootInstructions {
+    pub(super) fn capture(root: &Path) -> Option<Self> {
+        let logical = normalize_lexical(&absolutize(root));
+        #[cfg(windows)]
+        if !super::fs_util::local_disk(&logical) {
+            return None;
+        }
+        let canonical = logical.canonicalize().ok()?;
+        #[cfg(windows)]
+        if !super::fs_util::local_disk(&canonical) {
+            return None;
+        }
+        let pin = DirectoryPin::instruction_root(&canonical).ok()?;
+        let id = pin.id().ok()?;
+        let startup = Candidate::inspect(&canonical).ok().flatten();
+        let root = Self {
+            logical,
+            canonical,
+            id,
+            startup,
+        };
+        root.current(&root.logical, &pin).then_some(root)
+    }
+
+    fn current(&self, workspace: &Path, pin: &DirectoryPin) -> bool {
+        self.logical.canonicalize().ok().as_ref() == Some(&self.canonical)
+            && workspace.canonicalize().ok().as_ref() == Some(&self.canonical)
+            && pin.id().ok() == Some(self.id)
+            && DirectoryPin::instruction_root(&self.canonical)
+                .and_then(|current| current.id())
+                .is_ok_and(|id| id == self.id)
+    }
+
+    pub(super) fn refresh(
+        &self,
+        workspace: &Path,
+        files: &[InstructionFile],
+        policy: &impl Fn(&Path, &Path) -> PermissionEffect,
+    ) -> Option<String> {
+        let pin = DirectoryPin::instruction_root(&self.canonical).ok()?;
+        if !self.current(workspace, &pin) {
+            return None;
+        }
+        let mut layers: Vec<_> = files
+            .iter()
+            .filter(|file| file.scope == ConfigScope::Global)
+            .cloned()
+            .collect();
+        let at_root = |file: &InstructionFile| {
+            file.scope == ConfigScope::Project && file.path.parent() == Some(&self.logical)
+        };
+        let candidate = Candidate::inspect(&self.canonical).ok()?;
+        if let Some(source) = &candidate {
+            let path = self.logical.join(source.name);
+            let effect = policy(&path, &source.physical);
+            let global = layers.iter().any(|file| {
+                let global = normalize_lexical(&absolutize(&file.path));
+                global == path || global == source.physical
+            });
+            if !global {
+                match effect {
+                    PermissionEffect::Deny => {}
+                    // Ask is never an automatic read grant. Only keep the
+                    // already loaded text of an unchanged startup source.
+                    PermissionEffect::Ask => {
+                        if candidate == self.startup {
+                            layers.extend(
+                                files
+                                    .iter()
+                                    .filter(|f| at_root(f) && f.path == path)
+                                    .cloned(),
+                            );
+                        }
+                    }
+                    PermissionEffect::Allow => {
+                        if !self.current(workspace, &pin) {
+                            return None;
+                        }
+                        let content = pin.read_instruction(source.name.as_ref(), source.id).ok()?;
+                        layers.push(InstructionFile {
+                            path: path.clone(),
+                            scope: ConfigScope::Project,
+                            content,
+                        });
+                    }
+                }
+            }
+            if effect != policy(&path, &source.physical) {
+                return None;
+            }
+        }
+        if !self.current(workspace, &pin) || Candidate::inspect(&self.canonical).ok()? != candidate
+        {
+            return None;
+        }
+        layers.extend(
+            files
+                .iter()
+                .filter(|file| file.scope == ConfigScope::Project && !at_root(file))
+                .cloned(),
+        );
+        Some(combine(layers).text)
+    }
 }
 
 /// Combine instruction files into the ordered [`Instructions`] value.

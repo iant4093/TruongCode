@@ -85,8 +85,12 @@ impl Directory {
         Ok((meta.dev(), meta.ino()))
     }
 
+    pub(super) fn id(&self) -> io::Result<(u64, u64)> {
+        Self::identity(&self.0)
+    }
+
     pub(super) fn same(&self, other: &Self) -> io::Result<bool> {
-        Ok(Self::identity(&self.0)? == Self::identity(&other.0)?)
+        Ok(self.id()? == other.id()?)
     }
 
     pub(super) fn commit(&self, temp: &OsStr, target: &OsStr, replace: bool) -> io::Result<()> {

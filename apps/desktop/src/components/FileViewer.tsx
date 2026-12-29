@@ -675,14 +675,14 @@ export function FileViewer({
     if (!visible || suspended) findMemory.clear();
     else if (!loading && !findSource) findMemory.forget(path);
   }, [findMemory, path, findSource, loading, suspended, visible]);
+  const currentSource = () => !suspended && !refreshInFlightRef.current && !getContextMenuRequest() &&
+    activePathRef.current === path && file?.path === path && (!tabs || sourceReady) && (currentFile?.() ?? true);
   const find = useFileFind(
     ready && (officeIndex || tableFind || diagram || (!file.binary && (mode === 'source' || markdownFind || readerFind))) ? file : null,
     tabs, markdownFind ? currentMarkdown : readerFind ? currentReader : diagram ? currentDiagram :
       officeIndex ? currentOffice : tableFind ? currentTable : undefined,
     officeIndex, tableFind, diagram,
-    () => !suspended && !refreshInFlightRef.current && !getContextMenuRequest() &&
-      activePathRef.current === path && file?.path === path && (!tabs || sourceReady) && (currentFile?.() ?? true),
-    findSource,
+    currentSource, findSource,
   );
   const pages = useTablePages(tableView, tableColumns, find.tableMatch);
   const cellMenu = useTableCellMenu({
@@ -2271,6 +2271,8 @@ export function FileViewer({
                 </div>
               )}
               <FileSource file={file} context={fileContext} initialLine={line}
+                tabReference={initialColumn === undefined && !fileContext?.comments?.reveal ? findSource?.reference : undefined}
+                currentSource={currentSource}
                 suspended={suspended || (unavailable && !commentOpen)}
                 symbolJump={symbolJump} onCommentOpen={setCommentOpen}
                 onSelectionCommands={(request) => request ? openCommands(request) : finishCommands(false)}

@@ -9,6 +9,17 @@ use zeroize::Zeroizing;
 mod review;
 pub(super) use review::{Review, Selection};
 
+pub(super) fn file_label(file: &UserAttachment) -> (&'static str, &str) {
+    match file {
+        UserAttachment::Image(image) => ("image", image.name.as_deref().unwrap_or("image")),
+        UserAttachment::Document(pdf) => ("PDF", pdf.name.as_deref().unwrap_or("document.pdf")),
+        UserAttachment::Recording(file) => (
+            opencode_core::recording::recording_kind(&file.media_type).unwrap_or("recording"),
+            file.name.as_deref().unwrap_or("recording"),
+        ),
+    }
+}
+
 fn unquote(value: &str) -> &str {
     match value.chars().next() {
         Some(quote @ ('"' | '\'')) => value[1..].strip_suffix(quote).unwrap_or(""),
@@ -96,14 +107,7 @@ impl AppState {
     }
 
     pub(super) fn file_labels(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        self.pending_files.iter().map(|file| match file {
-            UserAttachment::Image(image) => ("image", image.name.as_deref().unwrap_or("image")),
-            UserAttachment::Document(pdf) => ("PDF", pdf.name.as_deref().unwrap_or("document.pdf")),
-            UserAttachment::Recording(file) => (
-                opencode_core::recording::recording_kind(&file.media_type).unwrap_or("recording"),
-                file.name.as_deref().unwrap_or("recording"),
-            ),
-        })
+        self.pending_files.iter().map(file_label)
     }
 
     /// Check the active agent's effective model before taking any text or

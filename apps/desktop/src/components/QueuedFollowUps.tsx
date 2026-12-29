@@ -696,6 +696,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   <button type="button" className="followup-queue-icon followup-queue-steer"
                     data-queue-steer={item.id} title="Review and steer this turn"
                     aria-label={`Review queued prompt ${position} to steer this turn`} disabled={locked || editing}
+                    onMouseDown={keepComposerSelection}
                     onClick={(event) => {
                       if (event.detail > 1) return;
                       restoreSteer.current = item;
@@ -711,6 +712,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   aria-label={`Move queued prompt ${position} up`}
                   title="Move up"
                   disabled={moveDisabled || index === 0}
+                  onMouseDown={keepComposerSelection}
                   onClick={event => drag.move(event.currentTarget, index, 'up')}
                 >
                   <ChevronUp size={13} aria-hidden="true" />
@@ -721,6 +723,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   aria-label={`Move queued prompt ${position} down`}
                   title="Move down"
                   disabled={moveDisabled || index === items.length - 1}
+                  onMouseDown={keepComposerSelection}
                   onClick={event => drag.move(event.currentTarget, index, 'down')}
                 >
                   <ChevronDown size={13} aria-hidden="true" />
@@ -752,6 +755,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   aria-label={`Edit queued prompt ${position}`}
                   title="Edit queued prompt"
                   disabled={locked || editing}
+                  onMouseDown={keepComposerSelection}
                   onClick={() => beginEdit(item)}
                 >
                   <Pencil size={12} strokeWidth={1.8} aria-hidden="true" />

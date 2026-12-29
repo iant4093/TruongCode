@@ -45,12 +45,14 @@ impl AppState {
         if !self.prompt_available() {
             // A disabled enqueue cannot become an unrelated default command
             // (for example F5 opening Skills) while a turn is cancelling.
-            return (picked == Some(Action::QueuePrompt)
-                || self.overlay.is_completion()
-                    && (picked == Some(Action::Skills)
-                        || self.keymap.get(Action::Skills).is_some_and(|binding| {
-                            binding.previous.iter().any(|old| old.matches(stroke))
-                        })))
+            return (matches!(
+                picked,
+                Some(Action::QueuePrompt | Action::UndoTurn | Action::RedoTurn)
+            ) || self.overlay.is_completion()
+                && (picked == Some(Action::Skills)
+                    || self.keymap.get(Action::Skills).is_some_and(|binding| {
+                        binding.previous.iter().any(|old| old.matches(stroke))
+                    })))
             .then(Vec::new);
         }
         if self.overlay.is_completion() && !leader {
@@ -200,6 +202,7 @@ impl AppState {
             Find => return self.shortcut_picker(B::Find),
             Diff => return self.shortcut_picker(B::Diff),
             Aside => return self.shortcut_picker(B::Aside),
+            UndoTurn | RedoTurn => return self.shortcut_turn(action == RedoTurn),
             Queue => return self.shortcut_picker(B::Queue),
             Models => return self.shortcut_picker(B::Model),
             Agents => return self.shortcut_picker(B::Agent),

@@ -97,12 +97,7 @@ impl Tool for WorkspaceRead {
         }
         let mut output = ReadTool::for_agent().execute(args, ctx).await?;
         let mut prior: Option<HashSet<String>> = None;
-        // Startup instructions end at the workspace root. A later cd must
-        // not hide changed or freshly compacted guidance above the file.
-        // The guarded read has already resolved its metadata path absolutely.
-        let mut root_ctx = ctx.clone();
-        root_ctx.working_dir = ctx.workspace_root.clone();
-        instructions::attach(&root_ctx, &mut output, |tag| {
+        instructions::attach_from_workspace(ctx, &mut output, |tag| {
             let seen = prior.get_or_insert_with(|| {
                 self.repository
                     .read_guidance_headers(ctx.session_id, instructions::HEADER)

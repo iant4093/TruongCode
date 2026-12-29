@@ -2063,6 +2063,155 @@ const sourceTabB = '.file-tab-label[aria-label="src/b.rs"]';
 const sourceQuery = () => container.querySelector<HTMLInputElement>('.file-find-bar input');
 const sourceOrdinal = () => container.querySelector('.file-find-bar .find-status')?.textContent;
 
+const linkedRows = () => Array.from(container.querySelectorAll<HTMLElement>('[data-jump-range]'), row => row.dataset.line);
+const linkedLabel = () => container.querySelector('.file-viewer-code')?.getAttribute('aria-description');
+
+async function linkedSourceTabs() {
+  displayed = snapshot({ workspace_path: '/work/demo', messages: [
+    userMessage('user', 'Read two lines'),
+    assistantMessage('request', [toolCallPart('call', 'read', { path: 'src/sample.rs', offset: 2, limit: 2 })]),
+    toolMessage('result', [toolResultPart('call', 'read', '2: two\n3: three')]),
+    assistantMessage('reply', [textPart('[Second](src/b.rs)')]),
+  ] });
+  await act(async () => root.render(createElement(App)));
+  vi.stubGlobal('__TAURI_INTERNALS__', { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } } });
+  bridge.read.mockImplementation(async (path: string) => ({ ...source(path), copy_ticket: snapshotTicket }));
+  await activate(link);
+  await activate('.file-viewer-close');
+  bridge.read.mockResolvedValueOnce(source('src/sample.rs'));
+  await activate('.tool-summary-toggle');
+  await settleCommentFingerprint(() => activate('.tool-open-file'));
+  expect(linkedRows()).toEqual(['2', '3']);
+  expect(document.activeElement).toBe(container.querySelector('[data-line="2"] button'));
+}
+
+it('retains a linked source range passively alongside Find without arming Add to chat', async () => {
+  await linkedSourceTabs();
+  await activate('.file-find-toggle');
+  await localInput(sourceQuery()!, 'e');
+  await localKey(sourceQuery()!, 'Enter');
+  await activate(sourceTabB);
+  expect(linkedRows()).toEqual([]);
+  await settleCommentFingerprint(() => activate(sourceTabA));
+  expect(linkedRows()).toEqual(['2', '3']);
+  expect(linkedLabel()).toBe('Lines 2–3 highlighted');
+  expect(container.querySelector('[data-jump] button')?.getAttribute('aria-description')).toBe(linkedLabel());
+  expect(document.activeElement).toBe(container.querySelector(sourceTabA));
+  expect(container.querySelector('.file-viewer-code [aria-pressed=true]')).toBeNull();
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar button')?.disabled).toBe(true);
+  expect(sourceOrdinal()).toBe('2 of 3');
+  await localKey(sourceQuery()!, 'Escape');
+  await activate(sourceTabB);
+  await settleCommentFingerprint(() => activate(sourceTabA));
+  expect(sourceQuery()).toBeNull();
+  expect(linkedRows()).toEqual(['2', '3']);
+  expect(bridge.read).toHaveBeenCalledTimes(6);
+});
+
+it.each(['content', 'ticket', 'close', 'gutter', 'text', 'hidden'])(
+  'retires a linked source range after a change to %s, even when the original bytes return', async reason => {
+    await linkedSourceTabs();
+    if (reason === 'gutter') await activate('[data-line="1"] button');
+    if (reason === 'text') {
+      const text = container.querySelector('[data-line="1"] .file-viewer-text')!;
+      await act(async () => {
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        const selection = document.getSelection()!;
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.dispatchEvent(new Event('selectionchange'));
+      });
+    }
+    if (reason === 'gutter' || reason === 'text') {
+      expect(container.querySelector('.file-viewer-line[data-selected]')?.getAttribute('data-line')).toBe('1');
+    }
+    await activate(sourceTabB);
+    const file = source('src/sample.rs');
+    if (reason === 'ticket') bridge.read.mockResolvedValueOnce(file);
+    if (reason === 'content') bridge.read.mockResolvedValueOnce({
+      ...file, copy_ticket: snapshotTicket, content: 'one\nsix\nthree\n',
+    });
+    if (reason === 'hidden') {
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+      try {
+        await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+      } finally {
+        hidden.mockRestore();
+      }
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    }
+    if (reason === 'close') {
+      await activate('[aria-label="Close file src/sample.rs"]');
+      await localKey(document.activeElement as HTMLElement, 'T', { ctrlKey: true, shiftKey: true, code: 'KeyT' });
+    } else {
+      await settleCommentFingerprint(() => activate(sourceTabA));
+    }
+    expect(container.querySelector('[data-jump], [data-jump-range], .file-viewer-line[data-selected]')).toBeNull();
+    await activate(sourceTabB);
+    await settleCommentFingerprint(() => activate(sourceTabA));
+    expect(container.querySelector('[data-jump], [data-jump-range], .file-viewer-line[data-selected]')).toBeNull();
+    expect(linkedLabel()).toBeNull();
+  },
+);
+
+it('retains a single source line marker until switching to a rendered view', async () => {
+  await mount('[Second](src/b.rs) [Guide](src/guide.md#L2)');
+  vi.stubGlobal('__TAURI_INTERNALS__', { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } } });
+  bridge.read.mockImplementation(async (path: string) => ({
+    ...(path === 'src/guide.md' ? markdown(path, source(path).content) : source(path)), copy_ticket: snapshotTicket,
+  }));
+  await activate(link);
+  await activate('.file-viewer-close');
+  await settleCommentFingerprint(async () => {
+    await act(async () => container.querySelectorAll<HTMLElement>(link)[1]!.click());
+  });
+  const guide = '.file-tab-label[aria-label="src/guide.md"]';
+  const marker = () => container.querySelector('[data-jump]')?.getAttribute('data-line');
+  expect(marker()).toBe('2');
+  await activate(sourceTabB);
+  await settleCommentFingerprint(() => activate(guide));
+  expect(marker()).toBe('2');
+  expect(linkedRows()).toEqual([]);
+  expect(document.activeElement).toBe(container.querySelector(guide));
+  await activate('[data-file-view-mode=preview]');
+  await activate('[data-file-view-mode=source]');
+  expect(marker()).toBeUndefined();
+  await activate(sourceTabB);
+  await settleCommentFingerprint(() => activate(guide));
+  expect(marker()).toBeUndefined();
+});
+
+it('lets a live gutter selection win before a linked source range can be verified', async () => {
+  await linkedSourceTabs();
+  await activate(sourceTabB);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const original = crypto.subtle.digest.bind(crypto.subtle);
+  const digest = vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (...args) => {
+    await gate;
+    return original(...args);
+  });
+  try {
+    await activate(sourceTabA);
+    expect(digest).toHaveBeenCalled();
+    expect(linkedRows()).toEqual([]);
+    await activate('[data-line="1"] button');
+    await act(async () => {
+      release();
+      await Promise.all(digest.mock.results.map(result => result.value));
+    });
+    expect(linkedRows()).toEqual([]);
+    expect(container.querySelector('.file-viewer-line[data-selected]')?.getAttribute('data-line')).toBe('1');
+  } finally {
+    release();
+    digest.mockRestore();
+  }
+  await activate(sourceTabB);
+  await settleCommentFingerprint(() => activate(sourceTabA));
+  expect(container.querySelector('[data-jump], [data-jump-range], .file-viewer-line[data-selected]')).toBeNull();
+});
+
 async function searchedSourceTabs() {
   await mount('[Second](src/b.rs)', true);
   vi.stubGlobal('__TAURI_INTERNALS__', { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } } });

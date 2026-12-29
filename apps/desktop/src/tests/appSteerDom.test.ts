@@ -348,6 +348,35 @@ it('rejects hidden activation and a changed stored row before steering', async (
   expect(sends()).toEqual([]);
 });
 
+it('keeps the selected draft on queue presses and reorders, but focuses a requested review', async () => {
+  await mount();
+  await take('First');
+  await take('Second');
+  const press = (button: HTMLElement) => {
+    const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    act(() => { button.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  choose(0).focus();
+  expect(press(get('.followup-queue-edit'))).toBe(false);
+  await edit('Hello world');
+  const draft = field();
+  draft.setSelectionRange(2, 7, 'backward');
+  for (const action of ['move-down', 'move-up', 'edit', 'steer']) {
+    const button = get('.followup-queue-' + action + ':enabled');
+    expect(press(button), action).toBe(true);
+    if (action.startsWith('move-')) await act(async () => button.click());
+    expect(queued().map(item => item.text)).toEqual(action === 'move-down' ? ['Second', 'First'] : ['First', 'Second']);
+    expect(confirm()).toBeNull();
+    expect(document.activeElement).toBe(draft);
+    expect([draft.selectionStart, draft.selectionEnd, draft.selectionDirection]).toEqual([2, 7, 'backward']);
+  }
+  await act(async () => choose(0).click());
+  expect(document.activeElement).toBe(get('.followup-steer-preview'));
+  expect(field().value).toBe('Hello world');
+  expect(sends()).toEqual([]);
+});
+
 it('reviews the matching live row beyond a clipped prefix and sends only on separate confirmation', async () => {
   await mount();
   const prefix = 'Repeated introduction. '.repeat(24);

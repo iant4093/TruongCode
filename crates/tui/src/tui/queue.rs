@@ -35,6 +35,13 @@ pub(super) enum QueueAction {
     Move { earlier: bool },
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum QueueFocus {
+    First,
+    Label(usize),
+    Latest,
+}
+
 /// A single request bound to a queue revision. A snapshot guards operations
 /// that clear the composer, and is never included in diagnostics.
 #[derive(Clone, PartialEq)]
@@ -42,7 +49,7 @@ pub struct QueueRequest {
     pub(super) session: Uuid,
     revision: Uuid,
     action: QueueAction,
-    clicked: Option<usize>,
+    focus: QueueFocus,
     row: Option<(usize, Uuid)>,
     draft: Option<String>,
 }
@@ -52,7 +59,7 @@ impl QueueRequest {
         self.action == QueueAction::Inspect { slash: false }
             && self.session == session
             && self.revision == revision
-            && self.clicked == Some(ENTER_LABEL)
+            && self.focus == QueueFocus::Label(ENTER_LABEL)
             && self.row.is_none()
             && self.draft.is_none()
     }
@@ -467,9 +474,17 @@ impl AppState {
     }
 
     pub(super) fn inspect_clicked_prompt(&mut self, index: usize) -> Vec<Effect> {
+        self.focus_queue(QueueFocus::Label(index))
+    }
+
+    pub(super) fn review_latest_queued(&mut self) -> Vec<Effect> {
+        self.focus_queue(QueueFocus::Latest)
+    }
+
+    fn focus_queue(&mut self, focus: QueueFocus) -> Vec<Effect> {
         let mut effects = self.queue_request(QueueAction::Inspect { slash: false });
         if let [Effect::Queue(request)] = effects.as_mut_slice() {
-            request.clicked = Some(index);
+            request.focus = focus;
         }
         effects
     }
@@ -517,7 +532,7 @@ impl AppState {
             session,
             revision: self.followups.revision(),
             action,
-            clicked: None,
+            focus: QueueFocus::First,
             row,
             draft,
         })]
@@ -528,7 +543,7 @@ impl AppState {
             session,
             revision,
             action,
-            clicked,
+            focus,
             row,
             draft,
         } = request;
@@ -574,6 +589,15 @@ impl AppState {
             }
             QueueAction::Inspect { slash } => {
                 let reserved = self.followups.reserved_row(session);
+                let clicked = match focus {
+                    QueueFocus::Label(index) => Some(index),
+                    QueueFocus::Latest
+                        if slash || !self.turn_shortcut_ready() || self.waiting_count() == 0 =>
+                    {
+                        return
+                    }
+                    _ => None,
+                };
                 if clicked.is_some_and(|index| {
                     slash
                         || if index == ENTER_LABEL {
@@ -640,7 +664,7 @@ impl AppState {
                     selected: clicked
                         .filter(|&index| reserved.is_none() && index != ENTER_LABEL)
                         .unwrap_or_default(),
-                    click_wait: clicked.is_some(),
+                    click_wait: focus != QueueFocus::First,
                     deleting: false,
                     confirmation_visible: false,
                     warning: None,
@@ -654,6 +678,11 @@ impl AppState {
                 };
                 if let Some(queue) = self.queued() {
                     menu.filter(queue);
+                }
+                // Filter first so a steer that still owns its row can
+                // never be selected. Wait for this exact row to paint.
+                if focus == QueueFocus::Latest {
+                    menu.selected = menu.matches.len().saturating_sub(1);
                 }
                 self.overlay = Overlay::Queue(menu);
             }

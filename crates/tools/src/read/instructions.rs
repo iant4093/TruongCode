@@ -2,50 +2,152 @@
 //! The caller owns the session/step deduplication policy. An inaccessible or
 //! malformed guidance file must never turn a successful file read into a failure.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use opencode_core::agent::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
 use serde_json::json;
 
 use super::page::Layout;
-use crate::path_guard::{guard_workspace_path, DenyFilter};
+use crate::file_io::linked;
+use crate::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
+use crate::search::Roots;
 
 const MAX_BYTES: usize = 12 * 1024;
 const MAX_LINES: usize = 80;
 pub const HEADER: &str = "[Directory guidance ";
 
-// Only use a fallback when the higher priority file does not exist. In
-// particular a denied AGENTS.md must not silently switch to CLAUDE.md.
-fn candidate(
-    dir: &Path,
-    alias: Option<&Path>,
-    ctx: &ToolContext,
-    filter: &DenyFilter,
-) -> Option<(String, std::path::PathBuf, String)> {
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let path = dir.join(name);
-        let guarded = guard_workspace_path(ctx, path.to_str()?).ok()?;
-        let meta = match std::fs::symlink_metadata(&guarded.logical) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Ok(meta) if meta.is_file() => meta,
-            _ => return None,
+// Only identities cross a permission wait. Do not open the instruction file
+// for reading, or hold a handle to its directory, while permission is pending.
+#[derive(PartialEq, Eq)]
+struct Candidate {
+    file: GuardedPath,
+    folder_id: Roots,
+    file_id: Roots,
+    tag: String,
+}
+
+struct Discovery {
+    ctx: ToolContext,
+    filter: DenyFilter,
+    root: PathBuf,
+    anchor: PathBuf,
+    target: GuardedPath,
+    target_id: Roots,
+    files: Vec<Candidate>,
+}
+
+impl Discovery {
+    fn gather(ctx: ToolContext, path: &str, directory: bool, boundary: &Path) -> Option<Self> {
+        let filter = DenyFilter::new(&ctx, PermissionAction::Read).ok()?;
+        let target = guard_workspace_path(&ctx, path).ok()?;
+        if filter.blocked(&target) || !target.canonical.try_exists().ok()? {
+            return None;
+        }
+        let root = ctx.workspace_root.canonicalize().ok()?;
+        let stop = boundary.canonicalize().ok()?;
+        // A symlinked workspace or a platform prefix can give the workspace
+        // two names. Only the trusted prefix is interchangeable. The path
+        // below it determines which folders the user actually visited.
+        let anchor = [&ctx.workspace_root, &root]
+            .into_iter()
+            .filter(|prefix| target.logical.starts_with(prefix))
+            .max_by_key(|prefix| prefix.components().count())?
+            .clone();
+        let target_id = Roots::inspect(&ctx, &target).ok()?;
+        let mut walk = Self {
+            ctx,
+            filter,
+            root,
+            anchor,
+            target,
+            target_id,
+            files: Vec::new(),
         };
-        if filter.blocked(&guarded)
-            || alias.is_some_and(|dir| !filter.visible(&dir.join(name), &guarded.canonical))
+        let start = if directory {
+            walk.target.logical.as_path()
+        } else {
+            walk.target.logical.parent()?
+        };
+        for dir in start.ancestors().take(32) {
+            if dir == walk.anchor || !dir.starts_with(&walk.anchor) || boundary.starts_with(dir) {
+                break;
+            }
+            let folder = guard_workspace_path(&walk.ctx, dir.to_str()?).ok()?;
+            if folder.canonical == walk.root || stop.starts_with(&folder.canonical) {
+                break;
+            }
+            if let Some(file) = walk.candidate(&folder) {
+                walk.files.push(file);
+            }
+        }
+        Some(walk)
+    }
+
+    // Only absence permits fallback. A denial, a linked instruction file or
+    // the read of AGENTS.md itself must never switch us to CLAUDE.md.
+    fn candidate(&self, folder: &GuardedPath) -> Option<Candidate> {
+        if self.filter.blocked(folder) {
+            return None;
+        }
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            let path = folder.logical.join(name);
+            let file = guard_workspace_path(&self.ctx, path.to_str()?).ok()?;
+            if self.filter.blocked(&file) || file.canonical.parent() != Some(&folder.canonical) {
+                return None;
+            }
+            let meta = match file.logical.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(meta) if meta.is_file() && !linked(&meta) => meta,
+                _ => return None,
+            };
+            let key = format!(
+                "{}:{}:{:?}",
+                normalize_path(&file.canonical),
+                meta.len(),
+                meta.modified().ok()?
+            );
+            return Some(Candidate {
+                folder_id: Roots::inspect(&self.ctx, folder).ok()?,
+                file_id: Roots::inspect(&self.ctx, &file).ok()?,
+                file,
+                tag: blake3::hash(key.as_bytes()).to_hex()[..24].to_string(),
+            });
+        }
+        None
+    }
+
+    // Approval may outlive a symlink, a directory, the original read target
+    // or an instruction file replaced with identical timestamps and size.
+    fn unchanged(&self, indices: impl IntoIterator<Item = usize>) -> Option<()> {
+        let target = guard_workspace_path(&self.ctx, self.target.logical.to_str()?).ok()?;
+        if target != self.target
+            || self.filter.blocked(&target)
+            || Roots::inspect(&self.ctx, &target).ok()? != self.target_id
         {
             return None;
         }
-        let key = format!(
-            "{}:{}:{:?}",
-            normalize_path(&path),
-            meta.len(),
-            meta.modified().ok()?
-        );
-        let tag = blake3::hash(key.as_bytes()).to_hex()[..24].to_string();
-        return Some((normalize_path(&path), guarded.canonical, tag));
+        for index in indices {
+            let expected = self.files.get(index)?;
+            let folder =
+                guard_workspace_path(&self.ctx, expected.file.logical.parent()?.to_str()?).ok()?;
+            if self.candidate(&folder)? != *expected {
+                return None;
+            }
+        }
+        Some(())
     }
-    None
+
+    async fn current(
+        self: &Arc<Self>,
+        indices: impl IntoIterator<Item = usize> + Send + 'static,
+    ) -> bool {
+        let walk = Arc::clone(self);
+        tokio::task::spawn_blocking(move || walk.unchanged(indices).is_some())
+            .await
+            .unwrap_or(false)
+    }
 }
 
 /// `claim` returns false for a file version already visible to this session
@@ -53,79 +155,89 @@ fn candidate(
 pub async fn attach(
     ctx: &ToolContext,
     output: &mut ToolOutput,
+    claim: impl FnMut(&str) -> bool + Send,
+) -> Result<(), ToolError> {
+    attach_below(ctx, &ctx.working_dir, output, claim).await
+}
+
+/// Runtime sessions initially load only the workspace root. Include changed
+/// guidance in a later working directory without changing the caller's cwd
+/// for permission checks, even when recovering from a missing directory.
+pub async fn attach_from_workspace(
+    ctx: &ToolContext,
+    output: &mut ToolOutput,
+    claim: impl FnMut(&str) -> bool + Send,
+) -> Result<(), ToolError> {
+    attach_below(ctx, &ctx.workspace_root, output, claim).await
+}
+
+async fn attach_below(
+    ctx: &ToolContext,
+    boundary: &Path,
+    output: &mut ToolOutput,
     mut claim: impl FnMut(&str) -> bool + Send,
 ) -> Result<(), ToolError> {
     let layout = Layout::take(output);
-    let Some(path) = output.metadata["path"].as_str() else {
+    let Some(path) = output.metadata["path"].as_str().map(str::to_owned) else {
         return Ok(());
     };
-    let Ok(target) = guard_workspace_path(ctx, path) else {
+    let directory = output.metadata["total_entries"].is_number();
+    let context = ctx.clone();
+    let boundary = boundary.to_owned();
+    let found = tokio::task::spawn_blocking(move || {
+        Discovery::gather(context, &path, directory, &boundary)
+    })
+    .await;
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    let Ok(Some(found)) = found else {
         return Ok(());
     };
-    let Ok(root) = std::fs::canonicalize(&ctx.workspace_root) else {
-        return Ok(());
-    };
-    let Ok(cwd) = std::fs::canonicalize(&ctx.working_dir) else {
-        return Ok(());
-    };
-    let Ok(filter) = DenyFilter::new(ctx, PermissionAction::Read) else {
-        return Ok(());
-    };
-    let start = if output.metadata["total_entries"].is_number() {
-        target.canonical.as_path()
-    } else if let Some(dir) = target.canonical.parent() {
-        dir
-    } else {
-        return Ok(());
-    };
-    let dirs: Vec<_> = start
-        .ancestors()
-        .take_while(|dir| dir.starts_with(&root) && *dir != root && !cwd.starts_with(dir))
-        .take(32)
-        .collect();
+    let walk = Arc::new(found);
+    let mut seen = std::collections::HashSet::new();
+    let mut emitted = Vec::new();
     let mut tags = Vec::new();
     let mut guidance = String::new();
-    for dir in dirs.into_iter().rev() {
+    'files: for (index, candidate) in walk.files.iter().enumerate().rev() {
+        let file = &candidate.file;
+        let real = &file.canonical;
+        if *real == walk.target.canonical || !seen.insert(&candidate.tag) || !claim(&candidate.tag)
+        {
+            continue;
+        }
+        let Ok(relative) = file.logical.strip_prefix(&walk.anchor) else {
+            continue;
+        };
+        // A link inside the workspace needs both approvals. An ordinary
+        // path retains the single canonical instruction request.
+        let alias = (walk.root.join(relative) != *real).then_some(&file.logical);
+        for path in alias.into_iter().chain([real]) {
+            if !walk.current([index]).await {
+                continue 'files;
+            }
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            match ctx
+                .check_permission(PermissionAction::Read, normalize_path(path))
+                .await
+            {
+                Ok(()) => {}
+                Err(ToolError::Cancelled) => return Err(ToolError::Cancelled),
+                Err(_) => continue 'files,
+            }
+        }
+        if !walk.current([index]).await {
+            continue;
+        }
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        // Guidance is discovered by physical location, but it must also
-        // respect a deny on the spelling the model used to reach that folder.
-        let alias = target
-            .canonical
-            .strip_prefix(dir)
-            .ok()
-            .and_then(|tail| target.logical.ancestors().nth(tail.components().count()))
-            .filter(|path| *path != dir && path.starts_with(&ctx.workspace_root))
-            .filter(|path| std::fs::canonicalize(path).as_deref().ok() == Some(dir));
-        let Some((logical, real, tag)) = candidate(dir, alias, ctx, &filter) else {
+        let Ok(data) = super::source::bounded(&walk.root, real, MAX_BYTES).await else {
             continue;
         };
-        if real == target.canonical || !claim(&tag) {
-            continue;
-        }
-        match ctx
-            .check_permission(PermissionAction::Read, logical.clone())
-            .await
-        {
-            Ok(()) => {}
-            Err(ToolError::Cancelled) => return Err(ToolError::Cancelled),
-            Err(_) => continue,
-        }
-        // Permission prompts can be open while files move or are replaced.
-        if !matches!(candidate(dir,alias,ctx,&filter),Some((_,current,version)) if current==real && version==tag)
-        {
-            continue;
-        }
-        let Ok(data) = super::source::bounded(&root, &real, MAX_BYTES).await else {
-            continue;
-        };
-        if ctx.cancel.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
-        if !matches!(candidate(dir,alias,ctx,&filter),Some((_,current,version)) if current==real && version==tag)
-            || data.contains(&0)
-        {
+        if data.contains(&0) {
             continue;
         }
         let Ok(text) = std::str::from_utf8(&data) else {
@@ -134,7 +246,7 @@ pub async fn attach(
         if text.trim().is_empty() {
             continue;
         }
-        let relative = normalize_path(real.strip_prefix(&root).unwrap_or(&real));
+        let relative = normalize_path(relative);
         let label = relative.replace(char::is_control, "�");
         let block = format!("Instructions from {label}\n{}\n", text.trim());
         if data.len() > MAX_BYTES
@@ -143,14 +255,22 @@ pub async fn attach(
         {
             let note = format!("Read {label} separately for additional directory instructions.\n");
             if guidance.len() + note.len() <= MAX_BYTES && guidance.lines().count() < MAX_LINES {
+                emitted.push(index);
                 guidance.push_str(&note);
             }
             continue;
         }
-        tags.push(tag);
+        emitted.push(index);
+        tags.push(candidate.tag.as_str());
         guidance.push_str(&block);
     }
-    if !guidance.is_empty() {
+    // A later prompt can invalidate earlier guidance. Validate the whole
+    // selected chain together before handing any of it to the model.
+    let valid = !emitted.is_empty() && walk.current(emitted).await;
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    if valid {
         let prefix = format!(
             "{HEADER}{}]\n{guidance}[End directory guidance]\n",
             tags.join(",")

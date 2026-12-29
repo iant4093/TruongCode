@@ -374,6 +374,60 @@ async fn read_alias_does_not_attach_denied_guidance_or_claim_it_for_sibling_read
     assert_eq!(output.content, original);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn guidance_requires_both_alias_and_physical_approval_before_loading() {
+    use opencode_tools::read::instructions;
+    use PermissionAction::Read;
+    use PermissionEffect::{Allow, Ask, Deny};
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let real = write_file(&root, "real/AGENTS.md", "REVIEWED");
+    write_file(&root, "real/CLAUDE.md", "NO_FALLBACK");
+    write_file(&root, "real/source", "file");
+    std::os::unix::fs::symlink("real", root.join("alias")).unwrap();
+    let alias = root.join("alias/AGENTS.md");
+    let mut ctx = context(&root, Permissions::allowing());
+    for (logical, physical) in [
+        (Ask, Allow),
+        (Allow, Ask),
+        (Deny, Allow),
+        (Allow, Deny),
+        (Allow, Allow),
+    ] {
+        ctx.permission_requester = Arc::new(
+            PermissionEngine::new(
+                ctx.events.clone(),
+                [
+                    path_rule(Read, &root.join("alias/source"), Allow),
+                    path_rule(Read, &alias, logical),
+                    path_rule(Read, &real, physical),
+                ],
+                PermissionMode::NonInteractive,
+            )
+            .unwrap(),
+        );
+        let mut out = ReadTool::for_agent()
+            .execute(json!({"path":"alias/source"}), &ctx)
+            .await
+            .unwrap();
+        let mut claimed = false;
+        instructions::attach(&ctx, &mut out, |_| {
+            claimed = true;
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(claimed, logical != Deny && physical != Deny);
+        assert_eq!(
+            out.content.contains("REVIEWED"),
+            logical == Allow && physical == Allow
+        );
+        assert!(!out.content.contains("NO_FALLBACK"));
+        assert!(out.content.ends_with("1: file\n"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // glob
 // ---------------------------------------------------------------------------

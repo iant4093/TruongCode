@@ -232,6 +232,8 @@ impl Row {
             Action::Native(Builtin::Diff) => Edit::Diff,
             Action::Native(Builtin::Aside) => Edit::Aside,
             Action::Native(Builtin::Queue) => Edit::Queue,
+            Action::UndoTurn => Edit::UndoTurn,
+            Action::RedoTurn(_) => Edit::RedoTurn,
             Action::Native(Builtin::Model) => Edit::Models,
             Action::Native(Builtin::Agent) => Edit::Agents,
             Action::Native(Builtin::Variants) => Edit::Variants,
@@ -298,17 +300,19 @@ impl Row {
             };
         }
         let hint = state.key_hint(id, self.key);
-        // These four remaps add a shortcut. Their fixed Ctrl+Alt chords
-        // stay available if the extra shortcut is disabled or unreachable.
+        // Keep fixed shortcuts and slash commands discoverable when
+        // their optional extra shortcut is disabled or unreachable.
         if hint.is_empty()
             && matches!(
                 self.action,
-                Action::Motion(
-                    TranscriptMotion::HalfPageUp
-                        | TranscriptMotion::HalfPageDown
-                        | TranscriptMotion::LineUp
-                        | TranscriptMotion::LineDown
-                )
+                Action::UndoTurn
+                    | Action::RedoTurn(_)
+                    | Action::Motion(
+                        TranscriptMotion::HalfPageUp
+                            | TranscriptMotion::HalfPageDown
+                            | TranscriptMotion::LineUp
+                            | TranscriptMotion::LineDown
+                    )
             )
         {
             return std::borrow::Cow::Borrowed(self.key);
@@ -384,8 +388,6 @@ impl Row {
             Action::LastPrompt => &["last prompt", "jump to last prompt"],
             Action::Transcript(TranscriptCommand::Summary) => &["session.compaction.toggle"],
             Action::Transcript(TranscriptCommand::CollapseGroup) => &["session.group.collapse"],
-            Action::UndoTurn => &["session.undo"],
-            Action::RedoTurn(_) => &["session.redo"],
             Action::Native(Workers) => &["view subagents"],
             Action::Native(Find) => &["find in session", "search messages"],
             Action::Native(Timeline) => &["session timeline"],
@@ -1060,18 +1062,8 @@ impl AppState {
                 "Ctrl+X H",
             ));
         }
-        add(Row::new(
-            Action::UndoTurn,
-            "Undo turn from a saved prompt",
-            "Session",
-            "/undo turn",
-        ));
-        add(Row::new(
-            Action::RedoTurn(self.reviewable_turn().map(|(id, _)| id)),
-            "Redo turn",
-            "Session",
-            "/redo turn",
-        ));
+        add(self.turn_row(false));
+        add(self.turn_row(true));
         for (action, title, key) in [
             (Action::ClearPrompt, "Clear prompt", ""),
             (Action::StashPrompt, "Stash prompt", "F9"),
@@ -1372,6 +1364,63 @@ impl AppState {
             return Vec::new();
         }
         self.run_native(command)
+    }
+
+    fn turn_row(&self, redo: bool) -> Row {
+        if redo {
+            Row::new(
+                Action::RedoTurn(self.reviewable_turn().map(|(id, _)| id)),
+                "Redo turn",
+                "Session",
+                "/redo turn",
+            )
+        } else {
+            Row::new(
+                Action::UndoTurn,
+                "Undo turn from a saved prompt",
+                "Session",
+                "/undo turn",
+            )
+        }
+    }
+
+    pub(super) fn turn_shortcut_ready(&self) -> bool {
+        self.session_id.is_some()
+            && self.prompt_available()
+            && self.overlay.is_none()
+            && !self.history_barrier
+            && !self.picker_barrier
+            && !self.clipboard_barrier
+            && !self.context_paint_pending()
+            && !self.directory_blurred
+            && !self.selection.active()
+            && !self.terminals.focused()
+            && self.worker_parent.is_none()
+    }
+
+    pub(super) fn shortcut_turn(&mut self, redo: bool) -> Vec<Effect> {
+        if !self.turn_shortcut_ready() {
+            return Vec::new();
+        }
+        // Prefer unsent work even when busy. Cancelling the review
+        // never falls through to undoing delivered history.
+        if !redo && self.queued().is_some() {
+            return self.review_latest_queued();
+        }
+        let row = self.turn_row(redo);
+        if let Some(reason) = row.blocked(self) {
+            self.push_notice(super::state::NoticeKind::Warning, reason);
+        } else if !self.tabs.running.is_empty() || self.goal_run.is_some() {
+            self.push_notice(
+                super::state::NoticeKind::Warning,
+                "Wait for active work to finish.",
+            );
+        } else if let Action::RedoTurn(Some(id)) = row.action {
+            return vec![Effect::ReviewTurnRedo(id)];
+        } else if row.action == Action::UndoTurn {
+            self.open_navigation(true, "");
+        }
+        Vec::new()
     }
 
     pub(super) fn shortcut_export(&mut self, preset: super::export::Preset) -> Vec<Effect> {

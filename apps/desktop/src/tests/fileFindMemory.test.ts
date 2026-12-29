@@ -122,3 +122,70 @@ describe('temporary source tab Find', () => {
     }
   });
 });
+
+describe('temporary linked lines', () => {
+  it('shares proof but keeps a Find dismissal and a linked marker independent', async () => {
+    const state = memory();
+    const prior = state.source(first, tabs, true)!;
+    const digest = vi.spyOn(crypto.subtle, 'digest');
+    try {
+      prior.remember('e', 1);
+      prior.reference.remember(2, 3);
+      expect(await prior.reference.restore()).toBeNull();
+      const current = state.source(read, tabs)!;
+      const pending = current.reference.restore();
+      current.forget();
+      expect(await pending).toEqual({ line: 2, endLine: 3 });
+      expect(await current.restore()).toBeNull();
+      current.remember('e', 0);
+      const find = current.restore();
+      current.reference.forget();
+      expect(await find).toEqual({ query: 'e', occurrence: 0 });
+      expect(await current.reference.restore()).toBeNull();
+      expect(digest).toHaveBeenCalledTimes(2);
+    } finally {
+      digest.mockRestore();
+    }
+  });
+
+  it('discards pending linked markers on selection, replacement, owner loss, hiding or removal', async () => {
+    for (const change of ['select', 'navigate', 'root', 'workspace', 'hide', 'remove', 'forget']) {
+      const state = memory();
+      state.source(first, tabs, true)!.reference.remember(1, 3);
+      const view = state.source({ ...read }, tabs)!.reference;
+      const pending = view.restore();
+      if (change === 'select') view.forget();
+      if (change === 'navigate') view.remember(2);
+      if (change === 'root') state.retain({ ...tabs, root: 'other-chat' });
+      if (change === 'workspace') state.retain({ ...tabs, workspace: '/other' });
+      if (change === 'hide') state.clear();
+      if (change === 'remove') state.retain({ ...tabs, paths: [other], active: other });
+      if (change === 'forget') state.forget(path);
+      expect(await pending).toBeNull();
+      expect(await view.restore()).toEqual(change === 'navigate' ? { line: 2 } : null);
+    }
+  });
+
+  it('requires fresh matching content and dates and refuses invalid positions and unavailable proof', async () => {
+    const state = memory();
+    const view = state.source(read, tabs)!.reference;
+    for (const [line, end] of [[-1, 2], [0, 2], [2, 1], [0.5, 3], [1, NaN], [1, 0x1_0000_0000]] as const) {
+      view.remember(1, 3);
+      view.remember(line, end);
+      expect(await view.restore()).toBeNull();
+    }
+    for (const changed of [{ ...read, content: 'one\nsix\nthree\n' }, { ...read, mtime_ms: 30 }]) {
+      view.remember(1, 3);
+      expect(await state.source(changed, tabs)!.reference.restore()).toBeNull();
+      expect(await view.restore()).toBeNull();
+    }
+    view.remember(1);
+    const digest = vi.spyOn(crypto.subtle, 'digest').mockRejectedValue(new Error('unavailable'));
+    try {
+      expect(await state.source({ ...read }, tabs)!.reference.restore()).toBeNull();
+    } finally {
+      digest.mockRestore();
+    }
+    expect(await view.restore()).toBeNull();
+  });
+});

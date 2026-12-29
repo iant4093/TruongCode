@@ -291,6 +291,76 @@ fn focused_prompt_key_precedes_session_key_and_unbind_closes_the_old_route() {
 }
 
 #[test]
+fn session_turn_palette_hints_follow_the_current_profile_and_keep_slash_fallbacks() {
+    for (profile, undo, redo) in [
+        ("{}", "/undo turn", "/redo turn"),
+        (
+            r#"{"session.undo":"<leader>u","session.redo":"f6"}"#,
+            "Ctrl+X U",
+            "F6",
+        ),
+        (
+            r#"{"session.undo":"none","session.redo":"none"}"#,
+            "/undo turn",
+            "/redo turn",
+        ),
+    ] {
+        let mut s = state(profile);
+        for (query, hint) in [("session.undo", undo), ("session.redo", redo)] {
+            s.open_palette();
+            s.edit_palette_query(Some(query));
+            let Overlay::Palette(menu) = &s.overlay else {
+                panic!("Expected palette")
+            };
+            assert_eq!(menu.rows[menu.selected].shortcut_hint(&s), hint);
+            s.close_palette();
+        }
+    }
+}
+
+#[test]
+fn session_turn_shortcuts_preserve_focus_drafts_and_unanswered_permissions() {
+    let mut s = state(r#"{"session.undo":"f5,<leader>u","session.redo":"f6"}"#);
+    for key in [KeyCode::F(5), KeyCode::F(6)] {
+        s.composer.set_text("keep these words");
+        for shell in [UserShell::Editing, UserShell::Off] {
+            s.user_shell = shell;
+            assert!(press(&mut s, key, NONE).is_empty());
+            assert!(s.overlay.is_none());
+            assert_eq!(s.composer.text(), "keep these words");
+        }
+        s.composer.clear();
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            let event = KeyEvent::new_with_kind(key, NONE, kind);
+            assert!(s.handle_key(event, Instant::now()).is_empty());
+            assert!(s.overlay.is_none());
+        }
+        s.busy = true;
+        assert!(press(&mut s, key, NONE).is_empty());
+        assert!(s.overlay.is_none());
+        s.busy = false;
+        s.open_help();
+        assert!(press(&mut s, key, NONE).is_empty());
+        assert!(matches!(s.overlay, Overlay::Help));
+        s.close_overlay();
+    }
+    assert!(press(&mut s, KeyCode::Char('x'), CTRL).is_empty());
+    let id = Uuid::new_v4();
+    s.present_permission(PermissionRequest {
+        id,
+        session_id: s.session_id.unwrap(),
+        action: PermissionAction::Read,
+        target: "note.txt".into(),
+        description: None,
+    });
+    for key in [KeyCode::Char('u'), KeyCode::F(5), KeyCode::F(6)] {
+        assert!(press(&mut s, key, NONE).is_empty());
+        assert_eq!(s.pending_permission.as_ref().unwrap().request.id, id);
+        assert!(s.overlay.is_none() && s.composer.is_empty());
+    }
+}
+
+#[test]
 fn configured_shortcuts_never_approve_or_take_over_shells_pick_barriers_or_repeats() {
     let mut state =
         state(r#"{"leader":"f11","session.new":"f7,<leader>y","session.tab.close":"ctrl+w"}"#);

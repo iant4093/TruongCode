@@ -219,12 +219,12 @@ async fn change_directory(
     let mut output = ToolOutput::text(format!(
         "Working directory from the next step: {destination}"
     ));
-    // The current directory may have gone away. Start from the known
-    // workspace boundary so absolute recovery still includes guidance.
-    let mut root_ctx = ctx.clone();
-    root_ctx.working_dir = ctx.workspace_root.clone();
-    output.metadata = json!({"path":destination,"total_entries":0});
-    instructions::attach(&root_ctx, &mut output, |_| true).await?;
+    // Walk the reviewed spelling, while the saved cwd and the displayed
+    // destination stay canonical.
+    let logical = reviewed.current_logical(ctx)?;
+    let logical = logical.to_str().ok_or_else(unavailable)?;
+    output.metadata = json!({"path":logical,"total_entries":0});
+    instructions::attach_from_workspace(ctx, &mut output, |_| true).await?;
     output.metadata = json!({"cwd":destination});
     if ctx.cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
@@ -342,13 +342,18 @@ impl ReviewedDirectory {
             && self.pin.is_current()
     }
 
-    pub fn recheck(&self, ctx: &ToolContext) -> Result<(), ToolError> {
-        if super::strip_verbatim_prefix(guard_workspace_path(ctx, &self.input)?.canonical)
-            != self.target
+    fn current_logical(&self, ctx: &ToolContext) -> Result<PathBuf, ToolError> {
+        let path = guard_workspace_path(ctx, &self.input)?;
+        if DenyFilter::new(ctx, PermissionAction::Read)?.blocked(&path)
+            || super::strip_verbatim_prefix(path.canonical) != self.target
             || !self.pin.is_current()
         {
             return Err(unavailable());
         }
-        Ok(())
+        Ok(path.logical)
+    }
+
+    pub fn recheck(&self, ctx: &ToolContext) -> Result<(), ToolError> {
+        self.current_logical(ctx).map(drop)
     }
 }

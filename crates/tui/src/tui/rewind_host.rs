@@ -10,7 +10,10 @@ use crate::tui::{
 };
 use crate::tui::{fork_picker, state::TranscriptEntry};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use opencode_core::{agent::TurnOutcome, FileTracker, Message, MessagePart, Role, TurnStopReason};
+use opencode_core::{
+    agent::{TurnOutcome, UserAttachment},
+    FileTracker, Message, MessagePart, Role, TurnStopReason,
+};
 use opencode_storage::{
     history::{RewindReview, RewindWindow},
     snapshots::RewindPreview,
@@ -336,7 +339,7 @@ impl Host {
     }
 }
 
-// A direct text prompt is visible before the provider runs. Keep only
+// A submitted prompt is visible before the provider runs. Keep only
 // fingerprints while waiting for the matching stream and task to settle.
 pub(super) struct LivePrompt {
     job: u64,
@@ -344,15 +347,133 @@ pub(super) struct LivePrompt {
     session: Uuid,
     index: usize,
     prefix: RewindWindow,
+    editable: bool,
     progress: Arc<Mutex<SavedRows>>,
 }
 
 struct SavedRows {
+    retained: Option<RetainedPrompt>,
     window: RewindWindow,
     first: Option<(Uuid, i64, RewindWindow)>,
     steps: u32,
     last: Option<Uuid>,
     reply_time: Option<i64>,
+}
+
+// A queue drain, paid request or media turn can remain in the retained
+// transcript without becoming reusable plain input. Match each actual
+// payload as well as each drawn row. No bytes, filenames or text survive
+// in these receipts, and no file is read again.
+struct RetainedPrompt {
+    text: Option<blake3::Hash>,
+    files: Vec<RetainedFile>,
+}
+
+struct RetainedFile {
+    caption: blake3::Hash,
+    payload: blake3::Hash,
+}
+
+fn payload(kind: &str, mime: &str, name: Option<&str>, data: &str) -> Option<blake3::Hash> {
+    let mut hash = blake3::Hasher::new();
+    serde_json::to_writer(&mut hash, &(kind, mime, name)).ok()?;
+    hash.update(data.as_bytes());
+    Some(hash.finalize())
+}
+
+impl RetainedPrompt {
+    fn submitted(prompt: &str, files: &[UserAttachment]) -> Option<Self> {
+        let text = (!prompt.is_empty()).then(|| blake3::hash(prompt.as_bytes()));
+        if text.is_none() && files.is_empty() {
+            return None;
+        }
+        let mut markers = Vec::with_capacity(files.len());
+        for file in files {
+            let (kind, name) = crate::tui::attachments::file_label(file);
+            let caption = blake3::hash(format!("[{kind}: {name}]").as_bytes());
+            let payload = match file {
+                UserAttachment::Image(f) => {
+                    payload("image", &f.media_type, f.name.as_deref(), &f.data)
+                }
+                UserAttachment::Document(f) => {
+                    payload("document", &f.media_type, f.name.as_deref(), &f.data)
+                }
+                UserAttachment::Recording(f) => {
+                    let name = opencode_core::recording::sanitize_recording_name(
+                        &f.media_type,
+                        f.name.as_deref(),
+                    );
+                    payload("recording", &f.media_type, Some(&name), &f.data)
+                }
+            }?;
+            markers.push(RetainedFile { caption, payload });
+        }
+        Some(Self {
+            text,
+            files: markers,
+        })
+    }
+
+    fn count(&self) -> usize {
+        usize::from(self.text.is_some()) + self.files.len()
+    }
+
+    fn saved(&self, message: &Message) -> bool {
+        if message.role != Role::User || message.parts.len() != self.count() {
+            return false;
+        }
+        let mut parts = message.parts.iter();
+        if let Some(expected) = self.text {
+            if !matches!(parts.next(), Some(MessagePart::Text{text}) if blake3::hash(text.as_bytes())==expected)
+            {
+                return false;
+            }
+        }
+        parts.zip(&self.files).all(|(part, file)| {
+            let actual = match part {
+                MessagePart::Image {
+                    media_type,
+                    data,
+                    name,
+                } => payload("image", media_type, name.as_deref(), data),
+                MessagePart::Document {
+                    media_type,
+                    data,
+                    name,
+                } => payload("document", media_type, name.as_deref(), data),
+                MessagePart::Recording {
+                    media_type,
+                    data,
+                    name,
+                } => payload("recording", media_type, name.as_deref(), data),
+                _ => None,
+            };
+            actual == Some(file.payload)
+        })
+    }
+
+    fn visible(&self, state: &crate::tui::state::AppState, start: usize) -> bool {
+        (0..self.count()).all(|offset| {
+            let index = start + offset;
+            let Some(TranscriptEntry::User { text }) = state.transcript.get(index) else {
+                return false;
+            };
+            if state.prompt_rows.contains_key(&index) {
+                return false;
+            }
+            let stamp = blake3::hash(text.as_bytes());
+            if let Some(prompt) = self.text.filter(|_| offset == 0) {
+                let partial = !self.files.is_empty();
+                return stamp == prompt
+                    && !state.media_history.contains(index)
+                    && state.partial_prompts.contains(&index) == partial;
+            }
+            let file = &self.files[offset - usize::from(self.text.is_some())];
+            stamp == file.caption
+                && !state.partial_prompts.contains(&index)
+                && state.media_history.is_caption(index, text)
+        })
+    }
 }
 
 // A cancellation never grants a timeline or deletion boundary. Keep just
@@ -396,7 +517,8 @@ impl Host {
         let Some(TranscriptEntry::User { text }) = self.state.transcript.get(live.index) else {
             return;
         };
-        if self.active_job != Some(live.job)
+        if !live.editable
+            || self.active_job != Some(live.job)
             || self.state.prompt_folded(live.index)
             || !reusable_prompt_text(text)
         {
@@ -747,7 +869,15 @@ impl SavedRows {
     fn observe(&mut self, message: &Message) {
         if self.first.is_none() {
             let mut row = RewindWindow::default();
-            row.include(std::slice::from_ref(message));
+            if let Some(proof) = &self.retained {
+                if !proof.saved(message) {
+                    self.retained = None;
+                }
+            } else {
+                // Only editable direct prompts need a separate single-row
+                // fingerprint for interruption or failure recovery.
+                row.include(std::slice::from_ref(message));
+            }
             self.first = Some((message.id, message.created_at, row));
         }
         if message.role == Role::Assistant {
@@ -767,20 +897,35 @@ impl Host {
         &mut self,
         job: u64,
         prompt: &str,
+        files: &[UserAttachment],
+        editable: bool,
     ) -> Option<impl Fn(&Message) + Send + Sync + 'static> {
-        let index = self.state.transcript.len().checked_sub(1)?;
-        if self.state.session_id != Some(self.session_id)
-            || self.state.worker_parent.is_some()
-            || self.state.partial_prompts.contains(&index)
-            || self.state.prompt_rows.contains_key(&index)
-            || !matches!(self.state.transcript.get(index),Some(TranscriptEntry::User{text}) if text==prompt)
-            || !fork_picker::editable_text(prompt)
-            || prompt.trim().is_empty()
-        {
+        if self.state.session_id != Some(self.session_id) || self.state.worker_parent.is_some() {
             return None;
         }
+        let (index, retained) = if editable {
+            let index = self.state.transcript.len().checked_sub(1)?;
+            if !files.is_empty()
+                || self.state.partial_prompts.contains(&index)
+                || self.state.prompt_rows.contains_key(&index)
+                || !matches!(self.state.transcript.get(index),Some(TranscriptEntry::User{text}) if text==prompt)
+                || !fork_picker::editable_text(prompt)
+                || prompt.trim().is_empty()
+            {
+                return None;
+            }
+            (index, None)
+        } else {
+            let retained = RetainedPrompt::submitted(prompt, files)?;
+            let index = self.state.transcript.len().checked_sub(retained.count())?;
+            if !retained.visible(&self.state, index) {
+                return None;
+            }
+            (index, Some(retained))
+        };
         let prefix = self.state.rewind_window.clone();
         let progress = Arc::new(Mutex::new(SavedRows {
+            retained,
             window: prefix.clone(),
             first: None,
             steps: 0,
@@ -788,6 +933,7 @@ impl Host {
             reply_time: None,
         }));
         self.live_prompt = Some(LivePrompt {
+            editable,
             job,
             epoch: self.state.transcript_epoch,
             session: self.session_id,
@@ -809,7 +955,8 @@ impl Host {
         let Some(receipt) = self.live_prompt.take() else {
             return;
         };
-        if receipt.job != job
+        if !receipt.editable
+            || receipt.job != job
             || receipt.epoch != self.state.transcript_epoch
             || receipt.session != self.session_id
             || self.lagged_turn == Some((receipt.session, job, receipt.epoch))
@@ -890,13 +1037,23 @@ impl Host {
         let Some((id, time, first)) = saved.first else {
             return;
         };
+        if id.is_nil() || saved.last != Some(last) || saved.steps != outcome.steps {
+            return;
+        }
+        if !receipt.editable {
+            if saved
+                .retained
+                .is_some_and(|proof| proof.visible(&self.state, receipt.index))
+            {
+                self.state
+                    .retain_live_turn(receipt.index, id, None, saved.window);
+            }
+            return;
+        }
         let Some(TranscriptEntry::User { text }) = self.state.transcript.get(receipt.index) else {
             return;
         };
-        if id.is_nil()
-            || saved.last != Some(last)
-            || saved.steps != outcome.steps
-            || self.state.partial_prompts.contains(&receipt.index)
+        if self.state.partial_prompts.contains(&receipt.index)
             || self.state.prompt_rows.contains_key(&receipt.index)
         {
             return;
@@ -906,7 +1063,7 @@ impl Host {
             return;
         }
         self.state
-            .bind_live_prompt(receipt.index, id, time, saved.window);
+            .retain_live_turn(receipt.index, id, Some(time), saved.window);
         if self.state.prompt_rows.get(&receipt.index) == Some(&id) {
             if let (Some(created), Some(answer)) = (saved.reply_time, outcome.final_text.as_deref())
             {
@@ -922,6 +1079,63 @@ impl Host {
                     self.state.completed_reply = Some((last, created));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod retained_tests {
+    use super::*;
+    use opencode_core::agent::DocumentAttachment;
+
+    #[test]
+    fn identical_attachment_labels_do_not_substitute_for_saved_bytes_or_part_order() {
+        let file = |bytes: &str| {
+            UserAttachment::Document(DocumentAttachment {
+                media_type: "application/pdf".to_owned(),
+                data: bytes.to_owned(),
+                name: Some("brief.pdf".to_owned()),
+            })
+        };
+        let expected = RetainedPrompt::submitted("request", &[file("YXh4"), file("Ynl5")]).unwrap();
+        let part = |bytes: &str| MessagePart::Document {
+            media_type: "application/pdf".to_owned(),
+            data: bytes.to_owned(),
+            name: Some("brief.pdf".to_owned()),
+        };
+        let original = Message::new(
+            Uuid::new_v4(),
+            Role::User,
+            vec![MessagePart::text("request"), part("YXh4"), part("Ynl5")],
+            1,
+        );
+        assert!(expected.saved(&original));
+        for change in [
+            "body", "mime", "name", "order", "role", "text", "extra", "missing",
+        ] {
+            let mut row = original.clone();
+            let MessagePart::Document {
+                data,
+                media_type,
+                name,
+            } = &mut row.parts[1]
+            else {
+                unreachable!()
+            };
+            match change {
+                "body" => *data = "Ynl5".to_owned(),
+                "mime" => *media_type = "different".to_owned(),
+                "name" => *name = None,
+                "order" => row.parts.swap(1, 2),
+                "role" => row.role = Role::Assistant,
+                "text" => row.parts[0] = MessagePart::text("new request"),
+                "extra" => row.parts.push(part("YXh4")),
+                "missing" => {
+                    row.parts.pop();
+                }
+                _ => unreachable!(),
+            }
+            assert!(!expected.saved(&row), "{change}");
         }
     }
 }

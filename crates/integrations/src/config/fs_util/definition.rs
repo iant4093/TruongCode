@@ -23,8 +23,8 @@ mod windows;
 #[cfg(windows)]
 use windows::Directory;
 
-/// Read-only identity check for the explicitly shared directory of a local
-/// server. It grants no file access and exposes no write or creation methods.
+/// Read-only directory pin. Contents can only be opened by the configuration
+/// layer, relative to the checked directory and matching a known file ID.
 pub(crate) struct DirectoryPin(Directory);
 
 impl DirectoryPin {
@@ -37,12 +37,64 @@ impl DirectoryPin {
             .and_then(|current| self.0.same(&current))
             .unwrap_or(false)
     }
+
+    pub(in crate::config) fn instruction_root(path: &Path) -> io::Result<Self> {
+        let root = Directory::open(path)?;
+        #[cfg(windows)]
+        let root = root.instruction_root()?;
+        Ok(Self(root))
+    }
+
+    pub(in crate::config) fn id(&self) -> io::Result<FileId> {
+        self.0.id()
+    }
+
+    pub(in crate::config) fn read_instruction(
+        &self,
+        name: &OsStr,
+        expected: FileId,
+    ) -> io::Result<String> {
+        let file = self.0.file(name, false)?;
+        if file_id(&file)? != expected {
+            return Err(invalid());
+        }
+        read_text(file, super::PROJECT_FILE_LIMIT)
+    }
 }
 
 #[cfg(windows)]
-pub(super) type FileId = (u32, u32, u32);
+pub(in crate::config) type FileId = (u32, u32, u32);
 #[cfg(unix)]
-pub(super) type FileId = (u64, u64);
+pub(in crate::config) type FileId = (u64, u64);
+
+// A metadata probe must never open the instruction file for content.
+pub(in crate::config) fn instruction_identity(path: &Path) -> io::Result<(fs::Metadata, FileId)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(invalid());
+        }
+        let id = (meta.dev(), meta.ino());
+        Ok((meta, id))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        if !super::local_disk(path) {
+            return Err(invalid());
+        }
+        let file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        Ok((file.metadata()?, file_id(&file)?))
+    }
+}
 
 pub(super) fn file_id(file: &File) -> io::Result<FileId> {
     check_file(file)?;

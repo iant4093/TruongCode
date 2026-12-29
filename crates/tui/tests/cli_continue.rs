@@ -3661,6 +3661,89 @@ async fn cd_applies_next_step_and_reopens_with_guidance_without_crossing_session
 }
 
 #[tokio::test]
+async fn cd_and_read_keep_relative_guidance_denials_after_a_directory_change() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file(
+        "opencode.toml",
+        "[permissions]\nread = { 'mobile/AGENTS.md' = 'deny' }\n",
+    );
+    env.write_workspace_file("apps/mobile/AGENTS.md", "DENIED_RULES");
+    env.write_workspace_file("apps/mobile/CLAUDE.md", "NO_FALLBACK");
+    env.write_workspace_file("apps/mobile/src/AGENTS.md", "VISIBLE_RULES");
+    env.write_workspace_file("apps/mobile/src/file", "example");
+    let (tools, _) = directory_run(
+        &env,
+        directory_session(&env),
+        vec![
+            tool_use_turn("change", "cd", &json!({"path":"apps"})),
+            tool_use_turn("view", "read", &json!({"path":"mobile/src/file"})),
+            tool_use_turn("enter", "cd", &json!({"path":"mobile"})),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(tools.len(), 3);
+    assert!(
+        tools.iter().all(|(error, text)| !*error
+            && !text.contains("DENIED_RULES")
+            && !text.contains("NO_FALLBACK")),
+        "{tools:?}"
+    );
+    assert!(tools[1].1.contains("VISIBLE_RULES") && tools[1].1.contains("example"));
+}
+
+#[tokio::test]
+async fn cd_and_read_walk_the_alias_but_save_the_physical_directory() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file(
+        "opencode.toml",
+        "[permissions]\nread = { 'app/deps/AGENTS.md' = 'deny' }\n",
+    );
+    env.write_workspace_file("app/AGENTS.md", "APP_GUIDANCE");
+    env.write_workspace_file("vendor/AGENTS.md", "WRONG_PARENT");
+    env.write_workspace_file("vendor/lib/AGENTS.md", "DENIED_RULES");
+    env.write_workspace_file("vendor/lib/CLAUDE.md", "NO_FALLBACK");
+    env.write_workspace_file("vendor/lib/file", "source");
+    let target = env.workspace.join("vendor/lib");
+    let alias = env.workspace.join("app/deps");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&target, &alias).unwrap();
+    let session = directory_session(&env);
+    let (tools, _) = directory_run(
+        &env,
+        session,
+        vec![
+            tool_use_turn("view", "read", &json!({"path":"app/deps/file"})),
+            tool_use_turn("change", "cd", &json!({"path":"app/deps"})),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(tools.len(), 2);
+    for (error, output) in &tools {
+        assert!(!error && output.contains("APP_GUIDANCE"), "{tools:?}");
+        assert!(
+            !output.contains("WRONG_PARENT")
+                && !output.contains("DENIED_RULES")
+                && !output.contains("NO_FALLBACK")
+        );
+    }
+    assert!(tools[0].1.ends_with("1: source\n"));
+    assert!(tools[1].1.ends_with(&normalize_path(&target)));
+    assert_eq!(
+        env.repository()
+            .session_directory(session, &normalize_path(&env.workspace))
+            .unwrap()
+            .as_deref(),
+        Some("vendor/lib")
+    );
+}
+
+#[tokio::test]
 async fn cd_rejects_outside_missing_duplicate_and_denied_changes() {
     let env = TestEnv::new();
     env.write_project_config("ask");

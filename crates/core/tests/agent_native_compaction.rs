@@ -533,6 +533,31 @@ async fn native_calls_apply_the_same_local_file_and_media_privacy_policy_as_text
 }
 
 #[tokio::test]
+async fn automatic_native_compaction_uses_the_same_explicit_turn_instruction_snapshot() {
+    let id = Uuid::new_v4();
+    let store = Arc::new(Store::default());
+    let provider = Arc::new(Adapter::default());
+    let settings = config(id, &provider, &store).with_compaction_threshold(0.0);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let agent = runner(settings, None).with_turn_system_prompt(move || {
+        Some(format!(
+            "current instructions {}",
+            count.fetch_add(1, Ordering::SeqCst)
+        ))
+    });
+    agent.run_turn("work").await.unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    for stream in [&provider.main, &provider.native] {
+        let requests = stream.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].system_prompt, "current instructions 0");
+    }
+    assert_eq!(agent.config().system_prompt, "trusted system");
+    assert!(store.native_checkpoint(id).unwrap().is_some());
+}
+
+#[tokio::test]
 async fn automatic_native_failure_or_cancellation_never_reaches_an_alternate_summarizer() {
     let id = Uuid::new_v4();
     let store = Arc::new(Store::default());

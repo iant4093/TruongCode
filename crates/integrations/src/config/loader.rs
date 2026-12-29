@@ -9,7 +9,7 @@ use super::agents::{load_custom_agents, CustomAgentDefinition};
 use super::auth::AuthStore;
 use super::commands::{load_commands, CommandDefinition};
 use super::error::ConfigError;
-use super::instructions::{load_instructions_for, Instructions};
+use super::instructions::{load_instructions_for, Instructions, RootInstructions};
 use super::model::{catalog_for, resolve_model, ResolvedModel};
 use super::paths::ConfigPaths;
 use super::prompt::{load_system_prompt, SystemPrompt};
@@ -29,6 +29,7 @@ pub struct LoadedConfig {
     /// Layered `AGENTS.md` instructions (global first, then project root and
     /// nested working-directory ancestors).
     pub instructions: Instructions,
+    root_instructions: Option<RootInstructions>,
     /// Slash commands keyed by command name; project entries override global
     /// entries with the same name.
     pub commands: BTreeMap<String, CommandDefinition>,
@@ -70,6 +71,21 @@ impl Config {
 }
 
 impl LoadedConfig {
+    /// Freeze all startup layers except the workspace root. The returned
+    /// source runs on a blocking thread once per explicit primary turn. Its
+    /// policy receives both logical and physical paths, and only Allow may
+    /// fetch bytes. Ambiguous replacements fail the turn without stale text.
+    pub fn turn_instructions(
+        &self,
+        workspace: &Path,
+        policy: impl Fn(&Path, &Path) -> opencode_core::PermissionEffect + Send + Sync + 'static,
+    ) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+        let root = self.root_instructions.clone();
+        let files = self.instructions.files.clone();
+        let workspace = workspace.to_owned();
+        move || root.as_ref()?.refresh(&workspace, &files, &policy)
+    }
+
     /// An optional trusted (mode, primary) pair for a new, unconfigured chat.
     /// Callers retain saved and explicit choices, including saved Build chats
     /// that have no custom agent sidecar. Plan always means read-only mode
@@ -186,7 +202,11 @@ impl ConfigLoader {
         let paths = &self.paths;
         let config = load_config(paths)?;
         let catalog = catalog_for(paths)?;
+        let root_instructions = RootInstructions::capture(&paths.workspace_root);
         let instructions = load_instructions_for(paths, working_dir.as_ref())?;
+        let root_instructions = root_instructions.filter(|initial| {
+            RootInstructions::capture(&paths.workspace_root).as_ref() == Some(initial)
+        });
         let commands = load_commands(paths)?;
         let skills = load_skills_with_compatibility(paths, config.compatible_skills)?;
         let custom_agents = load_custom_agents(paths)?;
@@ -196,6 +216,7 @@ impl ConfigLoader {
             catalog,
             paths: paths.clone(),
             instructions,
+            root_instructions,
             commands,
             skills,
             custom_agents: custom_agents.agents,

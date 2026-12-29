@@ -30,6 +30,20 @@ fn pin(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(test)]
+#[test]
+fn an_instruction_pin_at_the_drive_root_uses_an_actual_handle() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let root = dir.ancestors().last().unwrap();
+    let first = Directory::open(root).unwrap();
+    assert!(first.id().is_err());
+    let pinned = first.instruction_root().unwrap();
+    let current = Directory::open(root).unwrap().instruction_root().unwrap();
+    assert_eq!(pinned.id().unwrap(), current.id().unwrap());
+    assert!(Directory::open(root).unwrap().id().is_err());
+}
+
 fn wide(path: &Path) -> io::Result<Vec<u16>> {
     let mut text: Vec<_> = path.as_os_str().encode_wide().collect();
     if text.contains(&0) {
@@ -114,10 +128,21 @@ impl Directory {
         ))
     }
 
+    /// A drive root has no file name. Hold its handle only for the
+    /// instruction reader. MCP and history keep their original guards.
+    pub(super) fn instruction_root(mut self) -> io::Result<Self> {
+        if self.handles.is_empty() && self.path.is_absolute() {
+            self.handles.push(pin(&self.path)?);
+        }
+        Ok(self)
+    }
+
+    pub(super) fn id(&self) -> io::Result<(u32, u32, u32)> {
+        Self::identity(self.handles.last().ok_or_else(invalid)?)
+    }
+
     pub(super) fn same(&self, other: &Self) -> io::Result<bool> {
-        Ok(self.path == other.path
-            && Self::identity(self.handles.last().ok_or_else(invalid)?)?
-                == Self::identity(other.handles.last().ok_or_else(invalid)?)?)
+        Ok(self.path == other.path && self.id()? == other.id()?)
     }
 
     pub(super) fn commit(&self, temp: &OsStr, target: &OsStr, replace: bool) -> io::Result<()> {

@@ -78,8 +78,8 @@ use opencode_core::permission::engine::{
     AgentPermissionPolicy, AgentPermissionRequester, PermissionEngine, PermissionMode,
 };
 use opencode_core::permission::{
-    PermissionDecision, PermissionError, PermissionRequest, PermissionRequester, PermissionRule,
-    PermissionScope,
+    PermissionAction, PermissionDecision, PermissionEffect, PermissionError, PermissionRequest,
+    PermissionRequester, PermissionRule, PermissionScope,
 };
 use opencode_core::provider::{Provider, ReasoningEffort};
 use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
@@ -131,6 +131,8 @@ pub(crate) use history_store::validate_history;
 #[cfg(test)]
 mod inspection;
 pub mod interactive_terminal;
+#[cfg(test)]
+mod tests;
 pub use interactive_terminal::TerminalAccess;
 pub(crate) mod interrupt;
 mod language_tools;
@@ -1987,11 +1989,7 @@ impl Runtime {
         if definition.permissions.is_empty() {
             return Arc::clone(&self.permission_requester);
         }
-        let scope = match definition.scope {
-            ConfigScope::Global => PermissionScope::Global,
-            ConfigScope::Project => PermissionScope::Project,
-        };
-        match AgentPermissionPolicy::new(scope, definition.permissions.clone()) {
+        match Self::agent_policy(definition) {
             Ok(policy) => Arc::new(DenialRecordingRequester {
                 inner: Arc::new(AgentPermissionRequester::new(
                     Arc::clone(&self.permission_engine),
@@ -2155,6 +2153,119 @@ impl Runtime {
         Ok((provider, resolved.model.clone()))
     }
 
+    fn agent_policy(
+        definition: &CustomAgentDefinition,
+    ) -> Result<AgentPermissionPolicy, PermissionError> {
+        let scope = match definition.scope {
+            ConfigScope::Global => PermissionScope::Global,
+            ConfigScope::Project => PermissionScope::Project,
+        };
+        AgentPermissionPolicy::new(scope, definition.permissions.clone())
+    }
+
+    // Only an explicit read grant for the actual target may supply new
+    // bytes. A custom primary can narrow it but cannot grant a new read.
+    fn instruction_source(
+        &self,
+        session: &SessionRecord,
+        primary: Option<&ResolvedCustomAgent>,
+        config: &AgentRunnerConfig,
+        prefix: String,
+    ) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+        use opencode_tools::path_guard::DenyFilter;
+        let custom = primary
+            .map(|entry| Self::agent_policy(&entry.definition))
+            .transpose();
+        let allow_reads = config.model.supports_tools != Some(false)
+            && config.tools.iter().any(|tool| tool.name() == "read");
+        let engine = Arc::clone(&self.permission_engine);
+        let base = Arc::clone(&self.permission_requester);
+        let effective = Arc::clone(&config.permission_requester);
+        let root = self.workspace_root.clone();
+        // A project can disable the read tool for the whole chat. That
+        // does not undo the configuration already loaded at startup.
+        // Any further veto (including a specific path or live change)
+        // must still exclude even the startup copy.
+        let only_project_default = |rules: &[PermissionRule]| {
+            let mut denied = rules.iter().filter(|rule| {
+                rule.action == PermissionAction::Read && rule.effect == PermissionEffect::Deny
+            });
+            denied
+                .next()
+                .is_some_and(|rule| rule.scope == PermissionScope::Project && rule.pattern == "*")
+                && denied.next().is_none()
+        };
+        let startup_only = primary.is_none()
+            && Arc::ptr_eq(&base, &effective)
+            && only_project_default(self.loaded.config.permission_rules());
+        let instructions =
+            self.loaded
+                .turn_instructions(&self.workspace_root, move |logical, physical| {
+                    let action = PermissionAction::Read;
+                    let Ok(policy) = &custom else {
+                        return PermissionEffect::Deny;
+                    };
+                    if startup_only && only_project_default(&engine.rules()) {
+                        // Ask reuses the pinned, unchanged source. It cannot
+                        // read new bytes, a replacement or a fallback file.
+                        return PermissionEffect::Ask;
+                    }
+                    for requester in [&base, &effective] {
+                        let Ok(filter) =
+                            DenyFilter::for_workspace(Arc::clone(requester), action, &root)
+                        else {
+                            return PermissionEffect::Deny;
+                        };
+                        if filter.selection_blocked(logical, physical) {
+                            return PermissionEffect::Deny;
+                        }
+                    }
+                    let mut permitted = allow_reads;
+                    for path in [logical, physical] {
+                        let target = opencode_core::normalize_path(path);
+                        let local = policy
+                            .as_ref()
+                            .and_then(|rules| rules.evaluate(action, &target));
+                        match (engine.evaluate(action, &target), local) {
+                            (PermissionEffect::Deny, _) | (_, Some(PermissionEffect::Deny)) => {
+                                return PermissionEffect::Deny
+                            }
+                            (PermissionEffect::Ask, _) | (_, Some(PermissionEffect::Ask)) => {
+                                permitted = false
+                            }
+                            _ => {}
+                        }
+                    }
+                    if permitted {
+                        PermissionEffect::Allow
+                    } else {
+                        PermissionEffect::Ask
+                    }
+                });
+        let repository = self.repository.clone();
+        let key = self.workspace_key.clone();
+        let id = session.id;
+        let created = session.created_at;
+        move || {
+            let current = || {
+                repository
+                    .get_session(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| {
+                        row.parent_id.is_none()
+                            && row.workspace_path == key
+                            && row.created_at == created
+                    })
+            };
+            if !current() {
+                return None;
+            }
+            let text = instructions()?;
+            current().then(|| compose_system_prompt(&prefix, &text))
+        }
+    }
+
     /// The shared body of [`Self::runner_for_agent`],
     /// [`Self::runner_for_agent_with_model`] and [`Self::runner_for_command`].
     /// `runtime_override` forces the effective provider/model for this runner
@@ -2276,7 +2387,7 @@ impl Runtime {
             max_steps_per_turn,
             tools,
             subagent_tool_enabled,
-            system_prompt,
+            prefix,
         ) = match primary {
             Some(primary) => {
                 let tools = filter_primary_tools(&live_tools, &primary.definition.tools);
@@ -2289,7 +2400,7 @@ impl Runtime {
                     Some(override_wiring) => override_wiring,
                     None => (Arc::clone(&primary.provider), primary.model.clone()),
                 };
-                let system_prompt = self.primary_system_prompt(
+                let system_prompt = self.primary_prompt_before_instructions(
                     primary,
                     mcp_section.as_deref(),
                     &model,
@@ -2317,7 +2428,7 @@ impl Runtime {
                 // Build prompt composition (skills, background shells, MCP and
                 // AGENTS.md) but optimizes the base prompt for the effective
                 // model; the session runtime model is unchanged.
-                let system_prompt = self.turn_system_prompt(
+                let system_prompt = self.main_prompt_before_instructions(
                     mcp_section.as_deref(),
                     &model,
                     skill_section(&live_tools, &model).as_deref(),
@@ -2343,6 +2454,7 @@ impl Runtime {
         let child_effort = self
             .chat_effort(None, "build", &model)
             .filter(|effort| *effort != ReasoningEffort::Persistent);
+        let system_prompt = compose_system_prompt(&prefix, &self.loaded.instructions.text);
         let mut config = AgentRunnerConfig::new(session.id, provider, model, system_prompt, store)
             .with_tools(tools)
             .with_workspace(self.workspace_root.clone(), self.workspace_root.clone())
@@ -2435,6 +2547,7 @@ impl Runtime {
                 .iter()
                 .any(|tool| tool.name() == SKILL_TOOL_NAME);
         let mention_policy = config.permission_requester.clone();
+        let source = root_mode.map(|_| self.instruction_source(session, primary, &config, prefix));
         let runner = AgentRunner::new_with_children_and_compaction(
             config,
             Arc::new(self.repository.clone()),
@@ -2461,6 +2574,10 @@ impl Runtime {
         .with_working_directory(Arc::new(move |id, root, launch| {
             cd::current(&cwd_repository, id, root, launch)
         }));
+        let runner = match source {
+            Some(source) => runner.with_turn_system_prompt(source),
+            None => runner,
+        };
         if self.temporary.is_some() {
             runner.with_one_shot_titles()
         } else {
@@ -2475,7 +2592,7 @@ impl Runtime {
     /// section → custom agent prompt body → layered `AGENTS.md` instructions.
     /// Project instructions always stay last and nothing from the default
     /// composition (skills, background shells, MCP, model addenda) is lost.
-    fn primary_system_prompt(
+    fn primary_prompt_before_instructions(
         &self,
         primary: &ResolvedCustomAgent,
         mcp_section: Option<&str>,
@@ -2485,8 +2602,7 @@ impl Runtime {
         let with_mcp = self.main_prompt_before_instructions(mcp_section, model, skills);
         // The custom body goes after skills/background/MCP and **before** the
         // layered AGENTS.md instructions (which always stay last).
-        let with_agent = compose_system_prompt(&with_mcp, &primary.definition.body);
-        compose_system_prompt(&with_agent, &self.loaded.instructions.text)
+        compose_system_prompt(&with_mcp, &primary.definition.body)
     }
 
     /// T98: compose the main-chat system prompt for an arbitrary effective

@@ -166,10 +166,14 @@ impl Host {
         Ok(())
     }
 
-    pub(in crate::tui::app) fn review_turn_redo(&mut self, key: KeyEvent, id: Uuid) {
+    pub(in crate::tui::app) fn review_turn_redo(
+        &mut self,
+        key: KeyEvent,
+        id: Uuid,
+        redo_binding: bool,
+    ) {
         if key.kind != KeyEventKind::Press
-            || key.code != KeyCode::Enter
-            || !key.modifiers.is_empty()
+            || !(redo_binding || key.code == KeyCode::Enter && key.modifiers.is_empty())
             || !self.state.overlay.is_none()
         {
             return;

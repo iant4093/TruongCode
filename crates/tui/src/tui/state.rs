@@ -3009,6 +3009,9 @@ pub struct AppState {
     /// Durable row identities whose text must not be re-applied by a
     /// delayed event after a switch, restore, or lost-event repair.
     restored_rows: HashSet<Uuid>,
+    // Replaying this chat after Undo or Redo must not promote an observed
+    // queue or paid submission into an editable direct prompt.
+    retained_only: HashSet<Uuid>,
     // Transcript indices are append-only until reset. Inline results may
     // outlive a duplicate completion, but inspection needs an exact pair.
     pub(super) paired_outputs: HashMap<usize, Uuid>,
@@ -3380,6 +3383,7 @@ impl AppState {
             turn_finished_seen: true,
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
+            retained_only: HashSet::new(),
             paired_outputs: HashMap::new(),
             saved_review_hint: None,
             first_live_tool: None,
@@ -3753,10 +3757,17 @@ impl AppState {
         repo: &SqliteRepository,
         protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
     ) {
+        let retained =
+            (self.session_id == Some(session.id)).then(|| std::mem::take(&mut self.retained_only));
         let startup_limit = self.mini_replay;
         self.mini_replay = startup_limit.map(|_| messages.len());
         self.begin_saved_session(session, messages, Some(repo), protect);
         self.mini_replay = startup_limit;
+        if let Some(retained) = retained {
+            self.prompt_rows.retain(|_, id| !retained.contains(id));
+            self.prompt_times.retain(|id, _| !retained.contains(id));
+            self.retained_only = retained;
+        }
     }
 
     pub(super) fn begin_session_with(
@@ -3851,6 +3862,7 @@ impl AppState {
         self.close_activity();
         self.tool_pointer = None;
         self.restored_rows.clear();
+        self.retained_only.clear();
         self.bookmark_rows_valid = true;
         self.rewind_window = Default::default();
         self.turn_redo = None;
@@ -4374,18 +4386,24 @@ impl AppState {
         }
     }
 
-    pub(super) fn bind_live_prompt(
+    /// A retained prefix is not necessarily an editable timeline anchor.
+    /// Only direct, complete text prompts carry an editable timestamp.
+    pub(super) fn retain_live_turn(
         &mut self,
         index: usize,
         id: Uuid,
-        created: i64,
+        editable_at: Option<i64>,
         window: opencode_storage::history::RewindWindow,
     ) {
         if !self.restored_rows.insert(id) {
             return;
         }
-        self.prompt_rows.insert(index, id);
-        self.prompt_times.insert(id, (index, created));
+        if let Some(created) = editable_at {
+            self.prompt_rows.insert(index, id);
+            self.prompt_times.insert(id, (index, created));
+        } else {
+            self.retained_only.insert(id);
+        }
         // Never treat a later successful turn as a fresh Mini suffix after
         // an unverified live turn. Doing so could hide retained messages.
         if self

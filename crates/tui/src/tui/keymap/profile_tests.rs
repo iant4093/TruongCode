@@ -31,6 +31,41 @@ fn profile_supports_names_alternates_disabling_and_legacy_identifiers() {
 }
 
 #[test]
+fn session_turn_profile_overrides_prompt_chords_without_stealing_editor_or_queue_actions() {
+    let profile = r#"{"keybinds":{
+        "session.undo":["<leader>u","f5"],
+        "session.redo":"<leader>r",
+        "queued_prompt.undo":"f5",
+        "input.undo":"f5"
+    }}"#;
+    let map: Keymap = serde_json::from_str(profile).unwrap();
+    let undo = Action::from_id("session.undo").unwrap();
+    let redo = Action::from_id("session.redo").unwrap();
+    let f5 = KeyEvent::from(crossterm::event::KeyCode::F(5));
+    assert_eq!(map.queued_action(f5), Some(Action::QueueUndo));
+    assert_eq!(map.bound(Stroke::pressed(f5, false)), Some(Action::Undo));
+    for (action, label, original) in [
+        (undo, "Ctrl+X U", Action::ReopenTab),
+        (redo, "Ctrl+X R", Action::Reload),
+    ] {
+        assert_eq!(Keymap::default().label_for(action, "Ctrl+X"), "Unbound");
+        assert_eq!(map.label_for(action, "Ctrl+X"), label);
+        assert!(!map.label_for(original, "Ctrl+X").contains(label));
+        let reset = map.revised(action, None).unwrap();
+        assert!(reset.label_for(original, "Ctrl+X").contains(label));
+    }
+    for raw in [
+        r#"{"session.undo":"f5","session.redo":"f5"}"#,
+        r#"{"session.undo":"<leader>u","session.tab.reopen":"<leader>u"}"#,
+        r#"{"session.redo":"enter"}"#,
+        r#"{"session.undo":"u"}"#,
+        r#"{"session.undo":"ctrl+q"}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(raw).is_err(), "{raw}");
+    }
+}
+
+#[test]
 fn queued_prompt_profile_scopes_shortcuts_to_the_picker_and_keeps_legacy_names() {
     let raw = r#"{"keybinds":{
         "queued_prompt.undo":[{"name":"f5"},"alt+j"],
