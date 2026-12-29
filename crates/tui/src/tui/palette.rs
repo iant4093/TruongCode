@@ -28,6 +28,7 @@ pub(super) const INVALID: &str = "Use one line of up to 128 characters.";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Native(Builtin),
+    RenameActive,
     CycleVariant,
     Terminal(Control),
     GitDiff(ReviewSource),
@@ -129,7 +130,7 @@ impl Row {
             Tabs => ("Browse open tabs", "Session", "Ctrl+X T"),
             Timeline => ("Jump to a prompt", "Session", ""),
             Find => ("Find messages", "Session", "Ctrl+F"),
-            Rename => ("Rename this chat", "Session", ""),
+            Rename => ("Prepare /rename title", "Session", ""),
             Parent => ("Go to parent chat", "Session", "Ctrl+X ↑"),
             Child => ("Inspect a worker", "Session", "Ctrl+X ↓"),
             Fork => ("Fork conversation", "Session", "Ctrl+X B"),
@@ -220,11 +221,17 @@ impl Row {
     // share the settings opener as a hint, not a searchable row ID.
     fn binding_id(&self) -> Option<&'static str> {
         let binding = match self.action {
+            Action::RenameActive => return Some("session.rename"),
             Action::Native(Builtin::Workers) => Edit::WorkerList,
             Action::Native(Builtin::Status) => Edit::Status,
             Action::Native(Builtin::Stats) => Edit::Stats,
             Action::Native(Builtin::Media) => Edit::Media,
             Action::Native(Builtin::Editor) => Edit::PromptEditor,
+            Action::Native(Builtin::Copy) => match self.command.as_str() {
+                "copy id" => Edit::CopyId,
+                "copy chat" => Edit::CopyChat,
+                _ => Edit::CopyReply,
+            },
             Action::Editor(super::editor_context::Action::Clear, _) => Edit::ClearEditorContext,
             Action::PromptMedia { .. } => Edit::PromptMedia,
             Action::Native(Builtin::Export) => Edit::Export,
@@ -280,6 +287,9 @@ impl Row {
     pub(super) fn shortcut_hint(&self, state: &AppState) -> std::borrow::Cow<'static, str> {
         if self.transcript_command().is_some() {
             return state.fold_key(self.key);
+        }
+        if self.action == Action::Native(Builtin::PasteImage) {
+            return std::borrow::Cow::Owned(state.fixed_leader_hint("y").unwrap_or_default());
         }
         let id = if matches!(self.action, Action::Setting(_)) {
             Edit::Settings.id()
@@ -393,6 +403,12 @@ impl Row {
             Action::Transcript(TranscriptCommand::Summary) => &["session.compaction.toggle"],
             Action::Transcript(TranscriptCommand::CollapseGroup) => &["session.group.collapse"],
             Action::Native(Workers) => &["view subagents"],
+            Action::Native(Copy) if self.command == "copy chat" => &["session_copy", "copy chat"],
+            Action::Native(Copy) if self.command == "copy" => &[
+                "messages_copy",
+                "copy last assistant message",
+                "copy message",
+            ],
             Action::Native(Find) => &["find in session", "search messages"],
             Action::Native(Timeline) => &["session timeline"],
             Action::Native(View) => &["opencode.settings"],
@@ -576,9 +592,10 @@ impl Row {
         {
             return Some("Available in a primary chat.");
         }
-        // A cycle is a second action on the same native picker. Do not
-        // keep a stale entry if a custom command now owns that name.
+        // Derived actions share their native command's ownership. A
+        // custom command can shadow that name while the palette is open.
         let owner = match self.action {
+            Action::RenameActive => Action::Native(Rename),
             Action::CycleVariant => Action::Native(Variants),
             other => other,
         };
@@ -641,6 +658,17 @@ impl Row {
         None
     }
 
+    pub(super) fn live_hint(&self, state: &AppState) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        let hint = self.hint();
+        if self.action == Action::Native(Builtin::PasteImage) {
+            if let Some(key) = state.fixed_leader_hint("y") {
+                return Cow::Owned(format!("{hint} {key} keeps your draft."));
+            }
+        }
+        Cow::Borrowed(hint)
+    }
+
     pub(super) fn hint(&self) -> &'static str {
         match self.action {
             Action::Editor(super::editor_context::Action::Review, _) => {
@@ -664,10 +692,13 @@ impl Row {
             Action::McpPrompts => "Browse connected servers. Fetch and send require separate confirmation.",
             Action::Native(Builtin::Review) => "Compare worktree changes. Mark one file with m, then A to prepare a review draft.",
             Action::Native(Builtin::Init) => "Fill the empty composer. Edit the draft before sending.",
+            Action::Native(Builtin::Copy) if self.command == "copy id" => "Prepare /copy id. Enter again copies the current session ID.",
+            Action::Native(Builtin::Copy) if self.command == "copy chat" => "Prepare /copy chat. Enter again copies loaded user and assistant text.",
+            Action::Native(Builtin::Copy) => "Prepare /copy. Enter again copies the last visible reply.",
             Action::Native(Builtin::Context) => super::excerpt::USAGE,
             Action::Native(Builtin::Reference) => super::excerpt::REFERENCE_USAGE,
             Action::Native(Builtin::PasteImage) => {
-                "Press Enter again to read the local clipboard. Ctrl+X Y keeps your draft."
+                "Press Enter again to read the local clipboard."
             }
             Action::Native(Builtin::Fast) => {
                 "Review price and eligibility. A separate confirmation is required."
@@ -932,6 +963,29 @@ impl AppState {
         };
         for (index, entry) in self.commands.iter().enumerate() {
             match entry.kind {
+                SlashCommandKind::Builtin(Builtin::Rename) => {
+                    add(Row::new(
+                        Action::RenameActive,
+                        "Rename this chat",
+                        "Session",
+                        "/rename",
+                    ));
+                    add(Row::native(Builtin::Rename));
+                }
+                SlashCommandKind::Builtin(Builtin::Copy) => {
+                    add(Row::native(Builtin::Copy));
+                    if !query.is_empty() {
+                        for (command, title) in [
+                            ("copy id", "Copy session ID"),
+                            ("copy chat", "Copy session transcript"),
+                        ] {
+                            let mut row = Row::native(Builtin::Copy);
+                            row.command = command.into();
+                            row.title = title.into();
+                            add(row);
+                        }
+                    }
+                }
                 SlashCommandKind::Builtin(Builtin::Variants) => {
                     add(Row::native(Builtin::Variants));
                     add(Row::new(
@@ -1578,6 +1632,7 @@ impl AppState {
                 | Action::ClearPrompt
                 | Action::StashPrompt
                 | Action::RestorePrompt
+                | Action::RenameActive
                 | Action::Native(Init | Review | PasteImage)
         ) && menu.stash != self.stash_stamp()
         {
@@ -1622,7 +1677,15 @@ impl AppState {
             return Vec::new();
         }
         if row.action == Action::Native(Copy) {
-            self.prepare_copy();
+            use super::state::CopyTarget;
+            match row.command.as_str() {
+                "copy id" => self.prepare_copy_target(CopyTarget::Id),
+                "copy chat" => self.prepare_copy_target(CopyTarget::Chat),
+                _ => self.prepare_copy(),
+            }
+            if row.command != "copy" {
+                self.picker_barrier = true;
+            }
             self.refresh_completion_overlay();
             return Vec::new();
         }
@@ -1643,6 +1706,7 @@ impl AppState {
             Action::GitDiff(source) => return self.request_diff_source(false, source),
             Action::LastDiff => return self.request_diff_scope(false, ReviewSource::Session, true),
             Action::Native(native) => return self.run_native(native),
+            Action::RenameActive => return self.request_active_rename(false),
             Action::CycleVariant => return self.cycle_primary_or_variant(false, true),
             Action::Terminal(control) => {
                 return self.request_terminal(TerminalRequest::Control(control))

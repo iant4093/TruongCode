@@ -4473,14 +4473,22 @@ export function invokeMcpPrompt(
   return invoke<McpPromptResult>('invoke_mcp_prompt', { expectedWorkspace, expected, arguments: args });
 }
 
+/** The visible provider route and the exact chat beneath any agent model override. */
+export interface CompactTarget {
+  chat: EffortTarget;
+  created_at: number;
+  session_model: string;
+  mode: AgentMode;
+}
+
 /**
  * Compact the active session's conversation context now (`/compact`).
  * Resolves to `true` when a new summary was written and `false` when there was
  * nothing left to compact; rejects with a clean string while a turn is running
  * or before a session exists. Call `bootstrap()` afterwards to show the notice.
  */
-export function compactNow(): Promise<boolean> {
-  return invoke<boolean>('compact_now');
+export function compactNow(target: CompactTarget): Promise<boolean> {
+  return invoke<boolean>('compact_now', { target });
 }
 
 /** Restore the latest snapshot of the active (or given) session. Pass `null` for the active session. */

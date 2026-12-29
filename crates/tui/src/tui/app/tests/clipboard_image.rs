@@ -60,6 +60,54 @@ fn blocked(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn image_paste_warnings_never_suggest_copying_the_chat_instead() {
+    for (profile, expected) in [
+        (r#"{}"#, Some("Ctrl+X Y")),
+        (r#"{"leader":"f11"}"#, Some("F11 Y")),
+        (r#"{"messages.copy":"<leader>y"}"#, None),
+        (r#"{"leader":"none"}"#, None),
+    ] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        let verify = |text: &str| {
+            for key in ["Ctrl+X Y", "F11 Y"] {
+                assert_eq!(
+                    text.contains(key),
+                    expected == Some(key),
+                    "{profile} in {text}"
+                );
+            }
+        };
+        host.submit_initial("/paste-image").await;
+        let initial = fork_picker::draw(&mut host, 132, 30);
+        assert!(initial.contains("to read the clipboard"));
+        verify(&initial);
+        host.state.composer.set_text("/paste-image bad");
+        assert!(host.state.typed_paste_image(true).unwrap().is_empty());
+        let malformed = fork_picker::draw(&mut host, 132, 30);
+        assert!(malformed.contains("Use /paste-image alone"));
+        verify(&malformed);
+        host.state.composer.set_text("/paste-image");
+        host.state.prepare_image_command(false);
+        assert!(host.state.typed_paste_image(true).unwrap().is_empty());
+        let copied = fork_picker::draw(&mut host, 132, 30);
+        assert!(copied.contains("Type /paste-image"));
+        verify(&copied);
+        host.state.composer.clear();
+        host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+        host_type(&mut host, "paste-image").await;
+        let Overlay::Palette(menu) = &host.state.overlay else {
+            unreachable!()
+        };
+        let row = &menu.rows[0];
+        assert_eq!(row.shortcut_hint(&host.state), expected.unwrap_or_default());
+        verify(&row.live_hint(&host.state));
+        assert!(host.active_clipboard.is_none() && host.copy_review.is_none());
+    }
+}
+
+#[tokio::test]
 async fn only_explicit_enter_or_leader_reads_clipboard_and_never_auto_sends() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

@@ -5,15 +5,17 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 #[path = "clipboard_host/links.rs"]
 mod links;
 
-use super::{Host, NoticeKind};
+use super::{EditorField, Host, NoticeKind};
 use crate::{
     runtime::aside::Guard,
     tui::{
         clipboard::{
             checked,
             selection::{Action, ReplyHover},
-            DirectoryChoice, DirectoryCopy, DirectoryPointer, DirectorySource, Intent, DIRECT,
+            ChatCopy, DirectoryChoice, DirectoryCopy, DirectoryPointer, DirectorySource, Intent,
+            Stamp, DIRECT,
         },
+        display::TranscriptDisplay,
         export::VisibleText,
         find::{
             self,
@@ -22,6 +24,7 @@ use crate::{
                 Menu, Review, Source,
             },
         },
+        keymap::Keymap,
         state::{CopyTarget, Overlay, TabAction, TranscriptEntry},
         tabs::{Destination, Link},
         workspace::{DirectoryId, WorkspaceAction, WorkspaceList},
@@ -47,6 +50,81 @@ fn safe_mention(guard: &Guard, text: &str, reply: bool) -> bool {
 pub(super) struct ReviewedFolder {
     review: Box<DirectoryCopy>,
     listing: super::directory::Listing,
+}
+
+const CHANGED: &str = "Chat changed or unavailable. Nothing copied.";
+
+pub(super) struct CopyFrame {
+    field: Box<EditorField>,
+    entries: usize,
+    screen: ratatui::layout::Size,
+}
+
+pub(super) struct CopyPrefix {
+    frame: Box<CopyFrame>,
+    at: std::time::Instant,
+    keymap: Keymap,
+    revision: (i64, u64),
+    layout: (Option<usize>, bool),
+    view: TranscriptDisplay,
+    targets: Vec<(CopyTarget, Result<Stamp, &'static str>)>,
+    ticket: Uuid,
+}
+
+impl CopyPrefix {
+    pub(super) fn displaced(&self, host: &Host, key: KeyEvent) -> bool {
+        self.keymap != host.state.keymap
+            && (self.keymap.copy_suffix(key).is_some()
+                || host.state.keymap.copy_suffix(key).is_some())
+    }
+
+    pub(super) fn recognizes(&self, host: &Host, key: KeyEvent) -> bool {
+        host.state.leader_at == Some(self.at)
+            && host.state.leader_pending()
+            && key.kind == KeyEventKind::Press
+            && self.keymap.copy_suffix(key).is_some()
+    }
+
+    fn validate(
+        &self,
+        host: &Host,
+        target: CopyTarget,
+    ) -> Result<(Zeroizing<String>, &Stamp), &'static str> {
+        let state = &host.state;
+        if !state.copy_shortcut_ready()
+            || state.keymap != self.keymap
+            || state.view != self.view
+            || state.transcript.len() != self.frame.entries
+            || (state.mini_replay, state.mini_quiet) != self.layout
+            || host.options.mini_replay != state.mini_replay
+            || !self.frame.field.current(host, false)
+            || !host.history_input_ready()
+            || !host.directory_policy_current()
+        {
+            return Err(CHANGED);
+        }
+        let stamp = self
+            .targets
+            .iter()
+            .find(|(t, _)| *t == target)
+            .ok_or(CHANGED)?
+            .1
+            .as_ref()
+            .map_err(|reason| *reason)?;
+        let guard = host.copy_guard()?;
+        let text = checked(state, target, &guard)?;
+        if !guard.automatic(&text)
+            || target == CopyTarget::Chat && !guard.safe(&host.session_id.to_string())
+        {
+            return Err(crate::tui::clipboard::PRIVATE);
+        }
+        if !stamp.matches(&text)
+            || host.runtime.repository.saved_search_revision().ok() != Some(self.revision)
+        {
+            return Err(CHANGED);
+        }
+        Ok((text, stamp))
+    }
 }
 
 enum CopySurface {
@@ -843,6 +921,150 @@ impl Host {
         };
         self.state.push_notice(kind, notice);
         true
+    }
+
+    pub(super) fn paint_copy_frame(&mut self, screen: ratatui::layout::Size) {
+        self.copy_frame = None;
+        let state = &self.state;
+        if state.keymap.copy_targets().next().is_none()
+            || screen.width < 24
+            || screen.height < 8
+            || !state.chat_frame_ready()
+            || !state.copy_shortcut_ready()
+        {
+            return;
+        }
+        self.copy_frame = EditorField::capture(self, false).map(|field| {
+            Box::new(CopyFrame {
+                field,
+                entries: state.transcript.len(),
+                screen,
+            })
+        });
+    }
+
+    pub(super) fn check_copy_screen(&mut self, screen: ratatui::layout::Size) {
+        if self
+            .copy_frame
+            .as_ref()
+            .is_some_and(|frame| frame.screen != screen)
+        {
+            self.copy_frame = None;
+        }
+        if self
+            .copy_prefix
+            .as_ref()
+            .is_some_and(|prefix| prefix.frame.screen != screen)
+        {
+            self.copy_prefix = None;
+            self.state.interrupt_leader();
+        }
+    }
+
+    /// Only a physical prefix at an idle, visible composer can begin a
+    /// shortcut. Recheck the checkout, loaded projection, policy and
+    /// database when the suffix arrives and again at chat confirmation.
+    pub(super) fn capture_copy_prefix(&mut self) -> Option<Box<CopyPrefix>> {
+        let frame = self.copy_frame.take()?;
+        let state = &self.state;
+        if !state.copy_shortcut_ready()
+            || self.options.mini_replay != state.mini_replay
+            || !frame.field.current(self, false)
+            || frame.entries != state.transcript.len()
+        {
+            return None;
+        }
+        let revision = self.runtime.repository.saved_search_revision().ok()?;
+        Some(Box::new(CopyPrefix {
+            frame,
+            at: state.leader_at?,
+            keymap: state.keymap.clone(),
+            revision,
+            layout: (state.mini_replay, state.mini_quiet),
+            view: state.view,
+            targets: state
+                .keymap
+                .copy_targets()
+                .map(|target| (target, Stamp::capture(state, target)))
+                .collect(),
+            ticket: Uuid::new_v4(),
+        }))
+    }
+
+    pub(super) async fn copy_shortcut_from_key(
+        &mut self,
+        key: KeyEvent,
+        target: CopyTarget,
+        prefix: Option<Box<CopyPrefix>>,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) {
+        let Some(owner) = prefix.filter(|p| {
+            key.kind == KeyEventKind::Press
+                && p.at.elapsed() < p.view.leader_window()
+                && self.state.leader_at.is_none()
+                && p.keymap.copy_suffix(key) == Some(target)
+        }) else {
+            self.state.push_notice(NoticeKind::Warning, CHANGED);
+            return;
+        };
+        match owner.validate(self, target) {
+            Err(reason) => self.state.push_notice(NoticeKind::Warning, reason),
+            Ok((_, stamp)) if target == CopyTarget::Chat => {
+                self.state.overlay = Overlay::ChatCopy(Box::new(ChatCopy {
+                    session: self.session_id,
+                    ticket: owner.ticket,
+                    messages: stamp.messages,
+                    bytes: stamp.bytes,
+                    screen: None,
+                    interrupted: false,
+                }));
+                self.copy_review = Some(owner);
+            }
+            Ok((text, _)) => self.send_copy(&text, false, send).await,
+        }
+    }
+
+    pub(super) async fn chat_copy_from_key(
+        &mut self,
+        key: KeyEvent,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) {
+        let Overlay::ChatCopy(menu) = &self.state.overlay else {
+            return;
+        };
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        self.state.suppress_repeat = true;
+        let confirm = DirectoryCopy::confirms(key);
+        let cancel = key.code == KeyCode::Esc && key.modifiers.is_empty()
+            || key.modifiers == crossterm::event::KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C'));
+        if !confirm && !cancel {
+            return;
+        }
+        let owner = self.copy_review.take().filter(|proof| {
+            menu.screen.is_some()
+                && !menu.interrupted
+                && menu.ticket == proof.ticket
+                && menu.session == self.session_id
+        });
+        let counts = (menu.messages, menu.bytes);
+        self.state.close_overlay();
+        if confirm {
+            let result = owner
+                .as_ref()
+                .ok_or(CHANGED)
+                .and_then(|proof| proof.validate(self, CopyTarget::Chat));
+            match result {
+                Ok((text, stamp)) if (stamp.messages, stamp.bytes) == counts => {
+                    self.send_copy(&text, false, send).await
+                }
+                Ok(_) => self.state.push_notice(NoticeKind::Warning, CHANGED),
+                Err(reason) => self.state.push_notice(NoticeKind::Warning, reason),
+            }
+        }
+        self.state.clipboard_barrier = true;
     }
 
     pub(super) async fn copy_from_key(

@@ -2106,3 +2106,25 @@ fn environment_only_providers_explain_readiness_before_selection_and_never_open_
         assert_eq!(fs::read(&paths.auth_file).unwrap(), before);
     }
 }
+
+#[test]
+fn oversized_hidden_key_never_saves_a_prefix_or_changes_the_selected_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    paths
+        .auth_store()
+        .save_api_key("openai", "synthetic-original")
+        .unwrap();
+    let mut term = launch(root.path(), &paths, &["auth", "login", "openai"]);
+    term.wait("API key for provider `openai`");
+    let key = format!("synthetic-{}\r", "x".repeat(16384));
+    for block in key.as_bytes().chunks(512) {
+        term.send(block);
+    }
+    wait_for_export_exit(&mut term, 1);
+    let output = String::from_utf8_lossy(&term.bytes);
+    assert!(output.contains("exceeds 16384 bytes"));
+    assert!(!output.contains("xxxxxxxx"));
+    private_output(&term);
+    assert!(paths.auth_store().load().unwrap().providers["openai"].api_key == "synthetic-original");
+}

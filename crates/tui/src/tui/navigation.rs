@@ -2,13 +2,128 @@
 //! history, inspect prompt drafts, or forward search text to a provider.
 use super::{
     sessions::validate_session_title,
-    state::{AppState, Effect, NoticeKind, Overlay, RelativeSession, TranscriptEntry, UserShell},
+    state::{
+        AppState, Effect, NoticeKind, Overlay, RelativeSession, TabAction, TranscriptEntry,
+        UserShell,
+    },
 };
 
 use opencode_integrations::config::{ConfigScope, SkillDefinition};
 use opencode_integrations::mcp::McpSkillSource;
 use std::hash::{BuildHasher, RandomState};
 use uuid::Uuid;
+
+// The effect carries only a one-shot id. Neither pasted commands nor a
+// delayed action from another chat can become a direct title write.
+pub(super) struct RenameRequest {
+    ticket: Uuid,
+    source: super::tabs::Row,
+    draft: super::state::stash::Stamp,
+    command: Option<Uuid>,
+    target: RenameTarget,
+}
+
+pub(super) enum RenameTarget {
+    Palette,
+    Editor,
+    Review(String),
+    Apply(String),
+}
+
+impl std::fmt::Debug for RenameRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenameRequest").finish_non_exhaustive()
+    }
+}
+
+impl AppState {
+    fn rename_target(&self, slash: bool) -> Result<RenameTarget, &'static str> {
+        if !slash {
+            return Ok(RenameTarget::Palette);
+        }
+        if self.has_files() {
+            return Err("Attachments kept. Choose Rename this chat from Ctrl+P.");
+        }
+        let text = self.composer.text();
+        if text
+            .chars()
+            .any(|c| c.is_control() || super::fork_picker::unsafe_character(c))
+        {
+            return Err("Use a single line for the title.");
+        }
+        let (name, args) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
+        let direct = self.direct_command_id().is_some()
+            && !self.composer.has_recall_draft()
+            && self.composer.cursor() == self.composer.chars().len()
+            && self.composer.selection().is_none();
+        if !name.eq_ignore_ascii_case("/rename") {
+            // A highlighted completion can open the editor, never write
+            // the unrelated filter that selected it.
+            return Ok(RenameTarget::Palette);
+        }
+        if args.trim().is_empty() {
+            return Ok(if direct {
+                RenameTarget::Editor
+            } else {
+                RenameTarget::Palette
+            });
+        }
+        let title = validate_session_title(args).map_err(|error| error.message())?;
+        if direct {
+            Ok(RenameTarget::Apply(title))
+        } else {
+            Ok(RenameTarget::Review(title))
+        }
+    }
+
+    pub(super) fn request_active_rename(&mut self, slash: bool) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        self.rename_request = None;
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+            return Vec::new();
+        }
+        let Some(source) = super::tabs::Row::active(self).filter(|_| !self.overlay.is_modal())
+        else {
+            self.push_notice(NoticeKind::Warning, "Rename requires an idle primary chat.");
+            return Vec::new();
+        };
+        let target = match self.rename_target(slash) {
+            Ok(target) => target,
+            Err(message) => {
+                self.push_notice(NoticeKind::Warning, message);
+                return Vec::new();
+            }
+        };
+        let ticket = Uuid::new_v4();
+        self.overlay = Overlay::None;
+        self.rename_request = Some(Box::new(RenameRequest {
+            ticket,
+            source,
+            draft: self.stash_stamp(),
+            command: self.direct_command_id(),
+            target,
+        }));
+        vec![Effect::Tab {
+            session: source.id,
+            action: TabAction::RenameActive(ticket),
+        }]
+    }
+
+    pub(super) fn take_active_rename(&mut self, ticket: Uuid) -> Option<RenameTarget> {
+        let request = self.rename_request.take()?;
+        (ticket == request.ticket
+            && self.overlay.is_none()
+            && super::tabs::Row::active(self) == Some(request.source)
+            && self.stash_stamp() == request.draft
+            && self.direct_command_id() == request.command
+            && self
+                .commands
+                .iter()
+                .any(|row| row.name == "rename" && row.is_builtin()))
+        .then_some(request.target)
+    }
+}
 
 /// The public overlay contains labels only. Keep a private, short-lived
 /// fingerprint for each eligible definition so a body-only edit, origin
@@ -610,24 +725,7 @@ impl AppState {
                 self.overlay = Overlay::None;
                 return Some(self.stage_variant(Effect::SetVariant(effort), true));
             }
-            "rename" => {
-                if self.worker_parent.is_some() {
-                    self.worker_notice();
-                } else if let Some(id) = self.session_id {
-                    match validate_session_title(args) {
-                        Ok(title) if !title.chars().any(char::is_control) => {
-                            self.composer.clear();
-                            self.overlay = Overlay::None;
-                            return Some(vec![Effect::RenameSession { id, title }]);
-                        }
-                        Ok(_) => self
-                            .push_notice(NoticeKind::Warning, "Use a single line for the title."),
-                        Err(e) => self.push_notice(NoticeKind::Warning, e.message()),
-                    }
-                } else {
-                    self.push_notice(NoticeKind::Warning, "Open a chat before renaming it.");
-                }
-            }
+            "rename" => return Some(self.request_active_rename(true)),
             _ => return None,
         }
         Some(Vec::new())

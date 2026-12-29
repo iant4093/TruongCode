@@ -84,8 +84,32 @@ impl Intent {
 }
 
 impl AppState {
+    pub(super) fn copy_shortcut_ready(&self) -> bool {
+        self.prompt_shortcut_ready()
+            && !self.busy
+            && !self.has_files()
+            && self.composer.plain_queue_input()
+            && self.can_edit_externally(false)
+            && !matches!(
+                self.composer.chars().iter().find(|c| !c.is_whitespace()),
+                Some('/' | '!')
+            )
+            && self.transcript_width >= 16
+            && self.viewport_rows > 0
+    }
+
     pub(super) fn prepare_copy(&mut self) {
-        self.composer.set_text("/copy");
+        self.prepare_copy_target(CopyTarget::Reply);
+    }
+
+    pub(super) fn prepare_copy_target(&mut self, target: CopyTarget) {
+        let command = match target {
+            CopyTarget::Reply => "/copy",
+            CopyTarget::Id => "/copy id",
+            CopyTarget::Chat => "/copy chat",
+            _ => return,
+        };
+        self.composer.set_text(command);
         self.composer.copy_intent = Intent::current(self);
         self.suppress_repeat = true;
     }
@@ -289,6 +313,7 @@ struct Text {
     // an earlier message must not hide a protected value in a later one.
     visible: Zeroizing<String>,
     previous: Option<Uuid>,
+    messages: usize,
 }
 
 fn projection(raw: &str, literal: bool) -> Result<Zeroizing<String>, &'static str> {
@@ -350,6 +375,7 @@ impl Text {
         if self.output.len() + sep.len() + prefix.len() + text.len() > MAX_BYTES {
             return Err(TOO_LONG);
         }
+        self.messages += usize::from(!continued);
         self.output.push_str(sep);
         self.output.push_str(prefix);
         self.output.push_str(text);
@@ -446,6 +472,49 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
         return Err("No visible text to copy.");
     }
     Ok(out)
+}
+
+/// A leader can outlive a transcript update. Keep only the identity of
+/// each eligible projection, never a retained copy of the clipboard text.
+#[derive(PartialEq, Eq)]
+pub(super) struct Stamp {
+    digest: blake3::Hash,
+    pub(super) messages: usize,
+    pub(super) bytes: usize,
+}
+
+impl Stamp {
+    pub(super) fn capture(state: &AppState, target: CopyTarget) -> Result<Self, &'static str> {
+        let text = collect(state, target)?;
+        Ok(Self {
+            digest: blake3::hash(text.output.as_bytes()),
+            messages: text.messages,
+            bytes: text.output.len(),
+        })
+    }
+
+    pub(super) fn matches(&self, text: &str) -> bool {
+        self.digest == blake3::hash(text.as_bytes())
+    }
+}
+
+/// The terminal can display only the scope and counts. The physical
+/// reader retains the one-shot owner and validates the text again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatCopy {
+    pub(super) session: Uuid,
+    pub(super) ticket: Uuid,
+    pub(super) messages: usize,
+    pub(super) bytes: usize,
+    pub(super) screen: Option<ratatui::layout::Size>,
+    pub(super) interrupted: bool,
+}
+
+impl ChatCopy {
+    pub(super) fn block(&mut self) {
+        self.screen = None;
+        self.interrupted = true;
+    }
 }
 
 pub(super) fn checked(

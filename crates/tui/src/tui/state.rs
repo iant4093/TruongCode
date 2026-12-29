@@ -158,6 +158,8 @@ pub enum TabAction {
     },
     Restore(Uuid),
     Inspect(Uuid),
+    /// Consume a one-shot request to edit the foreground chat title.
+    RenameActive(Uuid),
     Move {
         id: Uuid,
         anchor: Uuid,
@@ -2460,6 +2462,8 @@ pub enum Overlay {
     Aside(Box<super::aside::Menu>),
     /// A foreground-only, billed session goal or its stored progress.
     Goal(Box<super::goal::Menu>),
+    /// Explicit confirmation for the mapped whole-chat copy command.
+    ChatCopy(Box<super::clipboard::ChatCopy>),
     /// Local working directory for an explicit /copy dir.
     DirectoryCopy(Box<super::clipboard::DirectoryCopy>),
     /// Review the exact untrusted path on a private screen before staging.
@@ -2637,6 +2641,7 @@ impl Overlay {
                 | Overlay::Update(_)
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
+                | Overlay::ChatCopy(_)
                 | Overlay::DirectoryCopy(_)
                 | Overlay::AttachmentReview(_)
                 | Overlay::Diagnostics(_)
@@ -2926,6 +2931,7 @@ pub struct AppState {
     pub(super) favorites: super::favorites::Favorites,
     pub(super) model_menu: super::models::ModelMenu,
     variant_request: Option<Box<VariantRequest>>,
+    pub(super) rename_request: Option<Box<super::navigation::RenameRequest>>,
     /// Display controls only, independent from model effort and tool execution.
     pub(super) view: super::display::TranscriptDisplay,
     pub(super) keymap: super::keymap::Keymap,
@@ -3316,6 +3322,7 @@ impl AppState {
             mini_turn: None,
             transcript_epoch: 0,
             variant_request: None,
+            rename_request: None,
             debug: Box::default(),
             workspace_root,
             workspace_name,
@@ -3541,6 +3548,7 @@ impl AppState {
     /// construction.
     pub fn set_active_agent(&mut self, agent: Option<String>) {
         self.variant_request = None;
+        self.rename_request = None;
         self.active_agent = agent;
     }
 
@@ -3787,6 +3795,7 @@ impl AppState {
         protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
     ) {
         self.variant_request = None;
+        self.rename_request = None;
         self.editor_context = None;
         self.debug.reset_session();
         self.file_menu.reset();
@@ -6855,6 +6864,7 @@ impl AppState {
         self.goal_hint = None;
         self.selection.clear();
         self.variant_request = None;
+        self.rename_request = None;
         self.interrupt_queue();
         if matches!(&self.overlay, Overlay::Mcp(menu) if menu.status_only()) {
             self.close_overlay();
@@ -6893,6 +6903,7 @@ impl AppState {
                 | Overlay::Update(_)
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
+                | Overlay::ChatCopy(_)
                 | Overlay::DirectoryCopy(_)
                 | Overlay::AttachmentReview(_)
                 | Overlay::Settings(_)
@@ -6932,6 +6943,7 @@ impl AppState {
                 self.overlay,
                 Overlay::Aside(_)
                     | Overlay::Goal(_)
+                    | Overlay::ChatCopy(_)
                     | Overlay::DirectoryCopy(_)
                     | Overlay::AttachmentReview(_)
                     | Overlay::Skills { .. }
@@ -7392,6 +7404,7 @@ impl AppState {
             | Overlay::Update(_)
             | Overlay::Aside(_)
             | Overlay::Goal(_)
+            | Overlay::ChatCopy(_)
             | Overlay::DirectoryCopy(_)
             | Overlay::AttachmentReview(_)
             | Overlay::PendingSteers(_)
@@ -7646,6 +7659,7 @@ impl AppState {
             | Overlay::Update(_)
             | Overlay::Aside(_)
             | Overlay::Goal(_)
+            | Overlay::ChatCopy(_)
             | Overlay::DirectoryCopy(_)
             | Overlay::AttachmentReview(_)
             | Overlay::Diagnostics(_)
@@ -7737,6 +7751,7 @@ impl AppState {
 
     pub(super) fn clear_variant_request(&mut self) {
         self.variant_request = None;
+        self.rename_request = None;
     }
 
     pub(super) fn stage_variant(&mut self, effect: Effect, typed: bool) -> Vec<Effect> {
@@ -7822,6 +7837,7 @@ impl AppState {
                 if !matches!(
                     builtin,
                     BuiltinCommand::Fork
+                        | BuiltinCommand::Rename
                         | BuiltinCommand::Context
                         | BuiltinCommand::Init
                         | BuiltinCommand::Review
@@ -8001,7 +8017,8 @@ impl AppState {
                         self.prepare_context_command();
                         Vec::new()
                     }
-                    BuiltinCommand::Rename | BuiltinCommand::Detach => {
+                    BuiltinCommand::Rename => self.request_active_rename(true),
+                    BuiltinCommand::Detach => {
                         self.composer.set_text(&format!("/{} ", builtin.name()));
                         Vec::new()
                     }

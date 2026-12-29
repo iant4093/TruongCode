@@ -3,6 +3,7 @@
 use super::{load_replay, Host, NoticeKind, Overlay, SessionRecord, SqliteRepository, Uuid};
 use crate::tui::{
     lineage::{Picker, Row},
+    navigation::RenameTarget,
     sessions::{validate_session_title, SessionTitleEditor},
     state::TabAction,
     tabs::{
@@ -72,6 +73,18 @@ impl Host {
         {
             return None;
         }
+        if let Some(draft) = self
+            .state
+            .tabs
+            .rename
+            .as_ref()
+            .and_then(|edit| edit.chat_draft.as_ref())
+        {
+            if *draft != self.state.stash_stamp() {
+                return None;
+            }
+            return self.active_title_row(frame.row.id);
+        }
         let tab = self.state.tabs.find(frame.row.id)?;
         let guard = self.tab_action_guard()?;
         let row = self.current_tab_row(tab, &guard)?;
@@ -81,8 +94,16 @@ impl Host {
     // A clipped-title preview and a deliberate picker action both need
     // the same visible, unarchived row and current private data directory.
     fn current_tab_row(&self, tab: &Tab, guard: &super::Guard) -> Option<SessionRecord> {
+        self.current_tab_row_in(tab, guard, self.state.tabs.memory.as_ref()?)
+    }
+
+    fn current_tab_row_in(
+        &self,
+        tab: &Tab,
+        guard: &super::Guard,
+        store: &Store,
+    ) -> Option<SessionRecord> {
         let entry = tab.remembered()?;
-        let store = self.state.tabs.memory.as_ref()?;
         let repo = &self.runtime.repository;
         let revision = repo.saved_search_revision().ok()?;
         if !store.is_current(&self.runtime) || self.remembered_owners(&[entry])? != [entry] {
@@ -251,11 +272,94 @@ impl Host {
                 row: frame.row,
                 editor: SessionTitleEditor::prefilled(&record.title),
                 original: record,
+                chat_draft: None,
                 guard,
                 error: None,
             }));
         }
         true
+    }
+
+    fn active_title_row(&self, id: Uuid) -> Option<(SessionRecord, super::Guard)> {
+        if id != self.session_id
+            || !self.directory_owner()
+            || self.active_clipboard.is_some()
+            || !self.live_tabs.is_empty()
+        {
+            return None;
+        }
+        let tab = self.state.tabs.find(id)?;
+        let guard = super::Guard::new(&self.runtime, &self.secret_store).ok()?;
+        // A direct command can run before the terminal restores the strip.
+        // Use the original directory handles whenever they are already bound.
+        let opened;
+        let store = match &self.state.tabs.memory {
+            Some(store) => store,
+            None => {
+                opened = Store::open(&self.runtime)?;
+                &opened
+            }
+        };
+        let record = self.current_tab_row_in(tab, &guard, store)?;
+        (record.mode == self.state.mode
+            && record.model_id == self.state.model_id
+            && record.title == self.state.session_title
+            && guard.safe(&record.title))
+        .then_some((record, guard))
+    }
+
+    pub(super) fn rename_active(
+        &mut self,
+        session: Uuid,
+        target: RenameTarget,
+    ) -> Result<(), &'static str> {
+        self.check_tab_origin(session)?;
+        let (record, guard) = self.active_title_row(session).ok_or(STALE)?;
+        let (title, consume) = match target {
+            RenameTarget::Palette => (record.title.as_str(), false),
+            RenameTarget::Editor => (record.title.as_str(), true),
+            RenameTarget::Review(ref text) => (text.as_str(), false),
+            RenameTarget::Apply(ref text) => {
+                if !guard.safe(text) {
+                    return Err("Cannot save a name containing protected text.");
+                }
+                if text != &record.title {
+                    let updated = self
+                        .runtime
+                        .repository
+                        .rename_reviewed_session(&record, text)
+                        .map_err(|_| "Could not rename the current chat.")?
+                        .ok_or(STALE)?;
+                    self.state.session_renamed(&updated);
+                }
+                self.state.composer.clear();
+                return Ok(());
+            }
+        };
+        if !guard.safe(title) {
+            return Err("Cannot display a name containing protected text.");
+        }
+        let editor = SessionTitleEditor::prefilled(title);
+        self.state.browse_tabs(String::new(), Some(session), false);
+        let Some(row) =
+            crate::tui::tabs::Row::selected(&self.state).filter(|row| row.id == session)
+        else {
+            self.state.close_overlay();
+            return Err(STALE);
+        };
+        self.state.tab_mention = None;
+        if consume {
+            self.state.composer.clear();
+        }
+        self.state.tabs.rename = Some(Box::new(Rename {
+            row,
+            editor,
+            original: record,
+            chat_draft: Some(self.state.stash_stamp()),
+            guard,
+            error: None,
+        }));
+        Ok(())
     }
 
     fn end_picker_action(&mut self, kind: NoticeKind, message: &'static str) {
@@ -291,7 +395,13 @@ impl Host {
             return;
         }
         if title == record.title {
-            self.state.tabs.rename = None;
+            if rename.chat_draft.is_some() {
+                self.state.close_overlay();
+                self.state.clipboard_barrier = true;
+                self.state.suppress_repeat = true;
+            } else {
+                self.state.tabs.rename = None;
+            }
             return;
         }
         match self
@@ -743,6 +853,24 @@ impl Host {
         }
     }
 
+    // Persisting mode or model changes advances updated_at. Keep the
+    // visible tab current without importing a concurrent title or owner.
+    pub(super) fn remember_title_revision(&mut self, row: &SessionRecord) {
+        if row.id == self.session_id
+            && self.state.session_id == Some(row.id)
+            && row.parent_id.is_none()
+            && row.workspace_path == self.runtime.workspace_key
+            && row.title == self.state.session_title
+            && self
+                .state
+                .tabs
+                .find(row.id)
+                .is_some_and(|tab| tab.title == crate::tui::tabs::title_text(&row.title))
+        {
+            self.state.tabs.rename(row);
+        }
+    }
+
     pub(super) fn remember_tab_update(&mut self) {
         if let Ok(Some(row)) = self.runtime.repository.get_session(self.session_id) {
             if row.workspace_path == self.runtime.workspace_key {
@@ -870,7 +998,7 @@ impl Host {
                 return Ok(());
             }
             TabAction::Select(id) => (self.state.tabs.find(id).ok_or(STALE)?.id, false),
-            TabAction::Slot(_) => return Err(STALE),
+            TabAction::Slot(_) | TabAction::RenameActive(_) => return Err(STALE),
             TabAction::Cycle { reverse, unread } => {
                 let Some(id) = self.state.tabs.cycle(session, reverse, unread) else {
                     let text = if unread {

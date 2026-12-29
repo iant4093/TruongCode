@@ -951,7 +951,7 @@ import {
   type MediaChange, type SavedMarks,
 } from './lib/attachmentMentions';
 import {
-  changedInputs, composerEmpty, hasUnsent, keepRejectedDraft, ownsRejectedDraft, rejectedDraft, recoveryFull, sameSubmission,
+  appendedDraftText, changedInputs, composerEmpty, hasUnsent, keepRejectedDraft, ownsRejectedDraft, rejectedDraft, recoveryFull, sameSubmission,
   type AttachmentRead, type RejectedDraft, type UnsentMessage,
 } from './lib/sendRecovery';
 import {
@@ -959,7 +959,7 @@ import {
   queueFiles, type QueuedFiles,
 } from './lib/queuedFiles';
 import {
-  afterExternalEdit, canHoldFiles, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
+  afterExternalEdit, appendedFiles, canHoldFiles, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
   reconcileAttachments, stillSaved, visibleForHold, withoutQuotes, type ParkedFiles,
 } from './lib/parkedAttachments';
 import {
@@ -2930,7 +2930,7 @@ export function App() {
     // A permission, question or secret prompt always takes priority. Closing
     // the inspector also abandons any pending result from its native picker.
     if (next.usageSession && (next.board.activeSessionId !== next.usageSession ||
-        next.board.workspacePath !== ref.current.board.workspacePath ||
+        !sameSelectionOwner(next.board, ref.current.board) ||
         next.preferences.activeTabId !== ref.current.preferences.activeTabId ||
         next.board.activeSession?.created_at !== ref.current.board.activeSession?.created_at ||
         next.paletteOpen || usageBlocked(next))) {
@@ -6179,14 +6179,16 @@ export function App() {
   // origin. A previous move can accept another row in this exact editor,
   // but its joined text must never inherit global history eligibility.
   const movedDraftRevision = useRef<number | undefined>(undefined);
-  function acceptsQueueDraft(s: AppState) {
-    const session = s.board.activeSessionId;
+  function acceptsDraftText(s: AppState) {
     return plainEditor(s) && !s.fast && !s.mcpBinding && !currentParkedFiles(s) &&
-      !s.rejected.some(row => ownsRejectedDraft(s, row)) &&
-      (!session || snapshotAllowed(s)) &&
-      (!s.draft || !!s.authoredDraft || s.composerRevision === movedDraftRevision.current) &&
+      (!s.board.activeSessionId || snapshotAllowed(s)) &&
       !directSteers.recovery.some(entry => steerChatDisplayed(s.board, entry)) &&
       !Array.from(directSteers.pending).some(entry => steerChatDisplayed(s.board, entry));
+  }
+
+  function acceptsQueueDraft(s: AppState) {
+    return acceptsDraftText(s) && !s.rejected.some(row => ownsRejectedDraft(s, row)) &&
+      (!s.draft || !!s.authoredDraft || s.composerRevision === movedDraftRevision.current);
   }
 
   function returnQueuedDraft(item: QueuedPrompt, owner: QueueTarget, revision: number) {
@@ -10422,17 +10424,31 @@ export function App() {
   }
 
   // --- Commands ------------------------------------------------------------
-  function canRestoreDraft(s: AppState, failed: RejectedDraft) {
-    return ownsRejectedDraft(s, failed) && composerEmpty(s) && !s.board.busy &&
+  function canReturnDraft(s: AppState, failed: RejectedDraft) {
+    return ownsRejectedDraft(s, failed) && !s.board.busy &&
       s.view === 'workbench' && !s.shellMode && !settingsActionLocked(s) &&
       !s.fast && workerParentId(s.board) === null &&
       (failed.activeSessionId === null || (s.board.activeSession?.id === failed.activeSessionId &&
         !s.pendingDelete?.hiddenIds.includes(failed.activeSessionId)));
   }
 
-  function restoreDraft(s: AppState, failed: RejectedDraft): AppState {
+  function canRestoreDraft(s: AppState, failed: RejectedDraft) {
+    return composerEmpty(s) && canReturnDraft(s, failed);
+  }
+
+  function heldAppendText(s: AppState, row: UnsentMessage) {
+    const id = row.activeSessionId;
+    if (!id || !row.heldForReview || !s.authoredDraft || !canReturnDraft(s, row) || !ownsHeldFollowUp(s, row) ||
+        runningSessionIdsOf(s.board).includes(id) || s.queuedFiles || !acceptsDraftText(s) ||
+        s.rejected.some(other => !other.heldForReview && ownsRejectedDraft(s, other)) ||
+        !queueRemovalAvailable(s) || allSessionPrompts(queuesRef.current, id).some(item => item.sending || item.delivery)) return;
+    return appendedDraftText(s.draft, row);
+  }
+
+  function restoreDraft(s: AppState, failed: RejectedDraft, content = failed): AppState {
     return checkSourceQuotes({
-      ...s, draft: failed.draft, pendingAttachments: failed.pendingAttachments, quotes: failed.quotes,
+      ...s, draft: content.draft, pendingAttachments: content.pendingAttachments, quotes: content.quotes,
+      authoredDraft: undefined,
       fast: null, historyCursor: null, historyDraft: '', focusSignal: s.focusSignal + 1,
       rejected: s.rejected.filter(row => row !== failed),
     }, { retry: true, ...savedQuoteRecords });
@@ -10584,9 +10600,9 @@ export function App() {
       pushToast('warning', 'Could not hold this message. Your draft and attachments are unchanged.');
       return;
     }
-    const held: UnsentMessage = {
+    const held: UnsentMessage = Object.freeze({
       ...original, pendingAttachments: files, heldForReview: true, sequence: ++rejectionSequence.current,
-    };
+    });
     update(cur => {
       const next = { ...cur, rejected: [held, ...cur.rejected], draft: '', pendingAttachments: [], quotes: [],
         historyDraft: '', focusSignal: cur.focusSignal + 1 };
@@ -10594,7 +10610,7 @@ export function App() {
     });
   }
 
-  function resolveRejectedDraft(failed: UnsentMessage, restore: boolean, origin?: HTMLButtonElement) {
+  function resolveRejectedDraft(failed: UnsentMessage, restore: boolean | 'append', origin?: HTMLButtonElement) {
     const cur = ref.current;
     if (cur.rejected !== state.rejected || !cur.rejected.includes(failed) || !ownsRejectedDraft(cur, failed) ||
         cur.composerOwner !== state.composerOwner || cur.composerRevision !== state.composerRevision ||
@@ -10606,7 +10622,8 @@ export function App() {
       update(s => ({ ...s, rejected: s.rejected.filter(row => row !== failed) }));
       return true;
     }
-    if (!canRestoreDraft(cur, failed)) return false;
+    const append = restore === 'append';
+    if (append ? !origin || !heldAppendText(cur, failed) : !canRestoreDraft(cur, failed)) return false;
     if (!failed.heldForReview) {
       persistDraftForSession(failed.activeSessionId, failed.draft);
       update(s => restoreDraft(s, failed));
@@ -10617,11 +10634,26 @@ export function App() {
     const apply = (now: AppState) => {
       if (!snapshotAllowed(now) || queueControlsLocked(now) || now.historyCursor !== null ||
           currentParkedFiles(now) || runningSessionIdsOf(now.board).includes(id)) return false;
-      if (!visibleForHold(id) || draftForSession(id) !== '' || !saveMatchingDraft(now.board.workspacePath, id, '', failed.draft)) {
+      let content = failed;
+      if (append) {
+        if (pendingDraft.current || document.querySelector(
+          '.dictation-status, .composer-popup, .prompt-history, [data-queue-lifted], [aria-modal="true"], [role="menu"]',
+        )) return false;
+        const draft = heldAppendText(now, failed);
+        if (!draft) return false;
+        const pendingAttachments = appendedFiles(failed, draft);
+        if (!pendingAttachments) {
+          pushToast('warning', 'Could not verify the held attachments. Both drafts are unchanged.');
+          return false;
+        }
+        content = { ...failed, draft, pendingAttachments };
+      }
+      if (!visibleForHold(id) || draftForSession(id) !== now.draft ||
+          !saveMatchingDraft(now.board.workspacePath, id, now.draft, content.draft)) {
         pushToast('warning', 'Could not restore over the saved draft. Your message is still held.');
         return false;
       }
-      update(s => restoreDraft(s, failed));
+      update(s => restoreDraft(s, failed, content));
       return true;
     };
     if (!failed.quotes.length) return apply(cur);
@@ -10630,7 +10662,7 @@ export function App() {
     void verifyHeldQuotes(failed.quotes, cur.board).then(valid => {
       const now = ref.current;
       if (!origin.isConnected || origin.disabled || ticket !== focusReturnTicket.current ||
-          !sameSubmission(cur, now) || now.rejected !== cur.rejected || !canRestoreDraft(now, failed) ||
+          !sameSubmission(cur, now) || now.rejected !== cur.rejected || (!append && !canRestoreDraft(now, failed)) ||
           !currentHoldEditor(now) || !ownsHeldFollowUp(now, failed) || now.queuedFiles?.held === failed) return;
       if (!valid || !sameQuoteSources(failed.quotes, cur.board, now.board)) {
         pushToast('warning', 'Could not verify the original quote. Your message is still held for review.');
@@ -19175,23 +19207,36 @@ export function App() {
 
   // `/compact`: the host summarizes the active session and emits
   // `ContextCompacted`; resync right after so the transcript shows the notice.
-  // Busy/no-session/refusal messages come straight from the backend.
   async function handleCompact() {
     flushPendingDeltas();
     const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.compacting ||
-      workerParentId(cur.board) !== null ||
-      cur.resyncing ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
+    const board = state.board;
+    const session = board.activeSession;
+    if (cur.compacting || diagnosticsBlocked(cur) || workerParentId(cur.board) !== null) return;
+    // A delayed handler must never adopt the chat that replaced its control.
+    if (!sameSelectionOwner(board, cur.board) || state.preferences.activeTabId !== cur.preferences.activeTabId ||
+        session?.created_at !== cur.board.activeSession?.created_at || cur.selection || cur.switchingEffort) {
+      pushToast('warning', 'The chat changed. Check the active chat and model before compacting.');
+      return;
+    }
+    if (!session) {
+      pushToast('warning', 'Start a conversation before compacting.');
+      return;
+    }
+    const blocked = selectionDisabledReason(cur.board);
+    if (blocked) {
+      pushToast('warning', blocked);
       return;
     }
     if (!canSendWithAgent(cur)) return;
     update((s) => ({ ...s, compacting: true }));
     try {
-      const compacted = await compactNow();
+      const compacted = await compactNow({
+        chat: { session_id: session.id, workspace: board.workspacePath, agent: board.agent, model: board.modelId },
+        created_at: session.created_at,
+        session_model: session.model_id,
+        mode: board.mode,
+      });
       await resync();
       pushToast(
         compacted ? 'success' : 'info',
@@ -26665,6 +26710,7 @@ export function App() {
                   fast={!!state.fast}
                   full={recoveryAtLimit}
                   retaining={!!state.retainedSubmission}
+                  canAppend={row => !!heldAppendText(state, row)}
                   resolve={resolveRejectedDraft}
                   returnFocus={() => {
                     if (ownsPrimaryPrompt() && !ref.current.shellMode && !getContextMenuRequest()) {

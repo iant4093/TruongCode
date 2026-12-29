@@ -177,14 +177,14 @@ pub(super) fn draw(
     if let Some(row) = menu.rows.get(menu.selected) {
         lines.push(Line::default());
         let disabled = row.blocked(state);
-        let hint = disabled.unwrap_or_else(|| row.hint());
+        let hint = disabled.map_or_else(|| row.live_hint(state), std::borrow::Cow::Borrowed);
         let color = if disabled.is_some() {
             theme.warning
         } else {
             theme.accent_soft
         };
         lines.extend(
-            super::render_text_block(hint, width, Style::new().fg(color), &[])
+            super::render_text_block(&hint, width, Style::new().fg(color), &[])
                 .into_iter()
                 .take(2),
         );

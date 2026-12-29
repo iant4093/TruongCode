@@ -74,6 +74,9 @@ impl AppState {
                         | Action::PromptMedia
                         | Action::PromptEditor
                         | Action::ClearEditorContext
+                        | Action::CopyReply
+                        | Action::CopyId
+                        | Action::CopyChat
                         | Action::Media
                 )
             ) || self.overlay.is_completion()
@@ -135,6 +138,11 @@ impl AppState {
         match action {
             PromptEditor => return self.editor_shortcut(),
             ClearEditorContext => return self.clear_editor_shortcut(),
+            CopyReply | CopyId | CopyChat => {
+                if self.copy_shortcut_ready() {
+                    return action.copy_target().map(Effect::Copy).into_iter().collect();
+                }
+            }
             Leader => {} // handled by the timed leader state before routing
             // These require the active diff viewer, Find, queue picker or a
             // freshly painted busy editor owned by the current host.
@@ -144,7 +152,8 @@ impl AppState {
             | DiffMark | DiffWrap | DiffHelp | QueueUndo | QueueDelete | BusySteer
             | QueuedSteer | FindNext | FindPrevious | AutocompletePrevious | AutocompleteNext
             | AutocompleteHide | AutocompleteSelect | AutocompleteComplete | PipToggle
-            | PipExpand | PipClose => {}
+            | PipExpand | PipClose | KeysLayout | KeysPending | KeysPrevious | KeysNext
+            | KeysUp | KeysDown | KeysPageUp | KeysPageDown | KeysHome | KeysEnd => {}
             NextTab | PreviousTab | UnreadPrevious | UnreadNext => {
                 return self.tab_request(
                     TabAction::Cycle {

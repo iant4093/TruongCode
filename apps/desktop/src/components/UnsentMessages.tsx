@@ -17,7 +17,8 @@ interface Props {
   fast: boolean;
   full: boolean;
   retaining: boolean;
-  resolve: (message: UnsentMessage, restore: boolean, origin?: HTMLButtonElement) => boolean;
+  canAppend?: (message: UnsentMessage) => boolean;
+  resolve: (message: UnsentMessage, restore: boolean | 'append', origin?: HTMLButtonElement) => boolean;
   returnFocus: () => void;
 }
 
@@ -81,7 +82,7 @@ function Review({ message, queued }: { message: UnsentMessage; queued: boolean }
 /** Keep the selected record by identity, including for repeated prompt text.
  * Labels, live announcements and closed disclosures never contain the draft. */
 export function UnsentMessages({
-  messages, locked, blocked, busy, heldBlocked, holdKey, queued, keepForReview, fast, full, retaining, resolve, returnFocus,
+  messages, locked, blocked, busy, heldBlocked, holdKey, queued, keepForReview, fast, full, retaining, canAppend, resolve, returnFocus,
 }: Props) {
   const [choice, choose] = useState<number>();
   // Keep the preview, status and cancellation bound to the same files.
@@ -93,6 +94,7 @@ export function UnsentMessages({
   const held = !!active?.heldForReview;
   const unavailable = blocked || (held && heldBlocked);
   const isNext = !!automatic;
+  const append = held && !isNext && !busy && !locked && !heldBlocked && canAppend?.(active);
   return (
     <div className="unsent-messages" data-held={held || undefined} ref={card}>
       {(full || retaining) && <div className="unsent-limit muted" role="status">
@@ -131,6 +133,11 @@ export function UnsentMessages({
                 </option>
               ))}
             </select>}
+            {append && <HeldControl className="button" key={'append/' + active.sequence + '/' + holdKey}
+              title="Keep the current draft first, then review the combined message"
+              onClick={event => resolve(active, 'append', event.currentTarget)}>
+              Append to draft
+            </HeldControl>}
             {!isNext && <span className="unsent-actions" key={held ? active.sequence + '/' + holdKey : active.sequence}
               onKeyDown={event => {
                 if (event.repeat && (event.key === 'Enter' || event.key === ' ')) {
@@ -166,6 +173,7 @@ export function UnsentMessages({
           {isNext && automatic?.phase !== 'sending' &&
             <span className="muted">Stopping or leaving this chat keeps these files for review.</span>}
           {!isNext && !locked && <span className="muted">{held && busy ? 'Wait for this turn to finish, then restore to edit or send.'
+            : append ? 'Append keeps your draft first. Review the result before sending.'
             : fast ? 'Turn off Fast mode before restoring.' : unavailable
             ? 'Finish or clear the current draft before restoring.'
             : held && active.quotes.some(isDetachedExcerpt) ? 'Restore and check the saved excerpt before sending.'

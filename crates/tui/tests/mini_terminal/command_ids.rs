@@ -59,3 +59,57 @@ fn terminal_commands_exact_ids_and_find_in_session_open_the_current_chat_without
         assert!(!Pty::primary(&term.bytes).contains("KEPT_COMMAND_DRAFT"));
     }
 }
+
+#[test]
+fn terminal_active_rename_reviews_the_visible_title_and_leaves_a_palette_draft_intact() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (mut cmd, session) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        cmd.args(["-s", &session.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let saved = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut frame = WorkbenchScreen::new();
+        frame.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/rename\r");
+        frame.wait(&mut term, &["Rename › private_title"]);
+        term.send(b"\x15REVIEWED_NAME");
+        frame.wait(&mut term, &["Rename › REVIEWED_NAME"]);
+        assert_eq!(
+            db.get_session(session).unwrap().unwrap().title,
+            "private_title"
+        );
+        term.send(b"\r");
+        frame.check(&mut term, &["Tab renamed"], &["Rename ›"]);
+        assert_eq!(
+            db.get_session(session).unwrap().unwrap().title,
+            "REVIEWED_NAME"
+        );
+        term.send(b"PRIVATE_RENAME_DRAFT");
+        frame.wait(&mut term, &["PRIVATE_RENAME_DRAFT"]);
+        term.send(b"\x10session.rename");
+        frame.wait(&mut term, &["session.rename", "Rename this chat"]);
+        term.send(b"\r");
+        frame.wait(&mut term, &["Rename › REVIEWED_NAME"]);
+        term.send(b"\x1b");
+        frame.check(
+            &mut term,
+            &["PRIVATE_RENAME_DRAFT"],
+            &["Rename ›", "Open tabs"],
+        );
+        term.shutdown();
+        assert_eq!(
+            db.get_session(session).unwrap().unwrap().title,
+            "REVIEWED_NAME"
+        );
+        assert_eq!(db.load_messages(session).unwrap(), saved);
+        let primary = Pty::primary(&term.bytes);
+        for name in ["REVIEWED_NAME", "PRIVATE_RENAME_DRAFT", "private_title"] {
+            assert!(!primary.contains(name));
+        }
+    }
+}

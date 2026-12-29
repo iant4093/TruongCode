@@ -634,3 +634,94 @@ max_output = 8192
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_now_ipc_requires_the_same_visible_chat_and_route_before_sending_history() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("A private reply.")),
+        ScriptedTurn::new(text_turn("Summary of that reply.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let sent = runtime
+        .send_prompt("Review a private change")
+        .await
+        .unwrap();
+    wait_for_turn_finished(&sink, sent.session_id, EVENT_TIMEOUT).await;
+    wait_for_event(
+        &sink,
+        |event| matches!(event, AgentEvent::SessionUpdated { title: Some(_), .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let display = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let row = display.session.unwrap();
+    let target = json!({
+        "chat": { "session_id": row.id, "workspace": display.workspace_path, "agent": display.agent,
+            "model": display.model_id },
+        "created_at": row.created_at, "session_model": row.model_id, "mode": display.mode
+    });
+    let before = provider.request_count();
+    let compact = |args| invoke_ipc(&webview, "compact_now", args);
+    let check_rejected = |args| {
+        let message = compact(args).unwrap_err();
+        assert!(
+            message
+                .as_str()
+                .is_some_and(|text| text.contains("chat changed")),
+            "{message}"
+        );
+        assert_eq!(provider.request_count(), before);
+    };
+    check_rejected(json!({}));
+    check_rejected(json!({"target": null}));
+    for (key, value) in [
+        ("/chat/session_id", json!(Uuid::new_v4())),
+        ("/chat/workspace", json!("another checkout")),
+        ("/chat/agent", json!("other")),
+        ("/chat/model", json!("different-effective")),
+        ("/session_model", json!("different-base")),
+        ("/created_at", json!(row.created_at + 1)),
+        ("/mode", json!("plan")),
+    ] {
+        let mut stale = target.clone();
+        *stale.pointer_mut(key).unwrap() = value;
+        check_rejected(json!({"target": stale}));
+    }
+    let db = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let reviewed = json!({"target":target});
+    db.set_session_archived(row.id, true).unwrap();
+    check_rejected(reviewed.clone());
+    db.set_session_archived(row.id, false).unwrap();
+    db.update_session_mode(row.id, AgentMode::Plan).unwrap();
+    check_rejected(reviewed.clone());
+    db.update_session_mode(row.id, row.mode).unwrap();
+    db.update_session_model(row.id, "different-stored-model")
+        .unwrap();
+    check_rejected(reviewed.clone());
+    db.update_session_model(row.id, &row.model_id).unwrap();
+    db.set_session_agent(row.id, Some("other")).unwrap();
+    check_rejected(reviewed.clone());
+    db.set_session_agent(row.id, None).unwrap();
+    // A title-only update does not redirect history. A stale command must
+    // not consume the summary or leave the display transition locked.
+    db.update_session_title(row.id, "Renamed chat").unwrap();
+    assert_eq!(compact(reviewed.clone()).unwrap(), json!(true));
+    assert_eq!(provider.request_count(), before + 1);
+    assert_eq!(compact(reviewed).unwrap(), json!(false));
+    assert_eq!(provider.request_count(), before + 1);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

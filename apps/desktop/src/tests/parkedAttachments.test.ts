@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { session, SESSION_ID, SESSION_ID_2 } from './fixtures';
 import {
-  afterExternalEdit, canHoldFiles, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
+  afterExternalEdit, appendedFiles, canHoldFiles, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
   reconcileAttachments, stillSaved, type ParkedFiles,
 } from '../lib/parkedAttachments';
 import { saveDrafts, DRAFTS_STORAGE_KEY, draftStorageKey } from '../lib/drafts';
@@ -192,4 +192,24 @@ it('keeps the shared recovery cap and exact owner without disturbing a separate 
   const hide = new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY,
     newValue: JSON.stringify({ version: 1, hidden: [a.id] }) });
   expect(heldAfterExternalEdit(entries, hide)).toEqual([failed]);
+});
+
+it('appends only the exact held tray and checks its marks before moving any file', () => {
+  const put = vi.spyOn(Storage.prototype, 'setItem');
+  const staged = image();
+  const files = heldFiles(display(a, { pendingAttachments: [context, staged] }))!;
+  const row = { ...held, pendingAttachments: files };
+  const prefix = '🐾 @猫.png\n\n';
+  const merged = prefix + note;
+  expect(Object.isFrozen(files)).toBe(true);
+  staged.mentions![0].start = 1;
+  const appended = appendedFiles(row, merged)!;
+  expect(appended).toEqual([context, { ...image(), mentions: [{ start: prefix.length + 5, label: '猫.png' }] }]);
+  expect(files).toEqual([context, image()]);
+  for (const pendingAttachments of [[...files], [...files].reverse(), [context], [context, staged]]) {
+    expect(appendedFiles({ ...row, pendingAttachments }, merged)).toBeUndefined();
+  }
+  expect(appendedFiles({ ...row, draft: 'Other' }, prefix + 'Other')).toBeUndefined();
+  expect(appendedFiles({ ...row, heldForReview: undefined }, merged)).toBeUndefined();
+  expect(put).not.toHaveBeenCalled();
 });

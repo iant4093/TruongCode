@@ -164,6 +164,13 @@ impl AppState {
         self.push_notice(NoticeKind::Warning,"Send the staged files in a regular prompt or use /detach all before running a custom command.");
     }
 
+    pub(super) fn paste_image_warning(&self) -> String {
+        let extra = self
+            .fixed_leader_hint("y")
+            .map_or_else(String::new, |key| format!(" or use {key}"));
+        format!("Type /paste-image{extra} to paste an image.")
+    }
+
     /// An exact Enter is the only slash action that may read the clipboard.
     /// Plain completion, bracketed paste and repeats cannot opt in.
     pub(super) fn typed_paste_image(&mut self, press: bool) -> Option<Vec<Effect>> {
@@ -191,17 +198,17 @@ impl AppState {
             return Some(Vec::new());
         }
         if words.next().is_some() || text.contains(['\n', '\r']) {
+            let extra = self
+                .fixed_leader_hint("y")
+                .map_or_else(String::new, |key| format!(" or {key} in a draft"));
             self.push_notice(
                 NoticeKind::Warning,
-                "Use /paste-image alone or Ctrl+X Y in a draft.",
+                format!("Use /paste-image alone{extra}."),
             );
             return Some(Vec::new());
         }
         if self.direct_command_id().is_none() {
-            self.push_notice(
-                NoticeKind::Warning,
-                "Type /paste-image or use Ctrl+X Y to paste an image.",
-            );
+            self.push_notice(NoticeKind::Warning, self.paste_image_warning());
             return Some(Vec::new());
         }
         self.close_overlay();

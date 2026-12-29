@@ -1178,3 +1178,135 @@ it('expires Keep after editing a restored comment, rejects old gestures and carr
   expect(reads).toEqual(['src/preview.ts']);
   expect(host.querySelector('.composer-quote-comment')?.textContent).toBe('Check instead');
 });
+
+const appendHeld = () => fileAction('Append to draft');
+
+it('appends a busy follow-up to fresh idle text while keeping identical typed filenames unlinked', async () => {
+  const requests = await busyFiles();
+  await attach();
+  await type('Inspect 🍐 ');
+  await click(button('Mention @brief.pdf'));
+  const held = editor().value;
+  await click(hold());
+  const current = 'Consider @brief.pdf on 🖥️  \n';
+  await type(current);
+  expect(appendHeld()).toBeUndefined();
+  await completeFiles();
+  expect(returnHeld().disabled).toBe(true);
+  const prefix = current.trimEnd() + '\n\n';
+  await click(appendHeld()!);
+  expect(editor().value).toBe(prefix + held);
+  expect(returnHeld()).toBeNull();
+  expect(tray()).toHaveLength(2);
+  expect(tray()[0].contains(button('Remove brief.pdf'))).toBe(true);
+  expect(tray()[1].querySelector('img')?.alt).toBe(photo);
+  await click(button('Remove brief.pdf'));
+  expect(editor().value).toBe(prefix + 'Inspect 🍐 ');
+  expect(read).toEqual(['brief.pdf', photo]);
+  const stored = JSON.stringify(localStorage);
+  for (const data of [photo, pdf, png, '[attachment']) expect(stored).not.toContain(data);
+  expect(requests).toEqual([]);
+  expect(sent()).toEqual([]);
+});
+
+it('appends a files-only hold without changing the current draft or taking a parked tray', async () => {
+  const requests = await busyFiles();
+  await click(hold());
+  await completeFiles();
+  expect(appendHeld()).toBeUndefined();
+  const current = 'Review this  \n';
+  await type(current);
+  await attach();
+  expect(appendHeld()).toBeUndefined();
+  await roundTrip();
+  expect(appendHeld()).toBeUndefined();
+  await click(restore());
+  await click(button('Remove 資料-例-café-.png'));
+  expect(appendHeld()).toBeUndefined();
+  await type('');
+  await type(current);
+  await click(appendHeld()!);
+  expect(editor().value).toBe(current);
+  expect(tray()).toHaveLength(1);
+  expect(button('Remove brief.pdf')).toBeTruthy();
+  expect(returnHeld()).toBeNull();
+  expect(requests).toEqual([]);
+});
+
+it('never appends into a command, protected prompt or another window’s changed draft', async () => {
+  const requests = await busyFiles();
+  await type('Inspect');
+  await click(hold());
+  await completeFiles();
+  for (const draft of [' /build', ' !echo', 'token: secret', '🕊️'.repeat(17_000), '   ']) {
+    await type(draft);
+    expect(appendHeld()).toBeUndefined();
+    expect(returnHeld().disabled).toBe(true);
+  }
+  await type('');
+  await type('Current');
+  saveDrafts({ [draftStorageKey(first.id)]: 'External' });
+  await click(appendHeld()!);
+  expect(editor().value).toBe('Current');
+  expect(localStorage.getItem(DRAFTS_STORAGE_KEY)).toContain('External');
+  expect(tray()).toHaveLength(0);
+  expect(returnHeld()).toBeTruthy();
+  expect(requests).toEqual([]);
+});
+
+it.each(['edit', 'other chat', 'stale proof', 'source changed'])(
+  'retains both sides when a quote check during append encounters %s', async kind => {
+    const { direct, requests, proof, settle } = await busyQuote();
+    await click(hold());
+    await settle();
+    await completeFiles();
+    const draft = 'Review this first';
+    await type(draft);
+    const answer = await proof.mock.results[0].value;
+    let done!: () => void;
+    proof.mockReturnValueOnce(new Promise(resolve => { done = () => resolve(kind === 'stale proof' ? null : answer); }));
+    const action = appendHeld()!;
+    await click(action);
+    if (kind === 'edit') {
+      await type('changed');
+      await type(draft);
+      expect(action.isConnected).toBe(false);
+    } else if (kind === 'other chat') {
+      await pick(other.id);
+      expect(returnHeld()).toBeNull();
+      await pick(first.id);
+    } else if (kind === 'source changed') {
+      await completeFiles({ messages: [userMessage(MESSAGE_ID, prompt + ' tomorrow'), ...displayed.messages.slice(1)] });
+    }
+    done();
+    await settle();
+    expect(editor().value).toBe(draft);
+    expect(returnHeld()).toBeTruthy();
+    expect(quoted()).toHaveLength(0);
+    expect(tray()).toHaveLength(0);
+    expect(requests).toEqual([]);
+    expect(direct).toEqual([]);
+  });
+
+it.each([true, false])('requires fresh Keep and independent Send after appending an excerpt (PDF %s)', async withFile => {
+  const { reads, direct } = await busyExcerpt(withFile);
+  await click(hold());
+  await completeFiles();
+  await type('Another thought.');
+  await click(appendHeld()!);
+  const merged = 'Another thought.\n\nWhat changed?';
+  expect(editor().value).toBe(merged);
+  expect(quoted()[0].textContent).toBe(snippet);
+  expect(returnHeld()).toBeNull();
+  expect(host.querySelector('.composer-quote-reveal')).toBeNull();
+  await click(host.querySelector('.composer-send')!);
+  expect(direct).toEqual([]);
+  await click(keepExcerpt()!);
+  expect(direct).toEqual([]);
+  await click(host.querySelector('.composer-send')!);
+  expect(direct).toHaveLength(1);
+  expect(direct[0].prompt).toContain(merged);
+  expect(direct[0].prompt).toContain(annotation);
+  expect(direct[0].attachments).toEqual(withFile ? [{ name: 'brief.pdf', media_type: 'application/pdf', data: pdf }] : undefined);
+  expect(reads).toEqual(['src/preview.ts']);
+});

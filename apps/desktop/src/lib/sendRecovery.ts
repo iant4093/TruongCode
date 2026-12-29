@@ -1,6 +1,7 @@
 import { MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES, isPendingContext, sameComposerOrigin, type PendingAttachment } from './attachments';
 import { MAX_CONTEXT_BYTES } from './localContext';
 import { MAX_DRAFT_LENGTH } from './drafts';
+import { ordinaryDraft } from './queueDraft';
 import { MAX_FILE_CONTEXT_CHARS, MAX_QUOTES, validQuoteComment, type MessageQuote } from './messageQuotes';
 import type { WorkbenchState } from './workbench';
 
@@ -95,6 +96,22 @@ export function keepRejectedDraft(failed: RejectedDraft): boolean {
     failed.quotes.every((quote) => quote.text.length <= MAX_FILE_CONTEXT_CHARS &&
       quote.commentDraft === undefined &&
       (quote.comment === undefined || validQuoteComment(quote.comment)));
+}
+
+// A held message is never pasted into a command, generated context or
+// protected text. Keep a files-only addition from changing a single space
+// in the current draft. All textarea lengths and ranges are UTF-16.
+export function appendedDraftText(current: string, held: UnsentMessage): string | undefined {
+  if (!held.heldForReview || !held.activeSessionId || !held.sessionCreatedAt ||
+      (!held.pendingAttachments.length && !held.quotes.length) || !keepRejectedDraft(held) ||
+      !current || current.length > MAX_DRAFT_LENGTH) return;
+  const words = !!held.draft.trim();
+  const draft = words ? current.trimEnd() + '\n\n' + held.draft : current;
+  if (draft.length > MAX_DRAFT_LENGTH) return;
+  const ordinary = (text: string) =>
+    !/^[\s\p{Cc}\p{Cf}\u2065]*(?:[!/]|$)/u.test(text) && ordinaryDraft(text);
+  if (!ordinary(current) || (words && (!ordinary(held.draft) || !ordinary(draft)))) return;
+  return draft;
 }
 
 export function rejectedDraft(input: ComposerState): RejectedDraft {

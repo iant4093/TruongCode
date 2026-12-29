@@ -91,6 +91,68 @@ fn pip_profile_defaults_yield_to_other_keys_and_block_unreachable_media() {
 }
 
 #[test]
+fn chat_copy_profiles_support_only_explicit_leader_keys_and_known_imports() {
+    let plain = Keymap::default();
+    let map: Keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "messages_copy":["<leader>y","<leader>z"],
+        "session_copy":"<leader>h",
+        "session.copy.id":"<leader>i"
+    }}"#,
+    )
+    .unwrap();
+    for (alias, id, label) in [
+        ("messages_copy", "messages.copy", "F11 Y / F11 Z"),
+        ("session_copy", "session.copy", "F11 H"),
+        ("session.copy.id", "session.copy.id", "F11 I"),
+    ] {
+        let action = Action::from_id(alias).unwrap();
+        assert_eq!(action.id(), id);
+        assert_eq!(map.label_for(action, "F11"), label);
+        assert!(plain.active(action).is_empty());
+        assert!(map
+            .revised(action, Some(&[]))
+            .unwrap()
+            .active(action)
+            .is_empty());
+        let saved = map
+            .1
+            .as_ref()
+            .unwrap()
+            .encoded(Some((action, Some(&[]))))
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(value["keybinds"][alias], "none");
+        if alias != id {
+            assert!(value["keybinds"].get(id).is_none());
+        }
+        for key in [
+            "y",
+            "f5",
+            "ctrl+y",
+            "<leader>1",
+            "<leader>enter",
+            "<leader>tab",
+            "alt+y",
+        ] {
+            assert!(action.parse(key).is_none(), "{id} accepted {key}");
+        }
+    }
+    for invalid in [
+        r#"{"messages_copy":"<leader>y","messages.copy":"<leader>z"}"#,
+        r#"{"session.copy":"<leader>y","session.copy.id":"<leader>y"}"#,
+        r#"{"session.copy":"<leader>z","session.list":"<leader>z"}"#,
+        r#"{"session.copy.id":"<leader>z","media.pip.toggle":"<leader>z"}"#,
+        r#"{"session_copy_id":"<leader>y"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn editor_context_clear_preserves_the_imported_spelling_and_other_actions() {
     let raw = r#"{"keybinds":{"prompt_editor_context_clear":["f5","<leader>z"],"editor_open":"<leader>e"}}"#;
     let map: Keymap = serde_json::from_str(raw).unwrap();

@@ -89,7 +89,22 @@ it('shows the live session figures and keeps manual summarization a separate exp
   await click(button());
   await click(dialog()!.querySelector<HTMLButtonElement>('footer button')!);
   expect(bridge.invoke.mock.calls.filter(([name]) => name === 'compact_now')).toHaveLength(1);
+  expect(bridge.invoke).toHaveBeenCalledWith('compact_now', { target: {
+    chat: { session_id: SESSION_ID, workspace: snapshot().workspace_path, agent: 'build', model: route.id },
+    created_at: session().created_at, session_model: session().model_id, mode: 'build',
+  } });
   expect(dialog()).toBeNull();
+});
+
+it('binds a summary to both the effective route and the underlying chat model', async () => {
+  const base = session({ model_id: 'underlying-model', created_at: session().created_at - 501 });
+  await mount({ session: base, sessions: [base] });
+  await click(button());
+  await click(dialog()!.querySelector<HTMLButtonElement>('footer button')!);
+  expect(bridge.invoke).toHaveBeenCalledWith('compact_now', { target: {
+    chat: { session_id: base.id, workspace: snapshot().workspace_path, agent: 'build', model: route.id },
+    created_at: base.created_at, session_model: base.model_id, mode: 'build',
+  } });
 });
 
 it('keeps workers read-only and manually configured compaction distinct from unknown', async () => {

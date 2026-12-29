@@ -1958,8 +1958,11 @@ pub async fn invoke_mcp_prompt(
 /// nothing left to compact; rejects with a clean error while a turn is running
 /// or before a session exists.
 #[tauri::command]
-pub async fn compact_now(state: State<'_, Arc<AppRuntime>>) -> Result<bool, String> {
-    state.inner().compact_now().await
+pub async fn compact_now(
+    state: State<'_, Arc<AppRuntime>>,
+    target: Option<crate::app::CompactTarget>,
+) -> Result<bool, String> {
+    state.inner().compact_reviewed(target).await
 }
 
 /// Restore the latest snapshot of the active (or given) session.

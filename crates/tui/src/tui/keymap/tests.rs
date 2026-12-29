@@ -1256,6 +1256,51 @@ fn pip_profile_recording_and_chat_shortcuts_stay_in_separate_scopes() {
 }
 
 #[test]
+fn mapped_chat_copy_keeps_the_image_paste_default_unless_explicitly_reassigned() {
+    use crate::tui::state::CopyTarget;
+    use KeyCode::*;
+    for raw in [
+        "{}",
+        r#"{"messages.copy":"none"}"#,
+        r#"{"messages.copy":"<leader>z"}"#,
+    ] {
+        let mut s = state(raw);
+        let session = s.session_id.unwrap();
+        assert!(press(&mut s, Char('x'), CTRL).is_empty());
+        assert_eq!(
+            press(&mut s, Char('y'), NONE),
+            [Effect::PasteImage {
+                session,
+                slash: false
+            }]
+        );
+        assert_eq!(s.key_hint("", "Ctrl+X Y"), "Ctrl+X Y");
+    }
+    let mut s = state(
+        r#"{"leader":"f11","messages.copy":"<leader>y","session.copy":"<leader>h","session.copy.id":"<leader>i"}"#,
+    );
+    s.composer.set_text("draft");
+    assert!(s.key_hint("", "Ctrl+X Y").is_empty());
+    assert_eq!(
+        s.keymap
+            .help_group("Ctrl+X Y or /paste-image", "Image only")
+            .0,
+        "/paste-image"
+    );
+    for (suffix, target) in [
+        ('y', CopyTarget::Reply),
+        ('h', CopyTarget::Chat),
+        ('i', CopyTarget::Id),
+    ] {
+        visible_hint_frame(&mut s);
+        assert!(press(&mut s, F(11), NONE).is_empty());
+        assert_eq!(press(&mut s, Char(suffix), NONE), [Effect::Copy(target)]);
+        assert_eq!(s.composer.text(), "draft");
+    }
+    assert!(s.composer.history().is_empty());
+}
+
+#[test]
 fn editor_context_shortcuts_reflect_displaced_disabled_and_active_leaders() {
     use crate::tui::editor_context::Action as Context;
     let mut s = state(
@@ -2159,4 +2204,123 @@ fn empty_enter_review_needs_fresh_opt_in_even_with_typed_steering_enabled() {
         assert!(matches!(editor.input(key, painted), Decision::Stay));
     }
     assert!(matches!(editor.input(yes, true), Decision::Save));
+}
+
+#[test]
+fn key_browser_profiles_stay_local_to_read_only_help_and_round_trip() {
+    let raw = r#"{"keybinds":{
+        "which-key.group.next":"f6",
+        "which-key.group.previous":"none",
+        "which-key.layout.toggle":"f7",
+        "which-key.pending.toggle":"ctrl+alt+shift+p",
+        "session.new":"f6"
+    }}"#;
+    let mut s = state(raw);
+    s.composer.set_text("never execute");
+    for action in Action::ALL.iter().filter(|a| a.browser_keys().is_some()) {
+        for stroke in s.keymap.active(*action) {
+            let token = stroke.config_token().unwrap();
+            assert_eq!(action.parse(&token).unwrap(), [stroke]);
+            assert_eq!(
+                s.keymap
+                    .revised(*action, Some(&[stroke]))
+                    .unwrap()
+                    .active(*action),
+                [stroke]
+            );
+        }
+    }
+    for invalid in [
+        r#"{"which-key.layout.toggle":"a"}"#,
+        r#"{"which-key.layout.toggle":"<leader>k"}"#,
+        r#"{"which-key.layout.toggle":"ctrl+c"}"#,
+        r#"{"which-key.group.next":"f6","which-key.layout.toggle":"f6"}"#,
+        r#"{"which-key.toggle":"f6","which-key.layout.toggle":"f6"}"#,
+        r#"{"which-key.layout.toggle":"ctrl+alt+o"}"#,
+        r#"{"session.new":"ctrl+alt+n"}"#,
+        r#"{"diff.up":"ctrl+alt+up"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Keymap>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+    s.open_help();
+    let alt = CTRL | Mods::ALT;
+    assert!(press(&mut s, KeyCode::F(6), NONE).is_empty());
+    assert!(s.help_scroll.browser.is_none());
+    press(&mut s, KeyCode::Tab, NONE);
+    assert!(press(&mut s, KeyCode::F(6), NONE).is_empty());
+    assert!(visible_hint_frame(&mut s).contains("Changes"));
+    press(&mut s, KeyCode::Left, alt);
+    press(&mut s, KeyCode::Right, alt);
+    assert_eq!(s.help_scroll.browser.unwrap().label(), "Changes");
+    press(&mut s, KeyCode::F(7), NONE);
+    let details = visible_hint_frame(&mut s);
+    assert!(details.contains("Details") && details.contains("which-key.group.next"));
+    press(&mut s, KeyCode::Char('/'), NONE);
+    press(&mut s, KeyCode::F(6), NONE);
+    press(&mut s, KeyCode::F(7), NONE);
+    assert!(s.help_filter.is_some());
+    press(&mut s, KeyCode::Esc, NONE);
+    assert_eq!(s.help_scroll.browser.unwrap().label(), "Changes");
+    assert!(s.help_scroll.browser.unwrap().detailed);
+    press(&mut s, KeyCode::Esc, NONE);
+    assert!(s.overlay.is_none());
+    assert_eq!(s.composer.text(), "never execute");
+    assert_eq!(
+        s.keymap.bound(Stroke::parse("f6").unwrap()),
+        Some(Action::New)
+    );
+}
+
+#[test]
+fn key_browser_scoped_navigation_preserves_the_page_and_never_arms_a_leader() {
+    let mut s = state("{}");
+    let alt = CTRL | Mods::ALT;
+    let shifted = alt | Mods::SHIFT;
+    s.open_help();
+    press(&mut s, KeyCode::Tab, NONE);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    let mut draw = |state: &mut AppState| {
+        terminal
+            .draw(|frame| render::draw_interactive(frame, state))
+            .unwrap();
+    };
+    draw(&mut s);
+    let step = s.help_scroll.page;
+    let max = s.help_scroll.max;
+    assert!(max > step);
+    for (key, target) in [
+        (KeyCode::Down, 1),
+        (KeyCode::Char('n'), 2),
+        (KeyCode::Char('p'), 1),
+        (KeyCode::Up, 0),
+        (KeyCode::End, max),
+        (KeyCode::Home, 0),
+        (KeyCode::PageDown, step),
+        (KeyCode::PageUp, 0),
+        (KeyCode::PageDown, step),
+    ] {
+        assert!(press(&mut s, key, alt).is_empty());
+        assert_eq!(s.help_scroll.offset, target, "{key:?}");
+    }
+    press(&mut s, KeyCode::Char('p'), shifted);
+    assert_eq!(s.help_scroll.browser.unwrap().label(), "Prefix");
+    assert!(!s.leader_pending());
+    assert_eq!(s.help_scroll.offset, 0);
+    draw(&mut s);
+    press(&mut s, KeyCode::Char('p'), shifted);
+    draw(&mut s);
+    assert_eq!(s.help_scroll.browser.unwrap().label(), "All keys");
+    assert_eq!(s.help_scroll.offset, step);
+    press(&mut s, KeyCode::Char('k'), shifted);
+    assert!(s.help_scroll.browser.unwrap().detailed);
+    assert_eq!(s.help_scroll.offset, 0);
+    press(&mut s, KeyCode::Right, alt);
+    assert_eq!(s.help_scroll.browser.unwrap().label(), "Changes");
+    press(&mut s, KeyCode::Left, alt);
+    assert_eq!(s.help_scroll.browser.unwrap().label(), "All keys");
+    assert!(s.composer.is_empty());
+    assert!(!s.leader_pending());
 }

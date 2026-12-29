@@ -771,6 +771,9 @@ pub(crate) struct Host {
     terminal_action: Option<TerminalAction>,
     editor_prefix: Option<Box<EditorField>>,
     editor_owner: Option<Box<EditorField>>,
+    copy_frame: Option<Box<clipboard_host::CopyFrame>>,
+    copy_prefix: Option<Box<clipboard_host::CopyPrefix>>,
+    copy_review: Option<Box<clipboard_host::CopyPrefix>>,
     /// T90: background-shell completion listener task; aborted when the host
     /// is dropped so it never outlives the TUI.
     shell_listener: tokio::task::JoinHandle<()>,
@@ -1148,6 +1151,9 @@ impl Host {
             terminal_action: None,
             editor_prefix: None,
             editor_owner: None,
+            copy_frame: None,
+            copy_prefix: None,
+            copy_review: None,
             shell_listener,
             questions,
             review_screen: ReviewScreen::default(),
@@ -1240,9 +1246,13 @@ impl Host {
         {
             // The synthetic Enter below is not permission to read the
             // clipboard. Require a fresh interactive composer action.
+            let extra = self
+                .state
+                .fixed_leader_hint("y")
+                .map_or_else(String::new, |key| format!(" or {key}"));
             self.state.push_notice(
                 NoticeKind::Warning,
-                "Use /paste-image or Ctrl+X Y in the terminal to read the clipboard.",
+                format!("Use /paste-image{extra} in the terminal to read the clipboard."),
             );
             return;
         }
@@ -1609,6 +1619,7 @@ impl Host {
             Overlay::PendingSteers(menu) => menu.screen.is_none(),
             Overlay::Media(menu) if menu.removing() => !menu.confirmation_visible,
             Overlay::TurnRedo(menu) => menu.screen.is_none(),
+            Overlay::ChatCopy(menu) => menu.screen.is_none() && !menu.interrupted,
             Overlay::DirectoryCopy(menu) => menu.screen.is_none(),
             Overlay::AttachmentReview(menu) => menu.screen.is_none(),
             Overlay::Jobs(menu) => menu.output.is_some() && menu.screen.is_none(),
@@ -1800,6 +1811,7 @@ impl Host {
                 keyboard.sync(terminal.backend_mut(), self.state.monochrome())?;
                 let mut startup_ready = false;
                 if native {
+                    self.copy_frame = None;
                     self.state.debug.mark_local_bar(false);
                     self.state.failure = None;
                     self.state.tabs.spinner.due = None;
@@ -1869,6 +1881,7 @@ impl Host {
                     startup_ready = self.state.debug.finish_startup();
                     self.paint_background_hint(completed.area.as_size());
                     self.paint_queue_labels(completed.area.as_size());
+                    self.paint_copy_frame(completed.area.as_size());
                     self.paint_paste_labels(completed.area.as_size());
                     self.paint_completions(completed.area.as_size());
                     self.review_screen
@@ -2040,6 +2053,14 @@ impl Host {
                             }
                             if let Overlay::Export(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
+                            }
+                            if self.copy_frame.is_some() || self.copy_prefix.is_some() {
+                                self.check_copy_screen(terminal.size()?);
+                            }
+                            if let Overlay::ChatCopy(menu) = &mut self.state.overlay {
+                                if menu.screen != Some(terminal.size()?) {
+                                    menu.screen = None;
+                                }
                             }
                             if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
@@ -2972,13 +2993,30 @@ impl Host {
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         // Release reports between a prefix and its suffix are harmless.
         // A paste, focus change, or intercepted key must disarm the handoff.
-        let editor_prefix = if matches!(&event, Event::Key(k) if k.kind == crossterm::event::KeyEventKind::Release)
+        let (editor_prefix, copy_prefix) = if matches!(&event, Event::Key(k) if k.kind == crossterm::event::KeyEventKind::Release)
         {
-            None
+            (None, None)
         } else {
             self.state.queue_help = None;
-            self.editor_prefix.take()
+            (self.editor_prefix.take(), self.copy_prefix.take())
         };
+        if self.copy_frame.is_some()
+            && !matches!(&event, Event::Key(k) if k.kind == crossterm::event::KeyEventKind::Release || self.state.keymap.is_leader(self.state.view, *k))
+            && !matches!(&event,Event::Mouse(m) if m.kind == crossterm::event::MouseEventKind::Moved)
+        {
+            self.copy_frame = None;
+        }
+        // A formerly mapped Y must not become image paste mid-chord.
+        if let (Some(prefix), Event::Key(key)) = (copy_prefix.as_deref(), &event) {
+            if self.state.leader_pending() && prefix.displaced(self, *key) {
+                self.state.take_leader(*key, Instant::now());
+                self.state.suppress_repeat = true;
+                return true;
+            }
+        }
+        if !matches!(self.state.overlay, Overlay::ChatCopy(_)) {
+            self.copy_review = None;
+        }
         // Even a surface that consumes input before selection handling
         // must retire an old link preview and restore the ordinary status.
         let hovered = self.state.selection.hover.is_some();
@@ -3039,15 +3077,25 @@ impl Host {
             self.state.suppress_repeat = true;
             return true;
         }
-        // Normal focus loss clears a prefix. Preserve only the interrupted
-        // deadline of a retired movie, so its pending suffix cannot type.
-        let interrupted = if retired && matches!(event, Event::FocusLost) {
+        // Controls interrupted by focus changes or paste must not deposit
+        // their pending suffix in the draft or a newly opened prompt.
+        let interrupted_copy = copy_prefix.is_some()
+            && matches!(
+                event,
+                Event::FocusLost | Event::FocusGained | Event::Resize(..) | Event::Paste(_)
+            );
+        if interrupted_copy {
+            self.state.interrupt_leader();
+        }
+        let interrupted = if interrupted_copy || retired && matches!(event, Event::FocusLost) {
             self.state.interrupted_leader
         } else {
             None
         };
         let highlighted = self.state.has_drag_highlight();
-        let dirty = self.handle_chat_event(event, windows, editor_prefix).await;
+        let dirty = self
+            .handle_chat_event(event, windows, editor_prefix, copy_prefix)
+            .await;
         if interrupted.is_some() {
             self.state.interrupted_leader = interrupted;
         }
@@ -3138,6 +3186,7 @@ impl Host {
         event: Event,
         windows: bool,
         editor_prefix: Option<Box<EditorField>>,
+        copy_prefix: Option<Box<clipboard_host::CopyPrefix>>,
     ) -> bool {
         if matches!(&event, Event::Paste(_) | Event::FocusLost)
             || matches!(&event, Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press)
@@ -3254,6 +3303,9 @@ impl Host {
             if let Overlay::Debug(view) = &mut self.state.overlay {
                 view.disarm();
             }
+            if let Overlay::ChatCopy(menu) = &mut self.state.overlay {
+                menu.block();
+            }
             if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
                 menu.disarm();
             }
@@ -3358,7 +3410,7 @@ impl Host {
             }
             if matches!(
                 self.state.overlay,
-                Overlay::DirectoryCopy(_) | Overlay::TurnRedo(_)
+                Overlay::ChatCopy(_) | Overlay::DirectoryCopy(_) | Overlay::TurnRedo(_)
             ) || matches!(&self.state.overlay, Overlay::Mcp(menu) if menu.status_only())
             {
                 self.state.close_overlay();
@@ -3456,6 +3508,21 @@ impl Host {
             self.state.interrupted_leader = None;
         }
         let clipboard = self.active_clipboard.is_some();
+        if matches!(self.state.overlay, Overlay::ChatCopy(_)) {
+            if !self.state.prompt_available() || clipboard || self.state.selection.active() {
+                self.state.close_overlay();
+                self.copy_review = None;
+                self.state.clipboard_barrier = true;
+                if matches!(event, Event::Key(_) | Event::Paste(_)) {
+                    return true;
+                }
+            } else if let Event::Key(key) = event {
+                Box::pin(self.chat_copy_from_key(key, super::clipboard::send_reviewed)).await;
+                return true;
+            } else if matches!(event, Event::Mouse(_)) {
+                return true;
+            }
+        }
         if self.interrupt_clipboard(&event) {
             self.state.selection.clear();
             return true;
@@ -3755,6 +3822,7 @@ impl Host {
                             | Overlay::Update(_)
                             | Overlay::Aside(_)
                             | Overlay::Goal(_)
+                            | Overlay::ChatCopy(_)
                             | Overlay::DirectoryCopy(_)
                             | Overlay::TurnRedo(_)
                             | Overlay::PendingSteers(_)
@@ -3911,6 +3979,8 @@ impl Host {
                 } else {
                     None
                 };
+                let copy_prefix =
+                    copy_prefix.filter(|proof| direct_key && proof.recognizes(self, key));
                 let editor = if direct_key
                     && self.state.leader_pending()
                     && self.state.keymap.prompt_editor_suffix(key)
@@ -3957,6 +4027,7 @@ impl Host {
                     && self.state.keymap.is_leader(self.state.view, key)
                 {
                     self.editor_prefix = EditorField::capture(self, false);
+                    self.copy_prefix = self.capture_copy_prefix();
                 }
                 self.remember_command(key, stroke);
                 self.state.remember_busy_line(
@@ -3985,6 +4056,7 @@ impl Host {
                 self.persist_view(prior_view, reset, confirm_tabs && local && !clipboard);
                 let reviewed = reviewed.filter(|_| effects.len() == 1);
                 let mut editor = editor.filter(|_| effects.len() == 1);
+                let mut copy_prefix = copy_prefix.filter(|_| effects.len() == 1);
                 for effect in effects {
                     match effect {
                         Effect::Terminal(action @ TerminalAction::Editor { slash }) => {
@@ -4085,6 +4157,17 @@ impl Host {
                             if local && !clipboard && !selected && clipboard::paste_key(key) =>
                         {
                             self.read_clipboard(session, None, super::clipboard::image::paste)
+                        }
+                        Effect::Copy(target)
+                            if !clipboard && key.code != crossterm::event::KeyCode::Enter =>
+                        {
+                            Box::pin(self.copy_shortcut_from_key(
+                                key,
+                                target,
+                                copy_prefix.take(),
+                                super::clipboard::send_reviewed,
+                            ))
+                            .await
                         }
                         Effect::Copy(target) if !clipboard => {
                             Box::pin(self.copy_from_key(
@@ -4445,7 +4528,17 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
-        // Take the one-use selection even if a later host guard vetoes it.
+        // Consume one-use selections even if a later host guard vetoes
+        // them. A rejected intent must not revive after a modal closes.
+        let rename = if let Effect::Tab {
+            action: super::state::TabAction::RenameActive(ticket),
+            ..
+        } = effect
+        {
+            self.state.take_active_rename(ticket)
+        } else {
+            None
+        };
         let model_effort = if let Effect::ApplyModelEffort(ticket) = effect {
             let Some(pick) = self.state.model_menu.take_effort(ticket) else {
                 return;
@@ -4576,6 +4669,7 @@ impl Host {
                 | Overlay::Palette(_)
                 | Overlay::TurnRedo(_)
                 | Overlay::PendingSteers(_)
+                | Overlay::ChatCopy(_)
                 | Overlay::DirectoryCopy(_)
                 | Overlay::AttachmentReview(_)
                 | Overlay::ToolOutput(_)
@@ -4784,6 +4878,16 @@ impl Host {
             Effect::Export { session, action } => self.export_action(session, action),
             Effect::ForkPicker { session, action } => {
                 self.fork_picker_action(session, action).await
+            }
+            Effect::Tab {
+                session,
+                action: super::state::TabAction::RenameActive(_),
+            } => {
+                if let Some(target) = rename {
+                    if let Err(message) = self.rename_active(session, target) {
+                        self.state.push_notice(NoticeKind::Warning, message);
+                    }
+                }
             }
             Effect::Tab { session, action } => self.tab_action(session, action).await,
             Effect::MentionTab {
@@ -5037,6 +5141,13 @@ impl Host {
                         runner.set_mode(mode);
                     }
                 }
+                if self.active_job.is_none() && self.state.worker_parent.is_none() {
+                    if let Ok(Some(row)) = self.runtime.repository.get_session(self.session_id) {
+                        if row.mode == mode {
+                            self.remember_title_revision(&row);
+                        }
+                    }
+                }
             }
             Effect::NewSession => self.new_session(),
             Effect::Fork { session, through } => {
@@ -5149,7 +5260,16 @@ impl Host {
                 slot,
                 source,
             } => self.open_pin(session, slot, source).await,
-            Effect::RenameSession { id, title } => self.rename_session(id, title),
+            Effect::RenameSession { id, title } => {
+                // Only the open manager owns this effect. The active command
+                // has a separate, single-use ticket and a reviewed repo write.
+                if matches!(&self.state.overlay, Overlay::Sessions {
+                    action: crate::tui::sessions::SessionAction::Rename { session_id, editor, .. }, ..
+                } if *session_id == id && editor.text().trim() == title)
+                {
+                    self.rename_session(id, title);
+                }
+            }
             Effect::PrepareSessionDelete => self.prepare_session_delete(),
             Effect::DeleteSession { id } => self.delete_session(id).await,
             Effect::RefreshSessions => self.refresh_sessions(),
@@ -6144,6 +6264,7 @@ impl Host {
                     | Overlay::Update(_)
                     | Overlay::Aside(_)
                     | Overlay::Goal(_)
+                    | Overlay::ChatCopy(_)
                     | Overlay::DirectoryCopy(_)
                     | Overlay::AttachmentReview(_)
                     | Overlay::ToolOutput(_)
@@ -6886,21 +7007,18 @@ impl Host {
                 new_runtime.shutdown().await;
                 return Err("Model settings changed. Use /reload and choose again.".to_owned());
             }
-            if new_runtime
-                .repository
-                .change_primary_model(
-                    session,
-                    self.active_agent.as_deref().unwrap_or("build"),
-                    model_id,
-                    effort.filter(|_| !new_runtime.loaded.config.project_effort),
-                )
-                .is_err()
-            {
+            let Ok(updated) = new_runtime.repository.change_primary_model(
+                session,
+                self.active_agent.as_deref().unwrap_or("build"),
+                model_id,
+                effort.filter(|_| !new_runtime.loaded.config.project_effort),
+            ) else {
                 new_runtime.shutdown().await;
                 return Err(
                     "Could not save the selection. Your previous model was kept.".to_owned(),
                 );
-            }
+            };
+            self.remember_title_revision(&updated);
         }
         self.install_model_runtime(options, new_runtime).await;
         Ok(())
@@ -8022,6 +8140,7 @@ impl Host {
                         | Overlay::Goal(_)
                         | Overlay::TurnRedo(_)
                         | Overlay::PendingSteers(_)
+                        | Overlay::ChatCopy(_)
                         | Overlay::DirectoryCopy(_)
                         | Overlay::AttachmentReview(_)
                         | Overlay::ToolOutput(_)
@@ -8408,6 +8527,7 @@ pub(in crate::tui) fn load_replay(
 mod tests {
     use futures::StreamExt;
 
+    mod active_rename;
     mod agent_picker;
     mod altgr;
     mod approvals;

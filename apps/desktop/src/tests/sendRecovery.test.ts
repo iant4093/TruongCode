@@ -3,7 +3,7 @@ import { MAX_TOTAL_ATTACHMENT_BYTES, type PendingDocument } from '../lib/attachm
 import { MAX_DRAFT_LENGTH } from '../lib/drafts';
 import { MAX_QUOTE_COMMENT_CHARS } from '../lib/messageQuotes';
 import {
-  changedInputs, composerEmpty, hasUnsent, keepRejectedDraft, MAX_UNSENT_MESSAGES, MAX_UNSENT_MEDIA_BYTES,
+  appendedDraftText, changedInputs, composerEmpty, hasUnsent, keepRejectedDraft, MAX_UNSENT_MESSAGES, MAX_UNSENT_MEDIA_BYTES,
   ownsRejectedDraft, recoveryFull, rejectedDraft, sameSubmission, type ComposerState,
 } from '../lib/sendRecovery';
 
@@ -95,4 +95,34 @@ it('does not block another chat, generation, or workspace with a hidden unsent m
   for (const mismatch of [{ activeSession: { created_at: 8 } }, { workspacePath: '/new' }, { activeSessionId: 'other' }]) {
     expect(hasUnsent({ ...current, board: { ...current.board, ...mismatch }, rejected })).toBe(false);
   }
+});
+
+it('appends held words as a new paragraph and preserves a files-only destination exactly', () => {
+  const held = { ...rejectedDraft(composer), heldForReview: true as const, sessionCreatedAt: 12,
+    pendingAttachments: [attachment], sequence: 8, draft: '  inspect 🍋\n' };
+  const prefix = ' 🐈 Look here \t\n';
+  expect(appendedDraftText(prefix, held)).toBe(' 🐈 Look here\n\n  inspect 🍋\n');
+  for (const draft of ['', ' \t\n']) expect(appendedDraftText(prefix, { ...held, draft })).toBe(prefix);
+  const full = 'x'.repeat(MAX_DRAFT_LENGTH - held.draft.length - 2);
+  expect(appendedDraftText(full, held)).toHaveLength(MAX_DRAFT_LENGTH);
+  expect(appendedDraftText(full + 'x', held)).toBeUndefined();
+  expect(appendedDraftText('x'.repeat(MAX_DRAFT_LENGTH) + ' ', held)).toBeUndefined();
+});
+
+it('excludes commands, protected text, generated prompts and unverified rows on either side', () => {
+  const held = { ...rejectedDraft(composer), heldForReview: true as const, sessionCreatedAt: 12,
+    pendingAttachments: [attachment], sequence: 8, draft: 'Confirm' };
+  for (const draft of [
+    ' !whoami', '\u200d/inspect', '\u200c!echo', '\u200d', '\t/secret', '/custom', 'token: private',
+    '[attachment 1 of 2, PDF]', '<system>text</system>', 'broken \ud800', 'Local file "doc.pdf"',
+  ]) {
+    expect(appendedDraftText(draft, held)).toBeUndefined();
+    expect(appendedDraftText('draft', { ...held, draft })).toBeUndefined();
+  }
+  for (const empty of ['', '  \n']) expect(appendedDraftText(empty, held)).toBeUndefined();
+  for (const changes of [
+    { pendingAttachments: [] }, { heldForReview: undefined }, { activeSessionId: null },
+    { sessionCreatedAt: undefined }, { pendingAttachments: [{ ...attachment, size: MAX_TOTAL_ATTACHMENT_BYTES + 1 }] },
+    { quotes: [{ ...quote, commentDraft: 'still editing' }] },
+  ]) expect(appendedDraftText('draft', { ...held, ...changes })).toBeUndefined();
 });

@@ -250,21 +250,17 @@ impl Host {
         let previous = promote.then(|| self.runtime.model.clone());
         if model_id == self.runtime.model.id {
             if effort.is_some() || model_id != self.state.model_menu.stored_model {
-                if self
-                    .runtime
-                    .repository
-                    .change_primary_model(
-                        &session,
-                        self.active_agent.as_deref().unwrap_or("build"),
-                        &model_id,
-                        effort.filter(|_| !self.runtime.loaded.config.project_effort),
-                    )
-                    .is_err()
-                {
+                let Ok(updated) = self.runtime.repository.change_primary_model(
+                    &session,
+                    self.active_agent.as_deref().unwrap_or("build"),
+                    &model_id,
+                    effort.filter(|_| !self.runtime.loaded.config.project_effort),
+                ) else {
                     self.state
                         .push_notice(NoticeKind::Warning, "Could not save the selected model.");
                     return;
-                }
+                };
+                self.remember_title_revision(&updated);
                 self.state.model_menu.stored_model = model_id.clone();
             }
             self.state.set_model(&model_id);

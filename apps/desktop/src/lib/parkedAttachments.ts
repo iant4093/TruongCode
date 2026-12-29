@@ -4,7 +4,7 @@ import {
   MAX_TOTAL_ATTACHMENT_BYTES, MAX_TOTAL_IMAGE_BYTES, sniffBase64ImageMime, sniffBase64Pdf,
   type PendingAttachment,
 } from './attachments';
-import { restoreMarks, saveMarks, type SavedMarks } from './attachmentMentions';
+import { appendAttachmentMarks, restoreMarks, saveMarks, type SavedMarks } from './attachmentMentions';
 import { contextError, MAX_CONTEXT_BYTES } from './localContext';
 import { MAX_RECORDINGS, recordingBytes } from './recordings';
 import { isPrivateCommand, isPrivatePrefix } from './secretCommands';
@@ -109,12 +109,31 @@ export function canHoldFiles(s: Display) {
     !!owner(s, id);
 }
 
+// Keep only a weak witness to the exact immutable, ordered tray that was
+// reviewed. A copied, reordered or reconstructed tray cannot be appended.
+const heldTrays = new WeakSet<PendingAttachment[]>();
+
 export function heldFiles(s: Display) {
   if (!canHoldFiles(s)) return;
-  if (!s.pendingAttachments.length) return [];
-  const saved = snapshot(s.pendingAttachments, s.draft, saveMarks(s.pendingAttachments));
+  const files = checkedTray(s.pendingAttachments, s.draft);
+  if (!files) return;
+  Object.freeze(files);
+  heldTrays.add(files);
+  return files;
+}
+
+export function appendedFiles(row: UnsentMessage, draft: string) {
+  if (!row.heldForReview || !heldTrays.has(row.pendingAttachments) ||
+      (!row.pendingAttachments.length && !row.quotes.some(hasAddedExcerpt))) return;
+  const files = appendAttachmentMarks(row.pendingAttachments, row.draft, draft);
+  return files && checkedTray(files, draft);
+}
+
+function checkedTray(files: PendingAttachment[], draft: string) {
+  if (!files.length) return [];
+  const saved = snapshot(files, draft, saveMarks(files));
   if (!saved || saved.files.some((file, i) =>
-      (file.mentions?.length ?? 0) !== (s.pendingAttachments[i].mentions?.length ?? 0))) return;
+      (file.mentions?.length ?? 0) !== (files[i].mentions?.length ?? 0))) return;
   return [...saved.files];
 }
 

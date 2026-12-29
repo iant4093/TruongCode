@@ -523,30 +523,20 @@ pub(super) struct ActionFrame {
 pub(super) struct Rename {
     pub row: Row,
     pub original: SessionRecord,
+    pub chat_draft: Option<super::state::stash::Stamp>,
     pub editor: SessionTitleEditor,
     pub guard: super::app::Guard,
     pub error: Option<&'static str>,
 }
 
-impl ActionFrame {
-    pub(super) fn capture(state: &AppState, screen: ratatui::layout::Size) -> Option<Box<Self>> {
+impl Row {
+    // Opening an editor needs an identity, never a synthetic paint receipt.
+    // Enter still requires the actual, current-sized ActionFrame below.
+    fn source(state: &AppState, id: Uuid) -> Option<Self> {
         use std::hash::{DefaultHasher, Hash, Hasher};
-        let Overlay::Tabs {
-            closed: false,
-            filter_rejected: false,
-            painted: Some(id),
-            selected,
-            matches,
-            query,
-        } = &state.overlay
-        else {
-            return None;
-        };
         let active = state.tabs.find(state.session_id?)?;
-        let tab = state.tabs.find(*id)?;
-        if screen.width < 56
-            || screen.height < 10
-            || !state.tab_idle()
+        let tab = state.tabs.find(id)?;
+        if !state.tab_idle()
             || state.selection.active()
             || state.tab_link.is_some()
             || state.worker_parent.is_some()
@@ -554,7 +544,6 @@ impl ActionFrame {
             || state.clipboard_barrier
             || state.history_barrier
             || !state.tabs.running.is_empty()
-            || matches.get(*selected) != Some(id)
             || id.is_nil()
             || tab.parent.is_some()
             || active.parent.is_some()
@@ -568,6 +557,7 @@ impl ActionFrame {
         state.transcript_epoch.hash(&mut stamp);
         state.mode.as_str().hash(&mut stamp);
         state.active_agent.hash(&mut stamp);
+        state.model_id.hash(&mut stamp);
         state.displayed_model().hash(&mut stamp);
         state.mini_replay.hash(&mut stamp);
         active.id.hash(&mut stamp);
@@ -575,23 +565,62 @@ impl ActionFrame {
         tab.created.hash(&mut stamp);
         tab.updated.hash(&mut stamp);
         tab.title.hash(&mut stamp);
-        query.hash(&mut stamp);
-        selected.hash(&mut stamp);
-        matches.hash(&mut stamp);
         state
             .tabs
             .open
             .iter()
-            .position(|other| other.id == *id)?
+            .position(|other| other.id == id)?
             .hash(&mut stamp);
-        let row = Row {
-            id: *id,
+        Some(Self {
+            id,
             stamp: stamp.finish(),
+        })
+    }
+
+    pub(super) fn active(state: &AppState) -> Option<Self> {
+        Self::source(state, state.session_id?)
+    }
+
+    pub(super) fn selected(state: &AppState) -> Option<Self> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Overlay::Tabs {
+            closed: false,
+            filter_rejected: false,
+            selected,
+            matches,
+            query,
+            ..
+        } = &state.overlay
+        else {
+            return None;
         };
+        let mut row = Self::source(state, *matches.get(*selected)?)?;
+        let mut stamp = DefaultHasher::new();
+        row.stamp.hash(&mut stamp);
+        query.hash(&mut stamp);
+        selected.hash(&mut stamp);
+        matches.hash(&mut stamp);
+        row.stamp = stamp.finish();
+        Some(row)
+    }
+}
+
+impl ActionFrame {
+    pub(super) fn capture(state: &AppState, screen: ratatui::layout::Size) -> Option<Box<Self>> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let row = Row::selected(state)?;
+        if screen.width < 56
+            || screen.height < 10
+            || !matches!(&state.overlay, Overlay::Tabs { painted: Some(id), .. } if *id == row.id)
+        {
+            return None;
+        }
         let edit = if let Some(rename) = &state.tabs.rename {
             if rename.row != row {
                 return None;
             }
+            let mut stamp = DefaultHasher::new();
+            rename.chat_draft.is_some().hash(&mut stamp);
             rename.editor.chars().hash(&mut stamp);
             rename.editor.cursor().hash(&mut stamp);
             Some(stamp.finish())

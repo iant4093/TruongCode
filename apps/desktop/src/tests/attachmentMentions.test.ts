@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  attachmentChoices, attachmentPrompt, changedRange, insertAttachmentMention,
+  appendAttachmentMarks, attachmentChoices, attachmentPrompt, changedRange, insertAttachmentMention,
   matchingAttachments, moveAttachmentMarks, removeAttachmentMentions,
 } from '../lib/attachmentMentions';
 import { attachmentInputs, type PendingAttachment } from '../lib/attachments';
@@ -116,4 +116,39 @@ describe('staged media mentions', () => {
       .toBe('Rendered command\n\nAttachment references\n@view-2.png [attachment 3 of 3, image]');
     expect(attachmentInputs(linked.attachments)).toEqual(attachmentInputs(files));
   });
+});
+
+it('keeps only the original attachment spans when appending after UTF-16 text', () => {
+  const staged = [image('one', '解𐌰.png'), pdf];
+  const start = '🍋 ';
+  const first = insertAttachmentMention(start, staged, 'one', end(start))!;
+  const held = insertAttachmentMention(first.value, first.attachments, 'b', end(first.value))!;
+  const prefix = '手順 🐕 @解𐌰.png @Spec-notes.pdf\n\n';
+  const draft = prefix + held.value;
+  const files = appendAttachmentMarks(held.attachments, held.value, draft)!;
+  const tag = files[0].mentions![0];
+  expect(tag.start).toBe(prefix.length + start.length);
+  expect(held.attachments[0].mentions![0].start).toBe(start.length);
+  const bytes = new TextEncoder();
+  expect(bytes.encode(draft.slice(0, tag.start))).toEqual(bytes.encode(prefix + start));
+  expect(attachmentPrompt(draft, files)).toBe(prefix +
+    '🍋 @解𐌰.png [attachment 1 of 2, image] @Spec-notes.pdf [attachment 2 of 2, PDF] ');
+  const removed = removeAttachmentMentions(draft, files, 'one', end(draft))!;
+  expect(attachmentPrompt(removed.value, removed.attachments))
+    .toBe(prefix + '🍋 @Spec-notes.pdf [attachment 1 of 1, PDF] ');
+});
+
+it('rejects the whole append on missing, ambiguous, fractional or stale attachment offsets', () => {
+  const source = '🦋 @view.png @view.png';
+  const value = 'draft\n\n' + source;
+  const marked = (id: string, ...starts: number[]) => ({
+    ...image(id), mentions: starts.map(start => ({ start, label: 'view.png' })),
+  });
+  for (const files of [
+    [marked('a', 2)], [marked('a', 3.2)], [marked('a', 5)], [marked('a', 13, 3)],
+    [marked('a', 3, 3)], [marked('a', 3), marked('b', 3)], [marked('c', 3, 9999)],
+  ]) expect(appendAttachmentMarks(files, source, value)).toBeUndefined();
+  expect(appendAttachmentMarks([marked('a', 3)], source, source)).toBeUndefined();
+  expect(appendAttachmentMarks([marked('a', 3)], '', value)).toBeUndefined();
+  expect(appendAttachmentMarks([pdf], '', value)).toEqual([pdf]);
 });

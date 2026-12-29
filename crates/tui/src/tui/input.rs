@@ -355,7 +355,15 @@ impl AppState {
         self.tabs.action_frame = None;
         let control = key.modifiers == KeyModifiers::CONTROL;
         if key.code == KeyCode::Esc || (control && matches!(key.code, KeyCode::Char('c' | 'C'))) {
-            self.tabs.rename = None;
+            if self
+                .tabs
+                .rename
+                .take()
+                .is_some_and(|edit| edit.chat_draft.is_some())
+            {
+                self.close_overlay();
+                self.clipboard_barrier = true;
+            }
             self.suppress_repeat = true;
             return;
         }
@@ -1084,7 +1092,9 @@ impl AppState {
                     .text()
                     .split_whitespace()
                     .next()
-                    .is_some_and(|verb| verb.eq_ignore_ascii_case("/cd"))
+                    .is_some_and(|verb| {
+                        verb.eq_ignore_ascii_case("/cd") || verb.eq_ignore_ascii_case("/rename")
+                    })
             {
                 return Vec::new();
             }
@@ -2679,6 +2689,16 @@ impl AppState {
             && matches!(key.code, KeyCode::Char('u' | 'U'))
         {
             self.clear_navigation_filter();
+            return Vec::new();
+        }
+        if matches!(self.overlay, Overlay::ChatCopy(_)) {
+            // Only the host can confirm a copy with a physical key.
+            if key.kind == KeyEventKind::Press
+                && key.code == KeyCode::Esc
+                && key.modifiers.is_empty()
+            {
+                self.close_overlay();
+            }
             return Vec::new();
         }
         if matches!(self.overlay, Overlay::DirectoryCopy(_)) {

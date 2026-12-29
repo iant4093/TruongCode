@@ -122,6 +122,10 @@ impl AppState {
             menu.invalidate();
             return;
         }
+        if let super::state::Overlay::ChatCopy(menu) = &mut self.overlay {
+            menu.block();
+            return;
+        }
         if let super::state::Overlay::DirectoryCopy(menu) = &mut self.overlay {
             menu.paste_blocked = true;
             menu.disarm();

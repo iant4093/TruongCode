@@ -110,6 +110,16 @@ actions! {
     Palette => ("command.palette.show","Command palette (additional key)","none"),
     Help => ("help.show","Show help (additional key)","none"),
     BrowseKeys => ("which-key.toggle","Browse shortcuts by group","none"),
+    KeysLayout => ("which-key.layout.toggle","Shortcuts · Toggle details","none"),
+    KeysPending => ("which-key.pending.toggle","Shortcuts · Preview prefix keys","none"),
+    KeysPrevious => ("which-key.group.previous","Shortcuts · Previous group","none"),
+    KeysNext => ("which-key.group.next","Shortcuts · Next group","none"),
+    KeysUp => ("which-key.scroll.up","Shortcuts · Scroll up","none"),
+    KeysDown => ("which-key.scroll.down","Shortcuts · Scroll down","none"),
+    KeysPageUp => ("which-key.page.up","Shortcuts · Page up","none"),
+    KeysPageDown => ("which-key.page.down","Shortcuts · Page down","none"),
+    KeysHome => ("which-key.home","Shortcuts · First row","none"),
+    KeysEnd => ("which-key.end","Shortcuts · Last row","none"),
     DebugPanel => ("app.debug","Debug panel","none"),
     Console => ("app.console","Debug console","none"),
     ClearPrompt => ("prompt.clear","Clear prompt","none"),
@@ -142,6 +152,9 @@ actions! {
     PipToggle => ("media.pip.toggle","PiP · Play or pause","shift+f5"),
     PipExpand => ("media.pip.expand","PiP · Return to viewer","shift+f6"),
     PipClose => ("media.pip.close","PiP · Close","shift+f7"),
+    CopyReply => ("messages.copy","Copy last assistant message","none"),
+    CopyId => ("session.copy.id","Copy session ID","none"),
+    CopyChat => ("session.copy","Review copying the session transcript","none"),
     Export => ("session.export","Review export options","<leader>x"),
     ExportProject => ("session.export.project","Review export to project","none"),
     ExportTemp => ("session.export.temp","Review temporary export","none"),
@@ -242,6 +255,7 @@ enum Scope {
     EmptyBusy,
     Find,
     Autocomplete,
+    KeyBrowser,
     Pip,
 }
 
@@ -259,6 +273,16 @@ impl Action {
                 && !Self::ALL
                     .iter()
                     .any(|other| *other != self && other.id().starts_with(query)))
+    }
+
+    fn copy_target(self) -> Option<super::state::CopyTarget> {
+        use super::state::CopyTarget;
+        match self {
+            Self::CopyReply => Some(CopyTarget::Reply),
+            Self::CopyId => Some(CopyTarget::Id),
+            Self::CopyChat => Some(CopyTarget::Chat),
+            _ => None,
+        }
     }
 
     fn enter_steer(self) -> bool {
@@ -286,6 +310,7 @@ impl Action {
             | Self::AutocompleteHide
             | Self::AutocompleteSelect
             | Self::AutocompleteComplete => Scope::Autocomplete,
+            _ if self.browser_keys().is_some() => Scope::KeyBrowser,
             _ if self.review() => Scope::Diff,
             _ => Scope::Prompt,
         }
@@ -306,6 +331,8 @@ impl Action {
                 (self.scope(), other.scope()),
                 (Scope::Pip, Scope::Prompt) | (Scope::Prompt, Scope::Pip)
             )
+            || self == Self::BrowseKeys && other.scope() == Scope::KeyBrowser
+            || other == Self::BrowseKeys && self.scope() == Scope::KeyBrowser
             || self == Self::Leader && matches!(other.scope(), Scope::Queue | Scope::Autocomplete)
             || other == Self::Leader && matches!(self.scope(), Scope::Queue | Scope::Autocomplete)
     }
@@ -314,6 +341,8 @@ impl Action {
         let canonical = match name {
             "opencode.settings" => "settings.open",
             "session.toggle.thinking" => "session.thinking.toggle",
+            "messages_copy" => "messages.copy",
+            "session_copy" => "session.copy",
             "editor_open" => "prompt.editor",
             "prompt_editor_context_clear" => "prompt.editor_context.clear",
             "prompt_stash" => "prompt.stash",
@@ -361,7 +390,7 @@ impl Action {
         match self {
             Self::AutocompleteHide => Some(vec![Stroke::ESCAPE]),
             Self::AutocompleteSelect => Some(vec![Stroke::PLAIN_ENTER]),
-            _ => self.parse(self.defaults()),
+            _ => self.parse(self.browser_keys().unwrap_or_else(|| self.defaults())),
         }
     }
 
@@ -378,6 +407,8 @@ impl Action {
         for key in raw.split(',') {
             let key = if self.scope() == Scope::Autocomplete {
                 Stroke::popup_key(key)?
+            } else if self.scope() == Scope::KeyBrowser {
+                Stroke::browser_key(key)?
             } else if self == Self::FindNext {
                 Stroke::plain_enter(key).or_else(|| Stroke::parse(key))?
             } else {
@@ -624,6 +655,18 @@ impl Keymap {
     pub(super) fn editor_key(&self, key: KeyEvent, leader: bool) -> bool {
         self.bound(Stroke::pressed(key, leader))
             .is_some_and(Action::editor)
+    }
+
+    pub(super) fn copy_suffix(&self, key: KeyEvent) -> Option<super::state::CopyTarget> {
+        self.bound(Stroke::pressed(key, true))
+            .and_then(Action::copy_target)
+    }
+
+    pub(super) fn copy_targets(&self) -> impl Iterator<Item = super::state::CopyTarget> + '_ {
+        self.0
+            .iter()
+            .filter(|binding| !binding.keys.is_empty())
+            .filter_map(|binding| binding.action.copy_target())
     }
 
     pub(super) fn clear_editor_suffix(&self, key: KeyEvent) -> bool {

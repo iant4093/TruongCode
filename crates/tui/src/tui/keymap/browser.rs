@@ -1,8 +1,45 @@
 //! A read-only view of the shortcuts available to this terminal.
 //! Only names, labels and validated key strokes can enter the list.
-use super::{Action, Stroke};
+use super::{Action, Keymap, Scope, Stroke};
 use crate::tui::state::{AppState, HelpScroll};
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mods};
+
+impl Action {
+    // Scoped defaults never enter the normal composer parser. The fixed
+    // plain-key equivalents stay available on less capable terminals.
+    pub(super) fn browser_keys(self) -> Option<&'static str> {
+        Some(match self {
+            Self::KeysLayout => "ctrl+alt+shift+k",
+            Self::KeysPending => "ctrl+alt+shift+p",
+            Self::KeysPrevious => "ctrl+alt+left,ctrl+alt+[",
+            Self::KeysNext => "ctrl+alt+right,ctrl+alt+]",
+            Self::KeysUp => "ctrl+alt+up,ctrl+alt+p",
+            Self::KeysDown => "ctrl+alt+down,ctrl+alt+n",
+            Self::KeysPageUp => "ctrl+alt+pageup",
+            Self::KeysPageDown => "ctrl+alt+pagedown",
+            Self::KeysHome => "ctrl+alt+home",
+            Self::KeysEnd => "ctrl+alt+end",
+            _ => return None,
+        })
+    }
+}
+
+impl Keymap {
+    fn browser_action(&self, key: KeyEvent) -> Option<Action> {
+        let stroke = Stroke::pressed(key, false);
+        if let Some(action) = self.bound_in(stroke, Scope::KeyBrowser) {
+            return Some(action);
+        }
+        if !key.modifiers.contains(Mods::CONTROL | Mods::ALT) {
+            return None;
+        }
+        Action::ALL.iter().copied().find(|a| {
+            a.scope() == Scope::KeyBrowser
+                && self.get(*a).is_none()
+                && self.active(*a).iter().any(|k| k.matches(stroke))
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Group {
@@ -68,6 +105,7 @@ pub(in crate::tui) struct Browser {
     group: Group,
     pub(in crate::tui) detailed: bool,
     previous: usize,
+    before_prefix: Option<(Group, usize)>,
 }
 
 pub(in crate::tui) struct Entry {
@@ -153,6 +191,7 @@ impl HelpScroll {
                 },
                 detailed: false,
                 previous: self.offset,
+                before_prefix: None,
             });
             self.offset = 0;
         }
@@ -182,25 +221,54 @@ impl AppState {
             self.close_overlay();
             return true;
         }
-        if !key.modifiers.is_empty() {
-            return false;
-        }
-        if key.code == KeyCode::Tab {
+        if key.modifiers.is_empty() && key.code == KeyCode::Tab {
             self.help_scroll.toggle_browser();
             return true;
         }
-        let Some(browser) = self.help_scroll.browser.as_mut() else {
+        let scroll = &mut self.help_scroll;
+        let Some(browser) = scroll.browser.as_mut() else {
             return false;
         };
-        match key.code {
-            KeyCode::Left | KeyCode::Right => {
-                browser.group = browser.group.next(key.code == KeyCode::Right)
+        let action = match (key.code, key.modifiers) {
+            (KeyCode::Left, Mods::NONE) => Action::KeysPrevious,
+            (KeyCode::Right, Mods::NONE) => Action::KeysNext,
+            (KeyCode::Char(' '), Mods::NONE) => Action::KeysLayout,
+            _ => match self.keymap.browser_action(key) {
+                Some(action) => action,
+                None => return false,
+            },
+        };
+        match action {
+            Action::KeysUp => scroll.back(1),
+            Action::KeysDown => scroll.advance(1),
+            Action::KeysPageUp => scroll.back(scroll.page),
+            Action::KeysPageDown => scroll.advance(scroll.page),
+            Action::KeysHome => scroll.offset = 0,
+            Action::KeysEnd => scroll.offset = scroll.max,
+            Action::KeysPrevious | Action::KeysNext => {
+                browser.group = browser.group.next(action == Action::KeysNext);
+                browser.before_prefix = None;
+                scroll.offset = 0;
+                scroll.max = usize::MAX;
             }
-            KeyCode::Char(' ') => browser.detailed = !browser.detailed,
+            Action::KeysLayout => {
+                browser.detailed = !browser.detailed;
+                scroll.offset = 0;
+                scroll.max = usize::MAX;
+            }
+            Action::KeysPending => {
+                if browser.group == Group::Prefix {
+                    (browser.group, scroll.offset) =
+                        browser.before_prefix.take().unwrap_or((Group::All, 0));
+                } else {
+                    browser.before_prefix = Some((browser.group, scroll.offset));
+                    browser.group = Group::Prefix;
+                    scroll.offset = 0;
+                }
+                scroll.max = usize::MAX;
+            }
             _ => return false,
         }
-        self.help_scroll.offset = 0;
-        self.help_scroll.max = usize::MAX;
         true
     }
 }

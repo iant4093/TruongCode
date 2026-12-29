@@ -262,6 +262,9 @@ impl Keymap {
     ) -> (&'a str, &'static str) {
         if !self.0.is_empty() {
             match key {
+                "Ctrl+X Y or /paste-image" if !self.retain_help("Ctrl+X Y") => {
+                    return ("/paste-image", action)
+                }
                 "Up / Down"
                     if self.changed(Action::HistoryPrevious)
                         || self.changed(Action::HistoryNext) =>

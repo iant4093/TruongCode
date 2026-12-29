@@ -215,10 +215,7 @@ impl AppState {
             self.composer.set_text("/paste-image");
             self.mark_local_command(self.composer.text());
         } else {
-            self.push_notice(
-                NoticeKind::Warning,
-                "Type /paste-image or use Ctrl+X Y to paste an image.",
-            );
+            self.push_notice(NoticeKind::Warning, self.paste_image_warning());
         }
     }
 
@@ -326,6 +323,7 @@ impl AppState {
             "/approvals",
             "/update",
             "/terminal",
+            "/rename",
             "/undo turn",
             "/redo turn",
         ]
@@ -338,7 +336,10 @@ impl AppState {
             || command(&text)
             || crate::tui::terminal_commands::command(&text)
             || self.native_prompt_command(&text).is_some()
-            || text.split_whitespace().next() == Some("/attach"))
+            || text
+                .split_whitespace()
+                .next()
+                .is_some_and(|name| name == "/attach" || name.eq_ignore_ascii_case("/rename")))
             || text != "/" && !prior.is_some_and(|prev| prev.continues(self))
         {
             return;

@@ -123,6 +123,34 @@ export function restoreMarks(files: Files, value: string, saved: SavedMarks): Pe
     (saved.get(file.id) ?? []).filter((mark) => intact(value, mark))));
 }
 
+/** Transfer the original linked spans only. Offsets belong to a textarea,
+ * never to the UTF-8 bytes of a serialized prompt. A literal @name in the
+ * existing draft cannot inherit an attachment, even if the text matches. */
+export function appendAttachmentMarks(files: Files, held: string, draft: string): PendingAttachment[] | undefined {
+  if (!held.trim()) return files.some(file => file.mentions?.length) ? undefined : [...files];
+  const offset = draft.length - held.length;
+  if (offset < 2 || !draft.endsWith('\n\n' + held)) return;
+  const used = new Set<number>();
+  const result: PendingAttachment[] = [];
+  for (const file of files) {
+    const marks: AttachmentMark[] = [];
+    let previous = 0;
+    for (const mark of file.mentions ?? []) {
+      // Labels contain no @, so two intact spans can only overlap at
+      // the same start. Reject stale, reordered or duplicate spans.
+      if (!Number.isSafeInteger(mark.start) || mark.start < previous || used.has(mark.start) ||
+          !mark.label || mark.label.includes('@') || !intact(held, mark)) return;
+      used.add(mark.start);
+      previous = endOf(mark);
+      const shifted = { start: mark.start + offset, label: mark.label };
+      if (!intact(draft, shifted)) return;
+      marks.push(shifted);
+    }
+    result.push(withMarks(file, marks));
+  }
+  return result;
+}
+
 export function plainAttachments(files: Files): PendingAttachment[] {
   return files.map((file) => withMarks(file, []));
 }

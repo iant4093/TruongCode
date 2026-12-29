@@ -27,6 +27,40 @@ impl Stroke {
         leader: false,
     };
 
+    // Only an open, unfiltered key browser can use these Ctrl+Alt
+    // combinations. They may produce ordinary text on AltGr layouts.
+    pub(super) fn browser_key(raw: &str) -> Option<Self> {
+        let token = raw.trim().to_ascii_lowercase();
+        let Some(rest) = token.strip_prefix("ctrl+alt+") else {
+            return Self::parse(raw);
+        };
+        let (mods, key) = match rest.strip_prefix("shift+") {
+            Some(key) => (Mods::CONTROL | Mods::ALT | Mods::SHIFT, key),
+            None => (Mods::CONTROL | Mods::ALT, rest),
+        };
+        let code = match key {
+            "left" => KeyCode::Left,
+            "right" => KeyCode::Right,
+            "up" => KeyCode::Up,
+            "down" => KeyCode::Down,
+            "pageup" => KeyCode::PageUp,
+            "pagedown" => KeyCode::PageDown,
+            "home" => KeyCode::Home,
+            "end" => KeyCode::End,
+            "[" => KeyCode::Char('['),
+            "]" => KeyCode::Char(']'),
+            "n" => KeyCode::Char('n'),
+            "p" => KeyCode::Char('p'),
+            "k" => KeyCode::Char('k'),
+            _ => return None,
+        };
+        Some(Self {
+            leader: false,
+            code,
+            mods,
+        })
+    }
+
     pub(super) fn popup_key(raw: &str) -> Option<Self> {
         if raw.eq_ignore_ascii_case("esc") || raw.eq_ignore_ascii_case("escape") {
             return Some(Self::ESCAPE);
@@ -203,12 +237,37 @@ impl Stroke {
         if self == Self::PALETTE {
             return Some("ctrl+p".into());
         }
+        if self.mods.contains(Mods::CONTROL | Mods::ALT) {
+            let token = self.label("").to_ascii_lowercase();
+            return (Self::browser_key(&token)? == self).then_some(token);
+        }
         self.token()
     }
 
     // Permit plain editing keys only within the editor. They must never
     // switch chats, move focus out of the prompt or become a prefix.
     pub(super) fn accepted_by(self, action: Action) -> bool {
+        if self.mods.contains(Mods::CONTROL | Mods::ALT) {
+            return action.scope() == super::Scope::KeyBrowser
+                && !self.leader
+                && self.config_token().is_some();
+        }
+        if action.scope() == super::Scope::KeyBrowser {
+            return !self.leader
+                && match self.code {
+                    KeyCode::F(2..=7 | 10) => (self.mods - Mods::SHIFT).is_empty(),
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End => self.mods == Mods::ALT,
+                    KeyCode::Char('g') => self.mods == Mods::CONTROL,
+                    _ => false,
+                };
+        }
         if action.scope() == super::Scope::Pip {
             // Never intercept submitted input, text, navigation or interruption.
             // Both shifted F4 variants are reserved for moving the player.
@@ -222,8 +281,8 @@ impl Stroke {
                                 || self.mods == Mods::SHIFT | Mods::CONTROL))
             };
         }
-        if action == Action::PromptEditor {
-            // Launching another program requires an intentional two-stroke
+        if action == Action::PromptEditor || action.copy_target().is_some() {
+            // Opening an external editor or copying requires an intentional two-stroke
             // shortcut, never an ordinary editing, submit or function key.
             return self.leader
                 && self.mods.is_empty()

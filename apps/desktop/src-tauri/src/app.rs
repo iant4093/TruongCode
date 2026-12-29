@@ -208,6 +208,30 @@ pub struct EffortTarget {
     pub model: String,
 }
 
+/// A manual summary may send the entire transcript to a provider. Match
+/// both the underlying session and any effective primary agent override.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactTarget {
+    pub chat: EffortTarget,
+    pub created_at: i64,
+    pub session_model: String,
+    pub mode: AgentMode,
+}
+
+impl CompactTarget {
+    fn matches(&self, state: &Inner, runtime: &Runtime, session: &SessionRecord) -> bool {
+        self.created_at == session.created_at
+            && self.session_model == session.model_id
+            && self.chat.ensure_idle(state).is_ok()
+            && self.chat.owns_paired_prompt(self.mode, state, runtime)
+            && runtime.repository.unarchived_session_owners(&[session.id], false).is_ok_and(|owners| {
+                matches!(owners.as_slice(), [(id, workspace, created)] if
+                    *id == session.id && workspace == &self.chat.workspace && *created == self.created_at)
+            })
+    }
+}
+
 /// Expected destination of a direct send or queued follow-up. The destination
 /// comes from the composer, never from whichever chat now has this id.
 /// It can only narrow an existing send route, never select a new one.
@@ -9842,6 +9866,31 @@ impl AppRuntime {
     /// The transition flag is held while the summarizer call runs so a
     /// concurrent `send_prompt`/lifecycle command cannot interleave with it.
     pub async fn compact_now(&self) -> Result<bool, String> {
+        let target = {
+            let state = self.inner.lock().await;
+            state
+                .runtime
+                .as_ref()
+                .zip(state.session.as_ref())
+                .map(|(runtime, session)| {
+                    let model = runtime.effective_model_for_agent(&state.agent);
+                    CompactTarget {
+                        chat: EffortTarget::current(&state, runtime, model.id),
+                        created_at: session.created_at,
+                        session_model: session.model_id.clone(),
+                        mode: state.mode,
+                    }
+                })
+        };
+        self.compact_reviewed(target).await
+    }
+
+    /// An absent WebView target never authorizes a request. Check under the
+    /// transition lock, before refreshing a runner or reading the transcript.
+    pub(crate) async fn compact_reviewed(
+        &self,
+        target: Option<CompactTarget>,
+    ) -> Result<bool, String> {
         let runner = {
             let mut state = self.inner.lock().await;
             if state.retired {
@@ -9867,6 +9916,14 @@ impl AppRuntime {
                 Some(session) => session,
                 None => return Err("Start a conversation before compacting.".to_owned()),
             };
+            if state.display_switching
+                || !target.is_some_and(|target| target.matches(&state, &runtime, &session))
+            {
+                return Err(
+                    "The chat changed. Check the active chat and model before compacting."
+                        .to_owned(),
+                );
+            }
             let runner = match state.runner.clone().filter(|runner| !runner.is_cancelled()) {
                 Some(runner) => runner,
                 None => {

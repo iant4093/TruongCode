@@ -199,6 +199,9 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
         banner.painted = None;
     }
     state.composer_targets = None;
+    if let Overlay::ChatCopy(menu) = &mut state.overlay {
+        menu.screen = None;
+    }
     state.note_barrier = false;
     state.check_pip(frame.area().as_size());
     if state.permission_note.is_some() {
@@ -392,6 +395,14 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
             }
         }
         if ready {
+            return false;
+        }
+    }
+    if state.prompt_available() {
+        if let Overlay::ChatCopy(menu) = &mut state.overlay {
+            if chat_copy(frame, menu) {
+                menu.screen = Some(frame.area().as_size());
+            }
             return false;
         }
     }
@@ -4818,6 +4829,7 @@ fn footer_with_hint(
         | Overlay::Update(_)
         | Overlay::Aside(_)
         | Overlay::Goal(_)
+        | Overlay::ChatCopy(_)
         | Overlay::DirectoryCopy(_)
         | Overlay::AttachmentReview(_)
         | Overlay::TurnRedo(_)
@@ -6126,6 +6138,58 @@ fn visible_window(selected: usize, len: usize, height: usize) -> usize {
 // Modal overlays
 // ---------------------------------------------------------------------------
 
+fn chat_copy(frame: &mut Frame, menu: &super::clipboard::ChatCopy) -> bool {
+    let area = frame.area();
+    let theme = Theme::default();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::new().style(theme.base()), area);
+    let rect = centered_rect(area, 66, 10);
+    let block = modal_block("Copy session transcript".into(), theme.accent, &theme);
+    let inner = block.inner(rect);
+    let rows = vec![
+        Line::raw(format!("Session {}", menu.session)),
+        Line::raw(format!(
+            "{} {} · {} bytes",
+            menu.messages,
+            if menu.messages == 1 {
+                "message"
+            } else {
+                "messages"
+            },
+            menu.bytes
+        )),
+        Line::default(),
+        Line::raw("Only loaded user and assistant text."),
+        Line::raw("Excludes attachments, folded prompts, tools and thinking."),
+        Line::styled(
+            "Other apps can read the clipboard.",
+            Style::new().fg(theme.warning),
+        ),
+        Line::default(),
+        Line::styled(
+            "Ctrl+Y Copy transcript   Esc Cancel",
+            Style::new().fg(theme.accent_soft),
+        ),
+    ];
+    if menu.interrupted
+        || rows.len() > usize::from(inner.height)
+        || rows
+            .iter()
+            .any(|line| line.width() > usize::from(inner.width))
+    {
+        let hint = if menu.interrupted {
+            "Review interrupted · Esc Cancel"
+        } else {
+            "Enlarge to copy · Esc Cancel"
+        };
+        frame.render_widget(Paragraph::new(hint).style(theme.muted_style()), area);
+        return false;
+    }
+    frame.render_widget(block, rect);
+    frame.render_widget(Paragraph::new(rows), inner);
+    true
+}
+
 /// Approval belongs to this draw only and requires every path cluster,
 /// including trailing blanks at a wrap boundary, to fit on the screen.
 fn directory_copy(frame: &mut Frame, menu: &super::clipboard::DirectoryCopy) -> Option<bool> {
@@ -6265,6 +6329,7 @@ fn render_modal_overlays(
         | Overlay::Update(_)
         | Overlay::Aside(_)
         | Overlay::Goal(_)
+        | Overlay::ChatCopy(_)
         | Overlay::DirectoryCopy(_)
         | Overlay::AttachmentReview(_)
         | Overlay::TurnRedo(_)

@@ -1545,6 +1545,91 @@ fn visibility_shortcuts_never_reveal_hidden_text_through_old_or_modified_keys() 
 }
 
 #[test]
+fn chat_copy_profiles_review_the_loaded_chat_only_and_preserve_the_draft() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, id) = Pty::session_fixture(
+            dir,
+            "http://127.0.0.1:1",
+            &[mode],
+            Some("1"),
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        let profile = r#"{"keybinds":{"messages_copy":"<leader>y","session_copy":"<leader>h","session.copy.id":"<leader>i"}}"#;
+        fs::write(&keys, profile).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"COPY_DRAFT");
+        screen.wait(&mut term, &["COPY_DRAFT"]);
+        term.send(b"\x18h");
+        screen.check(
+            &mut term,
+            &[
+                "Copy session transcript",
+                &id.to_string(),
+                "Only loaded",
+                "Ctrl+Y Copy transcript",
+                "Esc Cancel",
+            ],
+            &["COPY_DRAFT", "RECENT_REPLY"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["COPY_DRAFT", "RECENT_REPLY"],
+            &["Copy session transcript"],
+        );
+        for (query, title, key) in [
+            ("messages.copy", "Copy reply or chat", "Ctrl+X Y"),
+            ("session.copy.id", "Copy session ID", "Ctrl+X I"),
+            ("session.copy", "Copy session transcript", "Ctrl+X H"),
+        ] {
+            term.send(format!("\x10{query}").as_bytes());
+            screen.wait(&mut term, &["Commands", title, key, &format!("{query}▌")]);
+            term.send(b"\x1b");
+            screen.check(&mut term, &["COPY_DRAFT"], &["Commands"]);
+        }
+        term.send(b"\x18h");
+        screen.wait(&mut term, &["Ctrl+Y Copy transcript"]);
+        term.send(b"\x1b[200~DO NOT COPY\x1b[201~");
+        screen.check(
+            &mut term,
+            &["Review interrupted"],
+            &["Ctrl+Y Copy transcript", "DO NOT COPY"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["COPY_DRAFT"],
+            &["Review interrupted", "DO NOT COPY"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        let primary = Pty::primary(&term.bytes);
+        for private in [
+            "COPY_DRAFT",
+            "DO NOT COPY",
+            "Ctrl+Y Copy transcript",
+            "messages.copy",
+        ] {
+            assert!(!primary.contains(private), "{private}");
+        }
+        assert!(!term.bytes.windows(5).any(|bytes| bytes == b"\x1b]52;"));
+    }
+}
+
+#[test]
 fn editor_context_profile_keeps_file_context_search_and_reset_hints_in_sync() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();
@@ -1826,5 +1911,52 @@ fn system_settings_shortcuts_work_in_both_layouts_without_submitting_the_draft()
         let all = String::from_utf8_lossy(&term.bytes);
         assert!(all.contains("\x1b[23;2t"));
         assert!(!all.contains("\x1b]2;PRIVATE"));
+    }
+}
+
+#[test]
+fn grouped_shortcuts_follow_the_visible_profile_and_keep_editing_private_in_both_layouts() {
+    let profile = r#"{"keybinds":{
+        "which-key.toggle":"f5",
+        "which-key.layout.toggle":"f6",
+        "which-key.group.next":"f7",
+        "which-key.pending.toggle":"f10",
+        "session.new":"f7"
+    }}"#;
+    for mode in ["mini", "tui"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let keys = paths.data_dir.join("tui-keys.json");
+        fs::write(&keys, profile).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let original = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"KEYS_UNSENT");
+        screen.wait(&mut term, &["KEYS_UNSENT"]);
+        term.send(b"\x1b[15~");
+        screen.wait(&mut term, &["All keys", "Compact"]);
+        term.send(b"\x1b[18~");
+        screen.wait(&mut term, &["Changes", "New session"]);
+        term.send(b"\x1b[17~");
+        screen.wait(&mut term, &["Details", "which-key.group.next"]);
+        term.send(b"\x1b[21~");
+        screen.wait(&mut term, &["Prefix", "Details"]);
+        term.send(b"\x1b[21~");
+        screen.wait(&mut term, &["Changes", "Details"]);
+        term.send(b"\x1b[1;7D");
+        screen.wait(&mut term, &["All keys", "Details"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["KEYS_UNSENT", "RECENT_REPLY"], &["All keys"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), original);
+        assert_eq!(fs::read_to_string(keys).unwrap(), profile);
+        assert!(!Pty::primary(&term.bytes).contains("KEYS_UNSENT"));
     }
 }

@@ -118,37 +118,39 @@ impl Keymap {
 }
 
 impl AppState {
-    /// The prompt footer and File context settings have room for one chord.
-    pub(in crate::tui) fn editor_context_key(
-        &self,
-        action: crate::tui::editor_context::Action,
-    ) -> Option<String> {
-        use crate::tui::editor_context::Action as Context;
+    /// Short UI labels have room for one complete, currently usable chord.
+    fn first_live_key(&self, keys: impl IntoIterator<Item = Stroke>) -> Option<String> {
         let prefix = self.leader_label();
         let prefix = prefix.split(" / ").next()?;
         let prefix = prefix.strip_suffix("/F11").unwrap_or(prefix);
-        let available = |key: &Stroke| {
+        let key = keys.into_iter().find(|key| {
             (!key.leader || prefix != "Unbound")
                 && self
                     .pip
                     .as_ref()
                     .is_none_or(|player| player.keys.bound(*key).is_none())
-        };
-        let key = match action {
-            Context::Clear => self
-                .keymap
-                .active(Action::ClearEditorContext)
-                .into_iter()
-                .find(available)?,
-            Context::Review | Context::Next => {
-                let suffix = if action == Context::Review { "a" } else { "n" };
-                if !self.keymap.free_suffix(suffix) {
-                    return None;
-                }
-                Stroke::parse(&format!("<leader>{suffix}")).filter(available)?
-            }
-        };
+        })?;
         Some(key.label(prefix))
+    }
+
+    pub(in crate::tui) fn fixed_leader_hint(&self, suffix: &str) -> Option<String> {
+        let key = Stroke::parse(&format!("<leader>{suffix}"))?;
+        if self.keymap.bound(key).is_some() || self.keymap.replaced(key) {
+            return None;
+        }
+        self.first_live_key([key])
+    }
+
+    pub(in crate::tui) fn editor_context_key(
+        &self,
+        action: crate::tui::editor_context::Action,
+    ) -> Option<String> {
+        use crate::tui::editor_context::Action as Context;
+        match action {
+            Context::Clear => self.first_live_key(self.keymap.active(Action::ClearEditorContext)),
+            Context::Review => self.fixed_leader_hint("a"),
+            Context::Next => self.fixed_leader_hint("n"),
+        }
     }
 
     pub(in crate::tui) fn attachment_review_key(&self) -> Option<String> {

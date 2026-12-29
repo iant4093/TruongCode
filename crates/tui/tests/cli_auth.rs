@@ -3590,3 +3590,93 @@ async fn switching_by_a_listed_connection_id_activates_the_exact_account_once() 
     assert_eq!(active[0]["selected"], true);
     assert!(store.stored_api_key(name).unwrap().as_deref() == Some(OPENAI_SECRET));
 }
+
+#[tokio::test]
+async fn noninteractive_login_and_shortcut_need_an_actual_key_before_saving() {
+    for args in [&["auth", "login", "openai"][..], &["login", "openai"]] {
+        let env = TestEnv::new();
+        env.write_models();
+        for data in [None, Some(""), Some("\r\n"), Some(" \nunused")] {
+            let out = env.run_cli(args, data, &[]).await;
+            assert_exit(&out, 1, "missing private input");
+            assert!(out.stdout.is_empty());
+            let error = stderr_of(&out);
+            assert!(error.contains("input was empty") && error.contains("Use a terminal"));
+            assert!(!error.contains("unused"));
+            assert!(!env.auth_path().exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn key_entry_limit_accepts_one_exact_line_and_refuses_oversized_or_invalid_replacements() {
+    let env = TestEnv::new();
+    env.write_models();
+    let key = format!("synthetic-{}", "k".repeat(16384 - 10));
+    assert_eq!(key.len(), 16384);
+    for args in [
+        &["auth", "login", "openai"][..],
+        &["login", "openai"],
+        &["auth", "set", "openai"],
+    ] {
+        for ending in ["", "\r\nunused", "\nunused"] {
+            let line = format!("{key}{ending}");
+            let saved = env.run_cli(args, Some(&line), &[]).await;
+            assert_exit(&saved, 0, "exact limit");
+            assert_no_secret(&saved, &["synthetic-", "unused"], "exact limit");
+            assert!(load_auth_file(&env.auth_path()).unwrap().providers["openai"].api_key == key);
+        }
+        let before = std::fs::read(env.auth_path()).unwrap();
+        for ending in ["a", "é", " \n", "\r", "x\r\n"] {
+            let data = format!("{key}{ending}");
+            let out = env.run_cli(args, Some(&data), &[]).await;
+            assert_exit(&out, 1, "oversize");
+            assert!(stderr_of(&out).contains("exceeds 16384 bytes"));
+            assert_no_secret(&out, &["synthetic-"], "oversize");
+            assert!(std::fs::read(env.auth_path()).unwrap() == before);
+        }
+    }
+    let mut command = env.command(&["auth", "login", "openai"]);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut invalid = command.spawn().unwrap();
+    invalid
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"synthetic-private\xff\n")
+        .await
+        .unwrap();
+    let out = invalid.wait_with_output().await.unwrap();
+    assert_exit(&out, 1, "invalid encoding");
+    assert!(stderr_of(&out).contains("UTF-8"));
+    assert_no_secret(&out, &["synthetic-"], "invalid encoding");
+    assert!(load_auth_file(&env.auth_path()).unwrap().providers["openai"].api_key == key);
+}
+
+#[tokio::test]
+async fn held_pipe_fails_at_the_first_excess_key_byte_without_waiting_for_a_newline() {
+    let env = TestEnv::new();
+    env.write_models();
+    let mut child = env
+        .command(&["login", "openai"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(15), async {
+        pipe.write_all(&[b'x'; 16385]).await.unwrap();
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_exit(&out, 1, "open writer");
+    assert!(stderr_of(&out).contains("exceeds 16384 bytes"));
+    assert_no_secret(&out, &["xxxxxxxx"], "open writer");
+    assert!(!env.auth_path().exists());
+    drop(pipe);
+}

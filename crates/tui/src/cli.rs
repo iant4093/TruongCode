@@ -871,6 +871,7 @@ pub struct AuthListArgs {
 }
 
 /// Save a local API key or check for an environment key. Never put a key in argv.
+/// The first input line can contain up to 16384 bytes before the line ending.
 #[derive(Clone, PartialEq, Eq, Args)]
 pub struct LoginArgs {
     /// Catalog provider ID. Omit to choose in a terminal. When global MCP
@@ -1092,6 +1093,7 @@ pub enum AuthCommand {
         profile: Option<String>,
     },
     /// Store a provider API key in `auth.toml` (read from stdin, never echoed).
+    /// Provide one line of up to 16384 bytes.
     Set {
         /// Provider id from the model catalog (for example `anthropic`).
         provider: String,
@@ -4898,14 +4900,12 @@ async fn auth_set(
             eprintln!("API key required. Enter a key or press Esc to cancel.");
         }
     } else {
-        let mut line = zeroize::Zeroizing::new(String::new());
-        stdin.lock().read_line(&mut line)?;
-        line
+        read_piped_key(stdin.lock())?
     };
     let key = raw.trim();
     if key.is_empty() {
         return Err(CliError::Message(format!(
-            "no API key provided for provider `{name}`: input was empty"
+            "no API key provided for provider `{name}`: input was empty. Use a terminal or pipe one key on stdin."
         )));
     }
 
@@ -4938,9 +4938,53 @@ async fn auth_set(
     )
 }
 
+const MAX_API_KEY_BYTES: usize = 16 * 1024;
+const KEY_LIMIT: &str = "API key exceeds 16384 bytes. No key saved.";
+
+/// Read exactly one framed answer. Refuse an oversized prefix even when
+/// the writer keeps its end of the pipe open. Only CRLF and LF framing
+/// are excluded from the byte count.
+fn read_piped_key(mut input: impl BufRead) -> Result<zeroize::Zeroizing<String>, CliError> {
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(MAX_API_KEY_BYTES + 1));
+    loop {
+        let chunk = input.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let newline = chunk.iter().position(|b| *b == b'\n');
+        let count = newline.unwrap_or(chunk.len());
+        if count > MAX_API_KEY_BYTES + 1 - bytes.len() {
+            return Err(CliError::Message(KEY_LIMIT.into()));
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+        input.consume(count + usize::from(newline.is_some()));
+        if newline.is_some() {
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+            break;
+        }
+        if bytes.len() > MAX_API_KEY_BYTES && bytes.last() != Some(&b'\r') {
+            return Err(CliError::Message(KEY_LIMIT.into()));
+        }
+    }
+    if bytes.len() > MAX_API_KEY_BYTES {
+        return Err(CliError::Message(KEY_LIMIT.into()));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| CliError::Message("API key input must be UTF-8. No key saved.".into()))?;
+    Ok(zeroize::Zeroizing::new(text.to_owned()))
+}
+
 /// Draw the prompt after disabling echo. Restore the original terminal on exit.
-fn read_secret_input(prompt: Option<&str>) -> io::Result<String> {
-    read_masked_input(prompt, usize::MAX)
+fn read_secret_input(prompt: Option<&str>) -> Result<String, CliError> {
+    read_masked_input(prompt, MAX_API_KEY_BYTES).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            CliError::Message(KEY_LIMIT.into())
+        } else {
+            error.into()
+        }
+    })
 }
 
 #[cfg(test)]
