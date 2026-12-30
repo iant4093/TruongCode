@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { effectiveKeymap } from '../lib/keymap';
 import { WorkspaceModal } from '../components/WorkspaceModal';
+import { ContextMenuHost, hideContextMenu } from '../components/ContextMenu';
 import { homeFolderPath } from '../lib/workspaceHome';
 
 const home = vi.hoisted(() => vi.fn());
@@ -75,6 +76,43 @@ it('shows the current workspace until the editable home proposal is explicitly c
   expect(submit).not.toHaveBeenCalled();
   await act(async () => confirm().click());
   expect(submit).toHaveBeenCalledExactlyOnceWith('/Users/demo');
+});
+
+it('leaves Escape and Tab to the path edit menu and requires a fresh Enter after Escape-up', async () => {
+  const container = document.body.appendChild(document.createElement('div'));
+  const menus = createRoot(container);
+  const key = async (key: string, extras: KeyboardEventInit = {}, type = 'keydown') => {
+    const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true, ...extras });
+    await act(async () => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  try {
+    await render({ startAtHome: false });
+    act(() => menus.render(createElement(ContextMenuHost)));
+    input().setSelectionRange(1, 5, 'backward');
+    for (const [name, shiftKey] of [['Tab', false], ['Tab', true], ['Escape', false]] as const) {
+      await key('F10', { shiftKey: true });
+      expect(document.activeElement?.closest('#edit-context-menu')).toBeTruthy();
+      expect(await key(name, { shiftKey })).toBe(true);
+      expect(document.querySelector('#edit-context-menu')).toBeNull();
+      expect(document.activeElement).toBe(input());
+      expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([1, 5, 'backward']);
+    }
+    expect(await key('Escape', { repeat: true })).toBe(true);
+    expect(await key('Enter')).toBe(true);
+    expect(await key('Enter', { repeat: true })).toBe(true);
+    await key('Escape', {}, 'keyup');
+    expect(await key('Enter')).toBe(false);
+    await key('Escape', { isComposing: true });
+    await key('Escape', { keyCode: 229 });
+    expect(cancel).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    await key('Escape');
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally {
+    act(() => { hideContextMenu(); menus.unmount(); });
+    container.remove();
+  }
 });
 
 it('keeps a cancelled home lookup out of the next ordinary workspace dialog', async () => {

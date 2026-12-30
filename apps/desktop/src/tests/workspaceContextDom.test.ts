@@ -170,6 +170,14 @@ it('keeps a literal hash filename and guards malformed ranges until dismissed', 
   expect(calls(preview)).toEqual([]);
   await key('Escape');
   await key('Enter');
+  expect(field().value).toBe('@Report#7-2');
+  expect(calls('send_prompt')).toEqual([]);
+  expect(calls(preview)).toEqual([]);
+  await act(async () => {
+    field().dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+    field().dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+  });
+  await key('Enter');
   expect(calls('send_prompt')).toEqual([{ displayTarget, prompt: '@Report#7-2' }]);
 });
 

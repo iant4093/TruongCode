@@ -800,7 +800,7 @@ impl AppState {
             // Dismissing a label must never submit its underlying prompt.
             self.composer.clear_file_selection();
             self.suppress_repeat = true;
-            self.picker_barrier |= key.code == KeyCode::Enter;
+            self.picker_barrier = true;
             self.reset_interrupt();
             return Vec::new();
         }
@@ -844,24 +844,23 @@ impl AppState {
             return self.interrupt(now);
         }
 
-        // 5. Esc closes a completion popup, otherwise cancels / double-tap quits.
+        // Escape may reveal a different submit action. Drain queued
+        // Enter against the old frame before accepting the new one.
         if key.code == KeyCode::Esc {
             if self.overlay.is_completion() {
                 self.close_overlay();
-                return Vec::new();
-            }
-            if self.composer.selection().is_some() {
+            } else if self.composer.selection().is_some() {
                 self.composer.deselect();
                 self.suppress_repeat = true;
                 self.reset_interrupt();
-                return Vec::new();
-            }
-            if let Some(text) = self.fast_prompt(&self.composer.text()) {
+            } else if let Some(text) = self.fast_prompt(&self.composer.text()) {
                 self.composer.set_text(text);
                 self.suppress_repeat = true;
-                return Vec::new();
+            } else {
+                return self.interrupt(now);
             }
-            return self.interrupt(now);
+            self.picker_barrier = true;
+            return Vec::new();
         }
 
         // Any other key disarms a pending idle quit.

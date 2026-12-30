@@ -16466,6 +16466,156 @@ async fn terminal_file_skill_collisions_leave_typed_hints_in_both_layouts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_escape_deselects_and_closes_file_choices_without_sending_a_parked_pdf() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cassette = root.join("reply.jsonl");
+        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{answer}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let (mut cmd, id) =
+            Pty::session_fixture(root, server.base_url(), &[mode], None, None, None, None);
+        cmd.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let file = paths.workspace_root.join("private.pdf");
+        fs::write(&file, b"%PDF-1.7\nsynthetic\n%%EOF").unwrap();
+        fs::write(
+            paths.workspace_root.join("choice_unique.txt"),
+            "PRIVATE_BODY",
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/attach private.pdf\r");
+        screen.wait(&mut term, &["1 staged", "1 private.pdf"]);
+        fs::remove_file(file).unwrap();
+        term.send(b"PARKED");
+        screen.wait(&mut term, &["[PDF 1]PARKED"]);
+        // Select the PDF, then ordinary text. Escape and Return share a
+        // terminal read. Only the edits after them should reach the prompt.
+        term.send(b"\x1b[H\x1b[1;2C\x1b[27u\r\x1b[Fx");
+        screen.wait(&mut term, &["[PDF 1]PARKEDx"]);
+        term.send(b"\x1b[1;2D\x1b[27u\r\x1b[Fy");
+        screen.wait(&mut term, &["[PDF 1]PARKEDxy"]);
+        term.send(b" @choice_un");
+        screen.wait(&mut term, &["▸ choice_unique.txt"]);
+        term.send(b"\x1b[27u\r z");
+        screen.check(
+            &mut term,
+            &["[PDF 1]PARKEDxy @choice_un z"],
+            &["choice_unique.txt", "PRIVATE_BODY"],
+        );
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(server.request_count(), 0);
+        term.send(b"\r");
+        screen.wait(&mut term, &["All done", "● ready"]);
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].body.contains("PARKEDxy @choice_un z"));
+        assert!(requests[0].body.contains("application/pdf"));
+        assert!(!requests[0].body.contains("PRIVATE_BODY"));
+        assert_eq!(db.load_messages(id).unwrap().len(), before.len() + 2);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("JVBER"));
+        assert!(!Pty::primary(&term.bytes).contains("PARKED"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_modal_dismissal_requires_a_fresh_enter_for_text_and_staged_files() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cassette = root.join("reply.jsonl");
+        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        let second = answer.replace("All done", "FILE_REPLY");
+        fs::write(&cassette, format!("{answer}\n{second}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let (mut cmd, id) =
+            Pty::session_fixture(root, server.base_url(), &[mode], None, None, None, None);
+        cmd.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"PARKED_DRAFT");
+        screen.wait(&mut term, &["PARKED_DRAFT"]);
+
+        // Include command toggles, nested Back, and the existing deliberate
+        // Find jump. Use CSI-u so Escape + Enter cannot decode as Alt+Enter.
+        let panels: &[(&[u8], &str, &[u8])] = &[
+            (b"\x06recent", "Find  1/1", b"\x03"),
+            (b"\x06recent", "Find  1/1", b"\r"),
+            (b"\x10", "Commands", b"\x10"),
+            (b"\x1bOR", "Transcript display", b"\x1bOR"),
+            (b"\x1bOP/paste", "Find help", b"\x1b[27u\x1b[27u"),
+            (b"\x0c", "sessions · newest", b"\x1b[27u"),
+            (b"\x18m", "switch model", b"\x03"),
+            (b"\x18=", "Session overview", b"q"),
+            (b"\x1b[21~", "Memory · stash", b"\x1b[27u"),
+        ];
+        for &(open, title, close) in panels {
+            term.send(open);
+            screen.wait(&mut term, &[title]);
+            // A single terminal read must keep the edit and drop the submit.
+            term.send(&[close, b"\rx"].concat());
+            screen.check(&mut term, &["PARKED_DRAFTx"], &[title]);
+            term.send(b"\x7f");
+            screen.check(&mut term, &["PARKED_DRAFT"], &["PARKED_DRAFTx"]);
+            assert_eq!(server.request_count(), 0, "{mode} {title}");
+            assert_eq!(db.load_messages(id).unwrap(), before);
+        }
+        term.send(b"\r");
+        screen.wait(&mut term, &["All done", "● ready"]);
+        let after = db.load_messages(id).unwrap();
+        assert_eq!(after.len(), before.len() + 2);
+        assert_eq!(server.request_count(), 1);
+
+        // No caption. Only the staged image would be submitted.
+        let file = root.join("project/parked.png");
+        image::RgbaImage::from_pixel(7, 6, image::Rgba([122, 30, 80, 255]))
+            .save(&file)
+            .unwrap();
+        term.send(b"/attach parked.png\r");
+        screen.wait(&mut term, &["1 staged", "parked.png"]);
+        fs::remove_file(file).unwrap();
+        term.send(b"\x1bOP");
+        screen.wait(&mut term, &["help · keymap"]);
+        term.send(b"\x03\r");
+        screen.check(&mut term, &["parked.png", "● ready"], &["help · keymap"]);
+        assert_eq!(server.request_count(), 1);
+        assert_eq!(db.load_messages(id).unwrap(), after);
+        term.send(b"\r");
+        screen.wait(&mut term, &["FILE_REPLY", "● ready"]);
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].body.contains("PARKED_DRAFT"));
+        assert!(!requests[0].body.contains("image/png"));
+        assert!(requests[1].body.contains("image/png"));
+        assert_eq!(db.load_messages(id).unwrap().len(), after.len() + 2);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("PARKED_DRAFT") && !primary.contains("parked.png"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_picker_barrier_rejects_queued_submits_and_preserves_edits() {
     for mini in [true, false] {
         let temp = tempfile::tempdir().unwrap();

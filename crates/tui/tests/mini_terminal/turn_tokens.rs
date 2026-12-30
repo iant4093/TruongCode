@@ -59,7 +59,7 @@ fn terminal_turn_tokens_change_summary_and_details_without_touching_the_draft_or
         screen.check(
             &mut term,
             &["Tokens 100,050", "99.9% cached on last step"],
-            &["Cached", "tok/s"],
+            &["Cached", "tok/s", "Search settings", "› Turn tokens"],
         );
         term.send(b"\x1b[200~PRIVATE_DRAFT\x1b[201~");
         term.wait_for_draft_frame("PRIVATE_DRAFT");
@@ -80,7 +80,10 @@ fn terminal_turn_tokens_change_summary_and_details_without_touching_the_draft_or
         );
         assert_eq!(saved()["turn_tokens"], "verbose");
         term.send(b"\x1bOR");
-        screen.wait(
+        // The token breakdown can already be visible behind the old
+        // filter. Wait for that filter to close before reopening it,
+        // or the previous frame can satisfy both search assertions.
+        screen.check(
             &mut term,
             &[
                 "PRIVATE_DRAFT",
@@ -91,6 +94,7 @@ fn terminal_turn_tokens_change_summary_and_details_without_touching_the_draft_or
                 "99,900",
                 "99.9%",
             ],
+            &["Search settings", "› Turn tokens", "Find › turn tokens"],
         );
         term.send(b"\x1bOR/turn tokens");
         screen.wait(

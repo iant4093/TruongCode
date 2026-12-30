@@ -658,6 +658,12 @@ async fn disabled_fallback_models_startup_and_nested_commands_never_enter_paid_r
     host_type(&mut host, "draft").await;
     host_key_plain(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.text(), "draft");
+    assert!(host.state.picker_barrier);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "draft");
+    assert!(!host.state.busy && host.state.overlay.is_none());
+    assert!(display(&mut host, 80, 16).contains("draft"));
+    assert!(!host.state.picker_barrier);
     for command in [
         "/fast /agent build",
         "/fast !echo hello",

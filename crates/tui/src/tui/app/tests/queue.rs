@@ -3620,6 +3620,12 @@ mod pointer {
                 assert!(matches!(host.state.overlay, Overlay::Files { .. }));
                 physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
                 assert!(host.state.overlay.is_none());
+                assert!(host.state.picker_barrier);
+                physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+                assert!(waiting(&host).is_empty());
+                assert_eq!(host.state.composer.text(), text);
+                assert!(busy_screen(&mut host, 116).contains(text));
+                assert!(!host.state.picker_barrier);
             }
             assert_eq!(host.state.composer.text(), text);
             physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;

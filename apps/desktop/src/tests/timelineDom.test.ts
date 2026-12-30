@@ -746,6 +746,123 @@ it.each([
   expect((anchor as HTMLTextAreaElement).value).toBe('Keep this draft');
 });
 
+it.each([
+  ['Find', 'f', 'KeyF', '.find-input'],
+  ['Quick Open', 'p', 'KeyP', '.quick-open-input'],
+  ['Commands', 'k', 'KeyK', '.palette-search-input'],
+  ['Models', "'", 'Quote', '.model-picker-search-input'],
+])('requires a fresh Enter after Escape returns from %s to the prompt', async (_label, shortcut, code, selector) => {
+  await mount();
+  const prompt = 'Keep this draft';
+  const sends = () => bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt');
+  const editor = get('.composer-input') as HTMLTextAreaElement;
+  await type('.composer-input', prompt);
+  act(() => { editor.focus(); editor.setSelectionRange(2, 6, 'backward'); });
+  const flush = holdFocusFrames();
+  await key(shortcut, { ctrlKey: true, code }, editor);
+  const panel = get(selector);
+  act(() => panel.focus());
+  await key('Escape', {}, panel);
+  flush();
+  expect(get(selector)).toBeNull();
+  expect(document.activeElement).toBe(editor);
+  await key('Enter', {}, editor);
+  await key('Enter', { repeat: true }, editor);
+  expect(sends()).toEqual([]);
+  expect([editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection])
+    .toEqual([prompt, 2, 6, 'backward']);
+  editor.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+  await key('Enter', { repeat: true }, editor);
+  expect(sends()).toEqual([]);
+  await key('Enter', {}, editor);
+  expect(sends()).toEqual([['send_prompt', expect.objectContaining({ prompt })]]);
+});
+
+it.each(['/ins', 'Review @missing'])('keeps %s unsent while closing a composer completion with Escape', async prompt => {
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name: string, args: unknown) => {
+    if (name === 'get_composer_menu') return {
+      files: [], skills: [], mcp_prompts: [],
+      commands: [{ name: 'inspect', template: 'Diagnostic', hint: null, description: 'Inspect', builtin: false }],
+    };
+    if (name === 'search_workspace_files') return [];
+    return invoke(name, args);
+  });
+  await mount();
+  const field = get('.composer-input') as HTMLTextAreaElement;
+  const sends = () => bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt');
+  act(() => field.focus());
+  await type('.composer-input', prompt);
+  const list = get('.composer-popup');
+  expect(list?.id).toBe(field.getAttribute('aria-controls'));
+  expect(field.getAttribute('aria-expanded')).toBe('true');
+  await key('Escape', {}, field);
+  expect(get('.composer-popup')).toBeNull();
+  expect(field.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(field);
+  await key('Enter', {}, field);
+  await key('Enter', { repeat: true }, field);
+  expect(sends()).toEqual([]);
+  expect(field.value).toBe(prompt);
+  field.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+  await key('Enter', {}, field);
+  expect(sends()).toEqual([['send_prompt', expect.objectContaining({ prompt })]]);
+});
+
+it.each([
+  ['Home', 'b', 'KeyB', '.home-search-input'],
+  ['Search', 'f', 'KeyF', '.search-field-input'],
+] as const)('keeps Stop off a hidden chat in %s and restores it on Back', async (view, shortcut, code, selector) => {
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((name: string, args: unknown) =>
+    name === 'cancel_turn' ? Promise.resolve(true) : invoke(name, args));
+  const stops = () => bridge.invoke.mock.calls.filter(([name]) => name === 'cancel_turn' || name === 'stop_session_turn');
+  await mount({}, { busy: true });
+  const original = get('.composer-input') as HTMLTextAreaElement;
+  await type('.composer-input', 'Keep this draft');
+  act(() => { original.focus(); original.setSelectionRange(2, 8, 'backward'); });
+  await key(shortcut, { code, ctrlKey: true, shiftKey: view === 'Search' }, original);
+  const search = get(selector) as HTMLInputElement;
+  expect(get('.composer-input')).toBeNull();
+  act(() => search.focus());
+  await type(selector, 'review');
+  await key('Escape', {}, search);
+  expect(search.value).toBe('');
+  await key('Escape', { repeat: true }, search);
+  await key('Escape', {}, search);
+  await key('g', { code: 'KeyG', ctrlKey: true }, search);
+  expect(get(selector)).toBe(search);
+  expect(stops()).toEqual([]);
+
+  await key('[', { code: 'BracketLeft', ctrlKey: true }, search);
+  const field = get('.composer-input') as HTMLTextAreaElement;
+  expect(field.value).toBe('Keep this draft');
+  act(() => field.focus());
+  if (view === 'Search') await key('g', { code: 'KeyG', ctrlKey: true }, field);
+  else await key('Escape', {}, field);
+  expect(stops()).toEqual([['cancel_turn', { sessionId: SESSION_ID }]]);
+});
+
+it('leaves the running chat alone when Settings owns Escape or Ctrl+G', async () => {
+  await mount({}, { busy: true });
+  await type('.composer-input', 'Keep this draft');
+  await key(',', { code: 'Comma', ctrlKey: true }, get('.composer-input'));
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const field = get('#settings-search-input');
+  const back = get('.settings-back-link');
+  expect(get('.composer-input')).toBeNull();
+  act(() => field.focus());
+  await key('g', { code: 'KeyG', ctrlKey: true }, field);
+  act(() => back.focus());
+  await key('Escape', {}, back);
+  expect(document.activeElement).toBe(back);
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('cancel_turn');
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('stop_session_turn');
+  await click('.settings-back-link');
+  expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Keep this draft');
+  expect(get('.composer-stop')).toBeTruthy();
+});
+
 it('does not reclaim focus after a newer picker, permission request or window blur', async () => {
   await mount();
   const anchor = get('.composer-input');

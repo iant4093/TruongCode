@@ -726,6 +726,7 @@ import {
   type SecretSubmitResult,
 } from './lib/secretPromptReview';
 import { AttachmentFindKeymap } from './components/AttachmentFind';
+import { bindDismissalKeys } from './lib/dismissalKeys';
 import { stepFindIndex } from './lib/find';
 import { createTranscriptSearch, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
 import { captureFindPosition, centerFindHit, findDestination, restoreFindPosition, type FindPosition } from './lib/findPosition';
@@ -3893,6 +3894,9 @@ export function App() {
     return overrides === state.preferences.keymapOverrides
       ? currentKeymap : effectiveKeymap(overrides, IS_MAC_PLATFORM);
   }
+  useLayoutEffect(() => bindDismissalKeys(
+    () => ref.current.composerOwner, () => keymapFor(ref.current),
+  ), []);
 
   // xterm yields only the configured terminal panel shortcuts to the app.
   const createTerminalRef = useRef<((workspace: string) => void) | null>(null);
@@ -7125,6 +7129,7 @@ export function App() {
   const movedChats = useRef(new Set<string>());
   /** Element focused before the command palette opened (restored on dismiss). */
   const paletteReturnFocusRef = useRef<HTMLElement | null>(null);
+  const workspaceReturnFocusRef = useRef<HTMLElement | null>(null);
   async function refreshHomeOverview(force: boolean | 'startup' = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
     const now = Date.now();
@@ -13846,8 +13851,9 @@ export function App() {
   }
 
   function handleOpenFolderFromMenu() {
+    const anchor = ref.current.projectMenuAnchor;
     closeProjectMenu();
-    openWorkspaceDialog();
+    openWorkspaceDialog(undefined, anchor);
   }
 
   // --- Git worktrees (T37) --------------------------------------------------
@@ -18375,8 +18381,9 @@ export function App() {
         if (!windowVisible() || !cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
             cur.composerOwner !== state.composerOwner || cur.preferences.activeTabId !== state.preferences.activeTabId ||
             !sameComposerOrigin(cur.board, state.board) || folderReviewBlocked(cur)) return;
+        const anchor = paletteReturnFocusRef.current;
         closePalette(false);
-        openWorkspaceDialog(id === 'open-home' ? 'home' : 'folder');
+        openWorkspaceDialog(id === 'open-home' ? 'home' : 'folder', anchor);
         return;
       }
       case 'search-queue': {
@@ -19106,7 +19113,7 @@ export function App() {
       ? 'Finish the current action first' : undefined;
   }
 
-  function openWorkspaceDialog(startAt?: 'home' | 'folder') {
+  function openWorkspaceDialog(startAt?: 'home' | 'folder', anchor: Element | null = document.activeElement) {
     const cur = ref.current;
     if (
       cur.phase === 'loading' ||
@@ -19117,6 +19124,7 @@ export function App() {
     ) {
       return;
     }
+    workspaceReturnFocusRef.current = anchor instanceof HTMLElement && anchor !== document.body ? anchor : null;
     update((s) => ({
       ...s,
       workspaceOpen: true,
@@ -19129,13 +19137,22 @@ export function App() {
   }
 
   function closeWorkspaceDialog() {
-    if (ref.current.workspaceBusy) return;
+    const cur = ref.current;
+    if (!cur.workspaceOpen || cur.workspaceBusy) return;
+    const anchor = workspaceReturnFocusRef.current;
+    workspaceReturnFocusRef.current = null;
     update((s) => ({
       ...s,
       workspaceOpen: false,
       workspaceError: null,
-      focusSignal: s.focusSignal + 1,
     }));
+    // A focus signal puts the caret at the end of an existing draft.
+    // Return to the original control after the underlying view is active.
+    restoreShellFocus(anchor, () => {
+      const now = ref.current;
+      return !now.workspaceOpen && sameComposerOrigin(cur.board, now.board) &&
+        cur.preferences.activeTabId === now.preferences.activeTabId && cur.composerRevision === now.composerRevision;
+    });
   }
 
   async function submitWorkspace(
@@ -21991,6 +22008,10 @@ export function App() {
       return;
     }
 
+    // During navigation the live snapshot can precede the rendered page.
+    // Both must show the workbench for a general shortcut to stop its turn.
+    const canStopFromKey = workbenchActionsVisible && cur.view === 'workbench' && !cur.setupReconfigure &&
+      cur.board.busy && !cur.board.cancelling;
     // Esc: close the palette (above), otherwise stop a running turn like
     // OpenCode's prompt.stop. Composer popups, dropdowns, the project menu and
     // template dialogs handle Escape first and stop propagation; a modal that
@@ -22023,7 +22044,7 @@ export function App() {
         draftRead.current = null;
         return;
       }
-      if (cur.board.busy && !cur.board.cancelling) {
+      if (canStopFromKey) {
         event.preventDefault();
         void handleCancel();
       }
@@ -22073,7 +22094,7 @@ export function App() {
         }
         return;
       }
-      if (!event.repeat && cur.board.busy && !cur.board.cancelling) {
+      if (!event.repeat && canStopFromKey) {
         void handleCancel();
       }
       return;
@@ -25833,6 +25854,7 @@ export function App() {
   // dialog takes focus so it can never sit above the workspace/permission
   // dialogs (which make the app frame inert).
   useEffect(() => {
+    if (!state.workspaceOpen) workspaceReturnFocusRef.current = null;
     if (!state.workspaceOpen && permissionId === null) return;
     update((s) =>
       s.projectMenuAnchor === null && s.worktreeMenuAnchor === null
@@ -28443,6 +28465,7 @@ export function App() {
 
       {state.workspaceOpen && (
         <WorkspaceModal
+          returnFocus={workspaceReturnFocusRef.current}
           startAtHome={state.workspaceReview === 'home'}
           browseKeymap={isTauri() ? currentKeymap : undefined}
           currentPath={board.workspacePath}

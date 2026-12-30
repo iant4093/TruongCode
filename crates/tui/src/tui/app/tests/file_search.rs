@@ -845,6 +845,12 @@ async fn cd_search_resolves_current_directory_and_remembers_only_accepted_destin
     finish(&mut host).await;
     assert_eq!(paths(&host), ["../a project/"]);
     key(&mut host, KeyCode::Esc).await;
+    assert!(host.state.picker_barrier && host.state.overlay.is_none());
+    key(&mut host, KeyCode::Enter).await;
+    assert!(host.active_job.is_none() && host.state.pending_permission.is_none());
+    assert_eq!(host.state.composer.text(), "/cd ");
+    assert!(draw(&mut host, 90, 25).contains("/cd "));
+    assert!(!host.state.picker_barrier);
     host.state.composer.clear();
     submit_draft(&mut host, "/cd --reset").await;
     answer_read_prompt(&mut host, &root, 'y').await;

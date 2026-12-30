@@ -338,6 +338,12 @@ async fn shift_selects_only_an_attachment_and_enter_dismisses_without_submit() {
         key(&mut host, KeyCode::Esc).await;
         assert_eq!(host.state.selected_attachment(), None);
         assert!(!host.quitting);
+        assert!(host.state.picker_barrier);
+        key(&mut host, KeyCode::Enter).await;
+        assert!(!host.state.busy);
+        assert_eq!(shown(&host), "[PDF 1][PDF 2]界e\u{301}");
+        frame(&mut host, 100);
+        assert!(!host.state.picker_barrier);
         extend(&mut host, KeyCode::Right).await;
         frame(&mut host, 100);
         key(&mut host, KeyCode::Enter).await;

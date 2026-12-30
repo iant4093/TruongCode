@@ -151,6 +151,36 @@ function expectNoSideEffects() {
       .includes(cmd))).toEqual([]);
 }
 
+it.each(['Escape', 'Enter'])('returns to the project switcher without consuming the draft on %s', async key => {
+  await mount();
+  await type('keep the original draft');
+  const field = input();
+  const switcher = container.querySelector<HTMLButtonElement>('.sidebar-project-switcher')!;
+  act(() => { field.focus(); field.setSelectionRange(3, 13, 'backward'); });
+  await click('.sidebar-project-switcher');
+  await act(async () => document.querySelector<HTMLButtonElement>('.project-menu-open')!.click());
+  const cancel = container.querySelector<HTMLButtonElement>('.workspace-actions button[type="button"]')!;
+  const press = async (name: string, repeat = false, type = 'keydown') => {
+    const event = new KeyboardEvent(type, { key: name, repeat, bubbles: true, cancelable: true });
+    await act(async () => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  if (key === 'Enter') act(() => cancel.focus());
+  await press(key);
+  if (key === 'Enter') await act(async () => cancel.click());
+  await act(async () => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+  expect(container.querySelector('.workspace-dialog')).toBeNull();
+  expect(document.activeElement).toBe(switcher);
+  expect(await press('Enter', key === 'Enter')).toBe(true);
+  await press(key, false, 'keyup');
+  expect(await press('Enter')).toBe(false);
+  expect(input()).toBe(field);
+  expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+    .toEqual(['keep the original draft', 3, 13, 'backward']);
+  expect(calls('open_workspace')).toEqual([]);
+  expectNoSideEffects();
+});
+
 describe('unsent draft edits across saved tabs', () => {
   const row = (id: string) => '.session-row[data-session-id="' + id + '"]';
   async function open() {

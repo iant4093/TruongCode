@@ -107,6 +107,26 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('protects the primary draft while Escape is still down after closing a side question', async () => {
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/btw ' + question);
+  await key(field(), 'Enter');
+  const side = find('#aside-question');
+  act(() => side.focus());
+  await key(side, 'Escape');
+  await act(async () => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+  expect(modal()).toBeNull();
+  expect(document.activeElement).toBe(field());
+  await key(field(), 'Enter');
+  await key(field(), 'Enter', { repeat: true });
+  field().dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+  expect(field().value).toBe(parked);
+  expect(calls('prepare_aside')).toHaveLength(0);
+  expect(calls('ask_aside')).toHaveLength(0);
+  checkPrivate();
+});
+
 it('shows an unpublished side question rate before asking for consent and sends nothing on dismissal', async () => {
   unpriced = true;
   await mount();

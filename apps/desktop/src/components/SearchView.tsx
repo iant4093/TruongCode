@@ -183,7 +183,7 @@ export function SearchView({
   const expandedFocus = useRef<{ page: SearchState; seen: Set<string> } | null>(null);
   const scopeRef = useRef<HTMLSelectElement>(null);
   const statusId = useId();
-  const resultKeys = useResultKeys();
+  const resultKeys = useResultKeys(query.length ? clearSearch : undefined);
   const appliedSignal = useRef<number | null>(null);
   // Monotonic request id: only the response for the latest request may land.
   const searchSeq = useRef(0);
@@ -616,13 +616,6 @@ export function SearchView({
             value={query}
             maxLength={SEARCH_QUERY_MAX_CHARS}
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape' && query.length > 0) {
-                event.preventDefault();
-                event.stopPropagation();
-                clearSearch();
-              }
-            }}
             autoComplete="off"
             spellCheck={false}
             enterKeyHint="search"

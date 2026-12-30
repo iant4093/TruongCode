@@ -133,6 +133,60 @@ describe('project-scoped session search', () => {
   const suggestion = () => document.querySelector<HTMLButtonElement>('.search-project-match');
   const scopedReads = () => invoke.mock.calls.filter(([name]) => name === 'get_home_overview');
 
+  it('clears a session query only on a fresh plain Escape from its focused field', async () => {
+    await show({ initialQuery: 'Keep the query' });
+    await settle();
+    const input = query();
+    input.focus();
+    input.setSelectionRange(2, 6, 'backward');
+    const escape = async (init: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent('keydown', { key: 'Escape', ...init, bubbles: true, cancelable: true });
+      await act(async () => { input.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    for (const init of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }, { repeat: true }]) {
+      expect(await escape(init)).toBe(true);
+    }
+    expect(await escape({ isComposing: true })).toBe(false);
+    expect(await escape({ keyCode: 229 })).toBe(false);
+    act(() => { input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    await escape();
+    act(() => { input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+      .toEqual(['Keep the query', 2, 6, 'backward']);
+    expect(searches()).toHaveLength(1);
+    expect(await escape()).toBe(true);
+    expect(input.value).toBe('');
+    expect(document.activeElement).toBe(input);
+    expect(await escape()).toBe(false);
+  });
+
+  it('leaves a session query untouched when another control or a menu owns Escape', async () => {
+    await show({ initialQuery: 'Review' });
+    const input = query();
+    act(() => scope().focus());
+    await key(input, 'Escape', {});
+    expect(document.activeElement).toBe(scope());
+    expect(input.value).toBe('Review');
+    act(() => input.focus());
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    document.body.append(menu);
+    try {
+      await key(input, 'Escape', {});
+      expect(input.value).toBe('Review');
+    } finally {
+      menu.remove();
+    }
+    await key(input, 'Escape', { repeat: true });
+    expect(input.value).toBe('Review');
+    input.addEventListener('keydown', event => event.preventDefault(), { once: true });
+    await key(input, 'Escape', {});
+    expect(input.value).toBe('Review');
+    await key(input, 'Escape', {});
+    expect(input.value).toBe('');
+  });
+
   it('browses older project sessions only after a deliberate pick, preserving keyboard focus and exclusions', async () => {
     find.mockResolvedValue([]);
     await show(suggestions);

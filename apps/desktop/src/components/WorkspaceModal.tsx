@@ -7,10 +7,32 @@ import type { FormEvent } from 'react';
 import { FolderOpen } from 'lucide-react';
 import { projectFolderShortcut, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { reviewHomeFolder } from '../lib/workspaceHome';
+import { getContextMenuRequest } from './ContextMenu';
 import { Spinner } from './ui';
+
+// A native button fires on Enter-down. A repeat can then activate the
+// restored trigger. Escape can likewise restore the path field before a
+// buffered Enter arrives. Protect just that destination until release.
+function guardReturn(target: HTMLElement | null | undefined, key: 'Escape' | 'Enter') {
+  if (!target?.isConnected) return;
+  const gate = new AbortController();
+  const release = () => gate.abort();
+  const options = { capture: true, signal: gate.signal };
+  window.addEventListener('keyup', event => { if (event.key === key) release(); }, options);
+  window.addEventListener('pointerdown', release, options);
+  window.addEventListener('blur', release, { signal: gate.signal });
+  window.addEventListener('keydown', event => {
+    if (event.target === target && event.key === 'Enter' && (key === 'Escape' || event.repeat) &&
+        !event.isComposing && event.keyCode !== 229 && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopPropagation();
+    } else if (!event.repeat) release();
+  }, options);
+}
 
 export function WorkspaceModal({
   currentPath,
+  returnFocus,
   startAtHome = false,
   browseKeymap,
   busy,
@@ -20,6 +42,7 @@ export function WorkspaceModal({
   onBrowse,
 }: {
   currentPath: string;
+  returnFocus?: HTMLElement | null;
   startAtHome?: boolean;
   browseKeymap?: EffectiveKeymap;
   busy: boolean;
@@ -39,6 +62,7 @@ export function WorkspaceModal({
   const restorePathFocus = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
   const busyRef = useRef(busy);
   busyRef.current = busy;
@@ -64,11 +88,26 @@ export function WorkspaceModal({
       }
     });
     const handleWindowKeydown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      // The edit menu handles Escape and Tab at document capture, after us.
+      const menu = getContextMenuRequest();
+      if (menu) {
+        if (event.key === 'Escape' && !event.repeat && menu.anchor === inputRef.current) {
+          guardReturn(inputRef.current, 'Escape');
+        }
+        return;
+      }
+      if (event.key === 'Enter' && !event.repeat && event.target === cancelRef.current) {
+        guardReturn(returnFocus, 'Enter');
+      }
       if (event.key === 'Escape') {
         if (!busyRef.current) {
           event.preventDefault();
           event.stopPropagation();
-          onCancel();
+          if (!event.repeat) {
+            guardReturn(returnFocus, 'Escape');
+            onCancel();
+          }
         }
         return;
       }
@@ -258,7 +297,7 @@ export function WorkspaceModal({
             </p>
           )}
           <div className="confirm-actions workspace-actions">
-            <button type="button" className="button" onClick={onCancel} disabled={busy}>
+            <button ref={cancelRef} type="button" className="button" onClick={onCancel} disabled={busy}>
               Cancel
             </button>
             <button type="submit" className="button button-primary" disabled={waiting}>

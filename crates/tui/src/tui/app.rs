@@ -2561,7 +2561,13 @@ impl Host {
                             // or switch the model or agent. Don't let buffered
                             // input submit a draft before the new view is shown.
                             let previous_session = self.session_id;
-                            let choosing = self.choosing_from_picker(&event);
+                            // Cancel keys and panel toggles can return to a
+                            // parked draft in the same read as a queued Enter.
+                            let returning = self.choosing_from_picker(&event)
+                                || (self.state.overlay.is_modal()
+                                    && self.state.prompt_available()
+                                    && matches!(&event, Event::Key(key)
+                                        if key.kind != crossterm::event::KeyEventKind::Release));
                             let terminal_visible = self.state.terminals.visible();
                             let resume = mini.as_ref()
                                 .filter(|surface| surface.confirming_exit(&self.state, &event))
@@ -2593,7 +2599,7 @@ impl Host {
                             // its first paint and again when dismissed. Marking
                             // the draft as restored here would immediately
                             // revoke the panel before the review can be seen.
-                            let terminal_handoff = choosing
+                            let terminal_handoff = returning
                                 && self.session_id == previous_session
                                 && !terminal_visible
                                 && self.state.terminals.visible()
@@ -2601,7 +2607,7 @@ impl Host {
                             // A physical Enter or Tab can choose /editor. Its
                             // current field is checked through the handoff.
                             // Arm the redraw barrier on return in that case.
-                            if (choosing || self.session_id != previous_session)
+                            if (returning || self.session_id != previous_session)
                                 && !matches!(self.terminal_action, Some(TerminalAction::Editor { .. }))
                                 && !terminal_handoff
                                 && !self.state.overlay.is_modal()

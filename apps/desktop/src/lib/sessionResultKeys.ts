@@ -10,6 +10,13 @@ export function resultFieldBlocked(target: HTMLElement) {
   return target.ownerDocument.hidden || !!target.closest(excluded) || !!target.ownerDocument.querySelector(overlays);
 }
 
+function modified(event: KeyboardEvent<HTMLElement>) {
+  const { nativeEvent } = event;
+  return event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+    nativeEvent.getModifierState('AltGraph') || nativeEvent.getModifierState('OS') ||
+    nativeEvent.getModifierState('Hyper') || nativeEvent.getModifierState('Super');
+}
+
 function focusResult(target: HTMLElement) {
   if (target.closest(excluded)) return false;
   target.focus({ preventScroll: true });
@@ -24,9 +31,7 @@ function focusResult(target: HTMLElement) {
 function navigate(event: KeyboardEvent<HTMLElement>) {
   const { currentTarget: group, target, key, nativeEvent } = event;
   if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key) ||
-      event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
-      nativeEvent.isComposing || nativeEvent.keyCode === 229 || nativeEvent.getModifierState('AltGraph') ||
-      nativeEvent.getModifierState('OS') || nativeEvent.getModifierState('Hyper') || nativeEvent.getModifierState('Super') ||
+      event.defaultPrevented || nativeEvent.isComposing || nativeEvent.keyCode === 229 || modified(event) ||
       !(target instanceof HTMLElement) || !group.contains(target) || target.ownerDocument.activeElement !== target ||
       resultFieldBlocked(target)) return;
 
@@ -49,7 +54,7 @@ function navigate(event: KeyboardEvent<HTMLElement>) {
   event.stopPropagation();
 }
 
-export function useResultKeys() {
+export function useResultKeys(clearQuery?: () => void) {
   // WebKit may dispatch a key without isComposing during IME selection.
   const composing = useRef(false);
   return {
@@ -57,6 +62,19 @@ export function useResultKeys() {
     onCompositionEnd: () => { composing.current = false; },
     onBlur: () => { composing.current = false; },
     onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+      const { target, nativeEvent } = event;
+      if (clearQuery && event.key === 'Escape' && !event.defaultPrevented &&
+          target instanceof HTMLInputElement && target.matches(field) &&
+          event.currentTarget.contains(target) && target.ownerDocument.activeElement === target) {
+        if (nativeEvent.isComposing || nativeEvent.keyCode === 229) return;
+        // Chromium also clears a search input on modified and repeating
+        // Escape. Cancel that default even when the query must stay put.
+        event.preventDefault();
+        if (composing.current || event.repeat || modified(event) || resultFieldBlocked(target)) return;
+        event.stopPropagation();
+        clearQuery();
+        return;
+      }
       if (!composing.current) navigate(event);
     },
   };

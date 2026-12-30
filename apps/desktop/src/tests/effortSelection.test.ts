@@ -320,6 +320,14 @@ describe('desktop reasoning controls', () => {
     const input = await typeCommand('/agent');
     await submitCommand(input, 'Escape');
     await submitCommand(input, 'Enter', true);
+    expect(bridge.change).toHaveBeenCalledTimes(2);
+    expect(draft()).toBe('/agent');
+    expectLocalAction();
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', altKey: true, bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+    });
+    await submitCommand(input, 'Enter', true);
     expect(bridge.change.mock.calls).toEqual([
       ['set_agent', { agentId: 'build', target }],
       ['set_agent', { agentId: 'coach', target: { ...target, agent: 'build', model: owner.model_id } }],
