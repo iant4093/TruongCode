@@ -248,6 +248,74 @@ function findControls() {
   return { press, type };
 }
 
+it('keeps a single complete mount on Mac even before the first animation frame', async () => {
+  vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('MacIntel');
+  vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Macintosh');
+  const firstFrame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 0);
+  const messages = Array.from({ length: 208 }, (_, index) =>
+    userMessage('question-' + index, 'Prompt number ' + index + '.', NOW + index));
+  await mount('side', false, { messages, busy: false, running_session_id: null, running_session_ids: [] });
+  firstFrame.mockRestore();
+  const turns = one('.turns');
+  expect(turns.children.length).toBe(messages.length);
+  expect(turns.hasAttribute('aria-busy')).toBe(false);
+  expect(turns.firstElementChild?.textContent).toContain('Prompt number 0.');
+  expect(turns.lastElementChild?.textContent).toContain('Prompt number 207.');
+});
+
+it.each(['Find', 'focus', 'previous', 'command'])('finishes a long arriving transcript for %s before using DOM order', async action => {
+  vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('Win32');
+  // Stop the first frame until a real workbench command takes over.
+  const firstFrame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 0);
+  const messages = Array.from({ length: 208 }, (_, index) =>
+    userMessage('question-' + index, 'Prompt number ' + index + '.', NOW + index));
+  await mount('side', false, { messages, busy: false, running_session_id: null, running_session_ids: [] });
+  firstFrame.mockRestore();
+  const turns = one('.turns');
+  const tail = turns.lastElementChild!;
+  const log = one('.workbench-scroll');
+  expect(turns.children.length).toBe(32);
+  expect(turns.getAttribute('aria-busy')).toBe('true');
+  expect(turns.firstElementChild?.getAttribute('aria-label')).toBe('Turn 177 of 208 loaded');
+  expect(tail.getAttribute('aria-label')).toBe('Turn 208 of 208 loaded');
+  await edit('Unsent keyboard draft');
+  expect(turns.children.length).toBe(32);
+  if (action === 'Find') {
+    const { press, type } = findControls();
+    await press('f');
+    await type('Prompt number 0.');
+    expect(one('.find-status').textContent).toBe('1 of 1');
+    await press('Escape');
+  } else if (action === 'command') {
+    await palette();
+    const input = one('.palette-search-input') as HTMLInputElement;
+    await act(async () => setFieldValue(input, 'Jump to first prompt', 20));
+    const command = one('[role="option"][aria-label="Jump to first user message"]');
+    expect(command).not.toBeNull();
+    expect(command.getAttribute('aria-disabled')).not.toBe('true');
+  } else {
+    const event = action === 'focus'
+      ? new KeyboardEvent('keydown', { key: 'F6', shiftKey: true, bubbles: true, cancelable: true })
+      : new KeyboardEvent('keydown', {
+        key: '[', code: 'BracketLeft', ctrlKey: true, altKey: true, bubbles: true, cancelable: true,
+      });
+    await act(async () => {
+      const origin = action === 'focus' ? field() : log;
+      origin.focus();
+      origin.dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(true);
+    if (action === 'focus') expect(document.activeElement).toBe(log);
+    else expect(tail.getAttribute('aria-current')).toBe('true');
+  }
+  expect(one('.turns')).toBe(turns);
+  expect(turns.children.length).toBe(208);
+  expect(turns.hasAttribute('aria-busy')).toBe(false);
+  expect(turns.firstElementChild?.textContent).toContain('Prompt number 0.');
+  expect(turns.lastElementChild).toBe(tail);
+  expect(field().value).toBe('Unsent keyboard draft');
+});
+
 it('keeps ordinary turn bodies and stable search anchors through Find open, refinements and close', async () => {
   const messages = Array.from({ length: 18 }, (_, i) => [
     userMessage('q' + i, 'Question ' + i, NOW + 2 * i),

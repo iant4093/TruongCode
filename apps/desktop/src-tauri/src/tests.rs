@@ -35686,6 +35686,126 @@ async fn assert_desktop_route_refusal(runtime: &AppRuntime, model: &str, expecte
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_command_selectors_keep_variants_local_to_each_primary_and_child_run() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("PRIMARY_COMMAND")),
+        ScriptedTurn::new(text_turn("CHILD_COMMAND")),
+        ScriptedTurn::new(text_turn("AFTER_COMMAND")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let mut input = custom_command_input("modelcheck", "project");
+    let selector = "anthropic/cheap-model#medium";
+    input.model = Some(selector.into());
+    runtime.save_custom_command(input).await.unwrap();
+    assert!(
+        std::fs::read_to_string(fixture.workspace.join(".opencode/commands/modelcheck.md"))
+            .unwrap()
+            .contains(selector)
+    );
+    let owner = runtime.new_session().await.unwrap().session.id;
+    runtime.set_reasoning_effort(Some("low")).await.unwrap();
+    let saved = std::fs::read(&fixture.paths.global_config).unwrap();
+    runtime
+        .send_prompt_command(
+            "Run primary",
+            Vec::new(),
+            Some(t91_overrides(None, Some(selector), false)),
+        )
+        .await
+        .unwrap();
+    let parent = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(t91_has_text(&parent.messages, "PRIMARY_COMMAND"));
+    runtime
+        .send_prompt_to_session_command(
+            &owner.to_string(),
+            "Run worker",
+            Some(t91_overrides(
+                Some("general"),
+                Some("anthropic/cheap-model#default"),
+                true,
+            )),
+        )
+        .await
+        .unwrap();
+    let parent = t91_wait_for_parent_messages(&runtime, 4, EVENT_TIMEOUT).await;
+    assert!(parent
+        .sessions
+        .iter()
+        .any(|row| row.parent_id == Some(owner) && row.model_id == CHEAP_MODEL));
+    runtime.send_prompt("ordinary follow up").await.unwrap();
+    let after = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after.session.unwrap().id, owner);
+    assert_eq!(after.model_id, TEST_MODEL);
+    assert_eq!(std::fs::read(&fixture.paths.global_config).unwrap(), saved);
+    let requests = t91_turn_requests(&provider);
+    assert_eq!(requests.len(), 3);
+    for (raw, model, budget) in [
+        (&requests[0], CHEAP_MODEL, Some(4096)),
+        (&requests[1], CHEAP_MODEL, None),
+        (&requests[2], TEST_MODEL, Some(2048)),
+    ] {
+        let body: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(body["thinking"]["budget_tokens"].as_u64(), budget);
+    }
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_command_selectors_recheck_literal_precedence_before_adopting_a_draft() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    let path = fixture.paths.model_catalog.clone().unwrap();
+    let original = std::fs::read_to_string(&path).unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    let selector = "anthropic/cheap-model#medium";
+    let shadowed = format!("{original}\n[[models]]\nid='{selector}'\nprovider='anthropic'\ncontext_window=8192\nmax_output=2048\n");
+    let file = path.clone();
+    runtime
+        .after_next_turn_build(move || std::fs::write(file, shadowed).unwrap())
+        .await;
+    let rejected = runtime
+        .send_prompt_command(
+            "PRIVATE_DRAFT",
+            Vec::new(),
+            Some(t91_overrides(None, Some(selector), false)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected, "The selected model or its provider changed. Reload the workspace and choose the model again.");
+    std::fs::write(&path, original).unwrap();
+    for model in [
+        "test-model#",
+        "test-model#bad",
+        "test-model#persistent",
+        "another/test-model#high",
+    ] {
+        let mut input = custom_command_input("invalidselector", "project");
+        input.model = Some(model.into());
+        assert!(runtime.save_custom_command(input).await.is_err());
+        assert!(runtime
+            .send_prompt_command(
+                "PRIVATE_DRAFT",
+                Vec::new(),
+                Some(t91_overrides(Some("general"), Some(model), true)),
+            )
+            .await
+            .is_err());
+    }
+    let after = runtime.bootstrap().await.unwrap();
+    assert!(after.session.is_none() && after.sessions.is_empty() && !after.busy);
+    assert_eq!(provider.request_count(), 0);
+    runtime.new_session().await.unwrap();
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desktop_command_routes_refuse_duplicate_ids_in_either_order_without_saving_or_sending() {
     let main = MockProvider::start(Vec::new()).await;
     let other = MockProvider::start(Vec::new()).await;

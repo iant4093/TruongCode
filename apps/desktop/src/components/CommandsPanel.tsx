@@ -34,6 +34,8 @@ import {
   commandBodyByteLength,
   commandAgentIssue,
   commandAgentOptions,
+  commandEffortOptions,
+  commandModelSelection,
   commandModelFormatError,
   commandModelGroups,
   commandModelIssue,
@@ -207,8 +209,10 @@ export function CustomCommandModal({
     </optgroup>
   )), [models]);
   const modelValue = form.model.trim();
-  const modelKnown =
-    modelValue.length === 0 || catalogModels.some((model) => model.id === modelValue);
+  const selected = modelValue ? commandModelSelection(modelValue, catalogModels) : null;
+  const selectedId = selected?.model.id ?? modelValue;
+  const missingModel = !!modelValue && !catalogModels.some((row) => row.id === selectedId);
+  const efforts = selected ? commandEffortOptions(selected, catalogModels, modelValue) : [];
 
   function scopeOption(scope: CustomCommandScope) {
     const selected = form.scope === scope;
@@ -422,7 +426,7 @@ export function CustomCommandModal({
                 ref={modelRef}
                 id="command-model"
                 className="text-input commands-select"
-                value={form.model}
+                value={selectedId}
                 title={form.model || undefined}
                 onChange={(event) => patch({ model: event.target.value })}
                 disabled={saving || disabled}
@@ -431,22 +435,44 @@ export function CustomCommandModal({
               >
                 <option value="">Session model — use the chat&apos;s current model</option>
                 {modelOptions}
-                {!modelKnown && (
-                  <option value={form.model}>
-                    {form.model} — not in the current catalog
+                {missingModel && (
+                  <option value={modelValue}>
+                    {modelValue} — not in the current catalog
                   </option>
                 )}
               </select>
               <span id="command-model-help" className="muted commands-hint">
                 Run this command&apos;s turn on a catalog model. Session model keeps the chat&apos;s
                 current model (or the selected agent&apos;s own model override).
-                {modelValue.length > 0 && modelKnown && (
+                {selected && (
                   <> Current: {commandModelLabel(catalogModels, modelValue)}.</>
                 )}
               </span>
               <FieldError id="command-model-error" message={errors?.model} />
             </label>
           </div>
+
+          {efforts.length > 0 && (
+            <label className="settings-field commands-field" htmlFor="command-effort">
+              <span className="commands-label-row">Reasoning effort</span>
+              <select
+                id="command-effort"
+                className="text-input commands-select"
+                value={modelValue}
+                onChange={(event) => patch({ model: event.target.value })}
+                disabled={saving || disabled}
+                aria-describedby="command-effort-help"
+              >
+                {efforts.map(({ value, label }) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+              <span id="command-effort-help" className="muted commands-hint">
+                Applies to this command only. Inherit uses your configured effort.
+                Provider default clears it for this run.
+              </span>
+            </label>
+          )}
 
           <label className="commands-checkbox-row" htmlFor="command-subtask">
             <input

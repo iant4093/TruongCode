@@ -84,8 +84,8 @@ use opencode_storage::review::SessionReview;
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::runtime::{
     canonicalize_workspace, catalog_route_current, config_paths,
-    test_websearch as run_websearch_test, Runtime, RuntimeError, RuntimeOptions,
-    WebsearchPreference, WEBSEARCH_EXA_API_KEY_ENV, WEBSEARCH_TAVILY_API_KEY_ENV,
+    test_websearch as run_websearch_test, CommandModel, CommandModelError, Runtime, RuntimeError,
+    RuntimeOptions, WebsearchPreference, WEBSEARCH_EXA_API_KEY_ENV, WEBSEARCH_TAVILY_API_KEY_ENV,
 };
 use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX_WORKSPACE_FILES};
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
@@ -2167,6 +2167,24 @@ fn switch_route<'a>(runtime: &'a Runtime, id: &str) -> Result<ResolvedModel<'a>,
     })
 }
 
+// Validate the same selector at save and launch. Keep the original spelling
+// in the command to recheck against a rebuilt runtime before starting a turn.
+fn checked_command_model(runtime: &Runtime, model: &str) -> Result<CommandModel, String> {
+    runtime.command_model(model).map_err(|error| match error {
+        CommandModelError::Catalog(
+            error @ (ConfigError::AmbiguousModel | ConfigError::AmbiguousProvider),
+        ) => error.to_string(),
+        CommandModelError::Catalog(ConfigError::UnknownProvider { .. }) => {
+            "The selected model has no provider in the model catalog.".to_owned()
+        }
+        CommandModelError::Catalog(_) => format!(
+            "Model `{model}` is not in the model catalog. Choose a catalog model or Session model."
+        ),
+        CommandModelError::Changed => ROUTE_CHANGED.to_owned(),
+        CommandModelError::Invalid(reason) => reason,
+    })
+}
+
 /// T91: resolve a custom command's `agent` / `model` against the live
 /// workspace configuration at save time. Format/caps are enforced by the
 /// integrations manager; this adds the catalog and loaded-custom-agent checks
@@ -2180,11 +2198,7 @@ fn validate_command_references(
     subtask: bool,
 ) -> Result<(), String> {
     if let Some(model) = model {
-        checked_model_route(runtime, model, |_| {
-            format!(
-                "Model `{model}` is not in the model catalog. Choose a catalog model or Session model."
-            )
-        })?;
+        checked_command_model(runtime, model)?;
     }
     let Some(agent) = agent else {
         return Ok(());
@@ -3432,11 +3446,7 @@ impl AppRuntime {
             // anything is reserved; `build_preferred` would otherwise silently fall
             // back to another model.
             let command_route = if let Some(model) = &command.model {
-                let route = checked_model_route(&runtime, model, |_| {
-                    format!(
-                        "Model `{model}` is not in the model catalog. Choose a catalog model in the command settings or clear Model to use the session model."
-                    )
-                })?;
+                let route = checked_command_model(&runtime, model)?;
                 if runtime
                     .loaded
                     .resolve_api_key_for_provider(&route.provider.id)
@@ -3447,7 +3457,7 @@ impl AppRuntime {
                         route.provider.id
                     ));
                 }
-                Some((route.model.clone(), route.provider.clone()))
+                Some(route)
             } else {
                 None
             };
@@ -3575,9 +3585,9 @@ impl AppRuntime {
                     let plan = TurnPlan {
                         draft_effort: None,
                         workspace_key: session.workspace_path.clone(),
-                        model_id: command
-                            .model
-                            .clone()
+                        model_id: command_route
+                            .as_ref()
+                            .map(|route| route.model.id.clone())
                             .unwrap_or_else(|| session.model_id.clone()),
                         session_model_id: session.model_id.clone(),
                         mode: session.mode,
@@ -3599,9 +3609,9 @@ impl AppRuntime {
                     TurnPlan {
                         draft_effort: state.draft_effort(&runtime).cloned(),
                         workspace_key: runtime.workspace_key.clone(),
-                        model_id: command
-                            .model
-                            .clone()
+                        model_id: command_route
+                            .as_ref()
+                            .map(|route| route.model.id.clone())
                             .unwrap_or_else(|| runtime.model.id.clone()),
                         session_model_id: runtime.model.id.clone(),
                         mode: state.mode,
@@ -3712,7 +3722,7 @@ impl AppRuntime {
         // preferred id is unknown; a command `model:` override must never
         // silently run on another model.
         if let Some(model) = &plan.command.model {
-            if turn_runtime.model.id != *model {
+            if turn_runtime.model.id != plan.model_id {
                 release_reservation(&self.inner, reserved_id, pending_new).await;
                 retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
                 return Err(format!(
@@ -3721,17 +3731,11 @@ impl AppRuntime {
             }
             // An ID can survive a provider change while the turn runtime
             // is being built. Require the reviewed pair before any send.
-            let matches = command_route.as_ref().is_some_and(|(spec, provider)| {
-                let reviewed = ResolvedModel {
-                    model: spec,
-                    provider,
-                };
-                &turn_runtime.model == spec
+            let matches = command_route.as_ref().is_some_and(|reviewed| {
+                turn_runtime.model == reviewed.model
                     && turn_runtime
-                        .loaded
-                        .resolve_model(model)
-                        .is_ok_and(|route| route == reviewed)
-                    && catalog_route_current(&turn_runtime.loaded.paths, reviewed)
+                        .command_model(model)
+                        .is_ok_and(|now| &now == reviewed)
             });
             if !matches {
                 release_reservation(&self.inner, reserved_id, pending_new).await;
@@ -3883,7 +3887,7 @@ impl AppRuntime {
                 .and_then(|runner| {
                     validate_model_attachments(&runner.config().model, &attachments)
                         .map_err(|error| error.to_string())?;
-                    Ok(runner)
+                    Ok(CommandModel::apply(command_route.as_ref(), runner))
                 }) {
                 Ok(runner) => Arc::new(runner),
                 Err(error) => {
@@ -4123,13 +4127,14 @@ impl AppRuntime {
         }
 
         let turn_mode = mode_override.unwrap_or(plan.mode);
-        let runner = Arc::new(build_turn_runner(
+        let runner = build_turn_runner(
             &turn_runtime,
             &session,
             &agent,
             turn_mode,
             force_runtime_model,
-        ));
+        );
+        let runner = Arc::new(CommandModel::apply(command_route.as_ref(), runner));
 
         // The live runner may use an explicit command override or a fixed
         // agent model. Return to the caller before adopting any new session

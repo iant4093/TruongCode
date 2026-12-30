@@ -22,6 +22,8 @@ import {
   commandAgentIssue,
   commandAgentOptions,
   commandModelFormatError,
+  commandEffortOptions,
+  commandModelSelection,
   commandModelGroups,
   commandModelIssue,
   commandModelLabel,
@@ -572,6 +574,49 @@ describe('custom command execution validation (T91)', () => {
     expect(commandModelIssue('', t91Models)).toBeNull();
     expect(commandModelIssue('ghost-model', t91Models)).toContain('not in the current catalog');
     expect(commandModelIssue('two words', t91Models)).toContain('cannot contain spaces');
+  });
+
+  it('resolves qualified command effort names and literal slash or hash IDs in host order', () => {
+    const model: ModelDto = {
+      ...modelDto('base', 'primary'),
+      reasoning_variants: [{ id: 'xhigh', label: 'XHigh' }, { id: 'persistent', label: 'Persistent' }],
+    };
+    const route = 'primary/base#X_HIGH';
+    const literal = modelDto('primary/base#X_HIGH', 'shadow');
+    expect(commandModelSelection(route, [model])).toMatchObject({
+      model, route: 'primary/base', variant: { id: 'xhigh' },
+    });
+    expect(commandModelSelection(route, [model, literal])).toMatchObject({ model: literal, variant: null });
+    expect(commandModelLabel([model], route)).toContain('XHigh');
+    expect(commandModelIssue('primary/base#default', [model])).toBeNull();
+    expect(commandModelIssue('unknown/base', [model])).toContain('not in the current catalog');
+    expect(commandModelIssue('base', [model, model])).toContain('Duplicate');
+    expect(commandModelSelection('primary/base', [model, modelDto('base', 'other')])).toBeNull();
+    for (const id of ['#', '#low', '#persistent', '#DEFAULT', '#bad#extra']) {
+      expect(commandModelIssue('base' + id, [model])).toContain('Unsupported');
+    }
+    const aliases = [model, modelDto('primary/base', 'other')];
+    expect(commandModelSelection('primary/base', aliases)?.model.provider).toBe('other');
+    expect(commandModelIssue(route, aliases)).toContain('Unsupported');
+  });
+
+  it('offers only unshadowed efforts that fit a real command model field', () => {
+    const model: ModelDto = {
+      ...modelDto('~nested/model', 'router'),
+      reasoning_variants: [
+        { id: 'high', label: 'High' }, { id: 'low', label: 'Low' },
+        { id: 'persistent', label: 'Persistent' },
+      ],
+    };
+    const models = [model, modelDto(model.id + '#high', 'other')];
+    const choice = commandModelSelection(model.id, models)!;
+    expect(commandEffortOptions(choice, models, model.id).map((row) => row.value)).toEqual([
+      model.id, model.id + '#default', model.id + '#low',
+    ]);
+    const large = { ...model, id: '機'.repeat(COMMAND_MODEL_MAX_CHARS) };
+    expect(commandEffortOptions(commandModelSelection(large.id, [large])!, [large], large.id)).toEqual([]);
+    expect(commandModelFormatError('🚀'.repeat(COMMAND_MODEL_MAX_CHARS))).toBeNull();
+    expect(commandModelFormatError('a\u0098b')).toContain('cannot contain');
   });
 
   it('validateCustomCommandForm rejects stale agent/model and allows valid execution fields', () => {

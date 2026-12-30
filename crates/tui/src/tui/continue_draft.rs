@@ -16,7 +16,7 @@ use super::{
     fork_picker::unsafe_character,
     leader::NextKey,
     render,
-    state::{AppState, Composer, Effect, NoticeKind},
+    state::{AppState, Composer, Effect, NoticeKind, Overlay},
     terminal::TuiTerminal,
     theme::{colors::ColorOverride, Theme},
     TuiOptions,
@@ -36,30 +36,86 @@ pub(crate) async fn review(
     agent: Option<&str>,
     prompt: Option<&str>,
 ) -> io::Result<Option<Composer>> {
-    let label = |s: &str| s.replace(|c: char| c.is_control() || unsafe_character(c), " ");
-    let mut agents = agent_choices(runtime);
-    for choice in &mut agents {
-        choice.id = label(&choice.id);
-        choice.model = label(&choice.model);
-    }
     let mut state = AppState::new(&runtime.workspace_root)
         .with_mode(options.mode)
-        .with_model(label(&runtime.model.id))
-        .with_agents(agents);
-    state.set_active_agent(agent.map(label));
+        .with_commands(super::completions::collect_tui_commands(
+            &runtime.loaded.commands,
+        ))
+        .with_model(&runtime.model.id);
+    state.install_agent_choices(agent_choices(runtime), &runtime.loaded.paths);
+    review_editor(terminal, options, state, agent, prompt, false).await
+}
+
+fn label(text: &str) -> String {
+    text.replace(|c: char| c.is_control() || unsafe_character(c), " ")
+}
+
+pub(crate) async fn review_missing_fork(
+    terminal: &mut TuiTerminal,
+    options: &TuiOptions,
+    model: &str,
+    agent: Option<&str>,
+    prompt: &str,
+) -> io::Result<Option<String>> {
+    // There is no live agent picker yet. Keep only checked display
+    // strings here. The exact route stays in the prepared runtime.
+    let (model, agent) = {
+        let allowed = options
+            .paths
+            .as_ref()
+            .and_then(super::state::agent_label_check);
+        let public = |text: &str| {
+            if allowed.as_ref().is_some_and(|check| check(text)) {
+                text.to_owned()
+            } else {
+                "(hidden)".to_owned()
+            }
+        };
+        (public(model), agent.map(public))
+    };
+    let state = AppState::new(&options.workspace_root)
+        .with_mode(options.mode)
+        .with_model(model);
+    Ok(review_editor(
+        terminal,
+        options,
+        state,
+        agent.as_deref(),
+        Some(prompt),
+        true,
+    )
+    .await?
+    .map(|draft| draft.text()))
+}
+
+async fn review_editor(
+    terminal: &mut TuiTerminal,
+    options: &TuiOptions,
+    mut state: AppState,
+    agent: Option<&str>,
+    prompt: Option<&str>,
+    missing_fork: bool,
+) -> io::Result<Option<Composer>> {
+    state.set_active_agent(agent.map(str::to_owned));
     state.workspace_name = label(&state.workspace_name);
     state.session_title = "Unsent draft".into();
     state.colors = options.colors;
     state.auto_approve = options.auto_approve;
     state.mini_replay = options.mini_replay;
-    state.view = TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
+    if let Some(paths) = &options.paths {
+        state.view = TranscriptDisplay::load(&paths.data_dir);
+    }
     if let Some(wide) = options.wide_emoji {
         state.view.wide_emoji = wide;
     }
     state.view.prompt_hints = true;
     state.push_notice(
         NoticeKind::Info,
-        "No active chat to continue. Review this unsent draft before starting a new chat.",
+        if missing_fork {
+            "No active chat to fork. Review your unsent draft before starting a new chat."
+        } else {
+            "No active chat to continue. Review this unsent draft before starting a new chat."
+        },
     );
     if let Some(text) = prompt {
         state.composer.set_external_prompt(text);
@@ -72,9 +128,21 @@ pub(crate) async fn review(
         // A queued Enter must not authorize unseen startup text, a paste or a
         // resize. Drain ordinary editing and cancellation before arming.
         let buffered = input.buffered().await?;
-        let mut painted = false;
+        let mut painted = None;
         if !buffered {
-            terminal.draw(|frame| painted = draw(frame, &mut state))?;
+            terminal.draw(|frame| {
+                let visible = if missing_fork {
+                    let hint = if frame.area().width < 36 {
+                        " No fork. Enter starts new chat"
+                    } else {
+                        " No fork. Enter sends in a new chat   Alt+Enter  New line   Ctrl+C twice  Quit"
+                    };
+                    draw_with_hint(frame, &mut state, hint)
+                } else {
+                    draw(frame, &mut state)
+                };
+                painted = visible.then_some(frame.area().as_size());
+            })?;
         }
         let event = if let Some(deadline) = state.leader_deadline() {
             tokio::select! {
@@ -91,8 +159,18 @@ pub(crate) async fn review(
         let Some(event) = event else {
             return Ok(None);
         };
-        match step(&mut state, event?, painted, Instant::now()) {
+        let actual = terminal.size()?;
+        state.check_exit_screen(actual);
+        match step(&mut state, event?, painted == Some(actual), Instant::now()) {
             Step::Quit => return Ok(None),
+            Step::Commit
+                if missing_fork && state.composer.text().trim_start().starts_with(['/', '!']) =>
+            {
+                state.push_notice(
+                    NoticeKind::Warning,
+                    "Enter plain text to start a new chat. This draft cannot run commands.",
+                );
+            }
             Step::Commit => return Ok(Some(state.composer)),
             Step::Edit => {}
         }
@@ -123,13 +201,14 @@ pub(super) fn edit_connecting(state: &mut AppState, event: Event) -> bool {
 fn draw_with_hint(frame: &mut Frame, state: &mut AppState, default_hint: &str) -> bool {
     let area = frame.area();
     if area.width < 32 || area.height < 6 {
+        state.exit_frame = None;
         frame.render_widget(Paragraph::new("Resize to review the draft"), area);
         return false;
     }
     render::draw_interactive(frame, state);
     // Keep Mini on the private screen. Its optional scrollback starts only
     // when the regular host owns a real chat and confirmed input.
-    if !state.quit_armed {
+    if !state.quit_armed && !matches!(state.overlay, Overlay::ConfirmExit) {
         let theme = Theme::default();
         let (hint, style) = if state.leader_pending() {
             (" V  Fold paste   Esc  Cancel shortcut", theme.keycap())
@@ -147,6 +226,7 @@ fn draw_with_hint(frame: &mut Frame, state: &mut AppState, default_hint: &str) -
 fn step(state: &mut AppState, event: Event, painted: bool, now: Instant) -> Step {
     match event {
         Event::Paste(text) => {
+            state.exit_frame = None;
             state.interrupt_leader();
             if text.chars().any(|ch| ch != '\r' && unsafe_character(ch)) {
                 state.push_notice(
@@ -160,13 +240,26 @@ fn step(state: &mut AppState, event: Event, painted: bool, now: Instant) -> Step
         Event::Key(key) if key.kind != KeyEventKind::Release => {
             return edit(state, key, painted, now);
         }
-        Event::FocusLost | Event::Resize(_, _) => state.interrupt_leader(),
+        Event::FocusLost | Event::FocusGained | Event::Resize(_, _) => {
+            state.exit_frame = None;
+            if !matches!(event, Event::Resize(..)) {
+                state.directory_blurred = matches!(event, Event::FocusLost);
+            }
+            state.interrupt_leader();
+        }
         _ => {}
     }
     Step::Edit
 }
 
 fn edit(state: &mut AppState, key: KeyEvent, painted: bool, now: Instant) -> Step {
+    if matches!(state.overlay, Overlay::ConfirmExit) {
+        return if state.exit_key(key, true, painted).contains(&Effect::Quit) {
+            Step::Quit
+        } else {
+            Step::Edit
+        };
+    }
     // A leader chord must never turn into text, a submission or a command
     // against a nonexistent session. Keep the regular leader timeout.
     match state.take_leader(key, now) {
@@ -184,10 +277,14 @@ fn edit(state: &mut AppState, key: KeyEvent, painted: bool, now: Instant) -> Ste
             return Step::Edit;
         }
         let text = state.composer.text();
-        return match text.trim() {
-            "" => Step::Edit,
-            "/quit" | "/exit" => Step::Quit,
-            _ => Step::Commit,
+        if state.exit_command(&text) {
+            state.begin_exit(true);
+            return Step::Edit;
+        }
+        return if text.trim().is_empty() || state.directory_blurred {
+            Step::Edit
+        } else {
+            Step::Commit
         };
     }
     // Use the normal line editor, including platform key handling, undo,

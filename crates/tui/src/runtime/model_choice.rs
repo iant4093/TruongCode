@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 /// Absence of a variant inherits the user's setting. An explicit `#default`
 /// suppresses it for the current invocation.
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Variant(pub(crate) Option<ReasoningEffort>);
 
 pub(crate) enum SelectionError {
@@ -141,26 +142,21 @@ pub(crate) fn reusable_ids<'a>(
         })
 }
 
-fn catalog_match<'c, 'r>(
-    catalog: &'c ModelCatalog,
+pub(crate) fn catalog_match<'c, 'r>(
+    models: &'c [ModelSpec],
     requested: &'r str,
 ) -> Result<(&'c ModelSpec, Option<&'r str>), ConfigError> {
     lookup(
         requested,
-        |id| catalog.model(id),
-        |provider, id| {
-            catalog
-                .models
-                .iter()
-                .find(|m| m.provider == provider && m.id == id)
-        },
+        |id| models.iter().find(|m| m.id == id),
+        |provider, id| models.iter().find(|m| m.provider == provider && m.id == id),
     )
 }
 
 /// Check the CLI interpretation of a non-literal agent declaration without
 /// enabling that spelling as an override. A literal ID still takes priority.
 pub(super) fn conflicting_reference(catalog: &ModelCatalog, requested: &str) -> bool {
-    catalog_match(catalog, requested).is_ok_and(|(model, _)| {
+    catalog_match(&catalog.models, requested).is_ok_and(|(model, _)| {
         matches!(
             opencode_integrations::config::resolve_model(catalog, &model.id),
             Err(ConfigError::AmbiguousModel | ConfigError::AmbiguousProvider)
@@ -172,7 +168,7 @@ pub(crate) fn resolve(
     catalog: &ModelCatalog,
     requested: &str,
 ) -> Result<(String, Option<Variant>), SelectionError> {
-    let (model, suffix) = catalog_match(catalog, requested)?;
+    let (model, suffix) = catalog_match(&catalog.models, requested)?;
 
     // Sessions store the model ID alone. Reject a duplicate rather than
     // authenticating against one provider and resuming against another.
@@ -191,19 +187,101 @@ pub(crate) fn resolve(
     if let Some(message) = model.retirement_notice() {
         return Err(SelectionError::Message(message));
     }
-    let variant = match suffix {
+    let variant = variant_for(model, suffix).map_err(SelectionError::Message)?;
+    Ok((model.id.clone(), variant))
+}
+
+fn variant_for(model: &ModelSpec, suffix: Option<&str>) -> Result<Option<Variant>, String> {
+    Ok(match suffix {
         None => None,
         Some("default") => Some(Variant(None)),
         Some(raw) => {
             let effort = ReasoningEffort::parse(raw)
                 .filter(|effort| raw.trim() == raw && model.reasoning_efforts().contains(effort))
-                .ok_or_else(|| SelectionError::Message(format!(
+                .ok_or_else(|| format!(
                     "Unsupported reasoning variant for model `{}`. Use #default for the provider default.", model.id
-                )))?;
+                ))?;
             Some(Variant(Some(effort)))
         }
-    };
-    Ok((model.id.clone(), variant))
+    })
+}
+
+/// Reviewed command selector. A literal containing a slash or hash can shadow
+/// a qualified name. Keep both the exact route and the meaning of the suffix
+/// until the runtime has been rebuilt.
+#[derive(PartialEq)]
+pub struct CommandModel {
+    /// Exact catalog entry for the turn, independent of the saved chat.
+    pub model: ModelSpec,
+    /// Provider paired with this model at review.
+    pub provider: ProviderSpec,
+    variant: Option<Variant>,
+}
+
+/// A command model must resolve without falling back to a different route.
+#[derive(Debug, thiserror::Error)]
+pub enum CommandModelError {
+    /// A missing or ambiguous catalog row.
+    #[error(transparent)]
+    Catalog(#[from] ConfigError),
+    /// A retired model or an unsupported effort.
+    #[error("{0}")]
+    Invalid(String),
+    /// A different live model, provider or interpretation of the selector.
+    #[error("The command model or provider changed. Reload the project and retry.")]
+    Changed,
+}
+
+impl CommandModel {
+    /// Apply only to this invocation. An explicit `#default` suppresses the
+    /// configured effort. Built-in workers retain their independent defaults.
+    pub fn apply(command: Option<&Self>, runner: super::AgentRunner) -> super::AgentRunner {
+        match command.and_then(|choice| choice.variant) {
+            Some(Variant(effort)) => runner.with_primary_effort(effort),
+            None => runner,
+        }
+    }
+}
+
+impl Runtime {
+    /// Resolve a custom command just as for `--model` and verify the full
+    /// selector against the live catalog before consulting credentials.
+    pub fn command_model(&self, requested: &str) -> Result<CommandModel, CommandModelError> {
+        fn select<'a>(
+            catalog: &'a ModelCatalog,
+            requested: &str,
+        ) -> Result<
+            (
+                opencode_integrations::config::ResolvedModel<'a>,
+                Option<Variant>,
+            ),
+            CommandModelError,
+        > {
+            let (model, suffix) = catalog_match(&catalog.models, requested)?;
+            let route = opencode_integrations::config::resolve_model(catalog, &model.id)?;
+            if let Some(message) = model.retirement_notice() {
+                return Err(CommandModelError::Invalid(message));
+            }
+            let variant = variant_for(model, suffix).map_err(CommandModelError::Invalid)?;
+            if matches!(variant, Some(Variant(Some(ReasoningEffort::Persistent)))) {
+                return Err(CommandModelError::Invalid(
+                    "Persistent follow-through must be selected in the chat, not a command.".into(),
+                ));
+            }
+            Ok((route, variant))
+        }
+        let requested = requested.trim();
+        let (route, variant) = select(&self.loaded.catalog, requested)?;
+        let live = super::offline_catalog(&self.loaded.paths).ok_or(CommandModelError::Changed)?;
+        if !select(&live, requested).is_ok_and(|current| current == (route, variant)) {
+            return Err(CommandModelError::Changed);
+        }
+        Ok(CommandModel {
+            model: route.model.clone(),
+            provider: route.provider.clone(),
+            variant,
+        })
+    }
 }
 
 /// The base model saved in the new chat can differ from the effective

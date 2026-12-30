@@ -450,6 +450,124 @@ async fn a_missing_destination_key_never_falls_back_to_the_active_provider() {
 
 const COACH: &str = "---\nmode: primary\nmodel: other-chat\ntools: read, edit, question\npermission:\n  edit: deny\n---\nPRIVATE COACH INSTRUCTIONS";
 
+#[tokio::test]
+async fn command_selectors_apply_effort_to_the_actual_primary_or_worker_then_restore_the_chat() {
+    let provider = MockAnthropic::start().await;
+    let fixture = variant_fixture(&provider.base_url);
+    for (name, role, subtask, model) in [
+        ("deepcheck", "coach", false, "anthropic/test-model#high"),
+        ("fastcheck", "general", true, "anthropic/test-cheap#medium"),
+        ("defaultcheck", "build", false, "test-model#default"),
+    ] {
+        command_route(&fixture, name, role, subtask, Some(model));
+    }
+    let mut host = test_host(&fixture).await;
+    let owner = host.session_id;
+    let db = host.runtime.repository.clone();
+    for (prompt, model, budget) in [
+        ("/deepcheck primary", "test-model", Some(8192)),
+        ("/fastcheck child", "test-cheap", Some(4096)),
+        ("/defaultcheck default", "test-model", None),
+        ("plain follow up", "test-model", Some(2048)),
+    ] {
+        provider.queue(text_sse("answer"));
+        submit_draft(&mut host, prompt).await;
+        assert!(host.state.busy, "{prompt} {:?}", host.state.last_error);
+        if prompt.starts_with("/fastcheck") {
+            let worker = next_subtask(&mut host).await;
+            let child = db.get_session(worker).unwrap().unwrap();
+            assert_eq!(child.parent_id, Some(owner));
+            assert_eq!(child.model_id, model);
+        } else {
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        }
+        let body = request_json(provider.turn_requests().last().unwrap());
+        assert_eq!(request_model(&body), model, "{prompt}");
+        assert_eq!(
+            body["thinking"]["budget_tokens"].as_u64(),
+            budget,
+            "{prompt}"
+        );
+        assert_eq!(host.session_id, owner);
+        assert_eq!(
+            db.get_session(owner).unwrap().unwrap().model_id,
+            "test-model"
+        );
+        assert!(db.get_session_agent(owner).unwrap().is_none());
+        assert_eq!(
+            host.runner.config().reasoning_effort,
+            Some(opencode_core::ReasoningEffort::Low)
+        );
+    }
+    assert_eq!(provider.turn_requests().len(), 4);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn command_selectors_bind_literal_hash_ids_and_refuse_new_shadows_or_unknown_efforts() {
+    let provider = MockAnthropic::start().await;
+    let fixture = variant_fixture(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let literal = "\n[[models]]\nid='anthropic/test-model#high'\nprovider='anthropic'\ncontext_window=8192\nmax_output=2048\n";
+    let original = std::fs::read_to_string(path).unwrap();
+    let shadowed = format!("{original}{literal}");
+    let selector = "anthropic/test-model#high";
+    for (name, model) in [
+        ("badvariant", "test-model#unknown"),
+        ("emptyvariant", "test-model#"),
+        ("keepgoing", "test-model#persistent"),
+        ("badprovider", "missing/test-model#high"),
+        ("shadowcheck", selector),
+    ] {
+        command_route(&fixture, name, "general", true, Some(model));
+    }
+    let mut host = test_host(&fixture).await;
+    let db = host.runtime.repository.clone();
+    let before = db.list_sessions().unwrap();
+    std::fs::write(path, &shadowed).unwrap();
+    for name in [
+        "badvariant",
+        "emptyvariant",
+        "keepgoing",
+        "badprovider",
+        "shadowcheck",
+    ] {
+        let draft = format!("/{name} retained");
+        submit_draft(&mut host, &draft).await;
+        assert!(!host.state.busy, "{name}");
+        let Some(TranscriptEntry::Notice {
+            kind: NoticeKind::Error,
+            text: error,
+        }) = host.state.transcript.last()
+        else {
+            panic!("Missing rejection notice for {name}");
+        };
+        assert!(error.contains(&format!("/{name}")), "{error}");
+        let reason = match name {
+            "badprovider" => "not in the current catalog",
+            "shadowcheck" => "model or provider changed",
+            _ => "Unsupported reasoning variant",
+        };
+        assert!(error.contains(reason), "{name}: {error}");
+        if name == "badprovider" {
+            assert!(error.contains("Cannot run"));
+        } else {
+            assert!(host.state.last_error.as_deref().unwrap().contains(reason));
+        }
+        assert_eq!(db.list_sessions().unwrap(), before);
+        assert_eq!(host.state.composer.text(), draft);
+        host.state.composer.clear();
+        host.state.overlay = Overlay::None;
+    }
+    assert!(provider.turn_requests().is_empty());
+    let reopened = test_host(&fixture).await;
+    let command = reopened.runtime.command_model(selector).unwrap();
+    assert_eq!(command.model.id, selector);
+    std::fs::write(path, original).unwrap();
+    assert!(reopened.runtime.command_model(selector).is_err());
+    provider.shutdown();
+}
+
 fn command_route(fixture: &TuiFixture, name: &str, agent: &str, child: bool, model: Option<&str>) {
     let model = model.map(|id| format!("model: {id}\n")).unwrap_or_default();
     fixture.write_command(

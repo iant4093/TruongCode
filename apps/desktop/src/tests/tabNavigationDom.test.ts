@@ -4,7 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
-import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { TAB_SECTIONS_KEY } from '../lib/tabSections';
 import { MESSAGE_ID, NOW, session, snapshot, userMessage } from './fixtures';
 
@@ -270,5 +271,56 @@ describe('keyboard tab loads', () => {
     expect(active()).toBe('Beta');
     expect(composer().value).toBe('B draft');
     expect(loads()).toEqual([beta.id, gamma.id]);
+  });
+});
+
+describe('queued Inbox tab navigation', () => {
+  const view = () => loadPreferences().activeTabId;
+  const hide = (...ids: string[]) => localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: ids }));
+  async function inbox() {
+    const openTabs = [alpha, beta, alpha, gamma].map((row, i) => ({ id: 'view-' + i, sessionId: row.id }));
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs, activeTabId: 'view-0', interfaceLayout: 'inbox',
+    }));
+    saveDrafts({ [draftStorageKey(alpha.id)]: 'A draft' });
+    await act(async () => root.render(createElement(App)));
+    await act(async () => { composer().focus(); });
+    expect(view()).toBe('view-0');
+  }
+
+  it('translates a queued fixed digit against its original slot and cycles around a hole', async () => {
+    await inbox();
+    hide(beta.id);
+    await digit(4);
+    await digit(3);
+    await previous();
+    await next();
+    expect(loads()).toEqual([gamma.id]);
+    await finish(gamma);
+    expect(view()).toBe('view-2');
+    await finish(alpha);
+    expect(view()).toBe('view-2');
+    expect(document.activeElement).toBe(composer());
+    expect(composer().value).toBe('A draft');
+  });
+
+  it('cancels an unavailable follow-up without turning it into a different view', async () => {
+    await inbox();
+    await digit(4);
+    await digit(2);
+    hide(beta.id);
+    await finish(gamma);
+    expect(view()).toBe('view-3');
+    expect(loads()).toEqual([gamma.id]);
+  });
+
+  it('leaves the original draft and tab active if the incoming chat was hidden during its load', async () => {
+    await inbox();
+    await digit(2);
+    hide(beta.id);
+    await finish(beta);
+    expect(view()).toBe('view-0');
+    expect(composer().value).toBe('A draft');
+    expect(loads()).toEqual([beta.id]);
   });
 });

@@ -89,6 +89,7 @@ import { useTabHints } from './TabHints';
 import { SidebarSession, type SidebarSessionActions } from './SidebarSession';
 import { SidebarListAnchor } from './SidebarListAnchor';
 import { InboxList } from './Inbox';
+import { InboxTabsButton } from './InboxTabs';
 import {
   buildInboxModel,
   inboxGroupForSession,
@@ -145,6 +146,8 @@ const isMacPlatform = typeof navigator !== 'undefined' && /Mac/i.test(navigator.
 const DEFAULT_HINTS = shortcutHints(isMacPlatform);
 
 function SidebarImpl({
+  onOpenInboxTabs,
+  inboxTabsDisabled,
   numberedTabs,
   tabSections,
   hints = DEFAULT_HINTS,
@@ -209,6 +212,8 @@ function SidebarImpl({
   /** Effective shortcut hints (follows user rebinds); defaults when omitted. */
   hints?: ShortcutHints;
   tabSections?: TabSectionControls;
+  onOpenInboxTabs?: (anchor: HTMLButtonElement) => void;
+  inboxTabsDisabled?: boolean;
   numberedTabs?: readonly { id: string; sessionId: string; createdAt: number | undefined }[];
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
   ariaShortcuts?: ShortcutAria;
@@ -859,6 +864,24 @@ function SidebarImpl({
     );
   }
 
+  const newSessionButton = (
+    <button
+      type="button"
+      className="nav-item sidebar-nav-item new-session-item"
+      aria-keyshortcuts={ariaShortcuts?.newSession}
+      onClick={onNewSession}
+      {...closedSearchTrigger(onSearchClosedTabs)}
+      disabled={!ready || pending || locked}
+      title={newSessionTitle}
+    >
+      <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
+      <span>New session</span>
+      {hints.newSession.length > 0 && (
+        <span className="nav-item-aside">{hints.newSession}</span>
+      )}
+    </button>
+  );
+
   return (
     <aside
       ref={asideRef}
@@ -934,21 +957,12 @@ function SidebarImpl({
             <Search size={16} strokeWidth={1.7} aria-hidden="true" />
             <span>Search sessions</span>
           </button>
-          <button
-            type="button"
-            className="nav-item sidebar-nav-item new-session-item"
-            aria-keyshortcuts={ariaShortcuts?.newSession}
-            onClick={onNewSession}
-            {...closedSearchTrigger(onSearchClosedTabs)}
-            disabled={!ready || pending || locked}
-            title={newSessionTitle}
-          >
-            <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
-            <span>New session</span>
-            {hints.newSession.length > 0 && (
-              <span className="nav-item-aside">{hints.newSession}</span>
-            )}
-          </button>
+          {inboxMode && onOpenInboxTabs ? (
+            <div className="inbox-session-tools">
+              {newSessionButton}
+              <InboxTabsButton disabled={!ready || pending || locked || !!inboxTabsDisabled} onOpen={onOpenInboxTabs} />
+            </div>
+          ) : newSessionButton}
         </div>
         )}
 

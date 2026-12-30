@@ -170,6 +170,42 @@
   margin-bottom: 1px;
 }
 
+.inbox-session-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: 2px;
+  container-type: inline-size;
+}
+
+.inbox-session-tools .new-session-item {
+  gap: 6px;
+  padding-right: 5px;
+}
+
+.inbox-session-tools .new-session-item .nav-item-aside {
+  max-width: calc(100% - 104px);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.inbox-session-tools .inbox-open-tabs {
+  width: 28px;
+  height: 28px;
+}
+
+.inbox-session-tools .inbox-open-tabs[aria-expanded='true'] {
+  color: var(--text-primary);
+  background: var(--surface-input);
+}
+
+@container (max-width: 184px) {
+  .inbox-session-tools .new-session-item .nav-item-aside {
+    display: none;
+  }
+}
+
 .nav-item-aside {
   margin-left: auto;
   flex: none;

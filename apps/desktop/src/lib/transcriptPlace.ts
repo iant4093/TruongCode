@@ -67,6 +67,13 @@ export class TranscriptPlaces {
 
   prepare(workspace: string) { return this.store.prepare(workspace); }
 
+  // Restoration needs the full list on the very first commit. Restart
+  // bookmarks use the eager path as well, without another storage read.
+  mayMountTail(board: Board) {
+    const next = owner(board);
+    return !!next && next.parent === null && !this.saved.has(next.key);
+  }
+
   // Enabling the setting mid-chat starts recording at this position.
   // It must never move a reader who is already using the chat.
   attach(board: Board) {
@@ -211,7 +218,12 @@ export class TranscriptPlaces {
     const { section, turnId, probe, offset, height } = position;
     const match = locate(board.turns, turnId);
     const turns = scroller?.querySelector(':scope > .transcript-content > .turns');
-    if (!match || turns?.children.item(match.index) !== position.turn) return null;
+    if (!match || !turns) return null;
+    // A quick switch can interrupt the first history load. Translate only
+    // an explicitly marked, exact suffix with this same durable turn.
+    const start = board.turns.length - turns.children.length;
+    if (start < 0 || turns.getAttribute('data-turn-start') !== (start ? String(start) : null) ||
+        turns.children.item(match.index - start) !== position.turn) return null;
     return {
       ...previous, turnId, started: match.started, request: match.request, probe, offset, height,
       area: section === position.turn ? 'turn' : section.classList.contains('turn-response') ? 'response' : 'request',

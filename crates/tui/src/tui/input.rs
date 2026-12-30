@@ -74,6 +74,7 @@ pub(super) type PromptGuard<'a> =
 /// Only the active host can confirm a live Enter or reopen a saved prompt.
 pub(super) struct LiveKey<'a> {
     pub(super) submit: &'a mut bool,
+    pub(super) exit_allowed: bool,
     pub(super) recall: super::state::recall::Validator<'a>,
 }
 
@@ -760,6 +761,14 @@ impl AppState {
             return self.handle_permission_key(key);
         }
 
+        // A physical confirmation must belong to the current, complete
+        // interactive frame. The standalone reducer does not own a terminal.
+        if matches!(self.overlay, Overlay::ConfirmExit) {
+            if let Some(live) = direct.as_ref() {
+                return self.exit_key(key, true, live.exit_allowed);
+            }
+        }
+
         // 3. Modal overlays (model picker, session switcher, help) consume keys.
         if self.overlay.is_modal() {
             return self.handle_overlay_key(key, &mut protect);
@@ -1145,6 +1154,17 @@ impl AppState {
         let path_choice = self.context_file_menu()
             || self.file_menu.navigated && matches!(self.overlay, Overlay::Files { .. });
         if key.code == KeyCode::Enter && !alt && !shift && !path_choice {
+            let text = self.composer.text();
+            if self.exit_command(&text) {
+                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+                    if self.tab_idle() && direct.as_ref().is_some_and(|live| !live.exit_allowed) {
+                        self.refuse_exit();
+                    } else {
+                        self.begin_exit(direct.is_some() || super::followups::exit_word(&text));
+                    }
+                }
+                return Vec::new();
+            }
             if (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
                 && self
                     .composer
@@ -1225,6 +1245,7 @@ impl AppState {
         if popup_open {
             if matches!(key.code, KeyCode::Enter | KeyCode::Tab)
                 && (self.init_selected()
+                    || self.command_selected(super::completions::BuiltinCommand::Exit)
                     || self.command_selected(super::completions::BuiltinCommand::Update)
                     || self.command_selected(super::completions::BuiltinCommand::Terminal)
                     || self.command_selected(super::completions::BuiltinCommand::Approvals)
@@ -1421,6 +1442,14 @@ impl AppState {
             && self.composer.is_empty()
             && self.overlay.is_none()
             && key.modifiers.is_empty();
+        // A typed suffix cannot grant authority to a restored, pasted or
+        // programmatically replaced prefix. Carry only a weak revision.
+        let exit_edit = key.kind == KeyEventKind::Press
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && direct.as_ref().is_none_or(|live| live.exit_allowed)
+            && (self.typed_exit()
+                || self.composer.chars().is_empty()
+                    && matches!(key.code, KeyCode::Char('e' | 'q' | ':' | '/' | ' ')));
         match key.code {
             KeyCode::Char(ch) if !alt => {
                 if self.composer.is_empty() {
@@ -1512,6 +1541,42 @@ impl AppState {
             KeyCode::PageUp => self.scroll_page_up(),
             KeyCode::PageDown => self.scroll_page_down(),
             KeyCode::F(1) => self.open_help(),
+            _ => {}
+        }
+        if matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+        ) {
+            if exit_edit && !self.composer.chars().is_empty() {
+                self.remember_exit_input();
+            } else {
+                self.exit_input = None;
+            }
+        }
+        Vec::new()
+    }
+
+    pub(super) fn exit_key(
+        &mut self,
+        key: KeyEvent,
+        interactive: bool,
+        allowed: bool,
+    ) -> Vec<Effect> {
+        if key.kind != KeyEventKind::Press || !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            return Vec::new();
+        }
+        match key.code {
+            KeyCode::Char('y' | 'Y') => {
+                if allowed
+                    && self.exit_ready()
+                    && (!interactive || self.exit_frame.take().is_some())
+                {
+                    self.close_overlay();
+                    return vec![Effect::Quit];
+                }
+                self.exit_frame = None;
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => self.close_overlay(),
             _ => {}
         }
         Vec::new()
@@ -3211,19 +3276,7 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::ConfirmExit => {
-                if !ctrl && !alt {
-                    match key.code {
-                        KeyCode::Char('y' | 'Y') if !self.busy && !self.cancelling => {
-                            self.overlay = Overlay::None;
-                            return vec![Effect::Quit];
-                        }
-                        KeyCode::Char('n' | 'N') | KeyCode::Esc => self.overlay = Overlay::None,
-                        _ => {}
-                    }
-                }
-                Vec::new()
-            }
+            Overlay::ConfirmExit => self.exit_key(key, false, true),
             Overlay::Model { .. } => self.handle_model_key(key),
             Overlay::Agent { .. } => self.agent_picker_key(key),
             Overlay::Variants { .. } => {

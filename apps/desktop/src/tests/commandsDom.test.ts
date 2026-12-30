@@ -746,6 +746,56 @@ describe('CommandsPanel — command execution fields (T91)', () => {
     expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: '~vendor/family:free' }));
   });
 
+  const reasoning: ModelDto = {
+    ...models[1],
+    reasoning_variants: [
+      { id: 'default', label: 'Default' }, { id: 'medium', label: 'Medium' },
+      { id: 'xhigh', label: 'XHigh' }, { id: 'persistent', label: 'Persistent' },
+    ],
+  };
+
+  it('chooses a command-only effort and distinguishes provider default from inheritance', async () => {
+    const { onSave } = renderPanel({ models: [models[0], reasoning] });
+    await act(async () => { button(container, 'New command')?.click(); });
+    await fillRequired();
+    const field = selectField(container, 'command-model');
+    expect(container.querySelector('#command-effort')).toBeNull();
+    await act(async () => choose(field, 'test-model'));
+    const effort = selectField(container, 'command-effort');
+    expect(optionValues(effort)).toEqual([
+      'test-model', 'test-model#default', 'test-model#medium', 'test-model#xhigh',
+    ]);
+    await act(async () => choose(effort, 'test-model#medium'));
+    expect(field.value).toBe('test-model');
+    expect(field.title).toBe('test-model#medium');
+    expect(container.querySelector('#command-model-help')?.textContent).toContain('Medium');
+    await act(async () => choose(field, models[0].id));
+    expect(container.querySelector('#command-effort')).toBeNull();
+    await act(async () => choose(field, 'test-model'));
+    const reset = selectField(container, 'command-effort');
+    expect(reset.value).toBe('test-model');
+    await act(async () => choose(reset, 'test-model#default'));
+    await act(async () => {
+      container.querySelector('form.commands-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ model: 'test-model#default' }));
+  });
+
+  it('retains provider-qualified spelling and alias effort when editing a command', async () => {
+    const route = 'anthropic/test-model#X_HIGH';
+    const { onSave } = renderPanel({
+      models: [reasoning],
+      overview: overview([command({ name: 'inspect', model: route, subtask: true })], [], agents),
+    });
+    await act(async () => { button(container, 'Edit')?.click(); });
+    expect(selectField(container, 'command-model').value).toBe('test-model');
+    const effort = selectField(container, 'command-effort');
+    expect(effort.value).toBe(route);
+    expect(optionValues(effort)).toContain('anthropic/test-model#medium');
+    await act(async () => { button(container, 'Save changes')?.click(); });
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ model: route, subtask: true }));
+  });
+
   it('creates a command with Agent, provider-grouped Model and save payload; subtask toggles agent options', async () => {
     const { onSave } = renderPanel();
     await act(async () => {

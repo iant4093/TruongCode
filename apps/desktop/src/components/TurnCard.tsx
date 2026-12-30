@@ -16,8 +16,11 @@
 // is never run through Markdown at all — or a truncated final answer stays
 // plain/code. User text, reasoning, compaction summaries and tool output keep
 // their existing rendering (no diagrams).
-import { createContext, memo, use, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, Ref } from 'react';
+import { Component, createContext, memo, startTransition, use, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, Ref, RefObject } from 'react';
+import { flushSync } from 'react-dom';
+import { initialMount, canContinue, nextMount, type TranscriptMount } from '../lib/transcriptMount';
+import { captureFindPosition, restoreFindPosition, type FindPosition } from '../lib/findPosition';
 import {
   Check,
   ChevronRight,
@@ -217,8 +220,131 @@ function focusPromptToggle(bubble: Element | null) {
 // the search UI, so opening it needn't rerender each saved reply.
 const Finding = createContext(false);
 
-export function TranscriptTurns({ finding, children }: { finding: boolean; children: ReactNode }) {
-  return <Finding value={finding}><div className="turns">{children}</div></Finding>;
+interface TranscriptProps {
+  children: ReactNode;
+  finding: boolean;
+  scroller?: RefObject<HTMLElement | null>;
+  following?: boolean;
+  stage?: readonly TurnView[];
+}
+
+type MountState = { pending: TranscriptMount | null };
+
+// A display mounts once. Older rows are only added, never removed as the
+// reader scrolls. Slicing the keyed children here reuses every mounted card
+// without making App or its panels render on each frame.
+export class TranscriptTurns extends Component<TranscriptProps, MountState, FindPosition | null> {
+  state: MountState = {
+    pending: this.props.finding || !this.props.following || typeof requestAnimationFrame !== 'function'
+      ? null : initialMount(this.props.stage),
+  };
+  private frame?: number;
+  private firstPaint = true;
+  private preparing?: TranscriptMount;
+  private quietFrames = 0;
+  private yielded = 0;
+  private anchoredHeight?: number;
+
+  // Only the resize already anchored by this prepend is handled. Late
+  // changes from a live reply, wrapping or highlighting must still follow.
+  takeAnchoredResize(scroller: HTMLElement) {
+    const height = this.anchoredHeight;
+    this.anchoredHeight = undefined;
+    return height !== undefined && scroller === this.props.scroller?.current && scroller.scrollHeight === height;
+  }
+
+  // Make room for a burst of typing. Continuous input may delay each
+  // batch by at most four frames, so older messages still make progress.
+  yieldToInput() {
+    if (this.state.pending) this.quietFrames = 2;
+  }
+
+  static getDerivedStateFromProps(props: TranscriptProps, { pending }: MountState) {
+    return pending && (props.finding || !canContinue(pending, props.stage)) ? { pending: null } : null;
+  }
+
+  componentDidMount() { this.schedule(); }
+
+  private schedule() {
+    const { pending } = this.state;
+    if (!pending || this.frame !== undefined || this.preparing === pending) return;
+    const frame = requestAnimationFrame(() => {
+      if (this.frame !== frame) return;
+      this.frame = undefined;
+      // Leave the first frame for the tail, composer focus and input.
+      if (this.firstPaint) {
+        this.firstPaint = false;
+        this.schedule();
+        return;
+      }
+      if (this.quietFrames > 0 && this.yielded < 4) {
+        this.quietFrames--;
+        this.yielded++;
+        this.schedule();
+        return;
+      }
+      this.quietFrames = 0;
+      this.yielded = 0;
+      this.preparing = pending;
+      // Let edits and live events interrupt rendering the older cards.
+      startTransition(() => {
+        this.setState((state, { stage }) => state.pending === pending && canContinue(pending, stage)
+          ? { pending: nextMount(pending, stage) } : null);
+      });
+    });
+    this.frame = frame;
+  }
+
+  private cancel() {
+    if (this.frame !== undefined) cancelAnimationFrame(this.frame);
+    this.frame = undefined;
+  }
+
+  componentWillUnmount() { this.cancel(); }
+
+  // Commands that inspect the DOM synchronously need the complete prompt
+  // order before choosing a target. Never move focus or start new reads.
+  finish() {
+    if (this.state.pending) flushSync(() => this.setState({ pending: null }));
+  }
+
+  getSnapshotBeforeUpdate(_props: TranscriptProps, previous: MountState) {
+    // Find has its own pre-commit anchor, including prompt folds.
+    if (!previous.pending || previous.pending === this.state.pending || this.props.finding) return null;
+    // A short wheel movement can stay inside the follow threshold. Older
+    // rows aren't new output, so keep that movement even while following.
+    const scroller = this.props.scroller?.current;
+    if (!scroller) return null;
+    const position = captureFindPosition(scroller, false);
+    if (position?.pinned) position.pinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 1;
+    return position;
+  }
+
+  componentDidUpdate(_props: TranscriptProps, _state: MountState, position: FindPosition | null) {
+    if (this.preparing !== this.state.pending) this.preparing = undefined;
+    const scroller = this.props.scroller?.current;
+    if (position && scroller && restoreFindPosition(scroller, position) && this.props.following) {
+      this.anchoredHeight = scroller.scrollHeight;
+    }
+    if (this.state.pending) this.schedule();
+    else this.cancel();
+  }
+
+  render() {
+    const { finding, children } = this.props;
+    const { pending } = this.state;
+    return (
+      <Finding value={finding}>
+        <div className="turns" data-turn-start={pending?.start} aria-busy={pending ? true : undefined}
+          onWheelCapture={pending ? event => {
+            if (event.isTrusted && event.deltaY) this.yieldToInput();
+          } : undefined}
+        >
+          {pending && Array.isArray(children) ? children.slice(pending.start) : children}
+        </div>
+      </Finding>
+    );
+  }
 }
 
 /**

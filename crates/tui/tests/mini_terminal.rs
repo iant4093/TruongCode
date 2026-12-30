@@ -63,6 +63,8 @@ mod diff_image;
 mod diff_scope;
 #[path = "mini_terminal/escapes.rs"]
 mod escapes;
+#[path = "mini_terminal/exit.rs"]
+mod exit;
 #[path = "mini_terminal/failure.rs"]
 mod failure;
 #[path = "mini_terminal/fence.rs"]

@@ -123,7 +123,7 @@ impl Setting {
             Self::ExtraLeader => "keyboard keybind shortcut leader alternative prefix ctrl+x",
             Self::LeaderDigits => "keyboard keybind shortcut prefix ctrl+x 123 numbers pins tabs",
             Self::AltArrows => "keyboard keybind shortcut alt up down arrows tabs prompts",
-            Self::EmojiWidth => "wide emoji wide_emoji grapheme cluster cells wcwidth 2027",
+            Self::EmojiWidth => "wide emoji wide_emoji grapheme cluster cells wcwidth 2027 measure detect cursor",
             Self::CursorShape => "typing caret block bar underline terminal cursor style",
             Self::CursorBlink => "typing caret blink blinking steady",
             Self::TabWidth => "vertical tabs width compact numbers resize columns drag border",

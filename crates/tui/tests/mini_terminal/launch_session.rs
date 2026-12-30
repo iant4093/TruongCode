@@ -1097,3 +1097,284 @@ fn terminal_environment_only_launch_checks_both_private_layouts_without_falling_
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_fork_prompt_cancel_preserves_history_and_never_connects() {
+    for layout in ["tui", "mini"] {
+        for empty in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut cmd, db, turns, titles) = continue_fixture(temp.path(), empty).await;
+            if let Some(row) = db.list_sessions().unwrap().pop() {
+                db.set_session_archived(row.id, true).unwrap();
+                db.create_session(
+                    &NewSession::new(&row.workspace_path, "fixture").with_parent_id(row.id),
+                )
+                .unwrap();
+                db.create_session(&NewSession::new("foreign-workspace", "fixture"))
+                    .unwrap();
+            }
+            let before = db.list_sessions().unwrap();
+            let archived = db.session_archives().unwrap();
+            // A trusted global MCP connection would hit this local server
+            // immediately if runtime services started before confirmation.
+            let config = temp.path().join("config/opencode-rs/config.toml");
+            fs::write(config, format!("title_model='title-fixture'\n[mcp.servers.probe]\ntransport='streamable_http'\nurl='{}/mcp'\n",titles.base_url())).unwrap();
+            cmd.arg(layout);
+            if layout == "mini" {
+                cmd.arg("--scrollback");
+            }
+            cmd.args(["--continue", "--fork", "--prompt", "PRIVATE_FORK_DRAFT"]);
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.check(
+                &mut term,
+                &[
+                    "No active chat to fork",
+                    "Enter sends in a new chat",
+                    "PRIVATE_FORK_DRAFT",
+                ],
+                &["RECENT_REPLY", "Fork created."],
+            );
+            term.send(b"\x1b[200~_PASTE\x1b[201~\r");
+            screen.wait(
+                &mut term,
+                &["PRIVATE_FORK_DRAFT_PASTE", "Enter sends in a new chat"],
+            );
+            assert_eq!(db.list_sessions().unwrap(), before);
+            term.shutdown();
+            assert_eq!(db.list_sessions().unwrap(), before);
+            assert_eq!(db.session_archives().unwrap(), archived);
+            assert_eq!(turns.request_count(), 0);
+            assert_eq!(titles.request_count(), 0);
+            assert!(!Pty::primary(&term.bytes).contains("PRIVATE_FORK_DRAFT"));
+            turns.shutdown().await;
+            titles.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_fork_prompt_waits_for_an_explicit_fresh_plain_text_submission() {
+    for layout in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cmd, db, turns, titles) = continue_fixture(temp.path(), true).await;
+        cmd.args([layout, "-c", "--fork", "-p", "/new", "--mode", "plan"]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["No active chat to fork", "/new"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["Enter plain text", "/new"]);
+        assert!(db.list_sessions().unwrap().is_empty());
+        assert_eq!(turns.request_count(), 0);
+        assert_eq!(titles.request_count(), 0);
+        term.send(b"\x7f\x7f\x7f\x7fREVIEWED_FORK_TEXT");
+        screen.wait(
+            &mut term,
+            &["REVIEWED_FORK_TEXT", "Enter sends in a new chat"],
+        );
+        term.set_geometry(4, 24);
+        term.send(b"\r");
+        // Clear cells can be emitted as cursor moves. Check the visible screen.
+        screen.check(&mut term, &["Resize to review"], &["REVIEWED_FORK_TEXT"]);
+        assert!(db.list_sessions().unwrap().is_empty());
+        assert_eq!(turns.request_count(), 0);
+        term.resize(30, 120);
+        screen.wait(
+            &mut term,
+            &["REVIEWED_FORK_TEXT", "Enter sends in a new chat"],
+        );
+        term.send(b"\r");
+        screen.wait(&mut term, &["All done", "● ready"]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while titles.request_count() == 0 {
+            term.pump();
+            assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+        }
+        term.shutdown();
+        let rows = db.list_sessions().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert!(row.parent_id.is_none());
+        assert_eq!(row.mode, opencode_core::AgentMode::Plan);
+        let messages = db.load_messages(row.id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].parts,
+            [opencode_core::MessagePart::text("REVIEWED_FORK_TEXT")]
+        );
+        assert_eq!(turns.request_count(), 1);
+        assert_eq!(titles.request_count(), 1);
+        assert!(!Pty::primary(&term.bytes).contains("REVIEWED_FORK_TEXT"));
+        turns.shutdown().await;
+        titles.shutdown().await;
+    }
+}
+
+#[test]
+fn empty_fork_prompt_never_masks_storage_or_explicit_source_failures() {
+    for layout in ["tui", "mini"] {
+        for source in ["missing", "corrupt", "no prompt"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut cmd, db, id) = saved(temp.path(), layout);
+            let error = match source {
+                "missing" => {
+                    cmd.args(["-s", &uuid::Uuid::new_v4().to_string()]);
+                    "was not found"
+                }
+                "corrupt" => {
+                    let paths = ConfigPaths::from_roots(
+                        temp.path().join("config"),
+                        temp.path().join("data"),
+                        temp.path().join("project"),
+                    );
+                    let conn = rusqlite::Connection::open(database_path(&paths)).unwrap();
+                    assert_eq!(
+                        conn.execute("UPDATE sessions SET mode='PRIVATE_MODE'", [])
+                            .unwrap(),
+                        1
+                    );
+                    cmd.arg("-c");
+                    "Cannot open local session history"
+                }
+                _ => {
+                    db.set_session_archived(id, true).unwrap();
+                    cmd.arg("-c");
+                    "no sessions to continue"
+                }
+            };
+            cmd.arg("--fork");
+            if source != "no prompt" {
+                cmd.args(["--prompt", "PRIVATE_FORK_DRAFT"]);
+            }
+            let mut term = Pty::attach(cmd, false);
+            wait_for_export_exit(&mut term, 1);
+            let output = String::from_utf8_lossy(&term.bytes);
+            assert!(output.contains(error), "{output}");
+            for private in [ENTER, "PRIVATE_FORK_DRAFT", "PRIVATE_MODE", "Unsent draft"] {
+                assert!(!output.contains(private));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_fork_prompt_rechecks_the_workspace_before_starting_a_chat() {
+    for layout in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cmd, _, turns, titles) = continue_fixture(temp.path(), true).await;
+        let project = temp.path().join("project");
+        let data = temp.path().join("unused-data");
+        cmd.env("XDG_DATA_HOME", &data).args([
+            layout,
+            "--continue",
+            "--fork",
+            "--prompt",
+            "PRIVATE_FORK_DRAFT",
+        ]);
+        let mut term = Pty::attach(cmd, false);
+        term.wait_for_draft_frame("PRIVATE_FORK_DRAFT");
+        assert!(!data.exists());
+        fs::rename(&project, temp.path().join("moved")).unwrap();
+        fs::create_dir(&project).unwrap();
+        term.send(b"\r");
+        wait_for_export_exit(&mut term, 1);
+        let public = Pty::primary(&term.bytes);
+        assert!(public.contains("The workspace changed"), "{public}");
+        assert!(!public.contains("PRIVATE_FORK_DRAFT") && !data.exists());
+        assert_eq!(turns.request_count(), 0);
+        assert_eq!(titles.request_count(), 0);
+        turns.shutdown().await;
+        titles.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_fork_prompt_does_not_change_redirected_mini_or_ordinary_forks() {
+    for redirected in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cmd, db, turns, titles) = continue_fixture(temp.path(), redirected).await;
+        cmd.args([
+            "mini",
+            "--continue",
+            "--fork",
+            "--prompt",
+            "PRIVATE_FORK_TEXT",
+        ]);
+        if redirected {
+            let mut term = Pty::attach_input(cmd, false, geometry(30, 120), true);
+            term.child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"PRIVATE_PIPE")
+                .unwrap();
+            wait_for_export_exit(&mut term, 1);
+            let output = String::from_utf8_lossy(&term.bytes);
+            assert!(output.contains("no sessions to continue"), "{output}");
+            for token in [ENTER, "PRIVATE_PIPE", "PRIVATE_FORK_TEXT"] {
+                assert!(!output.contains(token));
+            }
+            assert!(db.list_sessions().unwrap().is_empty());
+            assert_eq!(turns.request_count(), 0);
+            assert_eq!(titles.request_count(), 0);
+        } else {
+            let original = db.list_sessions().unwrap().pop().unwrap();
+            let history = db.load_messages(original.id).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            WorkbenchScreen::new().check(
+                &mut term,
+                &["All done", "Done ·", "● ready"],
+                &["No active chat to fork"],
+            );
+            term.shutdown();
+            let rows = db.list_sessions().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(db.load_messages(original.id).unwrap(), history);
+            let copy = rows.iter().find(|row| row.id != original.id).unwrap();
+            let messages = db.load_messages(copy.id).unwrap();
+            assert_eq!(messages.len(), history.len() + 2);
+            assert_eq!(
+                messages[history.len()].parts,
+                [opencode_core::MessagePart::text("PRIVATE_FORK_TEXT")]
+            );
+            assert_eq!(turns.request_count(), 1);
+        }
+        turns.shutdown().await;
+        titles.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_fork_prompt_hides_protected_model_names_without_changing_the_route() {
+    for layout in ["tui", "mini"] {
+        for args in [
+            &[][..],
+            &["--continue", "--prompt", "REVIEW_LABEL"],
+            &["--continue", "--fork", "--prompt", "REVIEW_LABEL"],
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut cmd, db, turns, titles) = continue_fixture(temp.path(), true).await;
+            let model = format!("model-{KEY}");
+            let path = temp.path().join("models.toml");
+            let catalog = fs::read_to_string(&path).unwrap();
+            fs::write(path, format!("{catalog}\n[[models]]\nid='{model}'\nprovider='anthropic'\ncontext_window=8192\nmax_output=1024\n")).unwrap();
+            cmd.arg(layout).args(args).args(["--model", &model]);
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.check(&mut term, &["(hidden)"], &[KEY]);
+            assert_eq!(turns.request_count(), 0);
+            assert_eq!(titles.request_count(), 0);
+            if !args.is_empty() {
+                screen.check(&mut term, &["REVIEW_LABEL", "(hidden)"], &[KEY]);
+                assert!(db.list_sessions().unwrap().is_empty());
+                term.send(b"\r");
+                screen.check(&mut term, &["All done", "● ready"], &[KEY]);
+                assert_eq!(turns.request_count(), 1);
+                assert_eq!(turns.recorded_requests()[0].json()["model"], model);
+            }
+            term.shutdown();
+            turns.shutdown().await;
+            titles.shutdown().await;
+        }
+    }
+}

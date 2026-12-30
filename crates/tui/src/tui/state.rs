@@ -2969,6 +2969,44 @@ pub(super) struct UndoBoundary {
     notice: String,
 }
 
+/// A weak editor revision cannot be replayed after replacing a draft, even
+/// with identical text. Never retain prompt or attachment bytes for exit.
+#[derive(Debug)]
+pub(super) struct ExitOrigin {
+    session: Option<Uuid>,
+    tab: Option<super::tabs::Identity>,
+    epoch: u64,
+    batch: Uuid,
+    revision: std::sync::Weak<()>,
+}
+
+impl ExitOrigin {
+    fn capture(state: &AppState) -> Self {
+        Self {
+            session: state.session_id,
+            tab: state
+                .session_id
+                .and_then(|id| state.tabs.find(id))
+                .map(|tab| tab.identity()),
+            epoch: state.transcript_epoch,
+            batch: state.pending_files.batch_id(),
+            revision: state.composer.projection_revision(),
+        }
+    }
+
+    fn current(&self, state: &AppState) -> bool {
+        self.session == state.session_id
+            && self.tab
+                == state
+                    .session_id
+                    .and_then(|id| state.tabs.find(id))
+                    .map(|tab| tab.identity())
+            && self.epoch == state.transcript_epoch
+            && self.batch == state.pending_files.batch_id()
+            && self.revision.ptr_eq(&state.composer.projection_revision())
+    }
+}
+
 /// Complete TUI state (transcript, composer, overlays, modal, status).
 #[derive(Debug)]
 pub struct AppState {
@@ -3137,6 +3175,9 @@ pub struct AppState {
     pub(super) clipboard_barrier: bool,
     // A lost focus report invalidates directory review until focus returns.
     pub(super) directory_blurred: bool,
+    pub(super) exit_input: Option<Box<ExitOrigin>>,
+    exit_review: Option<Box<ExitOrigin>>,
+    pub(super) exit_frame: Option<ratatui::layout::Size>,
     rewind_through: usize,
     /// Whether the transcript sticks to the latest line.
     pub follow_latest: bool,
@@ -3497,6 +3538,9 @@ impl AppState {
             paging_chats: false,
             clipboard_barrier: false,
             directory_blurred: false,
+            exit_input: None,
+            exit_review: None,
+            exit_frame: None,
             rewind_through: 0,
             follow_latest: true,
             find_focus: None,
@@ -3699,6 +3743,86 @@ impl AppState {
             .iter()
             .any(|row| row.kind == SlashCommandKind::Builtin(command))
             .then_some(command)
+    }
+
+    pub(super) fn exit_command(&self, text: &str) -> bool {
+        let Some(name) = text.trim().strip_prefix('/') else {
+            return super::followups::exit_word(text);
+        };
+        (name.eq_ignore_ascii_case("exit")
+            && self
+                .commands
+                .iter()
+                .any(|row| row.kind == SlashCommandKind::Builtin(BuiltinCommand::Exit)))
+            || (name.eq_ignore_ascii_case("q") || name.eq_ignore_ascii_case("quit"))
+                && self.local_alias(name) == Some("exit")
+    }
+
+    pub(super) fn typed_exit(&self) -> bool {
+        self.exit_input
+            .as_ref()
+            .is_some_and(|origin| origin.current(self))
+            && self.composer.plain_queue_input()
+            && !self.composer.has_recall_draft()
+            && !self.has_files()
+            && !self.directory_blurred
+    }
+
+    pub(super) fn remember_exit_input(&mut self) {
+        self.exit_input = Some(Box::new(ExitOrigin::capture(self)));
+    }
+
+    pub(super) fn begin_exit(&mut self, preserve: bool) {
+        if !self.tab_idle() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Wait for the turn to finish or cancel it before exiting.",
+            );
+        } else if !self.typed_exit() {
+            self.refuse_exit();
+        } else {
+            if !preserve {
+                // The standalone slash-command API consumes a selected verb.
+                self.composer.clear();
+            }
+            self.reset_interrupt();
+            self.exit_review = Some(Box::new(ExitOrigin::capture(self)));
+            self.exit_frame = None;
+            self.overlay = Overlay::ConfirmExit;
+        }
+    }
+
+    pub(super) fn refuse_exit(&mut self) {
+        self.push_notice(NoticeKind::Warning, "Draft kept. Type /exit directly in an empty prompt without attachments, or edit the text to send a message.");
+    }
+
+    pub(super) fn exit_ready(&self) -> bool {
+        matches!(self.overlay, Overlay::ConfirmExit)
+            && self.tab_idle()
+            && !self.directory_blurred
+            && self
+                .exit_review
+                .as_ref()
+                .is_none_or(|origin| origin.current(self))
+    }
+
+    pub(super) fn paint_exit(&mut self, screen: ratatui::layout::Size) {
+        if self.exit_ready() {
+            // The installed-update dialog can also open this warning
+            // directly, without a composer command.
+            if self.exit_review.is_none() {
+                self.exit_review = Some(Box::new(ExitOrigin::capture(self)));
+            }
+            self.exit_frame = Some(screen);
+        }
+    }
+
+    pub(super) fn check_exit_screen(&mut self, screen: ratatui::layout::Size) -> bool {
+        if self.exit_frame.is_some_and(|size| size != screen) {
+            self.exit_frame = None;
+            return true;
+        }
+        false
     }
 
     pub(super) fn direct_prompt_warning(&self, text: &str) -> Option<&'static str> {
@@ -7001,11 +7125,11 @@ impl AppState {
         })
     }
 
-    /// T98: validate a custom command's `model` override against the loaded
-    /// catalog (catalog ids only; an unknown id never runs on another model).
+    /// Check that a command names a visible model. The runtime then checks
+    /// the variant, unique provider route and current catalog before sending.
     fn command_model_issue(&self, model: Option<&str>) -> Option<String> {
         let model = model?;
-        if self.catalog_models.iter().any(|spec| spec.id == model) {
+        if crate::runtime::model_choice::catalog_match(&self.catalog_models, model).is_ok() {
             None
         } else {
             Some(format!(
@@ -7091,6 +7215,7 @@ impl AppState {
     }
 
     fn interrupt_review(&mut self) {
+        self.exit_frame = None;
         if let Overlay::Fast(review) = &mut self.overlay {
             review.invalidate();
         }
@@ -7560,6 +7685,8 @@ impl AppState {
     }
 
     fn clear_overlay_state(&mut self) {
+        self.exit_review = None;
+        self.exit_frame = None;
         if matches!(self.overlay, Overlay::Palette(_)) {
             self.palette_pointer = Default::default();
         }
@@ -8137,6 +8264,7 @@ impl AppState {
                         | BuiltinCommand::Stats
                         | BuiltinCommand::Debug
                         | BuiltinCommand::Lineage
+                        | BuiltinCommand::Exit
                 ) {
                     self.composer.clear();
                 }
@@ -8248,13 +8376,15 @@ impl AppState {
                     BuiltinCommand::Skills => vec![Effect::OpenSkills(String::new())],
                     BuiltinCommand::Editor => self.request_editor(true),
                     BuiltinCommand::Exit => {
-                        if self.busy || self.cancelling {
-                            self.push_notice(
-                                NoticeKind::Warning,
-                                "Wait for the turn to finish or cancel it before exiting.",
-                            );
+                        // Picking a suggestion can prepare the verb, but only
+                        // literal Enter can open its confirmation.
+                        if self.typed_exit() {
+                            self.composer.set_text("/exit");
+                            self.remember_exit_input();
+                            self.picker_barrier = true;
+                            self.refresh_completion_overlay();
                         } else {
-                            self.overlay = Overlay::ConfirmExit;
+                            self.refuse_exit();
                         }
                         Vec::new()
                     }

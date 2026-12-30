@@ -2621,7 +2621,10 @@ async fn live_provider_commands_refuse_changed_catalog_before_new_credentials_ca
         )
         .unwrap();
     let runner = || runtime.runner_for_command(&session, None, Some("general-model"));
+    let qualified =
+        || runtime.runner_for_command(&session, None, Some("generalprov/general-model#default"));
     assert!(runner().is_ok());
+    assert!(qualified().is_ok());
     auth.save_api_key("generalprov", "replacement-key").unwrap();
     for changed in [
         original.replace(target.base_url(),foreign.base_url()),
@@ -2633,6 +2636,8 @@ async fn live_provider_commands_refuse_changed_catalog_before_new_credentials_ca
         assert_ne!(original,changed);
         std::fs::write(&env.models_path,changed).unwrap();
         let Err(error)=runner() else{panic!("stale provider selected")};
+        let Err(also_stale)=qualified() else{panic!("stale qualified provider selected")};
+        assert_eq!(also_stale,error);
         assert!(error.contains("Provider settings changed")&&error.contains("reload"));
         for value in [target.base_url(),foreign.base_url(),"replacement-key","PRIVATE_REPLACEMENT_KEY","secret-looking-input"]{
             assert!(!error.contains(value));

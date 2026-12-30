@@ -257,7 +257,7 @@ impl AgentModelReview {
 
 pub(crate) mod model_choice;
 mod model_directory;
-pub use model_choice::NewChatModel;
+pub use model_choice::{CommandModel, CommandModelError, NewChatModel};
 pub(crate) use model_directory::{catalog_rate, provider_name};
 mod outputs;
 mod saved_changes;
@@ -2080,11 +2080,13 @@ impl Runtime {
         agent: Option<&str>,
         model: Option<&str>,
     ) -> Result<AgentRunner, String> {
-        let runtime_override = match model.map(str::trim).filter(|value| !value.is_empty()) {
-            Some(model_id) => Some(self.resolve_command_model_wiring(model_id)?),
-            None => None,
+        let Some(id) = model.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(self.runner_for_agent_inner(session, agent, None));
         };
-        Ok(self.runner_for_agent_inner(session, agent, runtime_override))
+        let (provider, choice) = self.resolve_command_model_wiring(id)?;
+        let runner =
+            self.runner_for_agent_inner(session, agent, Some((provider, choice.model.clone())));
+        Ok(CommandModel::apply(Some(&choice), runner))
     }
 
     /// T98: resolve a command `model:` override to its provider adapter and
@@ -2095,24 +2097,30 @@ impl Runtime {
     fn resolve_command_model_wiring(
         &self,
         model_id: &str,
-    ) -> Result<(Arc<dyn Provider>, ModelSpec), String> {
-        let model_id = model_id.trim();
-        let resolved = self.loaded.resolve_model(model_id).map_err(|error| match error {
-            ConfigError::AmbiguousModel | ConfigError::AmbiguousProvider =>
+    ) -> Result<(Arc<dyn Provider>, CommandModel), String> {
+        let choice = self.command_model(model_id).map_err(|error| match error {
+            // An override on another provider would load a fresh credential.
+            // Keep the provider reload guidance even if selector validation
+            // catches the change before that second check runs.
+            CommandModelError::Changed
+                if model_choice::catalog_match(&self.loaded.catalog.models, model_id)
+                    .is_ok_and(|(model, _)| model.provider != self.model.provider) =>
+            {
+                live_provider::STALE.to_owned()
+            }
+            CommandModelError::Catalog(ConfigError::AmbiguousModel | ConfigError::AmbiguousProvider) =>
                 "Duplicate model or provider IDs. Check the command model and reload.".to_owned(),
-            _ => format!(
+            CommandModelError::Catalog(_) => format!(
                 "Model `{model_id}` is not in the current catalog — choose a catalog model or leave the command's model empty."
             ),
+            other => other.to_string(),
         })?;
+        let resolved = opencode_integrations::config::ResolvedModel {
+            model: &choice.model,
+            provider: &choice.provider,
+        };
         let provider = if resolved.provider.id == self.model.provider {
-            // Reusing an adapter skips credential lookup and the ordinary
-            // live-provider check. Still require the same catalog route.
-            if !catalog_route_current(&self.loaded.paths, resolved) {
-                return Err(
-                    "The command model or provider changed. Reload the project and retry."
-                        .to_owned(),
-                );
-            }
+            // command_model already verified the full route against the live catalog.
             Arc::clone(&self.provider)
         } else {
             let key = live_provider::key(
@@ -2140,7 +2148,7 @@ impl Runtime {
                 ProviderPreferences::from_loaded(&self.loaded),
             )
         };
-        Ok((provider, resolved.model.clone()))
+        Ok((provider, choice))
     }
 
     fn agent_policy(
@@ -2769,11 +2777,16 @@ impl Runtime {
         agent: &str,
         model: Option<&str>,
     ) -> Result<AgentRunner, String> {
-        let runtime_override = match model.map(str::trim).filter(|value| !value.is_empty()) {
-            Some(model_id) => Some(self.resolve_command_model_wiring(model_id)?),
-            None => None,
+        let Some(id) = model.map(str::trim).filter(|value| !value.is_empty()) else {
+            return self.command_subtask_runner_inner(session, agent, None);
         };
-        self.command_subtask_runner_inner(session, agent, runtime_override)
+        let (provider, choice) = self.resolve_command_model_wiring(id)?;
+        let runner = self.command_subtask_runner_inner(
+            session,
+            agent,
+            Some((provider, choice.model.clone())),
+        )?;
+        Ok(CommandModel::apply(Some(&choice), runner))
     }
 
     /// Validate a resolved slash-command worker before either host creates
@@ -3058,7 +3071,7 @@ impl Runtime {
         model: Option<&str>,
     ) -> Result<(String, AgentMode), String> {
         let override_model = match model.map(str::trim).filter(|value| !value.is_empty()) {
-            Some(model_id) => Some(self.resolve_command_model_wiring(model_id)?.1),
+            Some(model_id) => Some(self.resolve_command_model_wiring(model_id)?.1.model),
             None => None,
         };
         self.command_subtask_target_inner(agent, override_model.as_ref())

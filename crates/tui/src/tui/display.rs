@@ -479,8 +479,8 @@ impl Setting {
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
             Self::Acceleration => "Quick wheel gestures scroll farther. Pickers still move one item at a time.",
             Self::CursorShape => "Set the typing cursor in full screen. Default leaves your terminal settings alone.",
-            Self::EmojiWidth if view.wide_emoji => "Emoji components use separate cells. Choose Clustered if the cursor moves too far. Other open terminals keep their own width.",
-            Self::EmojiWidth => "Try Wide if the cursor overlaps an emoji in your draft. --wide-emoji starts wide.",
+            Self::EmojiWidth if view.wide_emoji => "Ctrl+G measures this terminal. Emoji components use separate cells. Choose Clustered if the cursor moves too far.",
+            Self::EmojiWidth => "Ctrl+G measures this terminal. Try Wide if the cursor overlaps an emoji. --wide-emoji starts wide.",
             Self::CursorBlink => match view.cursor_shape {
                 CursorShape::Default => "Choose block, bar or underline to apply blinking. Default uses your terminal settings.",
                 _ => "Blink the typing cursor in terminals that support it.",

@@ -76,7 +76,7 @@ pub(super) fn lines(
         let model = if state.model_id.is_empty() {
             "—"
         } else {
-            &state.model_id
+            state.agent_labels.detail(&state.model_id)
         };
         let mode = state.mode.as_str().to_uppercase();
         for (name, value, style) in [

@@ -202,6 +202,42 @@ async function display(options: { child?: boolean; expired?: boolean; duplicate?
   return { scroller, places, board, read, enter };
 }
 
+it('restores a paused turn after switching away during the initial history mount', async () => {
+  const { places, board, scroller } = await display();
+  const start = () => places.enter(board, scroller, false, () => board);
+  const older = '11111111-2222-4333-8444-555555555555';
+  board.turns.unshift(createTurn('turn-' + older, null, NOW - 1));
+  const rows = scroller.querySelector<HTMLElement>('.turns')!;
+  rows.dataset.turnStart = '1';
+  expect(places.mayMountTail(board)).toBe(true);
+  expect(start()).toBe(false);
+  scroller.scrollTop = 120;
+  places.leave(board, scroller, false);
+  expect(places.mayMountTail(board)).toBe(false);
+  expect(raw()).toBeNull();
+
+  scroller.scrollTop = 0;
+  delete rows.dataset.turnStart;
+  const first = document.createElement('article');
+  first.dataset.turnId = 'turn-' + older;
+  rows.prepend(first);
+  expect(start()).toBe(true);
+  expect(scroller.scrollTop).toBe(120);
+  places.leave(board, scroller, true);
+  expect(places.mayMountTail(board)).toBe(true);
+});
+
+it.each([undefined, '0', '2', '01'])('rejects an unverified partial turn offset of %s', async offset => {
+  const { places, board, scroller } = await display();
+  board.turns.unshift(createTurn('older', null, NOW - 1));
+  if (offset !== undefined) scroller.querySelector<HTMLElement>('.turns')!.dataset.turnStart = offset;
+  places.enter(board, scroller, false, () => board);
+  scroller.scrollTop = 120;
+  places.leave(board, scroller, false);
+  expect(places.mayMountTail(board)).toBe(true);
+  expect(raw()).toBeNull();
+});
+
 it('settles only the current connected jump and never records its intermediate rows', async () => {
   const { places, enter, scroller, board, read } = await display();
   enter();

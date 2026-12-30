@@ -14,6 +14,7 @@ import type {
   CustomCommandScope,
   CustomCommandSetting,
   ModelDto,
+  ReasoningVariant,
 } from '../contract';
 import { parseCommandArguments } from './composer';
 import { modelName, modelRoutes } from './modelLabel';
@@ -100,7 +101,7 @@ export interface CustomCommandValidationContext {
   /** Effective loaded custom agents (`SettingsOverview.custom_agents`). */
   agents?: readonly Pick<CustomAgentSetting, 'name' | 'mode'>[];
   /** Catalog models (`WorkspaceSnapshot.models`). */
-  models?: readonly Pick<ModelDto, 'id'>[];
+  models?: readonly CommandModelRow[];
 }
 
 /** Initial form state: Project is the default scope for a new command. */
@@ -262,11 +263,11 @@ export function commandAgentFormatError(agent: string): string | null {
 export function commandModelFormatError(model: string): string | null {
   const trimmed = model.trim();
   if (trimmed.length === 0) return null;
-  if (trimmed.length > COMMAND_MODEL_MAX_CHARS) {
+  if (Array.from(trimmed).length > COMMAND_MODEL_MAX_CHARS) {
     return `Model ids must be ${COMMAND_MODEL_MAX_CHARS} characters or fewer.`;
   }
   // eslint-disable-next-line no-control-regex
-  if (/\s/.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+  if (/\s/.test(trimmed) || /[\u0000-\u001f\u007f-\u009f]/.test(trimmed)) {
     return 'Model ids cannot contain spaces, control characters or line breaks.';
   }
   return null;
@@ -313,16 +314,77 @@ export function commandAgentIssue(
   return null;
 }
 
+type CommandModelRow = Pick<ModelDto, 'id'> & Partial<Pick<ModelDto, 'provider' | 'reasoning_variants'>>;
+
+interface CommandSelection<T> {
+  model: T;
+  /** Original route including any explicit provider prefix. */
+  route: string;
+  variant: ReasoningVariant | null;
+}
+
+/** Match the native command selector. A complete literal ID wins even when it
+ * contains a slash or hash. A bare name must still identify one catalog row. */
+export function commandModelSelection<T extends CommandModelRow>(
+  value: string,
+  models: readonly T[],
+): CommandSelection<T> | null {
+  const literal = models.find((entry) => entry.id === value);
+  const split = literal ? -1 : value.indexOf('#');
+  const route = split < 0 ? value : value.slice(0, split);
+  const prefix = route.indexOf('/');
+  const model = literal ?? models.find((entry) => entry.id === route) ??
+    (prefix > 0 ? models.find((entry) =>
+      entry.provider === route.slice(0, prefix) && entry.id === route.slice(prefix + 1),
+    ) : undefined);
+  if (!model || models.filter((entry) => entry.id === model.id).length !== 1) return null;
+  if (split < 0) return { model, route, variant: null };
+  const suffix = value.slice(split + 1);
+  if (suffix === 'default') return { model, route, variant: { id: 'default', label: 'Default' } };
+  const id = suffix.toLowerCase().replace(/^x_high$/, 'xhigh');
+  const variant = model.reasoning_variants?.find((item) =>
+    item.id !== 'persistent' && item.id !== 'default' && item.id === id,
+  );
+  return variant ? { model, route, variant } : null;
+}
+
+/** Each offered effort must round-trip to the intended model and effort.
+ * A literal hash ID can shadow one effort without hiding the others. */
+export function commandEffortOptions(
+  selection: CommandSelection<ModelDto>,
+  models: readonly ModelDto[],
+  current: string,
+): Array<{ value: string; label: string }> {
+  const { model, route } = selection;
+  const variants: ReasoningVariant[] = [
+    { id: 'default', label: 'Provider default' },
+    ...model.reasoning_variants.filter(({ id }) => id !== 'persistent' && id !== 'default'),
+  ];
+  const options = variants.flatMap(({ id, label }) => {
+    const value = id === selection.variant?.id ? current : route + '#' + id;
+    if (commandModelFormatError(value)) return [];
+    const result = commandModelSelection(value, models);
+    return result?.model === model && result.variant?.id === id ? [{ value, label }] : [];
+  });
+  if (!selection.variant && !options.some(({ value }) => value !== route + '#default')) return [];
+  return [{ value: route, label: 'Inherit' }, ...options];
+}
+
 /** Resolve a command `model` against the catalog (format + known id). */
 export function commandModelIssue(
   model: string | null | undefined,
-  models: readonly Pick<ModelDto, 'id'>[],
+  models: readonly CommandModelRow[],
 ): string | null {
   const value = (model ?? '').trim();
   if (value.length === 0) return null;
   const format = commandModelFormatError(value);
   if (format !== null) return format;
-  if (!models.some((candidate) => candidate.id === value)) {
+  if (!commandModelSelection(value, models)) {
+    if (models.some((candidate) => candidate.id === value)) return 'Duplicate model IDs. Choose a unique catalog model.';
+    if (value.includes('#')) {
+      const base = commandModelSelection(value.slice(0, value.indexOf('#')), models);
+      if (base) return 'Unsupported reasoning variant for this command. Choose a model and effort again.';
+    }
     return `Model \`${value}\` is not in the current catalog. Choose a catalog model or Session model.`;
   }
   return null;
@@ -680,9 +742,11 @@ export function commandModelLabel(
 ): string {
   const value = (modelId ?? '').trim();
   if (value.length === 0) return '';
-  const model = models.find((candidate) => candidate.id === value);
-  if (model === undefined) return value;
-  return `${providerLabel(model.provider)} / ${modelName(model, 'route')}`;
+  const selection = commandModelSelection(value, models);
+  if (!selection) return value;
+  const { model, variant } = selection;
+  const label = `${providerLabel(model.provider)} / ${modelName(model, 'route')}`;
+  return variant ? label + ' · ' + variant.label : label;
 }
 
 /**

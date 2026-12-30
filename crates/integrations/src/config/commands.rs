@@ -4,7 +4,7 @@
 //! Each direct `*.md` child of a commands directory is one slash command: the
 //! name is the filename stem, the optional simple frontmatter may set
 //! `description`, `argument-hint` (or `argument_hint`), `agent`, `model` and
-//! `subtask`, and the Markdown body is the prompt template. Project commands
+//! `subagent` (legacy `subtask`), and the Markdown body is the prompt template. Project commands
 //! override global commands with the same name. Missing command directories
 //! are fine; non-`.md` files, subdirectories and nested files are ignored;
 //! malformed frontmatter (including an invalid `agent`, `model` or `subtask`
@@ -290,24 +290,30 @@ fn parse_optional_scalar(
         .map(str::to_owned))
 }
 
-/// Parse the `subtask` boolean: absent/blank = `false`; only the lowercase
+/// Prefer OpenCode's `subagent` over the legacy `subtask` when both are present.
+/// Validate both, even a shadowed legacy value. Only the lowercase
 /// literals `true` and `false` are accepted (maps and other values are parse
 /// errors, so a hand-written typo can never silently run as a main turn).
 fn parse_subtask(document: &frontmatter::Document) -> Result<bool, String> {
-    if document.get_map("subtask").is_some() {
-        return Err("frontmatter `subtask`: expected `true` or `false`, not a map".to_owned());
-    }
-    match document.get("subtask").map(str::trim) {
-        None => Ok(false),
-        Some("true") => Ok(true),
-        Some("false") => Ok(false),
-        Some("") => Err(
-            "frontmatter `subtask`: expected `true` or `false`, found an empty value".to_owned(),
-        ),
-        Some(other) => Err(format!(
-            "frontmatter `subtask`: expected `true` or `false`, found `{other}`"
-        )),
-    }
+    let flag = |key: &str| {
+        if document.get_map(key).is_some() {
+            return Err(format!(
+                "frontmatter `{key}`: expected `true` or `false`, not a map"
+            ));
+        }
+        match document.get(key).map(str::trim) {
+            None => Ok(None),
+            Some("true") => Ok(Some(true)),
+            Some("false") => Ok(Some(false)),
+            Some("") => Err(format!(
+                "frontmatter `{key}`: expected `true` or `false`, found an empty value"
+            )),
+            Some(other) => Err(format!(
+                "frontmatter `{key}`: expected `true` or `false`, found `{other}`"
+            )),
+        }
+    };
+    Ok(flag("subagent")?.or(flag("subtask")?).unwrap_or(false))
 }
 
 /// Validate an `agent` frontmatter value (format only): blank = automatic, a
@@ -957,13 +963,14 @@ fn quote_frontmatter(value: &str) -> String {
 
 /// Frontmatter keys the T79/T91 manager owns and rewrites on save. Every other
 /// key (comments, maps and unknown scalar keys) is preserved verbatim.
-const MANAGED_COMMAND_FRONTMATTER_KEYS: [&str; 6] = [
+const MANAGED_COMMAND_FRONTMATTER_KEYS: [&str; 7] = [
     "description",
     "argument-hint",
     "argument_hint",
     "agent",
     "model",
     "subtask",
+    "subagent",
 ];
 
 fn render_new_command(command: &NormalizedCommand) -> String {
@@ -975,24 +982,29 @@ fn render_new_command(command: &NormalizedCommand) -> String {
     if let Some(hint) = &command.argument_hint {
         output.push_str(&format!("argument-hint: {}\n", quote_frontmatter(hint)));
     }
-    append_optional_frontmatter(&mut output, command);
+    append_optional_frontmatter(&mut output, command, false);
     output.push_str("---\n\n");
     output.push_str(&command.body);
     output.push('\n');
     output
 }
 
-/// Append the T91 optional frontmatter keys that are set. Absent `agent` /
-/// `model` and `subtask: false` write no lines (existing files stay unchanged
-/// when those fields are not used).
-fn append_optional_frontmatter(output: &mut String, command: &NormalizedCommand) {
+/// Retain the source dialect. An explicit `subagent: false` matters in v2
+/// when the agent itself can operate as a child.
+fn append_optional_frontmatter(
+    output: &mut String,
+    command: &NormalizedCommand,
+    use_subagent: bool,
+) {
     if let Some(agent) = &command.agent {
         output.push_str(&format!("agent: {}\n", quote_frontmatter(agent)));
     }
     if let Some(model) = &command.model {
         output.push_str(&format!("model: {}\n", quote_frontmatter(model)));
     }
-    if command.subtask {
+    if use_subagent {
+        output.push_str(&format!("subagent: {}\n", command.subtask));
+    } else if command.subtask {
         output.push_str("subtask: true\n");
     }
 }
@@ -1008,7 +1020,7 @@ fn render_existing_command(
     target: &Path,
     command: &NormalizedCommand,
 ) -> Result<String, String> {
-    frontmatter::parse(source).map_err(|message| {
+    let original = frontmatter::parse(source).map_err(|message| {
         format!(
             "`{}` already exists but its frontmatter is malformed ({message}). Fix or remove that file before saving `/{name}`.",
             target.display(),
@@ -1070,7 +1082,7 @@ fn render_existing_command(
     if let Some(hint) = &command.argument_hint {
         output.push_str(&format!("argument-hint: {}\n", quote_frontmatter(hint)));
     }
-    append_optional_frontmatter(&mut output, command);
+    append_optional_frontmatter(&mut output, command, original.get("subagent").is_some());
     output.push_str("---\n\n");
     output.push_str(&command.body);
     output.push('\n');
@@ -2196,6 +2208,72 @@ mod tests {
     // -----------------------------------------------------------------------
     // T91 — `agent`, `model` and `subtask` execution frontmatter
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn opencode_subagent_controls_child_routing_and_remains_explicit_after_edits() {
+        let fixture = Fixture::new();
+        for (name, scope, path) in [
+            (
+                "local-worker",
+                ConfigScope::Project,
+                fixture.project_path("local-worker"),
+            ),
+            (
+                "global-worker",
+                ConfigScope::Global,
+                fixture.global_path("global-worker"),
+            ),
+        ] {
+            write_file(&path,"---\ndescription: Worker\nsubtask: false\nsubagent: true\ncolor: orange\n# shared\n---\nRead notes\n");
+            assert!(load_commands(&fixture.paths).unwrap()[name].subtask);
+            for value in [false, true] {
+                let mut edit = input(name, scope);
+                edit.subtask = value;
+                save_custom_command(&fixture.paths, &edit).unwrap();
+                let text = fs::read_to_string(&path).unwrap();
+                assert_eq!(text.matches("subagent:").count(), 1);
+                assert!(text.contains(&format!("subagent: {value}\n")));
+                assert!(!text.contains("subtask:"));
+                assert!(text.contains("color: orange\n# shared\n"));
+                let listing = load_custom_commands(&fixture.paths).unwrap();
+                let row = listing
+                    .entries
+                    .iter()
+                    .find(|row| row.definition.name == name)
+                    .unwrap();
+                assert_eq!(row.extra_fields, ["color"]);
+                assert_eq!(row.definition.subtask, value);
+                assert_eq!(load_commands(&fixture.paths).unwrap()[name].subtask, value);
+            }
+        }
+    }
+
+    #[test]
+    fn subagent_false_takes_precedence_and_invalid_command_flags_never_run() {
+        let fixture = Fixture::new();
+        let path = fixture.project_path("local-worker");
+        write_file(
+            &path,
+            "---\ndescription: Worker\nsubagent: false\nsubtask: true\n---\nRead notes\n",
+        );
+        assert!(!load_commands(&fixture.paths).unwrap()["local-worker"].subtask);
+        for bad in [
+            "subagent: yes",
+            "subagent:",
+            "subagent:\n  nested: true",
+            "subagent: true\nsubtask: always",
+            "subtask: true\nsubagent: FALSE",
+        ] {
+            write_file(
+                &path,
+                &format!("---\ndescription: Worker\n{bad}\n---\nRead notes\n"),
+            );
+            assert!(load_commands(&fixture.paths).is_err(), "{bad}");
+            let listing = load_custom_commands(&fixture.paths).unwrap();
+            assert!(listing.entries.is_empty(), "{bad}");
+            assert!(!listing.notices.is_empty(), "{bad}");
+        }
+    }
 
     #[test]
     fn t91_parse_reads_agent_model_subtask_and_keeps_other_keys_as_extra() {

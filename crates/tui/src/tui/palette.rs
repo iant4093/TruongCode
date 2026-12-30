@@ -1721,6 +1721,10 @@ impl AppState {
             if arguments { " " } else { "" }
         ));
         self.refresh_completion_overlay();
+        if row.action == Action::Native(Builtin::Exit) {
+            self.remember_exit_input();
+            self.picker_barrier = true;
+        }
         if row.action == Action::Native(Builtin::Cd) {
             // Drawing suggestions and accepting one require distinct frames.
             self.picker_barrier = true;

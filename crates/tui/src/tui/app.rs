@@ -841,6 +841,7 @@ pub(crate) struct Host {
     subtask: Option<ActiveSubtask>,
     denied_at_turn_start: bool,
     quitting: bool,
+    exit_checkout: Option<std::sync::Weak<()>>,
     terminal_action: Option<TerminalAction>,
     editor_prefix: Option<Box<EditorField>>,
     editor_owner: Option<Box<EditorField>>,
@@ -1226,6 +1227,7 @@ impl Host {
             subtask: None,
             denied_at_turn_start: false,
             quitting: false,
+            exit_checkout: None,
             terminal_action: None,
             editor_prefix: None,
             editor_owner: None,
@@ -1265,6 +1267,10 @@ impl Host {
     /// In particular a leading ! cannot run a shell, and names found in
     /// redirected output cannot opt into reading a skill.
     pub(crate) async fn submit_piped(&mut self, text: String, piped_bytes: usize) {
+        if self.state.exit_command(&text) {
+            self.keep_external_exit(&text);
+            return;
+        }
         if self.state.needs_command_review(&text)
             || self.state.direct_prompt_warning(&text).is_some()
             || super::attachments::attachment_command(&text).is_some()
@@ -1303,8 +1309,19 @@ impl Host {
         self.submit_launch(&prompt, true).await;
     }
 
+    fn keep_external_exit(&mut self, prompt: &str) {
+        if self.state.composer.chars().is_empty() {
+            self.state.composer.set_external_prompt(prompt);
+        }
+        self.state.refuse_exit();
+    }
+
     async fn submit_launch(&mut self, prompt: &str, reviewed: bool) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        if self.state.exit_command(prompt) {
+            self.keep_external_exit(prompt);
+            return;
+        }
         if super::attachments::attachment_command(prompt).is_some()
             || self.state.pending_files.has_recordings()
         {
@@ -1603,7 +1620,7 @@ impl Host {
     // before replacing a price, tool or question review.
     fn drain_before_redraw(&self) -> bool {
         self.awaiting_confirmation_frame()
-            || matches!(self.state.overlay, Overlay::Fast(_))
+            || matches!(self.state.overlay, Overlay::Fast(_) | Overlay::ConfirmExit)
             || self.state.question_page.is_some()
             || self.state.restored_review().is_some()
             || self.state.painted_tool.is_some()
@@ -1721,6 +1738,7 @@ impl Host {
                 !review.visible
             }
             Overlay::Fast(review) => review.screen.is_none(),
+            Overlay::ConfirmExit => self.state.exit_frame.is_none(),
             Overlay::Fork(menu) => {
                 menu.pointer.waiting() || menu.preview.is_some() && !menu.visible
             }
@@ -1876,6 +1894,7 @@ impl Host {
         let mut window_title =
             super::terminal::title::Window::new(&self.state, self.options.show_chat_title);
         let mut cursor_enabled = super::terminal::cursor::enabled();
+        let mut emoji_setting = None;
         let mut graphics = super::terminal::graphics::Screen::default();
         let mut bell = super::terminal::attention::Screen::default();
         let mut status = super::terminal::program_status::Screen::default();
@@ -1949,6 +1968,7 @@ impl Host {
                         "Could not update this terminal's title.",
                     );
                 }
+                emoji_setting = None;
                 let native = if let Some(surface) = &mut mini {
                     surface.draw(
                         terminal,
@@ -2045,6 +2065,12 @@ impl Host {
                     self.paint_copy_frame(completed.area.as_size());
                     self.paint_paste_labels(completed.area.as_size());
                     self.paint_completions(completed.area.as_size());
+                    if !self.options.mini_scrollback && !self.quitting {
+                        emoji_setting = super::terminal::emoji::SettingFrame::capture(
+                            &self.state,
+                            completed.area.as_size(),
+                        );
+                    }
                     self.review_screen
                         .painted(completed.area.as_size(), &self.state);
                     self.request_session_image();
@@ -2158,6 +2184,27 @@ impl Host {
                     match maybe_input {
                         Some(Ok(mut event)) => {
                             bell.input(&event);
+                            if let Some(frame) = emoji_setting {
+                                use super::terminal::emoji::{measure, SettingFrame};
+                                if SettingFrame::requested(&event) {
+                                    emoji_setting = None;
+                                    // next() has finished its read. A clear buffer
+                                    // leaves no pending Unix poll. On Windows,
+                                    // position() uses the console API directly.
+                                    if !dirty && Some(frame) == SettingFrame::capture(&self.state, terminal.size()?)
+                                        && !input.buffered().await?
+                                    {
+                                        match measure(terminal)? {
+                                            // Local to this terminal, like the startup
+                                            // flag. Never save an inferred preference.
+                                            Some(wide) => self.state.view.wide_emoji = wide,
+                                            None => self.state.push_notice(NoticeKind::Warning, "Could not measure emoji width. Kept the previous setting."),
+                                        }
+                                    }
+                                    dirty = true;
+                                    continue;
+                                }
+                            }
                             // PTY input is admitted only here, from the real
                             // foreground reader. CLI prompts and synthetic
                             // chat actions never pass through this route.
@@ -2199,6 +2246,9 @@ impl Host {
                             {
                                 dirty = true;
                                 continue;
+                            }
+                            if self.state.exit_frame.is_some() {
+                                dirty |= self.state.check_exit_screen(terminal.size()?);
                             }
                             if let Overlay::Fast(review) = &mut self.state.overlay {
                                 dirty |= review.check_screen(terminal.size()?);
@@ -3188,6 +3238,26 @@ impl Host {
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         self.state.discard_archive_review();
+        if self
+            .exit_checkout
+            .as_ref()
+            .is_some_and(|owner| !owner.ptr_eq(&Arc::downgrade(&self.checkout_owner)))
+        {
+            self.exit_checkout = None;
+            self.state.exit_input = None;
+            if matches!(self.state.overlay, Overlay::ConfirmExit) {
+                self.state.close_overlay();
+                if self.state.prompt_available() && matches!(event, Event::Key(_)) {
+                    return true;
+                }
+            }
+        }
+        if matches!(
+            event,
+            Event::FocusLost | Event::FocusGained | Event::Resize(..) | Event::Paste(_)
+        ) {
+            self.state.exit_frame = None;
+        }
         if let Overlay::Fast(review) = &mut self.state.overlay {
             if review.claimed
                 || matches!(
@@ -3319,6 +3389,12 @@ impl Host {
         let dirty = self
             .handle_chat_event(event, windows, editor_prefix, copy_prefix, model_press)
             .await;
+        if self.state.exit_input.is_some() || matches!(self.state.overlay, Overlay::ConfirmExit) {
+            self.exit_checkout
+                .get_or_insert_with(|| Arc::downgrade(&self.checkout_owner));
+        } else {
+            self.exit_checkout = None;
+        }
         if interrupted.is_some() {
             self.state.interrupted_leader = interrupted;
         }
@@ -4270,6 +4346,13 @@ impl Host {
                     && key.modifiers.is_empty()
                     && !self.state.leader_pending()
                     && completion_press.is_none();
+                let exit_allowed = local
+                    && !selected
+                    && !clipboard
+                    && completion_press.is_none()
+                    && !self.quitting
+                    && self.active_job.is_none()
+                    && self.terminal_action.is_none();
                 let mut submit = false;
                 let mut effects = self.state.route_platform_key(
                     key,
@@ -4278,6 +4361,7 @@ impl Host {
                     busy_enter,
                     Some(super::input::LiveKey {
                         submit: &mut submit,
+                        exit_allowed,
                         recall: &admission::recall_validator(
                             &self.runtime,
                             &self.workspaces,
@@ -9174,6 +9258,7 @@ mod tests {
     mod display;
     mod editor_context;
     mod excerpt;
+    mod exit;
     mod export;
     mod failure;
     mod fast_mode;
@@ -14211,6 +14296,41 @@ mod tests {
         let requests = provider.turn_requests();
         assert_eq!(requests.len(), 1);
         assert!(!requests[0].contains("worker transcript content"));
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn opencode_subagent_command_uses_a_real_child_and_obeys_plan_mode() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_command(
+            "investigate",
+            "---\ndescription: Investigate\nagent: explore\nsubagent: true\n---\nReview $ARGUMENTS",
+        );
+        fixture.write_command(
+            "writer",
+            "---\ndescription: Writer\nagent: general\nsubagent: true\n---\nEdit $ARGUMENTS",
+        );
+        let mut host = test_host(&fixture).await;
+        let root = host.session_id;
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        submit_draft(&mut host, "/writer notes").await;
+        assert_eq!(host.state.composer.text(), "/writer notes");
+        assert!(!host.state.busy);
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        assert!(provider.turn_requests().is_empty());
+        host.state.composer.clear();
+        submit_draft(&mut host, "/investigate notes").await;
+        assert!(host.state.busy);
+        let id = next_subtask(&mut host).await;
+        let child = host.runtime.repository.get_session(id).unwrap().unwrap();
+        assert_eq!(child.parent_id, Some(root));
+        assert_eq!(child.mode, AgentMode::Explore);
+        assert_eq!(host.session_id, root);
+        assert_eq!(host.state.mode, AgentMode::Plan);
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("Review notes"));
         provider.shutdown();
     }
 

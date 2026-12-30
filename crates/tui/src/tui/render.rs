@@ -149,6 +149,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    state.exit_frame = None;
     if let Overlay::Fast(review) = &mut state.overlay {
         review.invalidate();
     }
@@ -867,6 +868,9 @@ fn draw_chat(
         state.suppress_repeat = true;
     }
     let (viewport, modals) = draw_frame(frame, state, true);
+    if modals.exit_visible {
+        state.paint_exit(frame.area().as_size());
+    }
     if let Overlay::Fast(review) = &mut state.overlay {
         // The modal reports whether every price and route line actually
         // fit in the chat pane. Resize checks use the whole terminal.
@@ -1117,6 +1121,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    exit_visible: bool,
     fast_visible: bool,
     compact_visible: bool,
     palette: palette::Paint,
@@ -1180,6 +1185,7 @@ fn draw_frame(
             None,
             ModalLayout {
                 palette: palette::Paint::default(),
+                exit_visible: false,
                 fast_visible: false,
                 compact_visible: false,
                 can_dock: None,
@@ -4901,7 +4907,7 @@ fn footer_with_hint(
             );
         }
         Overlay::ConfirmExit => {
-            add_key_hint(&mut spans, "y", "exit", theme);
+            // The affirmative key is shown only beside the complete warning.
             add_key_hint(&mut spans, "n / Esc", "cancel", theme);
         }
         Overlay::Variants { .. } => {
@@ -6495,6 +6501,7 @@ fn render_modal_overlays(
     let mut delete_visible = false;
     let mut memory_visible = false;
     let mut palette = palette::Paint::default();
+    let mut exit_visible = false;
     let mut fast_visible = false;
     let mut compact_visible = false;
     match &state.overlay {
@@ -6625,12 +6632,7 @@ fn render_modal_overlays(
             frame.render_widget(Paragraph::new(lines), inner);
         }
         Overlay::ConfirmExit => {
-            let rect = centered_rect(area, 63, 6);
-            let block = modal_block("Exit TruongCode?".into(), theme.warning, theme);
-            let inner = block.inner(rect);
-            frame.render_widget(Clear, rect);
-            frame.render_widget(block, rect);
-            frame.render_widget(Paragraph::new("y Exit · n / Esc Stay\nQueued prompts, stashes and staged files will be discarded.\nRunning background shells will stop.").wrap(ratatui::widgets::Wrap { trim: true }),inner);
+            exit_visible = render_exit_review(frame, area, state, theme);
         }
         Overlay::Transcript { selected } => render_view(frame, area, state, *selected, theme),
         Overlay::Settings(menu) => settings::draw(frame, area, menu, state.view, theme),
@@ -6652,6 +6654,7 @@ fn render_modal_overlays(
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
         can_dock: None,
+        exit_visible,
         fast_visible,
         compact_visible,
         palette,
@@ -9042,6 +9045,48 @@ fn render_tab_picker(
     ));
     frame.render_widget(Paragraph::new(lines), inner);
     picker
+}
+
+fn render_exit_review(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) -> bool {
+    let width = usize::from(area.width.min(63).saturating_sub(2));
+    let warnings = if state.session_id.is_none() {
+        &["This unsent draft will be discarded."][..]
+    } else {
+        &[
+            "Unsaved drafts will be lost.",
+            "Queued prompts, stashes and staged files will be discarded.",
+            "Running background shells will stop.",
+        ][..]
+    };
+    let mut lines: Vec<_> = warnings
+        .iter()
+        .flat_map(|line| markdown::wrap_line(Line::raw(*line), width.max(1), WrapMode::Word, &[]))
+        .collect();
+    lines.push(Line::styled("y Exit · n / Esc Stay", theme.keycap()));
+    let rect = centered_rect(area, 63, lines.len() as u16 + 2);
+    let block = modal_block("Exit TruongCode?".into(), theme.warning, theme);
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let pause = if !state.exit_ready() {
+        Some("Exit paused. Esc keeps the draft.")
+    } else if inner.width < 32
+        || lines.len() > usize::from(inner.height)
+        || lines.iter().any(|line| line.width() > width)
+    {
+        Some("Resize to review. Esc keeps the draft.")
+    } else {
+        None
+    };
+    if let Some(hint) = pause {
+        frame.render_widget(
+            Paragraph::new(hint).wrap(ratatui::widgets::Wrap { trim: true }),
+            inner,
+        );
+        return false;
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+    true
 }
 
 fn render_fast_review(

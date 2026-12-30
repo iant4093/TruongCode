@@ -1855,8 +1855,8 @@ fn latest_continuation(
     let Some(repository) = repository else {
         return Ok(Continuation::Empty);
     };
-    // Only interactive, non-forking launches may turn an empty result
-    // into an unsent draft. A failed selection must still stop the launch.
+    // The interactive caller can keep an unsent draft, including an explicit
+    // prompt without a fork source. A failed selection still stops the launch.
     Ok(repository.latest_run_continuation(workspace_key)?)
 }
 

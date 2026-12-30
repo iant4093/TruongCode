@@ -699,9 +699,13 @@ impl Followups {
     }
 }
 
+pub(super) fn exit_word(text: &str) -> bool {
+    matches!(text.trim(), "exit" | "quit" | ":q")
+}
+
 pub(super) fn plain_prompt(draft: &str) -> bool {
     let text = draft.trim_start();
-    !text.is_empty() && !text.starts_with(['/', '!'])
+    !text.is_empty() && !text.starts_with(['/', '!']) && !exit_word(text)
 }
 
 impl AppState {

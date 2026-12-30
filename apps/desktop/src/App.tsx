@@ -488,6 +488,8 @@ import {
   matchesSearchMessage, searchOwnerMatches, searchOwnerValid, searchPreferenceIds, type SearchOwner, type SearchTarget,
 } from './lib/search';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
+import { useInboxTabsMenu } from './components/InboxTabs';
+import { inboxNavigation, inboxTabRows, sameInboxTabs } from './lib/inboxTabs';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
 import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/TabMenu';
 import {
@@ -728,6 +730,7 @@ import { stepFindIndex } from './lib/find';
 import { createTranscriptSearch, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
 import { captureFindPosition, centerFindHit, findDestination, restoreFindPosition, type FindPosition } from './lib/findPosition';
 import { TranscriptPlaces } from './lib/transcriptPlace';
+import { MIN_STAGED_TURNS } from './lib/transcriptMount';
 import { PromptFolds } from './lib/promptFold';
 import {
   HARD_MAX_OPEN_TABS,
@@ -4481,6 +4484,7 @@ export function App() {
   const wasEmptyThreadRef = useRef(false);
   const lastErrorNotifyAtRef = useRef(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const transcriptTurns = useRef<TranscriptTurns>(null);
   const refocusTranscript = useRef(false);
   const promptCursor = useRef<PromptCursor | null>(null);
   const pendingPromptFocus = useRef<{
@@ -11932,6 +11936,12 @@ export function App() {
         : await loadSession(sessionId);
       if (releaseStaleLink()) return;
       const destination = options.localTab;
+      if (destination && cur.preferences.interfaceLayout === 'inbox' &&
+          !sameDestination(destination, inboxRoute(ref.current)?.resolve(destination.id))) {
+        update(s => ({ ...s, pendingSessionId: null }));
+        pushToast('info', 'This tab is no longer available.');
+        return;
+      }
       if (destination && (detail.session.id !== destination.sessionId || detail.session.parent_id !== null ||
           detail.session.created_at !== destination.createdAt || ref.current.board.workspacePath !== destination.workspace ||
           detail.messages.some((row) => row.session_id !== destination.sessionId))) {
@@ -14577,6 +14587,7 @@ export function App() {
       restoreArchived?: boolean;
       fromHistory?: boolean;
       unseen?: InboxSessionRow;
+      inboxTab?: TabDestination;
       restoredTab?: ClosedTab;
       backgroundTab?: BackgroundTab;
       homeResult?: HomeSession;
@@ -14586,8 +14597,8 @@ export function App() {
   ) {
     const fromMention = options.fromMention === true;
     const link = options.link;
-    const unseen = options.unseen;
-    let openingChat: AppState['openingChat'] = link || unseen || options.fromHistory ? { id: sessionId } : undefined;
+    const { unseen, inboxTab } = options;
+    let openingChat: AppState['openingChat'] = link || unseen || inboxTab || options.fromHistory ? { id: sessionId } : undefined;
     const mount = replyMount.current;
     const source = document.activeElement;
     const openingState = ref.current;
@@ -14604,7 +14615,7 @@ export function App() {
     const currentOpening = () => {
       if (!openingChat) return true;
       if (!ownsOpening()) return false;
-      if ((!options.fromHistory && !unseen && !openingChat.awaitingReview) || sameOrigin(ref.current)) return true;
+      if ((!options.fromHistory && !unseen && !inboxTab && !openingChat.awaitingReview) || sameOrigin(ref.current)) return true;
       // The originating tab changed while the host was responding. Release
       // only our lock without activating or focusing another tab.
       update(s => ({ ...s, pendingSessionId: null }));
@@ -14673,6 +14684,11 @@ export function App() {
     let expected = link ? link.owner : search ? search.target : restoring ? archivedOwner(cur, project.row)
       : candidate ? backgroundOwner(cur, candidate)
       : background ? backgroundOwner(cur, background) : restored && restoredOwner(cur, restored);
+    if (inboxTab) {
+      if (inboxTab.sessionId !== sessionId || cur.preferences.activeTabId !== inboxTab.id ||
+          !sameOrigin(cur) || cur.preferences.interfaceLayout !== 'inbox') return;
+      expected = inboxTab;
+    }
     if (unseen) {
       // The row may have been replaced while a pending deletion settled.
       // Confirm the exact root and project before asking the host to switch.
@@ -14766,7 +14782,7 @@ export function App() {
       if (link && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
         throw new Error('Session unavailable.');
       }
-      if (unseen && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
+      if ((unseen || inboxTab) && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
         // A resolved open may already have switched the host. Never mark a
         // replacement read or attach its response to the requested chat.
         update(s => ({ ...s, pendingSessionId: null }));
@@ -15120,6 +15136,8 @@ export function App() {
     paletteReturnFocusRef.current =
       active instanceof HTMLElement && active !== document.body ? active : null;
     const transcriptAvailable = !usageBlocked(cur) && !streamDocumentHidden() && !dockCoversWorkbench(cur.workspaceDock);
+    if (transcriptAvailable) transcriptTurns.current?.finish();
+    if (ref.current !== cur) return;
     const undo = latestUndoMessage(cur.board);
     const undoAnchor = undo && rewindTarget(cur, undo);
     const keepFiles = !!undoAnchor && !!keepTurnRequest(cur, { ...undoAnchor, mode: 'undo' });
@@ -15467,6 +15485,11 @@ export function App() {
       return !target || !sectionFor(s.tabSections, target)?.folded || tab.id === activeTabId ||
         running.has(tab.sessionId);
     });
+  }
+
+  function inboxRoute(s: AppState) {
+    if (s.preferences.interfaceLayout !== 'inbox') return;
+    return inboxNavigation(s, readSessionState(), previousHidden.current);
   }
 
   async function closeSelectedTabs(selection: TabSelection) {
@@ -15892,12 +15915,23 @@ export function App() {
    *  allowed for any target — same runtime, another model, a new session or
    *  another workspace (cross-workspace tabs delegate to the cross-workspace
    *  opener); the running turn keeps running. */
-  async function activateTabRecord(tabId: string, localFocus?: () => boolean, localTab?: TabDestination) {
+  async function activateTabRecord(tabId: string, localFocus?: () => boolean, destination?: TabDestination) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || cur.retainedSubmission) return;
     const prefs = cur.preferences;
     const tab = prefs.openTabs.find((entry) => entry.id === tabId);
     if (!tab) return;
+    // Never fall through to an unchecked session open in Inbox. This also
+    // covers a digit dispatched after a menu closed or a delayed tab close.
+    const inbox = inboxRoute(cur);
+    if (inbox) {
+      const target = inbox.resolve(tabId);
+      if (!target || (destination && !sameDestination(destination, target))) return;
+      destination = target;
+    }
+    const localTab = destination?.workspace === cur.board.workspacePath ? destination : undefined;
+    if (destination && (destination.id !== tab.id || destination.sessionId !== tab.sessionId ||
+        (localFocus && !localTab))) return;
     // T31: a pending-deleted thread's tab stays visible until commit but can't
     // be re-opened during the undo window (that would resurrect it).
     if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(tab.sessionId)) {
@@ -15947,8 +15981,10 @@ export function App() {
     const inBoard =
       cur.board.activeSessionId === tab.sessionId ||
       cur.board.sessions.some((entry) => entry.id === tab.sessionId);
-    if (inBoard) await handleSelectSession(tab.sessionId, { focusComposer: localFocus, localOnly: !!localFocus, localTab });
-    else if (!localFocus) await handleOpenSession(tab.sessionId, { backgroundTab });
+    if (inBoard) await handleSelectSession(tab.sessionId, {
+      focusComposer: localFocus, localOnly: !!localFocus || !!localTab, localTab,
+    });
+    else if (!localFocus) await handleOpenSession(tab.sessionId, { backgroundTab, inboxTab: destination });
     const after = ref.current;
     if (localTab && (after.board.workspacePath !== localTab.workspace ||
         after.preferences.activeTabId !== tab.id || after.pendingSessionId !== null)) return;
@@ -15992,6 +16028,14 @@ export function App() {
     return historySwitchBlocked(cur);
   }
 
+  function inboxCloseBlocked(s: AppState, route: ReturnType<typeof inboxRoute>) {
+    const { openTabs, activeTabId } = s.preferences;
+    if (!route || !activeTabId) return;
+    if (!route.resolve(activeTabId)) return 'The current tab is unavailable';
+    const next = closeTabRecord(openTabs, activeTabId, activeTabId).activeTabId;
+    if (next && !route.resolve(next)) return 'The adjacent tab is unavailable';
+  }
+
   function closeActiveSessionTab() {
     const cur = ref.current;
     const tabId = cur.preferences.activeTabId;
@@ -16003,7 +16047,7 @@ export function App() {
   /** Close a tab: non-active closes immediately; the active tab selects its
    *  neighbour or lands on Home. T56: closing the active tab while a turn runs
    *  only changes what is displayed; the turn keeps running in the background. */
-  async function closeTabById(tabId: string) {
+  async function closeTabById(tabId: string, checkedNext?: TabDestination) {
     if (ref.current.navigating) return;
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
@@ -16015,13 +16059,13 @@ export function App() {
       rememberClosed([result.closed], cur);
       return;
     }
-    const blocked = sessionCloseBlocked(cur);
+    const blocked = sessionCloseBlocked(cur) ?? inboxCloseBlocked(cur, inboxRoute(cur));
     if (blocked) {
       pushToast('info', blocked);
       return;
     }
     if (result.activeTabId !== null && result.nextSessionId !== null) {
-      await activateTabRecord(result.activeTabId);
+      await activateTabRecord(result.activeTabId, undefined, checkedNext);
       const after = ref.current;
       if (after.board.activeSessionId === result.nextSessionId &&
           after.preferences.activeTabId === result.activeTabId &&
@@ -16448,7 +16492,10 @@ export function App() {
   /** T27/T73: right-click tab menu (Top tabs + the compact Side tab strip)
    *  using the T22/T73 helpers. Every row is a real handler; the last row opens
    *  the existing session actions menu for the tab's session. */
-  function openTabContextMenu(tabId: string, anchor: HTMLElement, point?: ContextMenuPoint) {
+  function openTabContextMenu(
+    tabId: string, anchor: HTMLElement, point?: ContextMenuPoint,
+    inbox?: { current: () => boolean; next?: TabDestination },
+  ) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
       return;
@@ -16491,7 +16538,7 @@ export function App() {
       },
       'tab-close': {
         onSelect: () => {
-          void closeTabById(tabId);
+          void closeTabById(tabId, inbox?.next);
         },
       },
       'tab-close-others': {
@@ -16555,7 +16602,18 @@ export function App() {
       anchor,
       fallbackFocus: composerFallback(),
       header: { title, meta: 'Tab' },
-      sections,
+      sections: inbox ? sections.map(section => ({
+        ...section, items: section.items.map(item => {
+          // Closing this view also opens its neighbour. An unavailable slot
+          // must not become a way to activate a hidden or stale chat.
+          const blocked = item.id === 'tab-close' && cur.preferences.openTabs.length > 1 && !inbox.next;
+          return {
+            ...item, enabled: blocked ? false : item.enabled,
+            description: blocked ? 'The adjacent tab is unavailable' : item.description,
+            onSelect: () => !blocked && inbox.current() ? item.onSelect() : undefined,
+          };
+        }),
+      })) : sections,
     });
   }
 
@@ -16831,18 +16889,25 @@ export function App() {
   async function switchTabByKey(pick: TabPick, keymap: EffectiveKeymap) {
     const cur = ref.current;
     const pending = keyboardTab.current;
+    // Never attach a key sequence to a click, palette, history, or project load.
+    if (!pending && cur.pendingSessionId !== null) return;
+    const inbox = inboxRoute(cur);
+    const tabs = inbox?.order ?? visibleSessionTabs(cur);
+    const selection = inbox ? inbox.pick(pick) : pick;
+    const resolve = inbox?.resolve ?? localKeyboardTab;
     if (pending) {
-      if (!pending.valid(cur)) pending.load.cancel();
-      else pending.load.pick(visibleSessionTabs(cur), pick, localKeyboardTab);
+      if (!pending.valid(cur) || !selection) pending.load.cancel();
+      else pending.load.pick(tabs, selection, resolve);
       return;
     }
-    // Never attach a key sequence to a click, palette, history, or project load.
-    if (cur.pendingSessionId !== null) return;
-    const id = requestedTab(visibleSessionTabs(cur), cur.preferences.activeTabId, pick);
+    if (!selection) return;
+    const id = requestedTab(tabs, cur.preferences.activeTabId, selection);
     if (!id) return;
-    let destination = localKeyboardTab(id);
-    if (!destination || keyboardRouteBlocked(cur) || destination.sessionId === cur.board.activeSessionId) {
-      return activateTabRecord(id);
+    let destination = resolve(id);
+    if (inbox && !destination) return;
+    if (!destination || destination.workspace !== cur.board.workspacePath ||
+        keyboardRouteBlocked(cur) || destination.sessionId === cur.board.activeSessionId) {
+      return activateTabRecord(id, undefined, inbox ? destination : undefined);
     }
 
     while (destination) {
@@ -16865,12 +16930,14 @@ export function App() {
         await task;
         const after = ref.current;
         if (!load.hasFollowUp || after.pendingSessionId !== null || after.composerOwner !== admitted.composerOwner + 1 ||
-            after.board.activeSessionId !== load.target.sessionId || !stable(after) ||
-            !sameDestination(load.target, localKeyboardTab(load.target.id)) ||
+            after.board.activeSessionId !== load.target.sessionId || !stable(after)) return;
+        const next = inboxRoute(after);
+        const latest = next?.resolve ?? localKeyboardTab;
+        if (!sameDestination(load.target, latest(load.target.id)) ||
             getContextMenuRequest() || document.querySelector(
               '[aria-modal="true"], [role="menu"], .composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu',
             )) return;
-        destination = load.followUp(visibleSessionTabs(after), localKeyboardTab);
+        destination = load.followUp(next?.order ?? visibleSessionTabs(after), latest);
       } finally {
         if (keyboardTab.current?.load === load) keyboardTab.current = null;
         load.cancel();
@@ -16880,8 +16947,11 @@ export function App() {
 
   function cycleOpenTabs(delta: 1 | -1) {
     const cur = ref.current;
-    const next = cycleTab(visibleSessionTabs(cur), cur.preferences.activeTabId, delta);
-    if (next !== null) void activateTabRecord(next);
+    const inbox = inboxRoute(cur);
+    const next = cycleTab(inbox?.order ?? visibleSessionTabs(cur), cur.preferences.activeTabId, delta);
+    if (next !== null && (!inbox || next !== cur.preferences.activeTabId)) {
+      void activateTabRecord(next, undefined, inbox?.resolve(next));
+    }
   }
 
   /** ⇧⌘B: toggle the sidebar in Side tabs (icon rail ↔ full sidebar). In Top
@@ -17344,6 +17414,8 @@ export function App() {
     const cur = ref.current;
     const scroller = scrollerRef.current;
     if (!scroller || sessionId !== cur.board.activeSessionId || !canUseWorkbenchOverlay()) return;
+    transcriptTurns.current?.finish();
+    if (ref.current !== cur || scroller !== scrollerRef.current) return;
     const turnId = typeof target === 'string'
       ? target
       : adjacentPrompt(scroller, sessionId, promptCursor.current, target);
@@ -20077,6 +20149,7 @@ export function App() {
     const previous = directoryIntent.current;
     if (media && (state.composerOwner !== current.composerOwner ||
         media.draft !== current.draft || media.source !== current.pendingAttachments)) return;
+    if (input !== current.draft) transcriptTurns.current?.yieldToInput();
     const command = setupCommand(input);
     const next = command?.input ?? input;
     // Keep a previous prompt parked while a slash action is being entered.
@@ -20861,6 +20934,9 @@ export function App() {
   }, [update, readingView, transcriptPlaces]);
 
   function jumpToLatest() {
+    const leaving = transcriptTurns.current;
+    leaving?.finish();
+    if (leaving !== transcriptTurns.current) return;
     promptCursor.current = null;
     update((s) => ({ ...s, messageNavAnnouncement: null, followLatest: true, showJump: false }));
     const el = scrollerRef.current;
@@ -24346,6 +24422,9 @@ export function App() {
     if (historyCurrent()) actionsRef.current.openSessionChipMenu(chip, sessionLinkIndex, historyOwner, historyTab);
   }, [sessionLinkIndex, historyCurrent, historyOwner, historyTab]);
   const turns = board.turns;
+  // WebKit can discard a native wheel gesture around a history prepend.
+  // Keep its single mount. WebView2 preserves the gesture across batches.
+  const stageHistory = isWindowsPlatform();
   // The fixed key list is shared with the reader. Updating tab recency or
   // unrelated preferences must not invalidate every card's display options.
   const transcriptDetail = useMemo(() => timelineDetail(state.preferences),
@@ -24849,7 +24928,9 @@ export function App() {
     if (fromQuery) return false;
     const terminal = terminalLeaderAvailable(cur) && !cur.workspaceBusy && same
       ? terminalInputRef.current?.(cur.board.workspacePath) : null;
-    return moveTranscriptFocus(event, scrollerRef.current, keymapFor(cur), terminal);
+    const moved = moveTranscriptFocus(event, scrollerRef.current, keymapFor(cur), terminal);
+    if (moved && document.activeElement === scrollerRef.current) transcriptTurns.current?.finish();
+    return moved;
   }, [currentKeymap, state.preferences.keymapOverrides, board.workspacePath, board.activeSessionId,
     state.composerOwner, state.preferences.activeTabId]);
   const terminalLeader = useMemo<TerminalLeaderConfig | undefined>(() => {
@@ -24924,6 +25005,7 @@ export function App() {
   const paletteScope = state.paletteOpen ? { ...state, paletteOpen: false } : null;
   const sectionUndo = paletteScope && sectionOffer(paletteScope, sectionProject, 'undo');
   const sectionRedo = paletteScope && sectionOffer(paletteScope, sectionProject, 'redo');
+  const paletteTabs = state.paletteOpen ? inboxRoute(state) : undefined;
   const paletteCommandList = state.paletteOpen ? paletteCommands({
     homeFolder: isTauri() ? {
       blocked: folderReviewBlocked(state),
@@ -25019,8 +25101,9 @@ export function App() {
     workspaceAccess: { label: workspaceChoiceLabel, blocked: accessBlocked },
     hasProject: !!board.workspacePath,
     hasActiveTab: !!state.preferences.activeTabId,
-    closeSessionBlocked: state.view === 'workbench' ? sessionCloseBlocked(state) : 'Return to the chat first',
-    hasOtherTabs: visibleSessionTabs(state).length > 1,
+    closeSessionBlocked: state.view === 'workbench'
+      ? sessionCloseBlocked(state) ?? inboxCloseBlocked(state, paletteTabs) : 'Return to the chat first',
+    hasOtherTabs: (paletteTabs?.order ?? visibleSessionTabs(state)).length > 1,
     canReopenTab: canReopenClosed,
     snoozedCount: state.preferences.snoozedTabs.length,
     sectionHistory: { undo: !!sectionUndo, redo: !!sectionRedo },
@@ -25647,7 +25730,8 @@ export function App() {
     if (!content || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
       const scroller = scrollerRef.current;
-      if (scroller && scrollContentRef.current === content && ref.current.followLatest) {
+      if (scroller && scrollContentRef.current === content && ref.current.followLatest &&
+          !transcriptTurns.current?.takeAnchoredResize(scroller)) {
         scroller.scrollTop = scroller.scrollHeight;
       }
     });
@@ -26078,6 +26162,46 @@ export function App() {
       cur.setupFromComposer || cur.permissionPending || cur.sessionMenu || cur.projectMenuAnchor ||
       cur.worktreeMenuAnchor || cur.modelPickerOpen || cur.paletteOpen || cur.quickOpenOpen;
   }
+  function inboxTabsBlocked(s: AppState) {
+    return s.preferences.interfaceLayout !== 'inbox' || applicationMenuLocked(s) || sectionActionBlocked(s) ||
+      s.tabSectionDialog || s.tabSelection || s.pendingDelete || s.selection || s.switchingEffort;
+  }
+  const openInboxTabs = useInboxTabsMenu((anchor) => {
+    const before = ref.current;
+    const rowsFor = (s: AppState) => inboxTabRows(s, readSessionState(), IS_MAC_PLATFORM, previousHidden.current);
+    const rows = rowsFor(before);
+    const last = availableClosedTabs(before).at(-1);
+    const current = () => {
+      const cur = ref.current;
+      return anchor.isConnected && !anchor.disabled && !anchor.closest('[inert], [hidden]') &&
+        !inboxTabsBlocked(cur) && !streamDocumentHidden() && cur.composerOwner === before.composerOwner &&
+        cur.view === before.view && cur.board.workspacePath === before.board.workspacePath &&
+        cur.preferences.openTabs === before.preferences.openTabs &&
+        cur.preferences.activeTabId === before.preferences.activeTabId &&
+        cur.preferences.snoozedTabs === before.preferences.snoozedTabs &&
+        cur.closedTabs === before.closedTabs && sameInboxTabs(rows, rowsFor(cur));
+    };
+    return {
+      rows, current,
+      select(target) {
+        const focus = target.workspace === before.board.workspacePath
+          ? () => !getContextMenuRequest() && windowFocusedRef.current &&
+            (document.activeElement === document.body || document.activeElement === anchor)
+          : undefined;
+        void activateTabRecord(target.id, focus, target);
+      },
+      actions(id) {
+        const prefs = before.preferences;
+        const close = closeTabRecord(prefs.openTabs, prefs.activeTabId, id);
+        const next = rows.find(row => row.destination?.id === close.activeTabId)?.destination;
+        openTabContextMenu(id, anchor, undefined, { current, next });
+      },
+      reopen: last ? () => void reopenClosedTab(last) : undefined,
+      reopenHint: shortcuts.reopenClosedTab,
+      search: () => showClosedSearch(anchor),
+      snoozed: before.preferences.snoozedTabs.length ? () => showSnoozedTabs(anchor) : undefined,
+    };
+  });
   const applicationMenu = IS_MAC_PLATFORM || state.phase !== 'ready' || state.setupReconfigure ? null : {
     owner: state.composerOwner, view: state.view, f10: !currentKeymap.byChord.F10,
     disabled: modalOpen || !!applicationMenuLocked(state),
@@ -27406,13 +27530,25 @@ export function App() {
                   ref={scrollerRef}
                   className="workbench-scroll"
                   onScroll={handleScroll}
+                  onKeyDownCapture={event => {
+                    if (['Home', 'End', 'PageUp', 'PageDown', 'Tab'].includes(event.key) ||
+                        ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a')) transcriptTurns.current?.finish();
+                  }}
+                  onPointerDownCapture={event => {
+                    if (event.target === event.currentTarget) transcriptTurns.current?.finish();
+                  }}
                   tabIndex={0}
                   role="region"
                   aria-label="Conversation transcript"
                   aria-keyshortcuts={transcriptShortcuts(currentKeymap)}
                 >
                   <div className="view-content transcript-content" ref={scrollContentRef}>
-                    <TranscriptTurns finding={state.findOpen}>
+                    <TranscriptTurns key={stageHistory ? state.composerOwner : undefined} ref={transcriptTurns}
+                      finding={state.findOpen} following={state.followLatest} scroller={scrollerRef}
+                      stage={stageHistory && turns.length >= MIN_STAGED_TURNS && !readingKeys && !state.preferences.rememberTranscriptPosition &&
+                        !state.messageNavSession && !state.messageNavAnnouncement && !state.paletteOpen &&
+                        !toolSelected && transcriptPlaces.mayMountTail(board) ? turns : undefined}
+                    >
                       {turns.map((turn, index) => (
                         <TurnCard
                           loadedPosition={loadedLabel('Turn', index + 1, turns.length)}
@@ -27900,6 +28036,8 @@ export function App() {
         {(showSidebar || sidebarPeek.visible) && (
           <Sidebar
             numberedTabs={numberedTabs && sidebarTabOrder}
+            onOpenInboxTabs={inboxLayoutActive ? openInboxTabs : undefined}
+            inboxTabsDisabled={inboxLayoutActive && (modalOpen || !!inboxTabsBlocked(state))}
             reserveDock={state.view === 'workbench' && state.workspaceDock.open && !coveredWorkbench}
             onClosePreview={sidebarPeek.visible ? sidebarPeek.close : undefined}
             tabSections={tabSectionControls}

@@ -376,3 +376,137 @@ fn measured_emoji_width_uses_only_fresh_matching_cursor_reports_and_never_saves_
         assert_eq!(fs::read_to_string(prefs).unwrap(), initial);
     }
 }
+
+#[test]
+fn measuring_an_existing_emoji_draft_reflows_in_place_without_persisting_an_inferred_setting() {
+    fn caret(term: &mut Pty, screen: &mut WorkbenchScreen, symbol: &str) -> (u16, u16) {
+        term.wait_for_draft_frame(symbol);
+        term.wait("H");
+        screen.parser.process(&term.bytes[screen.parsed..term.mark]);
+        screen.parsed = term.mark;
+        screen.parser.screen().cursor_position()
+    }
+    for mode in ["tui", "mini"] {
+        for (saved, reply, wide) in [
+            (false, "\x1b[3;10R", true),
+            (true, "\x1b[3;8R", false),
+            (true, "\x1b[4;8R", true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let (cmd, _) =
+                Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+            let paths =
+                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+            let prefs = paths.data_dir.join("tui-view.json");
+            let initial = format!(r#"{{"wide_emoji":{saved}}}"#);
+            fs::write(&prefs, &initial).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["● ready"]);
+            term.send(b"\x1b[200~KEPT\x1b[201~");
+            let start = caret(&mut term, &mut screen, "KEPT");
+            term.send("👍🏽".as_bytes());
+            assert_eq!(
+                caret(&mut term, &mut screen, "🏽"),
+                (start.0, start.1 + if saved { 4 } else { 2 })
+            );
+            term.send(b"\x1bOR/emoji width");
+            screen.wait(
+                &mut term,
+                &[
+                    "Find › emoji width",
+                    "Prompt emoji width",
+                    "Ctrl+G measures",
+                ],
+            );
+            term.send(b"\x07");
+            term.wait("\x1b[6n");
+            // Pending ordinary keys must survive a delayed terminal reply.
+            term.send(b"\x1b[?2027;0$y");
+            std::thread::sleep(Duration::from_millis(30));
+            term.send(reply.as_bytes());
+            term.wait("Ctrl+G measures");
+            screen.check(
+                &mut term,
+                &[
+                    "Prompt emoji width",
+                    if wide { "Emoji components" } else { "Try Wide" },
+                ],
+                &["2027;"],
+            );
+            term.send(b"\x1bOR");
+            screen.check(&mut term, &["KEPT", "● ready"], &["Find › emoji width"]);
+            term.send("λ".as_bytes());
+            let end = caret(&mut term, &mut screen, "λ");
+            assert_eq!(
+                end.1,
+                start.1 + if wide { 5 } else { 3 },
+                "{mode} {reply:?}"
+            );
+            term.send(b"\x7f\x7f!");
+            screen.check(&mut term, &["KEPT!"], &["👍", "🏽"]);
+            term.shutdown_after_width_measurement();
+            let all = String::from_utf8_lossy(&term.bytes);
+            assert_eq!(all.matches("\x1b[6n").count(), 1);
+            assert_eq!(fs::read_to_string(prefs).unwrap(), initial);
+        }
+    }
+}
+
+#[test]
+fn emoji_measurement_keeps_ordinary_keys_received_while_waiting_and_ignores_typeahead() {
+    for mode in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cmd, _) = Pty::session_fixture(
+            dir.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["● ready"]);
+        term.send(b"EDITABLE\x1bOR/emoji width");
+        screen.wait(
+            &mut term,
+            &[
+                "Find › emoji width",
+                "Prompt emoji width",
+                "Ctrl+G measures",
+            ],
+        );
+        term.send(b"\x07\x1bOR");
+        screen.check(&mut term, &["EDITABLE", "● ready"], &["Find › emoji width"]);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b[6n"));
+        term.send(b"\x1bOR/emoji width");
+        screen.wait(
+            &mut term,
+            &[
+                "Find › emoji width",
+                "Prompt emoji width",
+                "Ctrl+G measures",
+            ],
+        );
+        term.send(b"\x07");
+        term.wait("\x1b[6n");
+        // A real key arrived after the query, before the terminal report.
+        // Its action is still owned by Settings and it must run once.
+        term.send(b"\x1bOR");
+        std::thread::sleep(Duration::from_millis(30));
+        term.send(b"\x1b[3;10R");
+        screen.check(&mut term, &["EDITABLE", "● ready"], &["Find › emoji width"]);
+        term.send(b"!");
+        screen.check(&mut term, &["EDITABLE!"], &["Find › emoji width"]);
+        term.shutdown_after_width_measurement();
+        assert_eq!(
+            String::from_utf8_lossy(&term.bytes)
+                .matches("\x1b[6n")
+                .count(),
+            1
+        );
+    }
+}

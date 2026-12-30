@@ -78,6 +78,8 @@ pub struct InteractiveArgs {
     #[arg(short = 's', long, value_name = "UUID")]
     pub session: Option<Uuid>,
     /// Copy the selected conversation before opening it.
+    /// With --continue and --prompt, a missing source leaves the prompt
+    /// unsent for review before starting a fresh chat.
     #[arg(long, requires = "resume_source")]
     pub fork: bool,
     /// Send a prompt once when the terminal is ready, then stay interactive.
@@ -256,7 +258,12 @@ async fn launch_with_layout(
     )?;
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     let workspace = normalize_path(&root);
-    let allow_draft = interactive && args.resume && args.session.is_none() && !args.fork;
+    // Mini can temporarily replace redirected stdin with a keyboard.
+    // Only a real interactive --prompt can recover a missing fork source.
+    let allow_draft = interactive
+        && args.resume
+        && args.session.is_none()
+        && (!args.fork || _keys.is_none() && args.prompt.is_some());
     let existing = if allow_draft {
         latest_continuation(repository.as_ref(), &workspace).map(|latest| match latest {
             Continuation::Found(row) => Some(row),
@@ -417,18 +424,53 @@ async fn launch_with_layout(
         let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
         options.wide_emoji = tui::terminal::emoji::measure(&mut pair.1)?;
     }
-    let building = Runtime::build_loaded(runtime_options.with_model(ready.model), loaded);
+    let runtime_options = runtime_options.with_model(ready.model);
     let mut startup = None;
-    let mut runtime = if compose {
-        let mut draft = tui::connect_draft::Draft::new(&options)?;
+    let mut fresh_prompt = None;
+    let mut runtime = if let Some(prompt) =
+        args.prompt.as_deref().filter(|_| review_draft && args.fork)
+    {
+        // A new chat is a different destination from the requested fork.
+        // Resolve the actual agent and model, but do not start MCP or open
+        // a new history store before the user chooses that destination.
+        let changed = || CliError::Message("The workspace changed. No message was sent.".into());
+        let owner = crate::worktrees::WorkspaceDirectory::open(&options.workspace_root)
+            .map_err(|_| changed())?;
+        let prepared = runtime::PreparedRuntime::new(runtime_options, loaded)?;
+        let agent = reviewed_agent.selected.as_deref();
+        let model = prepared
+            .primary_models()
+            .effective_model_for_agent(agent.unwrap_or("build"));
         let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
-        let Some(runtime) = Box::pin(draft.wait(&mut pair.1, building)).await? else {
-            return Ok(draft.exit_code());
+        let Some(text) = Box::pin(tui::continue_draft::review_missing_fork(
+            &mut pair.1,
+            &options,
+            &model.id,
+            agent,
+            prompt,
+        ))
+        .await?
+        else {
+            return Ok(0);
         };
-        startup = Some(draft);
-        runtime
+        if !owner.is_current() {
+            return Err(changed());
+        }
+        fresh_prompt = Some(text);
+        Runtime::build_prepared(prepared).await?
     } else {
-        building.await?
+        let building = Runtime::build_loaded(runtime_options, loaded);
+        if compose {
+            let mut draft = tui::connect_draft::Draft::new(&options)?;
+            let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
+            let Some(runtime) = Box::pin(draft.wait(&mut pair.1, building)).await? else {
+                return Ok(draft.exit_code());
+            };
+            startup = Some(draft);
+            runtime
+        } else {
+            building.await?
+        }
     };
     let mut notices = Vec::new();
     let mut display = LaunchDisplay::new(&runtime.loaded.paths, |notice| notices.push(notice));
@@ -444,7 +486,7 @@ async fn launch_with_layout(
         mode,
         requested_agent,
         &reviewed_agent,
-        args.fork,
+        args.fork && fresh_prompt.is_none(),
         &mut display,
     );
     let (session, agent) = match selected {
@@ -474,7 +516,7 @@ async fn launch_with_layout(
     };
     // Host::open creates the first persistent row. Keep the empty-history
     // draft outside the host until the user has explicitly committed it.
-    let draft = if review_draft {
+    let draft = if review_draft && fresh_prompt.is_none() {
         match Box::pin(tui::continue_draft::review(
             &mut terminal,
             &runtime,
@@ -508,7 +550,12 @@ async fn launch_with_layout(
     if let Some((effort, config)) = variant_defaults {
         host.remember_launch_variant(effort, config);
     }
-    if piped_bytes > 0 {
+    if let Some(text) = fresh_prompt {
+        // The user approved literal text, never a command or an implicit
+        // skill invocation. No byte of a launch argument is a keystroke.
+        let occupied = text.len();
+        Box::pin(host.submit_piped(text, occupied)).await;
+    } else if piped_bytes > 0 {
         // Editing an empty-history continuation invalidates the old byte
         // offsets. Keep the reviewed text literal in that case as well.
         if let Some(draft) = draft {
