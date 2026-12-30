@@ -30,6 +30,56 @@ pub enum ColorMode {
     Light,
 }
 
+/// A saved explicit color is already a locked mode. Auto follows the
+/// terminal on the next launch and respects NO_COLOR. No extra state file
+/// or palette query is required.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum ModeAction {
+    Switch,
+    Lock,
+}
+
+impl ModeAction {
+    fn choice(self, state: &AppState) -> ColorMode {
+        match self {
+            Self::Switch if state.colors.active(state.view.colors) == ColorMode::Light => {
+                ColorMode::Always
+            }
+            Self::Switch => ColorMode::Light,
+            Self::Lock if state.view.colors == ColorMode::Auto => state.colors.automatic(),
+            Self::Lock => ColorMode::Auto,
+        }
+    }
+
+    pub(in crate::tui) fn label(self, state: &AppState) -> &'static str {
+        match (self, self.choice(state)) {
+            (Self::Switch, ColorMode::Light) => "Switch to light mode",
+            (Self::Switch, _) => "Switch to dark mode",
+            (Self::Lock, ColorMode::Auto) => "Unlock theme mode",
+            (Self::Lock, _) => "Lock theme mode",
+        }
+    }
+
+    pub(in crate::tui) fn blocked(self, state: &AppState) -> Option<&'static str> {
+        if state.colors.choice.is_some() {
+            Some("A launch flag controls colors. Use Switch theme to set the next launch.")
+        } else if self == Self::Switch && state.colors.active(state.view.colors) == ColorMode::Never
+        {
+            Some("Monochrome is active. Use Switch theme to choose a color palette.")
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::tui) fn apply(self, state: &mut AppState) {
+        if let Some(message) = self.blocked(state) {
+            state.push_notice(crate::tui::state::NoticeKind::Info, message);
+            return;
+        }
+        state.view.colors = self.choice(state);
+    }
+}
+
 impl ColorMode {
     pub(in crate::tui) const THEMES: [Self; 5] = [
         Self::Auto,

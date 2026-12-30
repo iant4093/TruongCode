@@ -210,6 +210,18 @@ pub(crate) fn prompt_exit() -> Option<i32> {
     PROMPT_EXIT.try_with(std::cell::Cell::get).ok().flatten()
 }
 
+impl ExitSignals {
+    /// The enclosing command owns the status. Its terminal and input
+    /// guards finish unwinding before the binary reports this signal.
+    pub(super) fn check_prompt_exit(&self) -> io::Result<()> {
+        if let Some(signal) = self.received() {
+            let _ = PROMPT_EXIT.try_with(|code| code.set(Some(128 + signal)));
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+}
+
 /// The same raw input lifetime for private forms and hidden credentials.
 /// The screen restoration callback only touches the descriptor it drew on.
 pub(crate) struct Prompt {
@@ -238,9 +250,8 @@ impl Prompt {
         prompt.finish()?;
         // Check after restoration too. A signal arriving during a redraw or
         // while a key is ready must not turn that key into a confirmation.
-        if let Some(signal) = prompt.signals.as_ref().and_then(ExitSignals::received) {
-            PROMPT_EXIT.with(|code| code.set(Some(128 + signal)));
-            return Err(io::ErrorKind::Interrupted.into());
+        if let Some(signals) = &prompt.signals {
+            signals.check_prompt_exit()?;
         }
         result
     }

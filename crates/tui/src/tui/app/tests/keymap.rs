@@ -429,3 +429,152 @@ async fn system_toggle_profile_persists_the_five_settings_and_keeps_search_in_th
         keys
     );
 }
+
+#[test]
+fn external_editor_realigns_only_complete_visible_labels_in_character_and_byte_coordinates() {
+    let mut draft = crate::tui::state::Composer::default();
+    draft.insert_worker_name(0, "general").unwrap();
+    let path = "文/issue @pair-alpha";
+    let start = draft.cursor();
+    draft.insert_str(&format!("{path} "));
+    draft.note_file(start, path, false);
+    let changed = format!("🧪 {path}\n\u{feff}@general, ask @manual now");
+    draft.accept_editor_text(&changed).unwrap();
+    let submission = draft.take_submission().unwrap();
+    assert_eq!(submission.text, changed);
+    assert_eq!(submission.occupied.len(), 2);
+    assert_eq!(submission.workers, &submission.occupied[1..]);
+    assert_eq!(&submission.text[submission.occupied[0].clone()], path);
+    assert_eq!(&submission.text[submission.workers[0].clone()], "@general");
+    assert!(draft.history_prev());
+    assert_eq!(
+        draft.take_submission().unwrap().occupied,
+        submission.occupied
+    );
+
+    draft.set_text("see src/lib.rs ");
+    draft.note_file(4, "src/lib.rs", false);
+    draft.accept_editor_text("東京 see src/lib.rs").unwrap();
+    assert!(draft.backspace());
+    assert_eq!(draft.text(), "東京 see ");
+}
+
+#[test]
+fn external_editor_does_not_guess_worker_identity_after_removal_or_boundary_edits() {
+    for changed in [
+        "@generalist",
+        "x@general",
+        "/path/@general",
+        "@General",
+        "other",
+    ] {
+        let mut draft = crate::tui::state::Composer::default();
+        draft.insert_worker_name(0, "general").unwrap();
+        draft.accept_editor_text(changed).unwrap();
+        assert!(draft.clone().take_submission().unwrap().workers.is_empty());
+        draft.accept_editor_text("try @general again").unwrap();
+        assert!(draft.take_submission().unwrap().occupied.is_empty());
+    }
+    // An earlier adjacent edit can make a mark inert without deleting it.
+    let mut draft = crate::tui::state::Composer::default();
+    draft.insert_worker_name(0, "general").unwrap();
+    assert!(draft.backspace());
+    draft.insert_str("-longer");
+    draft.accept_editor_text("@general").unwrap();
+    assert!(draft.take_submission().unwrap().workers.is_empty());
+}
+
+#[test]
+fn external_editor_duplicate_does_not_move_a_selection_or_consume_the_draft() {
+    let mut draft = crate::tui::state::Composer::default();
+    draft.insert_worker_name(0, "general").unwrap();
+    draft.insert_str("@general");
+    let original = draft.text();
+    let revision = draft.projection_revision();
+    let cursor = draft.cursor();
+    draft.accept_editor_text(&original).unwrap();
+    assert!(draft.accept_editor_text("only @general survives").is_err());
+    assert!(draft.projection_revision().ptr_eq(&revision));
+    assert_eq!(draft.text(), original);
+    assert_eq!(draft.cursor(), cursor);
+    let submission = draft.take_submission().unwrap();
+    assert_eq!(submission.occupied.len(), 1);
+    assert_eq!(submission.workers, submission.occupied);
+    assert_eq!(submission.workers[0], 0..8);
+
+    draft.set_text("a a ");
+    draft.note_file(0, "a a", false);
+    assert!(draft.accept_editor_text("a a a").is_err());
+    assert_eq!(draft.text(), "a a ");
+}
+
+#[test]
+fn external_editor_preserves_external_and_paste_restrictions() {
+    let mut draft = crate::tui::state::Composer::default();
+    draft.set_external_prompt("launch text");
+    assert!(!draft.plain_queue_input());
+    draft.accept_editor_text("changed launch text").unwrap();
+    assert!(!draft.plain_queue_input());
+    draft.clear();
+    draft.insert_paste("visible paste");
+    draft.accept_editor_text("changed visible paste").unwrap();
+    assert!(!draft.plain_queue_input());
+}
+
+#[test]
+fn external_editor_keeps_owned_attachments_without_guessing_at_virtual_labels() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("local-note.pdf");
+    std::fs::write(&path, b"%PDF-1.7\nPRIVATE_ATTACHMENT\n%%EOF").unwrap();
+    let mut state = AppState::new(root.path());
+    let session = Uuid::new_v4();
+    state.session_id = Some(session);
+    state.composer.set_text("left ");
+    let previous = state.pending_files.batch_id();
+    state.pending_files.append(&path).unwrap();
+    state.staged_append(session, previous, false);
+    state.composer.insert_str(" right");
+    let batch = state.pending_files.batch_id();
+    assert!(state.composer.has_staged_positions());
+    assert_eq!(state.composer.text(), "left  right");
+    state
+        .composer
+        .accept_editor_text("東京 left  right")
+        .unwrap();
+    assert!(state.composer.has_staged_positions());
+    // Replacing text across a virtual label leaves the original attachment
+    // in the ordinary file strip. No typed label can recreate its position.
+    state.composer.accept_editor_text("replacement").unwrap();
+    assert!(!state.composer.has_staged_positions());
+    state
+        .composer
+        .accept_editor_text("literal [PDF 1] text")
+        .unwrap();
+    assert!(!state.composer.has_staged_positions());
+    assert_eq!(state.pending_files.batch_id(), batch);
+    assert_eq!(state.pending_files.iter().len(), 1);
+    assert_eq!(state.composer.text(), "literal [PDF 1] text");
+}
+
+#[tokio::test]
+async fn external_editor_identical_save_cannot_retain_typed_command_authority() {
+    for text in ["/copy id", "/goal example", "/attach example"] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        filter(&mut host, text).await;
+        let draft = &mut host.state.composer;
+        match text {
+            "/copy id" => assert!(draft.copy_intent.is_some()),
+            "/goal example" => assert!(draft.typed_goal.is_some()),
+            _ => assert!(draft.typed_context.is_some()),
+        }
+        draft.accept_editor_text(text).unwrap();
+        assert!(
+            draft.copy_intent.is_none()
+                && draft.typed_goal.is_none()
+                && draft.typed_context.is_none()
+        );
+        assert_eq!(draft.text(), text);
+        assert!(draft.history().is_empty());
+    }
+}

@@ -97,14 +97,17 @@ impl Panel {
         };
         let count = usize::from(menu.rows.height);
         let shown = menu.selected == self.selected;
-        match key.code {
+        let Some(code) = self.menu_keys.code(key) else {
+            return Intent::Taken;
+        };
+        match code {
             _ if count == 0 => self.hide(),
             Key::Char('n') => return self.select_row(self.sessions.len()),
             Key::Char('x') if shown && self.selected < self.sessions.len() => {
                 self.switch(Mode::Close)
             }
-            Key::Down | Key::Char('j') => self.selected = (self.selected + 1) % count,
-            Key::Up | Key::Char('k') => self.selected = (self.selected + count - 1) % count,
+            Key::Down => self.selected = (self.selected + 1) % count,
+            Key::Up => self.selected = (self.selected + count - 1) % count,
             Key::Enter if shown => return self.select_row(self.selected),
             Key::F(2) if shown && self.selected < self.sessions.len() => self.focus(self.selected),
             Key::Char(ch) => {

@@ -9451,6 +9451,143 @@ async fn terminal_typeahead_cannot_authorize_a_side_question_or_goal() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_saved_mentions_reopen_with_exact_references_only_after_review() {
+    for layout in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cassette = root.join("reply.jsonl");
+        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{answer}\n")).unwrap();
+        let provider = MockCassetteServer::start(cassette).await;
+        let first =
+            Pty::fixture_command(root, provider.base_url(), &[layout], None, None, None, None);
+        let mut reopen = Command::new(first.get_program());
+        reopen
+            .current_dir(first.get_current_dir().unwrap())
+            .args(first.get_args())
+            .env_clear()
+            .envs(first.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
+        let project = root.join("project");
+        fs::write(project.join("@pair-alpha"), "PRIVATE_FILE_BODY").unwrap();
+        for id in ["general", "pair-alpha", "manual"] {
+            let skill = project.join(".opencode/skills").join(id);
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(skill.join("SKILL.md"),"---\ndescription: local skill\ndisable-model-invocation: true\n---\nPRIVATE_SKILL_BODY").unwrap();
+        }
+        let mut term = Pty::attach(first, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send("東京 ask @general".as_bytes());
+        screen.check(
+            &mut term,
+            &["worker  @general", "insert worker name"],
+            &["Searching workspace"],
+        );
+        term.send(b"\t");
+        screen.check(&mut term, &["ask @general"], &["insert worker name"]);
+        term.send(b"on @pair");
+        screen.check(&mut term, &["@pair-alpha"], &["Searching workspace"]);
+        term.send(b"\t");
+        screen.check(&mut term, &["ask @general on @pair-alpha"], &["F5 skills"]);
+        term.send(b"using @manual now");
+        let original = "東京 ask @general on @pair-alpha using @manual now";
+        screen.wait(&mut term, &[original]);
+        term.send(b"\x1b[20~\x1b[21~");
+        screen.wait(&mut term, &["Memory", "ask @general", "/ Find"]);
+        term.send(b"s");
+        screen.wait(
+            &mut term,
+            &[
+                "Save memory draft 1?",
+                "Y Save copy",
+                "Worker @general",
+                "File @pair-alpha",
+            ],
+        );
+        term.send(b"y");
+        screen.wait(&mut term, &["Saved drafts", "ask @general", "F5 Refresh"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["RECENT_REPLY"], &["Saved drafts"]);
+        term.shutdown();
+        assert_eq!(provider.request_count(), 0);
+        assert!(!Pty::primary(&term.bytes).contains("@pair-alpha"));
+        // Removing the workspace file must not cause a lookup or a
+        // fallback to a skill. Only its visible path was ever selected.
+        fs::remove_file(project.join("@pair-alpha")).unwrap();
+        let mut term = Pty::attach(reopen, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"\x1b[21~");
+        screen.wait(&mut term, &["Tab Saved drafts"]);
+        term.send(b"\t");
+        screen.wait(&mut term, &["Saved drafts", "ask @general", "F5 Refresh"]);
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Copy saved references?",
+                "Worker @general",
+                "File @pair-alpha",
+                "Y Copy to prompt",
+            ],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Saved drafts", "Enter Review"],
+            &["Copy saved references?"],
+        );
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Copy saved references?",
+                "Worker @general",
+                "File @pair-alpha",
+                "Y Copy to prompt",
+            ],
+        );
+        assert_eq!(provider.request_count(), 0);
+        term.send(b"y");
+        screen.check(
+            &mut term,
+            &[original],
+            &["Saved drafts", "Copy saved references?"],
+        );
+        assert_eq!(provider.request_count(), 0);
+        term.send(b"\r");
+        screen.wait(&mut term, &["All done", "● ready"]);
+        term.shutdown();
+        assert_eq!(provider.request_count(), 1);
+        let body = provider.recorded_requests()[0].json();
+        assert!(body["messages"].to_string().contains(original));
+        let description = |name: &str| {
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == name)
+                .unwrap()["description"]
+                .as_str()
+                .unwrap()
+        };
+        assert!(
+            description("subagent").contains("Worker references in the initial prompt: @general.")
+        );
+        assert!(description("skill").ends_with("The current user message mentions manual."));
+        for hidden in ["PRIVATE_FILE_BODY", "PRIVATE_SKILL_BODY"] {
+            assert!(!body.to_string().contains(hidden));
+            assert!(!String::from_utf8_lossy(&term.bytes).contains(hidden));
+        }
+        assert!(!Pty::primary(&term.bytes).contains("@pair-alpha"));
+        provider.shutdown().await;
+    }
+}
+
 #[test]
 fn terminal_stash_filter_backspace_removes_a_whole_grapheme_in_both_lists() {
     for mode in ["tui", "mini"] {
@@ -17774,6 +17911,59 @@ fn fork_attachment_reuse_is_a_private_editable_draft_in_both_layouts() {
         assert!(db.list_snapshots(id).unwrap().is_empty());
         let public = Pty::primary(&term.bytes);
         assert!(!public.contains("REUSE_PRIVATE") && !public.contains("private.pdf"));
+    }
+}
+
+#[test]
+fn terminal_menu_keys_only_open_review_and_do_not_confirm_it_in_full_and_mini() {
+    for mode in ["mini", "tui"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut cmd, session) = Pty::session_fixture(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        cmd.args(["-s", &session.to_string()])
+            .env("SHELL", "/bin/sh");
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            canonicalize_workspace(&root.path().join("project")).unwrap(),
+        );
+        fs::write(
+            paths.data_dir.join("tui-keys.json"),
+            r#"{"composer.terminal.select":"f6"}"#,
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY", "● ready"]);
+        term.send(b"/terminal list\r");
+        screen.check(
+            &mut term,
+            &["Local terminals", "F6 / click"],
+            &["Enter / click", "Terminal 1"],
+        );
+        term.send(b"\r\x1b[17~");
+        screen.check(
+            &mut term,
+            &["Open local terminal", "Type OPEN then Enter"],
+            &["Local terminals", "Terminal 1"],
+        );
+        term.send(b"\x1b[17~\x1b");
+        screen.check(
+            &mut term,
+            &["RECENT_REPLY", "● ready"],
+            &["Open local terminal", "Terminal 1"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(session).unwrap(), before);
     }
 }
 

@@ -363,3 +363,80 @@ fn terminal_selector_and_debug_never_retain_a_review_or_typeahead() {
         Intent::Taken
     );
 }
+
+#[tokio::test]
+async fn terminal_menu_keys_require_a_fresh_visible_row_and_leave_review_alone() {
+    let w = Window::new(82, 24);
+    let (mut panel, _receivers) = menu(2);
+    let map=serde_json::from_str(r#"{"composer.terminal.up":"f3","composer.terminal.down":"f4","composer.terminal.select":"f6"}"#).unwrap();
+    let original = paint_panel(&mut panel, w);
+    assert!(original.contains("↑↓ Move") && original.contains("Enter / click"));
+    panel.sync_menu_keys(&map);
+    assert_eq!(panel.input(&key(KeyCode::F(4)), w), Intent::Taken);
+    assert_eq!(panel.selected, 0);
+    let updated = paint_panel(&mut panel, w);
+    assert!(
+        updated.contains("F3/F4 Move") && updated.contains("F6 / click"),
+        "{updated}"
+    );
+    for code in [
+        KeyCode::Down,
+        KeyCode::Char('j'),
+        KeyCode::Up,
+        KeyCode::Char('k'),
+        KeyCode::Enter,
+    ] {
+        panel.input(&key(code), w);
+        assert_eq!(panel.selected, 0);
+        assert_eq!(panel.mode, Mode::Menu);
+    }
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        panel.input(
+            &Event::Key(KeyEvent::new_with_kind(
+                KeyCode::F(4),
+                KeyModifiers::NONE,
+                kind,
+            )),
+            w,
+        );
+        assert_eq!(panel.selected, 0);
+    }
+    panel.input(&key(KeyCode::F(4)), w);
+    assert_eq!(panel.selected, 1);
+    assert_eq!(panel.input(&key(KeyCode::F(6)), w), Intent::Taken);
+    assert_eq!(panel.mode, Mode::Menu);
+    paint_panel(&mut panel, w);
+    panel.input(&key(KeyCode::F(3)), w);
+    panel.input(&key(KeyCode::F(3)), w);
+    assert_eq!(panel.selected, 2);
+    paint_panel(&mut panel, w);
+    assert_eq!(panel.input(&key(KeyCode::F(6)), w), Intent::New);
+    assert!(panel.prepared.is_none());
+    assert_eq!(panel.sessions.len(), 2);
+    assert_eq!(panel.input(&key(KeyCode::F(6)), w), Intent::Taken);
+    assert!(panel.shutdown().await);
+}
+
+#[tokio::test]
+async fn terminal_menu_keys_can_be_disabled_without_disabling_mouse_or_slots() {
+    let w = Window::new(82, 24);
+    let (mut panel, _receivers) = menu(2);
+    panel.sync_menu_keys(&serde_json::from_str(r#"{"keybinds":{"composer.terminal.up":false,"composer.terminal.down":false,"composer.terminal.select":false}}"#).unwrap());
+    let screen = paint_panel(&mut panel, w);
+    assert!(screen.contains("Click") && !screen.contains("Enter / click"));
+    for code in [
+        KeyCode::Down,
+        KeyCode::Up,
+        KeyCode::Enter,
+        KeyCode::Char('j'),
+        KeyCode::Char('k'),
+    ] {
+        panel.input(&key(code), w);
+        assert_eq!(panel.mode, Mode::Menu);
+        assert_eq!(panel.selected, 0);
+    }
+    panel.input(&key(KeyCode::Char('2')), w);
+    assert_eq!(panel.mode, Mode::Focused);
+    assert_eq!(panel.active, 1);
+    assert!(panel.shutdown().await);
+}

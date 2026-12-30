@@ -34,6 +34,23 @@ struct Mark {
     kind: Kind,
 }
 
+/// A saved reference is a byte range in the visible draft, never a
+/// second copy of a name, an attachment, or authority to read a file.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SavedReference {
+    start: usize,
+    end: usize,
+    worker: bool,
+}
+
+impl SavedReference {
+    pub(super) fn label<'a>(&self, text: &'a str) -> Option<(usize, bool, &'a str)> {
+        let label = text.get(self.start..self.end)?;
+        Some((text[..self.start].chars().count() + 1, self.worker, label))
+    }
+}
+
 /// A source position per staged ordinal. The credential, attachment
 /// bytes and name never enter this journal or any of its undo copies.
 #[derive(Clone)]
@@ -129,14 +146,54 @@ impl fmt::Debug for Marks {
     }
 }
 
+const AMBIGUOUS_EDIT: &str = "Ambiguous references in the edit. Your draft was kept.";
+
+impl Mark {
+    fn bounded(&self, prompt: &str, span: &Range<usize>) -> bool {
+        let left = prompt[..span.start].chars().next_back();
+        if let Kind::Worker(label) = &self.kind {
+            // The skill scanner accepts punctuation after a worker name.
+            let boundary = |ch: char| ch.is_whitespace() || ch == '\u{feff}';
+            left.is_none_or(boundary)
+                && prompt.get(span.clone()) == Some(label.as_ref())
+                && prompt[span.start..]
+                    .split(boundary)
+                    .next()
+                    .is_some_and(|token| {
+                        opencode_tools::skill::mention_stem(token) == label.as_ref()
+                    })
+        } else {
+            left.is_none_or(char::is_whitespace)
+                && prompt[span.end..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
+        }
+    }
+
+    /// Find only complete occurrences. Searching by the first character
+    /// also finds overlapping names such as "a a" within "a a a".
+    fn unique(&self, prompt: &str, label: &str) -> Result<Option<Range<usize>>, &'static str> {
+        let Some(first) = label.chars().next() else {
+            return Ok(None);
+        };
+        let mut hits = prompt.match_indices(first).filter_map(|(start, _)| {
+            let span = start..start + label.len();
+            (prompt.get(span.clone()) == Some(label) && self.bounded(prompt, &span)).then_some(span)
+        });
+        let found = hits.next();
+        if hits.next().is_some() {
+            return Err(AMBIGUOUS_EDIT);
+        }
+        Ok(found)
+    }
+}
+
 impl Marks {
     /// Marks use character offsets. Walk the submitted text once, in order,
     /// to find byte ranges. Editing *beside* a file can join it to a longer
     /// token without intersecting the original mark, so recheck both edges.
-    fn occupied_mentions<'a>(
-        &'a self,
-        prompt: &'a str,
-    ) -> impl Iterator<Item = (&'a Mark, Range<usize>)> {
+    fn references<'a>(&'a self, prompt: &'a str) -> impl Iterator<Item = (&'a Mark, Range<usize>)> {
         let mut chars = prompt.char_indices();
         let mut position = 0;
         let mut byte_offset = move |target: usize| {
@@ -152,31 +209,141 @@ impl Marks {
                 return None;
             }
             let span = byte_offset(mark.span.start)?..byte_offset(mark.span.end)?;
-            if let Kind::Worker(label) = &mark.kind {
-                // The skill scanner accepts punctuation after a name.
-                // Protect exactly this choice even when followed by a comma,
-                // but never a changed token or an unrelated typed occurrence.
-                let boundary = |ch: char| ch.is_whitespace() || ch == '\u{feff}';
-                let token = prompt[span.start..].split(boundary).next()?;
-                return (prompt[..span.start]
-                    .chars()
-                    .next_back()
-                    .is_none_or(boundary)
-                    && prompt.get(span.clone()) == Some(label.as_ref())
-                    && opencode_tools::skill::mention_stem(token) == label.as_ref())
-                .then_some((mark, span));
-            }
-            (prompt[span.clone()].contains('@')
-                && prompt[..span.start]
-                    .chars()
-                    .next_back()
-                    .is_none_or(char::is_whitespace)
-                && prompt[span.end..]
-                    .chars()
-                    .next()
-                    .is_none_or(char::is_whitespace))
-            .then_some((mark, span))
+            mark.bounded(prompt, &span).then_some((mark, span))
         })
+    }
+
+    fn occupied_mentions<'a>(
+        &'a self,
+        prompt: &'a str,
+    ) -> impl Iterator<Item = (&'a Mark, Range<usize>)> {
+        self.references(prompt)
+            .filter(|(_, span)| prompt[span.clone()].contains('@'))
+    }
+
+    pub(super) fn save_references(&self, text: &str) -> Option<Vec<SavedReference>> {
+        let mut references = Vec::new();
+        for (mark, span) in self.references(text) {
+            let (label, worker) = match &mark.kind {
+                Kind::Worker(label) => (label, true),
+                Kind::File {
+                    label,
+                    included: false,
+                } => (label, false),
+                _ => return None,
+            };
+            if text.get(span.clone()) != Some(label.as_ref()) {
+                return None;
+            }
+            references.push(SavedReference {
+                start: span.start,
+                end: span.end,
+                worker,
+            });
+        }
+        // A joined or otherwise unrepresentable choice cannot silently
+        // come back as an ordinary skill mention. Keep it in memory.
+        let count = self
+            .entries
+            .iter()
+            .filter(|m| !matches!(m.kind, Kind::Paste { .. }))
+            .count();
+        (references.len() == count).then_some(references)
+    }
+
+    pub(super) fn from_saved(text: &str, references: &[SavedReference]) -> Option<Self> {
+        if references.len() > MAX_MARKS {
+            return None;
+        }
+        let mut marks = Self::default();
+        let mut byte = 0;
+        let mut position = 0;
+        for reference in references {
+            // Require increasing, disjoint ranges on actual UTF-8 boundaries.
+            let span = reference.start..reference.end;
+            let label = text.get(span.clone())?;
+            position += text.get(byte..span.start)?.chars().count();
+            let kind = if reference.worker {
+                opencode_integrations::config::validate_agent_name_format(label.strip_prefix('@')?)
+                    .ok()?;
+                Kind::Worker(label.into())
+            } else {
+                if !crate::tui::excerpt::valid_relative(label) {
+                    return None;
+                }
+                Kind::File {
+                    label: label.into(),
+                    included: false,
+                }
+            };
+            let end = position + label.chars().count();
+            let mark = Mark {
+                span: position..end,
+                kind,
+            };
+            if !mark.bounded(text, &span) {
+                return None;
+            }
+            marks.entries.push(mark);
+            byte = span.end;
+            position = end;
+        }
+        Some(marks)
+    }
+
+    fn edited(&self, original: &str, next: &str) -> Result<Self, &'static str> {
+        let mut marks = self.clone();
+        // Keep the ordinary edit rules for pastes and virtual attachment
+        // positions. Neither their contents nor labels are inferred here.
+        let before = original.chars().count();
+        let after = next.chars().count();
+        let head = original
+            .chars()
+            .zip(next.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let tail = original
+            .chars()
+            .rev()
+            .zip(next.chars().rev())
+            .take(before.min(after) - head)
+            .take_while(|(a, b)| a == b)
+            .count();
+        marks.edit(head..before - tail, after - head - tail);
+        marks
+            .entries
+            .retain(|mark| matches!(mark.kind, Kind::Paste { .. }));
+        for (mark, source) in self.references(original) {
+            let label = match &mark.kind {
+                Kind::File {
+                    label,
+                    included: false,
+                }
+                | Kind::Worker(label) => label.as_ref(),
+                _ => continue,
+            };
+            if original.get(source.clone()) != Some(label) {
+                continue;
+            }
+            let Some(target) = mark.unique(next, label)? else {
+                continue;
+            };
+            // One surviving occurrence is still ambiguous if an earlier
+            // identical literal could have been the one that survived.
+            if mark.unique(original, label)? != Some(source) {
+                return Err(AMBIGUOUS_EDIT);
+            }
+            let start = next[..target.start].chars().count();
+            marks.add(start..start + mark.span.len(), mark.kind.clone());
+        }
+        if marks
+            .entries
+            .windows(2)
+            .any(|pair| pair[0].span.end > pair[1].span.start)
+        {
+            return Err(AMBIGUOUS_EDIT);
+        }
+        Ok(marks)
     }
 
     pub(super) fn occupied(&self, prompt: &str) -> Vec<Range<usize>> {
@@ -360,6 +527,25 @@ impl SteerDraft {
 }
 
 impl Composer {
+    /// Called only after rechecking the original editor owner. Do not
+    /// reset the cursor, journal or references on a no-op save.
+    pub(in crate::tui) fn accept_editor_text(&mut self, text: &str) -> Result<(), &'static str> {
+        if self.chars.iter().copied().eq(text.chars()) {
+            // A successful save is still input from the editor. As with
+            // set_text, an identical replacement is no proof of typing.
+            self.typed_goal = None;
+            self.typed_context = None;
+            self.copy_intent = None;
+            return Ok(());
+        }
+        let marks = self.marks.edited(&self.text(), text)?;
+        let external = self.edit.external_input;
+        self.set_text(text);
+        self.marks = marks;
+        self.edit.external_input = external;
+        Ok(())
+    }
+
     pub(in crate::tui) fn queue_origin(&self, draft: &str) -> QueueOrigin {
         self.marks.queue_origin(draft, self.plain_queue_input())
     }

@@ -53,20 +53,73 @@ impl Host {
         let armed = panel.armed(self.state.transcript_epoch);
         let allowed = match action {
             Action::Load | Action::Review => panel.mode == Mode::List,
-            Action::Copy => panel.mode == Mode::List && armed,
+            Action::Preview => panel.mode == Mode::List && panel.marked() && armed,
+            Action::Copy => {
+                armed
+                    && match panel.mode {
+                        Mode::List => !panel.marked(),
+                        Mode::Restore => panel.marked(),
+                        _ => false,
+                    }
+            }
             Action::Delete => panel.mode == Mode::Delete && armed,
             Action::Save => panel.mode == Mode::Save && armed && candidate.as_ref() == selected,
         };
         if !allowed {
             return Err(store::STALE);
         }
+        let chosen = candidate.as_ref().or(selected);
+        if !matches!(action, Action::Load | Action::Delete) {
+            let row = chosen.filter(|entry| entry.valid()).ok_or(store::STALE)?;
+            if row.marked() {
+                let mut labels = Vec::new();
+                for (_, worker, label) in row.labels() {
+                    labels.push(label);
+                    if worker {
+                        let name = label.strip_prefix('@').ok_or(store::STALE)?;
+                        if !self.runner.can_mention_worker(name) {
+                            return Err("A selected worker is unavailable in this chat. The draft was kept.");
+                        }
+                        labels.push(name);
+                    }
+                }
+                let (owner, _) = self
+                    .runtime
+                    .repository
+                    .try_primary_chat_pair(
+                        panel.session,
+                        self.active_agent.as_deref(),
+                        panel.session,
+                    )
+                    .map_err(|_| store::STALE)?
+                    .ok_or(store::STALE)?;
+                if !self.primary_route_current()
+                    || !self
+                        .state
+                        .tabs
+                        .find(panel.session)
+                        .is_some_and(|tab| tab.owns(&owner))
+                {
+                    return Err(store::STALE);
+                }
+                self.check_excerpt_text(&labels)?;
+                if !self.runtime.can_forward_verbatim(&row.text) {
+                    return Err(BLOCKED);
+                }
+            }
+        }
         let guard = reference_protection(&self.runtime, &self.secret_store)?;
         let entries = self.saved_drafts.as_ref().ok_or(store::INVALID)?.access(
             &self.runtime,
             &guard,
             action,
-            candidate.as_ref().or(selected),
+            chosen,
         )?;
+        if action == Action::Preview {
+            panel.disarm();
+            panel.mode = Mode::Restore;
+            return Ok(());
+        }
         if action == Action::Copy {
             self.state
                 .copy_saved(entries.first().ok_or(store::STALE)?)?;

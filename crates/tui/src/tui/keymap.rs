@@ -17,6 +17,8 @@ mod profile;
 #[cfg(test)]
 mod profile_tests;
 mod store;
+mod terminal_menu;
+pub(super) use terminal_menu::TerminalMenuKeys;
 #[cfg(test)]
 mod tests;
 mod worktree;
@@ -108,6 +110,9 @@ actions! {
     Animations => ("app.toggle.animations","Toggle animations","none"),
     FileContext => ("app.toggle.file_context","Toggle file context","none"),
     TerminalTitle => ("terminal.title.toggle","Toggle terminal title","none"),
+    Themes => ("theme.switch","Switch theme","none"),
+    ThemeMode => ("theme.switch_mode","Switch light and dark mode","none"),
+    ThemeLock => ("theme.mode.lock","Lock or unlock theme mode","none"),
     Reload => ("location.reload","Reload workspace","<leader>r"),
     PasteSummary => ("app.toggle.paste_summary","Toggle paste summary","none"),
     Diffs => ("app.toggle.diffwrap","Cycle diff wrapping","none"),
@@ -213,6 +218,9 @@ actions! {
     JobStop => ("composer.shell.kill","Jobs · Review stop","ctrl+d"),
     Terminal => ("terminal.toggle","Toggle the terminal","<leader>;"),
     SelectTerminal => ("terminal.select","Select terminal","none"),
+    TerminalUp => ("composer.terminal.up","Terminals · Previous terminal","up,k"),
+    TerminalDown => ("composer.terminal.down","Terminals · Next terminal","down,j"),
+    TerminalSelect => ("composer.terminal.select","Terminals · Select terminal","none"),
     HideTerminal => ("terminal.close","Hide terminal","none"),
     NewTerminal => ("session.terminal","New terminal","none"),
     FocusTerminal => ("pane.focus.right","Focus docked terminal","none"),
@@ -293,6 +301,7 @@ enum Scope {
     Picker,
     Workers,
     Jobs,
+    TerminalMenu,
     Worktree,
     WorktreeName,
     Autocomplete,
@@ -352,6 +361,7 @@ impl Action {
                 Scope::Workers
             }
             Self::JobUp | Self::JobDown | Self::JobSelect | Self::JobStop => Scope::Jobs,
+            Self::TerminalUp | Self::TerminalDown | Self::TerminalSelect => Scope::TerminalMenu,
             Self::BusySteer => Scope::Busy,
             Self::QueuedSteer => Scope::EmptyBusy,
             Self::FindNext | Self::FindPrevious => Scope::Find,
@@ -401,6 +411,7 @@ impl Action {
                         | Scope::Autocomplete
                         | Scope::Workers
                         | Scope::Jobs
+                        | Scope::TerminalMenu
                         | Scope::Worktree
                         | Scope::WorktreeName
                         | Scope::Stash
@@ -413,6 +424,7 @@ impl Action {
                         | Scope::Autocomplete
                         | Scope::Workers
                         | Scope::Jobs
+                        | Scope::TerminalMenu
                         | Scope::Worktree
                         | Scope::WorktreeName
                         | Scope::Stash
@@ -480,9 +492,10 @@ impl Action {
             Self::WorktreeMove => Some(vec![Stroke::MOVE_REVIEW]),
             Self::McpToggle => Some(vec![Stroke::MCP_SPACE]),
             Self::AutocompleteHide => Some(vec![Stroke::ESCAPE]),
-            Self::AutocompleteSelect | Self::WorkerSelect | Self::JobSelect => {
-                Some(vec![Stroke::PLAIN_ENTER])
-            }
+            Self::AutocompleteSelect
+            | Self::WorkerSelect
+            | Self::JobSelect
+            | Self::TerminalSelect => Some(vec![Stroke::PLAIN_ENTER]),
             _ => self.parse(self.browser_keys().unwrap_or_else(|| self.defaults())),
         }
     }
@@ -504,7 +517,11 @@ impl Action {
                 Stroke::MOVE_REVIEW
             } else if matches!(
                 self.scope(),
-                Scope::Autocomplete | Scope::Picker | Scope::Workers | Scope::Jobs
+                Scope::Autocomplete
+                    | Scope::Picker
+                    | Scope::Workers
+                    | Scope::Jobs
+                    | Scope::TerminalMenu
             ) {
                 Stroke::popup_key(key)?
             } else if self.scope() == Scope::KeyBrowser {

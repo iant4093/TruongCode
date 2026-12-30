@@ -5,6 +5,7 @@ use super::{
     Line, Paragraph, Rect, Style, Theme,
 };
 use crate::tui::{
+    markdown::{wrap_line, WrapMode},
     sessions::format_session_age,
     state::{
         stash::{
@@ -143,7 +144,13 @@ fn sample(row: &Entry, width: usize) -> String {
 
 fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> {
     let width = usize::from(area.width.saturating_sub(4)).min(90);
-    let height = usize::from(area.height.saturating_sub(4)).min(16);
+    let marked = panel.marked() && matches!(panel.mode, Mode::Save | Mode::Restore);
+    let max_height = usize::from(area.height.saturating_sub(4));
+    let height = if marked {
+        max_height
+    } else {
+        max_height.min(16)
+    };
     if width < 38 || height < 3 {
         return None;
     }
@@ -156,7 +163,11 @@ fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> 
                 &panel.filter,
                 panel.selected,
                 theme,
-                "Esc Clear · Enter Copy · Tab Memory · F5 Refresh",
+                if panel.marked() {
+                    "Esc Clear · Enter Review · Tab Memory · F5 Refresh"
+                } else {
+                    "Esc Clear · Enter Copy · Tab Memory · F5 Refresh"
+                },
                 |i, width| Some(preview(&panel.rows.get(i)?.text, width)),
             );
         }
@@ -185,7 +196,12 @@ fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> 
                 theme.muted_style(),
             ));
         } else {
-            lines.push(Line::styled("Enter Copy · Del Review removal", accent));
+            let keys = if panel.marked() {
+                "Enter Review · Del Review removal"
+            } else {
+                "Enter Copy · Del Review removal"
+            };
+            lines.push(Line::styled(keys, accent));
         }
         lines.push(Line::styled(
             truncate_display("Tab Memory · F5 Refresh · Esc Close · / Find", width),
@@ -205,7 +221,36 @@ fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> 
             ),
             theme.muted_style(),
         ));
-        let (notice, keys) = if panel.mode == Mode::Save {
+        if marked {
+            if !entry.valid() {
+                return None;
+            }
+            for (position, worker, label) in entry.labels() {
+                let kind = if worker { "Worker" } else { "File" };
+                let text = format!("{kind} {label} · character {position}");
+                lines.extend(wrap_line(
+                    Line::styled(text, accent),
+                    width,
+                    WrapMode::Hard,
+                    &[],
+                ));
+                if lines.len() > height {
+                    return None;
+                }
+            }
+        }
+        let (notice, keys) = if panel.mode == Mode::Restore {
+            if !marked {
+                return None;
+            }
+            (
+                "Keep these selections in the prompt. No files are read and nothing is sent.",
+                "Y Copy to prompt · Esc Cancel",
+            )
+        } else if panel.mode == Mode::Save && marked {
+            ("The draft and these selections stay in local app data until deleted. Other terminals in this project can open the copy. No file contents are saved.",
+             "Y Save copy · Esc Cancel")
+        } else if panel.mode == Mode::Save {
             ("A plain text copy stays in local app data until deleted. Other terminals in this project can open it. Your memory draft stays here.",
              "Y Save copy · Esc Cancel")
         } else {
@@ -244,6 +289,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, panel: &Panel, theme: &Theme) 
         ),
         Mode::List => format!("Saved drafts · This project · {}", panel.rows.len()),
         Mode::Save => format!("Save memory draft {}?", panel.memory + 1),
+        Mode::Restore => "Copy saved references?".to_owned(),
         Mode::Delete => "Delete saved draft?".to_owned(),
     };
     let rect = centered_rect(

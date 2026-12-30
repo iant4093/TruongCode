@@ -33,6 +33,30 @@ struct FileData {
     device: u64,
     directory: u64,
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reference_check: Option<[u8; 32]>,
+}
+
+impl FileData {
+    /// Plain stores keep their original format. A store containing
+    /// references binds all offsets to the exact saved rows. This catches
+    /// partial edits and dropped fields. Save and restore separately verify
+    /// live worker policy, storage ownership and the reviewed labels.
+    fn check(&self) -> Result<Option<[u8; 32]>> {
+        if !self.entries.iter().any(Entry::marked) {
+            return Ok(None);
+        }
+        let bytes = serde_json::to_vec(&self.entries).map_err(|_| INVALID)?;
+        Ok(Some(*blake3::hash(&bytes).as_bytes()))
+    }
+
+    fn format(&self) -> u8 {
+        if self.reference_check.is_some() {
+            2
+        } else {
+            1
+        }
+    }
 }
 
 pub(in crate::tui::app) struct Store {
@@ -83,11 +107,12 @@ impl Store {
                 device: self.project.device,
                 directory: self.project.file,
                 entries: Vec::new(),
+                reference_check: None,
             });
         };
         let data: FileData = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         let mut ids = HashSet::new();
-        if data.version != 1
+        if data.version != data.format()
             || data.workspace != self.workspace
             || data.device != self.project.device
             || data.directory != self.project.file
@@ -96,6 +121,7 @@ impl Store {
                 .entries
                 .iter()
                 .any(|entry| !entry.valid() || !ids.insert(entry.id))
+            || data.reference_check != data.check()?
         {
             return Err(INVALID);
         }
@@ -156,20 +182,22 @@ impl Store {
                 copy.created = opencode_core::now_millis();
                 data.entries.insert(0, copy);
             }
-            Action::Copy | Action::Delete => {
+            Action::Copy | Action::Preview | Action::Delete => {
                 let selected = selected.ok_or(STALE)?;
                 let index = data
                     .entries
                     .iter()
                     .position(|row| row == selected)
                     .ok_or(STALE)?;
-                if action == Action::Copy {
+                if action != Action::Delete {
                     return Ok(vec![data.entries.remove(index)]);
                 }
                 data.entries.remove(index);
             }
         }
         if writing {
+            data.reference_check = data.check()?;
+            data.version = data.format();
             let bytes = serde_json::to_vec(&data).map_err(|_| INVALID)?;
             if bytes.len() as u64 > MAX_BYTES {
                 return Err(FULL);

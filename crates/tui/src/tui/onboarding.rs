@@ -14,7 +14,7 @@ use super::{
     app::workspace_host::directory_id,
     credentials::{catalog, Form, Provider, Target},
     render::credentials::{draw_startup, Startup},
-    terminal::{enter_terminal, TerminalGuard, TuiTerminal},
+    terminal::{enter_terminal, ExitSignals, TerminalGuard, TuiTerminal},
     workspace::DirectoryId,
 };
 use crate::{cli::CliError, runtime};
@@ -40,6 +40,7 @@ pub(crate) struct Launch {
 pub(crate) struct Ready {
     pub model: String,
     pub terminal: Option<(TerminalGuard, TuiTerminal)>,
+    pub(super) signals: Option<ExitSignals>,
 }
 
 #[derive(PartialEq)]
@@ -72,6 +73,7 @@ struct Setup {
     form: Form,
     models: HashMap<String, Vec<String>>,
     model_index: usize,
+    blurred: bool,
     default: Option<default_model::Offer>,
 }
 
@@ -90,6 +92,9 @@ impl Setup {
     ) -> Result<Self, &'static str> {
         let destination = Destination::read(&loaded.paths)?;
         let mut rows = catalog::provider_rows(&loaded.paths, &loaded.catalog)?;
+        // Never offer a route the user cannot identify safely. Discard
+        // the credential check before the first terminal frame.
+        let public = super::state::agent_label_check(&loaded.paths).ok_or(INVALID)?;
         let mut counts = HashMap::new();
         for model in &loaded.catalog.models {
             *counts.entry(model.id.as_str()).or_insert(0usize) += 1;
@@ -103,6 +108,7 @@ impl Setup {
                 || model.id.is_empty()
                 || model.id.len() > 256
                 || !model.id.bytes().all(|b| b.is_ascii_graphic())
+                || !public(&model.id)
             {
                 continue;
             }
@@ -151,6 +157,7 @@ impl Setup {
             ),
             models,
             model_index: 0,
+            blurred: false,
         })
     }
 
@@ -189,14 +196,22 @@ impl Setup {
                     .map(|target| (target.path(), target.enabled)),
             },
         );
+        self.form.visible &= !self.blurred;
         self.launch.colors.finish(frame, self.saved_color);
     }
 
     fn input(&mut self, event: Event) -> Step {
         let key = match event {
+            Event::FocusLost | Event::FocusGained | Event::Resize(..) => {
+                if !matches!(event, Event::Resize(..)) {
+                    self.blurred = matches!(event, Event::FocusLost);
+                }
+                self.form.visible = false;
+                return Step::Redraw;
+            }
             Event::Paste(text) => {
                 let text = Zeroizing::new(text);
-                if self.form.entering_value {
+                if !self.blurred && self.form.entering_value {
                     self.form.edit(&text);
                 }
                 return Step::Redraw;
@@ -209,6 +224,9 @@ impl Setup {
                 && matches!(key.code, KeyCode::Char('c' | 'C')))
         {
             return Step::Cancel;
+        }
+        if self.blurred {
+            return Step::Redraw;
         }
         if !self.form.entering_value && key.modifiers.is_empty() {
             match key.code {
@@ -257,7 +275,12 @@ impl Setup {
 
     // Consume the one reviewed form. Recheck the destination, keeping the
     // same catalog snapshot for the runtime that starts this conversation.
-    fn finish(self, loaded: &LoadedConfig, current: &ConfigPaths) -> Result<String, &'static str> {
+    fn finish(
+        self,
+        loaded: &LoadedConfig,
+        current: &ConfigPaths,
+        still_visible: impl FnOnce() -> bool,
+    ) -> Result<String, &'static str> {
         if !self.form.visible
             || current != &loaded.paths
             || Destination::read(current)? != self.destination
@@ -284,6 +307,7 @@ impl Setup {
         // credential metadata at the write boundary, after that work.
         if !catalog::provider_rows(current, &loaded.catalog)?.contains(provider)
             || Destination::read(current)? != self.destination
+            || !still_visible()
         {
             return Err(CHANGED);
         }
@@ -324,28 +348,86 @@ pub(crate) async fn prepare(
                 return Ok(Some(Ready {
                     model: id.to_owned(),
                     terminal: None,
+                    signals: None,
                 }))
             }
             Err(ConfigError::MissingApiKey(_)) => {}
             Err(error) => return Err(error.into()),
         }
     }
-    let mut setup = Setup::new(loaded, model.as_deref(), launch).map_err(message)?;
+    let setup = Setup::new(loaded, model.as_deref(), launch).map_err(message)?;
+    let signals = ExitSignals::listen()?;
+    let mut result = tokio::select! {
+        biased;
+        _ = signals.wait() => Ok(None),
+        result = guide(loaded, setup, &signals) => result,
+    };
+    // Catch an exit that arrived with an input event or terminal error,
+    // including while the reader or screen was being restored.
+    signals.check_prompt_exit()?;
+    if let Ok(Some(ready)) = &mut result {
+        // The same alternate screen is still active while services start.
+        ready.signals = Some(signals);
+    }
+    result
+}
+
+async fn guide(
+    loaded: &LoadedConfig,
+    mut setup: Setup,
+    signals: &ExitSignals,
+) -> Result<Option<Ready>, CliError> {
     let (guard, mut terminal) = enter_terminal()?;
     let mut colors = super::theme::colors::ColorOverride::default();
     colors.apply(setup.launch.colors, setup.saved_color);
     let mut input = Input::new()?;
     loop {
-        terminal.draw(|frame| setup.draw(frame))?;
+        // Preserve edits in a burst, but never authorize a choice with
+        // an Enter that arrived before its complete frame was painted.
+        let mut painted = None;
+        if !input.buffered().await? {
+            terminal.draw(|frame| {
+                setup.draw(frame);
+                painted = Some(frame.area().as_size());
+            })?;
+        }
         let Some(event) = input.next().await else {
             return Ok(None);
         };
+        signals.check_prompt_exit()?;
+        setup.form.visible &= painted == Some(terminal.size()?);
         match setup.input(event?) {
             Step::Redraw => {}
             Step::Cancel => return Ok(None),
             Step::Start => {
+                // A native Enter key-up can already be waiting. Any other
+                // input in this burst belongs to the private form, never
+                // to the next chat. Invalidate the ticket and handle the
+                // event here without replaying it against a new screen.
+                if input.buffered().await? {
+                    let Some(next) = input.next().await else {
+                        return Ok(None);
+                    };
+                    let next = next?;
+                    let release = matches!(&next, Event::Key(key)
+                        if key.code == KeyCode::Enter && key.kind == KeyEventKind::Release && key.modifiers.is_empty());
+                    if !release || input.buffered().await? {
+                        setup.form.ticket = None;
+                        setup.form.visible = false;
+                        if setup.input(next) == Step::Cancel {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                }
+                signals.check_prompt_exit()?;
                 let paths = runtime::config_paths(&loaded.paths.workspace_root)?;
-                let model = setup.finish(loaded, &paths).map_err(message)?;
+                let model = setup
+                    .finish(loaded, &paths, || {
+                        terminal.size().is_ok_and(|actual| Some(actual) == painted)
+                            && signals.received().is_none()
+                    })
+                    .map_err(message)?;
                 // Keep raw mode and bracketed paste through startup. Never
                 // expose a cooked shell echo between credential and chat UI.
                 // Clearing via Terminal::clear asks the TTY to report its
@@ -355,6 +437,7 @@ pub(crate) async fn prepare(
                 return Ok(Some(Ready {
                     model,
                     terminal: Some((guard, terminal)),
+                    signals: None,
                 }));
             }
         }

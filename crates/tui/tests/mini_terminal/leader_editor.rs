@@ -130,3 +130,133 @@ fn session_leader_accepts_an_early_suffix_and_types_a_late_suffix_in_both_window
         assert!(!primary.contains("KEEP_DRAFT") && !primary.contains("private_title"));
     }
 }
+
+fn run_draft_editor(term: &mut Pty, root: &Path, action: &str) {
+    fs::write(root.join("editor-action"), action).unwrap();
+    term.send(b"\x18e");
+    term.wait(LEAVE);
+    term.wait(ENTER);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_editor_retains_picked_worker_and_file_without_reassigning_skills() {
+    for layout in ["tui", "mini"] {
+        for removed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let cassette = root.join("reply.jsonl");
+            let answer = include_str!("../../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+                .lines()
+                .nth(3)
+                .unwrap();
+            fs::write(&cassette, format!("{answer}\n")).unwrap();
+            let provider = MockCassetteServer::start(cassette).await;
+            let mut cmd =
+                Pty::fixture_command(root, provider.base_url(), &[layout], None, None, None, None);
+            let project = root.join("project");
+            fs::write(project.join("@pair-alpha"), "PRIVATE_FILE_BODY").unwrap();
+            for id in ["general", "pair-alpha", "manual"] {
+                let skill = project.join(".opencode/skills").join(id);
+                fs::create_dir_all(&skill).unwrap();
+                fs::write(skill.join("SKILL.md"),"---\ndescription: local skill\ndisable-model-invocation: true\n---\nPRIVATE_SKILL_BODY").unwrap();
+            }
+            let editor = root.join("local editor.sh");
+            fs::write(
+                &editor,
+                r#"#!/bin/sh
+set -eu
+test -z "${PTY_TEST_KEY+x}"
+case "$(cat "$HOME/editor-action")" in
+  noop) exit 0 ;;
+  cancel) printf 'DISCARDED' > "$1"; exit 9 ;;
+  duplicate) printf 'ask @general @general on @pair-alpha using @manual now' > "$1" ;;
+  remove) printf 'Removed both picks' > "$1" ;;
+  revise) printf '東京 @pair-alpha for @general, using @manual now' > "$1" ;;
+  *) exit 10 ;;
+esac
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
+            cmd.env("VISUAL", "").env("EDITOR", &editor);
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            term.send(b"ask @general");
+            screen.check(
+                &mut term,
+                &["worker  @general", "insert worker name"],
+                &["Searching workspace"],
+            );
+            term.send(b"\t");
+            screen.check(&mut term, &["ask @general"], &["insert worker name"]);
+            term.send(b"on @pair");
+            screen.check(&mut term, &["@pair-alpha"], &["Searching workspace"]);
+            term.send(b"\t");
+            screen.check(&mut term, &["ask @general on @pair-alpha"], &["F5 skills"]);
+            term.send(b"using @manual now");
+            let original = "ask @general on @pair-alpha using @manual now";
+            screen.wait(&mut term, &[original]);
+            run_draft_editor(&mut term, root, "noop");
+            screen.check(&mut term, &[original], &["Editor exited", "DISCARDED"]);
+            run_draft_editor(&mut term, root, "cancel");
+            screen.check(
+                &mut term,
+                &[original, "Editor exited unsuccessfully"],
+                &["DISCARDED"],
+            );
+            run_draft_editor(&mut term, root, "duplicate");
+            screen.check(
+                &mut term,
+                &[original, "Ambiguous references in the edit"],
+                &["@general @general"],
+            );
+            if removed {
+                run_draft_editor(&mut term, root, "remove");
+                screen.check(
+                    &mut term,
+                    &["Removed both picks"],
+                    &["@general", "@pair-alpha"],
+                );
+            }
+            run_draft_editor(&mut term, root, "revise");
+            let revised = "東京 @pair-alpha for @general, using @manual now";
+            screen.check(&mut term, &[revised], &["DISCARDED"]);
+            assert_eq!(provider.request_count(), 0);
+            term.send(b"\r");
+            screen.wait(&mut term, &["All done", "● ready"]);
+            term.shutdown();
+            assert_eq!(provider.request_count(), 1);
+            let body = provider.recorded_requests()[0].json();
+            assert!(body["messages"].to_string().contains(revised));
+            let description = |name: &str| {
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["name"] == name)
+                    .unwrap()["description"]
+                    .as_str()
+                    .unwrap()
+            };
+            assert_eq!(
+                description("subagent")
+                    .contains("Worker references in the initial prompt: @general."),
+                !removed
+            );
+            if removed {
+                assert!(description("skill")
+                    .ends_with("The current user message mentions pair-alpha, general, manual."));
+            } else {
+                assert!(description("skill").ends_with("The current user message mentions manual."));
+            }
+            for hidden in ["PRIVATE_SKILL_BODY", "PRIVATE_FILE_BODY", "DISCARDED"] {
+                assert!(!body.to_string().contains(hidden));
+                assert!(!String::from_utf8_lossy(&term.bytes).contains(hidden));
+            }
+            let primary = Pty::primary(&term.bytes);
+            assert!(!primary.contains(original) && !primary.contains(revised));
+            provider.shutdown().await;
+        }
+    }
+}

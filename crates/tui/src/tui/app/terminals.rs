@@ -128,6 +128,7 @@ impl Host {
             return true;
         }
         self.sync_terminals();
+        self.state.terminals.sync_menu_keys(&self.state.keymap);
         match self.state.terminals.input(event, window) {
             Intent::Pass => return false,
             Intent::Taken => {}

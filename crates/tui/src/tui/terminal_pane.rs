@@ -62,6 +62,7 @@ pub(super) struct Panel {
     active: usize,
     selected: usize,
     menu: Option<MenuFrame>,
+    menu_keys: super::keymap::TerminalMenuKeys,
     mode: Mode,
     prepared: Option<Box<Prepared>>,
     typed: usize,
@@ -135,6 +136,18 @@ impl Panel {
 
     fn can_add(&self) -> bool {
         self.sessions.len() < LIMIT && self.sessions.len() + self.closing.len() < LIMIT * 2
+    }
+
+    /// A profile change invalidates the old menu's pressed row. Do not
+    /// accept a replacement key until the matching hints have painted.
+    pub(super) fn sync_menu_keys(&mut self, map: &super::keymap::Keymap) {
+        if self.mode == Mode::Menu {
+            let next = super::keymap::TerminalMenuKeys::from_map(map);
+            if self.menu_keys != next {
+                self.menu_keys = next;
+                self.invalidate();
+            }
+        }
     }
 
     fn menu_rows(&self) -> usize {

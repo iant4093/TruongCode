@@ -168,6 +168,9 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     // Apply monochrome to every cell. Color modes leave the embedded
     // terminal's palette and ANSI attributes up to the running program.
     let mono = state.monochrome();
+    if terminal {
+        state.terminals.sync_menu_keys(&state.keymap);
+    }
     if terminal && mono {
         state.terminals.paint(frame, true);
     }
@@ -4850,7 +4853,12 @@ fn footer_with_hint(
                             add_key_hint(&mut spans, "/ or Ctrl+F", "find", theme);
                         }
                         if panel.armed(state.transcript_epoch) {
-                            add_key_hint(&mut spans, "Enter", "copy to prompt", theme);
+                            let hint = if panel.marked() {
+                                "review references"
+                            } else {
+                                "copy to prompt"
+                            };
+                            add_key_hint(&mut spans, "Enter", hint, theme);
                             add_key_hint(&mut spans, "Del / Ctrl+D", "review removal", theme);
                             if panel.rows.len() > 1 {
                                 add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
@@ -4859,6 +4867,7 @@ fn footer_with_hint(
                         }
                     }
                     Mode::Save => add_key_hint(&mut spans, "Y", "save local copy", theme),
+                    Mode::Restore => add_key_hint(&mut spans, "Y", "copy to prompt", theme),
                     Mode::Delete => add_key_hint(&mut spans, "Y", "delete saved copy", theme),
                 }
             }

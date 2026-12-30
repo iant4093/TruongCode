@@ -1492,3 +1492,481 @@ async fn empty_continue_exit_signals_cover_approved_service_startup_before_sendi
         }
     }
 }
+
+const SETUP_VALUE: &str = "setup-example";
+
+fn launch_guided(
+    mut cmd: Command,
+    layout: &str,
+    extra: &[&str],
+    ignore_hup: bool,
+) -> (Pty, WorkbenchScreen) {
+    cmd.env_remove("PTY_TEST_KEY")
+        .arg(layout)
+        .args(extra)
+        .args(["--prompt", "PRIVATE_ONBOARDING"]);
+    reset_draft_signals(&mut cmd, ignore_hup);
+    let mut term = Pty::attach(cmd, false);
+    let mut screen = WorkbenchScreen::new();
+    screen.check(
+        &mut term,
+        &["Set up TruongCode", "Model · fixture", "Enter Continue"],
+        &[KEY, "PRIVATE_ONBOARDING"],
+    );
+    term.send(b"\r");
+    screen.check(
+        &mut term,
+        &["Type or paste a masked value", "Enter Save and start"],
+        &[KEY, "PRIVATE_ONBOARDING"],
+    );
+    (term, screen)
+}
+
+fn setup_paths(root: &Path) -> ConfigPaths {
+    ConfigPaths::from_roots(
+        root.join("config"),
+        root.join("empty-data"),
+        root.join("project"),
+    )
+}
+
+fn assert_setup_cancelled(
+    term: &Pty,
+    paths: &ConfigPaths,
+    db: &SqliteRepository,
+    turns: &MockCassetteServer,
+    titles: &MockCassetteServer,
+) {
+    assert!(!paths.auth_file.exists());
+    assert_eq!(
+        fs::read_to_string(&paths.global_config).unwrap(),
+        "title_model='title-fixture'\n"
+    );
+    assert!(db.list_sessions().unwrap().is_empty());
+    assert_eq!(turns.request_count(), 0);
+    assert_eq!(titles.request_count(), 0);
+    let raw = String::from_utf8_lossy(&term.bytes);
+    assert_eq!(raw.matches(ENTER).count(), 1);
+    assert_eq!(raw.matches(LEAVE).count(), 1);
+    for private in [KEY, SETUP_VALUE, "PRIVATE_ONBOARDING"] {
+        assert!(!raw.contains(private));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guided_setup_interruption_restores_private_screen_without_saving_or_starting() {
+    for layout in ["tui", "mini"] {
+        for args in [&[][..], &["--continue"], &["--continue", "--fork"]] {
+            let temp = tempfile::tempdir().unwrap();
+            let (cmd, db, turns, titles) = continue_fixture(temp.path(), true).await;
+            let paths = setup_paths(temp.path());
+            let (mut term, mut screen) = launch_guided(cmd, layout, args, args.len() == 1);
+            assert_ne!(flags(&term.slave), term.initial);
+            let signal = if args.is_empty() {
+                term.send(format!("\x1b[200~{SETUP_VALUE}").as_bytes());
+                term.resize(32, 118);
+                term.wait("\x1b[2J");
+                libc::SIGHUP
+            } else {
+                if args.len() == 1 {
+                    signal_owned_terminal(&mut term, libc::SIGHUP);
+                }
+                term.send(format!("\x1b[200~{SETUP_VALUE}\x1b[201~").as_bytes());
+                screen.check(&mut term, &["••••", "Enter Save and start"], &[SETUP_VALUE]);
+                libc::SIGTERM
+            };
+            signal_owned_terminal(&mut term, signal);
+            if args.len() == 2 {
+                term.send(b"\r");
+            }
+            wait_for_export_exit(&mut term, 128 + signal);
+            assert_setup_cancelled(&term, &paths, &db, &turns, &titles);
+            turns.shutdown().await;
+            titles.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guided_setup_requires_a_fresh_focused_confirmation_in_the_painted_size() {
+    for layout in ["tui", "mini"] {
+        for scenario in ["paste", "blur", "resize", "tail"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (cmd, db, turns, titles) = continue_fixture(temp.path(), true).await;
+            let paths = setup_paths(temp.path());
+            let (mut term, mut screen) = launch_guided(cmd, layout, &[], false);
+            let payload = format!("\x1b[200~{SETUP_VALUE}\x1b[201~");
+            if scenario == "paste" {
+                term.send(format!("{payload}\r").as_bytes());
+            } else {
+                term.send(payload.as_bytes());
+                screen.check(&mut term, &["••••", "Enter Save and start"], &[SETUP_VALUE]);
+                if scenario == "tail" {
+                    // Bytes after the confirmation are still part of this
+                    // private edit burst. They cannot become a chat prompt.
+                    term.send(b"\rx");
+                    screen.check(
+                        &mut term,
+                        &[
+                            &format!("{}▏", "•".repeat(SETUP_VALUE.len() + 1)),
+                            "Enter Save and start",
+                        ],
+                        &[SETUP_VALUE],
+                    );
+                } else if scenario == "resize" {
+                    term.set_geometry(5, 36);
+                    term.send(b"\r");
+                    screen.check(
+                        &mut term,
+                        &["Enlarge window"],
+                        &[SETUP_VALUE, "Enter Save and start"],
+                    );
+                    term.resize(30, 120);
+                } else {
+                    term.send(b"\x1b[O\r");
+                }
+            }
+            // Cancellation also works while the terminal has lost focus.
+            if scenario != "blur" {
+                screen.check(&mut term, &["••••", "Enter Save and start"], &[SETUP_VALUE]);
+            }
+            term.send(b"\x1b");
+            wait_for_export_exit(&mut term, 130);
+            assert_setup_cancelled(&term, &paths, &db, &turns, &titles);
+            turns.shutdown().await;
+            titles.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guided_setup_preserves_masked_edits_and_hands_off_to_the_correct_start_screen() {
+    for layout in ["tui", "mini"] {
+        for args in [&[][..], &["--continue"], &["--continue", "--fork"]] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut cmd, db, turns, titles) = continue_fixture(temp.path(), true).await;
+            // Keep title generation on its own fixture when onboarding
+            // removes the main provider's synthetic environment key.
+            let path = temp.path().join("models.toml");
+            let catalog = fs::read_to_string(&path).unwrap();
+            let (main, title) = catalog.split_once("id=\"titles\"").unwrap();
+            let title = title.replace("PTY_TEST_KEY", "PTY_TITLE_KEY");
+            fs::write(path, format!("{main}id=\"titles\"{title}")).unwrap();
+            cmd.env("PTY_TITLE_KEY", KEY);
+            let paths = setup_paths(temp.path());
+            let (mut term, mut screen) = launch_guided(cmd, layout, args, false);
+            term.send(format!("\x1b[200~{SETUP_VALUE}\x1b[201~\r").as_bytes());
+            let mask = "•".repeat(SETUP_VALUE.len());
+            screen.check(&mut term, &[&mask, "Enter Save and start"], &[SETUP_VALUE]);
+            // A key or paste while blurred must neither change the value
+            // nor confirm it. The next focused edit remains available.
+            term.send(b"\x1b[O\x1b[200~IGNORED\x1b[201~\r\x1b[Ix");
+            screen.check(
+                &mut term,
+                &[&format!("{mask}•▏"), "Enter Save and start"],
+                &[SETUP_VALUE, "IGNORED"],
+            );
+            assert!(!paths.auth_file.exists());
+            assert!(db.list_sessions().unwrap().is_empty());
+            assert_eq!(turns.request_count(), 0);
+            assert_eq!(titles.request_count(), 0);
+            term.send(b"\r");
+            if args.is_empty() {
+                screen.check(
+                    &mut term,
+                    &["All done", "● ready"],
+                    &[SETUP_VALUE, "Set up TruongCode"],
+                );
+                assert_eq!(turns.request_count(), 1);
+                assert_eq!(db.list_sessions().unwrap().len(), 1);
+            } else {
+                let notice = if args.len() == 1 {
+                    "No active chat to continue"
+                } else {
+                    "No active chat to fork"
+                };
+                screen.check(
+                    &mut term,
+                    &[notice, "PRIVATE_ONBOARDING"],
+                    &[SETUP_VALUE, "Set up TruongCode"],
+                );
+                assert_eq!(turns.request_count(), 0);
+                assert_eq!(titles.request_count(), 0);
+                assert!(db.list_sessions().unwrap().is_empty());
+            }
+            if args.is_empty() {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while titles.request_count() == 0 {
+                    term.pump();
+                    assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+                }
+                assert_eq!(titles.request_count(), 1);
+            }
+            term.shutdown();
+            let stored = paths
+                .auth_store()
+                .stored_api_key("anthropic")
+                .unwrap()
+                .unwrap();
+            assert!(stored == format!("{SETUP_VALUE}x"));
+            let raw = String::from_utf8_lossy(&term.bytes);
+            assert!(!raw.contains(SETUP_VALUE) && !raw.contains("IGNORED"));
+            assert_eq!(raw.matches(ENTER).count(), 1);
+            assert_eq!(raw.matches(LEAVE).count(), 1);
+            assert!(!Pty::primary(&term.bytes).contains("PRIVATE_ONBOARDING"));
+            turns.shutdown().await;
+            titles.shutdown().await;
+        }
+    }
+}
+
+#[test]
+fn guided_setup_omits_private_model_choices_and_stops_without_a_public_route() {
+    for layout in ["tui", "mini"] {
+        for alternative in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut cmd, db, original) = saved(temp.path(), layout);
+            let before = db.load_messages(original).unwrap();
+            let path = temp.path().join("models.toml");
+            let private = format!("route-{KEY}");
+            let catalog = fs::read_to_string(&path)
+                .unwrap()
+                .replace("id=\"fixture\"", &format!("id=\"{private}\""));
+            let public = if alternative {
+                "\n[[models]]\nid='visible-route'\nprovider='anthropic'\ncontext_window=8192\nmax_output=1024\n"
+            } else {
+                ""
+            };
+            fs::write(path, format!("{catalog}{public}")).unwrap();
+            fs::write(
+                temp.path().join("project/opencode.toml"),
+                format!("default_model='{private}'\n"),
+            )
+            .unwrap();
+            cmd.args(["--model", "unknown-route"]);
+            let mut term = Pty::attach(cmd, false);
+            if alternative {
+                let mut screen = WorkbenchScreen::new();
+                screen.check(
+                    &mut term,
+                    &[
+                        "Requested model unavailable",
+                        "Model · visible-route",
+                        "Enter Start chat",
+                    ],
+                    &[KEY, "← → Model"],
+                );
+                term.send(b"\x1b");
+                wait_for_export_exit(&mut term, 130);
+            } else {
+                wait_for_export_exit(&mut term, 1);
+                let text = String::from_utf8_lossy(&term.bytes);
+                assert!(text.contains("no trusted provider") && !text.contains(ENTER));
+            }
+            assert!(!String::from_utf8_lossy(&term.bytes).contains(KEY));
+            assert_eq!(db.load_messages(original).unwrap(), before);
+            assert_eq!(db.list_sessions().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guided_setup_holds_signals_through_service_startup_before_direct_or_saved_prompts() {
+    for layout in ["tui", "mini"] {
+        for args in [&[][..], &["--continue"], &["--continue", "--fork"]] {
+            let temp = tempfile::tempdir().unwrap();
+            let (cmd, db, turns, titles) = continue_fixture(temp.path(), false).await;
+            let paths = ConfigPaths::from_roots(
+                temp.path().join("config"),
+                temp.path().join("data"),
+                temp.path().join("project"),
+            );
+            let before = db.list_sessions().unwrap();
+            let messages = db.load_messages(before[0].id).unwrap();
+            let cassette = temp.path().join("held-after-setup.jsonl");
+            fs::write(&cassette, "{\"status\":400}\n").unwrap();
+            let (arrived, ready) = tokio::sync::oneshot::channel();
+            let (release, block) = tokio::sync::oneshot::channel();
+            let service =
+                MockCassetteServer::start_with_gate(cassette, Some((arrived, block))).await;
+            fs::write(
+                &paths.global_config,
+                format!(
+                    "[mcp.servers.probe]\ntransport='streamable_http'\nurl='{}/mcp'\n",
+                    service.base_url()
+                ),
+            )
+            .unwrap();
+            let (mut term, mut screen) = launch_guided(cmd, layout, args, false);
+            term.send(format!("\x1b[200~{SETUP_VALUE}\x1b[201~").as_bytes());
+            screen.check(&mut term, &["••••", "Enter Save and start"], &[SETUP_VALUE]);
+            assert_eq!(service.request_count(), 0);
+            term.send(b"\r");
+            tokio::time::timeout(Duration::from_secs(6), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(service.recorded_requests()[0].body.contains("initialize"));
+            // This one local write was deliberately approved before the
+            // service was contacted. No chat has been created or resumed.
+            assert!(
+                paths
+                    .auth_store()
+                    .stored_api_key("anthropic")
+                    .unwrap()
+                    .as_deref()
+                    == Some(SETUP_VALUE)
+            );
+            signal_owned_terminal(&mut term, libc::SIGTERM);
+            wait_for_export_exit(&mut term, 128 + libc::SIGTERM);
+            let _ = release.send(());
+            service.shutdown().await;
+            let raw = String::from_utf8_lossy(&term.bytes);
+            assert!(!raw.contains(SETUP_VALUE) && !raw.contains("PRIVATE_ONBOARDING"));
+            assert_eq!(raw.matches(ENTER).count(), 1);
+            assert_eq!(raw.matches(LEAVE).count(), 1);
+            assert_eq!(db.list_sessions().unwrap(), before);
+            assert_eq!(db.load_messages(before[0].id).unwrap(), messages);
+            assert_eq!(turns.request_count(), 0);
+            assert_eq!(titles.request_count(), 0);
+            turns.shutdown().await;
+            titles.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emoji_measurement_sigterm_restores_the_screen_before_starting_or_sending() {
+    for layout in ["tui", "mini"] {
+        for prompt in [true, false] {
+            for waiting in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let (mut cmd, db, turns, titles) = continue_fixture(temp.path(), true).await;
+                let cassette = temp.path().join("measure-held.jsonl");
+                fs::write(&cassette, "{\"status\":400}\n").unwrap();
+                let (arrived, ready) = tokio::sync::oneshot::channel();
+                let (release, block) = tokio::sync::oneshot::channel();
+                let service =
+                    MockCassetteServer::start_with_gate(cassette, Some((arrived, block))).await;
+                let paths = setup_paths(temp.path());
+                fs::write(&paths.global_config,format!("title_model='title-fixture'\n[mcp.servers.probe]\ntransport='streamable_http'\nurl='{}/mcp'\n",service.base_url())).unwrap();
+                cmd.args([layout, "--detect-emoji-width"]);
+                if prompt {
+                    cmd.args(["--prompt", "PRIVATE_BEFORE_MEASUREMENT"]);
+                }
+                reset_draft_signals(&mut cmd, false);
+                let mut term = Pty::attach(cmd, false);
+                term.wait("👍🏽");
+                term.wait("\x1b[6n");
+                assert_ne!(flags(&term.slave), term.initial);
+                assert_eq!(service.request_count(), 0);
+                if waiting {
+                    term.send(b"\x1b[3;10R");
+                    tokio::time::timeout(Duration::from_secs(6), ready)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(service.recorded_requests()[0].body.contains("initialize"));
+                    if !prompt {
+                        WorkbenchScreen::new().wait(&mut term, &["Connecting MCP", "Type now"]);
+                    }
+                    signal_owned_terminal(&mut term, libc::SIGTERM);
+                } else {
+                    // The signal arrives before the outstanding terminal
+                    // response. The response can't authorize startup.
+                    signal_owned_terminal(&mut term, libc::SIGTERM);
+                    term.send(b"\x1b[3;10R");
+                }
+                wait_for_export_exit(&mut term, 128 + libc::SIGTERM);
+                let _ = release.send(());
+                assert_eq!(service.request_count(), usize::from(waiting));
+                service.shutdown().await;
+                let raw = String::from_utf8_lossy(&term.bytes);
+                assert_eq!(raw.matches(ENTER).count(), 1);
+                assert_eq!(raw.matches(LEAVE).count(), 1);
+                assert_eq!(raw.matches("\x1b[6n").count(), 1);
+                assert!(!raw.contains(KEY) && !raw.contains("PRIVATE_BEFORE_MEASUREMENT"));
+                assert!(!Pty::primary(&term.bytes).contains("👍🏽"));
+                assert!(db.list_sessions().unwrap().is_empty());
+                assert_eq!(turns.request_count(), 0);
+                assert_eq!(titles.request_count(), 0);
+                turns.shutdown().await;
+                titles.shutdown().await;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emoji_measurement_hands_off_to_the_live_host_without_replaying_a_launch_prompt() {
+    for layout in ["tui", "mini"] {
+        for prompt in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut cmd, db, turns, titles) = continue_fixture(temp.path(), true).await;
+            cmd.args([layout, "--detect-emoji-width"]);
+            if prompt {
+                cmd.args(["--prompt", "MEASURED_LAUNCH"]);
+            }
+            reset_draft_signals(&mut cmd, true);
+            let mut term = Pty::attach(cmd, false);
+            term.wait("👍🏽");
+            term.wait("\x1b[6n");
+            assert!(db.list_sessions().unwrap().is_empty());
+            assert_eq!(turns.request_count(), 0);
+            assert_eq!(titles.request_count(), 0);
+            signal_owned_terminal(&mut term, libc::SIGHUP);
+            term.send(b"\x1b[3;10R");
+            let mut screen = WorkbenchScreen::new();
+            if prompt {
+                screen.wait(&mut term, &["All done", "● ready"]);
+            } else {
+                screen.wait(&mut term, &["fixture", "● ready"]);
+            }
+            term.send(b"\x1b[200~NEXT_EDIT\x1b[201~");
+            screen.wait(&mut term, &["NEXT_EDIT"]);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while prompt && titles.request_count() == 0 {
+                term.pump();
+                assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+            }
+            term.shutdown_after_width_measurement();
+            let sessions = db.list_sessions().unwrap();
+            assert_eq!(sessions.len(), 1);
+            let messages = db.load_messages(sessions[0].id).unwrap();
+            assert_eq!(messages.len(), 2 * usize::from(prompt));
+            if prompt {
+                assert_eq!(
+                    messages[0].parts,
+                    [opencode_core::MessagePart::text("MEASURED_LAUNCH")]
+                );
+            }
+            assert_eq!(turns.request_count(), usize::from(prompt));
+            assert_eq!(titles.request_count(), usize::from(prompt));
+            let primary = Pty::primary(&term.bytes);
+            assert!(!primary.contains("NEXT_EDIT") && !primary.contains("MEASURED_LAUNCH"));
+            turns.shutdown().await;
+            titles.shutdown().await;
+        }
+    }
+}
+
+#[test]
+fn emoji_measurement_stays_off_for_mini_scrollback_and_redirected_input() {
+    for redirected in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cmd, db, id) = saved(temp.path(), "mini");
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["--detect-emoji-width", "--session", &id.to_string()]);
+        if !redirected {
+            cmd.arg("--scrollback");
+        }
+        let mut term = Pty::attach_input(cmd, false, geometry(30, 120), redirected);
+        if redirected {
+            drop(term.child.stdin.take().unwrap());
+        }
+        term.wait("RECENT_REPLY");
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("👍🏽"));
+        assert_eq!(db.load_messages(id).unwrap(), before);
+    }
+}

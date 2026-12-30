@@ -447,6 +447,17 @@ fn queued_prompt_profile_scopes_shortcuts_to_the_picker_and_keeps_legacy_names()
 }
 
 #[test]
+fn terminal_menu_enter_does_not_become_a_prompt_or_steering_key() {
+    let map: Keymap = serde_json::from_str(r#"{"composer.terminal.select":"return"}"#).unwrap();
+    let enter = Stroke::PLAIN_ENTER;
+    assert_eq!(map.active(Action::TerminalSelect), [enter]);
+    assert_eq!(map.bound(enter), None);
+    assert!(!map.replaced(enter));
+    assert!(!map.busy_enter_steers() && !map.queued_enter_steers());
+    assert!(Action::TerminalSelect.scope() == Scope::TerminalMenu);
+}
+
+#[test]
 fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
     assert!(Stroke::parse("enter").is_none());
     assert!(Stroke::parse("return").is_none());
@@ -460,6 +471,7 @@ fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
                 | Action::AutocompleteSelect
                 | Action::WorkerSelect
                 | Action::JobSelect
+                | Action::TerminalSelect
         );
         assert_eq!(enter.accepted_by(*action), scoped);
         assert_eq!(action.parse("enter").is_some(), scoped);
@@ -1261,4 +1273,89 @@ fn mcp_toggle_profile_roundtrips_space_without_assigning_a_prompt_character() {
         assert!(action.parse(key).is_none(), "accepted {key}");
     }
     assert!(Action::ModelFavorite.parse("space").is_none());
+}
+
+#[test]
+fn theme_actions_have_independent_unbound_shortcuts_and_reject_collisions() {
+    let mut map: Keymap = serde_json::from_str(
+        r#"{"keybinds":{"theme.switch":"f7","theme.switch_mode":"f5","theme.mode.lock":"f6"}}"#,
+    )
+    .unwrap();
+    for (name, action) in [
+        ("theme.switch", Action::Themes),
+        ("theme.switch_mode", Action::ThemeMode),
+        ("theme.mode.lock", Action::ThemeLock),
+    ] {
+        assert_eq!(Action::from_id(name), Some(action));
+        assert!(Keymap::default().active(action).is_empty());
+        let active = map.active(action);
+        assert_eq!(active.len(), 1);
+        assert_eq!(map.bound(active[0]), Some(action));
+        map = map.revised(action, Some(&active)).unwrap();
+        assert_eq!(map.active(action), active);
+    }
+    for raw in [
+        r#"{"theme.switch":"f5","theme.switch_mode":"f5"}"#,
+        r#"{"theme.mode.lock":"f12"}"#,
+        r#"{"theme.mode.lock":"enter"}"#,
+        r#"{"theme.switch_mode":"x"}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(raw).is_err(), "{raw}");
+    }
+}
+
+#[test]
+fn terminal_menu_keys_are_distinct_from_shell_jobs_and_reject_fixed_actions() {
+    let mut map: Keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "composer.terminal.up":"down,j","composer.terminal.down":"up,k",
+        "composer.terminal.select":"f7","composer.shell.select":"f7","settings.open":"f7"
+    }}"#,
+    )
+    .unwrap();
+    for (id, action, size) in [
+        ("composer.terminal.up", Action::TerminalUp, 2),
+        ("composer.terminal.down", Action::TerminalDown, 2),
+        ("composer.terminal.select", Action::TerminalSelect, 1),
+    ] {
+        assert_eq!(Action::from_id(id), Some(action));
+        let active = map.active(action);
+        assert_eq!(active.len(), size);
+        map = map.revised(action, Some(&active)).unwrap();
+        assert_eq!(map.active(action), active);
+    }
+    assert_eq!(
+        map.bound(Stroke::parse("f7").unwrap()),
+        Some(Action::Settings)
+    );
+    assert!(map.bound(Stroke::parse("j").unwrap()).is_none());
+    assert!(serde_json::from_str::<Keymap>(
+        r#"{"composer.terminal.select":"f3","composer.terminal.up":"f3"}"#
+    )
+    .is_err());
+    for action in [
+        Action::TerminalUp,
+        Action::TerminalDown,
+        Action::TerminalSelect,
+    ] {
+        for input in [
+            "f2",
+            "f12",
+            "1",
+            "n",
+            "x",
+            "ctrl+c",
+            "<leader>z",
+            "esc",
+            "shift+f5",
+        ] {
+            assert!(action.parse(input).is_none(), "{} {input}", action.id());
+        }
+    }
+    assert!(Action::TerminalUp.parse("return").is_none());
+    assert!(Action::TerminalSelect.parse("j").is_none());
+    assert_eq!(
+        Action::TerminalSelect.parse("return").unwrap(),
+        [Stroke::PLAIN_ENTER]
+    );
 }

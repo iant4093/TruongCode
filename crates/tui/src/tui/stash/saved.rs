@@ -1,5 +1,6 @@
 //! Immutable, workspace-owned draft copies. Only tickets cross the host
 //! boundary. The in-memory picker never indexes this separate list.
+use super::super::marks::{Marks, SavedReference};
 use super::{filter::Filter, AppState, NoticeKind, Overlay, MAX_TEXT_BYTES};
 use crate::tui::{credentials, editor::sensitive_line, palette::unsafe_character, state::Effect};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -19,9 +20,21 @@ pub(in crate::tui) struct Entry {
     pub(in crate::tui) text: String,
     cursor: usize,
     anchor: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    references: Vec<SavedReference>,
 }
 
 impl Entry {
+    pub(in crate::tui) fn marked(&self) -> bool {
+        !self.references.is_empty()
+    }
+
+    pub(in crate::tui) fn labels(&self) -> impl Iterator<Item = (usize, bool, &str)> {
+        self.references
+            .iter()
+            .filter_map(|reference| reference.label(&self.text))
+    }
+
     pub(in crate::tui) fn valid(&self) -> bool {
         if self.id.is_nil()
             || self.created <= 0
@@ -33,6 +46,10 @@ impl Entry {
         }
         let count = self.text.chars().count();
         self.cursor <= count
+            && Marks::from_saved(&self.text, &self.references).is_some()
+            && self
+                .labels()
+                .all(|(_, _, label)| !credentials::reserved(label) && !sensitive_line(label))
             && self.anchor.is_none_or(|n| n <= count)
             && !self.text.chars().any(|c| {
                 c != '\n'
@@ -52,6 +69,7 @@ impl Entry {
 pub(in crate::tui) enum Mode {
     List,
     Save,
+    Restore,
     Delete,
 }
 
@@ -60,8 +78,18 @@ pub(in crate::tui) enum Action {
     Load,
     Review,
     Save,
+    Preview,
     Copy,
     Delete,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Paint {
+    session: Uuid,
+    epoch: u64,
+    mode: Mode,
+    index: usize,
+    rows: Arc<[Entry]>,
 }
 
 /// A session-owned modal, dropped on every interrupt or workspace change.
@@ -76,7 +104,7 @@ pub struct Panel {
     pub(in crate::tui) visible: bool,
     pub(in crate::tui) pending: Option<(Uuid, Action)>,
     pub(in crate::tui) filter: Filter,
-    painted: Option<(usize, Uuid, u64)>,
+    painted: Option<Paint>,
 }
 
 impl fmt::Debug for Panel {
@@ -89,14 +117,29 @@ impl fmt::Debug for Panel {
 }
 
 impl Panel {
-    fn receipt(&self, epoch: u64) -> Option<(usize, Uuid, u64)> {
+    pub(in crate::tui) fn marked(&self) -> bool {
+        self.rows.get(self.selected).is_some_and(Entry::marked)
+    }
+
+    fn receipt(&self, epoch: u64) -> Option<Paint> {
         self.filter.rank(self.selected)?;
-        Some((self.selected, self.rows.get(self.selected)?.id, epoch))
+        self.rows.get(self.selected)?;
+        Some(Paint {
+            session: self.session,
+            epoch,
+            mode: self.mode,
+            index: self.selected,
+            rows: self.rows.clone(),
+        })
     }
 
     pub(in crate::tui) fn paint(&mut self, visible: bool, epoch: u64) {
         self.visible = visible;
-        self.painted = if visible { self.receipt(epoch) } else { None };
+        let next = if visible { self.receipt(epoch) } else { None };
+        if self.painted.is_some() && self.painted != next {
+            self.pending = None;
+        }
+        self.painted = next;
     }
 
     pub(in crate::tui) fn armed(&self, epoch: u64) -> bool {
@@ -163,6 +206,7 @@ impl AppState {
             created: draft.created,
             cursor: draft.cursor,
             anchor: draft.selection.anchor,
+            references: draft.marks.save_references(&draft.text)?,
         };
         entry.valid().then_some(entry)
     }
@@ -175,7 +219,12 @@ impl AppState {
         {
             return Err("Stash your current draft and attachments before restoring.");
         }
+        if !entry.valid() {
+            return Err(BLOCKED);
+        }
+        let marks = Marks::from_saved(&entry.text, &entry.references).ok_or(BLOCKED)?;
         self.composer.set_text(&entry.text);
+        self.composer.marks = marks;
         self.composer.cursor = entry.cursor;
         self.composer.edit.selection.anchor = entry.anchor;
         self.suppress_repeat = true;
@@ -257,7 +306,7 @@ impl AppState {
                         deleting: false,
                     }
                 }
-                Mode::Delete => {
+                Mode::Delete | Mode::Restore => {
                     panel.disarm();
                     panel.mode = Mode::List;
                 }
@@ -269,10 +318,11 @@ impl AppState {
                 && matches!(key.code, KeyCode::Char('y' | 'Y'))
             {
                 self.suppress_repeat = true;
-                return panel.issue(if panel.mode == Mode::Save {
-                    Action::Save
-                } else {
-                    Action::Delete
+                return panel.issue(match panel.mode {
+                    Mode::Save => Action::Save,
+                    Mode::Restore => Action::Copy,
+                    Mode::Delete => Action::Delete,
+                    Mode::List => return vec![],
                 });
             }
         } else if press && plain && key.code == KeyCode::Tab {
@@ -291,7 +341,11 @@ impl AppState {
         } else if press && panel.armed(self.transcript_epoch) {
             self.suppress_repeat = true;
             if plain && key.code == KeyCode::Enter {
-                return panel.issue(Action::Copy);
+                return panel.issue(if panel.marked() {
+                    Action::Preview
+                } else {
+                    Action::Copy
+                });
             }
             if plain && key.code == KeyCode::Delete
                 || ctrl && matches!(key.code, KeyCode::Char('d' | 'D'))

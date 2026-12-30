@@ -161,12 +161,12 @@ impl AppState {
             | QueuedSteer | FindNext | FindPrevious | PermissionFullscreen | SessionPin
             | PickerPrevious | PickerNext | PickerPageUp | PickerPageDown | PickerHome
             | WorkerUp | WorkerDown | WorkerSelect | WorkerStop | JobUp | JobDown | JobSelect
-            | JobStop | WorktreeNew | WorktreeMove | WorktreeDelete | WorktreeRefresh
-            | WorktreeGenerate | PickerEnd | ModelFavorite | ModelConnect | StashDelete
-            | McpToggle | AutocompletePrevious | AutocompleteNext | AutocompleteHide
-            | AutocompleteSelect | AutocompleteComplete | PipToggle | PipExpand | PipClose
-            | KeysLayout | KeysPending | KeysPrevious | KeysNext | KeysUp | KeysDown
-            | KeysPageUp | KeysPageDown | KeysHome | KeysEnd => {}
+            | TerminalUp | TerminalDown | TerminalSelect | JobStop | WorktreeNew | WorktreeMove
+            | WorktreeDelete | WorktreeRefresh | WorktreeGenerate | PickerEnd | ModelFavorite
+            | ModelConnect | StashDelete | McpToggle | AutocompletePrevious | AutocompleteNext
+            | AutocompleteHide | AutocompleteSelect | AutocompleteComplete | PipToggle
+            | PipExpand | PipClose | KeysLayout | KeysPending | KeysPrevious | KeysNext
+            | KeysUp | KeysDown | KeysPageUp | KeysPageDown | KeysHome | KeysEnd => {}
             NextTab | PreviousTab | UnreadPrevious | UnreadNext => {
                 return self.tab_request(
                     TabAction::Cycle {
@@ -238,6 +238,9 @@ impl AppState {
             Animations => self.change_view(Setting::Animations, false),
             FileContext => self.change_view(Setting::FileContext, false),
             TerminalTitle => self.change_view(Setting::Title, false),
+            Themes => self.open_themes(""),
+            ThemeMode => crate::tui::theme::colors::ModeAction::Switch.apply(self),
+            ThemeLock => crate::tui::theme::colors::ModeAction::Lock.apply(self),
             Reload => return self.workspace_command(None, String::new(), false),
             PasteSummary => self.change_view(Setting::PasteSummary, false),
             Diffs => self.change_view(Setting::Diffs, false),

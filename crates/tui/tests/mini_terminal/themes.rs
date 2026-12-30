@@ -266,3 +266,63 @@ fn automatic_light_canvas_obeys_launch_overrides_and_saves_only_an_explicit_pick
         }
     }
 }
+
+#[test]
+fn theme_actions_switch_persist_unlock_and_keep_the_draft_in_full_and_mini() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut command, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        command
+            .env("COLORFGBG", "0;15")
+            .args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let prefs = paths.data_dir.join("tui-view.json");
+        let read =
+            || -> serde_json::Value { serde_json::from_slice(&fs::read(&prefs).unwrap()).unwrap() };
+        fs::write(
+            paths.data_dir.join("tui-keys.json"),
+            r#"{"theme.switch":"f7","theme.switch_mode":"f5","theme.mode.lock":"f6"}"#,
+        )
+        .unwrap();
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"KEEP_DRAFT\x10theme.mode.lock");
+        screen.wait(&mut term, &["Lock theme mode", "theme.mode.lock"]);
+        assert!(!prefs.exists());
+        term.send(b"\r");
+        screen.check(&mut term, &["KEEP_DRAFT"], &["Lock theme mode"]);
+        assert_eq!(read()["colors"], "light");
+        term.send(b"\x1b[15~");
+        term.send(b"!");
+        screen.wait(&mut term, &["KEEP_DRAFT!"]);
+        assert_eq!(read()["colors"], "always");
+        term.send(b"\x10theme.switch_mode");
+        screen.wait(&mut term, &["Switch to light mode", "theme.switch_mode"]);
+        term.send(b"\r");
+        screen.check(&mut term, &["KEEP_DRAFT!"], &["Switch to light mode"]);
+        assert_eq!(read()["colors"], "light");
+        term.send(b"\x1b[17~");
+        term.send(b"?");
+        screen.wait(&mut term, &["KEEP_DRAFT!?"]);
+        // The store omits defaults, so unlocking must remove the override.
+        assert!(read().get("colors").is_none());
+        term.send(b"\x10theme.mode.lock");
+        screen.check(
+            &mut term,
+            &["Lock theme mode", "theme.mode.lock"],
+            &["Unlock theme mode"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["KEEP_DRAFT!?"], &["Lock theme mode"]);
+        term.send(b"\x1b[18~");
+        screen.wait(&mut term, &["Search themes", "Copper Tide Light"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["KEEP_DRAFT!?"], &["Search themes"]);
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]11;?"));
+    }
+}

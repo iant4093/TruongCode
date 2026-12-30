@@ -4,7 +4,7 @@
 //! read, straight into the host. No key replay and no session until ready.
 
 use super::{
-    continue_draft::{draw_connecting, edit_connecting},
+    continue_draft::{draw_connecting, edit_connecting, Review},
     display::TranscriptDisplay,
     fork_picker::unsafe_character,
     state::{AppState, NoticeKind},
@@ -21,8 +21,13 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
-    pub(crate) fn new(options: &TuiOptions) -> io::Result<Self> {
-        let signals = ExitSignals::listen()?;
+    pub(crate) fn new(options: &TuiOptions, measurement: Option<Review>) -> io::Result<Self> {
+        // Only the optional measurement owns the terminal before this
+        // editor starts. Keep its guard but start the reader after the reply.
+        let signals = match measurement {
+            Some(guard) => guard.into_signals(),
+            None => ExitSignals::listen()?,
+        };
         let mut state = Box::new(
             AppState::new(&options.workspace_root)
                 .with_mode(options.mode)

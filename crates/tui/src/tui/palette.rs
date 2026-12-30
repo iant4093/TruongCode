@@ -20,6 +20,7 @@ use super::{
         TabAction,
     },
     terminal_commands::{Control, Request as TerminalRequest},
+    theme::colors::ModeAction,
     tool_output::TranscriptCommand,
     workspace::WorkspaceList,
 };
@@ -40,6 +41,7 @@ enum Action {
     Custom(usize),
     Setting(usize),
     Themes,
+    ThemeMode(ModeAction),
     Editor(super::editor_context::Action, Uuid),
     Debug(&'static str),
     Locate(Uuid),
@@ -302,6 +304,9 @@ impl Row {
             Action::Native(Builtin::Debug) | Action::Debug("") => Edit::Debug,
             Action::Debug("panel") => Edit::DebugPanel,
             Action::Debug("console") => Edit::Console,
+            Action::Themes => Edit::Themes,
+            Action::ThemeMode(ModeAction::Switch) => Edit::ThemeMode,
+            Action::ThemeMode(ModeAction::Lock) => Edit::ThemeLock,
             other => other.navigation_binding()?,
         };
         Some(binding.id())
@@ -381,7 +386,7 @@ impl Row {
         }
         // Only complete native IDs receive this priority. A project alias
         // must not redirect an explicit system action. Filtering is inert.
-        if self.action == Action::Themes && (query == "theme.switch" || state.theme_alias(query)) {
+        if self.action == Action::Themes && state.theme_alias(query) {
             return Some(10_100);
         }
         if self.binding_id() == Some(query) {
@@ -445,6 +450,12 @@ impl Row {
             Action::Native(Timeline) => &["session timeline"],
             Action::CompactActive => &["compact session", "compact with draft"],
             Action::Native(View) => &["opencode.settings"],
+            Action::ThemeMode(ModeAction::Switch) => &[
+                "theme switch mode",
+                "toggle light dark",
+                "theme_switch_mode",
+            ],
+            Action::ThemeMode(ModeAction::Lock) => &["theme mode lock", "theme_mode_lock"],
             Action::Themes => &[
                 "theme list",
                 "list available themes",
@@ -507,6 +518,14 @@ impl Row {
 
     pub(super) fn blocked(&self, state: &AppState) -> Option<&'static str> {
         use Builtin::*;
+        if let Action::ThemeMode(action) = self.action {
+            if action.label(state) != self.title {
+                return Some("Theme changed. Reopen the palette.");
+            }
+            if let Some(reason) = action.blocked(state) {
+                return Some(reason);
+            }
+        }
         if let Action::Editor(_, id) = self.action {
             if state
                 .current_editor()
@@ -568,6 +587,7 @@ impl Row {
                 self.action,
                 Action::Setting(_)
                     | Action::Themes
+                    | Action::ThemeMode(_)
                     | Action::Debug(_)
                     | Action::Overview
                     | Action::UsageHistory
@@ -598,6 +618,7 @@ impl Row {
                 self.action,
                 Action::Setting(_)
                     | Action::Themes
+                    | Action::ThemeMode(_)
                     | Action::Debug(_)
                     | Action::Unread
                     | Action::Reopen
@@ -731,6 +752,8 @@ impl Row {
             Action::RestorePrompt => "Move the latest stash to the empty composer for editing.",
             Action::Setting(_) => "Open the setting without changing it.",
             Action::Themes => "Search and preview terminal colors. Enter saves a theme. Esc cancels.",
+            Action::ThemeMode(ModeAction::Switch) => "Switch Copper Tide between light and dark. This saves the new mode.",
+            Action::ThemeMode(ModeAction::Lock) => "Keep the current colors across launches, or unlock to follow the terminal.",
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
             Action::Overview => "Inspect session usage, tasks and MCP connections without changing your layout.",
             Action::OpenChats => "Search recent primary chats by title, ID or folder.",
@@ -1267,6 +1290,14 @@ impl AppState {
             add(Row::new(Action::Debug(""), "View debug info", "System", ""));
         }
         add(Row::new(Action::Themes, "Switch theme", "System", ""));
+        for action in [ModeAction::Switch, ModeAction::Lock] {
+            add(Row::new(
+                Action::ThemeMode(action),
+                action.label(self),
+                "System",
+                "",
+            ));
+        }
         add(Row::new(
             Action::Debug("panel"),
             "Toggle debug panel",
@@ -1929,6 +1960,7 @@ impl AppState {
             Action::Debug(target) => return self.open_debug(target, false),
             Action::Setting(selected) => self.overlay = Overlay::Transcript { selected },
             Action::Themes => self.open_themes(""),
+            Action::ThemeMode(action) => action.apply(self),
             Action::Locate(id) if literal.is_some() => {
                 return vec![Effect::FindMention { session, id }]
             }

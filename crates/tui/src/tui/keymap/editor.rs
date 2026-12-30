@@ -176,6 +176,7 @@ impl Editor {
                             | super::Scope::Picker
                             | super::Scope::Workers
                             | super::Scope::Jobs
+                            | super::Scope::TerminalMenu
                             | super::Scope::Worktree
                             | super::Scope::WorktreeName
                             | super::Scope::Permission
@@ -251,6 +252,8 @@ impl Editor {
                         "Only in a new worktree name. Shift+Tab restores the name you typed."
                             .to_owned(),
                     );
+                } else if action.scope() == super::Scope::TerminalMenu {
+                    lines.push("Only in the terminal list. Shell input and confirmation keys stay unchanged.".to_owned());
                 } else if matches!(action.scope(), super::Scope::Workers | super::Scope::Jobs) {
                     let panel = if action.scope() == super::Scope::Workers {
                         "Workers"

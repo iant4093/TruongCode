@@ -124,7 +124,7 @@ fn reviewed_new_route_saves_only_the_selected_key_and_never_writes_config_or_his
     assert!(confirm.contains("Provider other") && confirm.contains("https://other.example.test"));
     assert!(confirm.contains("•••") && !confirm.contains("/reload"));
     assert_eq!(key(&mut setup, KeyCode::Enter), Step::Start);
-    assert_eq!(setup.finish(&lab.loaded, paths).unwrap(), "third");
+    assert_eq!(setup.finish(&lab.loaded, paths, || true).unwrap(), "third");
     assert_eq!(
         paths
             .auth_store()
@@ -200,7 +200,7 @@ async fn existing_key_skips_onboarding_and_alternate_routes_start_without_replac
     let label = draw(&mut setup);
     assert!(label.contains("Enter Start chat") && label.contains("Model · second"));
     assert_eq!(key(&mut setup, KeyCode::Enter), Step::Start);
-    assert_eq!(setup.finish(&lab.loaded, paths).unwrap(), "second");
+    assert_eq!(setup.finish(&lab.loaded, paths, || true).unwrap(), "second");
     assert_eq!(fs::read(&paths.auth_file).unwrap(), original);
 }
 
@@ -232,7 +232,10 @@ fn stale_workspace_auth_source_or_model_does_not_commit() {
                 current.model_catalog = Some(alternate);
             }
         }
-        assert!(setup.finish(&lab.loaded, &current).is_err(), "{change}");
+        assert!(
+            setup.finish(&lab.loaded, &current, || true).is_err(),
+            "{change}"
+        );
         let expected = (change == "saved").then_some(SAVED);
         assert_eq!(
             current
@@ -269,7 +272,9 @@ fn symlink_retarget_cannot_redirect_the_same_catalog_or_auth_store() {
             fs::create_dir(&alternate).unwrap();
             symlink(&alternate, lab.root.path().join("data")).unwrap();
         }
-        assert!(setup.finish(&lab.loaded, &lab.loaded.paths).is_err());
+        assert!(setup
+            .finish(&lab.loaded, &lab.loaded.paths, || true)
+            .is_err());
         assert!(!lab.loaded.paths.auth_file.exists());
     }
 }
@@ -320,7 +325,7 @@ fn fresh_install_requires_deliberate_opt_in_to_write_a_global_default() {
         let view = draw(&mut setup);
         assert_eq!(view.contains("Save global default"), remember);
         assert_eq!(key(&mut setup, KeyCode::Enter), Step::Start);
-        assert_eq!(setup.finish(&lab.loaded, paths).unwrap(), "small");
+        assert_eq!(setup.finish(&lab.loaded, paths, || true).unwrap(), "small");
         assert_eq!(
             paths
                 .auth_store()
@@ -356,7 +361,7 @@ fn unconfigured_mode_prefers_connected_accounts_and_preserves_comments_and_permi
     key(&mut setup, KeyCode::Tab);
     assert!(draw(&mut setup).contains("Enter Save and start"));
     assert_eq!(key(&mut setup, KeyCode::Enter), Step::Start);
-    assert_eq!(setup.finish(&lab.loaded, paths).unwrap(), "third");
+    assert_eq!(setup.finish(&lab.loaded, paths, || true).unwrap(), "third");
     assert_eq!(
         paths
             .auth_store()
@@ -389,7 +394,7 @@ fn config_appearing_or_changing_during_review_rejects_save_before_either_write()
         let concurrent = "# Concurrent change\ndefault_model = 'second'\n";
         fs::create_dir_all(&paths.global_config_dir).unwrap();
         fs::write(&paths.global_config, concurrent).unwrap();
-        assert!(setup.finish(&lab.loaded, paths).is_err());
+        assert!(setup.finish(&lab.loaded, paths, || true).is_err());
         assert_eq!(
             fs::read_to_string(&paths.global_config).unwrap(),
             concurrent
@@ -479,6 +484,31 @@ fn environment_only_setup_never_accepts_a_key_and_keeps_other_providers_availabl
     stale.form.edit(KEY);
     stale.form.visible = true;
     stale.form.ticket = Some(uuid::Uuid::new_v4());
-    assert!(stale.finish(&lab.loaded, paths).is_err());
+    assert!(stale.finish(&lab.loaded, paths, || true).is_err());
     assert_eq!(fs::read(&paths.auth_file).unwrap(), before);
+}
+
+#[test]
+fn setup_needs_focus_and_a_current_frame_at_the_write_boundary() {
+    let lab = Lab::new();
+    let paths = &lab.loaded.paths;
+    let mut setup = lab.setup(true);
+    draw(&mut setup);
+    key(&mut setup, KeyCode::Enter);
+    setup.input(Event::Paste(KEY.to_owned()));
+    draw(&mut setup);
+    for event in [Event::FocusLost, Event::Resize(120, 30)] {
+        assert_eq!(setup.input(event), Step::Redraw);
+        draw(&mut setup);
+        assert_eq!(key(&mut setup, KeyCode::Enter), Step::Redraw);
+        setup.input(Event::Paste(SAVED.to_owned()));
+        key(&mut setup, KeyCode::Backspace);
+    }
+    assert_eq!(setup.input(Event::FocusGained), Step::Redraw);
+    assert_eq!(key(&mut setup, KeyCode::Enter), Step::Redraw);
+    draw(&mut setup);
+    assert_eq!(setup.form.validated_value().unwrap(), KEY);
+    assert_eq!(key(&mut setup, KeyCode::Enter), Step::Start);
+    assert!(setup.finish(&lab.loaded, paths, || false).is_err());
+    assert!(!paths.auth_file.exists() && !paths.global_config.exists());
 }

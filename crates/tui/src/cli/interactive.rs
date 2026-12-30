@@ -418,40 +418,53 @@ async fn launch_with_layout(
         && !args.fork
         && !options.mini_scrollback
         && loaded.config.enabled_mcp_servers().next().is_some();
-    let continuation = review_draft
-        .then(|| tui::continue_draft::Review::listen(args.fork))
+    let measure =
+        args.detect_emoji_width && interactive && _keys.is_none() && !options.mini_scrollback;
+    let mut review = (review_draft || ready.terminal.is_some() || measure)
+        .then(|| tui::continue_draft::Review::listen(review_draft && args.fork, &mut ready))
         .transpose()?;
     // Ask once on the alternate screen before starting the foreground
     // input reader, including the optional editor during MCP startup.
-    if args.detect_emoji_width && interactive && _keys.is_none() && !options.mini_scrollback {
+    if measure {
         let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
-        options.wide_emoji = tui::terminal::emoji::measure(&mut pair.1)?;
+        let measured = tui::terminal::emoji::measure(&mut pair.1);
+        // A hangup may coincide with a position reply or an I/O error.
+        // Restore the screen while the same listener still owns it.
+        if let Some(code) = review.as_ref().and_then(|guard| guard.interrupted()) {
+            drop(ready.terminal);
+            return Ok(code);
+        }
+        options.wide_emoji = measured?;
     }
     let runtime_options = runtime_options.with_model(ready.model);
     let mut startup = None;
     let mut draft = None;
-    let mut runtime = if let Some(review) = &continuation {
+    let mut runtime = if let Some(review) = review.as_ref().filter(|_| !compose) {
         // Review the actual route and literal prompt before starting local
         // services or creating a history store for the new destination.
         let changed = || CliError::Message("The workspace changed. No message was sent.".into());
         let owner = crate::worktrees::WorkspaceDirectory::open(&options.workspace_root)
             .map_err(|_| changed())?;
-        let commands = tui::completions::collect_tui_commands(&loaded.commands);
+        let commands =
+            review_draft.then(|| tui::completions::collect_tui_commands(&loaded.commands));
         let prepared = runtime::PreparedRuntime::new(runtime_options, loaded)?;
-        let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
-        let Some(approved) = Box::pin(review.read(
-            &mut pair.1,
-            &options,
-            prepared.primary_models(),
-            reviewed_agent.selected.as_deref(),
-            commands,
-            args.prompt.as_deref(),
-        ))
-        .await?
-        else {
-            drop(ready.terminal);
-            return Ok(review.interrupted().unwrap_or_default());
-        };
+        if let Some(commands) = commands {
+            let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
+            let Some(approved) = Box::pin(review.read(
+                &mut pair.1,
+                &options,
+                prepared.primary_models(),
+                reviewed_agent.selected.as_deref(),
+                commands,
+                args.prompt.as_deref(),
+            ))
+            .await?
+            else {
+                drop(ready.terminal);
+                return Ok(review.interrupted().unwrap_or_default());
+            };
+            draft = Some(approved);
+        }
         if !owner.is_current() {
             return Err(changed());
         }
@@ -464,14 +477,14 @@ async fn launch_with_layout(
             runtime.shutdown().await;
             return review.interrupted().ok_or_else(changed);
         }
-        draft = Some(approved);
         runtime
     } else {
         let building = Runtime::build_loaded(runtime_options, loaded);
         if compose {
-            let mut draft = tui::connect_draft::Draft::new(&options)?;
+            let mut draft = tui::connect_draft::Draft::new(&options, review.take())?;
             let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
             let Some(runtime) = Box::pin(draft.wait(&mut pair.1, building)).await? else {
+                drop(ready.terminal);
                 return Ok(draft.exit_code());
             };
             startup = Some(draft);
@@ -522,8 +535,7 @@ async fn launch_with_layout(
             return Err(error.into());
         }
     };
-    // Release the startup listener before the host installs its own.
-    if let Some(code) = continuation.and_then(|review| review.interrupted()) {
+    if let Some(code) = review.as_ref().and_then(|guard| guard.interrupted()) {
         drop(guard);
         runtime.shutdown().await;
         return Ok(code);
@@ -542,27 +554,37 @@ async fn launch_with_layout(
     if let Some((effort, config)) = variant_defaults {
         host.remember_launch_variant(effort, config);
     }
-    if let Some(draft) = draft {
-        if args.fork || piped_bytes > 0 {
-            // A missing fork can only start a chat with literal text. An
-            // edited pipe also loses its original launch argument offsets.
-            let text = draft.text();
-            let occupied = if !args.fork && args.prompt.as_deref() == Some(&text) {
-                piped_bytes
+    // Host::open can perform local I/O. Recheck a terminal exit before
+    // dispatch and keep the very same listener through host shutdown.
+    if review
+        .as_ref()
+        .is_none_or(|guard| guard.interrupted().is_none())
+    {
+        if let Some(draft) = draft {
+            if args.fork || piped_bytes > 0 {
+                // A missing fork can only start a chat with literal text. An
+                // edited pipe also loses its original launch argument offsets.
+                let text = draft.text();
+                let occupied = if !args.fork && args.prompt.as_deref() == Some(&text) {
+                    piped_bytes
+                } else {
+                    text.len()
+                };
+                Box::pin(host.submit_piped(text, occupied)).await;
             } else {
-                text.len()
-            };
-            Box::pin(host.submit_piped(text, occupied)).await;
-        } else {
-            Box::pin(host.submit_reviewed(draft)).await;
-        }
-    } else if let Some(text) = args.prompt {
-        if piped_bytes > 0 {
-            Box::pin(host.submit_piped(text, piped_bytes)).await;
-        } else {
-            Box::pin(host.submit_initial(&text)).await;
+                Box::pin(host.submit_reviewed(draft)).await;
+            }
+        } else if let Some(text) = args.prompt {
+            if piped_bytes > 0 {
+                Box::pin(host.submit_piped(text, piped_bytes)).await;
+            } else {
+                Box::pin(host.submit_initial(&text)).await;
+            }
         }
     }
+    let startup = review
+        .map(tui::app::Startup::Reviewed)
+        .or_else(|| startup.map(tui::app::Startup::Connecting));
     let result = Box::pin(host.run_after_connect(terminal, startup)).await;
     drop(guard);
     let (code, hint) = result?;

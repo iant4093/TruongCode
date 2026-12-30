@@ -381,6 +381,20 @@ impl Stroke {
                     _ => false,
                 };
         }
+        if action.scope() == super::Scope::TerminalMenu {
+            // Keep the menu's direct slots, mouse, n/x, F2, Escape and
+            // F12 fixed. No binding can supply a shell confirmation.
+            return !self.leader
+                && self.mods.is_empty()
+                && match self.code {
+                    KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => {
+                        matches!(action, Action::TerminalUp | Action::TerminalDown)
+                    }
+                    KeyCode::Enter => action == Action::TerminalSelect,
+                    KeyCode::F(3..=7 | 10) => true,
+                    _ => false,
+                };
+        }
         if matches!(action.scope(), super::Scope::Workers | super::Scope::Jobs) {
             // Keep paging, history, details, output copying, refresh, switching
             // lists and physical confirmation independent of user mappings.

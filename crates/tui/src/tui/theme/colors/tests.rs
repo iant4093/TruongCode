@@ -506,3 +506,48 @@ fn copper_tide_light_preserves_the_draft_and_cached_syntax_through_a_preview_and
         assert_eq!(state.composer.text(), "draft 文");
     }
 }
+
+#[test]
+fn theme_actions_follow_automatic_color_and_respect_mono_and_launch_flags() {
+    use ColorMode::*;
+    use ModeAction::*;
+    for (light, auto, opposite) in [(false, Always, Light), (true, Light, Always)] {
+        let mut state = AppState::new(".");
+        state.colors = LaunchColors {
+            light_background: light,
+            ..LaunchColors::from_env(None)
+        };
+        state.view.colors = Auto;
+        let original = state.view;
+        assert_eq!(Lock.label(&state), "Lock theme mode");
+        Lock.apply(&mut state);
+        assert_eq!(state.view.colors, auto);
+        assert_eq!(Lock.label(&state), "Unlock theme mode");
+        state.colors.light_background = !light;
+        assert_eq!(state.colors.active(state.view.colors), auto);
+        Lock.apply(&mut state);
+        assert_eq!(state.view, original);
+        assert_eq!(state.colors.active(state.view.colors), opposite);
+        Switch.apply(&mut state);
+        assert_eq!(state.view.colors, auto);
+        Switch.apply(&mut state);
+        assert_eq!(state.view.colors, opposite);
+        state.colors = LaunchColors::from_env(Some(OsStr::new("1")));
+        state.view.colors = Auto;
+        Switch.apply(&mut state);
+        assert_eq!(state.view, original);
+        assert_eq!(state.colors.active(state.view.colors), Never);
+        Lock.apply(&mut state);
+        assert_eq!(state.view.colors, Never);
+        Lock.apply(&mut state);
+        assert_eq!(state.view, original);
+        for flag in [Never, Always, Light, Contrast, Auto] {
+            state.colors.choice = Some(flag);
+            assert!(Switch.blocked(&state).is_some());
+            assert!(Lock.blocked(&state).is_some());
+            Switch.apply(&mut state);
+            Lock.apply(&mut state);
+            assert_eq!(state.view, original);
+        }
+    }
+}

@@ -1305,3 +1305,393 @@ async fn mapped_stash_removal_requires_the_exact_painted_draft_and_preserves_del
     host.runtime.shutdown().await;
     provider.shutdown();
 }
+
+const PICKED: &str = "東京 @general with 文/@pair-alpha literal @general";
+// TestBackend includes the continuation cell of each wide glyph.
+const PICKED_CELLS: &str = "東 京  @general with 文 /@pair-alpha literal @general";
+
+async fn review_picked(host: &mut Host) {
+    let draft = &mut host.state.composer;
+    draft.set_text("東京 ");
+    draft.insert_worker_name(draft.cursor(), "general").unwrap();
+    draft.insert_str("with ");
+    let start = draft.cursor();
+    draft.insert_str("文/@pair-alpha ");
+    draft.note_file(start, "文/@pair-alpha", false);
+    draft.insert_str("literal @general");
+    assert_eq!(draft.text(), PICKED);
+    host_key_plain(host, KeyCode::F(9)).await;
+    host_key_plain(host, KeyCode::F(10)).await;
+    host_key_plain(host, KeyCode::Char('s')).await;
+    let screen = draw(host);
+    assert!(
+        screen.contains("Y Save copy")
+            && screen.contains("Worker @general · character 4")
+            && screen.contains("File 文 /@pair-alpha · character 18")
+            && screen.contains(PICKED_CELLS),
+        "{screen}"
+    );
+}
+
+async fn save_picked(host: &mut Host) {
+    review_picked(host).await;
+    host_key_plain(host, KeyCode::Char('y')).await;
+    let screen = draw(host);
+    assert!(
+        screen.contains("Saved drafts") && screen.contains("Enter Review"),
+        "{screen}"
+    );
+    host_key_plain(host, KeyCode::Esc).await;
+}
+
+#[tokio::test]
+async fn saved_references_keep_exact_offsets_without_reclassifying_typed_twins_or_legacy_text() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut first = test_host(&f).await;
+    let path = store_path(&first);
+    memory(&mut first, PICKED).await;
+    host_key_plain(&mut first, KeyCode::Char('s')).await;
+    let screen = draw(&mut first);
+    assert!(
+        screen.contains(PICKED_CELLS)
+            && screen.contains("Y Save copy")
+            && screen.contains("plain text")
+    );
+    host_key_plain(&mut first, KeyCode::Char('y')).await;
+    let screen = draw(&mut first);
+    assert!(screen.contains("Saved drafts") && screen.contains(PICKED_CELLS));
+    host_key_plain(&mut first, KeyCode::Esc).await;
+    let original: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(original["version"], 1);
+    assert_eq!(original["entries"][0]["text"], PICKED);
+    assert!(original.get("reference_check").is_none());
+    assert!(original["entries"][0].get("references").is_none());
+    save_picked(&mut first).await;
+    let after = std::fs::read(&path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(data["version"], 2);
+    assert_eq!(data["entries"][0]["text"], PICKED);
+    assert_eq!(data["entries"][1], original["entries"][0]);
+    let references = &data["entries"][0]["references"];
+    assert_eq!(references.as_array().unwrap().len(), 2);
+    let file = PICKED.find("文/").unwrap();
+    assert_eq!(references[0], json!({"start":7,"end":15,"worker":true}));
+    assert_eq!(
+        references[1],
+        json!({"start":file,"end":file+"文/@pair-alpha".len(),"worker":false})
+    );
+    first.runtime.shutdown().await;
+    let mut host = test_host(&f).await;
+    assert!(browse(&mut host).await.contains("Enter Review"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(draw(&mut host).contains("Copy saved references?"));
+    assert!(host.state.composer.is_empty());
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert!(host.state.picker_barrier);
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert_eq!(host.state.composer.text(), PICKED);
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+    draw(&mut host);
+    let prompt = host.state.composer.take_submission().unwrap();
+    assert_eq!(prompt.text, PICKED);
+    assert_eq!(prompt.workers.len(), 1);
+    assert_eq!(prompt.workers[0], 7..15);
+    assert_eq!(
+        prompt.occupied,
+        vec![7..15, file..file + "文/@pair-alpha".len()]
+    );
+    browse(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert!(draw(&mut host).contains("Enter Copy"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), PICKED);
+    let plain = host.state.composer.take_submission().unwrap();
+    assert!(plain.workers.is_empty() && plain.occupied.is_empty());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_references_require_complete_current_review_and_fresh_keys() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    save_picked(&mut host).await;
+    let path = store_path(&host);
+    let before = std::fs::read(&path).unwrap();
+    browse(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert!(host.state.composer.is_empty());
+    assert!(draw(&mut host).contains("Y Copy to prompt"));
+    for (w, h) in [(10, 20), (90, 8)] {
+        let screen = fork_picker::draw(&mut host, w, h);
+        assert!(!screen.contains("Y Copy to prompt"), "{screen}");
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        assert!(host.state.composer.is_empty());
+        assert!(draw(&mut host).contains("Y Copy to prompt"));
+    }
+    let repeat =
+        KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert!(host.state.handle_key(repeat, Instant::now()).is_empty());
+    host.state.handle_paste("y\n");
+    assert!(host.state.composer.is_empty());
+    draw(&mut host);
+    host.handle_terminal_event(Event::Resize(60, 4)).await;
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert!(host.state.composer.is_empty());
+    draw(&mut host);
+    let pending = press_key(&mut host.state, KeyCode::Char('y'))
+        .pop()
+        .unwrap();
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.execute_effect(pending).await;
+    assert!(host.state.composer.is_empty());
+    assert!(draw(&mut host).contains("Enter Review"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    draw(&mut host);
+    let pending = press_key(&mut host.state, KeyCode::Char('y'))
+        .pop()
+        .unwrap();
+    let Overlay::SavedDrafts(panel) = &mut host.state.overlay else {
+        panic!()
+    };
+    std::sync::Arc::make_mut(&mut panel.rows)[0].text = PICKED.replace("@general", "@explore");
+    assert!(!panel.armed(host.state.transcript_epoch));
+    host.execute_effect(pending).await;
+    assert!(host.state.composer.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_references_recheck_live_worker_policy_and_leave_unavailable_choices_deletable() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let path = store_path(&host);
+    save(&mut host, "A plain saved row").await;
+    let old = std::fs::read(&path).unwrap();
+    save_picked(&mut host).await;
+    let before = std::fs::read(&path).unwrap();
+    browse(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(draw(&mut host).contains("Y Copy to prompt"));
+    let pending = press_key(&mut host.state, KeyCode::Char('y'))
+        .pop()
+        .unwrap();
+    // Modal key routing refuses unrelated effects. Withdraw the runner's
+    // live write capability between the painted choice and its delivery.
+    host.runner.set_mode(AgentMode::Plan);
+    host.state.mode = AgentMode::Plan;
+    assert!(!host.runner.can_mention_worker("general"));
+    host.execute_effect(pending).await;
+    assert!(host.state.composer.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    host.state.close_overlay();
+    browse(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+    assert!(draw(&mut host).contains("worker is unavailable"));
+    browse(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    assert!(draw(&mut host).contains("Delete saved draft?"));
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    assert!(draw(&mut host).contains("A plain saved row"));
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_references_deny_malformed_offsets_missing_metadata_and_stale_content() {
+    use crate::tui::state::stash::saved::Entry;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    save_picked(&mut host).await;
+    let path = store_path(&host);
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for index in 0..10 {
+        let mut entry = data["entries"][0].clone();
+        let refs = &mut entry["references"];
+        match index {
+            0 => refs[0]["start"] = json!(1),
+            1 => refs[0]["end"] = json!(usize::MAX),
+            2 => refs[1] = refs[0].clone(),
+            3 => refs.as_array_mut().unwrap().swap(0, 1),
+            4 => refs[0]["end"] = json!(14),
+            5 => refs[1]["worker"] = json!(true),
+            6 => refs[0]["file_contents"] = json!("bogus"),
+            7 => *refs = json!(vec![refs[0].clone(); 65]),
+            8 => refs[0]["start"] = json!(17),
+            _ => entry["text"] = json!(PICKED.replace("文/", "../ ")),
+        }
+        assert!(
+            !serde_json::from_value::<Entry>(entry).is_ok_and(|row| row.valid()),
+            "{index}"
+        );
+    }
+    for index in 0..6 {
+        let mut altered = data.clone();
+        match index {
+            0 => altered["entries"][0]["references"][0]["worker"] = json!(false),
+            1 => altered["entries"][0]["references"] = json!([]),
+            2 => altered["entries"][0]["text"] = json!(PICKED.replace("@general", "@explore")),
+            3 => altered["version"] = json!(1),
+            4 => altered["reference_check"] = json!(null),
+            _ => altered["entries"][0]["references"] = json!([{"start":0,"end":1}]),
+        }
+        let bytes = serde_json::to_vec(&altered).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        host_key_plain(&mut host, KeyCode::F(10)).await;
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        assert!(host.state.overlay.is_none(), "{index}");
+        assert!(host.state.composer.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_references_recheck_workspace_protected_values_and_occupied_input_at_commit() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let other = second_workspace(&f);
+    let mut host = test_host(&f).await;
+    let path = store_path(&host);
+    save_picked(&mut host).await;
+    let before = std::fs::read(&path).unwrap();
+    let owner = host.session_id;
+    for case in 0..5 {
+        browse(&mut host).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(draw(&mut host).contains("Y Copy to prompt"));
+        let pending = press_key(&mut host.state, KeyCode::Char('y'))
+            .pop()
+            .unwrap();
+        match case {
+            0 => host.state.session_id = Some(Uuid::new_v4()),
+            1 => host.active_job = Some(22),
+            2 => host.state.composer.set_text("my current draft"),
+            3 => host
+                .runtime
+                .repository
+                .set_session_archived(owner, true)
+                .unwrap(),
+            _ => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "TEST_REFERENCE",
+                        "pair-alpha",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+        }
+        host.execute_effect(pending.clone()).await;
+        host.state.session_id = Some(owner);
+        host.active_job = None;
+        if case == 3 {
+            host.runtime
+                .repository
+                .set_session_archived(owner, false)
+                .unwrap();
+        }
+        host.execute_effect(pending).await;
+        assert_eq!(
+            host.state.composer.text(),
+            if case == 2 { "my current draft" } else { "" }
+        );
+        host.state.composer.clear();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(host.state.overlay.is_none());
+    }
+    submit_draft(&mut host, "/open ../second project").await;
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.runtime.workspace_root, other);
+    let screen = browse(&mut host).await;
+    assert!(screen.contains("No saved drafts") && !screen.contains("@pair-alpha"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_references_reject_lost_or_ineligible_labels_and_keep_the_original_stash() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let path = store_path(&host);
+    host.state
+        .composer
+        .insert_worker_name(0, "unavailable-worker")
+        .unwrap();
+    host_key_plain(&mut host, KeyCode::F(9)).await;
+    host_key_plain(&mut host, KeyCode::F(10)).await;
+    host_key_plain(&mut host, KeyCode::Char('s')).await;
+    assert!(host.state.overlay.is_none() && !path.exists());
+    assert_eq!(host.state.stash_len(), 1);
+    for text in [
+        "prefix@pair-alpha ",
+        "ask @pair-alpha.more ",
+        "ask @pair-alpha ",
+    ] {
+        let draft = &mut host.state.composer;
+        draft.set_text(text);
+        let label = if text == "ask @pair-alpha " {
+            "@other-text"
+        } else {
+            "@pair-alpha"
+        };
+        draft.note_file(text.find('@').unwrap(), label, false);
+        host.state.stash_draft();
+        assert!(host.state.memory_candidate(0).is_none());
+    }
+    assert_eq!(host.state.stash_len(), 4);
+    assert!(!path.exists() && provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_references_reject_removal_by_another_client_during_filtered_review() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut a = test_host(&f).await;
+    let mut b = test_host(&f).await;
+    save_picked(&mut a).await;
+    browse(&mut a).await;
+    type_filter(&mut a, "/general").await;
+    let screen = draw(&mut a);
+    assert!(
+        screen.contains("Find · 1 of 1") && screen.contains("Enter Review"),
+        "{screen}"
+    );
+    host_key_plain(&mut a, KeyCode::Enter).await;
+    assert!(draw(&mut a).contains("Copy saved references?"));
+    let pending = press_key(&mut a.state, KeyCode::Char('y')).pop().unwrap();
+    browse(&mut b).await;
+    host_key_plain(&mut b, KeyCode::Delete).await;
+    assert!(draw(&mut b).contains("Delete saved draft?"));
+    host_key_plain(&mut b, KeyCode::Char('y')).await;
+    assert!(draw(&mut b).contains("No saved drafts"));
+    a.execute_effect(pending).await;
+    assert!(a.state.composer.is_empty() && a.state.overlay.is_none());
+    assert!(browse(&mut a).await.contains("No saved drafts"));
+    assert!(provider.turn_requests().is_empty());
+    a.runtime.shutdown().await;
+    b.runtime.shutdown().await;
+    provider.shutdown();
+}

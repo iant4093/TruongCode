@@ -772,6 +772,13 @@ struct CompactionRedo {
     stale: Arc<AtomicBool>,
 }
 
+/// An MCP connection can also own unsent input. A completed private
+/// review hands off only the signal guard, never its input or composer.
+pub(crate) enum Startup {
+    Connecting(super::connect_draft::Draft),
+    Reviewed(super::continue_draft::Review),
+}
+
 /// Event-loop host owning the runtime, the current runner/session and state.
 pub(crate) struct Host {
     runtime: Runtime,
@@ -1488,12 +1495,12 @@ impl Host {
                         NoticeKind::Warning,
                         "The chat or draft changed. The editor result was discarded.",
                     ),
-                    Ok(text) => {
-                        let pin = self.state.composer.mcp_pin().cloned();
-                        self.state.composer.set_text(&text);
-                        self.state.composer.set_mcp_pin(pin);
-                        self.state.pin_mcp_draft();
-                    }
+                    Ok(text) => match self.state.composer.accept_editor_text(&text) {
+                        Ok(()) => {
+                            self.state.pin_mcp_draft();
+                        }
+                        Err(warning) => self.state.push_notice(NoticeKind::Warning, warning),
+                    },
                     Err(error) => self.state.push_notice(NoticeKind::Warning, error),
                 }
             }
@@ -1519,7 +1526,7 @@ impl Host {
     pub(crate) async fn run_after_connect(
         mut self,
         mut terminal: TuiTerminal,
-        draft: Option<super::connect_draft::Draft>,
+        startup: Option<Startup>,
     ) -> Result<(i32, Option<ResumeHint>), TuiError> {
         // The event loop can replace the host. Consent belongs only to
         // the exact starting checkout and its original session.
@@ -1542,11 +1549,13 @@ impl Host {
         }
         // Keep the listener alive through child shutdown. A hangup can
         // arrive alongside EOF or an I/O error on the private terminal.
-        let (signals, input) = if let Some(draft) = draft {
-            let (signals, input) = draft.attach(&mut self.state);
-            (Ok(signals), Some(input))
-        } else {
-            (super::terminal::ExitSignals::listen(), None)
+        let (signals, input) = match startup {
+            Some(Startup::Connecting(draft)) => {
+                let (signals, input) = draft.attach(&mut self.state);
+                (Ok(signals), Some(input))
+            }
+            Some(Startup::Reviewed(review)) => (Ok(review.into_signals()), None),
+            None => (super::terminal::ExitSignals::listen(), None),
         };
         let (result, signals) = match signals {
             Ok(signals) => {

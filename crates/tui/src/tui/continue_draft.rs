@@ -37,11 +37,22 @@ pub(crate) struct Review {
 }
 
 impl Review {
-    pub(crate) fn listen(missing_fork: bool) -> io::Result<Self> {
+    pub(crate) fn listen(
+        missing_fork: bool,
+        ready: &mut super::onboarding::Ready,
+    ) -> io::Result<Self> {
+        let signals = match ready.signals.take() {
+            Some(existing) => existing,
+            None => ExitSignals::listen()?,
+        };
         Ok(Self {
-            signals: ExitSignals::listen()?,
+            signals,
             missing_fork,
         })
+    }
+
+    pub(super) fn into_signals(self) -> ExitSignals {
+        self.signals
     }
 
     pub(crate) fn interrupted(&self) -> Option<i32> {
