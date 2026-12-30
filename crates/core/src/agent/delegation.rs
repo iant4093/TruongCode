@@ -350,9 +350,11 @@ impl Delegation {
                     && !ctx.call_id.chars().any(char::is_control))
                 .then(|| (ctx.message_id, ctx.call_id.clone())),
                 notify_parent,
-                // An opted-in result is owed before the last allowed answer,
-                // even when the parent spent every earlier step on tools.
-                deferred: notify_parent,
+                // A reserved last response cannot issue an explicit wait.
+                // Keep manual workers out of progress notifications, but
+                // collect any unclaimed results before that response. An
+                // interrupted final join clears this flag for all siblings.
+                deferred: notify_parent || turn.reserve_final_step,
                 session,
                 role: role.to_owned(),
                 write_capable,

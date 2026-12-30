@@ -1016,6 +1016,9 @@ export interface ReviewTotals {
 
 /** Returned by `review_session` / `review_changes`: baseline + changed files + totals. */
 export interface SessionReview {
+  /** Exact patches where the session preview hides line endings. An empty
+   * value marks a patch omitted by the normal size or line limits. */
+  line_ending_patches?: Readonly<Record<string, string>>;
   /** In-memory display approval, never persisted or passed to a model. */
   review_ticket?: string;
   session_id: string;

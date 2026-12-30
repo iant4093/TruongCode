@@ -130,6 +130,62 @@ function apply(port: Scrollport, left: number) {
   }
 }
 
+type ReadTables = (entries: readonly ResizeObserverEntry[]) => (() => void) | undefined;
+type Readers = Map<Element, Set<ReadTables>>;
+const tableObservers = new WeakMap<Document, { observer: ResizeObserver; readers: Readers }>();
+
+// Widths, fades and keyboard stops all invalidate layout. Collect reads for
+// every affected Markdown root before the first write, including when a shell
+// is shared by hundreds of replies.
+function measureTables(readers: Readers, entries: ResizeObserverEntry[] = []) {
+  const work = new Map<ReadTables, ResizeObserverEntry[]>();
+  if (!entries.length) readers.forEach(group => group.forEach(read => work.set(read, [])));
+  for (const entry of entries) {
+    readers.get(entry.target)?.forEach(read => {
+      const changes = work.get(read);
+      if (changes) changes.push(entry);
+      else work.set(read, [entry]);
+    });
+  }
+  const writes: (() => void)[] = [];
+  for (const [read, changes] of work) {
+    const write = read(changes);
+    if (write) writes.push(write);
+  }
+  for (const write of writes) write();
+}
+
+function watchTables(doc: Document, targets: Element[], read: ReadTables) {
+  let shared = tableObservers.get(doc);
+  if (!shared) {
+    const readers: Readers = new Map();
+    const observer = new ResizeObserver(entries => measureTables(readers, entries));
+    shared = { observer, readers };
+    tableObservers.set(doc, shared);
+  }
+  const { observer, readers } = shared;
+  for (const target of targets) {
+    const group = readers.get(target);
+    if (group) group.add(read);
+    else {
+      readers.set(target, new Set([read]));
+      observer.observe(target);
+    }
+  }
+  return () => {
+    for (const target of targets) {
+      const group = readers.get(target);
+      if (!group?.delete(read) || group.size) continue;
+      readers.delete(target);
+      observer.unobserve?.(target);
+    }
+    if (!readers.size) {
+      observer.disconnect();
+      tableObservers.delete(doc);
+    }
+  };
+}
+
 /** The native table stays the scrollport used by Find and text selection.
  * Observe the header too, since its intrinsic width can change with fonts. */
 export function observeMarkdownTables(root: HTMLElement, complete = true) {
@@ -167,7 +223,8 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
     }
     return [...changed];
   }
-  function resize(entries: readonly ResizeObserverEntry[] = []) {
+  const observable = typeof ResizeObserver !== 'undefined';
+  function read(entries: readonly ResizeObserverEntry[] = []) {
     if (signal.aborted) return;
     // Container units include app zoom in WebKit but not Chromium. The
     // observer reports the same logical width in both engines.
@@ -177,39 +234,45 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
       const port = measure(table);
       return { port, left: port.extent ? table.scrollLeft : 0 };
     });
-    if (frame && frame !== lastFrame) {
-      lastFrame = frame;
-      replies?.forEach(table => table.style.setProperty('--table-frame', frame + 'px'));
-    }
-    for (const { port, left } of measured) {
-      const { table, width } = port;
-      if (replies?.has(table)) {
-        if (ports.get(table)?.width !== width) table.style.setProperty('--table-width', width + 'px');
-        // A few long unbreakable metrics can need the same space as many
-        // columns. Promote once per render using the existing overflow read.
-        // Dropping the allowance when the table fits would cause a loop.
-        pending.delete(table);
-        if (port.extent && width + port.extent > 1120 + 1 && !table.hasAttribute('data-table-wide')) {
-          // A header-only notification cannot resize its own observer target.
-          if (frame || !observer) table.dataset.tableWide = '';
-          else {
-            pending.add(table);
-            expansion ??= requestAnimationFrame(widen);
+    return () => {
+      if (signal.aborted) return;
+      if (frame && frame !== lastFrame) {
+        lastFrame = frame;
+        replies?.forEach(table => table.style.setProperty('--table-frame', frame + 'px'));
+      }
+      for (const { port, left } of measured) {
+        const { table, width } = port;
+        if (replies?.has(table)) {
+          if (ports.get(table)?.width !== width) table.style.setProperty('--table-width', width + 'px');
+          // A few long unbreakable metrics can need the same space as many
+          // columns. Promote once per render using the existing overflow read.
+          // Dropping the allowance when the table fits would cause a loop.
+          pending.delete(table);
+          if (port.extent && width + port.extent > 1120 + 1 && !table.hasAttribute('data-table-wide')) {
+            // A header-only notification cannot resize its own observer target.
+            if (frame || !observable) table.dataset.tableWide = '';
+            else {
+              pending.add(table);
+              expansion ??= requestAnimationFrame(widen);
+            }
           }
         }
+        ports.set(table, port);
+        apply(port, left);
       }
-      ports.set(table, port);
-      apply(port, left);
+    };
+  }
+  let unwatch: (() => void) | undefined;
+  if (observable) {
+    const targets: Element[] = shell && replies?.size ? [shell] : [];
+    for (const table of tables) {
+      targets.push(table);
+      if (table.tHead) targets.push(table.tHead);
     }
-  }
-  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize);
-  if (shell && replies?.size) observer?.observe(shell);
-  for (const table of tables) {
-    observer?.observe(table);
-    if (table.tHead) observer?.observe(table.tHead);
-  }
-  if (!observer) {
-    window.addEventListener('resize', () => resize(), { signal });
+    unwatch = watchTables(root.ownerDocument, targets, read);
+  } else {
+    const resize = () => read()?.();
+    window.addEventListener('resize', resize, { signal });
     resize();
   }
   root.addEventListener('scroll', (event) => {
@@ -250,8 +313,9 @@ export function observeMarkdownTables(root: HTMLElement, complete = true) {
     table.scrollLeft = Math.max(rtl ? -extent : 0, Math.min(rtl ? 0 : extent, next));
   }, { signal });
   return () => {
+    if (signal.aborted) return;
     controller.abort();
-    observer?.disconnect();
+    unwatch?.();
     if (expansion !== undefined) cancelAnimationFrame(expansion);
     pending.clear();
     replies?.forEach(table => {

@@ -33,7 +33,7 @@
 //! No writes touch the workspace, the hidden index or `.git`: only the
 //! temporary index file (removed when the call returns) is ever created.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -153,6 +153,11 @@ pub struct SessionReview {
     pub baseline: Option<ReviewBaseline>,
     /// Changed files (empty when clean or when the session has no snapshots).
     pub files: Vec<ReviewFile>,
+    /// Exact session patches for rows whose preview hides CRLF/LF changes.
+    /// An empty value means the exact patch did not fit and must be omitted.
+    /// Keep order stable for approval digests and charge the same byte budget.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub line_ending_patches: BTreeMap<String, String>,
     /// Aggregate counts and the truncation flag.
     pub totals: ReviewTotals,
     /// T68: which comparison produced this review. Older payloads without the
@@ -188,12 +193,26 @@ pub struct SessionReview {
 }
 
 impl SessionReview {
+    /// Copy and export must retain the actual line endings. An ignored-CR
+    /// patch can contain context lines that do not apply to the old bytes.
+    pub fn into_patch_files(mut self) -> Vec<ReviewFile> {
+        if self.source == ReviewSource::Session {
+            for file in &mut self.files {
+                if let Some(raw) = self.line_ending_patches.remove(&file.path) {
+                    file.diff = raw;
+                }
+            }
+        }
+        self.files
+    }
+
     /// Empty review for a session without snapshots (or without changes).
     pub fn empty(session_id: Uuid, baseline: Option<ReviewBaseline>) -> Self {
         Self {
             session_id,
             baseline,
             files: Vec::new(),
+            line_ending_patches: BTreeMap::new(),
             totals: ReviewTotals {
                 files: 0,
                 additions: 0,
@@ -362,8 +381,14 @@ fn review_session_inner(
     ];
     numstat_args.extend(stageable.iter().map(String::as_str));
     let numstat_raw = engine.run(&numstat_args)?;
-    let (numstats, stats_omitted) = parse_numstat(&numstat_raw, false)?;
-    let mut any_truncated = capped_by_count || tracked_omitted || names_omitted || stats_omitted;
+    let (raw_stats, raw_omitted) = parse_numstat(&numstat_raw, false)?;
+    // Keep the exact changed paths above (including line-ending-only rows).
+    // Compare the counts before doing any extra per-file patch reads.
+    numstat_args.insert(1, "--ignore-cr-at-eol");
+    let (numstats, stats_omitted) = parse_numstat(&engine.run(&numstat_args)?, false)?;
+    let mut line_ending_patches = BTreeMap::new();
+    let mut any_truncated =
+        capped_by_count || tracked_omitted || names_omitted || stats_omitted || raw_omitted;
 
     if statuses.is_empty() {
         let mut empty = SessionReview::empty(session_id, Some(baseline));
@@ -376,7 +401,7 @@ fn review_session_inner(
     let mut files: Vec<ReviewFile> = Vec::with_capacity(statuses.len());
     for entry in statuses {
         let stat = numstats.get(&entry.path);
-        let (additions, deletions, binary) = match stat {
+        let (mut additions, mut deletions, binary) = match stat {
             Some(stat) => (stat.additions, stat.deletions, stat.binary),
             None => (0, 0, false),
         };
@@ -424,7 +449,14 @@ fn review_session_inner(
             "--",
             &entry.path,
         ];
-        let (bytes, cut_by_size) = engine.run_capped(&diff_args, budget)?;
+        let line_endings = raw_stats.get(&entry.path).is_some_and(|raw| {
+            !raw.binary && (raw.additions, raw.deletions) != (additions, deletions)
+        });
+        let mut display_args = diff_args.clone();
+        if line_endings {
+            display_args.insert(1, "--ignore-cr-at-eol");
+        }
+        let (bytes, cut_by_size) = engine.run_capped(&display_args, budget)?;
         remaining_total = remaining_total.saturating_sub(bytes.len());
 
         if bytes.contains(&0) {
@@ -448,8 +480,41 @@ fn review_session_inner(
         } else {
             decoded.as_ref()
         };
-        let (diff, clamped_lines) = clamp_diff_lines(decoded, MAX_REVIEW_LINE_CHARS);
-        let truncated = cut_by_size || clamped_lines;
+        let (mut diff, clamped_lines) = clamp_diff_lines(decoded, MAX_REVIEW_LINE_CHARS);
+        let mut truncated = cut_by_size || clamped_lines;
+        if line_endings {
+            // A preview may be complete even when the original file is too
+            // large. Never substitute preview text for an omitted patch.
+            let available = budget.saturating_sub(bytes.len().max(diff.len()));
+            let mut original = String::new();
+            if !truncated && available > 0 {
+                let (raw, cut) = engine.run_capped(&diff_args, available)?;
+                if !cut && !raw.contains(&0) {
+                    original = String::from_utf8(raw)
+                        .ok()
+                        .filter(|text| {
+                            text.split('\n')
+                                .all(|line| line.chars().count() <= MAX_REVIEW_LINE_CHARS)
+                        })
+                        .unwrap_or_default();
+                }
+            }
+            truncated |= original.is_empty();
+            remaining_total = remaining_total.saturating_sub(original.len());
+            // Git's --ignore-cr-at-eol may *also* ignore adding or
+            // removing a final newline. If only one side has a missing
+            // terminator, show the original hunk and counts. A marker
+            // begins with a backslash even under a translated locale.
+            if changed_terminator(&original) {
+                diff = original;
+                if let Some(stat) = raw_stats.get(&entry.path) {
+                    additions = stat.additions;
+                    deletions = stat.deletions;
+                }
+            } else {
+                line_ending_patches.insert(entry.path.clone(), original);
+            }
+        }
         any_truncated |= truncated;
 
         files.push(ReviewFile {
@@ -469,9 +534,24 @@ fn review_session_inner(
         session_id,
         baseline: Some(baseline),
         files,
+        line_ending_patches,
         totals,
         ..SessionReview::empty(session_id, None)
     })
+}
+
+fn changed_terminator(patch: &str) -> bool {
+    let mut previous = None;
+    let mut missing = (false, false);
+    for line in patch.split('\n') {
+        let kind = line.as_bytes().first().copied();
+        if kind == Some(b'\\') {
+            missing.0 |= previous == Some(b'-');
+            missing.1 |= previous == Some(b'+');
+        }
+        previous = kind;
+    }
+    missing.0 != missing.1
 }
 
 /// Aggregate file/line totals across the returned files (shared by the session
@@ -1040,6 +1120,134 @@ mod tests {
             .iter()
             .find(|file| file.path == path)
             .unwrap_or_else(|| panic!("review is missing `{path}`: {:?}", review.files))
+    }
+
+    #[tokio::test]
+    async fn session_review_ignores_eol_churn_but_the_patch_applies_and_undo_restores_exact_bytes()
+    {
+        for (before, after) in [("\r\n", "\n"), ("\n", "\r\n")] {
+            let fixture = Fixture::new().await;
+            let id = fixture.session_id;
+            let original = ["one", "two", "three", "four", ""].join(before);
+            let converted = original.replace(before, after);
+            let changed = converted.replace("two", "TWO");
+            for name in ["only.txt", "mixed.txt"] {
+                fixture.write(name, &original);
+            }
+            let snapshot = fixture.snapshot(id, &["only.txt", "mixed.txt"]).await;
+            fixture.write("only.txt", &converted);
+            fixture.write("mixed.txt", &changed);
+            let review = fixture.review(id).await;
+            assert_eq!(review.files.len(), 2);
+            let only = file(&review, "only.txt");
+            assert_eq!((only.additions, only.deletions), (0, 0));
+            assert!(only.diff.is_empty());
+            let mixed = file(&review, "mixed.txt");
+            assert_eq!((mixed.additions, mixed.deletions), (1, 1));
+            assert!(mixed.diff.contains("+TWO") && !mixed.diff.contains("+one"));
+            assert_eq!((review.totals.additions, review.totals.deletions), (1, 1));
+            assert!(!review.totals.truncated);
+            assert_eq!(review.line_ending_patches.len(), 2);
+            let receipt = serde_json::to_vec(&review).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&fixture.review(id).await).unwrap(),
+                receipt
+            );
+            let patch = review
+                .into_patch_files()
+                .into_iter()
+                .map(|f| f.diff)
+                .collect::<String>();
+            let path = fixture.workspace.join("session.patch");
+            std::fs::write(&path, patch).unwrap();
+            fixture
+                .manager
+                .restore(Uuid::parse_str(&snapshot).unwrap())
+                .await
+                .unwrap();
+            for name in ["only.txt", "mixed.txt"] {
+                assert_eq!(
+                    std::fs::read(fixture.workspace.join(name)).unwrap(),
+                    original.as_bytes()
+                );
+            }
+            let result = git_command(fixture.manager.git_dir(), Some(&fixture.workspace))
+                .current_dir(&fixture.workspace)
+                .arg("apply")
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                std::fs::read(fixture.workspace.join("mixed.txt")).unwrap(),
+                changed.as_bytes()
+            );
+            assert_eq!(
+                std::fs::read(fixture.workspace.join("only.txt")).unwrap(),
+                converted.as_bytes()
+            );
+            assert!(!fixture.workspace.join(".git").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn session_review_eol_filter_preserves_spaces_internal_cr_and_final_newline_changes() {
+        let fixture = Fixture::new().await;
+        let id = fixture.session_id;
+        let cases = [
+            ("spaces", "a\n", "a  \n"),
+            ("eof", "one\ntwo", "one\ntwo\n"),
+            ("middle", "a\rb\n", "ab\n"),
+        ];
+        for (name, before, _) in cases {
+            fixture.write(name, before);
+        }
+        fixture
+            .snapshot(id, &["spaces", "eof", "middle", "new"])
+            .await;
+        for (name, _, after) in cases {
+            fixture.write(name, after);
+        }
+        fixture.write("new", "one\r\ntwo\r\n");
+        let review = fixture.review(id).await;
+        for (name, _, _) in cases {
+            let changed = file(&review, name);
+            assert_eq!((changed.additions, changed.deletions), (1, 1), "{name}");
+            assert!(!changed.diff.is_empty());
+        }
+        assert_eq!(file(&review, "new").additions, 2);
+        assert!(file(&review, "eof")
+            .diff
+            .contains("No newline at end of file"));
+        assert!(review.line_ending_patches.is_empty());
+        assert!(serde_json::to_value(review)
+            .unwrap()
+            .get("line_ending_patches")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn session_review_omits_oversize_eol_patches_instead_of_exporting_display_context() {
+        let fixture = Fixture::new().await;
+        let id = fixture.session_id;
+        let large = "old words\r\n".repeat(5700);
+        fixture.write("large.txt", &large);
+        fixture.snapshot(id, &["large.txt"]).await;
+        fixture.write(
+            "large.txt",
+            &large.replace("\r\n", "\n").replacen("old", "new", 1),
+        );
+        let review = fixture.review(id).await;
+        let item = file(&review, "large.txt");
+        assert_eq!((item.additions, item.deletions), (1, 1));
+        assert!(item.diff.contains("+new words"));
+        assert!(item.truncated && review.totals.truncated);
+        assert!(review.line_ending_patches["large.txt"].is_empty());
+        assert!(review.into_patch_files()[0].diff.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -10649,6 +10649,48 @@ mod nested_explore {
     }
 
     #[tokio::test]
+    async fn reserved_answer_receives_the_worker_result_even_after_a_tool_only_step() {
+        for (explicit, notify) in [(true, false), (false, true), (false, false)] {
+            let general = request_explore();
+            let explore = Arc::new(ScriptedProvider::new(vec![finish("leaf answer")]));
+            let limit = if explicit { 3 } else { 2 };
+            let mut setup = options(general.clone(), explore.clone()).with_max_steps(limit);
+            setup.scripts = vec![delegate(&[json!({
+                "agent":"general","prompt":"read","background":true,
+                "thread":"work","allow_writes":true,"notify_parent":notify
+            })])];
+            if explicit {
+                setup
+                    .scripts
+                    .push(delegate(&[json!({"action":"wait","thread":"work"})]));
+            }
+            setup.scripts.push(finish("root done"));
+            let mut h = opted_in(setup);
+            h.runner = h.runner.with_reserved_final_step();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), h.run("go"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.final_text.as_deref(), Some("root done"));
+            let calls = h.requests();
+            assert_eq!(calls.len(), limit);
+            let last = calls.last().unwrap();
+            assert!(last.system_prompt.contains("Tools are disabled"));
+            let input = serde_json::to_string(&last.messages).unwrap();
+            assert_eq!(
+                input.matches("general done").count(),
+                1,
+                "wait={explicit}, notify={notify}"
+            );
+            assert!(!input.contains("leaf answer"));
+            let saved = serde_json::to_string(&h.messages(h.session_id)).unwrap();
+            assert_eq!(saved.matches("general done").count(), 1);
+            assert_eq!(general.requests().len(), 2);
+            assert_eq!(explore.requests().len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn dropping_a_background_parent_releases_the_entire_nested_tree() {
         let general = request_explore();
         let weak = Arc::downgrade(&general);

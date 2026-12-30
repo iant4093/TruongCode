@@ -4879,6 +4879,7 @@ fn footer_with_hint(
                                 "copy to prompt"
                             };
                             add_key_hint(&mut spans, "Enter", hint, theme);
+                            add_key_hint(&mut spans, "Right", "read", theme);
                             add_key_hint(&mut spans, "Del / Ctrl+D", "review removal", theme);
                             if panel.rows.len() > 1 {
                                 add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
@@ -4886,7 +4887,7 @@ fn footer_with_hint(
                             }
                         }
                     }
-                    Mode::Save => {
+                    Mode::Save | Mode::Read => {
                         if panel.armed(state.transcript_epoch) {
                             add_key_hint(&mut spans, "Y", "save local copy", theme);
                         }
@@ -6641,8 +6642,7 @@ fn render_modal_overlays(
             if state.tab_idle()
                 && state.stash_available()
                 && (!state.draft_picker_blurred()
-                    || !panel.filter.active()
-                        && panel.mode != super::state::stash::saved::Mode::Save)
+                    || !panel.filter.active() && !panel.shows_text())
                 && state.session_id == Some(panel.session) =>
         {
             draft_list = stash::draw(frame, area, state, panel, theme);

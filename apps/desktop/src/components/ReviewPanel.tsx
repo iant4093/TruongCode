@@ -1087,10 +1087,13 @@ export function ReviewPanel({
   // Patch assembly is pure and bounded by the review payload (≤512 KiB), so a
   // memoized build per review/selection is cheap and keeps buttons' disabled
   // states honest (`disabled` when there is nothing applicable to copy/export).
-  const patchBuild = useMemo(() => buildReviewPatch(files), [files]);
+  const exactPatches = source === 'session' && review?.source === 'session'
+    ? review.line_ending_patches : undefined;
+  const changedEndings = !!exactPatches && !!selected && Object.hasOwn(exactPatches, selected.path);
+  const patchBuild = useMemo(() => buildReviewPatch(files, exactPatches), [files, exactPatches]);
   const filePatchBuild = useMemo(
-    () => (selected === null ? null : buildReviewPatch([selected])),
-    [selected],
+    () => (selected === null ? null : buildReviewPatch([selected], exactPatches)),
+    [selected, exactPatches],
   );
   const patchAvailable = canOpenFile && patchBuild.text.length > 0;
   const filePatchAvailable = canOpenFile && filePatchBuild !== null && filePatchBuild.text.length > 0;
@@ -3016,6 +3019,7 @@ export function ReviewPanel({
                     : 'No patch content to copy'
                 }
                 data-testid="review-copy-patch"
+                aria-describedby={exactPatches ? 'review-line-endings' : undefined}
                 disabled={!patchAvailable}
                 onClick={handleCopyPatch}
               >
@@ -3029,6 +3033,7 @@ export function ReviewPanel({
                   ? 'Save the unified patch for all changed files…'
                   : 'No patch content to export')}
                 data-testid="review-export-patch"
+                aria-describedby={exactPatches ? 'review-line-endings' : undefined}
                 aria-busy={patchBusy}
                 disabled={!exportReady || !patchAvailable || patchBusy}
                 onClick={() => {
@@ -3262,6 +3267,11 @@ export function ReviewPanel({
           </div>
         ) : (
           <div className="review-body">
+            {exactPatches && (
+              <div className="review-layout-note" role="status" id="review-line-endings">
+                Review hides line ending changes. Copy and export keep them in complete patches.
+              </div>
+            )}
             {incomplete && (
               <div className="review-truncated" role="status">
                 <AlertTriangle size={13} aria-hidden="true" />
@@ -3591,6 +3601,7 @@ export function ReviewPanel({
                               : 'No patch content for this file'
                           }
                           data-testid="review-copy-file-patch"
+                          aria-describedby={changedEndings ? 'review-line-endings' : undefined}
                           disabled={!filePatchAvailable}
                           onClick={handleCopyFilePatch}
                         >
@@ -3605,6 +3616,7 @@ export function ReviewPanel({
                             ? 'Save the unified patch for this file…'
                             : 'No patch content for this file')}
                           data-testid="review-export-file-patch"
+                          aria-describedby={changedEndings ? 'review-line-endings' : undefined}
                           aria-busy={patchBusy}
                           disabled={!exportReady || !filePatchAvailable || patchBusy}
                           onClick={() => {
@@ -3679,14 +3691,14 @@ export function ReviewPanel({
                     <div className="review-binary muted">
                       {selected.truncated
                         ? 'Diff omitted — change limit reached.'
-                        : 'No textual changes.'}
+                        : changedEndings ? 'Only line endings changed.' : 'No textual changes.'}
                     </div>
                   ) : (
                     <>
                       {selected.truncated && (
                         <NoticeBanner
                           kind="warning"
-                          text="Diff truncated."
+                          text={changedEndings ? 'The exact patch exceeded the review limit. Copy and export skip this file.' : 'Diff truncated.'}
                           className="review-diff-truncated"
                         />
                       )}

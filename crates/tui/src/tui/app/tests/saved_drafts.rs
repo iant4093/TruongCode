@@ -1057,6 +1057,259 @@ async fn read_save_review(host: &mut Host, width: u16, height: u16) -> String {
     panic!("could not reach the end of the save review");
 }
 
+async fn save_numbered(host: &mut Host) {
+    memory(host, &numbered_draft()).await;
+    terminal_key(host, KeyCode::Char('s')).await;
+    read_save_review(host, 112, 27).await;
+    terminal_key(host, KeyCode::Char('y')).await;
+    assert!(draw(host).contains("Right Read"));
+    terminal_key(host, KeyCode::Esc).await;
+    draw(host);
+}
+
+#[tokio::test]
+async fn saved_read_pages_leave_search_selection_and_occupied_prompt_untouched() {
+    for mini in [false, true] {
+        let f = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(12);
+        save_numbered(&mut host).await;
+        save(&mut host, "QJ_LINE_00 λ").await;
+        save(&mut host, "Other note").await;
+        let bytes = std::fs::read(store_path(&host)).unwrap();
+        f.write_workspace_file("hold.pdf", "%PDF-1.7\noriginal\n");
+        draw(&mut host);
+        submit_draft(&mut host, "/attach hold.pdf").await;
+        assert!(host.state.has_files());
+        std::fs::remove_file(f.workspace.join("hold.pdf")).unwrap();
+        let batch = host.state.pending_files.batch_id();
+        let editor = "unsent café";
+        type_into(&mut host.state, editor);
+        host.state.composer.select_drag(1..5, true);
+        let cursor = host.state.composer.cursor();
+        browse(&mut host).await;
+        type_filter(&mut host, "/QJ_LINE").await;
+        let screen = fork_picker::draw(&mut host, 72, 18);
+        assert!(
+            screen.contains("Find · 2 of 3") && screen.contains("Right Read"),
+            "{screen}"
+        );
+        terminal_key(&mut host, KeyCode::Down).await;
+        assert!(press_key(&mut host.state, KeyCode::Right).is_empty());
+        let screen = fork_picker::draw(&mut host, 72, 18);
+        assert!(!screen.contains("QJ_LINE_01"));
+        for (kind, modifiers) in [
+            (KeyEventKind::Repeat, KeyModifiers::NONE),
+            (KeyEventKind::Release, KeyModifiers::NONE),
+            (KeyEventKind::Press, KeyModifiers::SHIFT),
+        ] {
+            let key = KeyEvent::new_with_kind(KeyCode::Right, modifiers, kind);
+            assert!(host.state.handle_key(key, Instant::now()).is_empty());
+        }
+        terminal_key(&mut host, KeyCode::Right).await;
+        let mut pages = String::new();
+        for _ in 0..48 {
+            let frame = fork_picker::draw(&mut host, 72, 18);
+            assert!(
+                frame.contains("Saved draft 3 · Read only") && frame.contains("Esc Back"),
+                "{frame}"
+            );
+            assert!(
+                !frame.contains("Y Copy")
+                    && !frame.contains("Y Delete")
+                    && !frame.contains("Y Save")
+            );
+            pages.push_str(&frame);
+            if frame.contains("QJ_LINE_42") {
+                break;
+            }
+            terminal_key(&mut host, KeyCode::PageDown).await;
+            assert!(host.awaiting_confirmation_frame());
+            assert!(press_key(&mut host.state, KeyCode::PageDown).is_empty());
+        }
+        for line in numbered_draft().lines() {
+            assert!(pages.contains(line), "missing {line}");
+        }
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Delete,
+            KeyCode::Char('y'),
+            KeyCode::Tab,
+            KeyCode::F(5),
+            KeyCode::Char('s'),
+            KeyCode::Right,
+        ] {
+            terminal_key(&mut host, code).await;
+        }
+        host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+        assert!(fork_picker::draw(&mut host, 72, 18).contains("QJ_LINE_42"));
+        terminal_key(&mut host, KeyCode::PageUp).await;
+        let previous = fork_picker::draw(&mut host, 72, 18);
+        assert!(previous.contains("Read only") && !previous.contains("QJ_LINE_42"));
+        // A terminal paste interrupts a draft review like focus loss. It
+        // revokes the visible frame and cannot edit either field.
+        host.handle_terminal_event(Event::Paste("replace with this".into()))
+            .await;
+        let interrupted = fork_picker::draw(&mut host, 72, 18);
+        assert!(
+            interrupted.contains("Reopen to read")
+                && !interrupted.contains("QJ_LINE_")
+                && !interrupted.contains("replace with this")
+        );
+        assert!(press_key(&mut host.state, KeyCode::PageDown).is_empty());
+        terminal_key(&mut host, KeyCode::Esc).await;
+        for key in [
+            KeyCode::Enter,
+            KeyCode::Delete,
+            KeyCode::Char('z'),
+            KeyCode::Esc,
+        ] {
+            terminal_key(&mut host, key).await;
+        }
+        let list = fork_picker::draw(&mut host, 72, 18);
+        assert!(
+            list.contains("Find · 2 of 3")
+                && list.contains("/ QJ_LINE")
+                && !list.contains("QJ_LINE_01"),
+            "{list}"
+        );
+        assert!(matches!(&host.state.overlay, Overlay::SavedDrafts(p)
+            if p.mode==Mode::List && p.selected==2 && p.filter.rows()==[1,2]));
+        assert_eq!(std::fs::read(store_path(&host)).unwrap(), bytes);
+        assert_eq!(host.state.stash_len(), 3);
+        assert_eq!(host.state.composer.text(), editor);
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.state.composer.selection(), Some(1..5));
+        assert_eq!(host.state.pending_files.batch_id(), batch);
+        assert!(host.state.has_files() && host.active_job.is_none());
+    }
+}
+
+#[tokio::test]
+async fn saved_read_invalidates_disclosure_after_focus_resize_epoch_or_substitution() {
+    for mini in [false, true] {
+        let f = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(12);
+        save_numbered(&mut host).await;
+        browse(&mut host).await;
+        for cause in ["focus", "resize", "epoch", "row"] {
+            terminal_key(&mut host, KeyCode::Right).await;
+            assert!(draw(&mut host).contains("QJ_LINE_01"));
+            let ticket = press_key(&mut host.state, KeyCode::PageDown).pop().unwrap();
+            match cause {
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                    assert!(!draw(&mut host).contains("QJ_LINE_"));
+                    host.handle_terminal_event(Event::FocusGained).await;
+                }
+                "resize" => assert!(!fork_picker::draw(&mut host, 96, 22).contains("QJ_LINE_")),
+                "epoch" => host.state.transcript_epoch += 1,
+                "row" => {
+                    let Overlay::SavedDrafts(p) = &mut host.state.overlay else {
+                        panic!()
+                    };
+                    std::sync::Arc::make_mut(&mut p.rows)[0].text = "private replacement".into();
+                }
+                _ => unreachable!(),
+            }
+            let screen = draw(&mut host);
+            assert!(
+                !screen.contains("QJ_LINE_") && !screen.contains("private replacement"),
+                "{cause} {screen}"
+            );
+            host.execute_effect(ticket).await;
+            assert!(host.state.composer.is_empty() && !draw(&mut host).contains("QJ_LINE_"));
+            terminal_key(&mut host, KeyCode::Esc).await;
+            assert!(draw(&mut host).contains("Saved drafts"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn saved_read_rechecks_store_and_protected_values_before_reveal_and_each_new_page() {
+    for mini in [false, true] {
+        for reading in [false, true] {
+            let f = TuiFixture::new("http://127.0.0.1:1");
+            let mut host = test_host(&f).await;
+            host.state.mini_replay = mini.then_some(12);
+            save_numbered(&mut host).await;
+            host.state.composer.set_text("busy writing");
+            browse(&mut host).await;
+            let key = if reading {
+                terminal_key(&mut host, KeyCode::Right).await;
+                assert!(draw(&mut host).contains("QJ_LINE_01"));
+                KeyCode::PageDown
+            } else {
+                KeyCode::Right
+            };
+            let ticket = press_key(&mut host.state, key).pop().unwrap();
+            if reading != mini {
+                let mut other = test_host(&f).await;
+                browse(&mut other).await;
+                terminal_key(&mut other, KeyCode::Delete).await;
+                assert!(draw(&mut other).contains("Delete saved draft?"));
+                terminal_key(&mut other, KeyCode::Char('y')).await;
+                assert!(draw(&mut other).contains("No saved drafts"));
+                other.runtime.shutdown().await;
+            } else {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "DRAFT_VALUE",
+                        "QJ_LINE_24",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            let bytes = std::fs::read(store_path(&host)).unwrap();
+            host.execute_effect(ticket).await;
+            assert!(host.state.overlay.is_none() && host.state.picker_barrier);
+            assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+            assert!(!draw(&mut host).contains("QJ_LINE_"));
+            assert_eq!(host.state.composer.text(), "busy writing");
+            assert_eq!(std::fs::read(store_path(&host)).unwrap(), bytes);
+            assert!(host.active_job.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn saved_read_shows_approved_labels_but_still_needs_separate_enter_and_copy_review() {
+    for mini in [false, true] {
+        let f = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(12);
+        save_picked(&mut host).await;
+        browse(&mut host).await;
+        terminal_key(&mut host, KeyCode::Right).await;
+        let screen = draw(&mut host);
+        assert!(
+            screen.contains("Read only")
+                && screen.contains("Worker @general · character 4")
+                && screen.contains("File 文 /@pair-alpha · character 18")
+                && screen.contains(PICKED_CELLS),
+            "{screen}"
+        );
+        terminal_key(&mut host, KeyCode::Char('y')).await;
+        host_key(&mut host, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(draw(&mut host).contains("Enter Review"));
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(draw(&mut host).contains("Y Copy to prompt"));
+        assert!(host.state.composer.is_empty());
+        terminal_key(&mut host, KeyCode::Esc).await;
+        draw(&mut host);
+        let ticket = press_key(&mut host.state, KeyCode::Right).pop().unwrap();
+        host.runner.set_mode(AgentMode::Plan);
+        host.state.mode = AgentMode::Plan;
+        assert!(!host.runner.can_mention_worker("general"));
+        host.execute_effect(ticket).await;
+        assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+        assert!(!draw(&mut host).contains("Worker @general"));
+    }
+}
+
 #[tokio::test]
 async fn saved_review_pages_require_every_line_then_a_separate_key_for_exact_storage() {
     for mini in [false, true] {

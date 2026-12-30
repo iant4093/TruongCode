@@ -330,3 +330,24 @@ describe('default export filename and path', () => {
     expect(REVIEW_PATCH_MAX_BYTES).toBe(8 * 1024 * 1024);
   });
 });
+
+it('keeps raw context, including CRLF, out of preview counts but in the exact copied patch', () => {
+  const preview = reviewFile('src/app.ts');
+  const raw = APP_DIFF.replace('-old\n+new', '-old\r\n+new');
+  const endings = { 'src/app.ts': raw };
+  expect(buildReviewPatch([preview], endings)).toMatchObject({ text: raw, files: 1, skipped: 0 });
+  expect(preview.diff).toBe(APP_DIFF);
+  const omitted = buildReviewPatch([{ ...preview, truncated: true }], { 'src/app.ts': '' });
+  expect(omitted).toMatchObject({ text: '', files: 0, skipped: 1, truncated: 1 });
+  expect(buildReviewPatch([preview], { 'SRC/app.ts': raw }).text).toBe(APP_DIFF);
+  expect(buildReviewPatch([preview], { 'src/app.ts': 'partial' }).text).toBe('');
+});
+
+it('does not treat inherited keys or an unrelated line-ending patch as reviewed content', () => {
+  const weird = reviewFile('__proto__', { diff: '' });
+  const raw = APP_DIFF.replaceAll('src/app.ts', '__proto__');
+  expect(buildReviewPatch([weird], { other: raw }).text).toBe('');
+  expect(buildReviewPatch([weird], { ['__proto__']: raw }).text).toBe(raw);
+  const inherited = Object.create({ ['__proto__']: raw });
+  expect(buildReviewPatch([weird], inherited).text).toBe('');
+});

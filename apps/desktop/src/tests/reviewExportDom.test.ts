@@ -541,3 +541,49 @@ it.each(['all', 'file'] as const)('keeps a pending %s export scoped to the origi
   expect(committed()).toEqual([['export_reviewed_patch', { saveTicket, path: destination }]]);
   expect(native.invoke.mock.calls.filter(([name]) => name === 'review_changes')).toHaveLength(1);
 });
+
+it('shows line ending only paths but copies and exports complete original patches by exact scope', async () => {
+  const first = 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\r\n+a\n';
+  const second = 'diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,2 +1,2 @@\n-context\r\n-prior\r\n+context\n+reviewed b.txt\n';
+  const copy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
+  native.invoke.mockResolvedValueOnce({ ...source,
+    files: [{ ...files[0], additions: 0, deletions: 0, diff: '' }, files[1]],
+    totals: { ...source.totals, additions: 1, deletions: 1 },
+    line_ending_patches: { 'a.txt': first, 'b.txt': second },
+  });
+  try {
+    await render();
+    expect(container.textContent).toContain('Only line endings changed.');
+    expect(container.textContent).toContain('Review hides line ending changes');
+    expect(container.querySelector(allExport)?.getAttribute('aria-describedby')).toBe('review-line-endings');
+    await click('.review-copy-file-patch');
+    expect(copy).toHaveBeenLastCalledWith(first);
+    await click('[data-testid="review-copy-patch"]');
+    expect(copy).toHaveBeenLastCalledWith(first + second);
+    await click('.review-row[data-review-path="b.txt"]');
+    expect(container.textContent).not.toContain('Only line endings changed.');
+    expect(container.textContent).toContain('reviewed b.txt');
+    await click('.review-copy-file-patch');
+    expect(copy).toHaveBeenLastCalledWith(second);
+    await click(fileExport);
+    await vi.waitFor(() => expect(committed()).toHaveLength(1));
+    expect(approvals()).toEqual([['prepare_review_export', { reviewTicket, scope: { kind: 'file', path: 'b.txt' } }]]);
+    expect(committed()).toEqual([['export_reviewed_patch', { saveTicket, path: destination }]]);
+    expect(JSON.stringify(localStorage)).not.toContain('diff --git');
+  } finally { copy.mockRestore(); }
+});
+
+it('keeps an omitted exact patch unavailable while the smaller content diff stays readable', async () => {
+  native.invoke.mockResolvedValueOnce({ ...source,
+    files: [{ ...files[0], truncated: true }],
+    line_ending_patches: { 'a.txt': '' },
+    totals: { files: 1, additions: 1, deletions: 1, truncated: true },
+  });
+  await render();
+  expect(container.textContent).toContain('Copy and export skip this file');
+  expect(container.textContent).toContain('reviewed a.txt');
+  for (const selector of [allExport, fileExport, '.review-copy-file-patch', '[data-testid="review-copy-patch"]']) {
+    expect(container.querySelector<HTMLButtonElement>(selector)?.disabled).toBe(true);
+  }
+  expect(approvals()).toEqual([]);
+});

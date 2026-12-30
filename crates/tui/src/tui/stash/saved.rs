@@ -70,6 +70,7 @@ impl Entry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum Mode {
     List,
+    Read,
     Save,
     Restore,
     Delete,
@@ -78,11 +79,19 @@ pub(in crate::tui) enum Mode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum Action {
     Load,
+    Read,
+    ReadPage(bool),
     Review,
     Save,
     Preview,
     Copy,
     Delete,
+}
+
+impl Action {
+    pub(in crate::tui) fn reading(self) -> bool {
+        matches!(self, Self::Read | Self::ReadPage(_))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -110,6 +119,7 @@ pub struct Panel {
     pub(in crate::tui) visible: bool,
     pub(in crate::tui) pending: Option<(Uuid, Action)>,
     pub(in crate::tui) filter: Filter,
+    returning: bool,
     painted: Option<Paint>,
     page: Page,
 }
@@ -144,10 +154,30 @@ impl Panel {
         })
     }
 
+    pub(in crate::tui) fn shows_text(&self) -> bool {
+        matches!(self.mode, Mode::Save | Mode::Read)
+    }
+
+    // Only the host can promote the exact painted list selection after
+    // rechecking its ownership, privacy and immutable contents on disk.
+    pub(in crate::tui) fn begin_read(&mut self) {
+        if let Some(paint) = &mut self.painted {
+            paint.mode = Mode::Read;
+            self.mode = Mode::Read;
+            self.visible = false;
+            self.page = Page::default();
+        }
+    }
+
+    pub(in crate::tui) fn readable(&self, epoch: u64, screen: Size, area: Rect) -> bool {
+        self.mode != Mode::Read
+            || self.painted.is_some() && self.painted == self.receipt(epoch, screen, area)
+    }
+
     /// A page request preserves the last target, but never its authority
     /// to save. A different owner, entry or viewport restarts the review.
     pub(in crate::tui) fn review_page(&self, epoch: u64, screen: Size, area: Rect) -> Page {
-        if self.mode == Mode::Save
+        if self.shows_text()
             && self.painted.is_some()
             && self.painted == self.receipt(epoch, screen, area)
         {
@@ -165,13 +195,17 @@ impl Panel {
         area: Rect,
         page: Page,
     ) {
-        self.visible = visible;
-        let next = visible.then(|| self.receipt(epoch, screen, area)).flatten();
+        self.returning = false;
+        self.visible = visible && self.readable(epoch, screen, area);
+        let next = self
+            .visible
+            .then(|| self.receipt(epoch, screen, area))
+            .flatten();
         if self.painted.is_some() && (self.painted != next || self.page != page) {
             self.pending = None;
         }
         self.painted = next;
-        self.page = if visible { page } else { Page::default() };
+        self.page = if self.visible { page } else { Page::default() };
     }
 
     fn current(&self, epoch: u64) -> bool {
@@ -183,14 +217,20 @@ impl Panel {
     }
 
     pub(in crate::tui) fn armed(&self, epoch: u64) -> bool {
-        self.current(epoch) && (self.mode != Mode::Save || self.page.complete())
+        self.mode != Mode::Read
+            && self.current(epoch)
+            && (self.mode != Mode::Save || self.page.complete())
     }
 
     pub(in crate::tui) fn paged(&self) -> bool {
-        self.mode == Mode::Save && self.page.total > self.page.size
+        self.shows_text() && self.page.total > self.page.size
     }
 
-    fn turn_page(&mut self, epoch: u64, down: bool) {
+    pub(in crate::tui) fn can_read_page(&self, epoch: u64) -> bool {
+        self.mode == Mode::Read && self.current(epoch) && self.paged()
+    }
+
+    pub(in crate::tui) fn turn_page(&mut self, epoch: u64, down: bool) {
         if !self.paged() || !self.current(epoch) {
             return;
         }
@@ -259,6 +299,7 @@ impl AppState {
         };
         if self.session_id != Some(panel.session)
             || panel.mode != Mode::List
+            || panel.returning
             || !panel.filter.edit(key)
         {
             return false;
@@ -343,6 +384,7 @@ impl AppState {
             visible: false,
             pending: None,
             filter: Filter::default(),
+            returning: false,
             painted: None,
             page: Page::default(),
         });
@@ -361,8 +403,13 @@ impl AppState {
         };
         let press = key.kind == KeyEventKind::Press;
         if !ready || self.session_id != Some(panel.session) {
+            self.picker_barrier |= panel.mode == Mode::Read || panel.returning;
             self.close_overlay();
             self.push_notice(NoticeKind::Warning, IDLE);
+            return vec![];
+        }
+        if panel.returning {
+            // Discard typeahead until the original list and search have repainted.
             return vec![];
         }
         let plain = key.modifiers.is_empty();
@@ -379,18 +426,25 @@ impl AppState {
                         deleting: false,
                     }
                 }
-                Mode::Delete | Mode::Restore => {
+                Mode::Delete | Mode::Restore | Mode::Read => {
+                    panel.returning = panel.mode == Mode::Read;
                     panel.disarm();
                     panel.mode = Mode::List;
                 }
             }
-        } else if panel.mode == Mode::Save
+        } else if panel.shows_text()
             && press
             && plain
             && matches!(key.code, KeyCode::PageDown | KeyCode::PageUp)
         {
             self.suppress_repeat = true;
-            panel.turn_page(self.transcript_epoch, key.code == KeyCode::PageDown);
+            let down = key.code == KeyCode::PageDown;
+            if panel.can_read_page(self.transcript_epoch) {
+                return panel.issue(Action::ReadPage(down));
+            }
+            if panel.mode == Mode::Save {
+                panel.turn_page(self.transcript_epoch, down);
+            }
         } else if panel.mode != Mode::List {
             if press
                 && (key.modifiers - KeyModifiers::SHIFT).is_empty()
@@ -402,7 +456,7 @@ impl AppState {
                     Mode::Save => Action::Save,
                     Mode::Restore => Action::Copy,
                     Mode::Delete => Action::Delete,
-                    Mode::List => return vec![],
+                    Mode::List | Mode::Read => return vec![],
                 });
             }
         } else if press && plain && key.code == KeyCode::Tab {
@@ -420,6 +474,9 @@ impl AppState {
             panel.disarm();
         } else if press && panel.armed(self.transcript_epoch) {
             self.suppress_repeat = true;
+            if plain && key.code == KeyCode::Right {
+                return panel.issue(Action::Read);
+            }
             if plain && key.code == KeyCode::Enter {
                 return panel.choose(self.transcript_epoch);
             }

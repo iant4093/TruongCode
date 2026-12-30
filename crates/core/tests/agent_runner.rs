@@ -6018,6 +6018,71 @@ async fn rolling_recording_budget_prioritizes_the_draft_and_never_changes_storag
 }
 
 #[tokio::test]
+async fn rolling_recording_window_keeps_the_fresh_group_and_reuses_the_cut_until_full() {
+    let h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("next"), done()]),
+            Script::ok(vec![text("next"), done()]),
+            Script::ok(vec![text("next"), done()]),
+        ])
+        .with_model(audio_model()),
+    );
+    let rows = [
+        Message::new(
+            h.session_id,
+            Role::User,
+            vec![
+                MessagePart::recording("audio/wav", "stored", Some("a.wav".into())),
+                MessagePart::recording("audio/wav", "stored", Some("b.wav".into())),
+            ],
+            1,
+        ),
+        Message::new(
+            h.session_id,
+            Role::Assistant,
+            vec![MessagePart::text("earlier answer")],
+            2,
+        ),
+    ];
+    h.seed(&rows);
+    for files in [&["c.wav", "d.wav", "e.wav"][..], &["f.wav"], &["g.wav"]] {
+        h.runner
+            .run_turn_with_attachments(
+                "identify",
+                files.iter().map(|n| wav_attachment(n)).collect(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let requests = h.requests();
+    let clips = |index: usize| {
+        requests[index]
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|part| match part {
+                MessagePart::Recording { name, .. } => name.as_deref(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(clips(0), ["c.wav", "d.wav", "e.wav"]);
+    assert_eq!(clips(1), ["c.wav", "d.wav", "e.wav", "f.wav"]);
+    assert_eq!(clips(2), ["f.wav", "g.wav"]);
+    let stored = h.messages();
+    assert_eq!(&stored[..2], &rows);
+    assert_eq!(
+        stored
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter(|part| matches!(part, MessagePart::Recording { .. }))
+            .count(),
+        7
+    );
+}
+
+#[tokio::test]
 async fn recording_history_is_projected_out_on_an_unknown_route() {
     let mut h = harness(Options::new(vec![Script::ok(vec![text("ok"), done()])]));
     let stored = Message::new(

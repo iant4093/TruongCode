@@ -162,9 +162,9 @@ fn body(
     page: &mut Page,
 ) -> Option<Vec<Line<'static>>> {
     let width = usize::from(area.width.saturating_sub(4)).min(90);
-    let marked = panel.marked() && matches!(panel.mode, Mode::Save | Mode::Restore);
+    let marked = panel.marked() && (panel.shows_text() || panel.mode == Mode::Restore);
     let max_height = usize::from(area.height.saturating_sub(4));
-    let height = if marked || panel.mode == Mode::Save {
+    let height = if marked || panel.shows_text() {
         max_height
     } else {
         max_height.min(16)
@@ -182,9 +182,9 @@ fn body(
                 panel.selected,
                 theme,
                 if panel.marked() {
-                    "Esc Clear · Enter Review · Tab Memory · F5 Refresh"
+                    "Esc Clear · Enter Review · Right Read · Tab Memory · F5 Refresh"
                 } else {
-                    "Esc Clear · Enter Copy · Tab Memory · F5 Refresh"
+                    "Esc Clear · Enter Copy · Right Read · Tab Memory · F5 Refresh"
                 },
                 indices,
                 |i, width| Some(preview(&panel.rows.get(i)?.text, width)),
@@ -216,11 +216,13 @@ fn body(
                 theme.muted_style(),
             ));
         } else {
-            let keys = if panel.marked() {
-                "Enter Review · Del Review removal"
+            let enter = if panel.marked() { "Review" } else { "Copy" };
+            let delete = if width >= 46 {
+                "Review removal"
             } else {
-                "Enter Copy · Del Review removal"
+                "Review"
             };
+            let keys = format!("Enter {enter} · Right Read · Del {delete}");
             lines.push(Line::styled(keys, accent));
         }
         lines.push(Line::styled(
@@ -229,7 +231,7 @@ fn body(
         ));
     } else {
         let entry = panel.rows.get(panel.selected)?;
-        if panel.mode != Mode::Save {
+        if !panel.shows_text() {
             lines.push(Line::styled(
                 sample(entry, width),
                 Style::new().fg(theme.text),
@@ -239,7 +241,7 @@ fn body(
             format!(
                 "{} characters · {} lines",
                 entry.text.chars().count(),
-                if panel.mode == Mode::Save {
+                if panel.shows_text() {
                     entry.text.split('\n').count()
                 } else {
                     entry.text.lines().count()
@@ -265,7 +267,9 @@ fn body(
                 }
             }
         }
-        let (notice, keys) = if panel.mode == Mode::Restore {
+        let (notice, keys) = if panel.mode == Mode::Read {
+            ("Your prompt stays unchanged.", "Esc Back")
+        } else if panel.mode == Mode::Restore {
             if !marked {
                 return None;
             }
@@ -292,7 +296,7 @@ fn body(
                 accent
             },
         ));
-        if panel.mode == Mode::Save {
+        if panel.shows_text() {
             // The passive row may have been folded or clipped. The explicit
             // review must present the whole literal text and all labels.
             let room = height.saturating_sub(lines.len());
@@ -313,7 +317,7 @@ fn body(
                     format!("Rows {first}–{last} of {} · PgUp/PgDn", next.total),
                     theme.muted_style(),
                 ));
-                if !next.complete() {
+                if panel.mode == Mode::Save && !next.complete() {
                     *lines.last_mut()? = Line::styled("PgDn to review more · Esc Cancel", accent);
                 }
             }
@@ -333,8 +337,9 @@ pub(super) fn prepare(
     ready: bool,
 ) {
     let mut page = panel.review_page(epoch, screen, area);
-    let visible =
-        ready && body(area, panel, &Theme::default(), &mut Vec::new(), &mut page).is_some();
+    let visible = ready
+        && panel.readable(epoch, screen, area)
+        && body(area, panel, &Theme::default(), &mut Vec::new(), &mut page).is_some();
     panel.paint(visible, epoch, screen, area, page);
 }
 
@@ -347,13 +352,24 @@ pub(super) fn draw(
 ) -> Option<Box<DraftFrame>> {
     let mut indices = Vec::new();
     let mut page = panel.review_page(state.transcript_epoch, frame.area().as_size(), area);
-    let rows = body(area, panel, theme, &mut indices, &mut page).unwrap_or_else(|| {
-        indices.clear();
-        vec![
-            Line::styled("Enlarge to review", Style::new().fg(theme.warning)),
-            Line::raw("Esc Back"),
-        ]
-    });
+    let readable = panel.readable(state.transcript_epoch, frame.area().as_size(), area);
+    let rows = readable
+        .then(|| body(area, panel, theme, &mut indices, &mut page))
+        .flatten()
+        .unwrap_or_else(|| {
+            indices.clear();
+            vec![
+                Line::styled(
+                    if readable {
+                        "Enlarge to review"
+                    } else {
+                        "Reopen to read · Enlarge if needed"
+                    },
+                    Style::new().fg(theme.warning),
+                ),
+                Line::raw("Esc Back"),
+            ]
+        });
     let title = match panel.mode {
         Mode::List if panel.filter.active() => format!(
             "Saved drafts · Find · {} of {}",
@@ -362,6 +378,7 @@ pub(super) fn draw(
         ),
         Mode::List => format!("Saved drafts · This project · {}", panel.rows.len()),
         Mode::Save => format!("Save memory draft {}?", panel.memory + 1),
+        Mode::Read => format!("Saved draft {} · Read only", panel.selected + 1),
         Mode::Restore => "Copy saved references?".to_owned(),
         Mode::Delete => "Delete saved draft?".to_owned(),
     };

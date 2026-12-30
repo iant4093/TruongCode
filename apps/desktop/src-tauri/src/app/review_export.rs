@@ -560,7 +560,7 @@ impl Approved {
         if digest(&review)? != self.digest {
             return Err(CHANGED.into());
         }
-        assemble_review_patch(&review.files, scope.path())
+        assemble_review_patch(&review.into_patch_files(), scope.path())
     }
 }
 
@@ -773,7 +773,7 @@ impl AppRuntime {
         )
         .await?;
         let review = plan.read(self).await?;
-        let patch = assemble_review_patch(&review.files, file)?;
+        let patch = assemble_review_patch(&review.into_patch_files(), file)?;
         plan.save(self, path, patch, None).await
     }
 }

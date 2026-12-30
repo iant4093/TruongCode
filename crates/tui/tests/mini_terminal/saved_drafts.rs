@@ -140,3 +140,102 @@ fn terminal_stash_save_reviews_all_lines_privately_before_accepting_a_separate_k
         assert!(!primary.contains("QJ_PRIVATE") && !primary.contains("Save memory draft"));
     }
 }
+
+#[test]
+fn terminal_stash_saved_read_pages_are_private_and_leave_an_occupied_prompt_intact() {
+    let prompt = (0..33)
+        .map(|row| format!("QK_PRIVATE_{row:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for mode in ["tui", "mini", "scrollback"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mode == "scrollback" {
+            Pty::launch(dir, url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(dir, url, &[mode], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mode == "scrollback" {
+            term.wait("Scrollback on");
+        }
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let mut screen = WorkbenchScreen::new();
+        term.send(format!("\x1b[200~{prompt}\x1b[201~").as_bytes());
+        screen.wait(&mut term, &["[Pasted 33 lines]"]);
+        term.send(b"\x1b[20~\x1b[21~");
+        screen.wait(&mut term, &["Memory", "S Review saving a copy"]);
+        term.send(b"s");
+        screen.wait(
+            &mut term,
+            &[
+                "Save memory draft 1?",
+                "QK_PRIVATE_00",
+                "PgDn to review more",
+            ],
+        );
+        term.send(b"\x1b[6~");
+        screen.wait(&mut term, &["QK_PRIVATE_32", "Y Save copy"]);
+        term.send(b"y");
+        screen.check(
+            &mut term,
+            &["Saved drafts", "QK_PRIVATE_00", "Right Read"],
+            &["QK_PRIVATE_32"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["RECENT_REPLY"],
+            &["Saved drafts", "QK_PRIVATE"],
+        );
+        term.send(b"writing something else\x1b[21~");
+        screen.wait(&mut term, &["Memory", "Tab Saved drafts"]);
+        term.send(b"\t/qk_pri");
+        screen.check(
+            &mut term,
+            &["Saved drafts · Find · 1 of 1", "/ qk_pri", "Right Read"],
+            &["QK_PRIVATE_32"],
+        );
+        term.send(b"\x1b[C\ry\x1b[3~");
+        screen.check(
+            &mut term,
+            &["Saved draft 1 · Read only", "QK_PRIVATE_01", "PgUp/PgDn"],
+            &["QK_PRIVATE_32", "Y Copy", "Y Delete"],
+        );
+        term.send(b"\x1b[6~\r\x04y");
+        screen.check(
+            &mut term,
+            &["Read only", "QK_PRIVATE_32", "Esc Back"],
+            &["QK_PRIVATE_00", "Y Delete"],
+        );
+        // Neither this buffered Enter nor a buffered character can
+        // choose a row or modify the search when the viewer exits.
+        term.send(b"\x03\rz");
+        screen.check(
+            &mut term,
+            &["Saved drafts · Find · 1 of 1", "/ qk_pri", "Enter Copy"],
+            &["QK_PRIVATE_32", "/ qk_priz", "Read only"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Saved drafts · This project", "QK_PRIVATE_00"],
+            &["Read only", "QK_PRIVATE_32"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["writing something else"],
+            &["Saved drafts", "QK_PRIVATE"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("QK_PRIVATE") && !primary.contains("Saved draft 1"));
+    }
+}

@@ -182,7 +182,11 @@ impl Store {
                 copy.created = opencode_core::now_millis();
                 data.entries.insert(0, copy);
             }
-            Action::Copy | Action::Preview | Action::Delete => {
+            Action::Copy
+            | Action::Preview
+            | Action::Read
+            | Action::ReadPage(_)
+            | Action::Delete => {
                 let selected = selected.ok_or(STALE)?;
                 let index = data
                     .entries

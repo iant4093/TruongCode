@@ -1,6 +1,7 @@
 //! Retry a rejected request with historical binary content omitted from the
 //! wire projection. All original parts stay in the store for replay/export.
 mod limits;
+mod window;
 
 use super::request::prompt_cache_breakpoints;
 use super::UserAttachment;
@@ -290,112 +291,6 @@ impl MediaWindow {
         self.limits.accepted(&config.provider, &config.model);
     }
 
-    // Keep small histories intact. When more than four clips or 60 MiB of
-    // encoded recordings are visible, retain the newest two within 30 MiB.
-    // Never sacrifice an explicit current-turn file to fit older ones.
-    fn project_recordings(&self, messages: &mut [Message], rules: &InputMedia) -> bool {
-        let mut count = 0_usize;
-        let mut bytes = 0_usize;
-        let mut reserved = 0_usize;
-        let mut reserved_bytes = 0_usize;
-        let mut tool_count = 0_usize;
-        let mut tool_bytes = 0_usize;
-        for row in messages.iter() {
-            for part in &row.parts {
-                if let MessagePart::ToolResult { recordings, .. } = part {
-                    tool_count += recordings.len();
-                    for clip in recordings {
-                        tool_bytes = tool_bytes.saturating_add(clip.data.len());
-                    }
-                }
-                if let MessagePart::Recording {
-                    media_type, data, ..
-                } = part
-                {
-                    let current = !self.previous.contains(&row.id);
-                    if current || rules.permits_recording(media_type) {
-                        count += 1;
-                        bytes = bytes.saturating_add(data.len());
-                    }
-                    if current {
-                        reserved += 1;
-                        reserved_bytes = reserved_bytes.saturating_add(data.len());
-                    }
-                }
-            }
-        }
-        // After explicit current files, favor reviewed tool recordings
-        // over older history. Retain the existing small-history policy.
-        let encoded_limit = 60_usize * 1024 * 1024;
-        let reduce = count.saturating_add(tool_count) > MAX_MESSAGE_RECORDINGS
-            || bytes.saturating_add(tool_bytes) > encoded_limit;
-        let mut slots = 2_usize.saturating_sub(reserved).saturating_sub(tool_count);
-        let mut remaining = (30_usize * 1024 * 1024)
-            .saturating_sub(reserved_bytes)
-            .saturating_sub(tool_bytes);
-        let mut changed = false;
-        for row in messages
-            .iter_mut()
-            .rev()
-            .filter(|row| self.previous.contains(&row.id))
-        {
-            for part in row.parts.iter_mut().rev() {
-                let MessagePart::Recording {
-                    media_type, data, ..
-                } = part
-                else {
-                    continue;
-                };
-                let reason = if !rules.permits_recording(media_type) {
-                    "the selected model or endpoint cannot accept this format"
-                } else if reduce && (slots == 0 || data.len() > remaining) {
-                    "the recording history exceeds the request limit"
-                } else {
-                    slots = slots.saturating_sub(1);
-                    remaining = remaining.saturating_sub(data.len());
-                    continue;
-                };
-                let kind = if media_type.starts_with("video/") {
-                    "video"
-                } else {
-                    "audio"
-                };
-                *part = MessagePart::text(format!("[Earlier {kind} omitted because {reason}. Ask the user to attach it again if needed.]"));
-                changed = true;
-            }
-        }
-        if reduce && tool_count > 0 {
-            let mut room = MAX_MESSAGE_RECORDINGS.saturating_sub(reserved);
-            let mut room_bytes = encoded_limit.saturating_sub(reserved_bytes);
-            // History kept above can consume at most the smaller rolling
-            // allowance. It is empty whenever the current files fill it.
-            for row in messages.iter_mut().rev() {
-                for part in row.parts.iter_mut().rev() {
-                    if let MessagePart::ToolResult {
-                        recordings, output, ..
-                    } = part
-                    {
-                        let before = recordings.len();
-                        recordings.retain(|clip| {
-                            if room == 0 || clip.data.len() > room_bytes {
-                                return false;
-                            }
-                            room -= 1;
-                            room_bytes -= clip.data.len();
-                            true
-                        });
-                        if recordings.len() < before {
-                            changed = true;
-                            output
-                                .push_str("\n[Tool recording omitted to fit the current prompt.]");
-                        }
-                    }
-                }
-            }
-        }
-        changed
-    }
-
     /// Reserve space for the explicit current prompt before considering
     /// newer tool results and history. The original transcript is untouched.
     fn project(&self, messages: &mut [Message], rules: &InputMedia) -> bool {
@@ -464,10 +359,8 @@ impl MediaWindow {
         let model = &config.model;
         let defaults = InputMedia::default();
         let rules = model.input_media.as_ref().unwrap_or(&defaults);
-        let mut changed = self.project_recordings(&mut request.messages, rules);
-        if model.input_media.is_some() {
-            changed |= self.project(&mut request.messages, rules);
-        }
+        let mut changed = model.input_media.is_some() && self.project(&mut request.messages, rules);
+        changed |= window::project(&mut request.messages, &self.previous, rules);
         // A repair applies only to this next projection. A steer, new
         // checkpoint or accepted step cannot carry the failure forward.
         let retry = self.payload_retry.take().is_some_and(|(len, id)| {

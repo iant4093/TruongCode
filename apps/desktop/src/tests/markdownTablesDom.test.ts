@@ -13,15 +13,18 @@ import { observeMarkdownTables } from '../lib/markdownTables';
 const grid = '| Platform | Result |\n|---|---|\n| [macOS](https://example.invalid) | success |';
 const text = 'Before\n\n' + grid + '\n\nAfter';
 const observe = vi.fn();
+const unobserve = vi.fn();
 const disconnect = vi.fn();
 let resize: (entries?: Pick<ResizeObserverEntry, 'target' | 'contentRect'>[]) => void;
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
   observe.mockClear();
+  unobserve.mockClear();
   disconnect.mockClear();
   vi.stubGlobal('ResizeObserver', class {
     observe = observe;
+    unobserve = unobserve;
     disconnect = disconnect;
     constructor(notify: () => void) { resize = notify; }
   });
@@ -448,4 +451,136 @@ it('defers all table observation during streaming and until the reader releases 
   expect(observe).toHaveBeenCalledTimes(2);
   stream(text, false);
   expect(observe).toHaveBeenCalledTimes(2);
+});
+
+function reply(shell: HTMLElement = host) {
+  shell.className = 'workbench-shell';
+  const feed = shell.ownerDocument.createElement('div');
+  feed.className = 'turn-feed';
+  feed.innerHTML = '<div class="md-body"><table><thead><tr><th>Runtime</th></tr></thead>' +
+    '<tbody><tr><td>15 ms</td></tr></tbody></table></div>';
+  shell.append(feed);
+  const table = feed.querySelector('table')!;
+  const bounds = dimensions(table, 390, 730);
+  const done = observeMarkdownTables(feed.querySelector<HTMLElement>('.md-body')!)!;
+  return { table, done, ...bounds };
+}
+
+const box = (target: Element, width = 710) => ({ target, contentRect: new DOMRect(0, 0, width, 800) });
+
+it('measures all affected replies before the first write, sharing only the shell and its width', () => {
+  const a = reply();
+  const notify = resize;
+  const b = reply();
+  const c = reply();
+  const firstWrite = vi.spyOn(a.table.style, 'setProperty');
+  const tab = vi.spyOn(a.table, 'tabIndex', 'set');
+  const selection = document.getSelection()!;
+  selection.selectAllChildren(host);
+  const selected = selection.toString();
+  try {
+    expect(resize).toBe(notify);
+    expect(observe.mock.calls.filter(([target]) => target === host)).toHaveLength(1);
+    notify([box(host), box(a.table), box(a.table.tHead!), box(b.table)]);
+    const counts = () => [a, b, c].map(item => item.read.mock.calls.length);
+    expect(counts()).toEqual([1, 1, 1]);
+    expect(c.read.mock.invocationCallOrder[0]).toBeLessThan(firstWrite.mock.invocationCallOrder[0]);
+    expect(c.read.mock.invocationCallOrder[0]).toBeLessThan(tab.mock.invocationCallOrder[0]);
+    expect(selection.toString()).toBe(selected);
+    b.size.width = 760;
+    notify([box(b.table.tHead!), box(b.table)]);
+    expect(counts()).toEqual([1, 2, 1]);
+    expect(b.table.hasAttribute('tabindex')).toBe(false);
+    expect(a.table.tabIndex).toBe(0);
+    a.done();
+    expect(unobserve).toHaveBeenCalledWith(a.table.tHead);
+    expect(unobserve).toHaveBeenCalledWith(a.table);
+    expect(unobserve).not.toHaveBeenCalledWith(host);
+    expect(disconnect).not.toHaveBeenCalled();
+    notify([box(host, 695), box(a.table)]);
+    expect(counts()).toEqual([1, 2, 1]);
+    expect(a.table.style.getPropertyValue('--table-frame')).toBe('');
+    expect(c.table.style.getPropertyValue('--table-frame')).toBe('695px');
+  } finally {
+    a.done();
+    b.done();
+    c.done();
+  }
+  expect(unobserve).toHaveBeenCalledWith(host);
+  expect(disconnect).toHaveBeenCalledTimes(1);
+  const next = reply();
+  try {
+    expect(resize).not.toBe(notify);
+    notify([box(host), box(next.table)]);
+    expect(next.read).not.toHaveBeenCalled();
+    resize([box(host)]);
+    expect(next.read).toHaveBeenCalledOnce();
+  } finally {
+    next.done();
+  }
+});
+
+it('drops a scheduled write if its reply closed between the last read and the first write', () => {
+  const a = reply();
+  const b = reply();
+  b.read.mockImplementationOnce(() => { a.done(); return 620; });
+  try {
+    resize([box(host)]);
+    expect(a.read).toHaveBeenCalledOnce();
+    expect(a.table.hasAttribute('tabindex')).toBe(false);
+    expect(a.table.style.getPropertyValue('--table-width')).toBe('');
+    expect(b.table.tabIndex).toBe(0);
+  } finally {
+    a.done();
+    b.done();
+  }
+});
+
+it('keeps observers independent across documents and ignores old callbacks after cleanup', () => {
+  const a = reply();
+  const first = resize;
+  const other = document.implementation.createHTMLDocument().body;
+  const b = reply(other);
+  const second = resize;
+  b.size.content = 390;
+  try {
+    expect(second).not.toBe(first);
+    first([box(host), box(b.table)]);
+    expect(a.read).toHaveBeenCalledOnce();
+    expect(b.read).not.toHaveBeenCalled();
+    a.done();
+    first();
+    second([box(other, 800)]);
+    expect(a.read).toHaveBeenCalledOnce();
+    expect(b.read).toHaveBeenCalledOnce();
+    expect(b.table.style.getPropertyValue('--table-frame')).toBe('800px');
+  } finally {
+    a.done();
+    b.done();
+  }
+  expect(disconnect).toHaveBeenCalledTimes(2);
+});
+
+it('measures synchronously without an observer and removes only the disposed resize listener', () => {
+  vi.stubGlobal('ResizeObserver', undefined);
+  const a = reply();
+  const b = reply();
+  try {
+    expect(a.table.tabIndex).toBe(0);
+    expect(b.read).toHaveBeenCalledOnce();
+    a.done();
+    b.size.content = 1350;
+    window.dispatchEvent(new Event('resize'));
+    expect(a.read).toHaveBeenCalledOnce();
+    expect(b.read).toHaveBeenCalledTimes(2);
+    expect(b.table.hasAttribute('data-table-wide')).toBe(true);
+    b.table.focus();
+    expect(key(b.table, 'End')).toBe(true);
+    expect(b.table.scrollLeft).toBe(960);
+  } finally {
+    a.done();
+    b.done();
+  }
+  window.dispatchEvent(new Event('resize'));
+  expect(b.read).toHaveBeenCalledTimes(2);
 });

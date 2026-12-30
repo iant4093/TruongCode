@@ -27,7 +27,10 @@ impl Host {
         match self.apply_saved_draft(&mut panel, action) {
             Ok(()) if action != Action::Copy => self.state.overlay = Overlay::SavedDrafts(panel),
             Ok(()) => {}
-            Err(message) => self.state.push_notice(NoticeKind::Warning, message),
+            Err(message) => {
+                self.state.picker_barrier |= action.reading();
+                self.state.push_notice(NoticeKind::Warning, message);
+            }
         }
     }
 
@@ -53,6 +56,8 @@ impl Host {
         let armed = panel.armed(self.state.transcript_epoch);
         let allowed = match action {
             Action::Load | Action::Review => panel.mode == Mode::List,
+            Action::Read => panel.mode == Mode::List && armed,
+            Action::ReadPage(_) => panel.can_read_page(self.state.transcript_epoch),
             Action::Preview => panel.mode == Mode::List && panel.marked() && armed,
             Action::Copy => {
                 armed
@@ -71,7 +76,7 @@ impl Host {
         let chosen = candidate.as_ref().or(selected);
         if !matches!(action, Action::Load | Action::Delete) {
             let row = chosen.filter(|entry| entry.valid()).ok_or(store::STALE)?;
-            if row.marked() {
+            if row.marked() || action.reading() {
                 let mut labels = Vec::new();
                 for (_, worker, label) in row.labels() {
                     labels.push(label);
@@ -102,7 +107,9 @@ impl Host {
                 {
                     return Err(store::STALE);
                 }
-                self.check_excerpt_text(&labels)?;
+                if !labels.is_empty() {
+                    self.check_excerpt_text(&labels)?;
+                }
                 if !self.runtime.can_forward_verbatim(&row.text) {
                     return Err(BLOCKED);
                 }
@@ -115,6 +122,14 @@ impl Host {
             action,
             chosen,
         )?;
+        if action == Action::Read {
+            panel.begin_read();
+            return Ok(());
+        }
+        if let Action::ReadPage(down) = action {
+            panel.turn_page(self.state.transcript_epoch, down);
+            return Ok(());
+        }
         if action == Action::Preview {
             panel.disarm();
             panel.mode = Mode::Restore;

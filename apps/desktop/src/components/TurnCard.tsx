@@ -219,6 +219,7 @@ function focusPromptToggle(bubble: Element | null) {
 // Stable message IDs on ordinary text keep target lookup independent of
 // the search UI, so opening it needn't rerender each saved reply.
 const Finding = createContext(false);
+const PromptMeasurements = createContext<((read: () => void) => void) | null>(null);
 
 interface TranscriptProps {
   children: ReactNode;
@@ -245,6 +246,22 @@ export class TranscriptTurns extends Component<TranscriptProps, MountState, Find
   private yielded = 0;
   private anchoredHeight?: number;
 
+  // A later reply can still add table and syntax styles during its layout
+  // effects. Read all newly mounted prompts after those writes, before
+  // restoring the reader's position. A child-only commit measures in place.
+  private collecting = true;
+  private readonly prompts: (() => void)[] = [];
+  private readonly measurePrompt = (read: () => void) => {
+    if (this.collecting) this.prompts.push(read);
+    else read();
+  };
+
+  private measurePrompts() {
+    this.collecting = false;
+    for (const read of this.prompts) read();
+    this.prompts.length = 0;
+  }
+
   // Only the resize already anchored by this prepend is handled. Late
   // changes from a live reply, wrapping or highlighting must still follow.
   takeAnchoredResize(scroller: HTMLElement) {
@@ -263,7 +280,10 @@ export class TranscriptTurns extends Component<TranscriptProps, MountState, Find
     return pending && (props.finding || !canContinue(pending, props.stage)) ? { pending: null } : null;
   }
 
-  componentDidMount() { this.schedule(); }
+  componentDidMount() {
+    this.measurePrompts();
+    this.schedule();
+  }
 
   private schedule() {
     const { pending } = this.state;
@@ -300,7 +320,10 @@ export class TranscriptTurns extends Component<TranscriptProps, MountState, Find
     this.frame = undefined;
   }
 
-  componentWillUnmount() { this.cancel(); }
+  componentWillUnmount() {
+    this.prompts.length = 0;
+    this.cancel();
+  }
 
   // Commands that inspect the DOM synchronously need the complete prompt
   // order before choosing a target. Never move focus or start new reads.
@@ -309,6 +332,7 @@ export class TranscriptTurns extends Component<TranscriptProps, MountState, Find
   }
 
   getSnapshotBeforeUpdate(_props: TranscriptProps, previous: MountState) {
+    this.collecting = true;
     // Find has its own pre-commit anchor, including prompt folds.
     if (!previous.pending || previous.pending === this.state.pending || this.props.finding) return null;
     // A short wheel movement can stay inside the follow threshold. Older
@@ -321,6 +345,7 @@ export class TranscriptTurns extends Component<TranscriptProps, MountState, Find
   }
 
   componentDidUpdate(_props: TranscriptProps, _state: MountState, position: FindPosition | null) {
+    this.measurePrompts();
     if (this.preparing !== this.state.pending) this.preparing = undefined;
     const scroller = this.props.scroller?.current;
     if (position && scroller && restoreFindPosition(scroller, position) && this.props.following) {
@@ -334,15 +359,17 @@ export class TranscriptTurns extends Component<TranscriptProps, MountState, Find
     const { finding, children } = this.props;
     const { pending } = this.state;
     return (
-      <Finding value={finding}>
-        <div className="turns" data-turn-start={pending?.start} aria-busy={pending ? true : undefined}
-          onWheelCapture={pending ? event => {
-            if (event.isTrusted && event.deltaY) this.yieldToInput();
-          } : undefined}
-        >
-          {pending && Array.isArray(children) ? children.slice(pending.start) : children}
-        </div>
-      </Finding>
+      <PromptMeasurements value={this.measurePrompt}>
+        <Finding value={finding}>
+          <div className="turns" data-turn-start={pending?.start} aria-busy={pending ? true : undefined}
+            onWheelCapture={pending ? event => {
+              if (event.isTrusted && event.deltaY) this.yieldToInput();
+            } : undefined}
+          >
+            {pending && Array.isArray(children) ? children.slice(pending.start) : children}
+          </div>
+        </Finding>
+      </PromptMeasurements>
     );
   }
 }
@@ -484,6 +511,7 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
   const id = useId();
   const body = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
+  const measurePrompt = use(PromptMeasurements);
   const pending = useRef<{ previousTop?: number; select?: boolean } | null>(null);
   const scope = useMemo(() => Symbol(), [folds, text, request?.id, request?.createdAt,
     request?.attachments, request?.images, request?.steered]);
@@ -534,17 +562,22 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
   useLayoutEffect(() => {
     const node = body.current;
     if (!node || long || quotes) return;
+    let active = true;
     function measure() {
-      if (!node) return;
+      if (!active || !node || body.current !== node) return;
       const line = Number.parseFloat(getComputedStyle(node).lineHeight);
       setWrapped(line > 0 && node.offsetHeight > 12 * line + 1);
     }
-    measure();
-    if (typeof ResizeObserver === 'undefined') return;
+    if (typeof ResizeObserver === 'undefined') return measure();
+    if (measurePrompt) measurePrompt(measure);
+    else measure();
     const observer = new ResizeObserver(measure);
     observer.observe(node);
-    return () => observer.disconnect();
-  }, [long, text, quotes]);
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  }, [long, text, quotes, measurePrompt]);
 
   useLayoutEffect(() => {
     const intent = pending.current;

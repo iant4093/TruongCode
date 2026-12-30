@@ -1,6 +1,7 @@
 // T92 — copy / export a real unified patch from Review data.
 //
-// Every `ReviewFile.diff` produced by the host is a complete single-file
+// Use the exact host patch where a session preview hides CRLF changes.
+// Each complete file section is a single-file
 // unified patch (`git diff` output: `diff --git`, `---`, `+++`, hunks, plus
 // `new file mode` / `rename from` / `rename to` headers for Git sources).
 // Building the review patch is therefore a lossless concatenation of the
@@ -131,7 +132,10 @@ function appendPart(text: string, part: string): string {
  * Build the unified patch for a set of review files (the whole review, or one
  * `[file]` for Copy/Export file patch). Pure and deterministic.
  */
-export function buildReviewPatch(files: readonly ReviewFile[]): ReviewPatchBuild {
+export function buildReviewPatch(
+  files: readonly ReviewFile[],
+  exact?: Readonly<Record<string, string>>,
+): ReviewPatchBuild {
   let text = '';
   let included = 0;
   let binary = 0;
@@ -139,7 +143,12 @@ export function buildReviewPatch(files: readonly ReviewFile[]): ReviewPatchBuild
   let skipped = 0;
   for (const file of files) {
     if (file.truncated) truncated += 1;
-    const part = filePatchPart(file);
+    // A repository can contain files called constructor or __proto__.
+    // Never use a preview hunk when the exact patch exceeded its budget.
+    const raw = !file.binary && exact ? Object.getOwnPropertyDescriptor(exact, file.path) : undefined;
+    const part = !raw ? filePatchPart(file)
+      : typeof raw.value === 'string' && raw.value.startsWith('diff --git ') && raw.value.endsWith('\n')
+        ? { text: raw.value, binary: false } : null;
     if (part === null) {
       skipped += 1;
       continue;
