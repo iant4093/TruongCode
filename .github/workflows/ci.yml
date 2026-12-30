@@ -11,9 +11,9 @@ on:
         type: boolean
         default: false
       macos_compat:
-        description: Use the alternate macOS 15 Apple Silicon runner pool
+        description: Use the macOS 15 Apple Silicon release pool (uncheck for macos-latest)
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -82,9 +82,9 @@ jobs:
       matrix:
         include:
           - name: macOS
-            # Keep releases on the same image as preflight. Retain a second
-            # Apple Silicon pool for manual runs when capacity is limited.
-            os: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_compat && 'macos-15' || 'macos-latest' }}
+            # Pin automatic releases and their default preflight to the
+            # same Apple Silicon image. PRs still exercise macos-latest.
+            os: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.macos_compat)) && 'macos-15' || 'macos-latest' }}
             bundles: app,dmg
             host: aarch64-apple-darwin
             arch: arm64
