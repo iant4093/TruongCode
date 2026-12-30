@@ -3479,6 +3479,43 @@ mod pending_steers {
     }
 
     #[tokio::test]
+    async fn pending_steer_reads_buffered_keys_before_a_tick_can_reveal_restart() {
+        for mini in [true, false] {
+            let (_fixture, mut host, endpoint, release) = held_turn().await;
+            host.state.mini_replay = mini.then_some(3);
+            direct(&mut host, "one correction").await;
+            press(&mut host, ctrl('s')).await;
+            let small = display(&mut host, 50, 11);
+            assert!(
+                small.contains("Ctrl+U Restore") && !small.contains("Stop and run"),
+                "{small}"
+            );
+            assert!(!host.awaiting_confirmation_frame());
+            // The physical window has grown. A clock tick can redraw before
+            // the resize event, with a key waiting from the smaller frame.
+            assert!(host.drain_before_redraw(), "Mini={mini}");
+            press(&mut host, ctrl('y')).await;
+            assert!(!host.runner.is_cancelled() && host.steer_restart.is_none());
+            assert_eq!(host.runner.pending_steers(), 1);
+            assert_eq!(endpoint.turn_requests().len(), 1);
+            let large = display(&mut host, 108, 31);
+            assert!(large.contains("Ctrl+Y Stop and run this steer"), "{large}");
+            assert!(host.drain_before_redraw());
+            assert!(!host.runner.is_cancelled() && host.steer_restart.is_none());
+            press(&mut host, ctrl('y')).await;
+            assert!(host.runner.is_cancelled() && host.steer_restart.is_some());
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+            release.send(()).unwrap();
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+            let requests = endpoint.turn_requests();
+            assert_eq!(requests.len(), 2);
+            assert!(!requests[0].contains("one correction"));
+            assert_eq!(requests[1].matches("one correction").count(), 1);
+            endpoint.shutdown();
+        }
+    }
+
+    #[tokio::test]
     async fn restart_requires_one_visible_plain_draft_and_a_fresh_confirmation() {
         let (_fixture, mut host, endpoint, release) = held_turn().await;
         direct(&mut host, "only this steer").await;

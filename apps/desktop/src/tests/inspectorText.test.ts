@@ -34,6 +34,22 @@ describe('Inspector text policy', () => {
     }
   });
 
+  it('uses the same local output checks for explicit shell cwd and workdir', () => {
+    for (const workspace of ['/work', 'C:/work']) {
+      const shell = (fields: Record<string, unknown>) =>
+        inspectorSource({ ...row, arguments: { command: 'cargo test', ...fields } }, 'output', workspace);
+      for (const cwd of ['.', 'src', 'src/test folder']) {
+        expect(shell({ cwd })?.copy).toBe(true);
+        expect(shell({ cwd })).toEqual(shell({ workdir: cwd }));
+      }
+      for (const cwd of ['', '   ', null, false, 1, [], '../other', 'src/.hidden', 'credentials', '/outside']) {
+        expect(shell({ cwd })).toEqual({ pane: 'output', text: row.output, copy: false });
+      }
+      expect(shell({ cwd: 'src', workdir: 'src' })?.copy).toBe(false);
+      expect(shell({ cwd: 'src', workdir: null })?.copy).toBe(false);
+    }
+  });
+
   it('excludes jobs, nonlocal or ambiguous sources and protected documents', () => {
     const changes: Partial<ToolStepView>[] = [
       { messageId: null }, { resultId: 'm' }, { resultId: undefined },

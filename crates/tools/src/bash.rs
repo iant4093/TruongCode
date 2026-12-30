@@ -287,7 +287,7 @@ struct BashArgs {
     command: String,
     #[serde(default, alias = "timeout")]
     timeout_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "cwd")]
     workdir: Option<String>,
     #[serde(default)]
     background: bool,
@@ -371,6 +371,17 @@ impl Tool for BashTool {
             return Err(ToolError::InvalidArguments(
                 "The shell is selected by the application. Omit shell and use the advertised command syntax.".into(),
             ));
+        }
+        // Models sometimes carry over "cwd" from another shell schema.
+        // Never silently run in the session directory when one was requested.
+        if let Some(cwd) = args.get("cwd") {
+            if args.get("workdir").is_some()
+                || cwd.as_str().is_none_or(|path| path.trim().is_empty())
+            {
+                return Err(ToolError::InvalidArguments(
+                    "Specify a single nonempty working directory using workdir.".into(),
+                ));
+            }
         }
         let args: BashArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;

@@ -1746,6 +1746,9 @@ impl Host {
             || self.state.question_page.is_some()
             || self.state.restored_review().is_some()
             || self.state.painted_tool.is_some()
+            // The narrow view has been painted but may hide Stop and run.
+            // Handle queued keys before a tick or resize reveals that action.
+            || matches!(self.state.overlay, Overlay::PendingSteers(_))
     }
 
     /// Delay the first *armed* frame while terminal input predates it.

@@ -22,10 +22,14 @@ function copyable(tool: ToolStepView, workspace: string) {
   if (typeof tool.arguments !== 'object' || !tool.arguments || Array.isArray(tool.arguments)) return false;
   const args = tool.arguments as Record<string, unknown>;
   if (tool.name === 'bash') {
+    // Inspect the original arguments, including the model's alternate
+    // spelling. Ambiguous or malformed history has no bulk copy action.
+    if ('cwd' in args && ('workdir' in args || typeof args.cwd !== 'string' || !args.cwd.trim())) return false;
+    const directory = args.cwd ?? args.workdir;
     if (typeof args.command !== 'string' || !recallableCommand(args.command) ||
         (args.background !== undefined && args.background !== false) || args.yield_ms != null ||
-        (args.workdir != null && args.workdir !== '.' &&
-          (typeof args.workdir !== 'string' || !visibleWorkspacePath(workspace, args.workdir)))) return false;
+        (directory != null && directory !== '.' &&
+          (typeof directory !== 'string' || !visibleWorkspacePath(workspace, directory)))) return false;
   } else if (tool.name === 'read') {
     if (typeof args.path !== 'string' || !visibleWorkspacePath(workspace, args.path)) return false;
   } else return false;

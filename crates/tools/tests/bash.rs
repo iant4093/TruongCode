@@ -392,6 +392,105 @@ fn definition_and_contract_metadata() {
 }
 
 #[tokio::test]
+async fn cwd_alias_uses_the_reviewed_directory_relative_to_the_session() {
+    let temp = TempDir::new().unwrap();
+    let (mut ctx, requester) = allow_context(&temp);
+    ctx.working_dir = temp.path().join("session");
+    let folder = ctx.working_dir.join("test folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let tool = BashTool::new();
+    let cmd = "echo visited > cwd-marker.txt";
+    let output = tool
+        .execute(json!({"command":cmd,"cwd":"test folder"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(output.metadata["exit_code"], 0, "{}", output.content);
+    assert!(folder.join("cwd-marker.txt").is_file());
+    assert!(!ctx.working_dir.join("cwd-marker.txt").exists());
+    assert!(!temp.path().join("cwd-marker.txt").exists());
+    let recorded = requester.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].action, PermissionAction::Shell);
+    assert_eq!(
+        recorded[0].target,
+        format!(
+            "{cmd}\n[workdir: {}]",
+            opencode_core::normalize_path(&folder)
+        )
+    );
+    assert!(tool.definition().parameters["properties"]
+        .get("cwd")
+        .is_none());
+}
+
+#[tokio::test]
+async fn cwd_alias_never_falls_back_on_ambiguous_invalid_or_unavailable_directories() {
+    let temp = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let (ctx, requester) = allow_context(&temp);
+    let tool = BashTool::new();
+    let command = "echo should-not-run";
+    for args in [
+        json!({"command":command,"cwd":null}),
+        json!({"command":command,"cwd":false}),
+        json!({"command":command,"cwd":42}),
+        json!({"command":command,"cwd":{}}),
+        json!({"command":command,"cwd":""}),
+        json!({"command":command,"cwd":"  "}),
+        json!({"command":command,"workdir":".","cwd":"."}),
+        json!({"command":command,"workdir":null,"cwd":"."}),
+        json!({"command":command,"workdir":".","cwd":"other","background":true}),
+    ] {
+        assert!(matches!(
+            tool.execute(args, &ctx).await,
+            Err(ToolError::InvalidArguments(_))
+        ));
+    }
+    for dir in [outside.path(), Path::new("missing")] {
+        assert!(tool
+            .execute(json!({"command":command,"cwd":dir}), &ctx)
+            .await
+            .is_err());
+    }
+    assert!(requester.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn cwd_alias_and_workdir_have_identical_denial_mode_and_cancel_behavior() {
+    let temp = TempDir::new().unwrap();
+    let requester = Arc::new(StubPermissionRequester::new(PermissionDecision::Deny));
+    let mut ctx = context(
+        &temp,
+        requester.clone(),
+        AgentMode::Build,
+        CancellationToken::new(),
+    );
+    let tool = BashTool::new();
+    let command = "echo no > denied.txt";
+    let a = json!({"command":command,"cwd":"."});
+    let b = json!({"command":command,"workdir":"."});
+    let err = tool.execute(a.clone(), &ctx).await.unwrap_err();
+    assert!(matches!(err, ToolError::PermissionDenied { .. }));
+    assert_eq!(err, tool.execute(b, &ctx).await.unwrap_err());
+    assert_eq!(requester.recorded().len(), 2);
+    for mode in [AgentMode::Plan, AgentMode::Explore] {
+        ctx.agent_mode = mode;
+        assert!(matches!(
+            tool.execute(a.clone(), &ctx).await,
+            Err(ToolError::Unsupported(_))
+        ));
+    }
+    assert_eq!(requester.recorded().len(), 2);
+    let (ctx, _) = allow_context(&temp);
+    ctx.cancel.cancel();
+    assert!(matches!(
+        tool.execute(a, &ctx).await,
+        Err(ToolError::Cancelled)
+    ));
+    assert!(!temp.path().join("denied.txt").exists());
+}
+
+#[tokio::test]
 async fn invalid_arguments_return_invalid_arguments_without_side_effects(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;
