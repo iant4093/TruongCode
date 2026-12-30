@@ -390,3 +390,71 @@ async fn a_reviewed_explicit_model_still_wins_for_the_agent_and_worker() {
         provider.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_turns_refuse_a_repointed_provider_before_and_after_build() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("ORIGINAL"))]).await;
+    let changed = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.clone().unwrap();
+    let original = std::fs::read_to_string(&path).unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    for existing in [false, true] {
+        if existing {
+            runtime.new_session().await.unwrap();
+        }
+        let before = runtime.bootstrap().await.unwrap();
+        for during_build in [false, true] {
+            for action in ["plain", "target", "child"] {
+                if !existing && action == "target" {
+                    continue;
+                }
+                if during_build {
+                    let path = path.clone();
+                    let other = changed.base_url.clone();
+                    runtime
+                        .after_next_turn_build(move || write_models(&path, &other))
+                        .await;
+                } else {
+                    write_models(&path, &changed.base_url);
+                }
+                let result = match action {
+                    "target" => {
+                        runtime
+                            .send_prompt_to_session(
+                                &before.session.as_ref().unwrap().id.to_string(),
+                                "PRIVATE_REQUEST",
+                            )
+                            .await
+                    }
+                    "child" => {
+                        runtime
+                            .send_prompt_command(
+                                "PRIVATE_REQUEST",
+                                Vec::new(),
+                                Some(t91_overrides(Some("build"), None, true)),
+                            )
+                            .await
+                    }
+                    _ => runtime.send_prompt("PRIVATE_REQUEST").await,
+                };
+                std::fs::write(&path, &original).unwrap();
+                private_refusal(&result.unwrap_err());
+                unchanged(&runtime, &before, &provider).await;
+                assert_eq!(changed.request_count(), 0);
+            }
+        }
+    }
+    // Editing a different model cannot invalidate the route we approved.
+    let edited = original.replace("context_window = 100000", "context_window = 108000");
+    assert_ne!(edited, original);
+    std::fs::write(&path, &edited).unwrap();
+    runtime.send_prompt("Reviewed").await.unwrap();
+    let after = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(t91_has_text(&after.messages, "ORIGINAL"));
+    assert_eq!(t91_turn_requests(&provider).len(), 1);
+    assert_eq!(changed.request_count(), 0);
+    runtime.shutdown().await;
+    changed.shutdown().await;
+    provider.shutdown().await;
+}

@@ -24,6 +24,9 @@ pub struct RunSelection {
     agent: Option<String>,
     archived: bool,
     source: Weak<Mutex<Connection>>,
+    // Only a foreground picker tolerates an independently generated title.
+    // A CLI continuation still reviews the exact displayed session record.
+    live_revision: Option<Uuid>,
 }
 
 fn archived(db: &Connection, id: Uuid) -> Result<bool, StorageError> {
@@ -137,6 +140,31 @@ impl SqliteRepository {
             agent,
             archived,
             source: Arc::downgrade(&self.connection),
+            live_revision: None,
+        }))
+    }
+
+    /// Pin an already active primary before checking the model and agent files.
+    /// A title can finish asynchronously, even after the first answer has
+    /// been displayed. Preserve it while rejecting any change of conversation.
+    pub fn review_active_selection(
+        &self,
+        expected: &SessionRecord,
+        workspace: &str,
+        current_agent: Option<&str>,
+    ) -> Result<Option<RunSelection>, StorageError> {
+        if workspace.trim().is_empty() || expected.workspace_path != workspace {
+            return Ok(None);
+        }
+        let Some(revision) = self.review_submission(expected, current_agent)? else {
+            return Ok(None);
+        };
+        Ok(Some(RunSelection {
+            session: expected.clone(),
+            agent: current_agent.map(str::to_owned),
+            archived: false,
+            source: Arc::downgrade(&self.connection),
+            live_revision: Some(revision),
         }))
     }
 
@@ -161,10 +189,22 @@ impl SqliteRepository {
                     && review.archive_current(&tx)?
                     && crate::session_agents::get_agent(&tx, id)?.as_deref() == expected_agent)
             };
-        if !matches(&review.session, review.agent())? {
+        let mut row = review.session.clone();
+        if let Some(stamp) = review.live_revision {
+            if super::chat_window::revision::current(&tx, id)? != Some(stamp) {
+                return Ok(None);
+            }
+            let Some(current) = select_session(&tx, id)? else {
+                return Ok(None);
+            };
+            if current.title != row.title {
+                row.title = current.title;
+                row.updated_at = current.updated_at;
+            }
+        }
+        if !matches(&row, review.agent())? {
             return Ok(None);
         }
-        let mut row = review.session.clone();
         let update = row.mode != mode || row.model_id != model;
         if update {
             row = Self::update_fields_on(&tx, row, None, Some(mode), Some(model.to_owned()))?;
@@ -207,6 +247,118 @@ impl SqliteRepository {
 mod tests {
     use super::*;
     use crate::repository::NewSession;
+
+    #[test]
+    fn active_selection_preserves_a_late_title_without_relaxing_cli_review() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("history.db");
+        let db = SqliteRepository::open(&file).unwrap();
+        let writer = SqliteRepository::open(&file).unwrap();
+        for early in [false, true] {
+            let row = db
+                .create_session_with_settings(
+                    &NewSession::new("/project", "old"),
+                    Some("reader"),
+                    None,
+                )
+                .unwrap();
+            let launch = db
+                .review_run_selection(&row, "/project", false)
+                .unwrap()
+                .unwrap();
+            if early {
+                writer.update_session_title(row.id, "Generated").unwrap();
+            }
+            let active = db
+                .review_active_selection(&row, "/project", Some("reader"))
+                .unwrap()
+                .unwrap();
+            if !early {
+                writer.update_session_title(row.id, "Generated").unwrap();
+            }
+            let switch = |repo: &SqliteRepository, review: &RunSelection| {
+                repo.apply_run_selection(review, AgentMode::Plan, &row.model_id, Some("asker"))
+                    .unwrap()
+            };
+            assert!(switch(&db, &launch).is_none());
+            assert!(switch(&writer, &active).is_none());
+            let result = switch(&db, &active).unwrap();
+            assert_eq!(result.title, "Generated");
+            assert_eq!(result.mode, AgentMode::Plan);
+            assert_eq!(writer.get_session(row.id).unwrap().as_ref(), Some(&result));
+            assert_eq!(
+                writer.get_session_agent(row.id).unwrap().as_deref(),
+                Some("asker")
+            );
+            assert!(switch(&db, &active).is_none());
+        }
+    }
+
+    #[test]
+    fn title_change_does_not_hide_reverted_route_or_history_changes_during_a_pick() {
+        use opencode_core::{Message, Role};
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("history.db");
+        let db = SqliteRepository::open(&file).unwrap();
+        let writer = SqliteRepository::open(&file).unwrap();
+        for change in ["agent", "model", "mode", "archive", "history"] {
+            let row = db
+                .create_session_with_settings(
+                    &NewSession::new("/project", "old"),
+                    Some("reader"),
+                    None,
+                )
+                .unwrap();
+            let id = row.id;
+            assert!(db
+                .review_active_selection(&row, "/elsewhere", Some("reader"))
+                .unwrap()
+                .is_none());
+            assert!(db
+                .review_active_selection(&row, "/project", None)
+                .unwrap()
+                .is_none());
+            let pick = db
+                .review_active_selection(&row, "/project", Some("reader"))
+                .unwrap()
+                .unwrap();
+            match change {
+                "agent" => {
+                    writer.set_session_agent(id, Some("other")).unwrap();
+                    writer.set_session_agent(id, Some("reader")).unwrap();
+                }
+                "model" => {
+                    writer.update_session_model(id, "changed").unwrap();
+                    writer.update_session_model(id, &row.model_id).unwrap();
+                }
+                "mode" => {
+                    writer.update_session_mode(id, AgentMode::Plan).unwrap();
+                    writer.update_session_mode(id, row.mode).unwrap();
+                }
+                "archive" => {
+                    writer.set_session_archived(id, true).unwrap();
+                    writer.set_session_archived(id, false).unwrap();
+                }
+                _ => {
+                    writer
+                        .append_message(&Message::text(id, Role::User, "another turn", 123))
+                        .unwrap();
+                }
+            }
+            writer.update_session_title(id, "New title").unwrap();
+            assert!(
+                db.apply_run_selection(&pick, row.mode, &row.model_id, Some("asker"))
+                    .unwrap()
+                    .is_none(),
+                "{change}"
+            );
+            assert_eq!(
+                writer.get_session_agent(id).unwrap().as_deref(),
+                Some("reader")
+            );
+            assert_eq!(writer.get_session(id).unwrap().unwrap().title, "New title");
+        }
+    }
 
     #[test]
     fn run_selection_checks_the_agent_archive_and_connection_even_without_an_override() {

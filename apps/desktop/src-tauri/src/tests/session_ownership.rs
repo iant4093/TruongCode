@@ -730,3 +730,131 @@ async fn immediate_followup_preserves_a_title_committed_during_runner_admission(
     host.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_commands_cannot_start_in_an_archived_or_changed_primary() {
+    for timing in ["already", "building", "writing", "mode", "history", "agent"] {
+        let provider = MockProvider::start(Vec::new()).await;
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let (host, _) = start_runtime(&fixture).await;
+        let parent = host.new_session().await.unwrap().session;
+        let id = parent.id;
+        let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+        let writer = db.clone();
+        let change = move || match timing {
+            "mode" => {
+                writer.update_session_mode(id, AgentMode::Plan).unwrap();
+            }
+            "history" => {
+                writer
+                    .append_message(&Message::text(id, Role::User, "concurrent", 1))
+                    .unwrap();
+            }
+            "agent" => {
+                writer.set_session_agent(id, Some("other")).unwrap();
+            }
+            _ => writer.set_session_archived(id, true).unwrap(),
+        };
+        match timing {
+            "already" => change(),
+            "building" => host.after_next_turn_build(change).await,
+            _ => host.before_next_prompt_write(change).await,
+        }
+        let result = host
+            .send_prompt_command(
+                "child request",
+                Vec::new(),
+                Some(t91_overrides(Some("build"), None, true)),
+            )
+            .await;
+        assert!(result.is_err(), "{timing}");
+        assert_eq!(provider.request_count(), 0, "{timing}");
+        assert!(host.running_turns_debug().await.is_empty(), "{timing}");
+        let rows = db.list_sessions().unwrap();
+        assert_eq!(rows.len(), 1, "{timing}");
+        assert_eq!(rows[0].id, id);
+        let messages = db.load_messages(id).unwrap();
+        assert_eq!(messages.len(), usize::from(timing == "history"), "{timing}");
+        if timing == "history" {
+            assert_eq!(messages[0].parts, [MessagePart::text("concurrent")]);
+        }
+        host.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_refusal_rolls_back_only_unclaimed_child_drafts() {
+    for change in [false, true] {
+        let provider = MockProvider::start(Vec::new()).await;
+        let other = MockProvider::start(Vec::new()).await;
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let (host, _) = start_runtime(&fixture).await;
+        let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+        let writer = db.clone();
+        let path = fixture.paths.model_catalog.clone().unwrap();
+        let redirect = other.base_url.clone();
+        host.before_next_prompt_write(move || {
+            if change {
+                let child = writer
+                    .list_sessions()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.parent_id.is_some())
+                    .unwrap();
+                writer
+                    .update_session_title(child.id, "Adopted worker")
+                    .unwrap();
+            } else {
+                write_models(&path, &redirect);
+            }
+        })
+        .await;
+        assert!(host
+            .send_prompt_command(
+                "child request",
+                Vec::new(),
+                Some(t91_overrides(Some("build"), None, true))
+            )
+            .await
+            .is_err());
+        let rows = db.list_sessions().unwrap();
+        assert_eq!(rows.len(), if change { 2 } else { 0 });
+        let snapshot = host.bootstrap().await.unwrap();
+        assert_eq!(snapshot.session.is_some(), change);
+        assert!(snapshot.messages.is_empty());
+        if change {
+            assert!(rows
+                .iter()
+                .any(|row| row.parent_id.is_some() && row.title == "Adopted worker"));
+        }
+        assert!(!snapshot.busy);
+        assert_eq!(provider.request_count(), 0);
+        assert_eq!(other.request_count(), 0);
+        host.shutdown().await;
+        other.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_default_provider_at_first_write_preserves_the_existing_transcript() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let other = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (host, _) = start_runtime(&fixture).await;
+    let parent = host.new_session().await.unwrap().session;
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let path = fixture.paths.model_catalog.clone().unwrap();
+    let redirect = other.base_url.clone();
+    host.before_next_prompt_write(move || write_models(&path, &redirect))
+        .await;
+    assert!(host.send_prompt("private draft").await.is_err());
+    assert!(db.load_messages(parent.id).unwrap().is_empty());
+    assert!(host.running_turns_debug().await.is_empty());
+    assert_eq!(provider.request_count(), 0);
+    assert_eq!(other.request_count(), 0);
+    host.shutdown().await;
+    other.shutdown().await;
+    provider.shutdown().await;
+}

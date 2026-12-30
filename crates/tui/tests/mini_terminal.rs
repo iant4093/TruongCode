@@ -29,6 +29,8 @@ mod question_all;
 mod compact_prompts;
 #[path = "mini_terminal/composer_drag.rs"]
 mod composer_drag;
+#[path = "mini_terminal/history.rs"]
+mod history;
 
 #[path = "mini_terminal/completion_choices.rs"]
 mod completion_choices;
@@ -94,6 +96,8 @@ mod mention_skills;
 mod mono_replay;
 #[path = "mini_terminal/overview.rs"]
 mod overview;
+#[path = "mini_terminal/palette.rs"]
+mod palette;
 #[path = "mini_terminal/permission_choices.rs"]
 mod permission_choices;
 #[path = "mini_terminal/permission_feedback.rs"]
@@ -14817,10 +14821,10 @@ fn terminal_session_literal_paste_needs_the_full_identity_and_fresh_enter_in_bot
         term.wait("Commands");
         term.wait("\x1b[?25l");
         term.send(format!("\x1b[200~{marker}\x1b[201~").as_bytes());
-        term.wait("@session:");
-        term.wait("\x1b[?25l");
-        // A UUID can share individual cells with the placeholder and
-        // Ratatui skips unchanged cells. Verify both rows after a full paint.
+        // Even the prefix shares cells with the placeholder. Verify the
+        // complete pasted identity on the incremental screen, then require
+        // the same identity and action after a full redraw.
+        WorkbenchScreen::new().wait(&mut term, &[&marker, "Find session by ID"]);
         term.resize(34, 112);
         term.wait(&marker);
         term.wait("Find session by ID");

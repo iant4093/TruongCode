@@ -5,6 +5,8 @@ use opencode_core::{Message, MessagePart, Role};
 use rusqlite::{Connection, TransactionBehavior};
 use uuid::Uuid;
 
+mod child;
+
 fn primary(db: &Connection, expected: &SessionRecord) -> Result<bool, StorageError> {
     matches_primary(db, expected, false)
 }
@@ -260,7 +262,7 @@ impl SqliteRepository {
         {
             return Ok(false);
         }
-        self.commit_prompt(expected, stamp, message, None, true)
+        self.commit_prompt(expected, stamp, message, None, Origin::Submission)
     }
 
     /// Start or replace a goal and append its exact user-authored objective
@@ -294,7 +296,7 @@ impl SqliteRepository {
         {
             return Ok(false);
         }
-        self.commit_prompt(expected, stamp, message, goal, false)
+        self.commit_prompt(expected, stamp, message, goal, Origin::Exact)
     }
 
     fn commit_prompt(
@@ -303,8 +305,9 @@ impl SqliteRepository {
         stamp: Uuid,
         message: &Message,
         goal: Option<(Option<Uuid>, &SessionGoal)>,
-        allow_rename: bool,
+        origin: Origin,
     ) -> Result<bool, StorageError> {
+        let allow_rename = !matches!(origin, Origin::Exact);
         let mut db = self.lock()?;
         if db.is_readonly(rusqlite::MAIN_DB)? {
             return Ok(false);
@@ -321,6 +324,9 @@ impl SqliteRepository {
             }
         }
         let seq = append_message_row(&tx, message)?;
+        if matches!(origin, Origin::Interactive) {
+            recall::record(&tx, expected, message, seq)?;
+        }
         if !prompt_written(&tx, message, seq)? {
             return Err(StorageError::InvalidData {
                 column: "reviewed_prompt",
@@ -330,6 +336,14 @@ impl SqliteRepository {
         tx.commit()?;
         Ok(true)
     }
+}
+
+mod recall;
+
+enum Origin {
+    Exact,
+    Submission,
+    Interactive,
 }
 
 #[cfg(test)]

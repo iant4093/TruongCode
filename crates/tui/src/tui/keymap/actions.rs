@@ -3,7 +3,7 @@ use crate::tui::{
     completions::BuiltinCommand as B,
     display::Setting,
     input::{PromptGuard, TranscriptMotion},
-    state::RelativeSession,
+    state::{recall::Validator, RelativeSession},
     state::{AppState, Effect, NoticeKind, TabAction},
     terminal_commands::{Control, Request as TerminalRequest},
 };
@@ -40,6 +40,7 @@ impl AppState {
         key: KeyEvent,
         leader: bool,
         protect: PromptGuard<'_>,
+        recall: Option<Validator<'_>>,
     ) -> Option<Vec<Effect>> {
         if self.keymap.0.is_empty() || self.overlay.is_modal() {
             return None;
@@ -110,7 +111,7 @@ impl AppState {
         }
         self.reset_interrupt();
         self.suppress_repeat = !repeatable;
-        Some(self.run_binding(action, protect))
+        Some(self.run_binding(action, protect, recall))
     }
 
     pub(in crate::tui) fn cycle_recent_request(&mut self, reverse: bool) -> Vec<Effect> {
@@ -133,7 +134,12 @@ impl AppState {
         self.adjacent_prompt(false);
     }
 
-    fn run_binding(&mut self, action: Action, protect: PromptGuard<'_>) -> Vec<Effect> {
+    fn run_binding(
+        &mut self,
+        action: Action,
+        protect: PromptGuard<'_>,
+        recall: Option<Validator<'_>>,
+    ) -> Vec<Effect> {
         use Action::*;
         match action {
             PromptEditor => return self.editor_shortcut(),
@@ -241,7 +247,7 @@ impl AppState {
                     && self.overlay.is_none()
                     && !self.move_prompt_row(next, true)
                 {
-                    self.recall_prompt(next, !next, protect);
+                    self.recall_prompt(next, !next, recall, protect);
                 }
             }
             Export => return self.shortcut_picker(B::Export),

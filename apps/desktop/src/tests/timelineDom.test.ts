@@ -126,6 +126,33 @@ it('opens Timeline from the switcher and saves its controls without touching the
   expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Keep me');
 });
 
+it('opens high readability from search and preserves the selected width, draft and exact Find hits', async () => {
+  await mount({ timelineWidth: 'wide' }, { text: 'A request', reply: 'A **target** and another target.' });
+  const selector = '[role="switch"][aria-label="High readability"]';
+  const term = 'larger text';
+  expect(paletteSettings(term)[0]).toMatchObject({ tab: 'timeline', label: 'High readability' });
+  await type('.composer-input', 'My draft');
+  for (const enabled of [true, false]) {
+    await key('o', { code: 'KeyO', ctrlKey: true });
+    await type('.palette-search-input', term);
+    await click('.palette-setting-row[aria-label="High readability"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(get('#settings-tab-timeline').getAttribute('aria-selected')).toBe('true');
+    expect(get(selector).getAttribute('aria-checked')).toBe(String(!enabled));
+    await click(selector);
+    expect(get(selector).getAttribute('aria-checked')).toBe(String(enabled));
+    await click('.settings-back-link');
+    expect(loadPreferences()).toMatchObject({ timelineWidth: 'wide', highReadability: enabled, wrapCodeBlocks: false });
+    expect(get('.workbench-shell').hasAttribute('data-high-readability')).toBe(enabled);
+    expect(get('.workbench-shell').dataset.timelineWidth).toBe('wide');
+    expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('My draft');
+    await key('f', { code: 'KeyF', ctrlKey: true });
+    await type('.find-input', 'target');
+    expect(get('[data-find-status]').textContent).toBe('1 of 2');
+    await key('Escape', { code: 'Escape' }, get('.find-input'));
+  }
+});
+
 it('keeps session previews opt-in and leaves Enter and Shift+Enter navigation intact', async () => {
   await mount({}, { text: 'İX one İX two' });
   await key('f', { code: 'KeyF', ctrlKey: true });

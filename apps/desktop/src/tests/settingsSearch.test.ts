@@ -13,7 +13,16 @@ it('indexes only the three display panels and hides Sidebar in the top layout', 
   expect(display('layout').map(hit => [hit.group, hit.label])).toEqual([
     ['Layout', 'Interface layout'], ['Layout', 'Sidebar'], ['Layout', 'Remember panels per chat'],
   ]);
-  expect(display('timeline')).toHaveLength(10);
+  expect(display('timeline').map(hit => hit.label)).toEqual([
+    'Timeline detail', 'Timeline width', 'High readability', 'Turn tokens', 'Wrap code blocks',
+    'Wrap file lines', 'Wrap prose lines', 'Collapse long messages', 'Find previews',
+    'Scroll to bottom on send', 'Remember reading position',
+  ]);
+  for (const term of ['high readability', 'larger text', 'prose spacing']) {
+    const hit = { group: 'Timeline', tab: 'timeline', label: 'High readability' };
+    expect(display(term)).toEqual([hit]);
+    expect(paletteSettings(term)).toEqual([hit]);
+  }
   expect(display('appearance')).toHaveLength(8);
   expect(display('timeline width')[0].label).toBe('Timeline width');
   expect(display('Ｃｏｄｅ ｆｏｎｔ')[0].label).toBe('Code Font');

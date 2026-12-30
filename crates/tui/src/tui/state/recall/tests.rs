@@ -329,3 +329,87 @@ fn recall_restores_ranges_folded_pastes_file_marks_and_original_edit_journal() {
         "[Pasted 3 lines]"
     );
 }
+
+#[test]
+fn only_clean_direct_text_can_request_a_reopen_reference() {
+    let mut state = AppState::new(".");
+    let input = |state: &AppState| state.interactive_text(|| Some(ProtectedValues::default()));
+    state.composer.set_text("  ordinary\nquestion  ");
+    assert_eq!(input(&state).as_deref(), Some("ordinary\nquestion"));
+    assert_eq!(state.interactive_text(|| None), None);
+    assert_eq!(
+        state.interactive_text(|| Some(ProtectedValues::from_values(vec!["question".into()]))),
+        None
+    );
+    for rejected in [
+        "/review",
+        "  !run",
+        "one\n/secret NAME",
+        "try @helper",
+        "plain\u{202e}text",
+    ] {
+        state.composer.set_text(rejected);
+        assert!(state
+            .interactive_text(|| panic!("ineligible draft"))
+            .is_none());
+    }
+    state.composer.set_external_prompt("startup");
+    assert!(input(&state).is_none());
+    state.composer.set_text("reference.txt");
+    state.composer.note_file(0, "reference.txt", false);
+    assert!(input(&state).is_none());
+    state.composer.set_text("a reply");
+    state.composer.edit.private = true;
+    assert!(input(&state).is_none());
+    state.composer.set_text("a reply");
+    state.composer.marks.memory_only = true;
+    assert!(input(&state).is_none());
+    state.composer.set_text("a reply");
+    state.composer.marks.no_queue_merge = true;
+    assert!(input(&state).is_none());
+    state.composer.clear();
+    state.handle_paste("short pasted input");
+    assert!(input(&state).is_none());
+    state.composer.clear();
+    state.composer.record_prompt("earlier plain");
+    assert!(state.composer.history_prev());
+    assert!(input(&state).is_none());
+}
+
+#[test]
+fn reopened_prefix_stays_bounded_and_never_leaks_to_programmatic_history() {
+    let mut composer = Composer::default();
+    let saved = |sent| Receipt {
+        session: Uuid::new_v4(),
+        created: 42,
+        message: Uuid::new_v4(),
+        part: Uuid::new_v4(),
+        sent,
+    };
+    for i in 0..MAX_ENTRIES {
+        composer.history.insert(
+            &format!("entry {i}"),
+            Some(Marks::default()),
+            Some(saved(i as i64)),
+        );
+    }
+    let last = format!("entry {}", MAX_ENTRIES - 1);
+    composer
+        .history
+        .insert(&last, Some(Marks::default()), Some(saved(99)));
+    assert_eq!(composer.history.reopened.len(), MAX_ENTRIES);
+    assert_eq!(composer.history.reopened.last().unwrap().sent, 99);
+    assert!(composer.history().is_empty());
+    assert!(!composer.history_prev());
+    composer.record_prompt(&last);
+    assert_eq!(composer.history(), [last.as_str()]);
+    assert_eq!(composer.history.reopened.len(), MAX_ENTRIES - 1);
+    composer.record_prompt("fresh");
+    assert_eq!(composer.history.reopened.len(), MAX_ENTRIES - 2);
+    assert_eq!(composer.history.reopened[0].sent, 1);
+    assert_eq!(composer.history(), [last.as_str(), "fresh"]);
+    assert!(composer.history_prev());
+    assert!(composer.history_prev());
+    assert!(!composer.history_prev());
+    assert_eq!(composer.text(), last);
+}

@@ -615,7 +615,9 @@ import {
 } from './lib/commands';
 import { advanceDirectoryIntent, type DirectoryEdit, type DirectoryIntent } from './lib/directoryIntent';
 import { normalizeProjectPath, sameProjectPath, shellBreadcrumb } from './lib/projects';
-import { latestProjectListing, listedOverview, type ProjectListing } from './lib/projectListing';
+import {
+  latestProjectListing, listedOverview, validHomeOverview, validProjectRows, type ProjectListing,
+} from './lib/projectListing';
 import {
   TabSectionHistory, saveSectionLayout, sectionVersions, type SectionDirection, type SectionScope,
 } from './lib/tabSectionHistory';
@@ -6729,11 +6731,18 @@ export function App() {
     projectListing.current = current;
     return current;
   }
-  async function refreshProjects(force = false): Promise<void> {
+  const startupProjects = useRef<number | undefined>(undefined);
+  function cancelStartupProjects() {
+    if (startupProjects.current === undefined) return;
+    window.clearTimeout(startupProjects.current);
+    startupProjects.current = undefined;
+  }
+  async function refreshProjects(force: boolean | 'fallback' = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
     const now = Date.now();
     if (!force && now - projectsAtRef.current < 1500) return;
     projectsAtRef.current = now;
+    cancelStartupProjects();
     const seq = (projectRequestSeqRef.current += 1);
     const workspace = ref.current.board.workspacePath;
     const request = ++projectRead.current;
@@ -6741,6 +6750,7 @@ export function App() {
       const projects = await listProjects();
       const cur = ref.current;
       if (seq !== projectRequestSeqRef.current || cur.phase !== 'ready' || cur.board.workspacePath !== workspace) return;
+      if ((force === 'fallback' && request !== projectRead.current) || !validProjectRows(projects)) return;
       const listing = acceptProjects({ workspace, request, projects });
       update((s) => {
         if (s.projects === listing.projects) return s;
@@ -7079,7 +7089,7 @@ export function App() {
   const movedChats = useRef(new Set<string>());
   /** Element focused before the command palette opened (restored on dismiss). */
   const paletteReturnFocusRef = useRef<HTMLElement | null>(null);
-  async function refreshHomeOverview(force = false): Promise<void> {
+  async function refreshHomeOverview(force: boolean | 'startup' = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
     const now = Date.now();
     if (!force && now - overviewAtRef.current < 1500) return;
@@ -7087,6 +7097,18 @@ export function App() {
     const seq = (overviewSeqRef.current += 1);
     const workspace = ref.current.board.workspacePath;
     const read = ++projectRead.current;
+    // Startup and setup need one directory. Home includes every project
+    // and the same order as list_projects. Only pay for a second scan if
+    // Home stalls or cannot populate the switcher. An explicit refresh
+    // always starts its own read and retires this fallback immediately.
+    cancelStartupProjects();
+    const fallback = () => {
+      const cur = ref.current;
+      if (force === 'startup' && seq === overviewSeqRef.current && read === projectRead.current &&
+          cur.phase === 'ready' && !cur.setupReconfigure && !cur.workspaceBusy &&
+          cur.board.workspacePath === workspace) void refreshProjects('fallback');
+    };
+    if (force === 'startup') startupProjects.current = window.setTimeout(fallback, 300);
     // This refresh also runs at bootstrap, after setup and on focus resync.
     // Keep it independent from overview failures and startup readiness.
     const archives = refreshSessionArchives();
@@ -7103,9 +7125,11 @@ export function App() {
       });
       const response = await request;
       if (seq !== overviewSeqRef.current || ref.current.phase !== 'ready') return;
+      if (!validHomeOverview(response)) throw new Error('Could not load recent projects. Try again.');
       if (ref.current.board.workspacePath !== workspace || response.workspace_path !== workspace) {
         throw new Error('The workspace changed. Refresh recent projects to try again.');
       }
+      if (!response.projects.some(row => row.path === workspace)) fallback();
       const listing = acceptProjects({ workspace, request: read, projects: response.projects });
       const overview = listedOverview(response, listing);
       const pending = movedChats.current;
@@ -7133,11 +7157,14 @@ export function App() {
       }
     } catch (reason) {
       if (seq !== overviewSeqRef.current) return;
+      fallback();
       update((s) =>
         s.phase === 'ready'
           ? { ...s, overviewLoading: false, overviewError: describeError(reason) }
           : s,
       );
+    } finally {
+      if (seq === overviewSeqRef.current) cancelStartupProjects();
     }
   }
 
@@ -10386,10 +10413,12 @@ export function App() {
   }
 
   // --- Startup / setup view ------------------------------------------------
-  async function loadInitial() {
+  async function loadInitial(mounted: () => boolean) {
     try {
       const snapshot = await bootstrap();
+      if (!mounted()) return;
       if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
+      if (!mounted()) return;
       lastResyncAtRef.current = Date.now();
       const restoredDraft = draftForSession(snapshot.session?.id ?? null);
       update((s) => ({
@@ -10407,14 +10436,14 @@ export function App() {
         focusSignal: s.focusSignal + 1,
       }));
       if (snapshot.session) reconcileWorkbenchTab(snapshot.session.id);
-      void refreshProjects(true);
-      void refreshHomeOverview(true);
+      void refreshHomeOverview('startup');
       // T43: a question may have been asked while the webview was reloading;
       // the turn is still blocked in Rust, so recover it from the host.
       void refreshPendingQuestions();
       // T111: same for a masked secret request (and its queue).
       void refreshPendingSecretRequests();
     } catch (reason) {
+      if (!mounted()) return;
       update((s) => ({
         ...s,
         startupError: describeError(reason),
@@ -10466,8 +10495,7 @@ export function App() {
       composerMenu: null,
       focusSignal: s.focusSignal + 1,
     }));
-    void refreshProjects(true);
-    void refreshHomeOverview(true);
+    void refreshHomeOverview('startup');
     void refreshPendingQuestions();
     pushToast(
       'success',
@@ -25785,7 +25813,7 @@ export function App() {
           unlisten();
           return;
         }
-        await actionsRef.current.loadInitial();
+        await actionsRef.current.loadInitial(() => !disposed);
       } catch (reason) {
         if (disposed) return;
         update((s) => ({
@@ -25798,6 +25826,9 @@ export function App() {
 
     return () => {
       disposed = true;
+      cancelStartupProjects();
+      overviewSeqRef.current += 1;
+      projectRequestSeqRef.current += 1;
       archiveSync.invalidate();
       archiveHistory.clear();
       archiveReplay.current = null;
@@ -27162,6 +27193,7 @@ export function App() {
         <div
           className={`workbench-shell${emptyThread ? ' is-empty' : ''}`}
           data-timeline-width={state.preferences.timelineWidth}
+          data-high-readability={state.preferences.highReadability || undefined}
           data-wrap-code={state.preferences.wrapCodeBlocks || undefined}
         >
           {board.alerts.length > 0 && (

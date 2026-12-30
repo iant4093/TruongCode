@@ -579,6 +579,327 @@ fn palette_caret_obeys_remapped_and_disabled_editor_keys_without_global_effects(
     assert!(!state.busy);
 }
 
+fn palette_point(host: &mut Host, title: &str) -> (u16, u16) {
+    let screen = super::slash_pointer::paint(host, 110, 30);
+    for y in 0..30 {
+        let line = (0..110)
+            .map(|x| screen[(x, y)].symbol())
+            .collect::<String>();
+        if let Some((before, _)) = line.split_once(title) {
+            return (before.chars().count() as u16, y);
+        }
+    }
+    panic!("missing {title} in {screen:?}");
+}
+
+#[tokio::test]
+async fn palette_pointer_highlights_and_reopens_only_reviewed_local_choosers() {
+    use super::slash_pointer::{click, key};
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.view.mouse_capture = true;
+        host.state.composer.set_text("private question");
+        host.state.open_palette();
+        let original = host.session_id;
+        let new_chat = palette_point(&mut host, "New chat");
+        click(&mut host, new_chat).await;
+        assert_eq!(menu(&host).rows[menu(&host).selected].title, "New chat");
+        key(&mut host, KeyCode::Enter).await;
+        assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+        palette_point(&mut host, "New chat");
+        click(&mut host, new_chat).await;
+        assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+        assert_eq!(host.session_id, original);
+        let sessions = palette_point(&mut host, "Switch session");
+        click(&mut host, sessions).await;
+        assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+        palette_point(&mut host, "Switch session");
+        click(&mut host, sessions).await;
+        assert!(matches!(host.state.overlay, Overlay::Sessions { .. }));
+        assert_eq!(host.state.composer.text(), "private question");
+        assert_eq!(host.session_id, original);
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(original)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn palette_pointer_allowlist_never_replays_enter_in_the_new_picker() {
+    use super::slash_pointer::{click, key};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    host.state.composer.set_text("kept draft");
+    for (filter, title) in [
+        ("model", "Choose a model"),
+        ("agent", "Choose an agent"),
+        ("view", "Display and input settings"),
+        ("help", "Keyboard shortcuts, help and docs"),
+    ] {
+        host.state.open_palette();
+        host_type(&mut host, filter).await;
+        let point = palette_point(&mut host, title);
+        click(&mut host, point).await;
+        let selected = palette_point(&mut host, title);
+        assert_eq!(menu(&host).rows[menu(&host).selected].title, title);
+        let before = host.state.view;
+        click(&mut host, selected).await;
+        key(&mut host, KeyCode::Enter).await;
+        assert!(
+            matches!(
+                (filter, &host.state.overlay),
+                ("model", Overlay::Model { .. })
+                    | ("agent", Overlay::Agent { .. })
+                    | ("view", Overlay::Transcript { .. })
+                    | ("help", Overlay::Help)
+            ),
+            "{filter}"
+        );
+        assert_eq!(host.state.view, before);
+        assert_eq!(host.state.composer.text(), "kept draft");
+        super::slash_pointer::paint(&mut host, 110, 30);
+        key(&mut host, KeyCode::Esc).await;
+        assert!(host.state.overlay.is_none());
+    }
+}
+
+#[tokio::test]
+async fn palette_pointer_requires_enter_after_paste_and_for_every_setting() {
+    use super::slash_pointer::{click, key};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    host.state.composer.set_text("unsent text");
+    host.state.open_palette();
+    host.handle_terminal_event(Event::Paste("/sessions".into()))
+        .await;
+    let point = palette_point(&mut host, "Switch session");
+    for _ in 0..2 {
+        click(&mut host, point).await;
+        palette_point(&mut host, "Switch session");
+        assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+    }
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    host_type(&mut host, "settings speed").await;
+    let point = palette_point(&mut host, "Scroll speed");
+    for _ in 0..2 {
+        click(&mut host, point).await;
+        palette_point(&mut host, "Scroll speed");
+    }
+    let before = host.state.view;
+    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    )))
+    .await;
+    assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+    key(&mut host, KeyCode::Enter).await;
+    assert!(
+        matches!(host.state.overlay, Overlay::Transcript { selected }
+        if Setting::ALL[selected] == Setting::Speed)
+    );
+    assert_eq!(host.state.view, before);
+    assert_eq!(host.state.composer.text(), "unsent text");
+}
+
+#[tokio::test]
+async fn palette_pointer_loses_press_and_repeat_access_on_every_stale_target() {
+    use super::slash_pointer::{click, event, key, paint, DOWN, UP};
+    use crossterm::event::MouseButton;
+    for change in [
+        "held",
+        "drag",
+        "release",
+        "resize",
+        "physical",
+        "capture",
+        "layout",
+        "selection",
+        "draft",
+        "owner",
+        "disabled",
+        "paste",
+        "reopen",
+    ] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        host.state.composer.set_text("draft");
+        host.state.open_palette();
+        let point = palette_point(&mut host, "Switch session");
+        click(&mut host, point).await;
+        paint(&mut host, 110, 30);
+        if change != "release" {
+            host.handle_terminal_event(event(DOWN, point)).await;
+        }
+        match change {
+            "held" => key(&mut host, KeyCode::Enter).await,
+            "drag" => {
+                host.handle_terminal_event(event(MouseEventKind::Drag(MouseButton::Left), point))
+                    .await;
+            }
+            "release" => {}
+            "resize" => {
+                paint(&mut host, 82, 22);
+                paint(&mut host, 110, 30);
+            }
+            "physical" => assert!(host
+                .state
+                .palette_pointer
+                .check_screen(ratatui::layout::Size::new(109, 30), true)),
+            "capture" => host.state.view.mouse_capture = false,
+            "layout" => host.state.mini_replay = Some(20),
+            "selection" => host.state.move_overlay_selection(1),
+            "draft" => host.state.composer.set_text("different draft"),
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "disabled" => host.state.commands.retain(|command| {
+                command.kind != SlashCommandKind::Builtin(BuiltinCommand::Sessions)
+            }),
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("BLOCKED\n/clear".into()))
+                    .await;
+            }
+            "reopen" => {
+                key(&mut host, KeyCode::Esc).await;
+                host.state.open_palette();
+                paint(&mut host, 110, 30);
+            }
+            _ => unreachable!(),
+        }
+        host.handle_terminal_event(event(UP, point)).await;
+        assert!(
+            matches!(host.state.overlay, Overlay::Palette(_)),
+            "{change}"
+        );
+        assert_eq!(
+            host.state.composer.text(),
+            if change == "draft" {
+                "different draft"
+            } else {
+                "draft"
+            }
+        );
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn palette_pointer_wheel_stays_inside_complete_results_and_preserves_keyboard_access() {
+    use super::slash_pointer::{click, event, key, paint};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    host.state.open_palette();
+    let row = palette_point(&mut host, "Switch session");
+    for point in [(0, 0), (row.0, row.1 - 2), (row.0, row.1 - 1)] {
+        host.handle_terminal_event(event(MouseEventKind::ScrollDown, point))
+            .await;
+        assert_eq!(menu(&host).selected, 0);
+        paint(&mut host, 110, 30);
+    }
+    host.handle_terminal_event(event(MouseEventKind::ScrollDown, row))
+        .await;
+    assert_eq!(menu(&host).selected, 1);
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(menu(&host).selected, 1);
+    paint(&mut host, 110, 30);
+    host.handle_terminal_event(event(MouseEventKind::ScrollUp, row))
+        .await;
+    assert_eq!(menu(&host).selected, 0);
+    // The first result is physically clipped at this width.
+    host_type(&mut host, "help").await;
+    assert_eq!(
+        menu(&host).rows[0].title,
+        "Keyboard shortcuts, help and docs"
+    );
+    let incomplete = (5, row.1);
+    for _ in 0..2 {
+        paint(&mut host, 24, 30);
+        click(&mut host, incomplete).await;
+        assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+    }
+    paint(&mut host, 110, 30);
+    key(&mut host, KeyCode::Enter).await;
+    assert!(matches!(host.state.overlay, Overlay::Help));
+}
+
+#[test]
+fn palette_search_owns_the_title_without_moving_results_in_either_layout() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.mini_replay = mini.then_some(5);
+        state.composer.set_text("untouched draft");
+        state.open_palette();
+        let screen = |state: &mut AppState, width| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            terminal
+                .draw(|frame| render::draw_interactive(frame, state))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let lines = screen(&mut state, 100);
+        let title = lines
+            .iter()
+            .position(|line| line.contains("Commands · 1/"))
+            .unwrap();
+        assert!(lines[title].contains("▌Search commands"), "{lines:#?}");
+        assert!(lines[title].contains("Ctrl+P"));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Search commands"))
+                .count(),
+            1
+        );
+        assert!(lines[title + 2].contains(&query(&state).rows[0].title));
+        assert_eq!(query(&state).page, 14);
+        state.handle_mouse(MouseEventKind::ScrollDown);
+        let lines = screen(&mut state, 100);
+        assert!(lines[title].contains("Commands · 2/"));
+        assert_eq!(query(&state).selected, 1);
+        state.handle_paste("settings speed");
+        let lines = screen(&mut state, 100);
+        assert!(lines[title].contains("settings speed▌"));
+        assert!(lines[title].contains("Commands · 1/"));
+        assert!(lines[title + 2].contains("Scroll speed"));
+        for width in [34, 42, 49] {
+            let compact = screen(&mut state, width);
+            assert!(compact[title].contains("settings speed▌"), "{width}");
+            assert!(compact[title + 1].contains("Commands · 1/"));
+            assert!(compact[title + 1].contains("Ctrl+P"));
+            assert!(compact[title + 2].contains("Scroll speed"));
+            assert_eq!(query(&state).page, 14);
+        }
+        state.handle_paste("REJECTED\n/exit");
+        let lines = screen(&mut state, 100);
+        assert!(lines[title + 1].contains(crate::tui::palette::INVALID));
+        assert!(lines.iter().all(|line| !line.contains("REJECTED")));
+        assert!(query(&state).invalid);
+        assert_eq!(state.composer.text(), "untouched draft");
+    }
+}
+
 #[test]
 fn palette_caret_stays_painted_through_narrow_unicode_resizes() {
     use ratatui::{backend::TestBackend, Terminal};

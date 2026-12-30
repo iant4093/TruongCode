@@ -68,6 +68,10 @@ struct Parked {
 }
 
 impl Workspaces {
+    pub(super) fn is_current(&self, root: &Path) -> bool {
+        self.current.is_some() && self.current == directory_id(root).ok()
+    }
+
     /// Neither the checkout itself nor a subdirectory may be parked.
     pub(super) fn parked_checkout(&self, checkout: &Path) -> bool {
         self.parked.keys().any(|path| path.starts_with(checkout))
@@ -461,8 +465,7 @@ impl Host {
 
     pub(super) fn workspace_identity_matches(&self) -> bool {
         self.state.workspace_root == self.runtime.workspace_root
-            && self.workspaces.current.is_some()
-            && self.workspaces.current == directory_id(&self.runtime.workspace_root).ok()
+            && self.workspaces.is_current(&self.runtime.workspace_root)
     }
 
     pub(super) fn check_workspace_owner(&self, session: Uuid) -> Result<SessionRecord> {

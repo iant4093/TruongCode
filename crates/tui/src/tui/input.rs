@@ -71,6 +71,12 @@ mod shortcuts;
 pub(super) type PromptGuard<'a> =
     &'a mut dyn FnMut() -> Result<super::editor::ProtectedValues, &'static str>;
 
+/// Only the active host can confirm a live Enter or reopen a saved prompt.
+pub(super) struct LiveKey<'a> {
+    pub(super) submit: &'a mut bool,
+    pub(super) recall: super::state::recall::Validator<'a>,
+}
+
 /// Additional draft shortcuts in the help overlay.
 pub(super) const EDIT_BINDINGS: &[(&str, &str)] = &[
     (
@@ -503,7 +509,7 @@ impl AppState {
         now: Instant,
         windows: bool,
         busy_enter: Option<super::queue::BusyEnter>,
-        direct: Option<&mut bool>,
+        direct: Option<LiveKey<'_>>,
         mut guard: Option<impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>>,
     ) -> Vec<Effect> {
         self.discard_archive_review();
@@ -690,6 +696,7 @@ impl AppState {
         if self.saved_search.is_some() && self.prompt_available() {
             return self.saved_search_key(key);
         }
+        let recall = direct.as_ref().map(|key| key.recall);
         // Only a live host can attest that Clear will keep no sensitive text.
         let mut protect = || match guard.take() {
             Some(read) => read(),
@@ -703,7 +710,7 @@ impl AppState {
             {
                 return Vec::new();
             }
-            if let Some(effects) = self.mapped_key(key, true, &mut protect) {
+            if let Some(effects) = self.mapped_key(key, true, &mut protect, recall) {
                 return effects;
             }
             return self.leader_key(key);
@@ -752,7 +759,7 @@ impl AppState {
             return Vec::new();
         }
 
-        if let Some(effects) = self.mapped_key(key, false, &mut protect) {
+        if let Some(effects) = self.mapped_key(key, false, &mut protect, recall) {
             return effects;
         }
         // Preserve the standalone editor's in-memory recall behavior.
@@ -982,7 +989,7 @@ impl AppState {
         if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Up | KeyCode::Down)
         {
             if self.overlay.is_none() {
-                self.recall_prompt(key.code == KeyCode::Down, false, protect);
+                self.recall_prompt(key.code == KeyCode::Down, false, recall, protect);
             }
             return Vec::new();
         }
@@ -1380,7 +1387,7 @@ impl AppState {
             // The live host must verify the current chat before recording
             // or clearing a draft. Standalone key handling keeps its API.
             if let Some(request) = direct {
-                *request = true;
+                *request.submit = true;
                 return Vec::new();
             }
             return self
@@ -1473,7 +1480,7 @@ impl AppState {
                 {
                     let plain_up = !down && key.kind == KeyEventKind::Press;
                     if self.keymap.history_arrow(key, down) {
-                        self.recall_prompt(down, plain_up, protect);
+                        self.recall_prompt(down, plain_up, recall, protect);
                     } else if plain_up
                         && self.worker_parent.is_none()
                         && self.prompt_available()

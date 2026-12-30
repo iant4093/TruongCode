@@ -6,12 +6,45 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use super::{edit::Editor, marks::Marks, AppState, Composer, NoticeKind, QueueOrigin, Submission};
+use super::{
+    edit::Editor, marks::Marks, AppState, Composer, NoticeKind, QueueOrigin, Submission,
+    TranscriptEntry,
+};
 use crate::tui::{credentials, editor::ProtectedValues, fork_picker::unsafe_character};
+use opencode_storage::repository::{SessionRecord, SqliteRepository};
+use uuid::Uuid;
 
 const MAX_ENTRIES: usize = 50;
 const MAX_ENTRY_BYTES: usize = 64 * 1024;
 const MAX_TOTAL_BYTES: usize = 1024 * 1024;
+
+// Only a host handling an actual recall has authority to validate a
+// reopened entry. No connection, key or provider handle lives on a tab.
+pub(in crate::tui) type Validator<'a> = &'a dyn Fn(&AppState, Receipt, &str) -> bool;
+
+#[derive(Clone, Copy)]
+pub(in crate::tui) struct Receipt {
+    session: Uuid,
+    created: i64,
+    message: Uuid,
+    part: Uuid,
+    sent: i64,
+}
+
+impl Receipt {
+    pub(in crate::tui) fn matches(
+        self,
+        repo: &SqliteRepository,
+        owner: &SessionRecord,
+        text: &str,
+    ) -> bool {
+        owner.id == self.session
+            && owner.created_at == self.created
+            && repo
+                .interactive_prompt_matches(owner, self.message, self.part, self.sent, text)
+                .unwrap_or(false)
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Prompts {
@@ -19,8 +52,21 @@ pub(super) struct Prompts {
     // An entry is eligible for keyboard recall only when it was sent from
     // this chat's interactive composer. Keep its original presentation marks.
     local: Vec<Option<Arc<Marks>>>,
+    // A prefix only. Typed entries supersede a matching last reference
+    // and FIFO eviction retires the corresponding oldest reference.
+    reopened: Vec<Receipt>,
+    // The first Up may have moved the caret before the second Up parks
+    // this draft. That intermediate movement must not replace its cursor.
+    edge: Option<Box<DraftEdge>>,
     discarded: usize,
     bytes: usize,
+}
+
+#[derive(Clone)]
+struct DraftEdge {
+    draft: Weak<()>,
+    cursor: usize,
+    selection: super::edit::Selection,
 }
 
 // One parked editor, never another Composer or a chain of parked drafts.
@@ -59,6 +105,10 @@ impl fmt::Debug for Prompts {
 
 impl Prompts {
     fn push(&mut self, prompt: &str, marks: Option<Marks>) {
+        self.insert(prompt, marks, None);
+    }
+
+    fn insert(&mut self, prompt: &str, marks: Option<Marks>, receipt: Option<Receipt>) {
         if prompt.len() > MAX_ENTRY_BYTES
             || prompt.trim().is_empty()
             || prompt.split('\n').count() > 1000
@@ -71,14 +121,21 @@ impl Prompts {
             if let Some(previous) = self.local.last_mut() {
                 *previous = marks;
             }
-            return;
+            self.reopened.truncate(self.text.len() - 1);
+        } else {
+            self.bytes += prompt.len();
+            self.text.push(prompt.to_owned());
+            self.local.push(marks);
         }
-        self.bytes += prompt.len();
-        self.text.push(prompt.to_owned());
-        self.local.push(marks);
+        if let Some(receipt) = receipt {
+            self.reopened.push(receipt);
+        }
         while self.text.len() > MAX_ENTRIES || self.bytes > MAX_TOTAL_BYTES {
             self.bytes -= self.text.remove(0).len();
             self.local.remove(0);
+            if !self.reopened.is_empty() {
+                self.reopened.remove(0);
+            }
             // A queued turn can finish while the user is browsing. Absolute
             // positions keep evictions from skipping or repeating a prompt.
             self.discarded += 1;
@@ -150,9 +207,13 @@ impl Composer {
         }
     }
 
-    fn move_history(&mut self, next: bool, accept: impl Fn(&str, bool) -> bool) -> bool {
+    fn history_target(
+        &self,
+        next: bool,
+        accept: impl Fn(&str, bool, Option<Receipt>) -> bool,
+    ) -> Option<usize> {
         if next && self.history_pos.is_none() {
-            return false;
+            return None;
         }
         let mut choices = self
             .history
@@ -163,15 +224,29 @@ impl Composer {
                 let position = self.history.discarded + index;
                 self.history_pos
                     .is_none_or(|at| if next { position > at } else { position < at })
-                    && accept(prompt, self.history.local[*index].is_some())
+                    && accept(
+                        prompt,
+                        self.history.local[*index].is_some(),
+                        self.history.reopened.get(*index).copied(),
+                    )
             });
         let target = if next {
             choices.next()
         } else {
             choices.next_back()
         };
-        if let Some((index, prompt)) = target {
+        target.map(|(index, _)| index)
+    }
+
+    fn move_history(&mut self, next: bool, target: Option<usize>, start: bool) -> bool {
+        if let Some(index) = target {
             if self.history_pos.is_none() {
+                if let Some(edge) = self.history.edge.take().filter(|edge| {
+                    start && self.cursor == 0 && edge.draft.ptr_eq(&self.projection_revision())
+                }) {
+                    self.cursor = edge.cursor;
+                    self.edit.selection = edge.selection;
+                }
                 self.parked = Some(Box::new(Parked {
                     chars: std::mem::take(&mut self.chars),
                     marks: std::mem::take(&mut self.marks),
@@ -189,11 +264,11 @@ impl Composer {
             self.edit = Default::default();
             self.marks = origin.map(|marks| Marks::clone(marks)).unwrap_or_default();
             self.marks.invalidate_projection();
-            self.chars = prompt.chars().collect();
-            self.cursor = self.chars.len();
+            self.chars = self.history.text[index].chars().collect();
+            self.cursor = if start { 0 } else { self.chars.len() };
             return true;
         }
-        if !next {
+        if !next || self.history_pos.is_none() {
             return false;
         }
         let Some(saved) = self.parked.take() else {
@@ -210,25 +285,136 @@ impl Composer {
 
     /// Previous programmatic history entry, preserving the in-progress draft.
     pub fn history_prev(&mut self) -> bool {
-        self.move_history(false, |_, _| true)
+        let target = self.history_target(false, |_, _, saved| saved.is_none());
+        self.move_history(false, target, false)
     }
 
     /// Next programmatic entry, or restore the saved draft at the newest.
     pub fn history_next(&mut self) -> bool {
-        self.move_history(true, |_, _| true)
+        let target = self.history_target(true, |_, _, saved| saved.is_none());
+        self.move_history(true, target, false)
     }
 
-    /// Prompt history (oldest first).
+    /// In-process prompts only. Reopened entries are unavailable to forks
+    /// and programmatic navigation without a current host receipt.
     pub fn history(&self) -> &[String] {
-        &self.history.text
+        &self.history.text[self.history.reopened.len()..]
+    }
+
+    fn reopened_edge(&mut self, end: bool) -> bool {
+        if self.cursor == if end { self.chars.len() } else { 0 } {
+            return false;
+        }
+        if self.history_pos.is_none() && !end {
+            self.history.edge = Some(Box::new(DraftEdge {
+                draft: self.projection_revision(),
+                cursor: self.cursor,
+                selection: self.edit.selection.clone(),
+            }));
+        } else if self
+            .history_pos
+            .and_then(|at| at.checked_sub(self.history.discarded))
+            .is_none_or(|i| i >= self.history.reopened.len())
+        {
+            return false;
+        }
+        self.buffer_edge(end, false);
+        true
     }
 }
 
+// Check the same restrictions at admission and recall, including current
+// redaction values. Mentions can acquire new meanings after a restart.
+fn plain(text: &str) -> bool {
+    crate::tui::fork_picker::editable_text(text)
+        && text.split('\n').count() <= 1000
+        && !text.trim().is_empty()
+        && !text.lines().any(credentials::reserved)
+        && !text.split_whitespace().any(|token| token.starts_with('@'))
+}
+
 impl AppState {
+    pub(in crate::tui) fn interactive_text(
+        &self,
+        protect: impl FnOnce() -> Option<ProtectedValues>,
+    ) -> Option<String> {
+        if self.has_files() || !self.composer.plain_queue_input() {
+            return None;
+        }
+        let raw = self.composer.text();
+        let text = raw.trim();
+        if !plain(text) {
+            return None;
+        }
+        let protected = protect()?;
+        if protected.contains(text) {
+            return None;
+        }
+        let redactor = protected.output_redactor();
+        (!redactor.is_active() || redactor.redact(text) == text).then(|| text.to_owned())
+    }
+
+    fn displayed_prompt(&self, message: Uuid, sent: i64) -> Option<&str> {
+        let &(index, created) = self.prompt_times.get(&message)?;
+        if created != sent
+            || self.prompt_rows.get(&index) != Some(&message)
+            || self.partial_prompts.contains(&index)
+            || self.retained_only.contains(&message)
+        {
+            return None;
+        }
+        match self.transcript.get(index)? {
+            TranscriptEntry::User { text } => Some(text),
+            _ => None,
+        }
+    }
+
+    pub(super) fn reopen_prompt_history(
+        &mut self,
+        repo: &SqliteRepository,
+        session: &SessionRecord,
+    ) {
+        if self.worker_parent.is_some()
+            || self.session_id != Some(session.id)
+            || !self.composer.history.text.is_empty()
+            || self.composer.history_pos.is_some()
+            || !self
+                .tabs
+                .find(session.id)
+                .is_some_and(|tab| tab.owns(session))
+        {
+            return;
+        }
+        let Ok(references) = repo.interactive_prompt_refs(session) else {
+            return;
+        };
+        let mut history = Prompts::default();
+        for (message, part, sent) in references {
+            let Some(text) = self
+                .displayed_prompt(message, sent)
+                .filter(|text| plain(text))
+            else {
+                continue;
+            };
+            let receipt = Receipt {
+                session: session.id,
+                created: session.created_at,
+                message,
+                part,
+                sent,
+            };
+            history.insert(text, Some(Marks::default()), Some(receipt));
+        }
+        self.composer.history = history;
+    }
+
     /// Handle visual movement before consulting protected prompt history.
     pub(in crate::tui) fn move_prompt_row(&mut self, next: bool, land_on_end: bool) -> bool {
         if self.composer.is_empty()
-            || !(self.vertical(next, false) || next && land_on_end && self.move_to_draft_edge(true))
+            || !(self.vertical(next, false)
+                || next
+                    && land_on_end
+                    && (self.composer.reopened_edge(true) || self.move_to_draft_edge(true)))
         {
             return false;
         }
@@ -240,6 +426,7 @@ impl AppState {
         &mut self,
         next: bool,
         fallback_start: bool,
+        verify: Option<Validator<'_>>,
         protect: impl FnOnce() -> Result<ProtectedValues, &'static str>,
     ) {
         if self.worker_parent.is_some()
@@ -249,7 +436,7 @@ impl AppState {
         {
             return;
         }
-        let changed = if self.composer.history().is_empty() {
+        let changed = if self.composer.history.text.is_empty() {
             false
         } else {
             let protected = match protect() {
@@ -260,7 +447,7 @@ impl AppState {
                 }
             };
             let redactor = protected.output_redactor();
-            self.composer.move_history(next, |text, local| {
+            let target = self.composer.history_target(next, |text, local, receipt| {
                 local
                     && !text.trim_start().starts_with(['/', '!'])
                     && !text.chars().any(unsafe_character)
@@ -268,7 +455,20 @@ impl AppState {
                     && !text.lines().any(credentials::reserved)
                     && !protected.contains(text)
                     && (!redactor.is_active() || redactor.redact(text) == text)
-            })
+                    && receipt.is_none_or(|r| {
+                        self.session_id == Some(r.session)
+                            && self.displayed_prompt(r.message, r.sent) == Some(text)
+                            && verify.is_some_and(|verify| verify(self, r, text))
+                    })
+            });
+            // In-process entries retain their one-key behavior. When Up
+            // enters reopened history it first lands on the source edge.
+            let start =
+                fallback_start && target.is_some_and(|i| i < self.composer.history.reopened.len());
+            if start && self.composer.reopened_edge(false) {
+                return;
+            }
+            self.composer.move_history(next, target, start)
         };
         if changed {
             // A recalled @reference is literal text. Never arm completion,

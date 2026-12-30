@@ -151,7 +151,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     state.retire_changed_queue();
     let start = Instant::now();
+    let previous_palette = state.palette_pointer.frame.take();
     let terminal = draw_active_screen(frame, state);
+    state.palette_pointer.finish_frame(previous_palette);
     // Apply monochrome to every cell. Color modes leave the embedded
     // terminal's palette and ANSI attributes up to the running program.
     let mono = state.monochrome();
@@ -903,9 +905,13 @@ fn draw_chat(
             review.screen = modals.compact_visible.then_some(frame.area().as_size());
         }
     }
+    if state.prompt_available() && area.width >= 24 && area.height >= 8 {
+        state.palette_pointer.arrived();
+        state.palette_pointer.frame = modals.palette.pointer;
+    }
     if let Some(target) = &mut state.transcript_palette {
         target.review(
-            modals.visible_command,
+            modals.palette.command,
             viewport.as_ref().and_then(|view| view.single_group),
         );
     }
@@ -1096,7 +1102,7 @@ struct Viewport {
 #[derive(Default)]
 struct ModalLayout {
     compact_visible: bool,
-    visible_command: Option<super::tool_output::TranscriptCommand>,
+    palette: palette::Paint,
     can_dock: Option<bool>,
     sidebar: Option<Box<super::sidebar::Panel>>,
     overview: sidebar::DrawerLayout,
@@ -1154,7 +1160,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
-                visible_command: None,
+                palette: palette::Paint::default(),
                 compact_visible: false,
                 can_dock: None,
                 overview: sidebar::DrawerLayout::default(),
@@ -6398,7 +6404,7 @@ fn render_modal_overlays(
     let mut saved_ready = false;
     let mut delete_visible = false;
     let mut memory_visible = false;
-    let mut visible_command = None;
+    let mut palette = palette::Paint::default();
     let mut compact_visible = false;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
@@ -6455,7 +6461,7 @@ fn render_modal_overlays(
         Overlay::Palette(menu) if menu.review.is_some() => {
             compact_visible = render_compaction_review(frame, area, state, theme);
         }
-        Overlay::Palette(menu) => visible_command = palette::draw(frame, area, state, menu, theme),
+        Overlay::Palette(menu) => palette = palette::draw(frame, area, state, menu, theme),
         Overlay::Excerpt(review) if review.find.is_some() && !review.ticket.current(state) => {}
         Overlay::Excerpt(review) => excerpt::draw(frame, area, review, theme),
         Overlay::Export(menu) => export::draw(frame, area, menu, theme),
@@ -6542,7 +6548,7 @@ fn render_modal_overlays(
     ModalLayout {
         can_dock: None,
         compact_visible,
-        visible_command,
+        palette,
         failure: None,
         sidebar: None,
         overview,
@@ -6602,15 +6608,18 @@ fn waiting_hint(state: &AppState, title: &mut String, inner: usize) {
     }
 }
 
-fn modal_block(title: String, color: Color, theme: &Theme) -> Block<'static> {
+fn modal_frame(color: Color, theme: &Theme) -> Block<'static> {
     Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(color))
         .style(Style::new().bg(theme.surface).fg(theme.text))
-        .title(Line::from(vec![
-            Span::styled("◆ ", Style::new().fg(color).add_modifier(Modifier::BOLD)),
-            Span::styled(title, Style::new().fg(color).add_modifier(Modifier::BOLD)),
-        ]))
+}
+
+fn modal_block(title: String, color: Color, theme: &Theme) -> Block<'static> {
+    modal_frame(color, theme).title(Line::from(vec![
+        Span::styled("◆ ", Style::new().fg(color).add_modifier(Modifier::BOLD)),
+        Span::styled(title, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+    ]))
 }
 
 // ---------------------------------------------------------------------------

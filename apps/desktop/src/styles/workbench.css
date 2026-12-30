@@ -1955,7 +1955,8 @@
     width: max-content;
     min-width: 100%;
     max-width: max(100%, var(--table-space));
-    margin-inline: clamp(0px - var(--table-gutter), (100% - var(--table-width, 100%)) / 2, 0px);
+    margin-inline: clamp(0px - var(--table-gutter),
+      (100% - var(--table-width, 100%)) / 2, var(--table-inset, 0px));
   }
 
   /* At twelve columns the regular measure leaves less than 94px per
@@ -12146,6 +12147,94 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 
 .workbench-shell[data-timeline-width='wide'] {
   --timeline-width: 1000px;
+}
+
+/* Keep the reply container at the selected width for code blocks and
+   diagrams. Only the reading column changes, including while text arrives. */
+.workbench-shell[data-high-readability] {
+  --prose-limit: 560px;
+  --prose-weight: 430;
+}
+
+html[data-resolved-scheme='light'] .workbench-shell[data-high-readability] {
+  --prose-weight: 440;
+}
+
+.workbench-shell[data-high-readability] .turn-bubble:not(.is-image-only) {
+  max-width: min(78%, 520px);
+}
+
+.workbench-shell[data-high-readability] .turn-bubble-text {
+  font-size: 14.5px;
+  line-height: 22.5px;
+  font-weight: var(--prose-weight);
+  letter-spacing: 0.05px;
+  font-feature-settings: 'cv05';
+}
+
+.workbench-shell[data-high-readability] .turn-feed > .md-streaming {
+  width: min(100%, var(--prose-limit));
+  margin-inline: auto;
+}
+
+.workbench-shell[data-high-readability] :is(.turn-feed > .md-body, .turn-feed > .md-body > .md-segment)
+  > :is(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6, hr) {
+  max-width: var(--prose-limit);
+  margin-inline: auto;
+}
+
+.workbench-shell[data-high-readability] .turn-feed > .md-streaming,
+.workbench-shell[data-high-readability] .turn-feed > .md-streaming > .md-body,
+.workbench-shell[data-high-readability] :is(.turn-feed > .md-body, .turn-feed > .md-body > .md-segment)
+  > :is(p, ul, ol, blockquote) {
+  font-size: 14.5px;
+  line-height: 23.5px;
+  font-weight: var(--prose-weight);
+  letter-spacing: 0.07px;
+  font-feature-settings: 'cv05';
+}
+
+.workbench-shell[data-high-readability] .turn-feed > .md-body :is(ul, ol) {
+  padding-inline: 22px 0;
+}
+
+.workbench-shell[data-high-readability] .turn-feed > .md-body li:has(> input[type='checkbox']:first-child) {
+  margin-inline: -18px 0;
+}
+
+.workbench-shell[data-high-readability] .turn-feed > .md-body blockquote {
+  padding-inline: 12px 0;
+  border-left: 0;
+  border-inline-start: 2px solid var(--border-strong);
+}
+
+.workbench-shell[data-high-readability] .turn-feed > .md-body :is(h1, h2, h3, h4, h5, h6) {
+  line-height: 1.45;
+  font-feature-settings: 'cv05';
+}
+
+.workbench-shell[data-high-readability] .turn-feed > .md-body :is(h4, h5, h6) {
+  font-size: 14.5px;
+}
+
+.workbench-shell[data-high-readability] .turn-feed > :is(.md-body, .md-streaming) :not(pre) > code {
+  font-size: 0.92em;
+  font-weight: 400;
+  letter-spacing: normal;
+  font-feature-settings: normal;
+}
+
+/* A fitted table starts at the same edge as the narrower paragraph.
+   Larger scrollports still expand around the center of the full reply. */
+.workbench-shell[data-high-readability] :is(.turn-feed > .md-body, .turn-feed > .md-body > .md-segment) > table {
+  --table-inset: max(0px, (100% - var(--prose-limit)) / 2);
+  min-width: min(100%, var(--prose-limit));
+  font-size: 13.5px;
+  line-height: 20.5px;
+  font-weight: var(--prose-weight);
+  letter-spacing: 0.03px;
+  font-feature-settings: 'cv05';
+  font-variant-numeric: tabular-nums;
 }
 
 .workbench-shell .workbench-scroll {

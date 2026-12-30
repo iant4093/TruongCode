@@ -25,7 +25,7 @@ use super::{
 };
 
 const QUERY_LIMIT: usize = 128;
-const RESULT_LIMIT: usize = 256;
+pub(super) const RESULT_LIMIT: usize = 256;
 pub(super) const INVALID: &str = "Use one line of up to 128 characters.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +191,12 @@ impl Row {
         let mut row = Self::new(Action::Native(command), title, group, key);
         row.command = command.name().to_owned();
         row
+    }
+
+    pub(super) fn pointer_chooser(&self) -> bool {
+        use Builtin::*;
+        matches!(self.action, Action::Native(command @ (Sessions | Model | Agent | View | Help))
+            if self == &Self::native(command) && !self.prepare())
     }
 
     pub(super) fn prepare(&self) -> bool {
@@ -777,6 +783,7 @@ pub struct Palette {
     pub(super) selected: usize,
     pub(super) page: usize,
     pub(super) invalid: bool,
+    pub(super) pasted: bool,
     pub(super) limited: bool,
     completion: Option<usize>,
 }
@@ -790,6 +797,20 @@ impl fmt::Debug for Palette {
 }
 
 impl Palette {
+    pub(super) fn pointer_owner(&self, state: &AppState) -> bool {
+        self.review.is_none()
+            && !self.invalid
+            && state.session_id == Some(self.session)
+            && state.view.mouse_capture
+            && state.prompt_available()
+            && !state.directory_blurred
+            && !state.selection.active()
+            && !state.terminals.focused()
+            && !state.picker_barrier
+            && !state.clipboard_barrier
+            && self.stash == state.stash_stamp()
+    }
+
     pub(super) fn query_sides(&self) -> (&str, &str) {
         self.query.split_at(self.caret)
     }
@@ -941,6 +962,7 @@ impl AppState {
         };
         self.reset_interrupt();
         self.suppress_repeat = true;
+        self.palette_pointer = Default::default();
         self.overlay = Overlay::Palette(Palette {
             session,
             compact: self.compaction_target(),
@@ -952,6 +974,7 @@ impl AppState {
             selected: 0,
             page: 8,
             invalid: false,
+            pasted: false,
             limited: false,
             completion,
         });
@@ -969,6 +992,7 @@ impl AppState {
         let Some(target) = self.compaction_target() else {
             return false;
         };
+        self.palette_pointer = Default::default();
         self.overlay = Overlay::Palette(Palette {
             session,
             compact: Some(target),
@@ -983,6 +1007,7 @@ impl AppState {
             selected: 0,
             page: 1,
             invalid: false,
+            pasted: false,
             limited: false,
             completion: None,
         });
@@ -1021,6 +1046,9 @@ impl AppState {
         let Overlay::Palette(menu) = &mut self.overlay else {
             return;
         };
+        if menu.query.is_empty() {
+            menu.pasted = false;
+        }
         if let Some(id) = super::sessions::literal_id(&menu.query) {
             menu.rows = vec![Row::new(
                 Action::Locate(id),
@@ -1378,10 +1406,17 @@ impl AppState {
         }
     }
 
+    /// Pasted filters are searchable but cannot authorize a pointer shortcut.
+    /// The ordinary keyboard review remains available.
     pub(super) fn edit_palette_query(&mut self, text: Option<&str>) {
+        self.edit_palette_text(text, true);
+    }
+
+    fn edit_palette_text(&mut self, text: Option<&str>, pasted: bool) {
         if self.compaction_review().is_some() {
             return;
         }
+        self.palette_pointer = Default::default();
         let Overlay::Palette(menu) = &mut self.overlay else {
             return;
         };
@@ -1393,6 +1428,7 @@ impl AppState {
                 menu.invalid = true;
                 return;
             }
+            menu.pasted |= pasted;
             menu.query.insert_str(menu.caret, text);
             menu.caret = menu.boundary(menu.caret + text.len(), true);
         } else if !menu.erase(false) {
@@ -1448,6 +1484,9 @@ impl AppState {
         key: KeyEvent,
         protect: PromptGuard<'_>,
     ) -> Vec<Effect> {
+        if key.kind != KeyEventKind::Release && key.code != KeyCode::Enter {
+            self.palette_pointer = Default::default();
+        }
         let binding = self.palette_binding(key);
         if key.kind != KeyEventKind::Press
             || !key.modifiers.is_empty()
@@ -1490,7 +1529,7 @@ impl AppState {
                 Some(Edit::MoveLeft | Edit::MoveRight) => {
                     menu.caret = menu.adjacent(binding == Some(Edit::MoveRight))
                 }
-                Some(Edit::Backspace) => self.edit_palette_query(None),
+                Some(Edit::Backspace) => self.edit_palette_text(None, false),
                 Some(Edit::Delete) => {
                     if menu.erase(true) {
                         self.filter_palette();
@@ -1522,7 +1561,7 @@ impl AppState {
                 }
                 KeyCode::Enter if press => return self.accept_palette_checked(protect),
                 KeyCode::Char(c) if !c.is_control() => {
-                    self.edit_palette_query(Some(&c.to_string()))
+                    self.edit_palette_text(Some(&c.to_string()), false)
                 }
                 _ => {}
             }
@@ -1530,7 +1569,7 @@ impl AppState {
             match key.code {
                 KeyCode::BackTab | KeyCode::Tab => self.move_overlay_selection(-1),
                 KeyCode::Char(c) if !c.is_control() => {
-                    self.edit_palette_query(Some(&c.to_string()))
+                    self.edit_palette_text(Some(&c.to_string()), false)
                 }
                 _ => {}
             }
@@ -1711,6 +1750,9 @@ impl AppState {
 
     fn accept_palette_checked(&mut self, protect: PromptGuard<'_>) -> Vec<Effect> {
         use Builtin::*;
+        if !self.palette_pointer_ready() {
+            return Vec::new();
+        }
         let Overlay::Palette(menu) = &self.overlay else {
             return Vec::new();
         };

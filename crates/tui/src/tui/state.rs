@@ -1382,7 +1382,7 @@ pub(super) mod feedback;
 pub(super) mod permission;
 #[path = "pins.rs"]
 pub(super) mod pins;
-mod recall;
+pub(super) mod recall;
 mod replay;
 #[path = "scrollbar.rs"]
 pub(super) mod scrollbar;
@@ -2966,6 +2966,7 @@ pub struct AppState {
     pub(super) recent_models: Vec<String>,
     pub(super) favorites: super::favorites::Favorites,
     pub(super) model_menu: super::models::ModelMenu,
+    pub(super) palette_pointer: super::app::palette_pointer::Pointer,
     variant_request: Option<Box<VariantRequest>>,
     compaction_request: Option<Box<CompactionRequest>>,
     pub(super) rename_request: Option<Box<super::navigation::RenameRequest>>,
@@ -3375,6 +3376,7 @@ impl AppState {
             recent_models: Vec::new(),
             favorites: Default::default(),
             model_menu: Default::default(),
+            palette_pointer: Default::default(),
             view: Default::default(),
             keymap: Default::default(),
             colors: Default::default(),
@@ -3876,6 +3878,7 @@ impl AppState {
         self.model_menu.invalidate();
         self.model_menu.reset_query();
         self.model_menu.stored_model = session.model_id.clone();
+        self.palette_pointer = Default::default();
         self.worker_parent = session.parent_id;
         self.session_title = session.title.clone();
         self.mode = session.mode;
@@ -3992,6 +3995,9 @@ impl AppState {
         self.load_messages_with(replay, failures, || local.then(protect).flatten());
         if local {
             self.enter_tab(session);
+            if let Some(repo) = repo.filter(|_| !replay.is_empty()) {
+                self.reopen_prompt_history(repo, session);
+            }
         } else {
             self.reset_todos();
         }
@@ -7499,6 +7505,9 @@ impl AppState {
     }
 
     fn clear_overlay_state(&mut self) {
+        if matches!(self.overlay, Overlay::Palette(_)) {
+            self.palette_pointer = Default::default();
+        }
         self.stash.filter.reset();
         if self.navigation_page.take().is_some() {
             self.picker_barrier = true;

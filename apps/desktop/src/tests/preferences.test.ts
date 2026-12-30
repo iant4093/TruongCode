@@ -196,6 +196,23 @@ describe('UI preference defaults', () => {
     expect(parsePreferences({ timelineWidth: 'focused' }).timelineWidth).toBe('focused');
   });
 
+  it('keeps larger transcript text opt-in and independent from wrapping, width and interface settings', () => {
+    for (const value of [undefined, null, 1, 'true', [], {}]) {
+      expect(parsePreferences({ highReadability: value }).highReadability).toBe(false);
+    }
+    for (const key of [LEGACY_PREFS_STORAGE_KEY, PREFS_STORAGE_KEY]) {
+      const storage = memoryStorage({ [key]: JSON.stringify({
+        timelineWidth: 'wide', zoom: 110, wrapCodeBlocks: true, textRendering: 'precision',
+      }) });
+      const initial = loadPreferences(storage);
+      expect(initial.highReadability).toBe(false);
+      for (const highReadability of [true, false]) {
+        savePreferences({ ...loadPreferences(storage), highReadability }, storage);
+        expect(loadPreferences(storage)).toEqual({ ...initial, highReadability });
+      }
+    }
+  });
+
   it('enables empty Enter queue review only on an explicit boolean opt-in', () => {
     for (const value of [false, undefined, null, 1, 'true', {}, []]) {
       expect(parsePreferences({ reviewQueuedOnEnter: value }).reviewQueuedOnEnter).toBe(false);
@@ -214,6 +231,7 @@ describe('UI preference defaults', () => {
       timelineWorkers: 'grouped', timelineNotices: 'separate', timelineTools: 'grouped',
       timelineCommentary: 'separate',
       timelineWidth: 'comfortable',
+      highReadability: false,
       wrapCodeBlocks: false,
       wrapFileLines: false,
       wrapProseLines: true,

@@ -6,8 +6,8 @@ use super::{
 };
 use crate::cli::attachments::PendingFiles;
 use crate::tui::followups::QueueClaim;
-use crate::tui::state::Composer;
-use opencode_core::{agent::UserAttachment, AgentMode};
+use crate::tui::state::{recall::Receipt, AppState, Composer};
+use opencode_core::{agent::UserAttachment, AgentMode, MessagePart};
 use opencode_integrations::config;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
@@ -41,6 +41,41 @@ pub(super) struct Pending {
     shown: Range<usize>,
     blank: Weak<()>,
     original: Arc<Mutex<Option<Box<Original>>>>,
+}
+
+// No I/O until the reducer finds a visible, protected candidate. Stale
+// candidates share one owner check for this key only.
+pub(super) fn recall_validator<'a>(
+    runtime: &'a super::Runtime,
+    workspaces: &'a super::workspace_host::Workspaces,
+    session: Uuid,
+    agent: Option<&'a str>,
+) -> impl Fn(&AppState, Receipt, &str) -> bool + 'a {
+    let owner = std::cell::OnceCell::new();
+    move |state, receipt, text| {
+        let repo = &runtime.repository;
+        let row = owner.get_or_init(|| {
+            if state.session_id != Some(session)
+                || state.workspace_root != runtime.workspace_root
+                || state.active_agent.as_deref() != agent
+                || state.model_id != runtime.model.id
+                || !workspaces.is_current(&runtime.workspace_root)
+                || !runtime.snapshot_manager.history_matches(repo)
+            {
+                return None;
+            }
+            let row = repo.get_session(session).ok()??;
+            (row.parent_id.is_none()
+                && row.workspace_path == runtime.workspace_key
+                && row.mode == state.mode
+                && row.model_id == state.model_menu.stored_model
+                && state.tabs.find(session)?.owns(&row)
+                && repo.get_session_agent(session).ok()?.as_deref() == agent)
+                .then_some(row)
+        });
+        row.as_ref()
+            .is_some_and(|row| receipt.matches(repo, row, text))
+    }
 }
 
 impl Host {
@@ -157,8 +192,21 @@ impl Host {
             return None;
         }
         let row = self.bound_primary(None)?;
+        let repo = &self.runtime.repository;
+        let root = self.pin_workspace_directory()?;
+        let review = repo
+            .review_active_selection(
+                &row,
+                &self.runtime.workspace_key,
+                self.active_agent.as_deref(),
+            )
+            .ok()??;
         let _settings = self.submission_settings(&row, agent)?;
-        self.persist_selection(&row, self.active_agent.as_deref(), mode, agent)
+        if !root.is_current() || !self.runtime.snapshot_manager.history_matches(repo) {
+            return None;
+        }
+        repo.apply_run_selection(&review, mode, &row.model_id, agent)
+            .ok()?
     }
 
     // Check the active routes against their original catalog entries.
@@ -212,7 +260,7 @@ impl Host {
     }
 
     pub(super) fn review_submission(&mut self) -> Option<Box<Review>> {
-        self.review_continuation(None)
+        self.review_continuation(None, None)
     }
 
     pub(super) fn review_followup(
@@ -220,12 +268,16 @@ impl Host {
         job: u64,
         previous: Option<(Uuid, i64)>,
     ) -> Option<Box<Review>> {
-        let mut review = self.review_continuation(previous)?;
+        let mut review = self.review_continuation(previous, None)?;
         review.queued = Some(self.state.followups.claim_front(self.session_id, job)?);
         Some(review)
     }
 
-    fn review_continuation(&mut self, previous: Option<(Uuid, i64)>) -> Option<Box<Review>> {
+    fn review_continuation(
+        &mut self,
+        previous: Option<(Uuid, i64)>,
+        interactive: Option<String>,
+    ) -> Option<Box<Review>> {
         if self.quitting
             || self.terminal_action.is_some()
             || self.active_job.is_some()
@@ -259,12 +311,16 @@ impl Host {
         Some(Box::new(Review {
             created_at: row.created_at,
             commit: Box::new(move |message| {
-                if !current()
-                    || mcp.tool_generation() != generation
-                    || !repo
-                        .append_reviewed_submission(&row, stamp, message)
-                        .unwrap_or(false)
-                {
+                if !current() || mcp.tool_generation() != generation {
+                    return Err(AgentError::Storage(STALE.into()));
+                }
+                let written = match (interactive.as_ref(), message.parts.as_slice()) {
+                    (Some(entered), [MessagePart::Text { text }]) if text == entered => {
+                        repo.append_reviewed_interactive_prompt(&row, stamp, message)
+                    }
+                    _ => repo.append_reviewed_submission(&row, stamp, message),
+                };
+                if !written.unwrap_or(false) {
                     return Err(AgentError::Storage(STALE.into()));
                 }
                 history.invalidate_redo(&snapshots, row.id);
@@ -281,7 +337,21 @@ impl Host {
     }
 
     pub(super) fn take_reviewed_prompt(&mut self) -> Option<(Submission, Box<Review>)> {
-        let Some(mut review) = self.review_submission() else {
+        self.take_editor_prompt(false)
+    }
+
+    pub(super) fn take_editor_prompt(
+        &mut self,
+        direct_enter: bool,
+    ) -> Option<(Submission, Box<Review>)> {
+        let interactive = if direct_enter {
+            self.state.interactive_text(|| {
+                super::excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
+            })
+        } else {
+            None
+        };
+        let Some(mut review) = self.review_continuation(None, interactive) else {
             self.refuse_submission();
             return None;
         };

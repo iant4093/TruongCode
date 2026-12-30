@@ -4,7 +4,7 @@ use super::{
     centered_rect, truncate_display, visible_window, AppState, Clear, Frame, Line, Modifier,
     Paragraph, Rect, Span, Style, Text, Theme,
 };
-use crate::tui::palette::{Palette, INVALID};
+use crate::tui::palette::{Palette, INVALID, RESULT_LIMIT};
 
 fn layout(area: Rect) -> Rect {
     centered_rect(
@@ -21,9 +21,32 @@ pub(super) fn page(area: Rect) -> usize {
 /// Reserve a cell for the caret, then split the remaining budget around
 /// it. At either end the other side can use the whole available width.
 fn filter_line(menu: &Palette, width: usize, theme: &Theme) -> Line<'static> {
-    let (left, right) = menu.query_sides();
-    let prefix = if width >= 4 { "› " } else { "" };
+    let empty = menu.invalid || menu.query.is_empty();
+    let prefix = if width < 4 {
+        ""
+    } else if empty {
+        "◆ "
+    } else {
+        "› "
+    };
     let room = width.saturating_sub(Span::raw(prefix).width() + 1);
+    let heading = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+    if empty {
+        let placeholder = [
+            "Search commands, settings or a session ID",
+            "Search commands",
+            "Search",
+        ]
+        .into_iter()
+        .find(|label| Span::raw(*label).width() <= room)
+        .unwrap_or_default();
+        return Line::from(vec![
+            Span::styled(prefix, heading),
+            Span::styled("▌", heading),
+            Span::styled(placeholder, Style::new().fg(theme.accent_soft)),
+        ]);
+    }
+    let (left, right) = menu.query_sides();
     let before = Span::raw(left).width().min(
         room.div_ceil(2)
             .max(room.saturating_sub(Span::raw(right).width())),
@@ -34,14 +57,7 @@ fn filter_line(menu: &Palette, width: usize, theme: &Theme) -> Line<'static> {
         Span::styled(near_caret(left, before, true), style),
         // Keep the trailing caret in the same terminal text run as the
         // query. Emphasize it only when separating editable characters.
-        Span::styled(
-            "▌",
-            if right.is_empty() {
-                style
-            } else {
-                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
-            },
-        ),
+        Span::styled("▌", if right.is_empty() { style } else { heading }),
         Span::styled(near_caret(right, room - before, false), style),
     ])
 }
@@ -74,38 +90,56 @@ fn near_caret(text: &str, width: usize, before: bool) -> String {
     parts.concat()
 }
 
+#[derive(Default)]
+pub(super) struct Paint {
+    pub(super) command: Option<crate::tui::tool_output::TranscriptCommand>,
+    pub(super) pointer: Option<Box<crate::tui::app::palette_pointer::Frame>>,
+}
+
 pub(super) fn draw(
     frame: &mut Frame,
     area: Rect,
     state: &AppState,
     menu: &Palette,
     theme: &Theme,
-) -> Option<crate::tui::tool_output::TranscriptCommand> {
+) -> Paint {
     let rect = layout(area);
     let count = menu.rows.len();
     let plus = if menu.limited { "+" } else { "" };
     let selected = if count == 0 { 0 } else { menu.selected + 1 };
-    let block = super::modal_block(
-        format!("Commands · {selected}/{count}{plus} · Ctrl+P"),
-        theme.accent,
-        theme,
-    );
+    let block = super::modal_frame(theme.accent, theme);
     let inner = block.inner(rect);
+    let width = usize::from(inner.width);
+    let progress = format!("{selected}/{count}{plus}");
+    let summary = |progress: &str| format!("Commands · {progress} · Ctrl+P");
+    // Reserve the largest counter as a unit. Filtering and wrapping the
+    // selection must not move the prompt or send a half shortcut to the border.
+    let reserved = Span::raw(summary(&format!("{RESULT_LIMIT}/{RESULT_LIMIT}+"))).width() + 2;
+    let inline = width >= reserved + Span::raw("◆ ▌Search commands").width();
+    let field = if inline { width - reserved } else { width };
+    let mut block = block.title(filter_line(menu, field, theme));
+    let label = summary(&progress);
+    let info = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+    if inline {
+        block = block.title(Line::styled(label.clone(), info).right_aligned());
+    }
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     if inner.width == 0 || inner.height == 0 {
-        return None;
+        return Paint::default();
     }
-    let width = usize::from(inner.width);
+    // Preserve the first result's position, the scroll window and the
+    // painted-command checks even across a compact resize.
     let mut lines = vec![if menu.invalid {
         Line::styled(INVALID, Style::new().fg(theme.warning))
-    } else if menu.query.is_empty() {
-        Line::styled(
-            "› Search commands, settings or a session ID",
-            Style::new().fg(theme.accent_soft),
-        )
+    } else if inline {
+        Line::default()
     } else {
-        filter_line(menu, width, theme)
+        let compact = [label, format!("Commands · {progress}"), progress]
+            .into_iter()
+            .find(|part| Span::raw(part).width() <= width)
+            .unwrap_or_default();
+        Line::styled(compact, info)
     }];
     if count == 0 {
         lines.push(Line::styled(
@@ -114,7 +148,9 @@ pub(super) fn draw(
         ));
     }
     let page = page(area);
-    let mut visible_command = None;
+    let mut paint = Paint::default();
+    let pointer = !menu.invalid && state.view.mouse_capture && state.prompt_available();
+    let mut rows = Vec::new();
     let start = visible_window(menu.selected, count, page);
     for (index, row) in menu.rows.iter().enumerate().skip(start).take(page) {
         let selected = index == menu.selected;
@@ -145,13 +181,26 @@ pub(super) fn draw(
         let tail = truncate_display(&tail, width.saturating_sub(prefix_width + 8));
         let space = width.saturating_sub(prefix_width + Span::raw(&tail).width() + 1);
         let title = truncate_display(row.fitting_title(space), space);
-        if selected
-            && !disabled
-            && !menu.invalid
-            && title == row.title
-            && lines.len() < usize::from(inner.height)
-        {
-            visible_command = row.transcript_command();
+        let complete = title == row.title && lines.len() < usize::from(inner.height);
+        if pointer {
+            rows.push(complete.then(|| row.clone()));
+        }
+        if selected && !disabled && !menu.invalid && complete {
+            paint.command = row.transcript_command();
+            if pointer
+                && inline
+                && state
+                    .palette_pointer
+                    .opens_on_click(menu, row, frame.area().as_size())
+                && !state.busy
+                && state.worker_parent.is_none()
+                && menu.pointer_owner(state)
+            {
+                lines[0] = Line::styled(
+                    "Enter or click again to open",
+                    Style::new().fg(theme.accent_soft),
+                );
+            }
         }
         let padding = space.saturating_sub(Span::raw(&title).width());
         lines.push(Line::from(vec![
@@ -190,5 +239,21 @@ pub(super) fn draw(
         );
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
-    visible_command
+    if !rows.is_empty() {
+        let area = Rect::new(
+            inner.x,
+            inner.y + 1,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        paint.pointer = Some(Box::new(crate::tui::app::palette_pointer::Frame::new(
+            frame.area().as_size(),
+            state.mini_replay,
+            menu,
+            area,
+            start,
+            rows,
+        )));
+    }
+    paint
 }

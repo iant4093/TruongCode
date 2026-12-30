@@ -46,6 +46,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   timeline: [
     ['Timeline detail', 'everything detailed compact quiet messages only shell commands edits reasoning subagents tools notices progress grouped hidden collapsed output'],
     ['Timeline width', 'transcript chat column size narrow focused comfortable wide reading composer'],
+    ['High readability', 'transcript chat larger text font spacing line length legibility typography prose numerals tables'],
     ['Turn tokens', 'usage per reply steps cache hit cached input output total counts'],
     ['Wrap code blocks', 'lines horizontal scroll long line wrapping snippets markdown'],
     ['Wrap file lines', 'source viewer editor files horizontal scrolling long text word wrapping'],

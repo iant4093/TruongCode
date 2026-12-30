@@ -453,6 +453,7 @@ mod attachment_review;
 mod background_pointer;
 pub(in crate::tui) mod composer_pointer;
 pub(in crate::tui) mod model_pointer;
+pub(in crate::tui) mod palette_pointer;
 pub(in crate::tui) mod paste_pointer;
 mod permission_choices;
 mod permission_feedback;
@@ -1589,6 +1590,7 @@ impl Host {
             || self.state.busy_line.is_some()
             || self.state.awaiting_tool_frame()
             || self.state.awaiting_transcript_choice()
+            || self.state.palette_pointer.awaiting_frame()
             || self
                 .state
                 .compaction_review()
@@ -2072,6 +2074,14 @@ impl Host {
                             {
                                 self.completion_pointer.invalidate();
                                 dirty=true;
+                                continue;
+                            }
+                            if matches!(&self.state.overlay, Overlay::Palette(menu) if menu.review.is_none())
+                                && self.state.palette_pointer.check_screen(terminal.size()?, mouse_capture)
+                                && (matches!(event, Event::Mouse(_))
+                                    || matches!(&event, Event::Key(key) if key.code == crossterm::event::KeyCode::Enter))
+                            {
+                                dirty = true;
                                 continue;
                             }
                             if matches!(self.state.overlay,Overlay::Model{..}) {
@@ -3042,6 +3052,9 @@ impl Host {
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         self.state.discard_archive_review();
+        if self.palette_input_blocked(&event) {
+            return true;
+        }
         let model_press = self.state.model_menu.pointer.take_press(&event);
         if model_press.is_some()
             && matches!(self.state.overlay, Overlay::Model { .. })
@@ -4102,13 +4115,26 @@ impl Host {
                 } else {
                     None
                 };
+                let direct_enter = direct_key
+                    && key.code == crossterm::event::KeyCode::Enter
+                    && key.modifiers.is_empty()
+                    && !self.state.leader_pending()
+                    && completion_press.is_none();
                 let mut submit = false;
                 let mut effects = self.state.route_platform_key(
                     key,
                     Instant::now(),
                     windows,
                     busy_enter,
-                    Some(&mut submit),
+                    Some(super::input::LiveKey {
+                        submit: &mut submit,
+                        recall: &admission::recall_validator(
+                            &self.runtime,
+                            &self.workspaces,
+                            self.session_id,
+                            self.active_agent.as_deref(),
+                        ),
+                    }),
                     Some(|| {
                         if !local {
                             return Err("This chat is no longer active. Your draft was kept.");
@@ -4117,10 +4143,11 @@ impl Host {
                     }),
                 );
                 let mut submission = if submit {
-                    self.take_reviewed_prompt().map(|(prompt, review)| {
-                        effects.push(prompt.into_effect());
-                        review
-                    })
+                    self.take_editor_prompt(direct_enter)
+                        .map(|(prompt, review)| {
+                            effects.push(prompt.into_effect());
+                            review
+                        })
                 } else {
                     None
                 };
@@ -4365,6 +4392,16 @@ impl Host {
                     }
                     self.state.handle_mouse(mouse.kind);
                     self.start_preview();
+                    return true;
+                }
+                if matches!(self.state.overlay, Overlay::Palette(_))
+                    && self.state.prompt_available()
+                {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    for effect in self.palette_mouse(mouse, blocked || selected) {
+                        self.execute_effect(effect).await;
+                    }
                     return true;
                 }
                 if matches!(self.state.overlay, Overlay::Model { .. })
@@ -8911,6 +8948,7 @@ mod tests {
     mod active_admission;
     mod active_compaction;
     mod active_directory;
+    mod active_recall;
     mod active_rename;
     mod agent_picker;
     mod altgr;

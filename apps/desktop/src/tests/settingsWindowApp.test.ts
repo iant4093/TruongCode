@@ -228,6 +228,24 @@ it('rejects a stale detached batch, acknowledges current values, then accepts an
   expect(host.sync).toHaveBeenLastCalledWith({ preferences: { ...displayPrefs(latest), ...patch } });
 });
 
+it('switches high readability in place and keeps the visible composer under detached control', async () => {
+  await settings();
+  await click(pop);
+  const before = loadPreferences();
+  const input = one('.composer-input');
+  const shell = one('.workbench-shell');
+  expect(input).toBeTruthy();
+  expect(shell.hasAttribute('data-high-readability')).toBe(false);
+  for (const highReadability of [true, false]) {
+    await action({ type: 'change', patch: { highReadability } });
+    expect(one('.composer-input')).toBe(input);
+    expect(one('.workbench-shell')).toBe(shell);
+    expect(shell.hasAttribute('data-high-readability')).toBe(highReadability);
+    expect(loadPreferences()).toEqual({ ...before, highReadability });
+    expect(host.sync).toHaveBeenLastCalledWith({ preferences: { ...displayPrefs(before), highReadability } });
+  }
+});
+
 it('routes only display changes and host navigation, ignoring stale callbacks and preserving unrelated state', async () => {
   await settings();
   await click(pop);

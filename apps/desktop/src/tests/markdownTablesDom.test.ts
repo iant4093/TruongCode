@@ -159,10 +159,52 @@ it('reports reply widths once per resize and keeps nested tables, selections and
   expect(read).toHaveBeenCalledTimes(2);
 });
 
-it('shares only the extra reply width between its gutters and limits expansion to direct tables', async () => {
+async function workbenchStyles() {
   const { readFileSync } = await import('node:fs' as string) as { readFileSync(path: string, encoding: 'utf8'): string };
   const { resolve } = await import('node:path' as string) as { resolve(...parts: string[]): string };
-  const css = readFileSync(resolve(expect.getState().testPath!, '../../styles/workbench.css'), 'utf8');
+  return readFileSync(resolve(expect.getState().testPath!, '../../styles/workbench.css'), 'utf8');
+}
+
+it('narrows only readable prose and fitted tables, keeping code blocks and embedded previews independent', async () => {
+  const css = await workbenchStyles();
+  const start = css.indexOf('.workbench-shell[data-high-readability] {');
+  const style = document.createElement('style');
+  const markdown = css.indexOf('.md-streaming {');
+  style.textContent = css.slice(markdown, css.indexOf('.md-code {', markdown)) +
+    css.slice(start, css.indexOf('.workbench-shell .workbench-scroll {', start));
+  document.head.append(style);
+  try {
+    host.className = 'workbench-shell';
+    const body = '<p>Words</p><table></table><pre class="md-code"><code>sample</code></pre>';
+    host.innerHTML = '<div class="turn-feed"><div class="md-body">' + body +
+      '<div class="md-segment">' + body + '</div><blockquote><table></table></blockquote></div>' +
+      '<div class="md-streaming">Working</div></div><div class="file-preview-markdown"><div class="md-body">' +
+      body + '</div></div>';
+    const sizes = (selector: string) => [...host.querySelectorAll(selector)].map(el => getComputedStyle(el).fontSize);
+    const plain = sizes('p');
+    const code = sizes('.md-code code');
+    const tables = sizes('table');
+    expect(plain).toEqual(['13.5px', '13.5px', '13.5px']);
+    expect(tables).toEqual(['12px', '12px', '12px', '12px']);
+    host.dataset.highReadability = 'true';
+    expect(sizes('p')).toEqual(['14.5px', '14.5px', plain[2]]);
+    expect(sizes('.md-streaming')).toEqual(['14.5px']);
+    expect(sizes('table')).toEqual(['13.5px', '13.5px', tables[2], tables[3]]);
+    expect(sizes('.md-code code')).toEqual(code);
+    expect(getComputedStyle(host).getPropertyValue('--prose-limit')).toBe('560px');
+    const inset = (table: Element) => getComputedStyle(table).getPropertyValue('--table-inset');
+    expect(inset(host.querySelector('table')!)).toBeTruthy();
+    expect(inset(host.querySelector('blockquote table')!)).toBe('');
+    delete host.dataset.highReadability;
+    expect(sizes('p')).toEqual(plain);
+    expect(sizes('table')).toEqual(tables);
+  } finally {
+    style.remove();
+  }
+});
+
+it('shares only the extra reply width between its gutters and limits expansion to direct tables', async () => {
+  const css = await workbenchStyles();
   const start = css.indexOf('@supports (width: 1cqi)', css.indexOf('.md-body table {'));
   const style = document.createElement('style');
   style.textContent = css.slice(start, css.indexOf('.md-body table:focus-visible', start));

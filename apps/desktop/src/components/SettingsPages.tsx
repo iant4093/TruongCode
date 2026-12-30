@@ -1345,6 +1345,14 @@ export function TimelinePanel({ preferences, onChangePreferences }: DisplayPanel
             onChange={(timelineWidth) => onChangePreferences({ timelineWidth })}
           />
         </Row>
+        <Row title="High readability" descriptionId="timeline-readability-note"
+          description="Use larger text and shorter lines in chat. Code blocks keep the selected timeline width.">
+          <ToggleSwitch
+            label="High readability" descriptionId="timeline-readability-note"
+            checked={preferences.highReadability}
+            onChange={(highReadability) => onChangePreferences({ highReadability })}
+          />
+        </Row>
         <Row title="Wrap code blocks" description="Wrap long lines of code to fit the chat.">
           <ToggleSwitch
             label="Wrap code blocks"

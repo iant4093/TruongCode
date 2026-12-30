@@ -131,6 +131,7 @@ export interface UiPreferences extends TimelineDetail {
   questionSubmitKey: QuestionSubmitKey;
   /** Local reading options for the transcript and its composer. */
   timelineWidth: TimelineWidth;
+  highReadability: boolean;
   wrapCodeBlocks: boolean;
   /** Wrap the workspace source viewer independently of transcript code. */
   wrapFileLines: boolean;
@@ -240,6 +241,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   questionSubmitKey: 'enter',
   ...COMPACT,
   timelineWidth: 'comfortable',
+  highReadability: false,
   wrapCodeBlocks: false,
   wrapFileLines: false,
   wrapProseLines: true,
@@ -496,6 +498,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     ...timelineDetail(raw),
     timelineWidth: TIMELINE_WIDTH_OPTIONS.find(([id]) => id === raw.timelineWidth)?.[0]
       ?? DEFAULT_PREFERENCES.timelineWidth,
+    highReadability: raw.highReadability === true,
     wrapCodeBlocks: boolOr(raw.wrapCodeBlocks, DEFAULT_PREFERENCES.wrapCodeBlocks),
     wrapFileLines: boolOr(raw.wrapFileLines, DEFAULT_PREFERENCES.wrapFileLines),
     wrapProseLines: boolOr(Object.hasOwn(raw, 'wrapProseLines') ? raw.wrapProseLines : raw.wrapFileLines,

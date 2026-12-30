@@ -11,7 +11,7 @@ pub(super) const CHANGED: &str =
 
 #[derive(PartialEq)]
 enum Choice {
-    Chat,
+    Chat(Box<(ModelSpec, ProviderSpec)>),
     Explicit(Option<Box<CustomAgentDefinition>>),
     Agent(AgentModelReview, Option<Box<(ModelSpec, ProviderSpec)>>),
 }
@@ -23,7 +23,17 @@ fn choice(
     chat_model: &str,
 ) -> Result<Choice, String> {
     if name == DEFAULT_AGENT_ID {
-        return Ok(Choice::Chat);
+        // An explicit command model has its own route review in send_prompt.
+        // For an ordinary chat the model ID alone does not bind the provider
+        // endpoint. Compare the full route across both runtime builds.
+        if explicit_model {
+            return Ok(Choice::Explicit(None));
+        }
+        let route = checked_model_route(runtime, chat_model, |_| CHANGED.to_owned())?;
+        return Ok(Choice::Chat(Box::new((
+            route.model.clone(),
+            route.provider.clone(),
+        ))));
     }
     let custom = match name {
         "general" | "explore" => None,
@@ -102,7 +112,12 @@ impl Review {
         }
         let (agent, _) = resolve_command_agent(runtime, command)?;
         let name = agent.as_deref().or(displayed).unwrap_or(prior);
-        let model = session.map_or(&runtime.model.id, |row| &row.model_id);
+        // A reopened chat can show a fallback for a removed catalog entry.
+        // Only a background target can differ from the displayed base model.
+        let model = match (displayed, session) {
+            (None, Some(row)) => &row.model_id,
+            _ => &runtime.model.id,
+        };
         let choice = Some(choice(runtime, name, command.model.is_some(), model)?);
         Ok(Self { saved, choice })
     }

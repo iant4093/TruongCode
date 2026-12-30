@@ -3819,6 +3819,18 @@ impl AppRuntime {
         // call/result pair when the child finishes; the parent's saved agent,
         // model and mode are never changed and no main assistant turn runs.
         if plan.command.subtask {
+            let saved_parent =
+                (session_agent != DEFAULT_AGENT_ID).then_some(session_agent.as_str());
+            let Some(parent_stamp) = turn_runtime
+                .repository
+                .review_submission(&session, saved_parent)
+                .ok()
+                .flatten()
+            else {
+                release_reservation(&self.inner, reserved_id, pending_new).await;
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(DISPLAY_CHANGED.into());
+            };
             let child_role = agent.clone();
             let (child_model_id, child_mode) = match turn_runtime
                 .command_subtask_target(&child_role, force_runtime_model)
@@ -3828,7 +3840,9 @@ impl AppRuntime {
                 Ok(target) => target,
                 Err(error) => {
                     if created_new {
-                        let _ = turn_runtime.repository.delete_session(session.id);
+                        let _ = turn_runtime
+                            .repository
+                            .discard_empty_goal_review(&session, parent_stamp);
                     }
                     release_reservation(&self.inner, reserved_id, pending_new).await;
                     retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
@@ -3844,30 +3858,28 @@ impl AppRuntime {
                 NewSession::new(turn_runtime.workspace_key.clone(), child_model_id.clone())
                     .with_parent_id(session.id)
                     .with_mode(child_mode)
-                    .with_title(title.clone());
-            let child_session = match turn_runtime.repository.create_session(&child_new) {
-                Ok(child) => child,
+                    .with_title(title);
+            let saved_worker = turn_runtime
+                .custom_primary_agent(&child_role)
+                .map(|_| child_role.as_str());
+            let launch = match submission::Child::prepare(
+                &turn_runtime,
+                &session,
+                parent_stamp,
+                created_new,
+                &child_new,
+                saved_worker,
+            ) {
+                Ok(launch) => launch,
                 Err(error) => {
-                    if created_new {
-                        let _ = turn_runtime.repository.delete_session(session.id);
-                    }
                     release_reservation(&self.inner, reserved_id, pending_new).await;
                     retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
-                    return Err(format!("failed to create the subtask session: {error}"));
+                    return Err(error);
                 }
             };
-            // A custom primary agent child keeps its selection if the child is
-            // opened later; explore/general/build are implicit.
-            if turn_runtime.custom_primary_agent(&child_role).is_some() {
-                if let Err(error) = turn_runtime
-                    .repository
-                    .set_session_agent(child_session.id, Some(&child_role))
-                {
-                    tracing::warn!(%error, "failed to persist the subtask child agent");
-                }
-            }
+            let child_session = &launch.worker;
             let child_runner = match turn_runtime
-                .command_subtask_runner(&child_session, &child_role, force_runtime_model)
+                .command_subtask_runner(child_session, &child_role, force_runtime_model)
                 .and_then(|runner| {
                     validate_model_attachments(&runner.config().model, &attachments)
                         .map_err(|error| error.to_string())?;
@@ -3875,10 +3887,7 @@ impl AppRuntime {
                 }) {
                 Ok(runner) => Arc::new(runner),
                 Err(error) => {
-                    let _ = turn_runtime.repository.delete_session(child_session.id);
-                    if created_new {
-                        let _ = turn_runtime.repository.delete_session(session.id);
-                    }
+                    launch.discard(&turn_runtime);
                     release_reservation(&self.inner, reserved_id, pending_new).await;
                     retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
                     return Err(error);
@@ -3892,12 +3901,11 @@ impl AppRuntime {
             if pending_new {
                 state.pending_new_session = false;
             }
-            let child_owner = SessionOwner::capture(&child_session);
+            let child_owner = SessionOwner::capture(child_session);
             if owner.read(&turn_runtime).is_err() || child_owner.read(&turn_runtime).is_err() {
                 state.sync_running_summary();
                 drop(state);
-                // A moved family no longer belongs to this reservation.
-                // Do not delete its child or parent by id.
+                launch.discard(&turn_runtime);
                 retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
                 return Err(DISPLAY_CHANGED.into());
             }
@@ -3909,10 +3917,7 @@ impl AppRuntime {
             if state.retired || state.transitioning || state.display_switching || mode_changed {
                 state.sync_running_summary();
                 drop(state);
-                let _ = turn_runtime.repository.delete_session(child_session.id);
-                if created_new {
-                    let _ = turn_runtime.repository.delete_session(session.id);
-                }
+                launch.discard(&turn_runtime);
                 retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
                 if mode_changed {
                     return Err(
@@ -3927,10 +3932,7 @@ impl AppRuntime {
                 None => {
                     state.sync_running_summary();
                     drop(state);
-                    let _ = turn_runtime.repository.delete_session(child_session.id);
-                    if created_new {
-                        let _ = turn_runtime.repository.delete_session(session.id);
-                    }
+                    launch.discard(&turn_runtime);
                     retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
                     return Err(
                         "the TruongCode runtime is not available; call `bootstrap` to retry"
@@ -3938,9 +3940,6 @@ impl AppRuntime {
                     );
                 }
             };
-            display_runtime
-                .snapshot_history
-                .invalidate_redo(&display_runtime.snapshot_manager, session.id);
             let displayed_target =
                 state.session.as_ref().map(|displayed| displayed.id) == Some(session.id);
             if created_new {
@@ -3958,7 +3957,6 @@ impl AppRuntime {
                     state.mode = plan.mode;
                     state.agent = session_agent.clone();
                 }
-                turn_runtime.announce_session(&session);
             } else if displayed_target {
                 state.agent = session_agent.clone();
                 state.mode = plan.mode;
@@ -3971,17 +3969,6 @@ impl AppRuntime {
                     )));
                 }
             }
-            turn_runtime
-                .events
-                .publish(opencode_core::event::AgentEvent::SessionCreated {
-                    session_id: child_session.id,
-                    parent_id: Some(session.id),
-                    title: child_session.title.clone(),
-                    workspace_path: child_session.workspace_path.clone(),
-                    mode: child_session.mode,
-                    model_id: child_model_id.clone(),
-                    created_at: child_session.created_at,
-                });
             let finish = turn_bridge.defer_finish(child_session.id);
             let start_order = state.next_start_order();
             state.running.insert(
@@ -4012,13 +3999,68 @@ impl AppRuntime {
             let record_agent = child_role.clone();
             let record_model = child_model_id.clone();
             let activity = self.activity.clone();
+            let (written, acknowledgement) = tokio::sync::oneshot::channel();
+            let draft_effort = plan.draft_effort;
+            #[cfg(test)]
+            let before_prompt_write = state.before_prompt_write.take();
             let handle = tokio::spawn(async move {
+                let receipt = std::sync::Mutex::new(Some(written));
                 let outcome = {
                     let _work = activity.turn(&task_runner, &turn_runtime.permission_engine);
+                    #[cfg(test)]
+                    if let Some(hook) = before_prompt_write {
+                        hook();
+                    }
                     task_runner
-                        .run_turn_with_attachments(&record_prompt, attachments)
+                        .as_ref()
+                        .clone()
+                        .run_reviewed_submission(
+                            &record_prompt,
+                            attachments,
+                            false,
+                            |_| {},
+                            &|message| {
+                                launch.commit(
+                                    &turn_runtime,
+                                    &display_runtime,
+                                    &task_runner,
+                                    message,
+                                )?;
+                                if let Some(sender) =
+                                    receipt.lock().ok().and_then(|mut tx| tx.take())
+                                {
+                                    let _ = sender.send(());
+                                }
+                                Ok(())
+                            },
+                        )
                         .await
                 };
+                if let Some(unwritten) = receipt
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    // A launch refusal has no parent tool exchange. Keep the
+                    // sender alive until the slot and empty draft are restored.
+                    {
+                        let mut state = inner.lock().await;
+                        if launch.discard(&turn_runtime)
+                            && state.session.as_ref() == Some(&launch.parent)
+                            && state
+                                .runtime
+                                .as_ref()
+                                .is_some_and(|active| Arc::ptr_eq(active, &display_runtime))
+                        {
+                            state.session = None;
+                            state.runner = None;
+                            state.draft_effort = draft_effort;
+                        }
+                    }
+                    finish_running_turn(&inner, child_id, &task_runner, false).await;
+                    drop(finish);
+                    drop(unwritten);
+                    return;
+                }
                 let cancelled = outcome
                     .as_ref()
                     .is_ok_and(|turn| turn.reason == TurnStopReason::Cancelled);
@@ -4067,7 +4109,11 @@ impl AppRuntime {
                 finish_running_turn(&inner, child_id, &task_runner, false).await;
                 drop(finish);
             });
-            state.turn_tasks.insert(child_session.id, handle);
+            state.turn_tasks.insert(child_id, handle);
+            drop(state);
+            acknowledgement
+                .await
+                .map_err(|_| DISPLAY_CHANGED.to_owned())?;
             return Ok(SendPromptResult {
                 turn_id: None,
                 session_id: session.id,

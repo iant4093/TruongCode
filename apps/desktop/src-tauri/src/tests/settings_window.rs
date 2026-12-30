@@ -6,7 +6,7 @@ fn display() -> Value {
     json!({
         "colorScheme":"dark","themePreset":"default","uiFont":"system","codeFont":"system",
         "textRendering":"default","zoom":100,"reduceMotion":"system","screenReader":"auto","timelineWidth":"focused",
-        "wrapCodeBlocks":false,"wrapFileLines":true,"wrapProseLines":false,"foldUserMessages":false,
+        "highReadability":false,"wrapCodeBlocks":false,"wrapFileLines":true,"wrapProseLines":false,"foldUserMessages":false,
         "timelineShell":"expanded","timelineEdits":"separate","timelineReasoning":"grouped",
         "timelineWorkers":"grouped","timelineNotices":"hidden","timelineTools":"separate",
         "timelineCommentary":"grouped","turnTokens":"off",
@@ -105,6 +105,11 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
     let remember = json!({"type":"change","patch":{"rememberTranscriptPosition":true}});
     submit(remember.clone()).unwrap();
     assert_eq!(receive(), ("main".to_owned(), 11, remember));
+    for enabled in [true, false] {
+        let readable = json!({"type":"change","patch":{"highReadability":enabled}});
+        submit(readable.clone()).unwrap();
+        assert_eq!(receive(), ("main".to_owned(), 11, readable));
+    }
     for wrap in [true, false] {
         let prose = json!({"type":"change","patch":{"wrapProseLines":wrap}});
         submit(prose.clone()).unwrap();
@@ -134,6 +139,9 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
         json!({"type":"change","patch":{"zoom":101}}),
         json!({"type":"change","patch":{"uiFont":[]}}),
         json!({"type":"change","patch":{"findPreviews":"true"}}),
+        json!({"type":"change","patch":{"highReadability":"true"}}),
+        json!({"type":"change","patch":{"highReadability":1}}),
+        json!({"type":"change","patch":{"timelineWidth":"wide","highReadability":null}}),
         json!({"type":"change","patch":{"wrapProseLines":"true"}}),
         json!({"type":"change","patch":{"wrapProseLines":1}}),
         json!({"type":"change","patch":{"wrapFileLines":false,"wrapProseLines":null}}),
@@ -160,7 +168,13 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
     extra["latestDraft"] = json!("private");
     assert!(sync(extra).is_err());
     let mut missing = display();
-    assert_eq!(missing.as_object().unwrap().len(), 27);
+    assert_eq!(missing.as_object().unwrap().len(), 28);
+    let mut old = display();
+    old.as_object_mut().unwrap().remove("highReadability");
+    assert!(sync(old).is_err());
+    let mut malformed = display();
+    malformed["highReadability"] = json!({"text":"private"});
+    assert!(sync(malformed).is_err());
     missing.as_object_mut().unwrap().remove("turnTokens");
     assert!(sync(missing).is_err());
     let mut legacy = display();

@@ -191,6 +191,22 @@ it('renders the requested page, follows native retargeting and handles roving fo
   expect(host.action).not.toHaveBeenCalled();
 });
 
+it('waits for the workbench to acknowledge high readability in the detached timeline', async () => {
+  await mount();
+  const toggle = '[role="switch"]' + label('High readability');
+  const note = one(toggle).getAttribute('aria-describedby');
+  expect(one('#' + note).textContent).toContain('Code blocks keep');
+  expect(one(toggle).getAttribute('aria-checked')).toBe('false');
+  for (const highReadability of [true, false]) {
+    await click(toggle);
+    expect(host.action).toHaveBeenLastCalledWith({ type: 'change', patch: { highReadability } });
+    expect(one(toggle).getAttribute('aria-checked')).toBe(String(!highReadability));
+    await update(updates(null, { highReadability }));
+    expect(one(toggle).getAttribute('aria-checked')).toBe(String(highReadability));
+    expect(one(label('Wrap code blocks')).getAttribute('aria-checked')).toBe('false');
+  }
+});
+
 it('requests and acknowledges prose and file wraps independently from the detached timeline', async () => {
   await mount();
   const code = label('Wrap file lines');

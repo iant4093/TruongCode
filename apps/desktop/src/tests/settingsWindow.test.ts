@@ -10,12 +10,12 @@ const preferences = displayPrefs({
   openTabs: [{ id: 'tab', sessionId: 'private' }], activeTabId: 'tab',
 });
 
-it('exports exactly the twenty-seven presentation fields and accepts each valid full update and patch', () => {
+it('exports exactly the twenty-eight presentation fields and accepts each valid full update and patch', () => {
   expect(Object.keys(preferences).sort()).toEqual([
     'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion', 'screenReader',
     'timelineShell', 'timelineEdits', 'timelineReasoning', 'timelineWorkers', 'timelineTools',
     'timelineNotices', 'timelineCommentary',
-    'timelineWidth', 'turnTokens', 'wrapCodeBlocks', 'wrapFileLines', 'wrapProseLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
+    'timelineWidth', 'highReadability', 'turnTokens', 'wrapCodeBlocks', 'wrapFileLines', 'wrapProseLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
     'rememberTranscriptPosition', 'findPreviews', 'interfaceLayout', 'sidebarVisible', 'rememberChatPanels',
   ].sort());
   for (const [key, value] of Object.entries(preferences)) {
@@ -40,6 +40,18 @@ it('exports exactly the twenty-seven presentation fields and accepts each valid 
   expect(validDisplayUpdate({ preferences: missing, tab: 'timeline' })).toBe(false);
   expect(validDisplayPatch({ interfaceLayout: 'inbox', themePreset: 'warm', zoom: 120 })).toBe(true);
   expect(validDisplayPatch({ uiFont: 'serif', codeFont: 'sfmono', textRendering: 'system', timelineWidth: 'wide' })).toBe(true);
+});
+
+it('requires a boolean high readability setting even in mixed patches and full updates', () => {
+  const old: Partial<typeof preferences> = { ...preferences };
+  delete old.highReadability;
+  expect(validDisplayUpdate({ preferences: old, tab: 'timeline' })).toBe(false);
+  for (const highReadability of [true, false, null, undefined, 1, 'true', {}, []]) {
+    const expected = typeof highReadability === 'boolean';
+    expect(validSettingsWindowAction({ type: 'change', patch: { highReadability, timelineWidth: 'focused' } }))
+      .toBe(expected);
+    expect(validDisplayUpdate({ preferences: { ...preferences, highReadability }, tab: 'timeline' })).toBe(expected);
+  }
 });
 
 it('rejects the whole input for unknown, inherited, corrupt, privileged, partial and mixed values', () => {
