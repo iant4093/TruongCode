@@ -3267,7 +3267,22 @@ impl AppRuntime {
         .map_err(|_| "The paired prompt could not be started.".to_owned())?
     }
 
-    async fn start_guarded_turn(
+    // Keep the runtime builder and reservation state out of every caller's
+    // future. Repeated sends in one task exhausted the Windows thread stack.
+    // Pinning at this shared boundary keeps cancellation and borrows local.
+    fn start_guarded_turn<'a>(
+        &'a self,
+        target: Option<Uuid>,
+        prompt: Option<&'a str>,
+        attachments: Vec<AttachmentInput>,
+        overrides: Option<CommandOverridesDto>,
+        displayed: Option<DisplayedPrompt>,
+        explicit: Option<ExplicitPrompt>,
+    ) -> impl std::future::Future<Output = Result<SendPromptResult, String>> + Send + 'a {
+        Box::pin(self.run_guarded_turn(target, prompt, attachments, overrides, displayed, explicit))
+    }
+
+    async fn run_guarded_turn(
         &self,
         target: Option<Uuid>,
         prompt: Option<&str>,

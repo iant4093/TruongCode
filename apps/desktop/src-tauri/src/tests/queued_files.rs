@@ -20,6 +20,38 @@ fn calls(provider: &MockProvider) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn desktop_send_futures_keep_runtime_startup_off_the_callers_stack() {
+    // Measure the production entry points, including queue and session sends,
+    // without constructing a runtime, opening any files or polling a future.
+    fn bytes<F: std::future::Future>(
+        _: impl FnOnce(&'static AppRuntime, crate::app::queued_files::Request) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+    let sizes = [
+        ("displayed", bytes(|app, _| app.send_prompt("hello"))),
+        (
+            "attachment",
+            bytes(|app, _| app.send_prompt_with_attachments("hello", Vec::new())),
+        ),
+        (
+            "hidden",
+            bytes(|app, _| app.send_prompt_to_session("session", "hello")),
+        ),
+        (
+            "queued files",
+            bytes(|app, request| app.send_queued_files(request, || true)),
+        ),
+    ];
+    for (route, size) in sizes {
+        assert!(
+            size < 8192,
+            "{route} send future is {size} bytes: {sizes:?}"
+        );
+    }
+}
+
 async fn deliver(host: &AppRuntime, value: Value) -> Result<crate::dto::SendPromptResult, String> {
     host.send_queued_files(serde_json::from_value(value).unwrap(), || true)
         .await
