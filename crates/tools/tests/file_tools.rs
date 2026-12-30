@@ -443,6 +443,23 @@ fn tools_expose_contract_metadata_and_affected_paths() {
     let edit = EditTool::new();
     assert_eq!(edit.name(), "edit");
     assert_eq!(edit.definition().name, "edit");
+    let guidance = edit.definition().description;
+    for behavior in [
+        "original indentation",
+        "omit read line numbers",
+        "serializes edits to the same file",
+        "non-overlapping edits together",
+        "stale hash aborts",
+    ] {
+        assert!(
+            guidance.contains(behavior),
+            "missing edit guidance: {behavior}"
+        );
+    }
+    assert_eq!(
+        edit.affected_paths(&json!({"path":"project/lib.rs","old_string":"a","new_string":"b"})),
+        [std::env::current_dir().unwrap().join("project/lib.rs")]
+    );
     assert_eq!(edit.permission_action(), Some(PermissionAction::Edit));
     assert!(!edit.is_read_only());
     assert_eq!(

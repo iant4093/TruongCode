@@ -1520,16 +1520,7 @@ impl AgentRunner {
     /// persistence failure is reported as a non-fatal [`AgentEvent::Error`]
     /// and does not undo the in-memory switch.
     pub fn set_mode(&self, mode: AgentMode) {
-        {
-            let mut current = self
-                .mode
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *current = mode;
-            if mode.is_read_only() {
-                self.delegation.stop_writers();
-            }
-        }
+        self.set_live_mode(mode);
         if let Err(error) = self
             .config
             .store
@@ -1540,6 +1531,23 @@ impl AgentRunner {
                 message: format!("failed to persist session mode: {error}"),
                 fatal: false,
             });
+        }
+    }
+
+    /// Apply an already persisted mode or withdraw write access locally.
+    ///
+    /// Shares the immediate mode change and delegated writer cancellation
+    /// of [Self::set_mode] across clones without another store write. Hosts
+    /// that admit a mode change atomically must never write through a stale
+    /// session handle after the transaction commits.
+    pub fn set_live_mode(&self, mode: AgentMode) {
+        let mut current = self
+            .mode
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = mode;
+        if mode.is_read_only() {
+            self.delegation.stop_writers();
         }
     }
 
@@ -1784,6 +1792,31 @@ impl AgentRunner {
             Some(prompt),
             Vec::new(),
             false,
+            PromptWrite::Reviewed(commit),
+        )
+        .await
+    }
+
+    /// Submit one reviewed text or attachment turn on a runner clone.
+    ///
+    /// As in [Self::run_reviewed_turn], `commit` must atomically compare
+    /// the reviewed conversation and append exactly this user message, or
+    /// fail without saving it. This happens after acquiring the turn lock
+    /// and loading history. The observer receives only successfully stored
+    /// messages for this turn. Enable `fast` only after explicit approval.
+    pub async fn run_reviewed_submission(
+        mut self,
+        prompt: &str,
+        attachments: Vec<UserAttachment>,
+        fast: bool,
+        saved: impl Fn(&Message) + Send + Sync + 'static,
+        commit: &(dyn Fn(&Message) -> Result<(), AgentError> + Sync),
+    ) -> Result<TurnOutcome, AgentError> {
+        self.saved_message = Some(Arc::new(saved));
+        self.run_turn_inner(
+            Some(prompt),
+            attachments,
+            fast,
             PromptWrite::Reviewed(commit),
         )
         .await

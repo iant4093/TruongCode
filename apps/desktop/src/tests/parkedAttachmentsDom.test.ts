@@ -911,6 +911,79 @@ it.each(['hold', 'switch', 'change before restoring', 'change before sending'])(
     expect(requests).toEqual([]);
   });
 
+it.each([
+  ['[Source](first.md)', '[Source](second.md)', 'Source'],
+  ['Original text', 'Original text revised', 'Original text'],
+])('rechecks the source of %s after manual recovery before sending', async (original, changed, visible) => {
+  const { requests, direct, settle } = await busyQuote(false, original);
+  await completeFiles();
+  await pick(other.id);
+  await pick(first.id);
+  await settle();
+  await click(quotesOnly());
+  await editQuoteComment(comment);
+  await type('Explain');
+  await act(async () => {
+    editor().focus();
+    editor().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', altKey: true, bubbles: true, cancelable: true }));
+  });
+  expect(host.querySelector('[data-queue-item]')).toBeNull();
+  expect(editor().value).toBe('Explain');
+  expect(direct).toEqual([]);
+  await completeFiles({ messages: [
+    displayed.messages[0], assistantMessage(MESSAGE_ID_2, [textPart(changed)]), ...displayed.messages.slice(2),
+  ] });
+  await click(host.querySelector('.composer-send')!);
+  await settle();
+  expect(direct).toEqual([]);
+  expect(requests).toEqual([]);
+  expect(read).toEqual([]);
+  expect(editor().value).toBe('Explain');
+  expect(quoted().map(card => card.textContent)).toEqual([visible]);
+  expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
+  expect(JSON.stringify(localStorage)).not.toMatch(/first\.md|second\.md|Original text|Quoted context/);
+  expect(JSON.stringify(localStorage)).not.toContain(comment);
+});
+
+it.each(['unchanged', 'new draft', 'new owner'])(
+  'checks a recovered user quote during a delayed direct send with %s', async change => {
+    const { proof, direct, requests, settle } = await busyQuote(false);
+    await completeFiles();
+    await pick(other.id);
+    await pick(first.id);
+    await settle();
+    await click(quotesOnly());
+    await type('Explain');
+    const digest = await proof.mock.results[0].value;
+    let release!: () => void;
+    proof.mockReturnValueOnce(new Promise(resolve => { release = () => resolve(digest); }));
+    const submit = () => act(async () => {
+      editor().focus();
+      editor().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    const count = proof.mock.calls.length;
+    await submit();
+    expect(proof).toHaveBeenCalledTimes(count + 1);
+    expect(direct).toEqual([]);
+    if (change === 'new draft') await type('My newer draft');
+    else if (change === 'new owner') await pick(other.id);
+    else await submit();
+    await act(async () => release());
+    await settle();
+    expect(requests).toEqual([]);
+    expect(read).toEqual([]);
+    if (change === 'unchanged') {
+      expect(direct).toEqual([{
+        prompt: 'Quoted context:\n> [User] ' + prompt + '\n\nExplain',
+        displayTarget: { kind: 'chat', sessionId: first.id, workspace: displayed.workspace_path, createdAt: first.created_at },
+      }]);
+    } else {
+      expect(direct).toEqual([]);
+      expect(editor().value).toBe(change === 'new owner' ? '' : 'My newer draft');
+      expect(quoted()).toHaveLength(change === 'new owner' ? 0 : 1);
+    }
+  });
+
 async function bareQuoteKeys() {
   for (const altKey of [false, true]) {
     await act(async () => {

@@ -207,6 +207,10 @@ impl CompiledRule {
 
 /// A prompt waiting for its turn in the FIFO queue.
 struct QueuedPrompt {
+    // A responder can deliver a decision and release the request ID
+    // before the original future polls again. Its drop guard must only
+    // withdraw this specific wait, even if another caller reuses the ID.
+    owner: Arc<()>,
     request: PermissionRequest,
     for_tool: bool,
     review: Option<(ReadReview, usize)>,
@@ -215,6 +219,7 @@ struct QueuedPrompt {
 
 /// The prompt currently presented to responders.
 struct ActivePrompt {
+    owner: Arc<()>,
     request: PermissionRequest,
     /// `None` once a responder has claimed the prompt by taking the sender.
     sender: Option<oneshot::Sender<Reply>>,
@@ -282,6 +287,7 @@ impl EngineState {
         };
         let request_for_event = queued.request.clone();
         queue.active = Some(ActivePrompt {
+            owner: queued.owner,
             request: queued.request,
             sender: Some(queued.sender),
             for_tool: queued.for_tool,
@@ -301,27 +307,24 @@ impl EngineState {
     /// keep a modal open, and the next queued prompt is presented. If a
     /// responder already claimed the prompt, that responder owns finalization
     /// and this is a no-op.
-    fn abandon(&self, request_id: Uuid, allow_promotion: bool) {
+    fn abandon(&self, owner: &Arc<()>, allow_promotion: bool) {
         let mut queue = self.lock_queue();
         if let Some(position) = queue
             .waiting
             .iter()
-            .position(|queued| queued.request.id == request_id)
+            .position(|queued| Arc::ptr_eq(&queued.owner, owner))
         {
             queue.waiting.remove(position);
             return;
         }
-        let is_active = queue
+        let Some(active) = queue
             .active
             .as_ref()
-            .is_some_and(|active| active.request.id == request_id);
-        if !is_active {
+            .filter(|active| !active.claimed && Arc::ptr_eq(&active.owner, owner))
+        else {
             return;
-        }
-        let claimed = queue.active.as_ref().is_some_and(|active| active.claimed);
-        if claimed {
-            return;
-        }
+        };
+        let request_id = active.request.id;
         queue.active = None;
         self.events.publish(AgentEvent::PermissionResolved {
             request_id,
@@ -335,16 +338,16 @@ impl EngineState {
 /// cancelled or dropped before a decision is delivered.
 struct PendingGuard {
     state: Arc<EngineState>,
-    request_id: Uuid,
+    owner: Arc<()>,
     cancel: Option<CancellationToken>,
     armed: bool,
 }
 
 impl PendingGuard {
-    fn new(state: Arc<EngineState>, request_id: Uuid, cancel: Option<CancellationToken>) -> Self {
+    fn new(state: Arc<EngineState>, owner: Arc<()>, cancel: Option<CancellationToken>) -> Self {
         Self {
             state,
-            request_id,
+            owner,
             cancel,
             armed: true,
         }
@@ -362,7 +365,7 @@ impl Drop for PendingGuard {
                 .cancel
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled);
-            self.state.abandon(self.request_id, !cancelled);
+            self.state.abandon(&self.owner, !cancelled);
         }
     }
 }
@@ -904,6 +907,7 @@ impl PermissionEngine {
             .get()
             .map(|acquire| acquire(request.session_id));
         let request_id = request.id;
+        let owner = Arc::new(());
         let (sender, mut receiver) = oneshot::channel::<Reply>();
         {
             let mut queue = self.state.lock_queue();
@@ -921,6 +925,7 @@ impl PermissionEngine {
                 )));
             }
             queue.waiting.push_back(QueuedPrompt {
+                owner: Arc::clone(&owner),
                 request,
                 sender,
                 for_tool,
@@ -931,7 +936,7 @@ impl PermissionEngine {
 
         // From here on the guard removes this request from the queue if the
         // future is dropped before a decision is delivered.
-        let mut guard = PendingGuard::new(Arc::clone(&self.state), request_id, self.cancel.clone());
+        let mut guard = PendingGuard::new(Arc::clone(&self.state), owner, self.cancel.clone());
         let outcome = match &self.cancel {
             Some(token) => {
                 tokio::select! {
@@ -1222,6 +1227,141 @@ fn escape_glob_literal(target: &str) -> String {
 #[cfg(test)]
 mod pending_tests {
     use super::*;
+
+    fn review(id: Uuid) -> PermissionRequest {
+        PermissionRequest {
+            id,
+            session_id: Uuid::new_v4(),
+            action: PermissionAction::Edit,
+            target: "src/example.rs".into(),
+            description: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_delivered_waiter_cannot_dismiss_a_reused_id_active_or_queued() {
+        for behind_another in [false, true] {
+            let bus = EventBus::new(16);
+            let mut events = bus.subscribe();
+            let engine = PermissionEngine::new(bus, [], PermissionMode::Interactive).unwrap();
+            let id = Uuid::new_v4();
+            let mut first = Box::pin(engine.prompt(review(id)));
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(engine.respond(id, PermissionDecision::Deny).await);
+
+            // Deliberately leave the delivered reply unread while the
+            // next caller uses the same id in a different session.
+            let other = Uuid::new_v4();
+            let mut intervening = Box::pin(engine.prompt(review(other)));
+            if behind_another {
+                assert!(futures::poll!(&mut intervening).is_pending());
+            }
+            let mut next = Box::pin(engine.prompt(review(id)));
+            assert!(futures::poll!(&mut next).is_pending());
+            drop(first);
+            if behind_another {
+                assert!(engine.is_prompt_pending(other));
+                assert!(engine.respond(other, PermissionDecision::Deny).await);
+                assert_eq!(intervening.await.unwrap(), PermissionDecision::Deny);
+            }
+            assert!(
+                engine.is_prompt_pending(id),
+                "second prompt lost, queued={behind_another}"
+            );
+            assert!(engine.respond(id, PermissionDecision::Allow).await);
+            assert_eq!(next.await.unwrap(), PermissionDecision::Allow);
+            let mut resolutions = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let AgentEvent::PermissionResolved {
+                    request_id,
+                    decision,
+                } = event
+                {
+                    if request_id == id {
+                        resolutions.push(decision);
+                    }
+                }
+            }
+            assert_eq!(
+                resolutions,
+                [PermissionDecision::Deny, PermissionDecision::Allow]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reentrant_delivery_reserves_the_id_and_resolves_each_prompt_once() {
+        use futures::FutureExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        // A oneshot can wake its receiver synchronously before the
+        // responder publishes the resolution and promotes the next ask.
+        struct ReplyAgain {
+            engine: Arc<PermissionEngine>,
+            id: Uuid,
+            next: Uuid,
+            checked: AtomicBool,
+        }
+        impl Wake for ReplyAgain {
+            fn wake(self: Arc<Self>) {
+                assert!(!self.engine.is_prompt_pending(self.id));
+                assert!(!self.engine.is_prompt_pending(self.next));
+                assert!(!self.engine.resolve(
+                    self.id,
+                    PermissionDecision::AllowAlways,
+                    false,
+                    None
+                ));
+                let duplicate = self.engine.prompt(review(self.id)).now_or_never();
+                assert!(matches!(duplicate, Some(Err(PermissionError::Other(_)))));
+                assert!(!self.checked.swap(true, Ordering::SeqCst));
+            }
+        }
+        let bus = EventBus::new(16);
+        let mut events = bus.subscribe();
+        let engine = Arc::new(PermissionEngine::new(bus, [], PermissionMode::Interactive).unwrap());
+        let id = Uuid::new_v4();
+        let next = Uuid::new_v4();
+        let callback = Arc::new(ReplyAgain {
+            engine: Arc::clone(&engine),
+            id,
+            next,
+            checked: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&callback));
+        let mut first = Box::pin(engine.prompt(review(id)));
+        assert!(
+            std::future::Future::poll(first.as_mut(), &mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let mut second = Box::pin(engine.prompt(review(next)));
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(engine.respond(id, PermissionDecision::Deny).await);
+        assert!(callback.checked.load(Ordering::SeqCst));
+        assert!(engine.rules().is_empty());
+        assert_eq!(first.await.unwrap(), PermissionDecision::Deny);
+        assert!(engine.is_prompt_pending(next));
+        drop(second);
+        assert!(!engine.is_prompt_pending(next));
+        assert!(!engine.respond(next, PermissionDecision::AllowAlways).await);
+        assert!(engine.rules().is_empty());
+        let mut observed = vec![];
+        while let Ok(event) = events.try_recv() {
+            match event {
+                AgentEvent::PermissionRequested { request } => observed.push((request.id, false)),
+                AgentEvent::PermissionResolved {
+                    request_id,
+                    decision: PermissionDecision::Deny,
+                } => observed.push((request_id, true)),
+                _ => panic!("unexpected permission event"),
+            }
+        }
+        assert_eq!(
+            observed,
+            [(id, false), (id, true), (next, false), (next, true)]
+        );
+    }
 
     #[tokio::test]
     async fn only_the_presented_unclaimed_prompt_is_pending() {

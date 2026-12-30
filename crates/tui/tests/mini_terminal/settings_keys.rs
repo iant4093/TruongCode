@@ -1,6 +1,89 @@
 use super::*;
 
 #[test]
+fn picker_archive_requires_refresh_after_a_second_clients_choice_and_preserves_private_drafts() {
+    for mode in ["mini", "tui"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut command, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        command.args(["-s", &id.to_string()]);
+        let project = canonicalize_workspace(&root.join("project")).unwrap();
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), project.clone());
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let target = db
+            .create_session(
+                &NewSession::new(normalize_path(&project), "fixture").with_title("ARCHIVE_TARGET"),
+            )
+            .unwrap();
+        let before = db.load_messages(id).unwrap();
+        let active = db.get_session(id).unwrap();
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"KEEP_ARCHIVE_DRAFT\x12");
+        screen.wait(&mut term, &["sessions · newest first", "ARCHIVE_TARGET"]);
+        term.send(b"ARCHIVE_");
+        screen.wait(&mut term, &["1 of 2 match"]);
+        // A new explicit restore still looks unarchived. The first F3
+        // must ask to refresh and preserve the second client's decision.
+        db.set_session_archived(target.id, false).unwrap();
+        term.send(b"\x1bOR");
+        screen.check(
+            &mut term,
+            &["Press F5 to refresh", "ARCHIVE_TARGET"],
+            &["[archived]"],
+        );
+        assert_eq!(db.session_archives().unwrap().get(&target.id), Some(&false));
+        term.send(b"\x1b[15~");
+        screen.check(
+            &mut term,
+            &["1 of 2 match"],
+            &["Press F5 to refresh", "[archived]"],
+        );
+        term.send(b"\x1bOR");
+        screen.wait(&mut term, &["[archived]", "restore", "ARCHIVE_TARGET"]);
+        assert_eq!(db.session_archives().unwrap().get(&target.id), Some(&true));
+        term.send(b"\x1bOQ");
+        screen.wait(&mut term, &["sessions · rename", "ARCHIVE_TARGET"]);
+        term.send(b"\x1bOR editing");
+        screen.wait(&mut term, &["ARCHIVE_TARGET editing"]);
+        assert_eq!(db.session_archives().unwrap().get(&target.id), Some(&true));
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["[archived]", "restore"],
+            &["sessions · rename"],
+        );
+        db.set_session_archived(target.id, false).unwrap();
+        term.send(b"\x1bOR");
+        screen.wait(&mut term, &["Press F5 to refresh"]);
+        term.send(b"\x1b[15~");
+        screen.check(
+            &mut term,
+            &["ARCHIVE_TARGET"],
+            &["[archived]", "Press F5 to refresh"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["KEEP_ARCHIVE_DRAFT", "RECENT_REPLY"],
+            &["ARCHIVE_TARGET", "sessions ·"],
+        );
+        term.shutdown();
+        assert_eq!(db.session_archives().unwrap().get(&target.id), Some(&false));
+        assert_eq!(db.get_session(id).unwrap(), active);
+        assert_eq!(db.get_session(target.id).unwrap(), Some(target));
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        let public = Pty::primary(&term.bytes);
+        for private in ["ARCHIVE_TARGET", "KEEP_ARCHIVE_DRAFT", "sessions · rename"] {
+            assert!(!public.contains(private));
+        }
+    }
+}
+
+#[test]
 fn picker_rename_keeps_competing_changes_and_waits_for_a_new_review() {
     for mode in ["mini", "tui"] {
         let temp = tempfile::tempdir().unwrap();

@@ -5707,6 +5707,83 @@ async fn turn_prompt_preserves_review_and_save_callbacks_without_reusing_them() 
 }
 
 #[tokio::test]
+async fn reviewed_submission_commits_native_media_before_observation_on_one_clone() {
+    use opencode_core::agent::UserAttachment;
+
+    let mut h = harness(Options::new(vec![
+        Script::ok(vec![text("accepted"), done()]),
+        Script::ok(vec![text("ordinary"), done()]),
+    ]));
+    let commits = AtomicUsize::new(0);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observer = seen.clone();
+    let store = h.store.clone();
+    let result = h
+        .runner
+        .clone()
+        .run_reviewed_submission(
+            "",
+            vec![UserAttachment::Image(history_image())],
+            false,
+            move |msg| {
+                assert_eq!(store.messages_for(msg.session_id).last(), Some(msg));
+                observer.lock().unwrap().push(msg.id);
+            },
+            &|msg| {
+                assert!(h.requests().is_empty());
+                assert!(matches!(msg.parts.as_slice(), [MessagePart::Image { .. }]));
+                commits.fetch_add(1, Ordering::SeqCst);
+                h.store.save_message(msg)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.reason, TurnStopReason::Completed);
+    h.run("second turn").await.unwrap();
+    let history = h.messages(h.session_id);
+    assert_eq!(history.len(), 4);
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    assert_eq!(*seen.lock().unwrap(), [history[0].id, history[1].id]);
+    assert_eq!(Arc::strong_count(&seen), 1);
+}
+
+#[tokio::test]
+async fn reviewed_submission_refusal_cancellation_and_invalid_fast_never_dispatch() {
+    for reason in ["stale", "cancelled", "fast"] {
+        let h = harness(Options::new(vec![]));
+        let commits = AtomicUsize::new(0);
+        if reason == "cancelled" {
+            h.cancel.cancel();
+        }
+        let outcome = h
+            .runner
+            .clone()
+            .run_reviewed_submission(
+                if reason == "fast" { "" } else { "held" },
+                Vec::new(),
+                reason == "fast",
+                |_| panic!("no durable rows"),
+                &|_| {
+                    commits.fetch_add(1, Ordering::SeqCst);
+                    Err(AgentError::Storage("stale".into()))
+                },
+            )
+            .await;
+        match reason {
+            "cancelled" => assert_eq!(outcome.unwrap().reason, TurnStopReason::Cancelled),
+            "stale" => assert!(matches!(outcome, Err(AgentError::Storage(_)))),
+            _ => assert!(matches!(outcome, Err(AgentError::Unsupported(_)))),
+        }
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            usize::from(reason == "stale")
+        );
+        assert!(h.messages(h.session_id).is_empty());
+        assert!(h.requests().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn turn_prompt_failure_and_cancellation_precede_persistence() {
     for case in ["before", "during", "unreadable"] {
         let mut h = harness(Options::new(vec![]));
@@ -9748,6 +9825,46 @@ async fn foreground_writers_stop_when_their_parent_leaves_build_without_cancelli
             .any(|name| name == "write"));
         assert_eq!(stalled.requests().len(), 1);
         assert!(write.records().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn live_only_mode_changes_revoke_delegated_writes_without_touching_the_store() {
+    for mode in [AgentMode::Plan, AgentMode::Explore] {
+        let stalled = Arc::new(GatedStallProvider::new());
+        let write = FileWriteTool::new();
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("delegate", "subagent"),
+                    call_args("delegate", r#"{"agent":"general","prompt":"edit"}"#),
+                    done(),
+                ]),
+                Script::ok(vec![text("still here"), done()]),
+            ])
+            .with_tools(vec![write.tool()])
+            .with_general_subagent(SubagentConfig::new(stalled.clone(), general_model())),
+        );
+        let runner = h.runner.clone();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(h.run("hand off"), async {
+                stalled.started.notified().await;
+                runner.set_live_mode(mode);
+            })
+        })
+        .await
+        .expect("live mode must stop the writer");
+        assert_eq!(result.unwrap().final_text.as_deref(), Some("still here"));
+        assert_eq!(h.runner.mode(), mode);
+        assert!(!h.runner.is_cancelled());
+        assert!(write.records().is_empty());
+        assert!(collect_tool_results(&h.messages(h.session_id))[0].is_error);
+        assert!(!tool_names(h.requests().last().unwrap())
+            .iter()
+            .any(|name| name == "write"));
+        runner.set_live_mode(AgentMode::Build);
+        assert_eq!(h.runner.mode(), AgentMode::Build);
+        assert!(h.store.mode_updates().is_empty());
     }
 }
 

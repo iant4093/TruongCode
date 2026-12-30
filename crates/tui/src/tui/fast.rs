@@ -155,8 +155,8 @@ impl Host {
             return;
         }
         drop(review);
-        if let Some(prompt) = self.state.take_direct_prompt() {
-            self.start_submission(prompt, TurnSource::ConfirmedFast);
+        if let Some((prompt, review)) = self.take_reviewed_prompt() {
+            self.start_submission_after(prompt, TurnSource::ConfirmedFast, None, Some(review));
         }
     }
 }

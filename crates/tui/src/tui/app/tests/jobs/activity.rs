@@ -221,9 +221,26 @@ impl opencode_core::Provider for LiveTurn {
 
 async fn live(host: &mut Host) -> Arc<LiveTurn> {
     let gate = Arc::new(LiveTurn::default());
-    let mut config = host.runner.config().clone();
-    config.provider = gate.clone();
-    host.runner = AgentRunner::new(config);
+    // A real live turn must use the provider registered on this route.
+    if let Some(name) = &host.active_agent {
+        host.runtime
+            .custom_agents
+            .iter_mut()
+            .find(|agent| agent.definition.name == *name)
+            .unwrap()
+            .provider = gate.clone();
+    } else {
+        host.runtime.provider = gate.clone();
+    }
+    let row = host
+        .runtime
+        .repository
+        .get_session(host.session_id)
+        .unwrap()
+        .unwrap();
+    host.runner = host
+        .runtime
+        .runner_for_agent(&row, host.active_agent.as_deref());
     host.start_turn("hold this turn".into(), TurnSource::Prompt);
     tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
         .await

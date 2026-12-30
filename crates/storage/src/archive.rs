@@ -2,11 +2,12 @@
 //! legacy UI preference. A stored false deliberately overrides that preference.
 use std::collections::BTreeMap;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::repository::{
-    matches_session_key, parse_uuid, session_key, SqliteRepository, StorageError,
+    matches_session_key, parse_uuid, select_session, session_key, SessionRecord, SqliteRepository,
+    StorageError,
 };
 
 pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
@@ -103,6 +104,48 @@ impl SqliteRepository {
         self.record_archive(id, Some(workspace), archived)
     }
 
+    /// Change the reviewed picker row only if both chat records and the
+    /// previous choice still agree. A missing choice differs from a stored
+    /// restore, even though both are shown as unarchived in the terminal.
+    pub fn set_picker_session_archived(
+        &self,
+        owner: &SessionRecord,
+        expected: &SessionRecord,
+        previous: Option<bool>,
+        archived: bool,
+    ) -> Result<bool, StorageError> {
+        if owner.workspace_path.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        if expected.parent_id.is_some()
+            || expected.workspace_path != owner.workspace_path
+            || previous.unwrap_or(false) == archived
+        {
+            return Ok(false);
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if select_session(&tx, owner.id)?.as_ref() != Some(owner)
+            || select_session(&tx, expected.id)?.as_ref() != Some(expected)
+        {
+            return Ok(false);
+        }
+        let current = tx
+            .query_row(
+                "SELECT archived FROM session_archives WHERE session_id=?1",
+                [expected.id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?;
+        if current != previous
+            || !Self::record_archive_on(&tx, expected.id, Some(&owner.workspace_path), archived)?
+        {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Undo or redo one user archive group across Home or Search. Only the
     /// exact top-level rows with the opposite explicit decision are eligible.
     /// The first mismatch (including a duplicate ID) rolls back the whole group.
@@ -148,9 +191,18 @@ impl SqliteRepository {
         workspace: Option<&str>,
         archived: bool,
     ) -> Result<bool, StorageError> {
+        let db = self.lock()?;
+        Self::record_archive_on(&db, id, workspace, archived)
+    }
+
+    fn record_archive_on(
+        db: &Connection,
+        id: Uuid,
+        workspace: Option<&str>,
+        archived: bool,
+    ) -> Result<bool, StorageError> {
         // The workspace constraint and write share one SQLite statement,
         // so moving a session cannot race the check in another client.
-        let db = self.lock()?;
         let rows = db.execute(
             "INSERT INTO session_archives(session_id, archived)
              SELECT id,?3 FROM sessions WHERE id=?1 AND parent_id IS NULL
@@ -267,6 +319,107 @@ mod tests {
     use crate::repository::NewSession;
     use opencode_core::{Message, Role};
     use rusqlite::OpenFlags;
+
+    #[test]
+    fn picker_archive_only_one_client_can_change_the_same_reviewed_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let one = SqliteRepository::open(&path).unwrap();
+        let two = SqliteRepository::open(&path).unwrap();
+        let owner = one
+            .create_session(&NewSession::new("/workspace", "model").with_title("Live"))
+            .unwrap();
+        let target = one
+            .create_session(&NewSession::new("/workspace", "model").with_title("Other"))
+            .unwrap();
+        let message = Message::text(target.id, Role::Assistant, "preserved", target.updated_at);
+        one.append_message(&message).unwrap();
+        let target = one.get_session(target.id).unwrap().unwrap();
+        for (previous, archived) in [(None, true), (Some(true), false), (Some(false), true)] {
+            let barrier = std::sync::Barrier::new(2);
+            let change = |db: &SqliteRepository| {
+                barrier.wait();
+                db.set_picker_session_archived(&owner, &target, previous, archived)
+                    .unwrap()
+            };
+            let (first, second) = std::thread::scope(|scope| {
+                let first = scope.spawn(|| change(&one));
+                let second = scope.spawn(|| change(&two));
+                (first.join().unwrap(), second.join().unwrap())
+            });
+            assert_ne!(first, second);
+            assert_eq!(
+                one.session_archives().unwrap(),
+                BTreeMap::from([(target.id, archived)])
+            );
+            assert_eq!(two.get_session(owner.id).unwrap().as_ref(), Some(&owner));
+            assert_eq!(two.get_session(target.id).unwrap().as_ref(), Some(&target));
+        }
+        assert_eq!(two.load_messages(target.id).unwrap(), [message]);
+    }
+
+    #[test]
+    fn picker_archive_compares_the_original_owner_row_and_explicit_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let other = SqliteRepository::open(&path).unwrap();
+        let owner = db
+            .create_session(&NewSession::new("/a", "model").with_title("Live"))
+            .unwrap();
+        let target = db
+            .create_session(&NewSession::new("/a", "model").with_title("Chosen"))
+            .unwrap();
+        let child = db
+            .create_session(&NewSession::new("/a", "model").with_parent_id(target.id))
+            .unwrap();
+        let foreign = db.create_session(&NewSession::new("/b", "model")).unwrap();
+        for row in [&child, &foreign] {
+            assert!(!db
+                .set_picker_session_archived(&owner, row, None, true)
+                .unwrap());
+        }
+        assert!(!db
+            .set_picker_session_archived(&owner, &target, None, false)
+            .unwrap());
+        assert!(!db
+            .set_picker_session_archived(&owner, &target, Some(false), true)
+            .unwrap());
+        assert!(other.session_archives().unwrap().is_empty());
+        other.set_session_archived(target.id, false).unwrap();
+        assert!(!db
+            .set_picker_session_archived(&owner, &target, None, true)
+            .unwrap());
+        let recent = other
+            .update_session_title(target.id, "Unseen name")
+            .unwrap();
+        assert!(!db
+            .set_picker_session_archived(&owner, &target, Some(false), true)
+            .unwrap());
+        let current = other
+            .update_session_title(owner.id, "New owner title")
+            .unwrap();
+        assert!(!db
+            .set_picker_session_archived(&owner, &recent, Some(false), true)
+            .unwrap());
+        assert_eq!(
+            db.session_archives().unwrap(),
+            BTreeMap::from([(target.id, false)])
+        );
+        assert!(db
+            .set_picker_session_archived(&current, &current, None, true)
+            .unwrap());
+        assert!(db
+            .set_picker_session_archived(&current, &current, Some(true), false)
+            .unwrap());
+        assert!(db
+            .set_picker_session_archived(&current, &recent, Some(false), true)
+            .unwrap());
+        assert_eq!(
+            other.session_archives().unwrap(),
+            BTreeMap::from([(owner.id, false), (target.id, true)])
+        );
+    }
 
     #[test]
     fn archive_replay_fails_closed_on_cli_changes_without_partial_writes() {

@@ -435,7 +435,7 @@ impl AppState {
     /// protocol) are ignored. The clock controls both the Ctrl+X shortcut
     /// timeout and the idle double-tap quit window.
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Effect> {
-        self.route_platform_key(key, now, cfg!(windows), None, None::<fn() -> _>)
+        self.route_platform_key(key, now, cfg!(windows), None, None, None::<fn() -> _>)
     }
 
     /// The host checks the active credential stores lazily. A cursor move,
@@ -494,7 +494,7 @@ impl AppState {
         windows: bool,
         protect: impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>,
     ) -> Vec<Effect> {
-        self.route_platform_key(key, now, windows, None, Some(protect))
+        self.route_platform_key(key, now, windows, None, None, Some(protect))
     }
 
     pub(super) fn route_platform_key(
@@ -503,8 +503,10 @@ impl AppState {
         now: Instant,
         windows: bool,
         busy_enter: Option<super::queue::BusyEnter>,
+        direct: Option<&mut bool>,
         mut guard: Option<impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>>,
     ) -> Vec<Effect> {
+        self.discard_archive_review();
         self.tab_pointer.button_press = None;
         if matches!(
             self.overlay,
@@ -1375,6 +1377,12 @@ impl AppState {
                     Vec::new()
                 };
             }
+            // The live host must verify the current chat before recording
+            // or clearing a draft. Standalone key handling keeps its API.
+            if let Some(request) = direct {
+                *request = true;
+                return Vec::new();
+            }
             return self
                 .take_direct_prompt()
                 .map(Submission::into_effect)
@@ -1774,6 +1782,7 @@ impl AppState {
     /// Translate a wheel event into transcript or overlay scrolling. The
     /// host routes coordinate-bearing scrollbar gestures separately.
     pub fn handle_mouse(&mut self, kind: MouseEventKind) {
+        self.discard_archive_review();
         self.scrollbar_input = None;
         if self.focused_question().is_some() || self.pending_secret.is_some() {
             return;
@@ -3385,10 +3394,7 @@ impl AppState {
                         );
                         return Vec::new();
                     }
-                    return vec![Effect::SetSessionArchived {
-                        id: row.id,
-                        archived: !self.session_is_archived(row.id),
-                    }];
+                    return self.request_picker_archive();
                 }
                 KeyCode::Delete if plain_press => {
                     if self.begin_session_delete() {

@@ -49,13 +49,16 @@ fn unavailable() -> ToolError {
 
 enum Work<'a> {
     Worker(&'a str, Job),
+    Idle(&'a str, uuid::Uuid),
     Shell(Arc<ShellEntry>),
 }
 
 impl Work<'_> {
     fn target(&self) -> (PermissionAction, String) {
         match self {
-            Self::Worker(name, _) => (PermissionAction::Subagent, format!("cancel {name}")),
+            Self::Worker(name, _) | Self::Idle(name, _) => {
+                (PermissionAction::Subagent, format!("cancel {name}"))
+            }
             Self::Shell(shell) => (PermissionAction::Shell, format!("bash_kill {}", shell.id())),
         }
     }
@@ -77,30 +80,56 @@ impl Work<'_> {
                 job.cancel.cancel();
                 true
             }
+            Self::Idle(..) => false,
             Self::Shell(shell) => shell.request_kill(KillReason::Killed),
+        }
+    }
+
+    // Inspect notice ownership without consuming any report. A failed
+    // cancellation must not steal a completion from wait or auto-resume.
+    fn unchanged(&self, label: &str) -> String {
+        match self {
+            Self::Idle(..) => format!("{label} is already idle."),
+            Self::Shell(shell) if shell.completion().is_some() => {
+                if shell.notice_claimed() {
+                    format!("{label} is already idle.")
+                } else {
+                    format!("Already finished {label}. Its completion notice is pending.")
+                }
+            }
+            Self::Worker(_, job)
+                if matches!(
+                    *job.progress.borrow(),
+                    State::Done { .. } | State::Finishing
+                ) || job.progress.has_changed().is_err() =>
+            {
+                format!("Already finished {label}.")
+            }
+            _ => format!("Already stopping {label}."),
         }
     }
 
     async fn status(self, requested: bool, deadline: Instant, owner: &Delegation) -> String {
         let label = match &self {
             Self::Worker(name, _) => format!("thread {name}"),
+            Self::Idle(name, _) => format!("Thread {name}"),
             Self::Shell(shell) => format!("shell {}", shell.id()),
         };
-        let completed = format!("Already finished or stopping {label}.");
         if !requested {
-            return completed;
+            return self.unchanged(&label);
         }
         let settled = match &self {
             Self::Worker(name, job) => timeout_at(deadline, job.result()).await.map(|result| {
                 matches!(result, Err(ToolError::Cancelled)) && owner.claim(name, job).is_ok()
             }),
+            Self::Idle(..) => Ok(false),
             Self::Shell(shell) => timeout_at(deadline, shell.wait_for_completion())
                 .await
                 .map(|done| done.status == ShellStatus::Killed && shell.claim_notice()),
         };
         match settled {
             Ok(true) => format!("Cancelled {label}."),
-            Ok(false) => completed,
+            Ok(false) => self.unchanged(&label),
             Err(_) => {
                 format!("Requested cancellation of {label}. The final result is still pending.")
             }
@@ -137,19 +166,20 @@ impl Delegation {
                 "Select between 1 and 16 jobs.".into(),
             ));
         }
-        let jobs = self
+        let (jobs, idle) = self
             .lock()
             .as_ref()
             .filter(|turn| turn.parent == ctx.session_id && turn.workspace == ctx.workspace_root)
-            .ok_or_else(unavailable)?
-            .jobs
-            .clone();
+            .map(|turn| (turn.jobs.clone(), turn.idle.clone()))
+            .ok_or_else(unavailable)?;
         let mut selected = Vec::new();
         let mut seen = HashSet::new();
         let registry = BackgroundShells::global();
         for input in ids {
             let id = parse(input)?;
-            if matches!(id, Id::Shell(_)) && jobs.contains_key(input) {
+            if matches!(id, Id::Shell(_))
+                && (jobs.contains_key(input) || idle.iter().any(|(name, _)| name == input))
+            {
                 return Err(ToolError::InvalidArguments(
                     "This ID is ambiguous. Prefix it with thread: or shell:.".into(),
                 ));
@@ -159,7 +189,15 @@ impl Delegation {
             }
             selected.push(match id {
                 Id::Worker(name) => {
-                    Work::Worker(name, jobs.get(name).ok_or_else(unavailable)?.clone())
+                    if let Some(job) = jobs.get(name) {
+                        Work::Worker(name, job.clone())
+                    } else {
+                        let (_, generation) = idle
+                            .iter()
+                            .find(|(label, _)| label == name)
+                            .ok_or_else(unavailable)?;
+                        Work::Idle(name, *generation)
+                    }
                 }
                 Id::Shell(id) if shell_kill => Work::Shell(
                     registry
@@ -196,6 +234,15 @@ impl Delegation {
                 })
                 .ok_or_else(unavailable)?;
             for work in &selected {
+                if let Work::Idle(name, generation) = work {
+                    if !turn
+                        .idle
+                        .iter()
+                        .any(|(label, id)| label == name && id == generation)
+                    {
+                        return Err(unavailable());
+                    }
+                }
                 if let Work::Worker(name, job) = work {
                     if turn
                         .jobs
@@ -463,6 +510,150 @@ mod tests {
         assert!(shell.kill_reason().is_none());
         assert!(wrong_session.kill_reason().is_none());
         assert!(wrong_workspace.kill_reason().is_none());
+    }
+
+    #[tokio::test]
+    async fn finished_pending_idle_and_stopping_are_distinct_without_consuming_a_result() {
+        let f = Fixture::new();
+        let (waiting, tx) = f.job("waiting");
+        let (stopping, _holder) = f.job("stopping");
+        stopping.cancel();
+        tx.send_replace(State::done(Ok(ToolOutput::text("private answer"))));
+        let ready = f.shell("/here");
+        finish(&ready, ShellStatus::Exited);
+        let stopping_shell = f.shell("/here");
+        assert!(stopping_shell.request_kill(KillReason::Killed));
+        let ids = [
+            "waiting".to_owned(),
+            "stopping".to_owned(),
+            ready.id().to_owned(),
+            stopping_shell.id().to_owned(),
+        ];
+        let output = f
+            .controller
+            .cancel_mixed(&f.ctx, &ids, true)
+            .await
+            .unwrap()
+            .content;
+        assert!(output.contains("Already finished thread waiting."));
+        assert!(output.contains("Already stopping thread stopping."));
+        assert!(output.contains(&format!(
+            "Already finished shell {}. Its completion notice is pending.",
+            ready.id()
+        )));
+        assert!(output.contains(&format!("Already stopping shell {}.", stopping_shell.id())));
+        assert!(
+            !output.contains("private answer")
+                && !waiting.is_cancelled()
+                && !ready.notice_claimed()
+        );
+        assert!(ready.claim_notice());
+        assert!(f
+            .controller
+            .wait_any(&f.ctx)
+            .await
+            .unwrap()
+            .content
+            .contains("private answer"));
+        let output = f
+            .controller
+            .cancel_mixed(&f.ctx, &ids, true)
+            .await
+            .unwrap()
+            .content;
+        assert!(output.contains("Thread waiting is already idle."));
+        assert!(output.contains(&format!("shell {} is already idle.", ready.id())));
+        assert!(!output.contains("private answer") && !output.contains("pending"));
+    }
+
+    #[tokio::test]
+    async fn idle_worker_is_turn_local_and_never_authorizes_cancelling_a_replacement() {
+        use crate::agent::delegation::Action;
+        let f = Fixture::new();
+        let (token, tx) = f.job("inspect");
+        let ids = ["inspect".to_owned()];
+        let cancel = f.controller.cancel_mixed(&f.ctx, &ids, true);
+        tokio::pin!(cancel);
+        assert!(futures::poll!(&mut cancel).is_pending());
+        assert!(token.is_cancelled());
+        tx.send_replace(State::done(Err(ToolError::Cancelled)));
+        assert_eq!(cancel.await.unwrap().content, "Cancelled thread inspect.");
+        assert_eq!(
+            f.controller
+                .control(&f.ctx, "inspect", None, Action::Cancel, "")
+                .await
+                .unwrap()
+                .content,
+            "Thread inspect is already idle."
+        );
+        assert!(f
+            .controller
+            .control(&f.ctx, "inspect", None, Action::Wait, "")
+            .await
+            .is_err());
+        let other = Fixture::new();
+        assert!(other
+            .controller
+            .cancel_mixed(&other.ctx, &ids, true)
+            .await
+            .is_err());
+        let mut wrong = f.ctx.clone();
+        wrong.workspace_root = "/elsewhere".into();
+        assert!(f.controller.cancel_mixed(&wrong, &ids, true).await.is_err());
+
+        struct YieldOnce;
+        #[async_trait::async_trait]
+        impl PermissionRequester for YieldOnce {
+            async fn request(
+                &self,
+                _: PermissionRequest,
+            ) -> Result<PermissionDecision, PermissionError> {
+                tokio::task::yield_now().await;
+                Ok(PermissionDecision::Allow)
+            }
+        }
+        let mut ctx = f.ctx.clone();
+        ctx.permission_requester = Arc::new(YieldOnce);
+        let sibling = f.shell("/here");
+        let mixed = ["inspect".to_owned(), sibling.id().to_owned()];
+        let attempt = f.controller.cancel_mixed(&ctx, &mixed, true);
+        tokio::pin!(attempt);
+        assert!(futures::poll!(&mut attempt).is_pending());
+        let (replacement, _new) = f.job("inspect");
+        assert!(attempt.await.is_err());
+        assert!(!replacement.is_cancelled());
+        assert!(sibling.kill_reason().is_none());
+    }
+
+    #[tokio::test]
+    async fn collected_idle_history_is_bounded_and_reused_names_use_new_generations() {
+        let f = Fixture::new();
+        for n in 0..34 {
+            let (_worker, tx) = f.job(&format!("job{n}"));
+            tx.send_replace(State::done(Ok(ToolOutput::text("answer"))));
+            f.controller.wait_any(&f.ctx).await.unwrap();
+        }
+        assert!(f
+            .controller
+            .cancel_mixed(&f.ctx, &["job0".into()], true)
+            .await
+            .is_err());
+        assert_eq!(
+            f.controller
+                .cancel_mixed(&f.ctx, &["job33".into()], true)
+                .await
+                .unwrap()
+                .content,
+            "Thread job33 is already idle."
+        );
+        let (worker, tx) = f.job("job33");
+        let ids = ["job33".to_owned()];
+        let next = f.controller.cancel_mixed(&f.ctx, &ids, true);
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(worker.is_cancelled());
+        tx.send_replace(State::done(Err(ToolError::Cancelled)));
+        assert_eq!(next.await.unwrap().content, "Cancelled thread job33.");
     }
 
     #[tokio::test]

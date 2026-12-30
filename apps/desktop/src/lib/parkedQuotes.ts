@@ -21,8 +21,8 @@ export interface ParkedQuotes {
 }
 
 const proofs = new WeakMap<MessageQuote, Promise<string | null>>();
-// A manual hold or detached excerpt always needs another direct Send.
-// A copied text card, queued prompt or deserialized object cannot opt in.
+// Every restored card needs a direct Send. Only copies created here get
+// this marker, never an original live selection or a deserialized card.
 const held = new WeakSet<MessageQuote>();
 // A held row retains its complete ordered set, even when it has no file
 // tray. Individual cards can still be edited or removed after Restore.
@@ -122,16 +122,15 @@ function source(card: MessageQuote, board: Source) {
     !parts.some(([owner, text]) => owner === card.messageId && normalizeQuoteText(text).includes(card.text));
   if (rendered && (card.role !== 'assistant' ||
       !parts.some(([owner, text]) => owner === card.messageId && containsRenderedQuote(text, card.text)))) return null;
-  const body = JSON.stringify([workspacePath, chat.id, chat.created_at, card.role, card.text, card.turnId,
+  return JSON.stringify([workspacePath, chat.id, chat.created_at, card.role, card.text, card.turnId,
     request.createdAt, card.messageId, posted, parts]);
-  return { body, rendered };
 }
 
 /** Capture at the original quote action. A later switch must not adopt
  * a new message body that happens to contain the same selection. */
 export function rememberQuoteOrigin(card: MessageQuote, board: Source) {
   const origin = source(card, board);
-  if (origin) proofs.set(card, attachmentDigest(origin.body));
+  if (origin) proofs.set(card, attachmentDigest(origin));
   else proofs.delete(card);
 }
 
@@ -154,9 +153,8 @@ function checked(card: MessageQuote, board: Source) {
   const original = proofs.get(card);
   const current = original && source(card, board);
   if (!original || !current) return null;
-  const match = Promise.all([original, attachmentDigest(current.body)])
+  return Promise.all([original, attachmentDigest(current)])
     .then(([before, after]) => before === after ? before : null);
-  return { match, rendered: current.rendered };
 }
 
 /** Omit the entire set on a missing, mid-edit, transient, or ambiguous
@@ -175,7 +173,6 @@ export function parkQuotes(quotes: readonly MessageQuote[] | undefined, board: S
       const saved = Object.freeze({ id, role, text, detail, turnId, messageId, ...(comment !== undefined && { comment }) });
       excerpts.set(saved, excerpt);
       bindDetachedExcerpt(saved, excerpt.owner);
-      held.add(saved);
       cards.push(saved);
       continue;
     }
@@ -185,19 +182,19 @@ export function parkQuotes(quotes: readonly MessageQuote[] | undefined, board: S
     const proof = checked(card, board);
     if (!proof) return;
     const saved = Object.freeze({ id, role, text, turnId, messageId, ...(comment !== undefined && { comment }) });
-    proofs.set(saved, proof.match);
-    // A rendered selection can look unchanged after its destination changes.
-    // Even when restored from a chat switch it needs a fresh check on Send.
-    if (held.has(card) || proof.rendered) held.add(saved);
+    proofs.set(saved, proof);
     cards.push(saved);
   }
+  // A raw substring can be a link label or a sentence whose context
+  // changed. Recheck the whole source at Send even after a chat switch.
+  for (const card of cards) held.add(card);
   return Object.freeze({ cards: Object.freeze(cards) });
 }
 
 export async function verifyParkedQuotes(saved: ParkedQuotes, board: Source) {
   if (!saved.cards.length || saved.cards.length > MAX_QUOTES) return false;
   const results = await Promise.all(saved.cards.map(card =>
-    isDetachedExcerpt(card) ? !!currentExcerpt(card, board) : checked(card, board)?.match));
+    isDetachedExcerpt(card) ? !!currentExcerpt(card, board) : checked(card, board)));
   return results.every(Boolean);
 }
 
@@ -215,7 +212,6 @@ export async function holdQuotes(cards: readonly MessageQuote[], board: Source) 
   if (!saved) return;
   const results = await Promise.all(saved.cards.map(card => isDetachedExcerpt(card) || proofs.get(card)));
   if (!results.every(Boolean)) return;
-  for (const card of saved.cards) held.add(card);
   heldSets.add(saved.cards);
   return saved.cards;
 }

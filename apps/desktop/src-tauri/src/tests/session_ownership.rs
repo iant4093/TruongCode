@@ -576,3 +576,157 @@ async fn checked_direct_draft_send_cannot_be_replayed_after_creation() {
     host.shutdown().await;
     provider.shutdown().await;
 }
+
+// Both displayed entry points must honor the user's original selection.
+// A hidden chat has no displayed mode to compare; bind it at reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_desktop_sends_reject_another_clients_mode_model_archive_or_agent_change() {
+    for display in ["current", "target", "hidden"] {
+        for change in ["mode", "model", "archive", "agent"] {
+            for timing in ["before", "building", "writing"] {
+                if display == "hidden" && timing == "before" && matches!(change, "mode" | "model") {
+                    continue;
+                }
+                let provider =
+                    MockProvider::start(vec![ScriptedTurn::new(text_turn("unreachable"))]).await;
+                let fixture = WorkspaceFixture::new(&provider.base_url);
+                let (host, _) = start_runtime(&fixture).await;
+                let id = host.new_session().await.unwrap().session.id;
+                if display == "hidden" {
+                    host.new_session().await.unwrap();
+                }
+                let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+                let writer = repo.clone();
+                let alter = move || match change {
+                    "mode" => {
+                        writer.update_session_mode(id, AgentMode::Plan).unwrap();
+                    }
+                    "model" => {
+                        writer.update_session_model(id, CHEAP_MODEL).unwrap();
+                    }
+                    "archive" => {
+                        writer.set_session_archived(id, true).unwrap();
+                    }
+                    "agent" => {
+                        writer.set_session_agent(id, Some("different")).unwrap();
+                    }
+                    _ => unreachable!(),
+                };
+                match timing {
+                    "before" => alter(),
+                    "building" => host.after_next_turn_build(alter).await,
+                    "writing" => host.before_next_prompt_write(alter).await,
+                    _ => unreachable!(),
+                }
+                let result = if display == "current" {
+                    host.send_prompt("do not send").await
+                } else {
+                    host.send_prompt_to_session(&id.to_string(), "do not send")
+                        .await
+                };
+                let reason = result.unwrap_err();
+                assert!(
+                    !reason.contains("different") && !reason.contains("do not send"),
+                    "{display} {timing} {change}"
+                );
+                wait_until_idle(&host, EVENT_TIMEOUT).await;
+                assert!(host.running_turns_debug().await.is_empty());
+                assert_eq!(provider.request_count(), 0, "{display} {timing} {change}");
+                assert!(repo.load_messages(id).unwrap().is_empty());
+                let row = repo.get_session(id).unwrap().unwrap();
+                match change {
+                    "mode" => assert_eq!(row.mode, AgentMode::Plan),
+                    "model" => assert_eq!(row.model_id, CHEAP_MODEL),
+                    "archive" => assert!(repo.session_archives().unwrap().contains_key(&id)),
+                    "agent" => assert_eq!(
+                        repo.get_session_agent(id).unwrap().as_deref(),
+                        Some("different")
+                    ),
+                    _ => unreachable!(),
+                }
+                host.shutdown().await;
+                provider.shutdown().await;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_archive_and_restore_refuses_attachment_then_allows_one_reviewed_retry() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("ready")),
+        ScriptedTurn::new(text_turn("image title")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (host, sink) = start_runtime(&fixture).await;
+    let id = host.new_session().await.unwrap().session.id;
+    let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let writer = repo.clone();
+    host.before_next_prompt_write(move || {
+        writer.set_session_archived(id, true).unwrap();
+        writer.set_session_archived(id, false).unwrap();
+    })
+    .await;
+    let image = || crate::AttachmentInput {
+        media_type: "image/png".into(),
+        data: TEST_PNG_BASE64.into(),
+        name: Some("red.png".into()),
+    };
+    let result = host.send_prompt_with_attachments("", vec![image()]).await;
+    assert_eq!(result.unwrap_err(), "The chat changed. Open it again.");
+    wait_until_idle(&host, EVENT_TIMEOUT).await;
+    assert_eq!(provider.request_count(), 0);
+    assert!(repo.load_messages(id).unwrap().is_empty());
+    let receipt = host
+        .send_prompt_with_attachments("", vec![image()])
+        .await
+        .unwrap();
+    assert_eq!(receipt.session_id, id);
+    wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await;
+    wait_until_idle(&host, EVENT_TIMEOUT).await;
+    let saved = repo.load_messages(id).unwrap();
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|m| m.role == opencode_core::Role::User)
+            .count(),
+        1
+    );
+    assert!(
+        matches!(saved[0].parts.as_slice(),[MessagePart::Image{data,..}] if data==TEST_PNG_BASE64)
+    );
+    assert!(provider.request_count() > 0);
+    host.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn immediate_followup_preserves_a_title_committed_during_runner_admission() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("ready"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (host, sink) = start_runtime(&fixture).await;
+    let id = host.new_session().await.unwrap().session.id;
+    let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let writer = repo.clone();
+    host.before_next_prompt_write(move || {
+        writer
+            .update_session_title(id, "Generated in another window")
+            .unwrap();
+    })
+    .await;
+    let receipt = host.send_prompt("follow up").await.unwrap();
+    assert_eq!(receipt.session_id, id);
+    wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await;
+    wait_until_idle(&host, EVENT_TIMEOUT).await;
+    assert_eq!(
+        repo.load_messages(id).unwrap()[0].parts,
+        [MessagePart::text("follow up")]
+    );
+    assert_eq!(
+        repo.get_session(id).unwrap().unwrap().title,
+        "Generated in another window"
+    );
+    host.shutdown().await;
+    provider.shutdown().await;
+}

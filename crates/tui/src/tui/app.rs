@@ -78,6 +78,7 @@ mod aside_host;
 #[path = "goal_host.rs"]
 mod goal_host;
 pub use aside_guard::Guard;
+mod admission;
 #[path = "approvals.rs"]
 pub(in crate::tui) mod approvals;
 mod attention;
@@ -775,6 +776,7 @@ pub(crate) struct Host {
     turn_redo: Option<rewind_host::turns::Receipt>,
     compaction_redo: Option<Box<CompactionRedo>>,
     directory_redo: Option<Box<ReservedRedo>>,
+    submitted: Option<admission::Pending>,
     lagged_turn: Option<(Uuid, u64, u64)>,
     active_job: Option<u64>,
     shell_access: Option<Arc<crate::runtime::user_shell::ShellAccess>>,
@@ -1165,6 +1167,7 @@ impl Host {
             turn_redo: None,
             compaction_redo: None,
             directory_redo: None,
+            submitted: None,
             lagged_turn: None,
             active_job: None,
             shell_access: None,
@@ -1223,11 +1226,18 @@ impl Host {
             self.state.push_notice(NoticeKind::Warning,"Mini did not send a command from redirected input. Enter commands directly in the terminal.");
             return;
         }
+        let Some(review) = self.review_submission() else {
+            self.refuse_submission();
+            return;
+        };
         self.state.composer.inherit_prompt(&text);
         self.state.record_submission(&text);
         let occupied = std::iter::once(0..piped_bytes).collect();
-        self.execute_effect(Effect::SendMarkedPrompt(Submission { text, occupied }))
-            .await;
+        self.execute_reviewed_effect(
+            Effect::SendMarkedPrompt(Submission { text, occupied }),
+            Some(review),
+        )
+        .await;
     }
 
     /// A physical Enter confirmed this draft. Keep the editor's paste ranges
@@ -3031,6 +3041,7 @@ impl Host {
     }
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
+        self.state.discard_archive_review();
         let model_press = self.state.model_menu.pointer.take_press(&event);
         if model_press.is_some()
             && matches!(self.state.overlay, Overlay::Model { .. })
@@ -4091,11 +4102,13 @@ impl Host {
                 } else {
                     None
                 };
-                let effects = self.state.route_platform_key(
+                let mut submit = false;
+                let mut effects = self.state.route_platform_key(
                     key,
                     Instant::now(),
                     windows,
                     busy_enter,
+                    Some(&mut submit),
                     Some(|| {
                         if !local {
                             return Err("This chat is no longer active. Your draft was kept.");
@@ -4103,6 +4116,14 @@ impl Host {
                         excerpt_host::reference_protection(&self.runtime, &self.secret_store)
                     }),
                 );
+                let mut submission = if submit {
+                    self.take_reviewed_prompt().map(|(prompt, review)| {
+                        effects.push(prompt.into_effect());
+                        review
+                    })
+                } else {
+                    None
+                };
                 if direct_key
                     && self.state.leader_pending()
                     && self.state.keymap.is_leader(self.state.view, key)
@@ -4202,7 +4223,8 @@ impl Host {
                         }
                         Effect::SendPrompt(_) if plain_send => {
                             let before = self.runtime.repository.saved_search_revision().ok();
-                            self.execute_effect(effect).await;
+                            self.execute_reviewed_effect(effect, submission.take())
+                                .await;
                             self.track_interruption(before);
                         }
                         Effect::CancelTurn if direct_key && self.state.cancelling => {
@@ -4276,7 +4298,7 @@ impl Host {
                             self.answer_from_key(key, id, super::clipboard::send_reviewed)
                                 .await
                         }
-                        other => self.execute_effect(other).await,
+                        other => self.execute_reviewed_effect(other, submission.take()).await,
                     }
                 }
             }
@@ -4619,8 +4641,24 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        self.execute_reviewed_effect(effect, None).await;
+    }
+
+    async fn execute_reviewed_effect(
+        &mut self,
+        effect: Effect,
+        submission: Option<Box<admission::Review>>,
+    ) {
         // Consume one-use selections even if a later host guard vetoes
         // them. A rejected intent must not revive after a modal closes.
+        let archive = if let Effect::SetSessionArchived { id, archived } = effect {
+            let Some(review) = self.state.take_picker_archive(id, archived) else {
+                return;
+            };
+            Some(review)
+        } else {
+            None
+        };
         let compact = if matches!(effect, Effect::Compact) {
             self.state.take_compaction_request()
         } else {
@@ -4949,8 +4987,6 @@ impl Host {
         if matches!(
             effect,
             Effect::RunShell { .. }
-                | Effect::SetMode(_)
-                | Effect::SetAgent(_)
                 | Effect::SwitchModel(_)
                 | Effect::CycleModel { .. }
                 | Effect::CycleFavorite { .. }
@@ -5045,8 +5081,18 @@ impl Host {
                     "Send the recording from its original draft.",
                 )
             }
-            Effect::SendPrompt(prompt) => self.start_turn(prompt, TurnSource::Prompt),
-            Effect::SendMarkedPrompt(prompt) => self.start_submission(prompt, TurnSource::Prompt),
+            Effect::SendPrompt(text) => self.start_submission_after(
+                Submission {
+                    text,
+                    ..Default::default()
+                },
+                TurnSource::Prompt,
+                None,
+                submission,
+            ),
+            Effect::SendMarkedPrompt(prompt) => {
+                self.start_submission_after(prompt, TurnSource::Prompt, None, submission)
+            }
             Effect::SendRecordings(request) => self.send_recordings(&request),
             Effect::RunShell { session } => self.start_user_shell(session),
             Effect::OpenTerminal { session, action } => {
@@ -5207,10 +5253,42 @@ impl Host {
                 self.quitting = true;
             }
             Effect::SetMode(mode) => {
+                // The reducer paints the requested mode optimistically.
+                // Compare storage to the runner's previous live selection.
+                let requested = self.state.mode == mode;
+                let previous = self.runner.mode();
+                self.state.mode = previous;
+                let saved = requested
+                    .then(|| self.save_active_selection(mode, self.active_agent.as_deref()))
+                    .flatten();
+                let Some(row) = saved else {
+                    // Never promote an unverified owner or leave delegated
+                    // writers running after a failed read-only transition.
+                    if !previous.is_read_only() {
+                        self.state.mode = if mode.is_read_only() {
+                            mode
+                        } else {
+                            AgentMode::Plan
+                        };
+                        self.runner.set_live_mode(self.state.mode);
+                    }
+                    if let Some(runner) = &self.turn_runner {
+                        if !runner.mode().is_read_only() {
+                            runner.set_live_mode(self.state.mode);
+                        }
+                        runner.cancel();
+                    }
+                    self.runner.cancel();
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Could not save the mode safely. Reopen the chat before continuing.",
+                    );
+                    return;
+                };
+                self.discard_turn_redo();
                 self.file_index.clear_preferences();
-                // `AgentRunner::set_mode` persists the mode through the SQLite
-                // message store (best-effort) and the next step sees it.
-                self.runner.set_mode(mode);
+                self.state.mode = mode;
+                self.runner.set_live_mode(mode);
                 // A runner opened in Plan cannot opt in to nested work. Build
                 // a fresh primary on an idle, explicit transition to Build.
                 // Never replace an active runner or upgrade its permissions.
@@ -5232,15 +5310,11 @@ impl Host {
                         runner.cancel();
                     } else {
                         // A command may have its own main-turn runner.
-                        runner.set_mode(mode);
+                        runner.set_live_mode(mode);
                     }
                 }
                 if self.active_job.is_none() && self.state.worker_parent.is_none() {
-                    if let Ok(Some(row)) = self.runtime.repository.get_session(self.session_id) {
-                        if row.mode == mode {
-                            self.remember_title_revision(&row);
-                        }
-                    }
+                    self.remember_title_revision(&row);
                 }
             }
             Effect::NewSession => self.new_session(),
@@ -5347,7 +5421,11 @@ impl Host {
             Effect::OpenRelative { session, relative } => {
                 self.open_relative(session, relative).await
             }
-            Effect::SetSessionArchived { id, archived } => self.set_session_archived(id, archived),
+            Effect::SetSessionArchived { archived, .. } => {
+                if let Some(review) = archive {
+                    self.set_session_archived(&review, archived);
+                }
+            }
             Effect::SessionPin(ticket) => self.set_session_pin(ticket),
             Effect::OpenPin {
                 session,
@@ -6130,8 +6208,8 @@ impl Host {
             );
             return;
         }
-        if let Some(prompt) = self.state.take_direct_prompt() {
-            self.start_submission(prompt, TurnSource::Recording);
+        if let Some((prompt, review)) = self.take_reviewed_prompt() {
+            self.start_submission_after(prompt, TurnSource::Recording, None, Some(review));
         }
     }
 
@@ -6159,7 +6237,7 @@ impl Host {
     }
 
     fn start_submission(&mut self, submission: Submission, source: TurnSource) {
-        self.start_submission_after(submission, source, None);
+        self.start_submission_after(submission, source, None, None);
     }
 
     fn start_submission_after(
@@ -6167,6 +6245,7 @@ impl Host {
         submission: Submission,
         source: TurnSource,
         completed_job: Option<u64>,
+        approval: Option<Box<admission::Review>>,
     ) {
         // A Queue tag alone cannot establish a history boundary. Only the
         // checked drain of the just-completed job supplies this receipt.
@@ -6199,26 +6278,18 @@ impl Host {
                 .push_notice(NoticeKind::Warning, super::goal::DIRECT);
             return;
         }
+        // Goals and reviewed handoffs have their own atomic commit callbacks.
+        let review = if matches!(source, TurnSource::Goal(_) | TurnSource::Reviewed(_)) {
+            self.discard_turn_redo();
+            None
+        } else {
+            let Some(review) = approval.or_else(|| self.review_submission()) else {
+                self.reject_unstarted(&prompt);
+                return;
+            };
+            Some(review)
+        };
         self.turn_children.clear();
-        // A cancelled runner has a spent cancellation token; rebuild it before
-        // starting the next turn so it can actually run.
-        if !matches!(
-            source,
-            TurnSource::ConfirmedFast | TurnSource::Reviewed(_) | TurnSource::Goal(_)
-        ) && (self.runner.is_cancelled() || self.mcp_runner_stale())
-        {
-            self.rebuild_runner();
-        }
-        self.discard_turn_redo();
-        // T58: accepting a new turn invalidates any pending redo (OpenCode
-        // semantics: new work commits the undone state); undo history stays.
-        // A reviewed handoff or goal invalidates redo in the commit
-        // callback only after the prompt is durably appended.
-        if !matches!(source, TurnSource::Reviewed(_) | TurnSource::Goal(_)) {
-            self.runtime
-                .snapshot_history
-                .invalidate_redo(&self.runtime.snapshot_manager, self.session_id);
-        }
         self.state.busy = true;
         self.state.cancelling = false;
         self.state.last_error = None;
@@ -6259,12 +6330,14 @@ impl Host {
         self.state.prompt_images = None;
         // Only this direct draft or a separately reviewed Fast draft can
         // supply recordings. Queues and handoffs do not own staged media.
-        let files = if !self.state.pending_files.has_recordings()
-            || matches!(source, TurnSource::Recording | TurnSource::ConfirmedFast)
-        {
-            self.state.pending_files.take()
-        } else {
-            Vec::new()
+        let (files, commit) = match review {
+            Some(review) => {
+                let send_files = !self.state.pending_files.has_recordings()
+                    || matches!(source, TurnSource::Recording | TurnSource::ConfirmedFast);
+                let (files, commit) = self.bind_submission(job_id, *review, send_files);
+                (files, Some(commit))
+            }
+            None => (Vec::new(), None),
         };
         // Only ordinary direct prompt rows can become editable timeline
         // anchors. Jobs, handoffs, attachments and automatic queue drains
@@ -6292,17 +6365,22 @@ impl Host {
                 | TurnSource::Queue
                 | TurnSource::ConfirmedFast => {
                     let fast = matches!(source, TurnSource::ConfirmedFast);
-                    match observe {
-                        Some(saved) if !fast && files.is_empty() => {
-                            runner.run_turn_with_saved_messages(&prompt, saved).await
-                        }
-                        Some(saved) => {
-                            runner
-                                .run_turn_with_observed_attachments(&prompt, files, fast, saved)
-                                .await
-                        }
-                        None if fast => runner.run_turn_with_fast_mode(&prompt, files).await,
-                        None => runner.run_turn_with_attachments(&prompt, files).await,
+                    if let Some(commit) = commit {
+                        runner
+                            .run_reviewed_submission(
+                                &prompt,
+                                files,
+                                fast,
+                                move |message| {
+                                    if let Some(saved) = &observe {
+                                        saved(message);
+                                    }
+                                },
+                                commit.as_ref(),
+                            )
+                            .await
+                    } else {
+                        Err(AgentError::Storage(admission::STALE.to_owned()))
                     }
                 }
             };
@@ -6656,9 +6734,9 @@ impl Host {
     fn open_sessions(&mut self) {
         self.delete_review = None;
         match self.session_rows() {
-            Ok((sessions, archived)) => {
+            Ok((sessions, markers)) => {
                 self.state.open_sessions(sessions);
-                self.state.set_session_archives(archived);
+                self.state.set_session_archives(markers);
                 self.load_session_pins(false);
             }
             Err(_) => self.state.push_notice(
@@ -6668,45 +6746,58 @@ impl Host {
         }
     }
 
-    fn session_rows(&self) -> Result<(Vec<SessionRecord>, HashSet<Uuid>), StorageError> {
+    fn session_rows(
+        &self,
+    ) -> Result<(Vec<SessionRecord>, super::sessions::ArchiveMarkers), StorageError> {
         let repo = &self.runtime.repository;
         let rows = repo.list_sessions_for_workspace(&self.runtime.workspace_key, None)?;
         let flags = repo.session_archives()?;
-        let archived = rows
-            .iter()
-            .filter(|row| row.parent_id.is_none() && flags.get(&row.id) == Some(&true))
-            .map(|row| row.id)
-            .collect();
-        Ok((rows, archived))
+        let mut markers = super::sessions::ArchiveMarkers::default();
+        for row in rows.iter().filter(|row| row.parent_id.is_none()) {
+            match flags.get(&row.id) {
+                Some(true) => {
+                    markers.archived.insert(row.id);
+                }
+                Some(false) => {
+                    markers.restored.insert(row.id);
+                }
+                None => {}
+            }
+        }
+        Ok((rows, markers))
     }
 
-    fn set_session_archived(&mut self, id: Uuid, archived: bool) {
-        let Some(expected) = self.state.selected_session_record() else {
-            return;
-        };
-        if expected.id != id
-            || expected.parent_id.is_some()
-            || self.state.session_is_archived(id) == archived
-        {
-            return;
-        }
+    fn set_session_archived(&mut self, review: &super::sessions::PickerArchive, archived: bool) {
         let repo = &self.runtime.repository;
-        // Refuse a stale selection (including renames). Storage also checks
-        // workspace and parent in the write statement in case of a move.
-        let result = repo.get_session(id).and_then(|current| {
-            if current.as_ref() != Some(expected) {
-                return Ok(false);
-            }
-            repo.set_workspace_session_archived(id, &self.runtime.workspace_key, archived)
-        });
+        let owner = &review.owner;
+        let allowed = self.session_id == owner.id
+            && self.state.session_id == Some(owner.id)
+            && self.runner.config().session_id == owner.id
+            && self.runner.config().workspace_root == self.runtime.workspace_root
+            && self
+                .state
+                .tabs
+                .find(owner.id)
+                .is_some_and(|tab| tab.owns(owner))
+            && owner.workspace_path == self.runtime.workspace_key
+            && self.state.prompt_available()
+            && !self.quitting
+            && self.terminal_action.is_none()
+            && self.workspace_identity_matches()
+            && self.runtime.snapshot_manager.history_matches(repo);
+        let result = if allowed {
+            repo.set_picker_session_archived(owner, &review.row, review.previous, archived)
+        } else {
+            Ok(false)
+        };
         match result {
             Ok(true) => self.refresh_sessions(),
             Ok(false) => self.state.sessions_refresh_failed(
                 "That session changed or was removed. Press F5 to refresh.".into(),
             ),
-            Err(error) => self
-                .state
-                .sessions_refresh_failed(format!("Could not update archive status. {error}")),
+            Err(_) => self.state.sessions_refresh_failed(
+                "Could not update archive status. Press F5 to refresh.".into(),
+            ),
         }
     }
 
@@ -6821,15 +6912,12 @@ impl Host {
                 // The old runtime may have yielded during shutdown. Do not
                 // erase a different selection made in another window.
                 if self
-                    .runtime
-                    .repository
-                    .get_session_agent(session.id)
-                    .is_ok_and(|agent| agent.as_deref() == Some(stale.as_str()))
+                    .persist_selection(&session, Some(&stale), session.mode, None)
+                    .is_none()
                 {
-                    if let Err(error) = self.runtime.repository.set_session_agent(session.id, None)
-                    {
-                        tracing::warn!(%error, "failed to clear the stale session agent");
-                    }
+                    agent_warnings.push(
+                        "Could not clear the previous agent safely. Reopen this chat.".to_owned(),
+                    );
                 }
                 None
             }
@@ -6960,7 +7048,7 @@ impl Host {
     // They still use the same workspace-scoped conditional storage write.
     #[cfg(test)]
     fn rename_session(&mut self, id: Uuid, title: String) {
-        let Ok((sessions, archived)) = self.session_rows() else {
+        let Ok((sessions, markers)) = self.session_rows() else {
             return;
         };
         let Some(row) = sessions.iter().find(|row| row.id == id) else {
@@ -6970,7 +7058,7 @@ impl Host {
             row.clone(),
             self.state.session_id,
             &sessions,
-            &archived,
+            &markers.archived,
         );
         self.apply_picker_rename(&review, &title);
     }
@@ -6981,8 +7069,8 @@ impl Host {
     fn refresh_sessions(&mut self) {
         self.delete_review = None;
         match self.session_rows() {
-            Ok((sessions, archived)) => {
-                self.state.set_session_archives(archived);
+            Ok((sessions, markers)) => {
+                self.state.set_session_archives(markers);
                 self.state.apply_sessions_refresh(sessions);
                 self.load_session_pins(true);
                 self.prepare_session_delete();
@@ -7367,27 +7455,15 @@ impl Host {
     /// Rebuild the runner for the current session (fresh cancellation token,
     /// same live mode). Used after cancellation/errors and after a model switch.
     fn rebuild_runner(&mut self) {
-        let generation = self.runtime.mcp.tool_generation();
-        match self.runtime.repository.get_session(self.session_id) {
-            Ok(Some(session)) => {
-                let runner = self
-                    .runtime
-                    .runner_for_agent(&session, self.active_agent.as_deref());
-                if runner.mode() != self.state.mode {
-                    runner.set_mode(self.state.mode);
-                }
-                self.runner = runner;
-                self.runner_mcp_generation = generation;
-            }
-            Ok(None) => self.state.push_notice(
-                NoticeKind::Error,
-                "The current session no longer exists in the database",
-            ),
-            Err(error) => self.state.push_notice(
-                NoticeKind::Error,
-                format!("Failed to reload the session: {error}"),
-            ),
+        if self.active_job.is_some() || self.turn_runner.is_some() {
+            return;
         }
+        let Some(row) = self.active_primary() else {
+            self.runner.cancel();
+            self.refuse_submission();
+            return;
+        };
+        self.refresh_reviewed_runner(&row);
     }
 
     // -----------------------------------------------------------------------
@@ -7424,6 +7500,7 @@ impl Host {
     fn cancel_active_work(&mut self) {
         self.compaction_redo = None;
         self.directory_redo = None;
+        self.submitted = None;
         self.steer_restart = None;
         self.interrupted_prompt = None;
         self.checkout_owner = Arc::new(());
@@ -7510,47 +7587,22 @@ impl Host {
             self.state.push_notice(NoticeKind::Error, message);
             return;
         }
-        if let Err(error) = self
-            .runtime
-            .repository
-            .set_session_agent(self.session_id, normalized.as_deref())
-        {
+        // The picker has already advanced its marker. Match the original
+        // route before atomically replacing only its sidecar.
+        self.state.set_active_agent(previous);
+        let Some(session) = self.save_active_selection(self.state.mode, normalized.as_deref())
+        else {
             self.state.push_notice(
-                NoticeKind::Error,
-                format!("Could not save the agent selection: {error}"),
+                NoticeKind::Warning,
+                "Could not save the agent selection safely. Reopen the chat before continuing.",
             );
-            self.state.set_active_agent(previous);
             return;
-        }
-        let session = match self.runtime.repository.get_session(self.session_id) {
-            Ok(Some(session)) => session,
-            Ok(None) => {
-                self.state.push_notice(
-                    NoticeKind::Error,
-                    "The current session no longer exists in the database",
-                );
-                self.state.set_active_agent(previous);
-                return;
-            }
-            Err(error) => {
-                self.state.push_notice(
-                    NoticeKind::Error,
-                    format!("Failed to reload the session: {error}"),
-                );
-                self.state.set_active_agent(previous);
-                return;
-            }
         };
+        self.discard_turn_redo();
         self.restore_variant();
-        let runner = self
-            .runtime
-            .runner_for_agent(&session, normalized.as_deref());
-        if runner.mode() != self.state.mode {
-            runner.set_mode(self.state.mode);
-        }
-        self.runner = runner;
         self.active_agent = normalized.clone();
         self.state.set_active_agent(normalized.clone());
+        self.refresh_reviewed_runner(&session);
         self.state.bind_usage(&self.runner);
         self.sync_file_policy();
         match normalized {
@@ -8624,6 +8676,7 @@ impl Host {
                         self.rebuild_runner();
                     }
                 }
+                let previous = self.finish_submission(job_id);
                 if failed
                     && !denied
                     && self.state.last_stop == Some(TurnStopReason::Error)
@@ -8667,11 +8720,14 @@ impl Host {
                             && matches!(self.runtime.repository.get_session_agent(self.session_id),
                                 Ok(agent) if agent == self.active_agent)
                     });
-                if let Some(prompt) = self
-                    .state
-                    .finish_followups(self.session_id, job_id, eligible)
+                let review = eligible
+                    .then(|| self.review_followup(job_id, previous))
+                    .flatten();
+                if let Some(prompt) =
+                    self.state
+                        .finish_followups(self.session_id, job_id, review.is_some())
                 {
-                    self.start_submission_after(prompt, TurnSource::Queue, Some(job_id));
+                    self.start_submission_after(prompt, TurnSource::Queue, Some(job_id), review);
                 } else if notify
                     && !denied
                     && self.state.last_exit_code == 0
@@ -8852,6 +8908,7 @@ pub(in crate::tui) fn load_replay(
 mod tests {
     use futures::StreamExt;
 
+    mod active_admission;
     mod active_compaction;
     mod active_directory;
     mod active_rename;

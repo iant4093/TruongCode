@@ -2110,6 +2110,58 @@ mod tests {
     }
 
     #[test]
+    fn deep_matches_in_long_markdown_use_the_original_message_and_visible_unicode_window() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        for (prefix, query) in [("ascii ", "focalpoint"), ("漢🌊 ", "焦点🧭")] {
+            let row = session(&db, WORKSPACE_A, "Other heading");
+            let original = format!(
+                "First words {}\n## Last heading\n🦀 context **{query}** details {} End marker",
+                prefix.repeat(2300),
+                "tail ".repeat(55)
+            );
+            assert!(original.find(query).unwrap() > 400);
+            assert!(original.chars().count() < SEARCH_MAX_PART_SCAN_CHARS);
+            let message = Message::text(row.id, Role::Assistant, original, 1_700_000_000_000);
+            db.append_message(&message).unwrap();
+            append(
+                &db,
+                row.id,
+                Role::Assistant,
+                vec![MessagePart::reasoning(format!("hidden {query}"), None)],
+            );
+            let rows = [row];
+            let desktop = search_sessions(&db, &rows, query, None).unwrap();
+            let cli = opencode_tui::cli::search::search_sessions(&db, &rows, query, None).unwrap();
+            assert_eq!((desktop.len(), cli.len()), (1, 1));
+            assert_eq!((desktop[0].message_matches, cli[0].message_matches), (1, 1));
+            let snippet = &desktop[0].snippets[0];
+            assert_eq!(snippet.message_id, Some(message.id));
+            assert_eq!(snippet.highlights.len(), 1);
+            assert_eq!(snippet_at(&snippet.text, &snippet.highlights[0]), query);
+            // The highlighted desktop preview presents prose. The CLI preserves the Markdown source.
+            for (text, expected) in [
+                (
+                    &snippet.text,
+                    format!("Last heading 🦀 context {query} details"),
+                ),
+                (
+                    &cli[0].snippets[0].text,
+                    format!("## Last heading 🦀 context **{query}** details"),
+                ),
+            ] {
+                assert!(text.chars().count() <= SEARCH_SNIPPET_MAX_CHARS);
+                assert!(text.starts_with('…') && text.ends_with('…'), "{text}");
+                assert!(text.contains(&expected), "{text}");
+                assert!(
+                    !text.contains("First words")
+                        && !text.contains("End marker")
+                        && !text.contains("hidden")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn desktop_and_cli_share_visible_matches_and_reject_stale_titles() {
         let db = SqliteRepository::open_in_memory().unwrap();
         let row = session(&db, WORKSPACE_A, "Signal summary");

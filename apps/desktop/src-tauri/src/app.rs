@@ -115,6 +115,7 @@ pub(crate) mod markdown_export;
 pub(crate) mod opencode_export;
 pub(crate) mod opencode_settings;
 mod permission_feedback;
+mod submission;
 pub(crate) use permission_feedback::ReviewedDecline;
 pub(crate) mod permission_settings;
 pub(crate) mod project_approvals;
@@ -820,6 +821,8 @@ struct Inner {
     #[cfg(test)]
     after_turn_build: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
+    before_prompt_write: Option<Box<dyn FnOnce() + Send + Sync>>,
+    #[cfg(test)]
     after_import_commit: Option<Box<dyn FnOnce(Uuid) + Send + Sync>>,
     review_export: review_export::Slot,
     tree_owner: Option<FilesScope>,
@@ -990,6 +993,8 @@ impl Inner {
             review_read_hook: None,
             #[cfg(test)]
             after_turn_build: None,
+            #[cfg(test)]
+            before_prompt_write: None,
             #[cfg(test)]
             after_import_commit: None,
             review_export: Default::default(),
@@ -3338,6 +3343,7 @@ impl AppRuntime {
         // prompt is persisted; it only delivers pending shell completion
         // notices. Public send paths always pass `Some`.
         let resume = prompt.is_none();
+        let ordinary = !resume && explicit.is_none() && goal.is_none();
         if let Some(prompt) = prompt {
             if prompt.trim().is_empty() && attachments.is_empty() {
                 return Err("prompt cannot be empty".to_owned());
@@ -3467,6 +3473,18 @@ impl AppRuntime {
                 return Err(goal::STALE.into());
             }
             require_primary(existing.as_ref())?;
+            // A target id can refer to the visible chat. In that case
+            // selected_target has already read a newer row than the user saw.
+            if ordinary
+                && existing.as_ref().is_some_and(|row| {
+                    state.session.as_ref().is_some_and(|displayed| {
+                        displayed.id == row.id
+                            && (state.mode != row.mode || !submission::same_route(displayed, row))
+                    })
+                })
+            {
+                return Err(agent_error(DISPLAY_CHANGED.into()));
+            }
             if let Some(permit) = &explicit {
                 if !permit.matches(&state, &runtime, existing.as_ref(), prompt_text) {
                     return Err(session_control::CHANGED.into());
@@ -3660,7 +3678,15 @@ impl AppRuntime {
             }
         }
         if let Some(existing) = &plan.existing {
-            if let Err(error) = SessionOwner::capture(existing).read(&turn_runtime) {
+            if let Err(error) = SessionOwner::capture(existing)
+                .read(&turn_runtime)
+                .and_then(|current| {
+                    if ordinary && !submission::same_route(existing, &current) {
+                        return Err(agent_error(DISPLAY_CHANGED.into()));
+                    }
+                    Ok(())
+                })
+            {
                 release_reservation(&self.inner, reserved_id, pending_new).await;
                 retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
                 return Err(error);
@@ -4081,12 +4107,29 @@ impl AppRuntime {
         if pending_new {
             state.pending_new_session = false;
         }
-        if let Err(error) = owner.read(&turn_runtime) {
-            state.sync_running_summary();
-            drop(state);
-            retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
-            return Err(error);
-        }
+        let local = match owner.read(&turn_runtime).and_then(|current| {
+            if ordinary {
+                submission::Permit::capture(&turn_runtime, &session, current, &session_agent)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        if paired.is_some() {
+                            PAIRED_PROMPT_CHANGED.to_owned()
+                        } else {
+                            DISPLAY_CHANGED.to_owned()
+                        }
+                    })
+            } else {
+                Ok(None)
+            }
+        }) {
+            Ok(review) => review,
+            Err(error) => {
+                state.sync_running_summary();
+                drop(state);
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(error);
+            }
+        };
         if state.retired || state.transitioning || state.display_switching {
             state.sync_running_summary();
             drop(state);
@@ -4175,10 +4218,9 @@ impl AppRuntime {
                 );
             }
         }
-        // T58/T70: accepting a new turn invalidates any pending redo for that
-        // session. Redo is read from the displayed runtime's snapshot history,
-        // so invalidate there (the turn runtime is only for the run itself).
-        // A goal invalidates redo on the native commit receipt instead.
+        // A prompt invalidates redo only when its append succeeds. Goals
+        // already have a separate commit receipt. Background resumes have
+        // no initial message, so they still invalidate on admission.
         let goal = if let Some(launch) = goal {
             match launch.arm(self, &state, Arc::clone(&turn_runtime), session.clone()) {
                 Ok(armed) => {
@@ -4193,9 +4235,11 @@ impl AppRuntime {
                 }
             }
         } else {
-            display_runtime
-                .snapshot_history
-                .invalidate_redo(&display_runtime.snapshot_manager, session.id);
+            if resume {
+                display_runtime
+                    .snapshot_history
+                    .invalidate_redo(&display_runtime.snapshot_manager, session.id);
+            }
             None
         };
         let displayed_target =
@@ -4261,9 +4305,10 @@ impl AppRuntime {
         }
         state.sync_running_summary();
         self.sink.refresh_session(session.id);
-        // A reviewed tool handoff and a child window both need an honest
-        // answer when the chat changes after the runtime was prepared.
-        let (reviewed, acknowledgement) = if let Some(permit) = explicit {
+        // Return a receipt for the durable prompt, never a reservation.
+        // Keep a failed compare-and-append visible to the composer.
+        let permit = explicit.map(submission::Permit::Explicit).or(local);
+        let (reviewed, acknowledgement) = if let Some(permit) = permit {
             let (tx, rx) = tokio::sync::oneshot::channel();
             (Some((permit, std::sync::Mutex::new(Some(tx)))), Some(rx))
         } else {
@@ -4296,56 +4341,63 @@ impl AppRuntime {
         let turn_runner = Arc::clone(&runner);
         let turn_session_id = session.id;
         let turn_prompt = prompt.map(str::to_owned);
+        #[cfg(test)]
+        let before_prompt_write = state.before_prompt_write.take();
         let activity = self.activity.clone();
         let handle = tokio::spawn(async move {
             let work = activity.turn(&turn_runner, &turn_runtime.permission_engine);
             // The runner emits `Error`/`TurnFinished` itself on every path.
+            #[cfg(test)]
+            if let Some(hook) = before_prompt_write {
+                hook();
+            }
             let result = if let Some(approved) = &approved_goal {
                 turn_runner.run_goal_turn(approved.as_ref()).await
             } else {
                 match (turn_prompt, reviewed) {
                     (Some(prompt), Some((permit, recorded))) => {
                         turn_runner
-                            .run_reviewed_turn(&prompt, &|message| {
-                                permit.commit(
-                                    &turn_runtime,
-                                    &session,
-                                    message,
-                                    &prompt,
-                                    &turn_runner,
-                                )?;
-                                if let Some(sender) =
-                                    recorded.lock().ok().and_then(|mut slot| slot.take())
-                                {
-                                    let _ = sender.send(());
-                                }
-                                Ok(())
-                            })
+                            .as_ref()
+                            .clone()
+                            .run_reviewed_submission(
+                                &prompt,
+                                attachments,
+                                fast.is_some(),
+                                |_| {},
+                                &|message| {
+                                    permit.commit(
+                                        &turn_runtime,
+                                        &session,
+                                        message,
+                                        &prompt,
+                                        &turn_runner,
+                                    )?;
+                                    display_runtime.snapshot_history.invalidate_redo(
+                                        &display_runtime.snapshot_manager,
+                                        session.id,
+                                    );
+                                    if paired {
+                                        announce_external_prompt(
+                                            &turn_runtime,
+                                            &session,
+                                            message.id,
+                                            &prompt,
+                                        );
+                                    }
+                                    if let Some(sender) =
+                                        recorded.lock().ok().and_then(|mut slot| slot.take())
+                                    {
+                                        let _ = sender.send(());
+                                    }
+                                    Ok(())
+                                },
+                            )
                             .await
                     }
-                    (Some(prompt), None) if paired => {
-                        turn_runner
-                            .run_turn_with_receipt(&prompt, &|message_id| {
-                                announce_external_prompt(
-                                    &turn_runtime,
-                                    &session,
-                                    message_id,
-                                    &prompt,
-                                );
-                            })
-                            .await
-                    }
-                    (Some(prompt), None) if fast.is_some() => {
-                        turn_runner
-                            .run_turn_with_fast_mode(&prompt, attachments)
-                            .await
-                    }
-                    (Some(prompt), None) => {
-                        turn_runner
-                            .run_turn_with_attachments(&prompt, attachments)
-                            .await
-                    }
-                    (None, _) => turn_runner.run_background_resume_turn().await,
+                    (None, None) => turn_runner.run_background_resume_turn().await,
+                    _ => Err(opencode_core::agent::AgentError::Storage(
+                        DISPLAY_CHANGED.into(),
+                    )),
                 }
             };
             let completed = result.as_ref().is_ok_and(|outcome| {
@@ -4375,7 +4427,11 @@ impl AppRuntime {
                 }
                 state.sync_running_summary();
             }
-            committed.map_err(|_| session_control::CHANGED.to_owned())?;
+            committed.map_err(|_| match (ordinary, paired) {
+                (true, true) => PAIRED_PROMPT_CHANGED.to_owned(),
+                (true, false) => DISPLAY_CHANGED.to_owned(),
+                _ => session_control::CHANGED.to_owned(),
+            })?;
         }
         Ok(result)
     }
@@ -11267,6 +11323,14 @@ impl AppRuntime {
     #[cfg(test)]
     pub(crate) async fn after_next_turn_build(&self, hook: impl FnOnce() + Send + Sync + 'static) {
         self.inner.lock().await.after_turn_build = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn before_next_prompt_write(
+        &self,
+        hook: impl FnOnce() + Send + Sync + 'static,
+    ) {
+        self.inner.lock().await.before_prompt_write = Some(Box::new(hook));
     }
 
     /// Simulate remembering a prior incarnation of the same UUID and path.

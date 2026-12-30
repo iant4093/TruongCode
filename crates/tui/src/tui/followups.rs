@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Weak,
 };
 use uuid::Uuid;
 
@@ -18,6 +18,14 @@ use super::{
 const PER_SESSION: usize = 5;
 const TOTAL: usize = 20;
 pub(super) const MAX_BYTES: usize = 16 * 1024;
+
+/// Keep the original queue provenance privately until the ordinary prompt
+/// write succeeds. Dropping this value releases capacity without a UI event.
+pub(super) struct QueueClaim {
+    token: Arc<()>,
+    text: String,
+    origin: QueueOrigin,
+}
 
 /// Acceptance can precede cancellation. Keep the paused queue authoritative
 /// until the runner persists this exact message or the turn ends.
@@ -148,6 +156,7 @@ pub(super) struct Followups {
     steerable: Option<(Uuid, u64)>,
     delivery: Option<PendingDelivery>,
     drafts: HashMap<Uuid, Drafts>,
+    claimed: Option<(Uuid, Weak<()>)>,
     active: Option<(Uuid, u64)>,
     // Only a fresh append to this turn's queue can arm the optional
     // empty-composer shortcut. A pause, reorder or new job retires it.
@@ -165,6 +174,45 @@ impl fmt::Debug for Followups {
 }
 
 impl Followups {
+    pub(super) fn claim_front(&mut self, session: Uuid, job: u64) -> Option<QueueClaim> {
+        if self.active != Some((session, job)) || self.claimed_slots() != 0 {
+            return None;
+        }
+        let rows = self.drafts.get(&session)?;
+        let claim = QueueClaim {
+            token: Arc::new(()),
+            text: rows.text.front()?.clone(),
+            origin: rows.origins.front()?.clone(),
+        };
+        self.claimed = Some((session, Arc::downgrade(&claim.token)));
+        Some(claim)
+    }
+
+    fn claimed_slots(&self) -> usize {
+        usize::from(
+            self.claimed
+                .as_ref()
+                .is_some_and(|(_, slot)| slot.strong_count() > 0),
+        )
+    }
+
+    pub(super) fn return_front(&mut self, session: Uuid, claim: QueueClaim) -> bool {
+        if !self.claimed.as_ref().is_some_and(|(owner, slot)| {
+            *owner == session && slot.ptr_eq(&Arc::downgrade(&claim.token))
+        }) {
+            return false;
+        }
+        self.claimed = None;
+        self.pause();
+        self.steerable = None;
+        self.enter_front = None;
+        self.drafts
+            .entry(session)
+            .or_default()
+            .insert(0, claim.text, claim.origin);
+        true
+    }
+
     pub(super) fn begin(&mut self, session: Uuid, job: u64, from_queue: bool) {
         self.intent = None;
         self.revision = Uuid::new_v4();
@@ -547,6 +595,13 @@ impl Followups {
     }
 
     pub(super) fn forget(&mut self, session: Uuid) {
+        if self
+            .claimed
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == session)
+        {
+            self.claimed = None;
+        }
         self.direct.retain(|item| item.owner.id != session);
         self.drafts.remove(&session);
         if self.delivery_pending(session) {
@@ -736,10 +791,14 @@ impl AppState {
         self.followups.list(self.session_id?)
     }
 
+    pub(super) fn queue_occupancy(&self) -> usize {
+        self.queued().map_or(0, VecDeque::len) + self.followups.claimed_slots()
+    }
+
     pub(super) fn queue_limit(&self, draft: &str) -> Option<&'static str> {
         if draft.len() > MAX_BYTES {
             Some("A follow-up can contain up to 16 KiB. Your draft was kept.")
-        } else if self.queued().is_some_and(|list| list.len() >= PER_SESSION) {
+        } else if self.queue_occupancy() >= PER_SESSION {
             Some("Five follow-ups are already queued. Your draft was kept.")
         } else if self
             .followups
@@ -747,6 +806,7 @@ impl AppState {
             .values()
             .map(|rows| rows.text.len())
             .sum::<usize>()
+            + self.followups.claimed_slots()
             + self
                 .tabs
                 .running

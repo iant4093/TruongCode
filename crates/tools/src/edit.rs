@@ -104,7 +104,10 @@ impl Tool for EditTool {
             self.name(),
             "Edit a file by replacing `old_string` with `new_string` (they must differ and \
              `old_string` must not be empty). The file must have been read or written first; a \
-             stale hash aborts the edit. Matching tries exact text, equivalent punctuation, then line-trimmed lines \
+             stale hash aborts the edit. Keep the original indentation and omit read line numbers. \
+             The runner serializes edits to the same file. You can request independent, \
+             non-overlapping edits together. If one depends on another, wait for the first \
+             result. Matching tries exact text, equivalent punctuation, then line-trimmed lines \
              (ignoring surrounding whitespace and typographic quote/dash/space variants), then a \
              sufficiently similar block anchored on the first and last non-empty lines. By \
              default `old_string` must match exactly once; multiple matches fail unless \

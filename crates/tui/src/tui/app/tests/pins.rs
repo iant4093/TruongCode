@@ -36,6 +36,186 @@ async fn focus(host: &mut Host, row: &SessionRecord) {
 }
 
 #[tokio::test]
+async fn picker_archive_cannot_cross_into_a_new_rename_editor_or_consume_its_title() {
+    use crate::tui::sessions::SessionAction;
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.composer.set_text("keep the chat draft");
+        let row = saved_session(&host, "Target", None);
+        focus(&mut host, &row).await;
+        let previous = press_key(&mut host.state, KeyCode::F(3)).pop().unwrap();
+        assert!(matches!(previous,Effect::SetSessionArchived{id,archived:true} if id==row.id));
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        host_type(&mut host, " being edited").await;
+        host.execute_effect(previous.clone()).await;
+        let db = host.runtime.repository.clone();
+        assert!(db.session_archives().unwrap().is_empty());
+        assert!(matches!(
+            &host.state.overlay,
+            Overlay::Sessions{action:SessionAction::Rename{editor,..},..}
+                if editor.text()=="Target being edited"
+        ));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host.execute_effect(previous).await;
+        assert!(db.session_archives().unwrap().is_empty());
+        assert_eq!(db.get_session(row.id).unwrap(), Some(row));
+        assert_eq!(host.state.composer.text(), "keep the chat draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn picker_archive_rechecks_the_current_chat_and_both_clients_decisions_on_entering_a_scope() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.composer.set_text("unsent archive draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        let owner = host.session_id;
+        let other = SqliteRepository::open(crate::runtime::database_path(&fixture.paths)).unwrap();
+        let active = other.get_session(owner).unwrap().unwrap();
+        let target = saved_session(&host, "Chosen", None);
+        for row in [&active, &target] {
+            focus(&mut host, row).await;
+            host.execute_effect(Effect::SetSessionArchived {
+                id: row.id,
+                archived: true,
+            })
+            .await;
+            assert_eq!(other.session_archives().unwrap().get(&row.id), None);
+            other.set_session_archived(row.id, false).unwrap();
+            host_key_plain(&mut host, KeyCode::F(3)).await;
+            assert_eq!(other.session_archives().unwrap().get(&row.id), Some(&false));
+            assert!(rendered_screen(&host.state).contains("Press F5"));
+            host_key_plain(&mut host, KeyCode::F(5)).await;
+            host_key_plain(&mut host, KeyCode::F(3)).await;
+            assert_eq!(other.session_archives().unwrap().get(&row.id), Some(&true));
+            assert!(host.state.session_is_archived(row.id));
+            assert_eq!(host.session_id, owner);
+            assert_eq!(host.state.selected_session_record(), Some(row));
+            host_key_plain(&mut host, KeyCode::F(3)).await;
+            assert_eq!(other.session_archives().unwrap().get(&row.id), Some(&false));
+            assert!(!host.state.session_is_archived(row.id));
+            assert_eq!(other.get_session(row.id).unwrap().as_ref(), Some(row));
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.composer.text(), "unsent archive draft");
+            assert_eq!(host.state.composer.cursor(), cursor);
+            assert!(other.load_messages(owner).unwrap().is_empty());
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn picker_archive_discards_revoked_and_delayed_approvals_even_if_the_original_selection_returns(
+) {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "title",
+        "owner replaced",
+        "target replaced",
+        "moved",
+        "checkout",
+        "other tab",
+        "selection",
+        "reopened",
+        "filter",
+        "repeat",
+        "refresh",
+        "interrupted",
+        "wrong direction",
+        "veto",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        let target = saved_session(&host, "Chosen chat", None);
+        let path = crate::runtime::database_path(&fixture.paths);
+        let other = SqliteRepository::open(&path).unwrap();
+        focus(&mut host, &target).await;
+        let pending = press_key(&mut host.state, KeyCode::F(3)).pop().unwrap();
+        match case {
+            "title" => {
+                other.update_session_title(target.id, "Edited").unwrap();
+            }
+            "owner replaced" | "target replaced" => {
+                let key = if case == "owner replaced" {
+                    id
+                } else {
+                    target.id
+                };
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE sessions SET created_at=created_at+1 WHERE id=?1",
+                        [key.to_string()],
+                    )
+                    .unwrap();
+            }
+            "moved" => {
+                other.move_session_to_workspace(target.id, "other").unwrap();
+            }
+            "checkout" => host.state.workspace_root.push("other"),
+            "other tab" => host.state.session_id = Some(Uuid::new_v4()),
+            "selection" => {
+                host.state.clear_session_filter();
+                host.state.move_overlay_selection(1);
+                host.state.move_overlay_selection(-1);
+                host_type(&mut host, &target.id.to_string()).await;
+            }
+            "reopened" => {
+                host.state.close_overlay();
+                focus(&mut host, &target).await;
+            }
+            "filter" => {
+                host.state.paste_session_filter("rejected\npaste");
+            }
+            "repeat" => {
+                let repeated = KeyEvent::new_with_kind(
+                    KeyCode::F(3),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                );
+                assert!(host.state.handle_key(repeated, Instant::now()).is_empty());
+            }
+            "refresh" => host.refresh_sessions(),
+            "interrupted" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                host.handle_terminal_event(Event::FocusGained).await;
+            }
+            "wrong direction" => {
+                host.execute_effect(Effect::SetSessionArchived {
+                    id: target.id,
+                    archived: false,
+                })
+                .await
+            }
+            "veto" => host.state.cancelling = true,
+            _ => unreachable!(),
+        }
+        let before = other.list_sessions().unwrap();
+        host.execute_effect(pending.clone()).await;
+        host.state.cancelling = false;
+        host.state.session_id = Some(id);
+        host.state.workspace_root = host.runtime.workspace_root.clone();
+        host.execute_effect(pending).await;
+        assert_eq!(other.list_sessions().unwrap(), before, "{case}");
+        assert!(other.session_archives().unwrap().is_empty(), "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn session_pin_profile_ordinary_picker_requires_fresh_unmodified_changes() {
     use crate::tui::sessions::SessionAction;
     use crossterm::event::KeyEventKind;

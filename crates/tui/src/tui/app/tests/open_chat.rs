@@ -746,7 +746,10 @@ async fn session_status_requires_the_original_open_owner_and_invalidates_an_old_
         host.state.open_sessions(vec![row]);
         if changed == "archived" {
             host.state
-                .set_session_archives([first].into_iter().collect());
+                .set_session_archives(crate::tui::sessions::ArchiveMarkers {
+                    archived: [first].into_iter().collect(),
+                    ..Default::default()
+                });
         }
         let visible = frame(&mut host, 108, 23);
         assert!(visible.contains("Pinned chat"));

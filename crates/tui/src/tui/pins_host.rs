@@ -247,7 +247,8 @@ impl Host {
             return Err(STALE.into());
         }
         let pins = Store::load(self)?;
-        let (rows, archives) = self.session_rows().map_err(|_| INVALID)?;
+        let (rows, markers) = self.session_rows().map_err(|_| INVALID)?;
+        let archives = markers.archived;
         let current = rows.iter().find(|row| row.id == owner).ok_or(STALE)?;
         if current.parent_id != self.state.worker_parent
             || archives.contains(&current.parent_id.unwrap_or(owner))

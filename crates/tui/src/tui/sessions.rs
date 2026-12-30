@@ -329,6 +329,25 @@ impl SessionTitleEditor {
     }
 }
 
+/// Keep an explicit restore distinct from a missing decision. Only archived
+/// IDs contribute to the visible badges and pin ordering.
+#[derive(Default)]
+pub(super) struct ArchiveMarkers {
+    pub(super) archived: HashSet<Uuid>,
+    pub(super) restored: HashSet<Uuid>,
+}
+
+/// One F3 press belongs to the chat that was visible, its workspace owner
+/// and the current local view. It is consumed before host vetoes are checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerArchive {
+    pub(super) owner: SessionRecord,
+    pub(super) row: SessionRecord,
+    pub(super) previous: Option<bool>,
+    pub(super) selected: usize,
+    pub(super) scope: Option<Uuid>,
+}
+
 /// The exact row and local chat that owned an inline rename at F2.
 /// Refreshing the list must never silently replace this review.
 #[derive(Debug, Clone, PartialEq, Eq)]

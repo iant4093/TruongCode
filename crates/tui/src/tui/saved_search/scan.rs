@@ -337,3 +337,23 @@ impl Request {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_match_keeps_unicode_neighbors_and_clips_private_words_on_both_sides() {
+        let part = format!(
+            "{} https://example.invalid/path 前置 🧭keyword 結果 /private/location {}",
+            "before ".repeat(1500),
+            "after ".repeat(300)
+        );
+        let (at, matched) = part.match_indices("🧭keyword").next().unwrap();
+        assert!(at > 400);
+        let window = excerpt(&part, at..at + matched.len()).unwrap();
+        assert_eq!(window.trim(), "前置 🧭keyword 結果");
+        let at = part.find("example").unwrap();
+        assert!(excerpt(&part, at..at + "example".len()).is_none());
+    }
+}

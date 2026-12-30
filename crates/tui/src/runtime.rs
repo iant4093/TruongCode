@@ -207,6 +207,34 @@ fn declared_override<'a>(
     }
 }
 
+/// Only previously unavailable, unambiguous settings can stay on the
+/// warned fallback. Both effective routes must still resolve exactly.
+pub(crate) fn submission_route_matches(
+    original: &opencode_core::ModelCatalog,
+    live: &opencode_core::ModelCatalog,
+    id: &str,
+    fallback: bool,
+) -> bool {
+    use opencode_integrations::config::{
+        resolve_model,
+        ConfigError::{UnknownModel, UnknownProvider},
+    };
+    match (resolve_model(original, id), resolve_model(live, id)) {
+        (Ok(old), Ok(now)) => old == now,
+        (Err(UnknownModel { .. }), Err(UnknownModel { .. })) => {
+            fallback
+                && !model_choice::conflicting_reference(original, id)
+                && !model_choice::conflicting_reference(live, id)
+        }
+        (Err(UnknownProvider { .. }), Err(UnknownProvider { .. })) => {
+            fallback
+                && original.models.iter().find(|model| model.id == id)
+                    == live.models.iter().find(|model| model.id == id)
+        }
+        _ => false,
+    }
+}
+
 /// Identity of an agent's declaration and its available model route. Compare
 /// it with a freshly prepared runtime before acting on a reviewed choice.
 /// The caller checks the owning chat model separately, including when the
@@ -799,6 +827,8 @@ pub struct Runtime {
     /// Everything loaded from the two config layers, instructions, commands,
     /// skills and the system prompt.
     pub loaded: LoadedConfig,
+    // Keep the source separate from approved in-memory route overrides.
+    pub(crate) submission_catalog: Arc<opencode_core::ModelCatalog>,
     /// Selected SQLite history path. User approvals always remain in the default database.
     /// Temporary runs reserve a private snapshot path and store chat in memory.
     pub db_path: PathBuf,
@@ -1018,6 +1048,7 @@ impl Runtime {
             workspace_root: self.workspace_root.clone(),
             workspace_key: self.workspace_key.clone(),
             loaded: self.loaded.clone(),
+            submission_catalog: Arc::clone(&self.submission_catalog),
             db_path: self.db_path.clone(),
             repository: self.repository.clone(),
             snapshot_manager: self.snapshot_manager.clone(),
@@ -1371,6 +1402,7 @@ impl Runtime {
             terminal_routes: Arc::default(),
             workspace_root,
             workspace_key,
+            submission_catalog: Arc::new(loaded.catalog.clone()),
             loaded,
             db_path,
             repository,

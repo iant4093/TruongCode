@@ -73,6 +73,25 @@ it('binds a rendered selection to the original Markdown, including the target, m
   }
 });
 
+it('requires fresh proof for every restored copy even when its label is a raw substring', async () => {
+  const message = (target: string) => assistantMessage(MESSAGE_ID_2, [textPart('Read [chapter 例🌲](' + target + ')')]);
+  const source = board([user, message('notes.md')]);
+  const live = [{ ...request }, { ...reply }];
+  const saved = capture(live, source)!;
+  expect(live.some(isHeldQuote)).toBe(false);
+  expect(saved.cards.every(isHeldQuote)).toBe(true);
+  expect(originalHeldQuotes(saved.cards)).toBe(false);
+  expect(await verifyHeldQuotes(saved.cards, source)).toBe(true);
+  expect(await verifyHeldQuotes(live, source)).toBe(false);
+  expect(await verifyHeldQuotes(saved.cards.map(card => ({ ...card })), source)).toBe(false);
+  expect(await verifyHeldQuotes(saved.cards, board([user, message('moved.md')]))).toBe(false);
+  const replaced = board([userMessage(MESSAGE_ID, 'Read the notes later'), message('notes.md')]);
+  expect(await verifyHeldQuotes(saved.cards, replaced)).toBe(false);
+  expect(await verifyHeldQuotes(saved.cards.slice(1), replaced)).toBe(true);
+  expect(await verifyHeldQuotes(saved.cards, { ...source, activeSession: session({ created_at: NOW + 123 }) })).toBe(false);
+  expect(JSON.stringify(saved)).not.toMatch(/again|notes\.md/);
+});
+
 it('never projects user markup, reasoning, tools, or prose belonging to another assistant message', () => {
   const text = 'Read **chapter** 例🌲 now';
   const requestCard = { ...request, text: reply.text };

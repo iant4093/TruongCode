@@ -281,7 +281,6 @@ impl Host {
                 if let Some(choice) = effort {
                     self.activate_picked_effort(choice);
                 }
-                self.rebuild_runner();
                 self.state.model_menu.stored_model = model_id.clone();
                 if let Some(previous) = previous.as_ref() {
                     self.state.set_model(&model_id);
@@ -289,6 +288,7 @@ impl Host {
                 } else {
                     self.state.model_id = model_id.clone();
                 }
+                self.rebuild_runner();
                 self.refresh_agent_choices();
                 if let Some(choice) = effort {
                     self.announce_effort(&model_id, choice);

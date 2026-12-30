@@ -287,6 +287,16 @@ impl MediaHistory {
         );
     }
 
+    // A refused prompt never created durable attachment rows. Remove
+    // only its optimistic captions before those positions can be reused.
+    pub(super) fn forget_unsent(&mut self, entries: std::ops::Range<usize>) {
+        for index in entries {
+            if let Some(data) = self.items.remove(&index).and_then(|item| item.data) {
+                self.retained -= data.len();
+            }
+        }
+    }
+
     pub(super) fn trim_payloads(&mut self, limit: usize) {
         for row in self.items.values_mut() {
             if self.retained <= limit {

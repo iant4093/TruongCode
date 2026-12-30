@@ -164,12 +164,27 @@ pub(super) struct Turn {
     pub(super) workspace: PathBuf,
     pub(super) steer: Arc<SteerChannel>,
     pub(super) jobs: BTreeMap<String, Job>,
+    // Only a bounded label and generation, local to this parent turn.
+    // A repeated cancel can identify idle work without retaining output,
+    // a child runner, or an authority to act on a replacement worker.
+    pub(super) idle: VecDeque<(String, Uuid)>,
     // Scope the automatic scheduling preference to this turn. This is not
     // an authority to use a worker. Every resume still resolves its route.
     titled: VecDeque<Uuid>,
     // Shared by write-capable launches from contiguous Build steps only.
     // This is a child of the root turn, never the root token itself.
     writers: CancellationToken,
+}
+
+impl Turn {
+    fn collected(&mut self, label: &str) {
+        if let Some((name, _)) = self.jobs.remove_entry(label) {
+            if self.idle.len() >= 32 {
+                self.idle.pop_front();
+            }
+            self.idle.push_back((name, Uuid::new_v4()));
+        }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -238,6 +253,7 @@ impl Delegation {
             steer,
             jobs: BTreeMap::new(),
             titled: VecDeque::new(),
+            idle: VecDeque::new(),
             writers: cancel.child_token(),
         });
         Guard(self.clone())
@@ -324,6 +340,7 @@ impl Delegation {
         ctx.cancel = ctx.cancel.child_token();
         let (tx, progress) = watch::channel(State::Starting);
         let (launch, session) = watch::channel(None);
+        turn.idle.retain(|(name, _)| name != label);
         turn.jobs.insert(
             label.to_owned(),
             Job {
@@ -626,6 +643,12 @@ impl Delegation {
                     turn.parent == ctx.session_id && turn.workspace == ctx.workspace_root
                 })
                 .ok_or_else(missing)?;
+            if action == Action::Cancel
+                && expected.is_none()
+                && turn.idle.iter().any(|(name, _)| name == label)
+            {
+                return Ok(ToolOutput::text(format!("Thread {label} is already idle.")));
+            }
             (
                 turn.jobs
                     .get(label)
@@ -691,7 +714,7 @@ impl Delegation {
         {
             return Err(missing());
         }
-        turn.jobs.remove(label);
+        turn.collected(label);
         Ok(())
     }
 
@@ -796,7 +819,7 @@ impl Delegation {
                     continue;
                 }
                 if let Some(result) = ready.remove(label) {
-                    turn.jobs.remove(label);
+                    turn.collected(label);
                     claimed.push((label, job, result));
                 } else {
                     pending.push(label.as_str());

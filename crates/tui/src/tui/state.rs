@@ -2527,6 +2527,10 @@ pub enum Overlay {
         sessions: Vec<SessionRecord>,
         /// Archived top-level chats remain visible and selectable.
         archived: HashSet<Uuid>,
+        /// Unarchived rows with an explicit restore decision.
+        restored: HashSet<Uuid>,
+        /// Single-use approval from the local picker.
+        archive_review: Option<Box<super::sessions::PickerArchive>>,
         /// Per-project pin ranks, bound to the current session incarnations.
         pins: Box<pins::Pins>,
         /// Case-insensitive filter typed by the user (empty = all sessions).
@@ -5778,6 +5782,8 @@ impl AppState {
             matches: (0..sessions.len()).collect(),
             sessions,
             archived: HashSet::new(),
+            restored: HashSet::new(),
+            archive_review: None,
             pins: Box::default(),
             query: String::new(),
             filter_rejected: false,
@@ -5870,6 +5876,7 @@ impl AppState {
     }
 
     pub(super) fn invalidate_local_scope(&mut self) {
+        self.discard_archive_review();
         if matches!(self.overlay, Overlay::Sessions { .. }) {
             self.tabs.picker = None;
         }
@@ -5910,6 +5917,7 @@ impl AppState {
             sessions,
             archived,
             error,
+            ..
         } = &mut self.overlay
         else {
             return false;
@@ -5965,10 +5973,93 @@ impl AppState {
         matches!(&self.overlay, Overlay::Sessions { archived, .. } if archived.contains(&id))
     }
 
-    pub(crate) fn set_session_archives(&mut self, ids: HashSet<Uuid>) {
-        if let Overlay::Sessions { archived, .. } = &mut self.overlay {
-            *archived = ids;
+    pub(super) fn set_session_archives(&mut self, markers: super::sessions::ArchiveMarkers) {
+        if let Overlay::Sessions {
+            archived,
+            restored,
+            archive_review,
+            ..
+        } = &mut self.overlay
+        {
+            *archived = markers.archived;
+            *restored = markers.restored;
+            *archive_review = None;
         }
+    }
+
+    pub(super) fn discard_archive_review(&mut self) {
+        if let Overlay::Sessions { archive_review, .. } = &mut self.overlay {
+            *archive_review = None;
+        }
+    }
+
+    fn current_archive_row(&self) -> Option<super::sessions::PickerArchive> {
+        let Overlay::Sessions {
+            sessions,
+            archived,
+            restored,
+            selected,
+            action: SessionAction::Browse,
+            filter_rejected: false,
+            ..
+        } = &self.overlay
+        else {
+            return None;
+        };
+        let row = self.selected_session_record()?;
+        if row.parent_id.is_some()
+            || !self.prompt_available()
+            || self.saved_search.is_some()
+            || self.local_scope.as_ref().is_some_and(|view| {
+                !self.can_change_session_scope() || view.painted != Some(row.id)
+            })
+        {
+            return None;
+        }
+        let owner = self.session_id?;
+        let previous = match (archived.contains(&row.id), restored.contains(&row.id)) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            (false, false) => None,
+            (true, true) => return None,
+        };
+        Some(super::sessions::PickerArchive {
+            owner: sessions.iter().find(|current| current.id == owner)?.clone(),
+            row: row.clone(),
+            previous,
+            selected: *selected,
+            scope: self.local_scope.as_ref().map(|view| view.ticket),
+        })
+    }
+
+    pub(super) fn request_picker_archive(&mut self) -> Vec<Effect> {
+        let Some(review) = self.current_archive_row() else {
+            return Vec::new();
+        };
+        let effect = Effect::SetSessionArchived {
+            id: review.row.id,
+            archived: !review.previous.unwrap_or(false),
+        };
+        let Overlay::Sessions { archive_review, .. } = &mut self.overlay else {
+            return Vec::new();
+        };
+        *archive_review = Some(Box::new(review));
+        vec![effect]
+    }
+
+    pub(super) fn take_picker_archive(
+        &mut self,
+        id: Uuid,
+        archived: bool,
+    ) -> Option<Box<super::sessions::PickerArchive>> {
+        let Overlay::Sessions { archive_review, .. } = &mut self.overlay else {
+            return None;
+        };
+        let review = archive_review.take()?;
+        (review.row.id == id
+            && review.previous.unwrap_or(false) != archived
+            && self.current_archive_row().as_ref() == Some(&*review))
+        .then_some(review)
     }
 
     /// Append one character to the session filter. The selection resets to the
@@ -7440,6 +7531,7 @@ impl AppState {
     /// Move the selected row of the active popup/picker by `delta` rows,
     /// wrapping around the ends.
     pub fn move_overlay_selection(&mut self, delta: isize) {
+        self.discard_archive_review();
         if let Overlay::Model { selected } = self.overlay {
             if self.model_menu.effort.is_some() {
                 self.model_menu.interrupt_effort();

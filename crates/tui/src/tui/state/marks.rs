@@ -69,6 +69,7 @@ fn boundary(points: &[Anchor], at: usize, right: usize) -> usize {
 
 /// The queue stores text separately. Keep only the selected references needed
 /// to distinguish a path or worker from a typed skill on dispatch or restoration.
+#[derive(Clone)]
 pub(in crate::tui) struct QueueOrigin {
     pub(in crate::tui) mergeable: bool,
     files: Vec<Mark>,

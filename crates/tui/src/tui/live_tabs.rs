@@ -375,7 +375,7 @@ impl Host {
         };
         Activity {
             state,
-            queued: self.state.queued().map_or(0, |prompts| prompts.len()),
+            queued: self.state.queue_occupancy(),
         }
     }
 

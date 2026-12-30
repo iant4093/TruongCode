@@ -271,9 +271,9 @@ impl Host {
             )?);
             self.resolve_chat_lookup();
         } else {
-            let (rows, archived) = self.session_rows().map_err(|_| STORAGE)?;
+            let (rows, markers) = self.session_rows().map_err(|_| STORAGE)?;
             self.state.open_sessions(rows);
-            self.state.set_session_archives(archived);
+            self.state.set_session_archives(markers);
             self.load_session_pins(false);
             self.state.restore_local_scope(session, query, focus);
         }
@@ -447,6 +447,16 @@ impl Host {
 
     pub(super) fn workspace_shells_idle(&self) -> bool {
         checkout::check_shells(&self.runtime.repository, &self.runtime.workspace_key).is_ok()
+    }
+
+    /// A handle opened after a path check can already refer to another
+    /// workspace. Compare its own identity to the one this host opened.
+    pub(super) fn pin_workspace_directory(&self) -> Option<crate::worktrees::WorkspaceDirectory> {
+        let root = crate::worktrees::WorkspaceDirectory::open(&self.runtime.workspace_root).ok()?;
+        let (device, file) = root.identity();
+        (self.state.workspace_root == self.runtime.workspace_root
+            && self.workspaces.current == Some(DirectoryId { device, file }))
+        .then_some(root)
     }
 
     pub(super) fn workspace_identity_matches(&self) -> bool {
