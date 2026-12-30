@@ -321,6 +321,19 @@ it('observes existing source-specific limits, exact bodies, distinct labels and 
   }
 });
 
+it('retains exact internal filename spaces without trusting a collapsed replacement', async () => {
+  const source = root();
+  const detail = 'src/route  2\u00a0🦊.ts:12-13 (new)';
+  const live = { ...fileCard(), role: 'review' as const, detail };
+  rememberAddedExcerpt(live, source);
+  const saved = parkQuotes([live], source)!;
+  expect(saved.cards[0].detail).toBe(detail);
+  expect(isDetachedExcerpt(saved.cards[0])).toBe(true);
+  expect(await verifyParkedQuotes(saved, root())).toBe(true);
+  live.detail = detail.replace(/\s+/g, ' ');
+  expect(parkQuotes([live], source)).toBeUndefined();
+});
+
 it('requires a new Keep decision after a source signal, retry, comment edit, replacement or second recovery', async () => {
   const source = root();
   const card = fileCard();

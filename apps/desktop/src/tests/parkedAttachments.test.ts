@@ -93,6 +93,53 @@ it('refuses unstaged payloads, stale owners, ambiguous sessions and pending or f
   ]) expect(switchTo(source(change))).toEqual([]);
 });
 
+it('parks a primary while inspecting a visible descendant and never offers its tray to a worker', () => {
+  const direct = { ...b, parent_id: a.id };
+  const nested = session({ id: '33333333-3333-4333-8333-333333333333', parent_id: b.id });
+  const sessions = [a, direct, nested];
+  const visit = (row: typeof b) => display(row, { board: { ...display(row).board, sessions } });
+  for (const worker of [direct, nested]) {
+    const from = source({ board: visit(a).board, pendingSessionId: worker.id });
+    const rows = switchTo(from, visit(worker));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ session: a.id, created: a.created_at, draft: note, files: [image(), context] });
+    expect(currentParkedFiles({ ...visit(worker), parkedAttachments: rows })).toBeUndefined();
+    expect(currentParkedFiles({ ...visit(a), parkedAttachments: rows })).toBe(rows[0]);
+    expect(switchTo({ ...from, board: visit(worker).board, pendingSessionId: a.id }, visit(a))).toEqual([]);
+  }
+});
+
+it('requires the exact visible worker chain before and after the navigation', () => {
+  const mid = { ...b, parent_id: a.id };
+  const leaf = session({ id: '33333333-3333-4333-8333-333333333333', parent_id: mid.id });
+  const foreign = session({ id: '44444444-4444-4444-8444-444444444444' });
+  const sessions = [a, mid, leaf, foreign];
+  const from = source({ pendingSessionId: leaf.id, board: { ...source().board, sessions } });
+  const to = display(leaf, { board: { ...display(leaf).board, sessions } });
+  for (const rows of [
+    [a, leaf], [a, mid], [...sessions, leaf], [...sessions, { ...mid, id: ' ' + mid.id }],
+    [a, { ...mid, parent_id: leaf.id }, leaf], [a, { ...mid, parent_id: foreign.id }, leaf, foreign],
+    [a, { ...mid, created_at: 0 }, leaf], [a, { ...mid, created_at: mid.created_at + 1 }, leaf],
+    [a, mid, { ...leaf, parent_id: a.id }], [a, mid, { ...leaf, created_at: leaf.created_at + 1 }],
+  ]) {
+    expect(switchTo({ ...from, board: { ...from.board, sessions: rows } }, to)).toEqual([]);
+    expect(switchTo(from, { ...to, board: { ...to.board, sessions: rows } })).toEqual([]);
+  }
+  for (const change of [
+    { sessionUi: { archived: [mid.id], hidden: [] } }, { sessionUi: { archived: [], hidden: [leaf.id] } },
+    { pendingDelete: { hiddenIds: [mid.id] } }, { rejected: [{ activeSessionId: leaf.id }] },
+  ]) {
+    expect(switchTo({ ...from, ...change }, to)).toEqual([]);
+    expect(switchTo(from, { ...to, ...change })).toEqual([]);
+  }
+  for (const change of [
+    { pendingSessionId: mid.id }, { board: { ...to.board, activeSession: mid } },
+    { board: { ...to.board, activeSession: { ...leaf, created_at: leaf.created_at + 1 } } },
+    { board: { ...to.board, activeSession: { ...leaf, parent_id: a.id } } },
+    { board: { ...to.board, workspacePath: 'C:/different' } },
+  ]) expect(switchTo(from, { ...to, ...change })).toEqual([]);
+});
+
 it('retires recovery after edit, new file, workspace change, replacement, hide, archive and deletion', () => {
   const rows = switchTo();
   const here = back(rows);
@@ -109,6 +156,19 @@ it('retires recovery after edit, new file, workspace change, replacement, hide, 
     expect(switchTo(here, next)).toEqual([]);
   }
   expect(reconcileAttachments(here, here, () => '', new Map())).toEqual([]);
+});
+
+it('rechecks storage only on return when another window edited the draft before its event arrived', () => {
+  const rows = switchTo();
+  const away = display(b, { parkedAttachments: rows });
+  saveDrafts({ [draftStorageKey(a.id)]: 'Edited elsewhere' });
+  const reads = vi.spyOn(Storage.prototype, 'getItem');
+  const writes = vi.spyOn(Storage.prototype, 'setItem');
+  expect(switchTo(away, away)).toBe(rows);
+  expect(reads).not.toHaveBeenCalled();
+  expect(switchTo(away, back(rows))).toEqual([]);
+  expect(reads).toHaveBeenCalledWith(DRAFTS_STORAGE_KEY);
+  expect(writes).not.toHaveBeenCalled();
 });
 
 it('observes intervening external edits even if a later write brought the original draft back', () => {

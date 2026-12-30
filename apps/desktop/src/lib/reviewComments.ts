@@ -1663,7 +1663,7 @@ export function reviewCommentQuoteDraft(
   const location = reviewCommentQuoteDetail(comment);
   const points = comment.endLine === undefined ? [] : Array.from(location);
   const detail = normalizeQuoteDetail(points.length > MAX_QUOTE_DETAIL_CHARS
-    ? '…' + points.slice(1 - MAX_QUOTE_DETAIL_CHARS).join('') : location);
+    ? '…' + points.slice(1 - MAX_QUOTE_DETAIL_CHARS).join('') : location, 'review-comment');
   return {
     role: 'review-comment',
     text,

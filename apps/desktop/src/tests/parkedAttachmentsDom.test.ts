@@ -163,6 +163,56 @@ it('offers a count only, then restores ordered Unicode files with ordinary media
   expect(document.activeElement).toBe(editor());
 });
 
+it.each(['unchanged', 'different owner', 'external edit', 'failed load'])(
+  'checks an unsent tray after delayed navigation to a worker and back with %s', async change => {
+    act(() => root.unmount());
+    root = createRoot(host);
+    const worker = { ...other, parent_id: first.id };
+    displayed = { ...displayed, sessions: [first, worker] };
+    const previous = bridge.invoke;
+    let complete!: () => void;
+    bridge.invoke = async (name, args) => {
+      if (name !== 'load_session') return previous(name, args);
+      const returning = (args as { sessionId: string }).sessionId === first.id;
+      await new Promise<void>(resolve => { complete = resolve; });
+      if (!returning && change === 'failed load') throw new Error('Worker closed');
+      const parent = change === 'different owner' ? { ...first, created_at: first.created_at + 4 } : first;
+      return { ...displayed, session: returning ? parent : worker };
+    };
+    await act(async () => root.render(createElement(App)));
+    await type('Preserve this draft');
+    await attach();
+    await pick(worker.id);
+    expect(tray()).toHaveLength(1);
+    await act(async () => complete());
+    if (change === 'failed load') {
+      expect(editor().value).toBe('Preserve this draft');
+      expect(tray()).toHaveLength(1);
+      expect(restore()).toBeNull();
+      return;
+    }
+    expect(host.querySelector('.worker-transcript')).toBeTruthy();
+    expect(host.querySelector('.composer-input, .parked-attachments, .composer-attachment')).toBeNull();
+    expect(host.innerHTML).not.toContain(photo);
+    await pick(first.id);
+    expect(restore()).toBeNull();
+    if (change === 'external edit') saveDrafts({ [draftStorageKey(first.id)]: 'Changed elsewhere' });
+    await act(async () => complete());
+    expect(tray()).toHaveLength(0);
+    if (change === 'unchanged') {
+      expect(editor().value).toBe('Preserve this draft');
+      expect(restore()).toBeTruthy();
+      await click(restore());
+      expect(tray()[0].querySelector('img')?.alt).toBe(photo);
+      expect(restore()).toBeNull();
+    } else {
+      expect(restore()).toBeNull();
+    }
+    expect(read).toEqual([photo]);
+    expect(JSON.stringify(localStorage)).not.toContain(png);
+  },
+);
+
 it('keeps @mentions linked only after explicit recovery, and discard consumes the old tray once', async () => {
   await attach('plan.pdf', pdf, 'application/pdf');
   await type('Look ');

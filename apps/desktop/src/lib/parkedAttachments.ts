@@ -225,6 +225,45 @@ export function afterExternalEdit(rows: readonly ParkedFiles[], event: StorageEv
   return kept.length === rows.length ? rows : kept;
 }
 
+// Only a primary can own a tray. A worker is a read-only destination, so
+// establish its path back to that primary without making it an owner.
+function workerLinks(state: Display) {
+  const rows = new Map<string, Display['board']['sessions'][number] | null>();
+  for (const row of state.board.sessions) {
+    const id = normalizeSessionId(row.id);
+    if (id) rows.set(id, id !== row.id || rows.has(id) ? null : row);
+  }
+  const exclude = (id: string) => rows.delete(normalizeSessionId(id) ?? '');
+  state.sessionUi.archived.forEach(exclude);
+  state.sessionUi.hidden.forEach(exclude);
+  state.pendingDelete?.hiddenIds.forEach(exclude);
+  for (const row of state.rejected) if (row.activeSessionId && !row.heldForReview) exclude(row.activeSessionId);
+  return rows;
+}
+
+function inspectingWorker(from: Display, to: Display, primary: string, destination: string) {
+  const active = to.board.activeSession;
+  if (active?.id !== destination || !active.parent_id || to.pendingSessionId !== null ||
+      to.setupReconfigure || to.sendingTurnId || to.retainedSubmission || to.attachmentRead ||
+      to.pendingAttachments.length || to.quotes?.length) return false;
+  const before = workerLinks(from);
+  const after = workerLinks(to);
+  let id = destination;
+  while (id !== primary) {
+    const prior = before.get(id);
+    const row = after.get(id);
+    if (!prior || !row || id === '00000000-0000-0000-0000-000000000000' ||
+        !row.parent_id || row.parent_id !== prior.parent_id || row.created_at !== prior.created_at ||
+        !Number.isSafeInteger(row.created_at) || row.created_at <= 0) return false;
+    if (id === destination && (row.parent_id !== active.parent_id || row.created_at !== active.created_at)) return false;
+    // Visiting each link once also rejects cycles in imported history.
+    before.delete(id);
+    id = row.parent_id;
+  }
+  // capture and reconcileAttachments check the same primary before and after.
+  return true;
+}
+
 function capture(from: Display, to: Display, marks: SavedMarks): ParkedFiles | undefined {
   const session = from.board.activeSessionId;
   const destination = to.board.activeSessionId;
@@ -232,7 +271,7 @@ function capture(from: Display, to: Display, marks: SavedMarks): ParkedFiles | u
   if (!session || !destination || session === destination || from.pendingSessionId !== destination ||
       workspace !== to.board.workspacePath || (!from.pendingAttachments.length && !from.quotes?.length) || from.attachmentRead ||
       from.sendingTurnId || from.retainedSubmission || from.setupReconfigure || from.shellMode ||
-      !owner(to, destination)) return;
+      (!owner(to, destination) && !inspectingWorker(from, to, session, destination))) return;
   const created = owner(from, session);
   const draft = originalDraft(from);
   if (!created || draft.length > MAX_DRAFT_LENGTH || isPrivateCommand(draft) || isPrivatePrefix(draft)) return;
@@ -259,6 +298,10 @@ export function reconcileAttachments(
         savedDraft(row.session) !== row.draft || (row !== added && row.session === added?.session) ||
         (next.board.activeSessionId === row.session && (next.pendingAttachments.length ||
           next.sendingTurnId || next.retainedSubmission || originalDraft(next) !== row.draft))) continue;
+    // A storage event can arrive later than the return trip. Recheck only
+    // the newly displayed tray here, and again when Restore is pressed.
+    if (previous.board.activeSessionId !== row.session && next.board.activeSessionId === row.session &&
+        !stillSaved(row)) continue;
     if (bytes + row.bytes > BUDGET) continue;
     bytes += row.bytes;
     if (row.quotes && row.session === next.board.activeSessionId && next.quotes?.length) {

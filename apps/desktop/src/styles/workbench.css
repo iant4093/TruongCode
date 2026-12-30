@@ -27690,6 +27690,11 @@ html[data-resolved-scheme='light'] .composer-popup-session-meta {
   white-space: nowrap;
 }
 
+:is([data-quote-role="file"], [data-quote-role="file-comment"],
+    [data-quote-role="review"], [data-quote-role="review-comment"]) .composer-quote-source > span {
+  white-space: pre;
+}
+
 .composer-quote-source svg {
   flex: none;
   color: var(--text-muted);

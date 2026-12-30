@@ -25,6 +25,13 @@ describe('folded quoted context', () => {
     },
   );
 
+  it('keeps exact source paths and ranges in folded quotes without accepting multiline labels', () => {
+    const detail = 'src/雪/route  2\u00a0🦊.ts:4-27 (new)';
+    const text = composePromptWithQuotes('Next', [{ ...quote('review'), detail }]);
+    expect(compact(text)).toBe(raw('> [Review · ' + detail + '] Source line 1\n> Source line 2\n> Source line 3\n\nNext'));
+    expect(promptQuotePreview(text.replace(detail, 'split\nlabel'))).toBeNull();
+  });
+
   it('never relabels or drops words around multiple quotes and their unmarked comments', () => {
     const first = 'First comment\n\nAn unmarked paragraph.\n\n> ordinary blockquote';
     const second = 'Second comment' + 'x'.repeat(MAX_QUOTE_COMMENT_CHARS - 14);

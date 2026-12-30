@@ -67,6 +67,19 @@ describe('T49 quote source labels + details', () => {
     expect(quoteSourceName('review', 'src/a\nb.ts')).toBe('Review · src/a b.ts');
   });
 
+  it('keeps literal file spacing separate from ordinary labels and unsafe whitespace', () => {
+    const path = 'src/雪/route  2\u00a0🦊.ts';
+    expect(quoteSourceLabel('file', path)).toBe('Quoted from File · ' + path);
+    expect(quoteSourceName('terminal', path)).toBe('Terminal · src/雪/route 2 🦊.ts');
+    expect(quoteSourceName('browser', path)).toBe('Browser · src/雪/route 2 🦊.ts');
+    expect(quoteSourceName('assistant', path)).toBe('Assistant');
+    expect(reviewQuoteDraft('line', ' a \t \r\nb\u2028c\u2029d ')?.detail).toBe('a b c d');
+    expect(reviewQuoteDraft('line', ' \u00a0 ')?.detail).toBeUndefined();
+    const capped = reviewQuoteDraft('line', path + '🦊'.repeat(155))!.detail!;
+    expect(Array.from(capped)).toHaveLength(MAX_QUOTE_DETAIL_CHARS);
+    expect(capped.startsWith(path) && capped.endsWith('🦊…')).toBe(true);
+  });
+
   it('falls back to Selection for an unknown source instead of guessing a transcript role', () => {
     const unknown = 'wat' as QuoteRole;
     expect(quoteRoleLabel(unknown)).toBe('Selection');
@@ -176,6 +189,23 @@ describe('T49 shared add/dedupe/cap/limit for Terminal + Review quotes', () => {
     const longReview = addMessageQuote([], reviewQuoteDraft('z', longPath)!, { id: 'r2' });
     expect(Array.from(longReview.quote?.detail ?? '')).toHaveLength(MAX_QUOTE_DETAIL_CHARS);
   });
+
+  it.each(['file', 'file-comment', 'review', 'review-comment'] as const)(
+    'distinguishes three filenames with identical %s excerpts', role => {
+      const details = ['src/a b.ts:4', 'src/a  b.ts:4', 'src/a\u00a0b.ts:4'];
+      let cards: readonly MessageQuote[] = [];
+      for (const [index, detail] of details.entries()) {
+        const draft: QuoteDraft = { role, detail, text: 'same', turnId: '', messageId: null };
+        const result = addMessageQuote(cards, draft, { id: String(index) });
+        expect(result.reason).toBe('added');
+        cards = result.quotes;
+        expect(addMessageQuote(cards, draft, { id: 'again' }).reason).toBe('duplicate');
+      }
+      expect(cards.map(card => card.detail)).toEqual(details);
+      const expected = details.map(path => '> [' + quoteRoleLabel(role) + ' · ' + path + '] same');
+      expect(composePromptWithQuotes('Compare', cards)).toBe('Quoted context:\n' + expected.join('\n\n') + '\n\nCompare');
+    },
+  );
 
   it('dedupes by source + detail + normalized text; same passage in another file is distinct', () => {
     const first = addMessageQuote([], reviewQuoteDraft('  const total = 1;', 'src/a.ts')!, {

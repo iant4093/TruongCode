@@ -220,9 +220,13 @@ export function quoteRoleLabel(role: QuoteRole): string {
  * Normalize an optional source detail (review file path / terminal label) to
  * one capped line. Blank/whitespace-only details become `undefined`.
  */
-export function normalizeQuoteDetail(detail?: string | null): string | undefined {
+export function normalizeQuoteDetail(detail?: string | null, role?: QuoteRole): string | undefined {
   if (typeof detail !== 'string') return undefined;
-  const oneLine = detail.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  // Interior spaces can distinguish two filenames. Keep them in a single-line
+  // path, including its range, from capture and deduplication through display.
+  const path = role === 'file' || role === 'file-comment' || role === 'review' || role === 'review-comment';
+  const oneLine = path && !/[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029\ufeff]/u.test(detail)
+    ? detail.trim() : detail.replace(/\s+/g, ' ').trim();
   if (oneLine.length === 0) return undefined;
   return capQuoteText(oneLine, MAX_QUOTE_DETAIL_CHARS);
 }
@@ -235,7 +239,7 @@ export function normalizeQuoteDetail(detail?: string | null): string | undefined
 export function quoteSourceName(role: QuoteRole, detail?: string | null): string {
   const label = quoteRoleLabel(role);
   if (role === 'user' || role === 'assistant') return label;
-  const normalized = normalizeQuoteDetail(detail);
+  const normalized = normalizeQuoteDetail(detail, role);
   return normalized !== undefined ? `${label} · ${normalized}` : label;
 }
 
@@ -291,7 +295,7 @@ export function addMessageQuote(
   const detail =
     draft.role === 'user' || draft.role === 'assistant'
       ? undefined
-      : normalizeQuoteDetail(draft.detail);
+      : normalizeQuoteDetail(draft.detail, draft.role);
   if (
     quotes.some(
       (quote) =>
@@ -538,7 +542,7 @@ export function reviewQuoteDraft(
 ): QuoteDraft | null {
   const text = normalizeQuotePassage(rawSelection);
   if (text.length === 0) return null;
-  const detail = normalizeQuoteDetail(path);
+  const detail = normalizeQuoteDetail(path, 'review');
   return {
     role: 'review',
     text,

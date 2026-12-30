@@ -555,14 +555,49 @@ impl Composer {
         self.marks = origin.into_marks();
     }
 
-    /// Reviewing /fast strips its command prefix. Keep occupied files in
-    /// the body, without retaining the command or its editing history.
-    pub(in crate::tui) fn set_fast_body(&mut self, command: &str, body: &str) {
-        let mut marks = self.marks.queue_origin(command, false).into_marks();
-        let prefix = command.chars().count() - body.chars().count();
-        marks.edit(0..prefix, 0);
-        self.set_text(body);
-        self.marks = marks;
+    /// Escape and price review detach the Fast prefix as one local edit.
+    /// Undo restores text and marks only. Approval belongs to the modal.
+    pub(in crate::tui) fn cancel_fast_prefix(&mut self) {
+        let cut = self
+            .chars
+            .iter()
+            .position(|ch| ch.is_whitespace())
+            .map_or(self.chars.len(), |end| end + 1);
+        let cursor = self.cursor;
+        let right = self.attachment_right();
+        let external = self.edit.external_input;
+        // A paste can include the token or separator itself. The ordinary
+        // edit moves untouched marks but drops an intersected one, so keep
+        // the portion of that paste that still belongs to the body.
+        let tail = self.marks.entries.iter().find_map(|mark| {
+            let Kind::Paste { lines, folded } = mark.kind else {
+                return None;
+            };
+            (mark.span.start < cut && cut < mark.span.end).then(|| {
+                let lines = lines - usize::from(self.chars[cut - 1] == '\n');
+                (
+                    mark.span.end - cut,
+                    Kind::Paste { lines, folded },
+                    self.marks.expand_new_pastes,
+                )
+            })
+        });
+        self.replace_token(0, cut, "");
+        if let Some((end, kind, expanded)) = tail {
+            self.marks.add(0..end, kind);
+            self.marks.expand_new_pastes = expanded;
+        }
+        if cursor >= cut {
+            self.cursor = cursor - cut;
+            self.edit.selection.right = right;
+        } else if cursor == 0 {
+            self.edit.selection.right += right;
+        }
+        self.edit.external_input = external;
+        self.typed_goal = None;
+        self.typed_context = None;
+        self.copy_intent = None;
+        self.invalidate_steer();
     }
 
     fn local_origin(&self) -> bool {
@@ -1191,7 +1226,7 @@ impl AppState {
         }
     }
 
-    pub(super) fn projected_draft(&self) -> Preview<'_> {
+    pub(in crate::tui) fn projected_draft(&self) -> Preview<'_> {
         self.composer
             .preview(self.view.paste_summary && self.user_shell == UserShell::Off)
     }

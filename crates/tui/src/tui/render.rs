@@ -9118,11 +9118,15 @@ fn render_fast_review(
         return false;
     }
     let scope = &review.scope;
-    let preview = markdown::sanitize(&review.draft)
+    // Reviewing the price must not open folded blocks. The original
+    // text remains bound to confirmation, never to the display labels.
+    let visible = state.projected_draft();
+    let folded = (!visible.folds.is_empty()).then(|| visible.chars.iter().collect::<String>());
+    let preview = markdown::sanitize(folded.as_deref().unwrap_or(&review.draft))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let preview = if preview.is_empty() {
+    let preview = if preview.is_empty() || review.draft.trim().is_empty() {
         "Attachments only"
     } else {
         &preview

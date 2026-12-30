@@ -117,8 +117,14 @@ impl Host {
             return;
         }
         if body.trim().is_empty() && !self.state.has_files() {
-            if slash {
-                self.state.composer.set_text("/fast ");
+            // Complete a bare typed command, never replace the user's
+            // whitespace, protected input or a pasted block.
+            if slash
+                && !text.contains(char::is_whitespace)
+                && self.state.composer.plain_queue_input()
+            {
+                let end = self.state.composer.chars().len();
+                self.state.composer.replace_token(0, end, "/fast ");
             }
             self.state.push_notice(NoticeKind::Info, "Write a prompt, then use Ctrl+X F to review one Fast turn at an estimated 2× token cost.");
             return;
@@ -127,7 +133,7 @@ impl Host {
             return;
         }
         if slash {
-            self.state.composer.set_fast_body(&text, body);
+            self.state.composer.cancel_fast_prefix();
         }
         self.state.overlay = Overlay::Fast(Box::new(FastReview {
             id: Uuid::new_v4(),

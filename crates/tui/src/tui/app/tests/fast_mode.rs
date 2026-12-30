@@ -13,12 +13,19 @@ const MODEL: &str = "claude-opus-5-5";
 struct RecordingProvider {
     tiers: Mutex<Vec<bool>>,
     skill_descriptions: Mutex<Vec<String>>,
+    worker_descriptions: Mutex<Vec<String>>,
     disabled: AtomicBool,
 }
 
 impl RecordingProvider {
     fn respond(&self, fast: bool, request: CompletionRequest) -> ProviderStream {
         self.tiers.lock().unwrap().push(fast);
+        if let Some(worker) = request.tools.iter().find(|tool| tool.name == "subagent") {
+            self.worker_descriptions
+                .lock()
+                .unwrap()
+                .push(worker.description.clone());
+        }
         if let Some(skill) = request.tools.into_iter().find(|tool| tool.name == "skill") {
             self.skill_descriptions
                 .lock()
@@ -179,6 +186,372 @@ async fn fast_and_recording_file_skill_collisions_keep_only_typed_mentions() {
     );
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn fast_escape_keeps_picked_workers_and_files_distinct_from_typed_skills() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    for id in ["general", "badge", "chosen", "typed"] {
+        fixture.write_workspace_file(
+            &format!(".opencode/skills/{id}/SKILL.md"),
+            "---\ndescription: sample\ndisable-model-invocation: true\n---\nPRIVATE_SKILL_BODY",
+        );
+    }
+    let (mut host, provider) = fast_host(&fixture).await;
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(100);
+        let lead = "東京 🦊 ";
+        host.state.composer.set_text(&format!("{lead}@gen"));
+        host.state
+            .composer
+            .insert_worker_name(lead.chars().count(), "general")
+            .unwrap();
+        let prefix = "/FaSt\u{3000}";
+        host.state.composer.replace_token(0, 0, prefix);
+        for path in ["@chosen", "notes/東京 α @badge suffix"] {
+            let end = host.state.composer.chars().len();
+            host.state.composer.replace_token(end, end, "@ch");
+            host.state.insert_workspace_file("ch", 0, end, path);
+        }
+        host.state.composer.insert_str("and @typed please");
+        let body = "東京 🦊 @general @chosen notes/東京 α @badge suffix and @typed please";
+        let command = format!("{prefix}{body}");
+        assert_eq!(host.state.composer.text(), command);
+        host_key_plain(&mut host, KeyCode::Left).await;
+        let cursor = host.state.composer.cursor();
+        let old = host.state.composer.projection_revision();
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(host.state.picker_barrier);
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(!host.state.busy && host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), body);
+        assert_eq!(host.state.composer.cursor(), body.chars().count() - 1);
+        assert!(!old.ptr_eq(&host.state.composer.projection_revision()));
+        host.state.composer.undo_edit(false);
+        assert_eq!(host.state.composer.text(), command);
+        assert_eq!(host.state.composer.cursor(), cursor);
+        host.state.composer.undo_edit(true);
+        assert_eq!(host.state.composer.text(), body);
+        assert_eq!(host.state.composer.cursor(), body.chars().count() - 1);
+        assert!(display(&mut host, 120, 28).contains("@general"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.state.busy);
+        next_turn(&mut host).await;
+    }
+    assert_eq!(*provider.tiers.lock().unwrap(), [false, false]);
+    let skills = provider.skill_descriptions.lock().unwrap();
+    let workers = provider.worker_descriptions.lock().unwrap();
+    assert_eq!((skills.len(), workers.len()), (2, 2));
+    assert!(skills
+        .iter()
+        .all(|s| s.ends_with("The current user message mentions typed.")
+            && !s.contains("PRIVATE_SKILL_BODY")));
+    assert!(workers
+        .iter()
+        .all(|s| s.contains("Worker references in the initial prompt: @general.")));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn fast_escape_preserves_paste_boundaries_and_protected_command_origins() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let (mut host, provider) = fast_host(&fixture).await;
+    let block = "  界e\u{301}\nPRIVATE_MIDDLE\nlast   ";
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(100);
+        for prefix in ["/fast ", "/fast", ""] {
+            let command = format!("/fast {block}");
+            host.state.composer.set_text(prefix);
+            host.handle_terminal_event(Event::Paste(command[prefix.len()..].to_owned()))
+                .await;
+            assert_eq!(host.state.composer.text(), command);
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            host_key_plain(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.state.composer.text(), block);
+            assert!(!host.state.composer.plain_queue_input());
+            let screen = display(&mut host, 100, 24);
+            assert!(screen.contains("[Pasted 3 lines]") && !screen.contains("PRIVATE_MIDDLE"));
+            host.state.composer.undo_edit(false);
+            assert_eq!(host.state.composer.text(), command);
+            host.state.composer.undo_edit(true);
+            assert_eq!(host.state.composer.take_prompt().as_deref(), Some(block));
+        }
+        host.state.composer.set_text("/fast /agent build");
+        host.state.composer.mark_clipboard_command();
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(display(&mut host, 90, 24).contains("/agent build"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.clipboard_command());
+        assert_eq!(host.state.composer.text(), "/agent build");
+        assert!(!host.state.busy && host.state.overlay.is_none());
+        host.state.composer.set_external_prompt("/fast pending");
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "pending");
+        assert!(!host.state.composer.can_insert_mention());
+        host.state.composer.clear();
+    }
+    assert!(provider.tiers.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fast_escape_keeps_attachment_positions_without_resurrecting_a_review() {
+    fn check_labels(host: &mut Host, expected: &str) {
+        // display() includes the empty continuation cell of wide glyphs.
+        let frame = display(host, 100, 24);
+        assert!(frame.contains(&expected.replace('界', "界 ")), "{frame}");
+        let layout = host.state.editor_layout(host.state.composer_width);
+        assert_eq!(layout.preview.chars.iter().collect::<String>(), expected);
+    }
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let (mut host, provider) = fast_host(&fixture).await;
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(100);
+        for name in ["first.pdf", "second.pdf"] {
+            fixture.write_workspace_file(name, "%PDF-1.7\nsynthetic\n%%EOF");
+            submit_draft(&mut host, &format!("/attach {name}")).await;
+            std::fs::remove_file(fixture.workspace.join(name)).unwrap();
+        }
+        let batch = host.state.pending_files.batch_id();
+        type_into(&mut host.state, "界e\u{301}");
+        let original = "[PDF 1][PDF 2]界e\u{301}";
+        check_labels(&mut host, original);
+        workspace_shortcut(&mut host, 'f').await;
+        let Overlay::Fast(review) = &host.state.overlay else {
+            panic!("no review")
+        };
+        let id = review.id;
+        assert!(display(&mut host, 100, 24).contains("Fast mode"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        display(&mut host, 100, 24);
+        host_key_plain(&mut host, KeyCode::Home).await;
+        type_into(&mut host.state, "/fast ");
+        let start = "/fast ".len();
+        host.state.composer.point_at_attachment(start, (start, 1));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host.execute_effect(Effect::ConfirmFast(id)).await;
+        check_labels(&mut host, original);
+        assert_eq!(host.state.composer.cursor(), 0);
+        assert_eq!(host.state.composer.attachment_right(), 1);
+        type_into(&mut host.state, "X");
+        check_labels(&mut host, "[PDF 1]X[PDF 2]界e\u{301}");
+        assert_eq!(host.state.pending_files.batch_id(), batch);
+        assert_eq!(host.state.pending_files.iter().len(), 2);
+        assert!(host.state.overlay.is_none() && !host.state.busy);
+        host.state.composer.clear();
+        host.state.pending_files = Default::default();
+    }
+    assert!(provider.tiers.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fast_review_uses_visible_paste_labels_but_approves_the_exact_body_once() {
+    let body = "  東京\nHIDDEN_LINE\nend   ";
+    for mini in [false, true] {
+        for slash in [false, true] {
+            let fixture = TuiFixture::new("http://127.0.0.1:1");
+            let (mut host, provider) = fast_host(&fixture).await;
+            host.state.mini_replay = mini.then_some(100);
+            let input = if slash {
+                format!("/fast\u{3000}{body}")
+            } else {
+                body.to_owned()
+            };
+            host.handle_terminal_event(Event::Paste(input.clone()))
+                .await;
+            if slash {
+                host_key_plain(&mut host, KeyCode::Enter).await;
+            } else {
+                assert!(display(&mut host, 104, 24).contains("[Pasted 3 lines]"));
+                workspace_shortcut(&mut host, 'f').await;
+            }
+            approve(&mut host).await;
+            assert!(provider.tiers.lock().unwrap().is_empty() && !host.state.busy);
+            let screen = display(&mut host, 104, 24);
+            assert!(
+                screen.contains("Estimated 2× token cost") && screen.contains("› [Pasted 3 lines]")
+            );
+            assert!(!screen.contains("HIDDEN_LINE"));
+            let Overlay::Fast(review) = &host.state.overlay else {
+                panic!("missing review")
+            };
+            assert_eq!(review.draft, body);
+            let effects = host.state.handle_key(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                Instant::now(),
+            );
+            let [Effect::ConfirmFast(old)] = effects.as_slice() else {
+                panic!("missing approval")
+            };
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.composer.text(), body);
+            assert!(!host.state.can_edit_externally(false));
+            assert!(display(&mut host, 104, 24).contains("[Pasted 3 lines]"));
+            if slash {
+                host.state.composer.undo_edit(false);
+                assert_eq!(host.state.composer.text(), input);
+                host_key_plain(&mut host, KeyCode::Enter).await;
+            } else {
+                workspace_shortcut(&mut host, 'f').await;
+            }
+            assert!(host.awaiting_confirmation_frame());
+            host.execute_effect(Effect::ConfirmFast(*old)).await;
+            approve(&mut host).await;
+            assert!(!host.state.busy && provider.tiers.lock().unwrap().is_empty());
+            let screen = display(&mut host, 104, 24);
+            assert!(screen.contains("Send Fast") && !screen.contains("HIDDEN_LINE"));
+            host.execute_effect(Effect::ConfirmFast(*old)).await;
+            assert!(matches!(host.state.overlay, Overlay::Fast(_)) && !host.state.busy);
+            approve(&mut host).await;
+            assert!(host.state.busy);
+            next_turn(&mut host).await;
+            assert_eq!(*provider.tiers.lock().unwrap(), [true]);
+            assert_eq!(host.state.composer.history(), [body]);
+            let rows = host
+                .runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(
+                matches!(rows[0].parts.as_slice(), [opencode_core::MessagePart::Text { text }] if text == body)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn fast_review_preserves_memory_only_and_external_restrictions_after_edits() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let (mut host, provider) = fast_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(100);
+        for edited in [false, true] {
+            let draft = &mut host.state.composer;
+            draft.set_text("inspect ");
+            draft.append_reference("src/main.rs\nIN_MEMORY_ONLY\n\n", 8, "src/main.rs");
+            if edited {
+                draft.replace_token(11, 12, "X");
+            }
+            let body = draft.text();
+            draft.replace_token(0, 0, "/fast ");
+            assert!(!host.state.can_edit_externally(false));
+            host_key_plain(&mut host, KeyCode::Enter).await;
+            assert!(display(&mut host, 104, 24).contains("Send Fast"));
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            host.state.composer.insert_char('x');
+            host.state.composer.undo_edit(false);
+            assert_eq!(host.state.composer.text(), body);
+            assert!(
+                !host.state.can_edit_externally(false) && !host.state.composer.can_clear_prompt()
+            );
+            let previous = host.state.stash_len();
+            host.state.stash_draft();
+            assert_eq!(host.state.stash_len(), previous + 1);
+            assert!(host.state.memory_candidate(0).is_none());
+        }
+        host.state.composer.set_external_prompt("/fast external");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(display(&mut host, 104, 24).contains("Send Fast"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "external");
+        assert!(!host.state.composer.can_clear_prompt());
+        let mut draft = host.state.composer.clone();
+        assert!(!draft.take_accepted_steer(draft.text()).portable());
+        assert!(provider.tiers.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fast_slash_review_retains_ordered_document_labels_and_the_caret() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let (mut host, provider) = fast_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(100);
+        let names = ["first.pdf", "second.pdf"];
+        for name in names {
+            fixture.write_workspace_file(name, "%PDF-1.7\nPRIVATE_PAYLOAD\n%%EOF");
+            submit_draft(&mut host, &format!("/attach {name}")).await;
+            std::fs::remove_file(fixture.workspace.join(name)).unwrap();
+        }
+        let batch = host.state.pending_files.batch_id();
+        type_into(&mut host.state, "label");
+        display(&mut host, 104, 24);
+        host_key_plain(&mut host, KeyCode::Home).await;
+        host_key_plain(&mut host, KeyCode::Right).await;
+        type_into(&mut host.state, "/fast ");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        let screen = display(&mut host, 104, 24);
+        assert!(
+            screen.contains("Send Fast")
+                && screen.contains("2 files")
+                && !screen.contains("PRIVATE_PAYLOAD")
+        );
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.pending_files.batch_id(), batch);
+        assert!(display(&mut host, 104, 24).contains("[PDF 1][PDF 2]label"));
+        type_into(&mut host.state, "X");
+        assert!(display(&mut host, 104, 24).contains("[PDF 1]X[PDF 2]label"));
+        host.state.composer.undo_edit(false);
+        host.state.composer.undo_edit(false);
+        assert_eq!(host.state.composer.text(), "/fast label");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(display(&mut host, 104, 24).contains("Send Fast"));
+        approve(&mut host).await;
+        next_turn(&mut host).await;
+        assert_eq!(*provider.tiers.lock().unwrap(), [true]);
+        let rows = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap();
+        let delivered: Vec<_> = rows[0]
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                opencode_core::MessagePart::Document { name, .. } => name.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delivered, names);
+    }
+}
+
+#[tokio::test]
+async fn fast_unavailable_clipboard_and_blank_inputs_never_send_or_replace_the_body() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let (mut host, provider) = fast_host(&fixture).await;
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(100);
+        for command in ["/fast    \n  \n  ", "/fast   text\nprivate\nlast   "] {
+            let disabled = !command[5..].trim().is_empty();
+            provider.disabled.store(disabled, Ordering::SeqCst);
+            host.state.composer.clear();
+            host.handle_terminal_event(Event::Paste(command.to_owned()))
+                .await;
+            host_key_plain(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.state.composer.text(), command);
+            assert!(!host.state.busy && host.state.overlay.is_none());
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.composer.text(), &command[6..]);
+            assert!(display(&mut host, 104, 24).contains("[Pasted 3 lines]"));
+        }
+        provider.disabled.store(false, Ordering::SeqCst);
+        host.state.composer.set_text("/fast held text");
+        host.state.composer.mark_clipboard_command();
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.clipboard_command());
+        assert_eq!(host.state.composer.text(), "/fast held text");
+        assert!(!host.state.busy && host.state.overlay.is_none());
+    }
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(host.session_id)
+        .unwrap()
+        .is_empty());
+    assert!(provider.tiers.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

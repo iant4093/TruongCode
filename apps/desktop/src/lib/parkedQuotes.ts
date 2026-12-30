@@ -59,7 +59,7 @@ export function rememberAddedExcerpt(card: MessageQuote, board: Source) {
   const limit = file ? MAX_FILE_CONTEXT_CHARS : MAX_QUOTE_CHARS;
   if (!text || text.length > limit * 2 || !safe(text) || normalizeQuoteTextForSource(role, text) !== text ||
       Array.from(text).length > limit || !detail || detail.length > MAX_QUOTE_DETAIL_CHARS * 2 ||
-      !safe(detail) || normalizeQuoteDetail(detail) !== detail) return;
+      !safe(detail) || normalizeQuoteDetail(detail, role) !== detail) return;
   const owner = Object.freeze({ workspace, session: chat.id, created: chat.created_at });
   excerpts.set(card, Object.freeze({ owner, id: key, role, text, detail }));
 }

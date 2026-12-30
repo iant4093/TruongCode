@@ -264,7 +264,7 @@ export async function verifiesSourceQuote(file: WorkspaceFileContent, note: Stor
   const lines = await matchingSource(file, note);
   if (!lines) return false;
   const draft = sourceCommentQuote(note, note.fingerprint, file, lines);
-  return typeof draft !== 'string' && normalizeQuoteDetail(draft.detail) === quote.detail &&
+  return typeof draft !== 'string' && normalizeQuoteDetail(draft.detail, draft.role) === quote.detail &&
     normalizeQuoteTextForSource(draft.role, draft.text) === quote.text;
 }
 
@@ -278,7 +278,7 @@ export function sourceCommentQuote(
   if (!currentSourceComment(note, fingerprint, file, lines)) return 'File changed. Select the current lines and reattach the comment.';
   const detail = fileQuoteDetail(file.path, note.first, note.last);
   const location = file.path + ':' + note.first + (note.first === note.last ? '' : '-' + note.last);
-  const prefix = normalizeQuoteDetail(detail) === location ? '' : 'File: ' + location + '\n';
+  const prefix = normalizeQuoteDetail(detail, 'file-comment') === location ? '' : 'File: ' + location + '\n';
   const source = lines.slice(note.first - 1, note.last).join('\n');
   const text = prefix + source + '\nComment: ' + note.body;
   if (Array.from(text).length > MAX_FILE_CONTEXT_CHARS) {

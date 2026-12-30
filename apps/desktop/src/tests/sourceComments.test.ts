@@ -147,6 +147,19 @@ it('verifies a staged comment against the full preview and its exact normalized 
   expect(await verifiesSourceQuote(file, original, { ...quote, detail: 'other.ts:2-3' })).toBe(false);
 });
 
+it('verifies the literal filename of a staged note even when a sibling differs by one space', async () => {
+  const name = 'route  2\u00a0🦊.ts';
+  const source = { ...file, name, path: 'src/' + name };
+  const saved = { ...row, path: source.path, fingerprint: await sourceFingerprint(source) };
+  const draft = sourceCommentQuote(saved, saved.fingerprint, source, lines);
+  if (typeof draft === 'string') throw new Error(draft);
+  const quote = addMessageQuote([], draft, { id: 'note' }).quote!;
+  expect(quote.detail).toBe(source.path + ':2-3');
+  expect(quote.text).toBe('  keep spacing  \n\tmore\nComment: Read this.');
+  expect(await verifiesSourceQuote(source, saved, quote)).toBe(true);
+  expect(await verifiesSourceQuote(source, saved, { ...quote, detail: 'src/route 2 🦊.ts:2-3' })).toBe(false);
+});
+
 it('requires manual reattachment in another preview when the webview cannot hash a file', async () => {
   vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) });
   const first = await sourceFingerprint(file);

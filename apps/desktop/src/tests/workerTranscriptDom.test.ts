@@ -1515,6 +1515,41 @@ describe('Selecting source in the active chat', () => {
     return event;
   }
 
+  it('leaves a quoted file and PDF on the primary while its read-only worker is open', async () => {
+    await mount(false, false, 'build');
+    await quoteSource();
+    await (await beginPdf('unsent.pdf'))();
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, ...args) => {
+      if (name === 'load_session') return snapshot(args[0].sessionId === worker.id ? worker : owner, false);
+      return host(name, ...args);
+    });
+    const reads = () => bridge.invoke.mock.calls.filter(([name]) => name === 'read_workspace_file').length;
+    const before = reads();
+    await act(async () => container.querySelector<HTMLElement>('.session-row[data-session-id="' + worker.id + '"]')!.click());
+    expect(container.querySelector('.worker-transcript')).toBeTruthy();
+    expect(container.querySelector('.composer-input, .composer-attachment, .composer-quote, .parked-attachments')).toBeNull();
+    expect(container.textContent).not.toContain('unsent.pdf');
+    await act(async () => container.querySelector<HTMLButtonElement>('.worker-transcript button:last-child')!.click());
+    expect(editor().value).toBe('My parent draft');
+    expect(staged()).toBeNull();
+    const notice = container.querySelector('.parked-attachments');
+    expect(notice?.textContent).toContain('1 unsent attachment · 1 unsent quote');
+    expect(notice?.innerHTML).not.toMatch(/unsent\.pdf|let x/);
+    await act(async () => {
+      const restore = notice!.querySelector<HTMLButtonElement>('button')!;
+      restore.focus();
+      restore.click();
+    });
+    expect(staged()?.textContent).toContain('unsent.pdf');
+    expect(container.querySelector('.composer-quote')?.textContent).toContain('let x = 2;');
+    expect(container.querySelector('.composer-quote-reveal')).toBeNull();
+    expect(editor().value).toBe('My parent draft');
+    expect(reads()).toBe(before);
+    expect(JSON.stringify(localStorage)).not.toMatch(/unsent\.pdf|let x = 2/);
+    expectNoSubmissions();
+  });
+
   it.each([false, true])('remembers just the typed question after a quoted file comment is sent (queued %s)', async queued => {
     await mount(false, false, 'build', false, [], '');
     await quoteSource();

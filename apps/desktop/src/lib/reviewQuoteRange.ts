@@ -72,7 +72,7 @@ export function reviewRangeDetail(
   if (last < first) return;
   for (const side of ['new', 'old']) {
     const path = view.getAttribute('data-review-' + side + '-path');
-    if (!validTabPath(path) || normalizeQuoteDetail(path) !== path) continue;
+    if (!validTabPath(path) || normalizeQuoteDetail(path, 'review') !== path) continue;
     const attribute = 'data-review-' + side + '-line';
     const line = Number(chunks[first]!.element.getAttribute(attribute));
     const end = line + last - first;
@@ -85,6 +85,6 @@ export function reviewRangeDetail(
     if (i <= last) continue;
     const detail = path + ':' + line + (line !== end ? '-' + end : '') + ' (' + side + ')';
     // Preserve the ordinary path-only label if either part would be cut.
-    if (normalizeQuoteDetail(detail) === detail) return detail;
+    if (normalizeQuoteDetail(detail, 'review') === detail) return detail;
   }
 }

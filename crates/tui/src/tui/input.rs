@@ -853,8 +853,8 @@ impl AppState {
                 self.composer.deselect();
                 self.suppress_repeat = true;
                 self.reset_interrupt();
-            } else if let Some(text) = self.fast_prompt(&self.composer.text()) {
-                self.composer.set_text(text);
+            } else if self.fast_prompt(&self.composer.text()).is_some() {
+                self.composer.cancel_fast_prefix();
                 self.suppress_repeat = true;
             } else {
                 return self.interrupt(now);

@@ -1880,6 +1880,20 @@ describe('ReviewPanel — review sources (T68)', () => {
     expect(container.querySelector('.review-summary')?.textContent).toBe('1 file · +1 −1');
   });
 
+  it('quotes a file whose name contains repeated spaces with its verified range', async () => {
+    const path = 'src/route  2\u00a0🦊.ts';
+    const diff = MODIFIED_DIFF.replaceAll(LONG_PATH, path);
+    vi.mocked(reviewChanges).mockResolvedValueOnce(gitReview({ files: [reviewFile(path, 'modified', diff, 1, 1)] }));
+    await renderPanel();
+    const selected = Array.from(container.querySelectorAll('.review-diff .diff-text'))
+      .find(node => node.textContent === LONG_LINE)!;
+    selectDiffLine(selected);
+    act(() => action('Quote selection').click());
+    expect(onQuote).toHaveBeenCalledWith({
+      role: 'review', text: LONG_LINE, turnId: '', messageId: null, detail: path + ':2 (new)',
+    });
+  });
+
   it('keeps T49 quote selection working inside a Git source diff', async () => {
     vi.mocked(reviewChanges).mockImplementation((source = 'session') => {
       if (source === 'uncommitted') return Promise.resolve(gitReview({ files: [FILES[0]] }));

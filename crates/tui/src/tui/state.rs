@@ -3727,7 +3727,9 @@ impl AppState {
 
     pub(super) fn fast_prompt<'a>(&self, draft: &'a str) -> Option<&'a str> {
         let (name, text) = draft.split_once(char::is_whitespace).unwrap_or((draft, ""));
-        (name.eq_ignore_ascii_case("/fast") && self.has_fast_command()).then_some(text.trim_start())
+        // Only the first separator belongs to the command. Pasted bodies
+        // can rely on every subsequent space, including indentation.
+        (name.eq_ignore_ascii_case("/fast") && self.has_fast_command()).then_some(text)
     }
 
     pub(super) fn native_prompt_command(&self, text: &str) -> Option<BuiltinCommand> {

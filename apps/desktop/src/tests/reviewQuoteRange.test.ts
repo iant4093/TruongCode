@@ -83,6 +83,19 @@ it('quotes a renamed file with verified contiguous lines, partial endpoints and 
   );
 });
 
+it('keeps both verified names and ranges when only filename spaces changed', () => {
+  const prior = 'src/route  2.txt';
+  const current = 'src/route\u00a02.txt';
+  const diff = patch.replace(oldPath, prior).replace(path, current);
+  act(() => root.render(createElement('div', { 'data-review-diff': '', 'data-review-path': current },
+    createElement(ReviewDiff, {
+      diff, path: current, oldPath: prior, split: true, threads: [], showComments: false,
+      showWordDiff: false, onCommentClick: vi.fn(),
+    }))));
+  expect(select(chunk('old value'), chunk('old end'))?.detail).toBe(prior + ':9-10 (old)');
+  expect(select(chunk('new value'), chunk('new end'))?.detail).toBe(current + ':11-13 (new)');
+});
+
 it('retains exact single-side text and rejects crossed split selections', () => {
   mount(true);
   for (const side of ['old', 'new']) {

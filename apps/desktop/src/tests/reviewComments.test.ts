@@ -917,6 +917,15 @@ describe('T77 send comment to chat — Review comment quote source', () => {
     ).toBe('src/gone.ts:4 (old)');
   });
 
+  it('keeps a spaced filename on an old-side reply through the prompt marker', () => {
+    const path = 'src/route  2\u00a0🦊.ts';
+    const reply = { ...comment, path, side: 'old' as const, parentId: 'root' };
+    const draft = reviewCommentQuoteDraft(reply, comment)!;
+    expect(draft.detail).toBe(path + ':2 (old reply)');
+    const cards = addMessageQuote([], draft, { id: 'reply' }).quotes;
+    expect(composePromptWithQuotes('Compare', cards)).toContain('> [Review comment · ' + draft.detail + '] ');
+  });
+
   it('builds a quote draft carrying the code line + comment body', () => {
     expect(reviewCommentQuoteDraft(comment)).toEqual({
       role: 'review-comment',
