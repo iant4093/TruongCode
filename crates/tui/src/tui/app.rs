@@ -1706,7 +1706,9 @@ impl Host {
                 !review.visible
             }
             Overlay::Fast(review) => !review.visible,
-            Overlay::Fork(menu) if menu.preview.is_some() => !menu.visible,
+            Overlay::Fork(menu) => {
+                menu.pointer.waiting() || menu.preview.is_some() && !menu.visible
+            }
             Overlay::PendingSteers(menu) => menu.screen.is_none(),
             Overlay::Media(menu) if menu.removing() => !menu.confirmation_visible,
             Overlay::TurnRedo(menu) => menu.screen.is_none(),
@@ -2129,6 +2131,17 @@ impl Host {
                             {
                                 dirty = true;
                                 continue;
+                            }
+                            if let Overlay::Fork(menu) = &mut self.state.overlay {
+                                if menu.pointer.screen_changed(terminal.size()?) {
+                                    menu.visible = false;
+                                    dirty = true;
+                                    if matches!(event, Event::Mouse(_))
+                                        || matches!(&event, Event::Key(k) if k.code == crossterm::event::KeyCode::Enter)
+                                    {
+                                        continue;
+                                    }
+                                }
                             }
                             if let Some(menu) = self.state.agent_menu.as_deref_mut() {
                                 if menu.pointer.screen_changed(terminal.size()?) {
@@ -3104,7 +3117,10 @@ impl Host {
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         self.state.discard_archive_review();
-        if self.agent_input_blocked(&event) || self.palette_input_blocked(&event) {
+        if self.state.fork_input_blocked(&event)
+            || self.agent_input_blocked(&event)
+            || self.palette_input_blocked(&event)
+        {
             return true;
         }
         let model_press = self.state.model_menu.pointer.take_press(&event);
@@ -4472,6 +4488,21 @@ impl Host {
                         }
                         self.state.picker_barrier = true;
                         self.state.suppress_repeat = true;
+                    }
+                    return true;
+                }
+                if matches!(&self.state.overlay, Overlay::Fork(menu) if menu.preview.is_none())
+                    && self.state.prompt_available()
+                {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    let blocked = blocked
+                        || selected
+                        || self.active_job.is_some()
+                        || self.turn_runner.is_some()
+                        || self.subtask.is_some();
+                    if let Some(effect) = self.state.fork_list_mouse(mouse, blocked) {
+                        self.execute_effect(effect).await;
                     }
                     return true;
                 }

@@ -384,3 +384,60 @@ async fn model_connection_and_effort_have_separate_lifetimes_and_both_return_to_
     assert_local(&host, &provider);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn provider_picker_shortcut_is_bound_to_the_painted_model_and_never_enters_a_key() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    add_provider(&fixture, "http://127.0.0.1:9/v1");
+    let mut host = test_host(&fixture).await;
+    host.state.keymap =
+        serde_json::from_str(r#"{"keybinds":{"model.dialog.provider":"f6","stash.delete":"f6"}}"#)
+            .unwrap();
+    let before = std::fs::read(&fixture.paths.auth_file).unwrap();
+    host.state.composer.set_text("preserve this draft");
+    workspace_shortcut(&mut host, 'm').await;
+    host.state.handle_paste("test-extra");
+    assert_eq!(selected(&host), "test-extra");
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    assert!(matches!(host.state.overlay, Overlay::Model { .. }));
+    let visible = draw(&mut host);
+    assert!(
+        visible.contains("F6 Connect") && !visible.contains("Ctrl+A"),
+        "{visible}"
+    );
+    connect(&mut host).await;
+    assert!(matches!(host.state.overlay, Overlay::Model { .. }));
+    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::F(6),
+        KeyModifiers::NONE,
+        crossterm::event::KeyEventKind::Repeat,
+    )))
+    .await;
+    assert!(matches!(host.state.overlay, Overlay::Model { .. }));
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    let Target::Providers {
+        rows,
+        selected: index,
+    } = &form(&host).target
+    else {
+        panic!("provider picker")
+    };
+    assert_eq!(rows[*index].id, "second");
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    assert!(!form(&host).entering_value);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(selected(&host), "test-extra");
+    host.state.keymap =
+        serde_json::from_str(r#"{"keybinds":{"model.dialog.provider":false}}"#).unwrap();
+    let disabled = draw(&mut host);
+    assert!(!disabled.contains("F6 Connect") && !disabled.contains("Ctrl+A"));
+    connect(&mut host).await;
+    assert!(matches!(host.state.overlay, Overlay::Model { .. }));
+    assert_eq!(host.state.composer.text(), "preserve this draft");
+    assert_eq!(std::fs::read(&fixture.paths.auth_file).unwrap(), before);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}

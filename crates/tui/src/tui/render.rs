@@ -878,6 +878,9 @@ fn draw_chat(
     if let Overlay::Queue(menu) = &mut state.overlay {
         menu.pointer = modals.queue_list;
     }
+    if let Overlay::Fork(menu) = &mut state.overlay {
+        menu.pointer.bind(modals.fork_list);
+    }
     if let Some(can_dock) = modals.can_dock {
         state.bind_sidebar_dock(can_dock);
     }
@@ -1141,6 +1144,7 @@ struct ModalLayout {
     tab_picker: Option<Box<tab_picker::Frame>>,
     queue_labels: super::queue::Labels,
     queue_list: Option<Box<super::queue::pointer::Frame>>,
+    fork_list: Option<Box<super::fork_picker::pointer::Paint>>,
     composer_area: Rect,
     composer_targets: Option<Box<ComposerTargets>>,
     status: StatusTargets,
@@ -1200,6 +1204,7 @@ fn draw_frame(
                 tab_picker: None,
                 queue_labels: Default::default(),
                 queue_list: None,
+                fork_list: None,
                 composer_area: Rect::default(),
                 composer_targets: None,
                 status: StatusTargets::default(),
@@ -4732,7 +4737,9 @@ fn footer_with_hint(
                 if !row.reasoning_efforts().is_empty() {
                     add_key_hint(&mut spans, "→", "effort", theme);
                 }
-                add_key_hint(&mut spans, "Ctrl+A", "connect", theme);
+                if let Some(key) = state.keymap.modal_hint(super::keymap::Action::ModelConnect) {
+                    add_key_hint(&mut spans, &key, "connect", theme);
+                }
                 if state.model_menu.requested_effort().is_none()
                     && !state.model_menu.pointer.reviewing()
                 {
@@ -4853,8 +4860,12 @@ fn footer_with_hint(
             }
         }
         Overlay::Stash { deleting, .. } => {
+            let remove = state
+                .keymap
+                .modal_hint(super::keymap::Action::StashDelete)
+                .map_or_else(|| "Del".to_owned(), |key| format!("Del / {key}"));
             if *deleting {
-                add_key_hint(&mut spans, "Del / Ctrl+D", "confirm removal", theme);
+                add_key_hint(&mut spans, &remove, "confirm removal", theme);
             } else {
                 add_key_hint(&mut spans, "Tab", "saved drafts", theme);
                 let search = state.memory_filter().active();
@@ -4870,7 +4881,7 @@ fn footer_with_hint(
                     );
                     add_key_hint(&mut spans, "Enter", "restore", theme);
                     add_key_hint(&mut spans, "↑↓", "choose", theme);
-                    add_key_hint(&mut spans, "Del / Ctrl+D", "remove", theme);
+                    add_key_hint(&mut spans, &remove, "remove", theme);
                     if state.stash_len() > 1 {
                         add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
                         add_key_hint(&mut spans, "Home/End", "first/last", theme);
@@ -5185,11 +5196,16 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
         Overlay::Mcp(menu) => {
-            if menu.painted.is_some() {
+            if menu.can_diagnose() {
                 add_key_hint(&mut spans, "Ctrl+D", "troubleshoot", theme);
             }
             if menu.selection().is_some_and(|row| !row.ambiguous) {
-                add_key_hint(&mut spans, "Enter", "review", theme);
+                let shortcut = menu
+                    .painted
+                    .and_then(|_| state.keymap.mcp_toggle_hint(!menu.query.is_empty()));
+                let keys =
+                    shortcut.map_or_else(|| "Enter".to_owned(), |key| format!("{key} / Enter"));
+                add_key_hint(&mut spans, &keys, "review", theme);
             }
             if menu
                 .selection()
@@ -5270,19 +5286,29 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "Tab", "current project", theme);
         }
         Overlay::Workspaces(menu) => {
+            use super::keymap::Action;
+            let hint = |action, fallback: &str| {
+                if menu.current_worktrees() {
+                    state.keymap.modal_hint(action)
+                } else {
+                    Some(fallback.to_string())
+                }
+            };
             if menu.project().is_some() {
                 add_key_hint(&mut spans, "→", "project worktrees", theme);
             }
             if menu.visible_folder.is_some() {
                 add_key_hint(&mut spans, "Enter", "open", theme);
             }
-            if menu.list == super::workspace::WorkspaceList::Worktrees
-                && state.can_create_checkout()
-            {
-                add_key_hint(&mut spans, "Ctrl+A", "stage", theme);
+            if menu.current_worktrees() && state.can_create_checkout() {
+                if let Some(key) = hint(Action::WorktreeNew, "Ctrl+A") {
+                    add_key_hint(&mut spans, &key, "stage", theme);
+                }
                 add_key_hint(&mut spans, "Ctrl+N", "new worktree", theme);
                 if menu.visible_folder.as_ref().is_some_and(|row| !row.current) {
-                    add_key_hint(&mut spans, "Ctrl+D", "review removal", theme);
+                    if let Some(key) = hint(Action::WorktreeDelete, "Ctrl+D") {
+                        add_key_hint(&mut spans, &key, "review removal", theme);
+                    }
                 }
             }
             if menu.list == super::workspace::WorkspaceList::Projects {
@@ -5298,9 +5324,13 @@ fn footer_with_hint(
             if menu.visible_folder.as_ref().is_some_and(|row| !row.current)
                 && !matches!(menu.list, super::workspace::WorkspaceList::Folder(_))
             {
-                add_key_hint(&mut spans, "Ctrl+M", "move chat", theme);
+                if let Some(key) = hint(Action::WorktreeMove, "Ctrl+M") {
+                    add_key_hint(&mut spans, &key, "move chat", theme);
+                }
             }
-            add_key_hint(&mut spans, "F5", "refresh", theme);
+            if let Some(key) = hint(Action::WorktreeRefresh, "F5") {
+                add_key_hint(&mut spans, &key, "refresh", theme);
+            }
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
         Overlay::Navigation {
@@ -6453,6 +6483,7 @@ fn render_modal_overlays(
     let mut help = None;
     let mut navigation = None;
     let mut agent_page = None;
+    let mut fork_list = None;
     let mut painted_skill = None;
     let mut queue_list = None;
     let mut media = None;
@@ -6535,7 +6566,7 @@ fn render_modal_overlays(
         Overlay::Excerpt(review) if review.find.is_some() && !review.ticket.current(state) => {}
         Overlay::Excerpt(review) => excerpt::draw(frame, area, review, theme),
         Overlay::Export(menu) => export::draw(frame, area, menu, theme),
-        Overlay::Fork(menu) => fork::draw(frame, area, menu, theme),
+        Overlay::Fork(menu) => fork_list = fork::draw(frame, area, state, menu, theme),
         Overlay::Fast(review) => render_fast_review(frame, area, review, theme),
         Overlay::Agent { selected } => {
             agent_page = render_agent_picker(frame, area, state, *selected, theme)
@@ -6642,6 +6673,7 @@ fn render_modal_overlays(
         tab_picker,
         queue_labels: Default::default(),
         queue_list,
+        fork_list,
         composer_area: Rect::default(),
         composer_targets: None,
         status: StatusTargets::default(),
@@ -7623,7 +7655,7 @@ fn render_stash(
         return false;
     }
     let title = if deleting {
-        "Press Del or Ctrl+D again to remove".to_owned()
+        stash::memory_removal_title(state)
     } else if state.has_files() || !state.composer.is_empty() {
         "Memory · stash your current draft before restoring".to_owned()
     } else {
@@ -9087,7 +9119,7 @@ fn render_workspaces(
     theme: &Theme,
 ) -> Option<Box<tab_picker::Frame>> {
     if let Some(form) = &menu.checkout {
-        checkout::draw(frame, area, form, theme);
+        checkout::draw(frame, area, form, theme, &state.keymap);
         return None;
     }
     if let Some(review) = &menu.review {

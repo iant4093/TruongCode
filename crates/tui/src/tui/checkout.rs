@@ -32,6 +32,9 @@ impl Eq for Review {}
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Form {
     pub(super) name: String,
+    // Retain the last typed name while cycling suggestions. Deliberately
+    // editing a suggestion starts a new name instead.
+    pub(super) original_name: Option<String>,
     pub(super) removal: Option<Box<remove::Prompt>>,
     pub(super) stage: Option<Stage>,
     pub(super) review: Option<Arc<Review>>,
@@ -86,11 +89,35 @@ impl Form {
             self.error = Some("Input rejected. Press Ctrl+U to clear and retry.");
             return;
         }
+        self.original_name = None;
         self.name.push_str(text);
         self.error = None;
     }
 
+    fn suggest_name(&mut self, restore: bool) {
+        if self.rejected || self.review.is_some() || self.ticket.is_some() {
+            return;
+        }
+        self.disarm();
+        if restore {
+            if let Some(original) = self.original_name.take() {
+                self.name = original;
+            }
+        } else {
+            if self.original_name.is_none() {
+                self.original_name = Some(std::mem::take(&mut self.name));
+            }
+            self.name = Self::generated_name();
+        }
+        self.error = None;
+    }
+
+    fn generated_name() -> String {
+        format!("work-{}", &Uuid::new_v4().simple().to_string()[..12])
+    }
+
     fn edit_name(&mut self, clear: bool) {
+        self.original_name = None;
         self.disarm();
         if clear {
             self.name.clear();
@@ -196,6 +223,22 @@ impl AppState {
         if form.stage_key(key) {
             self.suppress_repeat = press && key.code == KeyCode::Enter;
             return Vec::new();
+        }
+        // The staged first message owns Tab while it has focus.
+        if press && form.review.is_none() {
+            let restore = form.original_name.is_some()
+                && (key.code == KeyCode::BackTab
+                    && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                    || key.code == KeyCode::Tab && key.modifiers == KeyModifiers::SHIFT);
+            if restore
+                || self
+                    .keymap
+                    .modal_shortcut(super::keymap::Action::WorktreeGenerate, key)
+            {
+                form.suggest_name(restore);
+                self.suppress_repeat = true;
+                return Vec::new();
+            }
         }
         match key.code {
             KeyCode::Char('u' | 'U') if key.modifiers == KeyModifiers::CONTROL && press => {

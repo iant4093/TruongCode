@@ -7,8 +7,12 @@ mod cli_prompt;
 
 #[path = "mini_terminal/assistant_palette.rs"]
 mod assistant_palette;
+#[path = "mini_terminal/mcp_keys.rs"]
+mod mcp_keys;
 #[path = "mini_terminal/model_effort.rs"]
 mod model_effort;
+#[path = "mini_terminal/picker_actions.rs"]
+mod picker_actions;
 #[path = "mini_terminal/picker_keys.rs"]
 mod picker_keys;
 #[path = "mini_terminal/usage_directory.rs"]
@@ -165,6 +169,8 @@ mod wheel_image;
 mod wizard;
 #[path = "mini_terminal/worker_history.rs"]
 mod worker_history;
+#[path = "mini_terminal/worktree_keys.rs"]
+mod worktree_keys;
 
 #[path = "mini_terminal/worker_mentions.rs"]
 mod worker_mentions;
@@ -17431,6 +17437,133 @@ impl WorkbenchScreen {
         term.send(word.as_bytes());
         self.wait(term, &[&format!("› {word}  ↵")]);
         term.send(b"\r");
+    }
+}
+
+#[test]
+fn fork_pointer_can_preview_only_after_a_fresh_click_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"PRESERVE_DRAFT\x18b");
+        screen.wait(
+            &mut term,
+            &["Fork session", "› Full session", "#1  private_question"],
+        );
+        let contents = screen.parser.screen().contents();
+        let (x, y) = contents
+            .lines()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let (prefix, _) = line.split_once("#1  private_question")?;
+                Some((ratatui::text::Span::raw(prefix).width() + 1, y + 1))
+            })
+            .unwrap();
+        let click = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
+        term.send(format!("{click}{click}\r").as_bytes());
+        screen.check(
+            &mut term,
+            &["› #1  private_question", "Enter preview"],
+            &["Fork before prompt"],
+        );
+        term.send(click.as_bytes());
+        screen.check(
+            &mut term,
+            &["› #1  private_question", "Click again"],
+            &["Fork before prompt"],
+        );
+        term.send(format!("{click}\x19").as_bytes());
+        screen.wait(
+            &mut term,
+            &["Fork before prompt #1?", "private_question", "Ctrl+Y fork"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["PRESERVE_DRAFT"], &["Fork before prompt"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert!(!Pty::primary(&term.bytes).contains("Fork before prompt #1?"));
+    }
+}
+
+#[test]
+fn fork_clock_search_and_exact_prompt_review_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, id) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        for i in 0..2 {
+            let at = 2_335_316_640_000 + i * 60_000;
+            db.append_message(&Message::text(id, Role::User, "DUPLICATE", at))
+                .unwrap();
+            db.append_message(&Message::text(id, Role::Assistant, "FORK_RECENT", at + 1))
+                .unwrap();
+        }
+        let before = db.load_messages(id).unwrap();
+        cmd.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["FORK_RECENT"]);
+        term.send(b"\x18b");
+        screen.wait(
+            &mut term,
+            &[
+                "Fork session",
+                "› Full session",
+                "#4  DUPLICATE",
+                "2044-01-02 03:05 UTC",
+                "#3  DUPLICATE",
+                "2044-01-02 03:04 UTC",
+            ],
+        );
+        term.send(b"03:05");
+        screen.check(
+            &mut term,
+            &["No matching prompts", "Ctrl+U clear"],
+            &["2044-01-02"],
+        );
+        term.send(b"\x15");
+        screen.wait(&mut term, &["› Full session", "03:04 UTC"]);
+        term.send("\x1b[200~DUPLICATEe\u{301}\x1b[201~".as_bytes());
+        screen.wait(&mut term, &["No matching prompts"]);
+        term.send(b"\x7f");
+        screen.wait(
+            &mut term,
+            &[
+                "DUPLICATE▌",
+                "› #4  DUPLICATE",
+                "#3  DUPLICATE",
+                "Ctrl+U clear",
+            ],
+        );
+        term.send(b"\x1b[B");
+        screen.wait(&mut term, &["› #3  DUPLICATE", "03:04 UTC"]);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["Fork before prompt #3?", "Ctrl+Y fork"],
+            &["2044-01-02"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["FORK_RECENT"], &["Fork before prompt"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert!(!Pty::primary(&term.bytes).contains("2044-01-02"));
     }
 }
 

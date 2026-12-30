@@ -150,7 +150,13 @@ fn draft_lines(
     Some(rows)
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, form: &Form, theme: &Theme) {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    form: &Form,
+    theme: &Theme,
+    keymap: &crate::tui::keymap::Keymap,
+) {
     if let Some(prompt) = &form.removal {
         remove::draw(frame, area, prompt, form.error, theme);
         return;
@@ -184,6 +190,17 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, form: &Form, theme: &Theme) {
                 width,
                 Style::new().fg(theme.warning),
                 &[],
+            ));
+        }
+        if let Some(generate) = keymap.modal_hint(crate::tui::keymap::Action::WorktreeGenerate) {
+            let restore = if form.original_name.is_some() {
+                " · Shift+Tab Restore"
+            } else {
+                ""
+            };
+            rows.push(Line::styled(
+                format!("{generate} Suggest name{restore}"),
+                theme.muted_style(),
             ));
         }
         rows.push(Line::styled(

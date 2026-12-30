@@ -1,10 +1,10 @@
 use super::{
     centered_rect, modal_block, render_text_block, tail_display, truncate_display, visible_window,
-    Clear, Frame, Line, Modifier, Paragraph, Rect, Style, Text, Theme,
+    AppState, Clear, Frame, Line, Modifier, Paragraph, Rect, Span, Style, Text, Theme,
 };
 use crate::tui::{
     find::timeline::Page,
-    fork_picker::{Picker, Preview},
+    fork_picker::{pointer::Paint, Picker, Preview},
 };
 
 fn layout(area: Rect) -> (Rect, usize) {
@@ -116,7 +116,23 @@ pub(super) fn prepare(area: Rect, menu: &mut Picker, unobscured: bool) {
     }
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) {
+fn prompt_time(millis: i64, width: usize) -> Option<String> {
+    let time = crate::cli::format_utc_millis(millis);
+    if time.len() != 20 || time.starts_with('-') {
+        return None;
+    }
+    let start = if width < 74 { 11 } else { 0 };
+    Some(format!("{} UTC", time.get(start..16)?))
+}
+
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    menu: &Picker,
+    theme: &Theme,
+) -> Option<Box<Paint>> {
+    let mut pointer = None;
     let (rect, page) = layout(area);
     let title = match &menu.preview {
         Some(p) if menu.undo.is_some() => format!("Move prompt #{} to this draft?", p.number),
@@ -143,7 +159,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
                 .wrap(ratatui::widgets::Wrap { trim: true }),
             inner,
         );
-        return;
+        return None;
     }
     let width = usize::from(inner.width);
     let accent = Style::new()
@@ -153,7 +169,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
     if menu.undo.is_some() {
         let Some((body, receipt)) = reviewed_rows(menu, width, page, theme) else {
             frame.render_widget(Paragraph::new("Enlarge to review. Esc cancels."), inner);
-            return;
+            return None;
         };
         rows.push(Line::styled(
             "Remove from this chat. Files stay unchanged.",
@@ -199,7 +215,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
         let body = if menu.reuse.is_some() {
             let Some((body, _)) = reviewed_rows(menu, width, page, theme) else {
                 frame.render_widget(Paragraph::new("Enlarge to review. Esc cancels."), inner);
-                return;
+                return None;
             };
             body
         } else {
@@ -239,6 +255,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
             accent,
         ));
     } else {
+        pointer = Paint::new(menu, state, frame.area().as_size());
         let title = if menu.query.is_empty() {
             "› Filter prompts or enter #number".to_owned()
         } else {
@@ -273,7 +290,36 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
             if index == menu.selected {
                 style = style.bg(theme.selection_bg).add_modifier(Modifier::BOLD);
             }
-            rows.push(Line::styled(text, style));
+            let mut line = Line::styled(text, style);
+            let complete = row.pointable && Span::raw(row.label.as_str()).width() <= space;
+            // Preserve the complete prompt and any file badge before adding
+            // the same compact or full UTC clock used by the timeline.
+            if width >= 52 {
+                if let Some(time) = menu
+                    .prompt_time(state, row)
+                    .and_then(|at| prompt_time(at, width))
+                {
+                    let gap = width.saturating_sub(line.width() + time.len());
+                    if gap >= 2 && complete {
+                        line.push_span(Span::styled(
+                            format!("{}{time}", " ".repeat(gap)),
+                            style.fg(theme.muted),
+                        ));
+                    }
+                }
+            }
+            if let Some(paint) = &mut pointer {
+                if complete {
+                    let hit = Rect::new(
+                        inner.x,
+                        inner.y + rows.len() as u16,
+                        line.width().min(width) as u16,
+                        1,
+                    );
+                    paint.add(hit, index);
+                }
+            }
+            rows.push(line);
         }
         if menu.matches.is_empty() {
             rows.push(Line::styled(
@@ -293,10 +339,26 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
             vec![Line::default(), Line::styled(hint, theme.muted_style())]
         };
         rows.extend(footer.into_iter().take(3));
-        rows.push(Line::styled(
-            "↑/↓ select   Enter preview   Esc cancel",
-            accent,
-        ));
+        let keys = if pointer
+            .as_ref()
+            .is_some_and(|paint| menu.pointer.again(paint))
+        {
+            if menu.query.is_empty() {
+                "Click again · Enter preview · Esc cancel"
+            } else if width >= 50 {
+                "Click again · Enter preview · Ctrl+U clear · Esc"
+            } else {
+                "Click again · Enter · Ctrl+U clear · Esc"
+            }
+        } else if menu.query.is_empty() && menu.warning.is_none() {
+            "↑/↓ select   Enter preview   Esc cancel"
+        } else if width >= 54 {
+            "↑/↓ select   Enter preview   Ctrl+U clear   Esc cancel"
+        } else {
+            "↑/↓ select · Enter view · Ctrl+U clear · Esc"
+        };
+        rows.push(Line::styled(keys, accent));
     }
     frame.render_widget(Paragraph::new(Text::from(rows)), inner);
+    pointer
 }

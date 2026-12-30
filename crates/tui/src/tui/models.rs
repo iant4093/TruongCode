@@ -608,11 +608,15 @@ impl AppState {
         if self.model_menu.effort.is_some() {
             return self.effort_key(key);
         }
+        let connect = self
+            .keymap
+            .modal_shortcut(super::keymap::Action::ModelConnect, key);
         // An expansion can put a different route under the highlight.
         // Drain buffered actions until that row has actually been shown.
         if self.model_input_pending()
             && (matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::Right)
                 || key.modifiers == KeyModifiers::CONTROL
+                || connect
                 || self.keymap.model_favorite_shortcut(key))
         {
             self.suppress_repeat = true;
@@ -625,10 +629,7 @@ impl AppState {
         }
         let press = key.kind == KeyEventKind::Press;
         let plain = key.modifiers.is_empty();
-        if press
-            && key.modifiers == KeyModifiers::CONTROL
-            && matches!(key.code, KeyCode::Char('a' | 'A'))
-        {
+        if connect {
             return self.request_model_connection();
         }
         let star = self.keymap.model_favorite_shortcut(key);

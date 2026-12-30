@@ -22,6 +22,12 @@ fn picker_stdio_peer() {
             continue;
         };
         let Some(id) = msg.get("id") else { continue };
+        // A flushed line is not an acknowledgement. Only the second
+        // request proves that the caller consumed the entire first reply,
+        // including the manager's final prompt identity check.
+        if action == "exit" && changed && msg["method"] == "prompts/get" {
+            break;
+        }
         let result = match msg["method"].as_str() {
             Some("initialize") if matches!(action.as_str(), "direct" | "quiet") => json!({
                 "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
@@ -68,7 +74,8 @@ fn picker_stdio_peer() {
         stdout.flush().unwrap();
         if msg["method"] == "prompts/get" && !changed {
             if action == "exit" {
-                break;
+                changed = true;
+                continue;
             }
             if refresh_resources {
                 resource_revision += 1;
@@ -584,11 +591,38 @@ async fn mcp_picker_hides_raw_failures_and_ignores_ambiguous_names() {
 }
 
 async fn change_picker_peer(host: &mut Host) {
+    request_picker_change(host, false).await;
+}
+
+async fn exit_picker_peer(host: &mut Host) {
+    request_picker_change(host, true).await;
+}
+
+async fn request_picker_change(host: &mut Host, exit: bool) {
     host.runtime
         .mcp
         .get_prompt("demo", "review", &Default::default())
         .await
         .unwrap();
+    if exit {
+        let error = host
+            .runtime
+            .mcp
+            .get_prompt("demo", "review", &Default::default())
+            .await
+            .unwrap_err();
+        let opencode_integrations::mcp::McpError::Operation {
+            server,
+            operation,
+            message,
+        } = &error
+        else {
+            panic!("{error}");
+        };
+        assert_eq!(server, "demo");
+        assert_eq!(*operation, "prompts/get");
+        assert!(message.contains("closed the connection"), "{error}");
+    }
     tokio::time::timeout(Duration::from_secs(8), host.mcp_changes.recv())
         .await
         .unwrap()
@@ -649,7 +683,7 @@ async fn mcp_health_tracks_an_active_turn_without_exposing_management_commands()
     assert!(menu(&host).ticket.is_none() && menu(&host).diagnosis.is_none());
     assert_eq!(menu(&host).query, "demo");
     assert_eq!(host.runtime.mcp.connected_servers(), ["demo"]);
-    change_picker_peer(&mut host).await;
+    exit_picker_peer(&mut host).await;
     assert!(host.sync_mcp_picker());
     let view = draw(&mut host);
     assert!(
@@ -825,7 +859,7 @@ async fn mcp_process_exit_expires_visible_confirmation_and_disappears_from_defau
     host_key_plain(&mut host, KeyCode::Enter).await;
     draw(&mut host);
     let stale = menu(&host).ticket.unwrap();
-    change_picker_peer(&mut host).await;
+    exit_picker_peer(&mut host).await;
     assert!(host.sync_mcp_picker());
     assert!(draw(&mut host).contains("Disconnected"));
     assert_eq!(menu(&host).query, "demo");
@@ -1347,4 +1381,77 @@ mod rewind_inventory {
         host.runtime.mcp.shutdown().await;
         provider.shutdown();
     }
+}
+
+#[tokio::test]
+async fn mcp_toggle_opens_only_a_painted_server_and_still_needs_independent_confirmation() {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let config = entry("demo", false) + &entry("other", false);
+    fixture.write_global_config(&config);
+    fixture.write_workspace_file(
+        "opencode.toml",
+        &(fixture.read_workspace_file("opencode.toml") + &entry("untrusted", true)),
+    );
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/mcps").await;
+    let space = KeyCode::Char(' ');
+    host_key_plain(&mut host, space).await;
+    assert!(menu(&host).ticket.is_none());
+    let view = draw(&mut host);
+    assert!(
+        view.contains("Space / Enter")
+            && !view.contains("untrusted")
+            && !view.contains("troubleshoot"),
+        "{view}"
+    );
+    host_key_plain(&mut host, KeyCode::Down).await;
+    host_key_plain(&mut host, space).await;
+    assert!(menu(&host).ticket.is_none());
+    fork_picker::draw(&mut host, 12, 4);
+    host_key_plain(&mut host, space).await;
+    assert!(menu(&host).ticket.is_none());
+    draw(&mut host);
+    host_key_plain(&mut host, space).await;
+    let ticket = menu(&host).ticket.unwrap();
+    host_key(&mut host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+    assert!(!menu(&host).working);
+    assert!(draw(&mut host).contains("Ctrl+Y Confirm"));
+    host_key_plain(&mut host, space).await;
+    assert_eq!(menu(&host).ticket, Some(ticket));
+    assert!(!menu(&host).working);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host_key_plain(&mut host, KeyCode::Char('d')).await;
+    assert!(!draw(&mut host).contains("Space / Enter"));
+    host_key_plain(&mut host, space).await;
+    assert_eq!(menu(&host).query, "d ");
+    assert!(menu(&host).ticket.is_none());
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    host.state.keymap = serde_json::from_str(r#"{"keybinds":{"dialog.mcp.toggle":"f6"}}"#).unwrap();
+    assert!(draw(&mut host).contains("F6 / Enter"));
+    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::F(6),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    )))
+    .await;
+    assert!(menu(&host).ticket.is_none());
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    assert!(draw(&mut host).contains("Ctrl+Y Confirm"));
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    assert!(!menu(&host).working);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.keymap =
+        serde_json::from_str(r#"{"keybinds":{"dialog.mcp.toggle":false}}"#).unwrap();
+    let view = draw(&mut host);
+    assert!(!view.contains("F6 / Enter") && !view.contains("Space / Enter"));
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    assert!(menu(&host).ticket.is_none());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(draw(&mut host).contains("Ctrl+Y Confirm"));
+    assert!(host.runtime.mcp.connected_servers().is_empty());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
 }

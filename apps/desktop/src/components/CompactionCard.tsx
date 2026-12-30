@@ -4,7 +4,6 @@ import {
   compactionFields, compactionOverrides, compactionPreview, parseCompaction, sameCompaction, validCompaction,
   type CompactionFields,
 } from '../lib/compactionSettings';
-import { modelDisplayName } from '../lib/format';
 import { modelName, modelRoutes } from '../lib/modelLabel';
 import { groupModelsByProvider } from '../lib/settings';
 import { modelDisplayLabel, providerLabel } from '../lib/view';
@@ -117,7 +116,7 @@ export function CompactionCard({ models, controls }: {
           onChange={(event) => change({ model: event.target.value || null })}>
           <option value="">Automatic</option>
           <CatalogModelOptions groups={groups} />
-          {missing && <option value={missing} disabled>{modelDisplayName(missing)} (unavailable)</option>}
+          {missing && <option value={missing} disabled>{modelName(missing)} (unavailable)</option>}
         </select>
       </div>
       <p className="muted" id="compaction-routing">
@@ -154,7 +153,7 @@ export function CompactionCard({ models, controls }: {
           {overview.native_routes.map(({ model: id, provider: vendor, ready }) => {
             const enabled = fields.native_models.includes(id);
             const model = routes.get(id);
-            const label = model ? modelName(model, 'route') : modelDisplayName(id);
+            const label = modelName(model?.provider === vendor ? model : id, 'route');
             return (
               <div className="compaction-line" key={id}>
                 <span>{providerLabel(vendor)} / {label}</span>

@@ -2913,17 +2913,7 @@ impl AppState {
                     KeyCode::Enter if !ctrl && key.kind == KeyEventKind::Press => {
                         return self.accept_overlay_selection();
                     }
-                    KeyCode::Delete
-                        if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
-                    {
-                        self.delete_stashed()
-                    }
-                    KeyCode::Char('d' | 'D')
-                        if key.modifiers == KeyModifiers::CONTROL
-                            && key.kind == KeyEventKind::Press =>
-                    {
-                        self.delete_stashed();
-                    }
+                    _ if self.stash_delete_key(key) => self.delete_stashed(),
                     _ => {}
                 }
                 Vec::new()
@@ -3127,7 +3117,17 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Workspaces(_) if !alt => {
+            Overlay::Workspaces(menu) if !alt => {
+                let key = if menu.current_worktrees() {
+                    let Some(mapped) = self.keymap.worktree_key(key) else {
+                        self.suppress_repeat = true;
+                        return Vec::new();
+                    };
+                    mapped
+                } else {
+                    key
+                };
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let press = key.kind == KeyEventKind::Press;
                 match key.code {
                     KeyCode::Right if press && key.modifiers.is_empty() => {
@@ -3281,6 +3281,16 @@ impl AppState {
         vec![]
     }
 
+    // The host checks the same physical keys before consuming the last
+    // displayed review. A remap must never bypass that fresh-frame check.
+    fn stash_delete_key(&self, key: KeyEvent) -> bool {
+        key.kind == KeyEventKind::Press
+            && (key.code == KeyCode::Delete && key.modifiers.is_empty()
+                || self
+                    .keymap
+                    .modal_shortcut(super::keymap::Action::StashDelete, key))
+    }
+
     /// These are the only keys that can finish a pending deletion. A
     /// higher-priority form (including a permission denial) owns its input.
     pub(super) fn delete_confirmation_key(&self, key: KeyEvent) -> bool {
@@ -3292,11 +3302,7 @@ impl AppState {
             return false;
         }
         match &self.overlay {
-            Overlay::Stash { deleting: true, .. } => {
-                key.code == KeyCode::Delete && key.modifiers.is_empty()
-                    || matches!(key.code, KeyCode::Char('d' | 'D'))
-                        && key.modifiers == KeyModifiers::CONTROL
-            }
+            Overlay::Stash { deleting: true, .. } => self.stash_delete_key(key),
             Overlay::Sessions {
                 action: SessionAction::ConfirmDelete { .. },
                 ..

@@ -39,7 +39,17 @@ it('reserves the Find row above the scrollport and keeps Jump to latest clear of
   const { resolve } = await import('node:path' as string) as { resolve(...parts: string[]): string };
   const css = readFileSync(resolve(expect.getState().testPath!, '../../styles/workbench.css'), 'utf8');
   const style = document.createElement('style');
-  style.textContent = css.match(/^(?:\.workbench-scroll-wrap[^{}\n]*|\.find-bar|\.session-find-bar ~ \.jump-latest|\.jump-latest) \{[^}]*\}/gm)?.join('\n') ?? '';
+  // A child :has() on the new bar forces WebKit to revisit every
+  // message. The workbench supplies the same open state on the wrapper.
+  expect(css).not.toMatch(/:has\(\s*>\s*\.session-find-bar\s*\)/);
+  const rules = [
+    /^(?:\.workbench-scroll-wrap[^{}\n]*|\.find-bar|\.session-find-bar ~ \.jump-latest|\.jump-latest) \{[^}]*\}/gm,
+    /^\.workbench-scroll-wrap:not\([^{]+\.tool-summary-row \{[^}]*\}/gm,
+    /^\.md-formula(?:-host|\[data-view="rendered"\] > \.md-formula-text) \{[^}]*\}/gm,
+    /^:is\(\.workbench-scroll-wrap[^{]+\.md-formula-(?:host|text) \{[^}]*\}/gm,
+    /^(?:\.session-find-bar \+ \.workbench-scroll )?\.session-link-label \{[^}]*\}/gm,
+  ];
+  style.textContent = rules.flatMap(rule => css.match(rule) ?? []).join('\n');
   document.head.append(style);
   const wrap = document.createElement('div');
   wrap.className = 'workbench-scroll-wrap';
@@ -49,16 +59,36 @@ it('reserves the Find row above the scrollport and keeps Jump to latest clear of
   jump.className = 'jump-latest';
   const scroll = document.createElement('div');
   scroll.className = 'workbench-scroll';
-  wrap.append(scroll, jump);
+  scroll.innerHTML = '<div class="tool-timeline" data-tool-group><div class="tool-summary-row"></div></div>' +
+    '<span class="md-formula" data-view="rendered"><span class="md-formula-text">$x$</span>' +
+    '<span class="md-formula-host"></span></span><span class="session-link-label">Session</span>';
+  const computed = (selector: string) => getComputedStyle(scroll.querySelector<HTMLElement>(selector)!);
+  const closed = () => {
+    expect(computed('.tool-summary-row').position).toBe('sticky');
+    expect(computed('.md-formula-text').position).toBe('absolute');
+    expect(computed('.md-formula-host').display).toBe('inline-block');
+    expect(computed('.session-link-label').whiteSpace).toBe('nowrap');
+  };
+  const spacer = document.createElement('span');
+  spacer.hidden = true;
+  wrap.append(spacer, scroll, jump);
   document.body.append(wrap);
   try {
     const normal = getComputedStyle(jump).inset;
-    wrap.prepend(bar);
+    closed();
+    wrap.dataset.sessionFind = 'true';
+    scroll.before(bar);
+    expect(computed('.tool-summary-row').position).not.toBe('sticky');
+    expect(computed('.md-formula-text').position).toBe('static');
+    expect(computed('.md-formula-host').display).toBe('none');
+    expect(computed('.session-link-label').whiteSpace).toBe('normal');
     expect(getComputedStyle(wrap).flexDirection).toBe('column');
     expect(getComputedStyle(bar).position).toBe('relative');
     expect(getComputedStyle(bar).flexShrink).toBe('0');
     expect(getComputedStyle(jump).inset).toMatch(/^\d+px auto auto \d+px$/);
     bar.remove();
+    delete wrap.dataset.sessionFind;
+    closed();
     expect(getComputedStyle(jump).inset).toBe(normal);
     expect(getComputedStyle(wrap).flexDirection).not.toBe('column');
   } finally {

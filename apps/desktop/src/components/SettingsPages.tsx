@@ -34,7 +34,6 @@ import type { EditorPreference } from '../lib/editorPreference';
 import { automaticEditor, editorLabel, EDITOR_NAMES, isExternalEditor, SYSTEM_EDITOR_ID } from '../lib/openIn';
 import { versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
-import { modelDisplayName } from '../lib/format';
 import { modelName, modelRoutes } from '../lib/modelLabel';
 import { modelCost } from '../lib/modelPicker';
 import { modelDisplayLabel, providerLabel } from '../lib/view';
@@ -1656,7 +1655,7 @@ function ModelOverrideCard({
             <CatalogModelOptions groups={groups}
               validate={kind === 'subagent' ? validateSubagentModel : kind === 'general' ? validateGeneralModel : undefined} />
             {missingFromCatalog && model !== null && (
-              <option value={model}>{modelDisplayName(model)} (not in catalog)</option>
+              <option value={model}>{modelName(model)} (not in catalog)</option>
             )}
           </select>
           {pending && <Spinner size={14} />}
@@ -1721,8 +1720,7 @@ function CustomAgentsCard({
   const routes = useMemo(() => customAgents.length ? modelRoutes(models) : null, [models, customAgents.length]);
   function agentModel(id: string | null): string {
     if (id === null) return 'Automatic';
-    const model = routes?.get(id);
-    return model ? modelName(model, 'route') : modelDisplayName(id);
+    return modelName(routes?.get(id) ?? id, 'route');
   }
   return (
     <section

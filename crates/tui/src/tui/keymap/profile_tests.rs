@@ -1160,3 +1160,105 @@ fn folder_and_per_reply_usage_keys_round_trip_and_remain_distinct_from_workspace
     assert!(serde_json::from_str::<Keymap>(r#"{"session.cd":"f7","usage.show":"f7"}"#).is_err());
     assert!(serde_json::from_str::<Keymap>(r#"{"usage.show":"enter"}"#).is_err());
 }
+
+#[test]
+fn provider_and_stash_profiles_are_independent_and_keep_other_modal_shortcuts() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers as Mods};
+    let raw = r#"{"keybinds":{"model.dialog.provider":"f6","model.dialog.favorite":"f7","stash.delete":"f6"}}"#;
+    let map: Keymap = serde_json::from_str(raw).unwrap();
+    let connect = Action::ModelConnect;
+    let delete = Action::StashDelete;
+    let f6 = KeyEvent::new(KeyCode::F(6), Mods::NONE);
+    assert!(!map.model_favorite_shortcut(f6));
+    assert!(map.model_favorite_shortcut(KeyEvent::new(KeyCode::F(7), Mods::NONE)));
+    for (action, original) in [(connect, 'a'), (delete, 'd')] {
+        assert_eq!(map.modal_hint(action).as_deref(), Some("F6"));
+        assert!(map.modal_shortcut(action, f6));
+        let previous = KeyEvent::new(KeyCode::Char(original), Mods::CONTROL);
+        assert!(!map.modal_shortcut(action, previous));
+        let disabled = map.revised(action, Some(&[])).unwrap();
+        assert!(disabled.modal_hint(action).is_none());
+        assert!(!disabled.modal_shortcut(action, previous));
+        assert!(!disabled.modal_shortcut(action, f6));
+        assert!(disabled
+            .revised(action, None)
+            .unwrap()
+            .modal_shortcut(action, previous));
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            assert!(!map.modal_shortcut(
+                action,
+                KeyEvent::new_with_kind(KeyCode::F(6), Mods::NONE, kind)
+            ));
+        }
+        for invalid in [
+            "ctrl+f",
+            "ctrl+c",
+            "ctrl+y",
+            "enter",
+            "esc",
+            "delete",
+            "tab",
+            "ctrl+u",
+            "f5",
+            "<leader>a",
+            "alt+f6",
+            "ctrl+alt+a",
+        ] {
+            assert!(
+                action.parse(invalid).is_none(),
+                "{action:?} accepted {invalid}"
+            );
+        }
+    }
+    assert!(map
+        .revised(connect, Some(&map.active(Action::ModelFavorite)))
+        .is_none());
+    assert!(serde_json::from_str::<Keymap>(
+        r#"{"model.dialog.provider":"f6","model.dialog.favorite":"f6"}"#
+    )
+    .is_err());
+    assert_eq!(map.modal_hint(delete).as_deref(), Some("F6"));
+}
+
+#[test]
+fn mcp_toggle_profile_roundtrips_space_without_assigning_a_prompt_character() {
+    use crossterm::event::{KeyCode as Code, KeyEvent, KeyModifiers as Mods};
+    let space = KeyEvent::new(Code::Char(' '), Mods::NONE);
+    let action = Action::McpToggle;
+    let stock = Keymap::default();
+    assert!(stock.modal_shortcut(action, space));
+    assert!(stock.unassigned(space));
+    assert_eq!(stock.mcp_toggle_hint(false).as_deref(), Some("Space"));
+    assert!(stock.mcp_toggle_hint(true).is_none());
+    let custom: Keymap = serde_json::from_str(
+        r#"{"keybinds":{"dialog.mcp.toggle":["space","f6"],"model.dialog.favorite":"f6"}}"#,
+    )
+    .unwrap();
+    assert_eq!(custom.mcp_toggle_hint(false).as_deref(), Some("Space"));
+    assert_eq!(custom.mcp_toggle_hint(true).as_deref(), Some("F6"));
+    let disabled = custom.revised(action, Some(&[])).unwrap();
+    assert!(disabled.mcp_toggle_hint(false).is_none());
+    assert!(!disabled.modal_shortcut(action, space));
+    let restored = disabled
+        .revised(action, Some(&custom.active(action)))
+        .unwrap();
+    assert_eq!(restored.active(action), custom.active(action));
+    assert!(restored.model_favorite_shortcut(KeyEvent::new(Code::F(6), Mods::NONE)));
+    for key in [
+        " ",
+        "ctrl+y",
+        "ctrl+d",
+        "ctrl+c",
+        "enter",
+        "ctrl+u",
+        "tab",
+        "alt+space",
+        "shift+space",
+        "f5",
+        "escape",
+        "<leader>m",
+    ] {
+        assert!(action.parse(key).is_none(), "accepted {key}");
+    }
+    assert!(Action::ModelFavorite.parse("space").is_none());
+}

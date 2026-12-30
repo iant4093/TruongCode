@@ -371,6 +371,12 @@ impl Picker {
         self.matches.get(self.selected).copied()
     }
 
+    pub(super) fn can_diagnose(&self) -> bool {
+        self.painted.is_some()
+            && self.painted == self.index()
+            && self.selection().is_some_and(|row| row.issue.is_some())
+    }
+
     pub(super) fn disarm_help(&mut self) {
         self.review = None;
         self.visible = false;
@@ -645,12 +651,28 @@ impl AppState {
             }
             return vec![];
         }
+        // A space inside a search remains text. The optional list shortcut
+        // must never act on a row replaced by an edit before repaint.
+        if (menu.query.is_empty() || key.code != KeyCode::Char(' '))
+            && self
+                .keymap
+                .modal_shortcut(super::keymap::Action::McpToggle, key)
+        {
+            self.suppress_repeat = true;
+            if current
+                && menu.painted.is_some()
+                && menu.painted == menu.index()
+                && !menu.paste_blocked
+                && menu.selection().is_some_and(|row| !row.ambiguous)
+            {
+                menu.disarm_help();
+                menu.ticket = Some(Uuid::new_v4());
+            }
+            return Vec::new();
+        }
         if press && ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) {
             self.suppress_repeat = true;
-            if menu.painted.is_some()
-                && menu.painted == menu.index()
-                && menu.selection().is_some_and(|row| row.issue.is_some())
-            {
+            if menu.can_diagnose() {
                 return menu.help_request(HelpAction::Inspect);
             }
             return vec![];

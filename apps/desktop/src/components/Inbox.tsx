@@ -17,7 +17,7 @@
 // persisted by the parent Sidebar), Archived starts collapsed and peeks the
 // open archived thread so it never disappears, and navigation auto-reveals the
 // group holding the opened session.
-import { ChevronDown, ChevronRight, FileText, Loader2, MessageSquare, MoreHorizontal, Pin, BellOff } from 'lucide-react';
+import { ChevronDown, ChevronRight, FileText, Loader2, MessageSquare, MoreHorizontal, Paperclip, Pin, BellOff } from 'lucide-react';
 import { useState } from 'react';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { formatRelativeTime } from '../lib/format';
@@ -37,6 +37,7 @@ import { SESSION_MENU_ID } from './SessionMenu';
 
 export interface InboxListProps {
   model: InboxModel;
+  compactDrafts?: boolean;
   view: AppView;
   ready: boolean;
   locked: boolean;
@@ -70,6 +71,7 @@ function waitingLabel(kind: InboxSessionRow['waiting']): string {
 
 export function InboxList({
   model,
+  compactDrafts,
   view,
   ready,
   locked,
@@ -288,18 +290,22 @@ export function InboxList({
           ? () => onDismissRow({ id: null, workspace: draft.workspacePath }) : undefined;
     const waiting = waitingLabel(draft.waiting);
     const age = draft.updatedAt !== null ? formatRelativeTime(draft.updatedAt) : '';
-    const flagsText =
-      (draft.flags ?? []).length > 0 ? ` · ${(draft.flags ?? []).join(' · ')}` : '';
+    const flags = draft.flags?.join(' · ');
+    const attachments = draft.attachments?.label;
+    const details = [draft.snippet, attachments, flags].filter(Boolean).join(' · ');
     const tooltip =
       sessionId === null
-        ? `${draft.snippet}${flagsText} — Draft in ${draft.projectName}`
-        : `${draft.snippet} — Draft · ${draft.projectName}${age.length > 0 ? ` · ${age}` : ''}`;
+        ? `${details} — Draft in ${draft.projectName}`
+        : `${details} — Draft · ${draft.projectName}${age.length > 0 ? ` · ${age}` : ''}`;
     const meta = (
       <>
         <span className="inbox-row-project">{draft.projectName}</span>
-        {(draft.flags ?? []).length > 0 && (
-          <span className="inbox-row-choice" data-testid="inbox-draft-flags">
-            {(draft.flags ?? []).join(' · ')}
+        {(attachments || flags) && (
+          <span className={!flags && compactDrafts ? 'sr-only' : 'inbox-row-choice'}>
+            {attachments && <span className={compactDrafts && flags ? 'sr-only' : undefined}>
+              {attachments}{flags && ' · '}
+            </span>}
+            {flags && <span data-testid="inbox-draft-flags">{flags}</span>}
           </span>
         )}
         {waiting.length > 0 && (
@@ -359,6 +365,7 @@ export function InboxList({
             draft.running ? ' is-running' : ''
           }${draft.waiting !== null ? ' is-waiting' : ''}${draft.archived ? ' is-archived' : ''}`}
           aria-current={active ? 'true' : undefined}
+          aria-description="Open the draft"
           data-session-id={sessionId ?? undefined}
           data-draft-key={draft.key}
           data-project-path={draft.workspacePath}
@@ -404,6 +411,11 @@ export function InboxList({
                 />
               )}
               <span className="inbox-row-title">{draft.snippet}</span>
+              {compactDrafts && draft.attachments && (
+                <span className="inbox-row-meta" data-testid="inbox-draft-count" aria-hidden="true">
+                  <Paperclip size={11} />{draft.attachments.total}
+                </span>
+              )}
             </span>
             <span className="inbox-row-meta">{meta}</span>
           </span>

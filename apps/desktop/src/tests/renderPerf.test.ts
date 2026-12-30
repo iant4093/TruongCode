@@ -271,7 +271,17 @@ it('keeps ordinary turn bodies and stable search anchors through Find open, refi
   const changes = new MutationObserver(work);
   try {
     changes.observe(turns, { childList: true, subtree: true, attributes: true });
+    const wrap = one('.workbench-scroll-wrap');
+    const transcript = one('.workbench-scroll');
+    const first = wrap.firstElementChild;
+    expect(first?.hasAttribute('hidden')).toBe(true);
+    expect(transcript.previousElementSibling).toBe(first);
+    expect(wrap.hasAttribute('data-session-find')).toBe(false);
     await press('f');
+    expect(wrap.firstElementChild).toBe(first);
+    expect(wrap.dataset.sessionFind).toBe('true');
+    expect(transcript.parentElement).toBe(wrap);
+    expect(transcript.previousElementSibling).toBe(one('.session-find-bar'));
     expect(document.activeElement).toBe(one('.find-input'));
     // Focusing the query input clears the document selection in jsdom.
     // Its range must still point to the exact original displayed text.
@@ -281,6 +291,9 @@ it('keeps ordinary turn bodies and stable search anchors through Find open, refi
     await type('question');
     expect(one('.find-status').textContent).toBe('1 of 18');
     await press('Escape');
+    expect(wrap.hasAttribute('data-session-find')).toBe(false);
+    expect(transcript.previousElementSibling).toBe(first);
+    expect(wrap.querySelector('.session-find-bar')).toBeNull();
     expect(one('[data-find-message-id="q12"]')).toBe(request);
     expect(one('[data-find-message-id="a12"]')).toBe(response);
     expect(response.querySelector('strong')?.firstChild).toBe(selected);

@@ -33,14 +33,14 @@ export function isFreeModel(
     pricing_unknown?: boolean;
   },
 ): boolean {
-  return (model.pricing_unknown === undefined || model.pricing_unknown === false) && model.provider !== 'opencode' &&
+  return !('retired_replacement' in model && model.retired_replacement != null) &&
+    (model.pricing_unknown === undefined || model.pricing_unknown === false) && model.provider !== 'opencode' &&
     model.input_cost_per_mtok === 0 && model.output_cost_per_mtok === 0;
 }
 
 // A proxy can reuse a bundled ID or prefix it with its own provider.
 // Only remove price suffixes supplied by our own friendly-name table.
 function neutralTitle(model: ModelDto): string | undefined {
-  if (isFreeModel(model)) return;
   const id = model.id.trim();
   const prefix = model.provider + '/';
   const label = FREE_MODEL_LABELS[id] ?? (id.startsWith(prefix) && FREE_MODEL_LABELS[id.slice(prefix.length)]);
@@ -49,11 +49,21 @@ function neutralTitle(model: ModelDto): string | undefined {
   if (neutral !== label) return neutral;
 }
 
-/** Use a concise title beside a separately displayed ID. Native selects,
- * confirmations and switches need the exact route in the label itself. */
-export function modelName(model: ModelDto, style: 'brief' | 'route' = 'brief'): string {
-  const name = modelRelease(model.release)?.name ?? neutralTitle(model);
-  if (!name) return modelDisplayName(model.id);
+// Keep ordinary friendly names when a model is missing. A raw ID containing
+// ":free" can be shown literally without inventing a price for a saved route.
+function fallbackName(id: string): string {
+  const label = modelDisplayName(id);
+  return /(?:^| )(?:Free|\(free\))$/.test(label) ? id : label;
+}
+
+/** An ID alone means the original route is unavailable. For a current row,
+ * confirmations include the exact route alongside an authored title. */
+export function modelName(model: ModelDto | string, style: 'brief' | 'route' = 'brief'): string {
+  if (typeof model === 'string') return fallbackName(model);
+  const release = modelRelease(model.release);
+  if (!release && isFreeModel(model)) return modelDisplayName(model.id);
+  const name = release?.name ?? neutralTitle(model);
+  if (!name) return fallbackName(model.id);
   return style === 'route' && name !== model.id ? name + ' · ' + model.id : name;
 }
 

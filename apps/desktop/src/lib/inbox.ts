@@ -44,6 +44,9 @@ import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
 import { rootSessionIdFor } from './accessMode';
 import { homeSessionToDto } from './home';
 import { normalizeProjectPath } from './projects';
+import type { ProjectNames } from './projectNames';
+import { attachmentSummary, draftCountLabels, draftDetailsForSession, type DraftCounts, type SessionAttachments } from './draftPresentation';
+import { sessionTitle } from './sessions';
 import { sessionRoots } from './sessionTree';
 import { workspaceBasename } from './view';
 import type { InboxGroupKey } from './sidebarCollapse';
@@ -172,6 +175,8 @@ export interface InboxDraftRow {
   archived: boolean;
   /** T71: non-default selection labels for the new-thread draft (e.g. `Accept edits`). */
   flags?: readonly string[];
+  /** Counts only, never attachment names or excerpts. */
+  attachments?: { total: number; label: string };
 }
 
 export interface InboxModel {
@@ -202,6 +207,7 @@ export interface InboxInput {
   overview: Pick<HomeOverview, 'projects' | 'sessions'> | null;
   /** Fallback project list for display names. */
   projects?: readonly ProjectDto[];
+  projectNames?: ProjectNames;
   /** Active workspace path (rows from the board belong to it). */
   workspacePath: string;
   pinnedIds?: readonly string[];
@@ -218,6 +224,7 @@ export interface InboxInput {
   runningSessionIds?: readonly string[];
   /** Local composer drafts keyed `session:<id>` / `new` (T18 store). */
   drafts?: Readonly<Record<string, string>>;
+  sessionAttachments?: SessionAttachments;
   /** The bare new-thread draft, included only when no session is open. */
   newThreadDraft?: string | null;
   /**
@@ -226,6 +233,7 @@ export interface InboxInput {
    * uses the `New thread draft` fallback title. Defaults to "non-empty text".
    */
   newThreadStarted?: boolean;
+  newThreadAttachments?: DraftCounts | null;
   /** T71: non-default selection labels shown on the new-thread draft card. */
   newThreadFlags?: readonly string[];
 }
@@ -332,15 +340,23 @@ export function buildInboxModel(input: InboxInput): InboxModel {
   );
   const draftMap = input.drafts ?? {};
   const names = projectNameMap(input.projects, input.overview?.projects);
+  const projectName = (path: string) => path.length
+    ? input.projectNames?.get(path) ?? names.get(path) ?? workspaceBasename(path) : 'No workspace';
 
   // 1) Merge the active board (authoritative, first) with the bounded overview.
   //    Children are excluded: the Inbox lists top-level threads only.
   const merged = new Map<string, { session: SessionDto; workspacePath: string }>();
+  const attachments = new Map<string, NonNullable<InboxDraftRow['attachments']>>();
   const workers = new Set<string>();
   for (const session of input.sessions) {
     if (session.parent_id !== null) {
       if (runningIds.has(session.id)) workers.add(session.id);
       continue;
+    }
+    if (merged.has(session.id)) attachments.delete(session.id);
+    else if (input.sessionAttachments && !archivedIds.has(session.id) && !hiddenIds.has(session.id)) {
+      const detail = draftDetailsForSession(input.sessionAttachments, workspacePath, session);
+      if (detail) attachments.set(session.id, detail);
     }
     merged.set(session.id, { session, workspacePath });
   }
@@ -383,9 +399,7 @@ export function buildInboxModel(input: InboxInput): InboxModel {
     rows.set(id, {
       session: entry.session,
       workspacePath: entry.workspacePath,
-      projectName:
-        names.get(entry.workspacePath) ??
-        (entry.workspacePath.length > 0 ? workspaceBasename(entry.workspacePath) : 'No workspace'),
+      projectName: projectName(entry.workspacePath),
       updatedAt: Number.isFinite(entry.session.updated_at) ? entry.session.updated_at : 0,
       pinned: !archived && pinnedOrder.has(id),
       archived,
@@ -395,7 +409,7 @@ export function buildInboxModel(input: InboxInput): InboxModel {
       running: runningIds.has(id) && !workers.has(id),
       workerRunning: activeFamilies.has(id) && !runningIds.has(id),
       draft,
-      hasDraft: draft.trim().length > 0,
+      hasDraft: draft.trim().length > 0 || attachments.has(id),
     });
   }
 
@@ -404,11 +418,12 @@ export function buildInboxModel(input: InboxInput): InboxModel {
   //    a non-default agent/model/access choice — even with no text).
   const allDrafts: InboxDraftRow[] = [];
   const newThreadDraft = typeof input.newThreadDraft === 'string' ? input.newThreadDraft : '';
-  const newThreadStarted = input.newThreadStarted === true || newThreadDraft.trim().length > 0;
+  const counts = draftCountLabels(input.newThreadAttachments);
+  const newThreadStarted = input.newThreadStarted === true || newThreadDraft.trim().length > 0 || counts.length > 0;
   if (newThreadStarted) {
     const snippet = inboxDraftSnippet(newThreadDraft);
-    const flags = (input.newThreadFlags ?? []).filter(
-      (flag): flag is string => typeof flag === 'string' && flag.trim().length > 0,
+    const flags = [...new Set(input.newThreadFlags)].filter(
+      (flag) => typeof flag === 'string' && flag.trim().length > 0 && !counts.includes(flag),
     );
     allDrafts.push({
       key: 'new',
@@ -416,10 +431,9 @@ export function buildInboxModel(input: InboxInput): InboxModel {
       session: null,
       snippet: snippet.length > 0 ? snippet : 'New thread draft',
       draft: newThreadDraft,
+      ...(counts.length && { attachments: attachmentSummary(input.newThreadAttachments) }),
       ...(flags.length > 0 ? { flags } : null),
-      projectName:
-        (workspacePath.length > 0 ? names.get(workspacePath) : undefined) ??
-        (workspacePath.length > 0 ? workspaceBasename(workspacePath) : 'No workspace'),
+      projectName: projectName(workspacePath),
       workspacePath,
       updatedAt: null,
       unread: false,
@@ -436,8 +450,9 @@ export function buildInboxModel(input: InboxInput): InboxModel {
       key: `session:${id}`,
       sessionId: id,
       session: row.session,
-      snippet: snippet.length > 0 ? snippet : 'Draft',
+      snippet: snippet || sessionTitle(row.session),
       draft: row.draft,
+      ...(attachments.has(id) && { attachments: attachments.get(id) }),
       projectName: row.projectName,
       workspacePath: row.workspacePath,
       updatedAt: row.updatedAt,

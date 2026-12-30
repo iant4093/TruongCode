@@ -1,6 +1,6 @@
 //! Ctrl+A keeps the first message separate from the current chat. Neither
 //! staging nor editing grants permission to create a checkout or send a turn.
-use super::{validate_worktree_name, Form, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Uuid};
+use super::{validate_worktree_name, Form, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::tui::fork_picker::{editable_text, unsafe_character};
 use ratatui::{style::Style, text::Span};
 use zeroize::Zeroizing;
@@ -52,7 +52,7 @@ impl Form {
     pub(super) fn stage_name(&mut self) {
         let Some(stage) = &mut self.stage else { return };
         let name = if self.name.trim().is_empty() {
-            format!("work-{}", &Uuid::new_v4().simple().to_string()[..12])
+            Self::generated_name()
         } else {
             self.name
                 .split(|ch: char| !ch.is_ascii_alphanumeric())

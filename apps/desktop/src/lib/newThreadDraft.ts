@@ -8,7 +8,7 @@
 // **New thread** draft row only when the user has actually started something:
 //
 //   * typed non-empty draft text,
-//   * staged image attachments or quote cards (in-memory, T34/T46),
+//   * staged attachments or quote cards (in-memory),
 //   * or made a non-default choice ("changed stuff around"): a custom primary
 //     agent, another chat model than the one the thread started with, or a
 //     per-chat access mode different from the default.
@@ -25,6 +25,7 @@
 
 import { historyKey } from './historyNamespace';
 import { isAccessMode, type AccessMode } from './accessMode';
+import { draftCountLabels, type DraftCounts } from './draftPresentation';
 
 /** Default primary agent for every new chat (T65). */
 export const NEW_THREAD_DEFAULT_AGENT = 'build';
@@ -171,10 +172,8 @@ export function newThreadBaselineModel(
 }
 
 /** Inputs for the started/choice rules of the currently displayed new thread. */
-export interface NewThreadDraftInput {
+export interface NewThreadDraftInput extends DraftCounts {
   text: string;
-  imageCount: number;
-  quoteCount: number;
   agent: string;
   defaultAgent?: string;
   modelId: string;
@@ -206,15 +205,12 @@ export function newThreadChoiceChanges(input: NewThreadDraftInput): NewThreadCho
   return { agent, model, access };
 }
 
-/** True when the draft carries typed text, staged images or quote cards. */
-export function hasNewThreadContent(input: {
-  text: string;
-  imageCount: number;
-  quoteCount: number;
-}): boolean {
+/** True when the draft carries typed text, staged files or quote cards. */
+export function hasNewThreadContent(input: DraftCounts & { text: string }): boolean {
   return (
     (typeof input.text === 'string' && input.text.trim().length > 0) ||
     input.imageCount > 0 ||
+    (input.fileCount ?? 0) > 0 ||
     input.quoteCount > 0
   );
 }
@@ -263,19 +259,13 @@ export function newThreadDraftSnippet(text: string, maxLength = NEW_THREAD_DRAFT
  * snippet; choice/image-only drafts show "New thread draft", with the changed
  * choices (or staged counts) as quiet flags.
  */
-export function newThreadDraftPresentation(input: {
+export function newThreadDraftPresentation(input: DraftCounts & {
   text: string;
-  imageCount: number;
-  quoteCount: number;
   flags?: readonly string[];
 }): { title: string; detail: string } {
   const snippet = newThreadDraftSnippet(input.text);
   const title = snippet.length > 0 ? snippet : NEW_THREAD_DRAFT_FALLBACK_TITLE;
-  const bits: string[] = [];
-  if (snippet.length === 0) {
-    if (input.imageCount > 0) bits.push(`${input.imageCount} image${input.imageCount === 1 ? '' : 's'}`);
-    if (input.quoteCount > 0) bits.push(`${input.quoteCount} quote${input.quoteCount === 1 ? '' : 's'}`);
-  }
+  const bits = draftCountLabels(input);
   for (const flag of input.flags ?? []) {
     if (flag.length > 0 && !bits.includes(flag)) bits.push(flag);
   }

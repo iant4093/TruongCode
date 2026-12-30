@@ -161,10 +161,12 @@ impl AppState {
             | QueuedSteer | FindNext | FindPrevious | PermissionFullscreen | SessionPin
             | PickerPrevious | PickerNext | PickerPageUp | PickerPageDown | PickerHome
             | WorkerUp | WorkerDown | WorkerSelect | WorkerStop | JobUp | JobDown | JobSelect
-            | JobStop | PickerEnd | ModelFavorite | AutocompletePrevious | AutocompleteNext
-            | AutocompleteHide | AutocompleteSelect | AutocompleteComplete | PipToggle
-            | PipExpand | PipClose | KeysLayout | KeysPending | KeysPrevious | KeysNext
-            | KeysUp | KeysDown | KeysPageUp | KeysPageDown | KeysHome | KeysEnd => {}
+            | JobStop | WorktreeNew | WorktreeMove | WorktreeDelete | WorktreeRefresh
+            | WorktreeGenerate | PickerEnd | ModelFavorite | ModelConnect | StashDelete
+            | McpToggle | AutocompletePrevious | AutocompleteNext | AutocompleteHide
+            | AutocompleteSelect | AutocompleteComplete | PipToggle | PipExpand | PipClose
+            | KeysLayout | KeysPending | KeysPrevious | KeysNext | KeysUp | KeysDown
+            | KeysPageUp | KeysPageDown | KeysHome | KeysEnd => {}
             NextTab | PreviousTab | UnreadPrevious | UnreadNext => {
                 return self.tab_request(
                     TabAction::Cycle {

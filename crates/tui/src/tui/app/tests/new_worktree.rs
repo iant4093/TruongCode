@@ -893,3 +893,120 @@ async fn picker_dirty_retry_rejects_a_new_owner_paste_or_revoked_access() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn worktree_suggestions_cycle_recover_and_never_replace_an_approved_path() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    init(&f, "");
+    open(&mut host).await;
+    host_type(&mut host, "user-name").await;
+    let name = |host: &Host| menu(host).checkout.as_ref().unwrap().name.clone();
+    assert!(fork_picker::draw(&mut host, 120, 32).contains("Tab Suggest name"));
+    host_key_plain(&mut host, KeyCode::Tab).await;
+    let first = name(&host);
+    assert!(first.starts_with("work-"));
+    validate_worktree_name(&first).unwrap();
+    assert!(fork_picker::draw(&mut host, 120, 32).contains("Shift+Tab Restore"));
+    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Tab,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    )))
+    .await;
+    assert_eq!(name(&host), first);
+    host_key_plain(&mut host, KeyCode::Tab).await;
+    assert_ne!(name(&host), first);
+    host_key(&mut host, KeyCode::BackTab, KeyModifiers::SHIFT).await;
+    assert_eq!(name(&host), "user-name");
+    host_key_plain(&mut host, KeyCode::Tab).await;
+    host_type(&mut host, "-v2").await;
+    let edited = name(&host);
+    assert!(edited.ends_with("-v2"));
+    host_key(&mut host, KeyCode::Tab, KeyModifiers::SHIFT).await;
+    assert_eq!(name(&host), edited);
+    host_key_plain(&mut host, KeyCode::Tab).await;
+    let proposed = name(&host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let form = menu(&host).checkout.as_ref().unwrap();
+    let path = PathBuf::from(form.review.as_ref().unwrap().plan.destination());
+    paint(&mut host);
+    for code in [KeyCode::Tab, KeyCode::BackTab] {
+        host_key_plain(&mut host, code).await;
+        assert_eq!(name(&host), proposed);
+        assert!(menu(&host).checkout.as_ref().unwrap().review.is_some());
+    }
+    assert!(!path.exists());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(menu(&host).checkout.is_none() && !path.exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn worktree_profile_separates_the_name_message_and_review_from_project_navigation() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    init(&f, "");
+    host.state.keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "dialog.worktree.generate":"f6","dialog.move_session.new":"f6",
+        "dialog.move_session.move":"f2","dialog.move_session.refresh":"f3",
+        "dialog.move_session.delete":false
+    }}"#,
+    )
+    .unwrap();
+    submit_draft(&mut host, "/worktrees").await;
+    let list = fork_picker::draw(&mut host, 120, 32);
+    assert!(
+        list.contains("F6 stage") && list.contains("Ctrl+N create"),
+        "{list}"
+    );
+    assert!(!list.contains("Ctrl+D review removal"));
+    host_key(&mut host, KeyCode::Char('a'), KeyModifiers::CONTROL).await;
+    assert!(menu(&host).checkout.is_none());
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    assert!(fork_picker::draw(&mut host, 120, 32).contains("F6 Suggest name"));
+    host_key_plain(&mut host, KeyCode::Tab).await;
+    assert!(menu(&host).checkout.as_ref().unwrap().name.is_empty());
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    let name = menu(&host).checkout.as_ref().unwrap().name.clone();
+    validate_worktree_name(&name).unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    host_type(&mut host, "private draft").await;
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    let form = menu(&host).checkout.as_ref().unwrap();
+    let stage = form.stage.as_ref().unwrap();
+    assert!(stage.editing && stage.text.as_str() == "private draft");
+    assert_eq!(form.name, name);
+    host_key_plain(&mut host, KeyCode::Tab).await;
+    assert!(
+        !menu(&host)
+            .checkout
+            .as_ref()
+            .unwrap()
+            .stage
+            .as_ref()
+            .unwrap()
+            .editing
+    );
+    host_key_plain(&mut host, KeyCode::F(6)).await;
+    assert_ne!(menu(&host).checkout.as_ref().unwrap().name, name);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(
+        menu(&host)
+            .checkout
+            .as_ref()
+            .unwrap()
+            .stage
+            .as_ref()
+            .unwrap()
+            .text
+            .as_str(),
+        "private draft"
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

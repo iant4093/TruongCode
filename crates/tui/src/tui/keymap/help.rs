@@ -19,17 +19,28 @@ impl Keymap {
         self.bound_in(Stroke::PLAIN_ENTER, super::Scope::Find) == Some(Action::FindNext)
     }
 
-    fn modal_shortcut(&self, action: Action, key: crossterm::event::KeyEvent) -> bool {
+    pub(in crate::tui) fn modal_shortcut(
+        &self,
+        action: Action,
+        key: crossterm::event::KeyEvent,
+    ) -> bool {
         key.kind == crossterm::event::KeyEventKind::Press
             && self.active(action).contains(&Stroke::pressed(key, false))
     }
 
-    fn modal_hint(&self, action: Action) -> Option<String> {
+    pub(in crate::tui) fn modal_hint(&self, action: Action) -> Option<String> {
         self.active(action).first().map(|key| key.label(""))
     }
 
     pub(in crate::tui) fn permission_shortcut(&self, key: crossterm::event::KeyEvent) -> bool {
         self.modal_shortcut(Action::PermissionFullscreen, key)
+    }
+
+    pub(in crate::tui) fn mcp_toggle_hint(&self, filtering: bool) -> Option<String> {
+        self.active(Action::McpToggle)
+            .into_iter()
+            .find(|key| !filtering || *key != Stroke::MCP_SPACE)
+            .map(|key| key.label(""))
     }
 
     pub(in crate::tui) fn permission_hint(&self) -> Option<String> {

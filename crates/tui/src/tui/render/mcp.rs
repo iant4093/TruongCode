@@ -149,7 +149,7 @@ pub(super) fn prepare(area: Rect, menu: &mut Picker, idle: bool) {
     let Some(row) = menu
         .rows
         .get(index)
-        .filter(|row| idle && row.issue.is_some() && !menu.working)
+        .filter(|_| idle && !menu.working && !menu.filter_rejected && !menu.paste_blocked)
     else {
         menu.disarm_help();
         return;
@@ -388,7 +388,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, 
         lines.push(Line::styled(
             if menu.status_only() {
                 "Live status · /mcps manages global servers from an idle chat"
-            } else if menu.painted.is_some() {
+            } else if menu.can_diagnose() {
                 "Ctrl+D Troubleshoot · changes last until reload or workspace switch"
             } else if menu.selection().is_some_and(|row| row.issue.is_some()) {
                 "Enlarge to review server details"

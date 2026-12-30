@@ -67,6 +67,16 @@ fn filtered_rows(
         .then_some(lines)
 }
 
+pub(super) fn memory_removal_title(state: &AppState) -> String {
+    state
+        .keymap
+        .modal_hint(crate::tui::keymap::Action::StashDelete)
+        .map_or_else(
+            || "Press Del again to remove".to_owned(),
+            |key| format!("Press Del or {key} again to remove"),
+        )
+}
+
 pub(super) fn draw_memory_search(
     frame: &mut Frame,
     area: Rect,
@@ -97,7 +107,7 @@ pub(super) fn draw_memory_search(
         lines.len() as u16 + 2,
     );
     let title = if deleting {
-        "Press Del or Ctrl+D again to remove".to_owned()
+        memory_removal_title(state)
     } else {
         format!(
             "Memory · Find · {} of {}",

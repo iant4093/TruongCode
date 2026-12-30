@@ -3090,3 +3090,75 @@ fn activity_binding_validation_protects_review_paging_and_cross_panel_controls()
         None
     );
 }
+
+#[test]
+fn worktree_bindings_preserve_contextual_defaults_and_never_translate_a_confirmation() {
+    use Action::*;
+    use KeyCode::*;
+    let map = state(
+        r#"{"keybinds":{
+        "dialog.worktree.generate":"f6","dialog.move_session.new":"f6",
+        "dialog.move_session.move":"f2","dialog.move_session.refresh":"f3",
+        "dialog.move_session.delete":"f7"
+    }}"#,
+    )
+    .keymap;
+    let plain = |code| KeyEvent::new(code, NONE);
+    let ctrl = |ch| KeyEvent::new(Char(ch), CTRL);
+    for (action, default, mapped) in [
+        (WorktreeNew, ctrl('a'), F(6)),
+        (WorktreeMove, ctrl('m'), F(2)),
+        (WorktreeRefresh, plain(F(5)), F(3)),
+        (WorktreeDelete, ctrl('d'), F(7)),
+    ] {
+        assert_eq!(map.worktree_key(default), None);
+        assert_eq!(map.worktree_key(plain(mapped)), Some(default));
+        assert_eq!(
+            map.revised(action, None).unwrap().worktree_key(default),
+            Some(default)
+        );
+        let repeated = KeyEvent::new_with_kind(mapped, NONE, KeyEventKind::Repeat);
+        assert_eq!(
+            map.worktree_key(repeated).unwrap().kind,
+            KeyEventKind::Repeat
+        );
+        for token in [
+            "<leader>n",
+            "ctrl+n",
+            "ctrl+y",
+            "delete",
+            "enter",
+            "tab",
+            "esc",
+            "ctrl+alt+a",
+            "y",
+            "up",
+            "ctrl+u",
+        ] {
+            assert!(action.parse(token).is_none(), "{action:?} accepted {token}");
+        }
+    }
+    assert!(map.modal_shortcut(WorktreeGenerate, plain(F(6))));
+    assert!(!map.modal_shortcut(WorktreeGenerate, plain(Tab)));
+    assert_eq!(map.worktree_key(ctrl('r')), None);
+    for code in [Tab, Enter, Char('y'), Esc] {
+        assert_eq!(map.worktree_key(plain(code)), Some(plain(code)));
+    }
+    assert_eq!(map.worktree_key(ctrl('n')), Some(ctrl('n')));
+    assert!(map
+        .revised(WorktreeNew, Some(&map.active(WorktreeMove)))
+        .is_none());
+    let exact = map
+        .revised(WorktreeMove, Some(&[Stroke::MOVE_REVIEW]))
+        .unwrap();
+    assert_eq!(exact.modal_hint(WorktreeMove).as_deref(), Some("Ctrl+M"));
+    assert_eq!(exact.worktree_key(plain(Enter)), Some(plain(Enter)));
+    assert!(Stroke::parse("ctrl+m").is_none());
+    assert!(WorktreeNew.parse("ctrl+m").is_none());
+    let disabled=state(r#"{"keybinds":{"dialog.worktree.generate":false,"dialog.move_session.delete":false,"dialog.move_session.refresh":false}}"#).keymap;
+    assert!(!disabled.modal_shortcut(WorktreeGenerate, plain(Tab)));
+    assert!(disabled.modal_hint(WorktreeDelete).is_none());
+    for key in [ctrl('d'), ctrl('r'), plain(F(5))] {
+        assert_eq!(disabled.worktree_key(key), None);
+    }
+}

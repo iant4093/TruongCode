@@ -17,9 +17,22 @@ impl Stroke {
         leader: false,
     };
 
+    pub(super) const MCP_SPACE: Self = Self {
+        code: KeyCode::Char(' '),
+        mods: Mods::NONE,
+        leader: false,
+    };
+
     pub(super) const ESCAPE: Self = Self {
         code: KeyCode::Esc,
         ..Self::PLAIN_ENTER
+    };
+    // Enhanced terminals may report a physical Ctrl+M. Never accept a
+    // plain carriage return as a substitute, including in a key profile.
+    pub(super) const MOVE_REVIEW: Self = Self {
+        code: KeyCode::Char('m'),
+        mods: Mods::CONTROL,
+        leader: false,
     };
     const PALETTE: Self = Self {
         code: KeyCode::Char('p'),
@@ -237,6 +250,12 @@ impl Stroke {
         if self == Self::ESCAPE {
             return Some("escape".into());
         }
+        if self == Self::MCP_SPACE {
+            return Some("space".into());
+        }
+        if self == Self::MOVE_REVIEW {
+            return Some("ctrl+m".into());
+        }
         if self == Self::PALETTE {
             return Some("ctrl+p".into());
         }
@@ -255,6 +274,18 @@ impl Stroke {
                 "Only changes the permission prompt layout.",
                 &[2, 3, 4, 5, 6, 7, 10],
             ),
+            Action::McpToggle => (
+                "Opens a connection review. Space is text inside a search.",
+                &[2, 3, 4, 6, 7, 10],
+            ),
+            Action::ModelConnect => (
+                "Only opens a provider review in the model picker.",
+                &[2, 3, 4, 6, 7, 10],
+            ),
+            Action::StashDelete => (
+                "Only in the memory stash. Delete stays available.",
+                &[2, 3, 4, 6, 7],
+            ),
             Action::ModelFavorite => (
                 "Only adds or removes a favorite in the model picker.",
                 &[2, 3, 4, 6, 7, 10],
@@ -265,12 +296,20 @@ impl Stroke {
             ),
             _ => return None,
         };
-        let find = Self {
-            code: KeyCode::Char('f'),
-            mods: Mods::CONTROL,
-            leader: false,
+        let primary = if action == Action::McpToggle {
+            Self::MCP_SPACE
+        } else {
+            Self {
+                code: KeyCode::Char(match action {
+                    Action::ModelConnect => 'a',
+                    Action::StashDelete => 'd',
+                    _ => 'f',
+                }),
+                mods: Mods::CONTROL,
+                leader: false,
+            }
         };
-        let keys = std::iter::once(find).chain(functions.iter().map(|&n| Self {
+        let keys = std::iter::once(primary).chain(functions.iter().map(|&n| Self {
             code: KeyCode::F(n),
             mods: Mods::NONE,
             leader: false,
@@ -324,6 +363,23 @@ impl Stroke {
             return self.leader
                 && self.mods.is_empty()
                 && matches!(self.code, KeyCode::Char('a'..='z'));
+        }
+        if matches!(
+            action.scope(),
+            super::Scope::Worktree | super::Scope::WorktreeName
+        ) {
+            return !self.leader
+                && match (self.code, self.mods) {
+                    (KeyCode::Char('a'), Mods::CONTROL) => action == Action::WorktreeNew,
+                    (KeyCode::Char('m'), Mods::CONTROL) => action == Action::WorktreeMove,
+                    (KeyCode::Char('d'), Mods::CONTROL) => action == Action::WorktreeDelete,
+                    (KeyCode::Char('r'), Mods::CONTROL) | (KeyCode::F(5), Mods::NONE) => {
+                        action == Action::WorktreeRefresh
+                    }
+                    (KeyCode::Tab, Mods::NONE) => action == Action::WorktreeGenerate,
+                    (KeyCode::F(2..=4 | 6..=7 | 10), Mods::NONE) => true,
+                    _ => false,
+                };
         }
         if matches!(action.scope(), super::Scope::Workers | super::Scope::Jobs) {
             // Keep paging, history, details, output copying, refresh, switching
@@ -519,6 +575,9 @@ impl Stroke {
     }
 
     pub(super) fn label(self, leader: &str) -> String {
+        if self == Self::MCP_SPACE {
+            return "Space".into();
+        }
         let mut label = String::new();
         if self.leader {
             label.push_str(leader);

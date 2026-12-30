@@ -1785,9 +1785,9 @@
 .md-formula-host::part(copy):focus-visible { outline: 2px solid var(--info-text); outline-offset: -2px; }
 
 /* Show the searchable spelling at its true width while Find highlights it. */
-:is(.workbench-scroll-wrap:has(> .session-find-bar), .file-viewer-panel:has(.file-find-bar))
+:is(.workbench-scroll-wrap[data-session-find], .file-viewer-panel:has(.file-find-bar))
   .md-formula[data-view="rendered"] > .md-formula-text { position: static; color: inherit; pointer-events: auto; }
-:is(.workbench-scroll-wrap:has(> .session-find-bar), .file-viewer-panel:has(.file-find-bar))
+:is(.workbench-scroll-wrap[data-session-find], .file-viewer-panel:has(.file-find-bar))
   .md-formula[data-view="rendered"] > .md-formula-host { display: none; }
 
 .md-body h1,
@@ -2278,7 +2278,7 @@ html[data-resolved-scheme='light'] .md-body th {
 
 /* The original controls stay inside their own run. Give the whole scroll
    region back to Find so no match can end up under a pinned heading. */
-.workbench-scroll-wrap:not(:has(> .session-find-bar)) > .workbench-scroll
+.workbench-scroll-wrap:not([data-session-find]) > .workbench-scroll
   .tool-timeline[data-tool-group] > .tool-summary-row {
   position: sticky;
   top: calc(0px - var(--transcript-inset, 0px));
@@ -17269,9 +17269,10 @@ html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[ari
   color: var(--danger-text, #f08a82);
 }
 
-/* A first-row match cannot scroll out from under an absolute search bar.
-   Reserve its actual height and keep Jump to latest in the same row. */
-.workbench-scroll-wrap:has(> .session-find-bar) {
+/* Reserve the bar's height and keep Jump to latest in the same row.
+   Read the open state from the wrapper. A :has() check on the inserted
+   bar makes WebKit revisit every turn even on a plain transcript. */
+.workbench-scroll-wrap[data-session-find] {
   flex-direction: column;
   min-height: 94px;
 }
@@ -17301,7 +17302,7 @@ html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[ari
 
 /* Keep the query editable beside a long counter in a narrow chat column. */
 @container workbench-shell (max-width: 400px) {
-  .workbench-scroll-wrap:has(> .session-find-bar) { min-height: 120px; }
+  .workbench-scroll-wrap[data-session-find] { min-height: 120px; }
   .workbench-scroll-wrap > .session-find-bar { margin-right: 6px; }
 
   .session-find-bar {

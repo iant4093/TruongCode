@@ -681,6 +681,37 @@ describe('Sidebar — Inbox remembered groups + lazy new-thread draft (T71)', ()
     expect(toggle('drafts').getAttribute('aria-expanded')).toBe('true');
     expect(draftCard()).not.toBeNull();
   });
+
+  it('shares the current project name, counts and independent choice flags across renamed draft rows', () => {
+    const props = render({
+      activeSessionId: null,
+      newThreadDraft: {
+        text: '', imageCount: 1, fileCount: 2, quoteCount: 1, projectName: 'aurora', active: true,
+        flags: ['Model: Example', 'Model: Example', '2 files', ''],
+      },
+      projectNames: new Map([[AURORA, 'Night shift'], [BOREALIS, 'Evening']]),
+    });
+    const card = draftCard()!;
+    expect(card.title).toBe('New thread draft · 1 image · 2 files · 1 quote · Model: Example — Draft in Night shift');
+    expect(card.querySelector('[data-testid="inbox-draft-flags"]')?.textContent).toBe('Model: Example');
+    expect(card.querySelector('.inbox-row-choice')?.textContent).toBe('1 image · 2 files · 1 quote · Model: Example');
+    expect(card.querySelector('[data-testid="inbox-draft-count"]')?.textContent).toBe('4');
+    expect(card.querySelector('[data-testid="inbox-draft-count"]')?.getAttribute('aria-hidden')).toBe('true');
+    expect(card.getAttribute('aria-description')).toBe('Open the draft');
+    expect(card.getAttribute('aria-current')).toBe('true');
+    expect(card.dataset.projectPath).toBe(AURORA);
+    expect(inboxRow('recent-1')?.title).toContain('Night shift');
+    expect(inboxRow('b-recent')?.title).toContain('Evening');
+    expect(inboxRow('b-recent')?.dataset.projectPath).toBe(BOREALIS);
+    const saved = container.querySelector<HTMLButtonElement>('[data-testid="inbox-draft-row-draft-session"]')!;
+    expect(saved.title).toContain('Night shift');
+    act(() => { saved.click(); card.click(); });
+    expect(props.onSelectSession).toHaveBeenCalledWith('draft-session');
+    expect(props.onOpenNewThreadDraft).toHaveBeenCalledTimes(1);
+    render({ ...props, projectNames: new Map([[AURORA, 'Morning']]) });
+    expect(draftCard()?.title).toContain('Draft in Morning');
+    expect(inboxRow('b-recent')?.title).toContain('borealis');
+  });
 });
 
 describe('Inbox — T78 background Stop pending state', () => {

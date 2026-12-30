@@ -170,6 +170,7 @@ pub(super) fn draw(
             lines.push(Line::styled(tail_display(text, width), theme.muted_style()));
         }
     }
+    let worktree_hint;
     let hint = if menu.loading() {
         "Checking project worktrees · Esc cancels"
     } else if let Some(error) = menu.scope_error {
@@ -187,7 +188,17 @@ pub(super) fn draw(
     } else if menu.projects.is_some() {
         "← or Esc returns to projects · Enter opens the selected checkout"
     } else if menu.list == WorkspaceList::Worktrees {
-        "Ctrl+A stage · Ctrl+N create · Ctrl+D review removal"
+        use crate::tui::keymap::Action;
+        let mut keys = Vec::new();
+        if let Some(stage) = state.keymap.modal_hint(Action::WorktreeNew) {
+            keys.push(format!("{stage} stage"));
+        }
+        keys.push("Ctrl+N create".to_owned());
+        if let Some(remove) = state.keymap.modal_hint(Action::WorktreeDelete) {
+            keys.push(format!("{remove} review removal"));
+        }
+        worktree_hint = keys.join(" · ");
+        &worktree_hint
     } else {
         "Drafts and attachments stay with each project"
     };

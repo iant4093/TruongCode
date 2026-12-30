@@ -19,6 +19,7 @@ mod profile_tests;
 mod store;
 #[cfg(test)]
 mod tests;
+mod worktree;
 
 use self::bindings::Stroke;
 use super::media::pip::Control as PipControl;
@@ -142,6 +143,7 @@ actions! {
     StashPrompt => ("prompt.stash","Stash prompt","f9"),
     RestorePrompt => ("prompt.stash.pop","Restore latest stashed prompt","shift+f9"),
     StashList => ("prompt.stash.list","Browse drafts","f10,shift+f10"),
+    StashDelete => ("stash.delete","Stash · Review memory draft removal","ctrl+d"),
     Fork => ("session.fork","Review a fork point","<leader>b"),
     Recent => ("model.cycle_recent","Next recent model","f2"),
     RecentReverse => ("model.cycle_recent_reverse","Previous recent model","shift+f2"),
@@ -166,6 +168,11 @@ actions! {
     Move => ("session.move","Review moving this chat","none"),
     Open => ("open.menu","Browse projects","<leader>p"),
     Worktrees => ("worktree.list","Browse worktrees","<leader>w"),
+    WorktreeNew => ("dialog.move_session.new","Worktrees · Stage a chat in a new checkout","ctrl+a"),
+    WorktreeMove => ("dialog.move_session.move","Worktrees · Review moving the chat","none"),
+    WorktreeDelete => ("dialog.move_session.delete","Worktrees · Review removal","ctrl+d"),
+    WorktreeRefresh => ("dialog.move_session.refresh","Worktrees · Refresh checkouts","f5,ctrl+r"),
+    WorktreeGenerate => ("dialog.worktree.generate","Worktree name · Suggest a name","tab"),
     Timeline => ("session.timeline","Session timeline","none"),
     Find => ("session.find","Find messages","ctrl+f"),
     FindNext => ("session.find.next","Find · Next match","f3"),
@@ -177,6 +184,7 @@ actions! {
     PickerHome => ("dialog.select.home","Pickers · First item","home"),
     PickerEnd => ("dialog.select.end","Pickers · Last item","end"),
     ModelFavorite => ("model.dialog.favorite","Models · Add or remove a favorite","ctrl+f"),
+    ModelConnect => ("model.dialog.provider","Models · Connect the selected provider","ctrl+a"),
     SessionPin => ("session.pin.toggle","Sessions · Pin or unpin the selected chat","ctrl+f"),
     PermissionFullscreen => ("permission.prompt.fullscreen","Permission prompt · Toggle full screen","ctrl+f"),
     Diff => ("diff.open","Review session edits","none"),
@@ -191,6 +199,7 @@ actions! {
     Variants => ("variant.list","Choose reasoning effort","none"),
     Skills => ("prompt.skills","Browse skills","f5"),
     Mcp => ("mcp.list","MCP manager","none"),
+    McpToggle => ("dialog.mcp.toggle","MCP · Review connecting or disconnecting","none"),
     Connect => ("provider.connect","Connect a provider","none"),
     Diagnostics => ("diagnostics.list","Browse diagnostics","<leader>l"),
     Jobs => ("jobs.list","Inspect background shells","none"),
@@ -278,10 +287,14 @@ enum Scope {
     Find,
     Permission,
     Models,
+    Stash,
+    Mcp,
     Sessions,
     Picker,
     Workers,
     Jobs,
+    Worktree,
+    WorktreeName,
     Autocomplete,
     KeyBrowser,
     Pip,
@@ -330,6 +343,11 @@ impl Action {
         match self {
             Self::PipToggle | Self::PipExpand | Self::PipClose => Scope::Pip,
             Self::QueueUndo | Self::QueueDelete => Scope::Queue,
+            Self::WorktreeNew
+            | Self::WorktreeMove
+            | Self::WorktreeDelete
+            | Self::WorktreeRefresh => Scope::Worktree,
+            Self::WorktreeGenerate => Scope::WorktreeName,
             Self::WorkerUp | Self::WorkerDown | Self::WorkerSelect | Self::WorkerStop => {
                 Scope::Workers
             }
@@ -337,7 +355,9 @@ impl Action {
             Self::BusySteer => Scope::Busy,
             Self::QueuedSteer => Scope::EmptyBusy,
             Self::FindNext | Self::FindPrevious => Scope::Find,
-            Self::ModelFavorite => Scope::Models,
+            Self::ModelFavorite | Self::ModelConnect => Scope::Models,
+            Self::StashDelete => Scope::Stash,
+            Self::McpToggle => Scope::Mcp,
             Self::SessionPin => Scope::Sessions,
             Self::PickerPrevious
             | Self::PickerNext
@@ -377,12 +397,26 @@ impl Action {
             || self == Self::Leader
                 && matches!(
                     other.scope(),
-                    Scope::Queue | Scope::Autocomplete | Scope::Workers | Scope::Jobs
+                    Scope::Queue
+                        | Scope::Autocomplete
+                        | Scope::Workers
+                        | Scope::Jobs
+                        | Scope::Worktree
+                        | Scope::WorktreeName
+                        | Scope::Stash
+                        | Scope::Mcp
                 )
             || other == Self::Leader
                 && matches!(
                     self.scope(),
-                    Scope::Queue | Scope::Autocomplete | Scope::Workers | Scope::Jobs
+                    Scope::Queue
+                        | Scope::Autocomplete
+                        | Scope::Workers
+                        | Scope::Jobs
+                        | Scope::Worktree
+                        | Scope::WorktreeName
+                        | Scope::Stash
+                        | Scope::Mcp
                 )
     }
 
@@ -442,6 +476,9 @@ impl Action {
             // Ctrl+P belongs to the built-in palette elsewhere and is
             // intentionally rejected by the generic shortcut parser.
             Self::PickerPrevious => self.parse("up,ctrl+p"),
+            // As with Ctrl+P, keep this default out of the global parser.
+            Self::WorktreeMove => Some(vec![Stroke::MOVE_REVIEW]),
+            Self::McpToggle => Some(vec![Stroke::MCP_SPACE]),
             Self::AutocompleteHide => Some(vec![Stroke::ESCAPE]),
             Self::AutocompleteSelect | Self::WorkerSelect | Self::JobSelect => {
                 Some(vec![Stroke::PLAIN_ENTER])
@@ -461,7 +498,11 @@ impl Action {
         }
         let mut keys: Vec<Stroke> = Vec::new();
         for key in raw.split(',') {
-            let key = if matches!(
+            let key = if self == Self::McpToggle && key.eq_ignore_ascii_case("space") {
+                Stroke::MCP_SPACE
+            } else if self == Self::WorktreeMove && key.eq_ignore_ascii_case("ctrl+m") {
+                Stroke::MOVE_REVIEW
+            } else if matches!(
                 self.scope(),
                 Scope::Autocomplete | Scope::Picker | Scope::Workers | Scope::Jobs
             ) {

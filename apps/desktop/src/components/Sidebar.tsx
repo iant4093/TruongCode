@@ -115,16 +115,15 @@ import {
   withGroupRevealed,
   withGroupToggled,
 } from '../lib/sidebarCollapse';
-import { newThreadDraftPresentation } from '../lib/newThreadDraft';
+import { NEW_THREAD_DRAFT_FALLBACK_TITLE, newThreadDraftPresentation } from '../lib/newThreadDraft';
+import { draftDetailsForSession, type DraftCounts, type SessionAttachments } from '../lib/draftPresentation';
 
 export type ShellPhase = 'loading' | 'setup' | 'ready';
 
 /** T71: the in-progress ephemeral new-thread draft shown as one tree row. */
-export interface SidebarNewThreadDraft {
-  /** Draft text (may be empty when only images/quotes/non-default choices started it). */
+export interface SidebarNewThreadDraft extends DraftCounts {
+  /** Draft text can be empty when only attachments or non-default choices started it. */
   text: string;
-  imageCount: number;
-  quoteCount: number;
   /** Non-default selection labels for the tooltip (e.g. `Accept edits`). */
   flags: readonly string[];
   /** The ephemeral new-thread composer is the displayed workbench thread. */
@@ -158,6 +157,7 @@ function SidebarImpl({
   layout = 'side',
   /** T66: local composer drafts (`session:<id>` / `new`) for the Drafts group. */
   drafts = {},
+  sessionAttachments,
   /** T66: root sessions waiting on a permission/question (Needs attention). */
   waitingSignals = [],
   /** T66: raw active-board sessions (children + archived included) for the Inbox. */
@@ -232,6 +232,7 @@ function SidebarImpl({
    * composer is untouched. Shown as one draft row in the rail and Inbox.
    */
   newThreadDraft?: SidebarNewThreadDraft | null;
+  sessionAttachments?: SessionAttachments;
   /** T62: `all` groups every visible project; `current` lists the active one. */
   scope?: SidebarScope;
   /** Fallback project list from `list_projects` (when overview is absent). */
@@ -413,6 +414,8 @@ function SidebarImpl({
             sessions: allSessions ?? sessions,
             overview,
             projects,
+            projectNames,
+            sessionAttachments,
             workspacePath,
             pinnedIds,
             archivedIds,
@@ -429,6 +432,7 @@ function SidebarImpl({
             // choices); fall back to the legacy text-only rule when absent.
             newThreadDraft: resolvedNewThreadDraft?.text ?? (activeSessionId === null ? drafts.new ?? null : null),
             newThreadStarted: resolvedNewThreadDraft !== null,
+            newThreadAttachments: resolvedNewThreadDraft,
             newThreadFlags: resolvedNewThreadDraft?.flags ?? [],
           })
         : null,
@@ -438,6 +442,8 @@ function SidebarImpl({
       sessions,
       overview,
       projects,
+      projectNames,
+      sessionAttachments,
       workspacePath,
       pinnedIds,
       archivedIds,
@@ -761,6 +767,8 @@ function SidebarImpl({
     const label = projectNames?.get(row.workspacePath) ?? row.projectName;
     const projectSuffix = isAllScope && label.length ? ' · ' + label : '';
     const { session: { id, created_at, parent_id }, workspacePath: path } = row;
+    const attachments = path === workspacePath && draftDetailsForSession(sessionAttachments, path, row.session);
+    const draftSuffix = attachments ? ' · Draft · ' + attachments.label : '';
     const identity = JSON.stringify([path, id, created_at, parent_id]);
     rowHandlers.set(identity, pick.handle);
     return (
@@ -772,7 +780,7 @@ function SidebarImpl({
         id={id}
         path={path}
         title={title}
-        detail={loading ? 'Opening…' : sessionMeta(row.session, now) + projectSuffix}
+        detail={loading ? 'Opening…' : sessionMeta(row.session, now) + projectSuffix + draftSuffix}
         child={row.isChild}
         depth={row.depth}
         active={active}
@@ -795,22 +803,13 @@ function SidebarImpl({
   /** T71: one quiet "New thread" draft row (text / staged content / choices). */
   function renderNewThreadDraftRow() {
     if (resolvedNewThreadDraft === null) return null;
-    const presentation = newThreadDraftPresentation({
-      text: resolvedNewThreadDraft.text,
-      imageCount: resolvedNewThreadDraft.imageCount,
-      quoteCount: resolvedNewThreadDraft.quoteCount,
-      flags: resolvedNewThreadDraft.flags,
-    });
-    const flagsText =
-      resolvedNewThreadDraft.flags.length > 0
-        ? ` · ${resolvedNewThreadDraft.flags.join(' · ')}`
-        : '';
+    const presentation = newThreadDraftPresentation(resolvedNewThreadDraft);
     const detailText = presentation.detail.length > 0 ? ` · ${presentation.detail}` : '';
-    const projectText =
-      resolvedNewThreadDraft.projectName.length > 0 &&
-      resolvedNewThreadDraft.projectName !== 'No workspace'
-        ? ` · ${resolvedNewThreadDraft.projectName}`
-        : '';
+    const draftText = presentation.title === NEW_THREAD_DRAFT_FALLBACK_TITLE
+      ? '' : ` — ${NEW_THREAD_DRAFT_FALLBACK_TITLE}`;
+    const name = alias ?? resolvedNewThreadDraft.projectName;
+    const projectText = name && (alias || name !== 'No workspace') ? ` · ${name}` : '';
+    const label = `${presentation.title}${detailText}${draftText}${projectText}`;
     return (
       <div
         className="session-row-wrap new-thread-draft-wrap"
@@ -823,9 +822,11 @@ function SidebarImpl({
             resolvedNewThreadDraft.active ? ' is-active' : ''
           }`}
           aria-current={resolvedNewThreadDraft.active ? 'true' : undefined}
+          aria-label={label}
+          aria-description="Open the draft"
           data-testid="sidebar-new-thread-draft-row"
           data-draft-key="new"
-          title={`${presentation.title}${detailText}${flagsText} — New thread draft${projectText} · click to open the draft`}
+          title={`${label} · click to open the draft`}
           disabled={!ready || pending || locked}
           {...middleClose(workspacePath, resolvedNewThreadDraft.active && dismissRow
             ? () => dismissRow({ id: null, workspace: workspacePath }) : undefined)}
@@ -999,6 +1000,7 @@ function SidebarImpl({
         {inboxMode && inboxModel !== null ? (
           <InboxList
             model={inboxModel}
+            compactDrafts={sidebarWidth < 280}
             view={view}
             ready={ready}
             locked={locked}

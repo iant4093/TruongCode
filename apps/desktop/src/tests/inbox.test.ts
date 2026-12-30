@@ -93,6 +93,30 @@ describe('inboxDraftSnippet', () => {
 });
 
 describe('buildInboxModel — grouping and priority', () => {
+  it('keeps a files-only root in Drafts with its chat title and without leaking counts to a replacement', () => {
+    const root = session();
+    const tray = { workspace: AURORA, created: root.created_at, imageCount: 1, fileCount: 2, quoteCount: 1 };
+    const state = input({ sessions: [root], sessionAttachments: new Map([[root.id, tray]]), unreadIds: [root.id] });
+    const result = buildInboxModel(state);
+    expect(result.drafts).toHaveLength(1);
+    expect(result.drafts[0]).toMatchObject({
+      sessionId: root.id, snippet: root.title, draft: '', attachments: { total: 4, label: '1 image · 2 files · 1 quote' },
+    });
+    expect(result.needs).toEqual([]);
+    expect(unseenIdsOf(result)).toEqual([root.id]);
+    for (const override of [
+      { sessions: [session({ created_at: root.created_at + 1 })] },
+      { sessions: [root, session({ created_at: root.created_at + 1 })] },
+      { sessions: [session({ parent_id: 'child' })] },
+      { workspacePath: BOREALIS }, { sessions: [], overview: overview([home(AURORA)]) },
+      { pendingDeletedIds: [root.id] }, { archivedIds: [root.id] }, { hiddenIds: [root.id] },
+    ]) {
+      expect(buildInboxModel({ ...state, ...override }).drafts).toEqual([]);
+    }
+    const text = buildInboxModel({ ...state, drafts: { 'session:a-1': 'Existing text' } });
+    expect(text.drafts[0]).toMatchObject({ snippet: 'Existing text', attachments: { total: 4, label: '1 image · 2 files · 1 quote' } });
+  });
+
   it('partitions sessions into Drafts → Needs → Working → Pinned → Recent → Archived, once each', () => {
     const board = [
       session({ id: 'draft', title: 'Draft thread', updated_at: NOW - 1 * MIN }),

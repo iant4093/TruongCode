@@ -963,6 +963,474 @@ async fn revised_credentials_and_unsupported_media_do_not_restore_even_after_a_p
     provider.shutdown();
 }
 
+fn fork_cell(host: &mut Host, needle: &str) -> (u16, u16) {
+    let page = draw(host, 110, 26);
+    let (prefix, _) = page
+        .split_once(needle)
+        .unwrap_or_else(|| panic!("missing {needle} in {page}"));
+    let at = ratatui::text::Span::raw(prefix).width() as u16;
+    (at % 110, at / 110)
+}
+
+async fn fork_mouse(host: &mut Host, kind: MouseEventKind, (column, row): (u16, u16)) {
+    host.handle_terminal_event(Event::Mouse(crossterm::event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .await;
+}
+
+async fn fork_click(host: &mut Host, p: (u16, u16)) {
+    use crossterm::event::MouseButton::Left;
+    fork_mouse(host, MouseEventKind::Down(Left), p).await;
+    fork_mouse(host, MouseEventKind::Up(Left), p).await;
+}
+
+#[tokio::test]
+async fn fork_pointer_first_highlights_then_can_only_preview_the_repainted_choice() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        let rows = two_prompts(&mut host);
+        host.state.mini_replay = mini.then_some(4);
+        host.state.composer.set_text("typed draft");
+        host.state.view.mouse_capture = true;
+        workspace_shortcut(&mut host, 'b').await;
+        for (label, expected) in [
+            ("Full session", None),
+            ("#1  first prompt", Some(rows[0].id)),
+        ] {
+            let p = fork_cell(&mut host, label);
+            fork_click(&mut host, p).await;
+            assert!(menu(&host).preview.is_none() && !menu(&host).visible);
+            assert_eq!(menu(&host).current().unwrap().before, expected);
+            assert!(host.awaiting_confirmation_frame());
+            fork_press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert!(menu(&host).preview.is_none());
+            let p = fork_cell(&mut host, &format!("› {label}"));
+            fork_click(&mut host, p).await;
+            assert!(menu(&host).preview.is_none());
+            let p = fork_cell(&mut host, label);
+            assert!(draw(&mut host, 110, 26).contains("Click again"));
+            fork_click(&mut host, p).await;
+            assert_eq!(menu(&host).preview.as_ref().unwrap().before, expected);
+            fork_press(&mut host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+            let button = fork_cell(&mut host, "Ctrl+Y fork");
+            fork_click(&mut host, button).await;
+            fork_click(&mut host, button).await;
+            assert_eq!(menu(&host).preview.as_ref().unwrap().before, expected);
+            assert_eq!(host.session_id, session);
+            fork_press(&mut host, KeyCode::Backspace, KeyModifiers::NONE).await;
+        }
+        let cell = fork_cell(&mut host, "#1  first prompt");
+        fork_mouse(&mut host, MouseEventKind::ScrollUp, cell).await;
+        assert_eq!(menu(&host).current().unwrap().before, Some(rows[2].id));
+        draw(&mut host, 110, 26);
+        fork_press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(
+            menu(&host).preview.as_ref().unwrap().before,
+            Some(rows[2].id)
+        );
+        fork_press(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert_eq!(host.state.composer.text(), "typed draft");
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        assert_eq!(
+            host.runtime.repository.load_messages(session).unwrap(),
+            rows
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn fork_pointer_rejects_interrupted_clicks_hidden_targets_and_stale_history() {
+    use crossterm::event::MouseButton::Left;
+    use MouseEventKind::{Down, Drag, Moved, Up};
+    let provider = MockAnthropic::start().await;
+    for change in [
+        "drag",
+        "movement",
+        "other",
+        "held",
+        "press twice",
+        "resize",
+        "focus",
+        "filter",
+        "paste",
+        "workspace",
+        "epoch",
+        "session",
+        "mini",
+        "history",
+        "permission",
+        "disabled",
+        "busy",
+        "modified",
+        "unpainted",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        two_prompts(&mut host);
+        host.state.composer.set_text("keep this text");
+        host.state.view.mouse_capture = true;
+        workspace_shortcut(&mut host, 'b').await;
+        let p = fork_cell(&mut host, "#1  first prompt");
+        let other = fork_cell(&mut host, "#2  second prompt");
+        fork_click(&mut host, p).await;
+        assert_eq!(menu(&host).current().unwrap().number, 1);
+        if change != "unpainted" {
+            draw(&mut host, 110, 26);
+        }
+        fork_mouse(&mut host, Down(Left), p).await;
+        match change {
+            "drag" => fork_mouse(&mut host, Drag(Left), p).await,
+            "movement" => fork_mouse(&mut host, Moved, other).await,
+            "held" => fork_press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await,
+            "press twice" => fork_mouse(&mut host, Down(Left), p).await,
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(97, 21)).await;
+                draw(&mut host, 97, 21);
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                host.handle_terminal_event(Event::FocusGained).await;
+                draw(&mut host, 110, 26);
+            }
+            "filter" => fork_press(&mut host, KeyCode::Char('p'), KeyModifiers::NONE).await,
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("private\n".into()))
+                    .await;
+                draw(&mut host, 110, 26);
+            }
+            "workspace" => host.state.workspace_root.push("other"),
+            "epoch" => host.state.transcript_epoch += 1,
+            "session" => host.state.session_id = Some(Uuid::new_v4()),
+            "mini" => host.state.mini_replay = Some(1),
+            "history" => {
+                host.runtime
+                    .repository
+                    .append_message(&Message::text(id, Role::User, "new", 10))
+                    .unwrap();
+            }
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: id,
+                action: PermissionAction::Read,
+                target: "note.txt".into(),
+                description: None,
+            }),
+            "disabled" => host.state.view.mouse_capture = false,
+            "busy" => host.state.busy = true,
+            "modified" => {
+                host.handle_terminal_event(Event::Mouse(crossterm::event::MouseEvent {
+                    kind: Up(Left),
+                    column: p.0,
+                    row: p.1,
+                    modifiers: KeyModifiers::CONTROL,
+                }))
+                .await;
+            }
+            "other" | "unpainted" => {}
+            _ => unreachable!(),
+        }
+        fork_mouse(
+            &mut host,
+            Up(Left),
+            if change == "other" { other } else { p },
+        )
+        .await;
+        if change == "permission" {
+            assert!(host
+                .state
+                .pending_permission
+                .as_ref()
+                .unwrap()
+                .answered
+                .is_none());
+        } else {
+            assert!(
+                menu(&host).preview.is_none() && menu(&host).armed.is_none(),
+                "{change}"
+            );
+            if change == "history" {
+                assert_eq!(menu(&host).warning, Some(STALE));
+            }
+        }
+        assert_eq!(host.session_id, id);
+        assert_eq!(host.state.composer.text(), "keep this text");
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn fork_pointer_tracks_a_filtered_file_badge_when_the_window_scrolls() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let rows = seed(
+        &mut host,
+        (1..=24)
+            .map(|i| {
+                let mut parts = vec![MessagePart::text(format!("saved {i}"))];
+                if i == 14 {
+                    parts.push(MessagePart::document(
+                        "application/pdf",
+                        encode_base64(b"%PDF-1.4\nok"),
+                        None,
+                    ));
+                }
+                parts
+            })
+            .collect(),
+    );
+    host.state.view.mouse_capture = true;
+    fork_press(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+    fork_press(&mut host, KeyCode::Char('b'), KeyModifiers::NONE).await;
+    host.state.handle_paste("saved");
+    host_key_plain(&mut host, KeyCode::End).await;
+    assert_eq!(menu(&host).current().unwrap().number, 1);
+    let first = fork_cell(&mut host, "1 file");
+    fork_click(&mut host, first).await;
+    let next = fork_cell(&mut host, "1 file");
+    assert_ne!(first.1, next.1);
+    let screen = draw(&mut host, 110, 26);
+    assert!(screen.contains("› #14  saved 14 · 1 file") && screen.contains("Ctrl+U clear"));
+    fork_click(&mut host, next).await;
+    let preview = menu(&host).preview.as_ref().unwrap();
+    assert_eq!(preview.before, Some(rows[26].id));
+    assert_eq!(preview.files.len(), 1);
+    let consent = fork_cell(&mut host, "Ctrl+Y fork");
+    fork_click(&mut host, consent).await;
+    fork_click(&mut host, consent).await;
+    assert!(menu(&host).preview.is_some() && !menu(&host).confirming_reuse());
+    assert_eq!(host.session_id, session);
+    assert!(host.state.composer.is_empty() && !host.state.has_files());
+    assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn fork_pointer_ignores_clipped_unavailable_and_non_list_cells() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    seed(
+        &mut host,
+        vec![
+            vec![MessagePart::text("/undo")],
+            vec![MessagePart::text("zz".repeat(100))],
+            vec![MessagePart::text(format!(
+                "short{}hidden",
+                "\u{301}".repeat(250)
+            ))],
+        ],
+    );
+    workspace_shortcut(&mut host, 'b').await;
+    for target in [
+        "#1  Unavailable",
+        "#2  zzz",
+        "#3  short",
+        "Filter prompts",
+        "Enter preview",
+    ] {
+        for _ in 0..2 {
+            let p = fork_cell(&mut host, target);
+            fork_click(&mut host, p).await;
+            assert_eq!(menu(&host).current().unwrap().before, None);
+            assert!(menu(&host).preview.is_none());
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn fork_clock_distinguishes_identical_prompts_without_filtering_or_reviewing_dates() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let m = Message::text(
+                session,
+                Role::User,
+                "same text",
+                1_704_164_640_000 + i * 60_000,
+            );
+            host.runtime.repository.append_message(&m).unwrap();
+            host.state.load_messages(std::slice::from_ref(&m));
+            ids.push(m.id);
+        }
+        host.state.mini_replay = mini.then_some(2);
+        host.state.composer.set_text("draft stays");
+        workspace_shortcut(&mut host, 'b').await;
+        let wide = draw(&mut host, 110, 26);
+        let line = |s: &str, n: usize| {
+            let start = s.find(&format!("#{n}  same text")).unwrap();
+            s[start..]
+                .split('│')
+                .next()
+                .unwrap()
+                .chars()
+                .take(98)
+                .collect::<String>()
+        };
+        assert!(wide.contains("› Full session"));
+        assert!(line(&wide, 3).contains("2024-01-02 03:06 UTC"), "{wide}");
+        assert!(line(&wide, 2).contains("2024-01-02 03:05 UTC"));
+        assert_eq!(wide.contains("03:04 UTC"), !mini);
+        assert_eq!(wide.matches(" UTC").count(), if mini { 2 } else { 3 });
+        let medium = draw(&mut host, 62, 18);
+        assert!(medium.contains("03:05 UTC") && !medium.contains("2024-01-02"));
+        let narrow = draw(&mut host, 51, 16);
+        assert!(narrow.contains("#3  same text") && !narrow.contains(" UTC"));
+        host.state.handle_paste("03:06");
+        assert!(menu(&host).matches.is_empty());
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        host.state.handle_paste("same👩‍💻e\u{301}");
+        for text in ["same👩‍💻", "same"] {
+            host_key_plain(&mut host, KeyCode::Backspace).await;
+            assert_eq!(menu(&host).query, text);
+        }
+        assert!(draw(&mut host, 110, 26).contains("Ctrl+U clear"));
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let mut key = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+            key.kind = kind;
+            assert!(host.state.fork_key(key).is_empty());
+            assert_eq!(menu(&host).query, "same");
+        }
+        fork_press(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        assert!(menu(&host).query.is_empty() && !menu(&host).visible);
+        assert_eq!(menu(&host).current().unwrap().before, None);
+        fork_press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(menu(&host).preview.is_none());
+        preview(&mut host, 2).await;
+        assert_eq!(menu(&host).preview.as_ref().unwrap().before, Some(ids[1]));
+        let review = draw(&mut host, 110, 26);
+        assert!(review.contains("Fork before prompt #2?") && !review.contains(" UTC"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.session_id, session);
+        assert_eq!(host.state.composer.text(), "draft stays");
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn fork_clock_omits_unavailable_attachments_missing_clipped_and_stale_prompts() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let pdf = MessagePart::document("application/pdf", encode_base64(b"%PDF-1.4\nok"), None);
+    let rows = seed(
+        &mut host,
+        vec![
+            vec![MessagePart::text("valid")],
+            vec![MessagePart::text("contains tui-test-key")],
+            vec![MessagePart::text("/undo")],
+            vec![pdf.clone()],
+            vec![MessagePart::text("mixed"), pdf],
+            vec![MessagePart::text("left"), MessagePart::text("right")],
+            vec![MessagePart::text("z".repeat(110))],
+            vec![MessagePart::text("missing")],
+        ],
+    );
+    host.state.prompt_times.remove(&rows[14].id);
+    workspace_shortcut(&mut host, 'b').await;
+    let page = draw(&mut host, 110, 26);
+    assert!(page.contains("#5  mixed · 1 file") && page.contains("#4  Attachments only · 1 file"));
+    assert!(page.contains("#3  Unavailable prompt") && page.contains("#2  Unavailable prompt"));
+    assert!(page.contains("#7  zzzzz") && !page.contains("tui-test-key"));
+    assert_eq!(page.matches(" UTC").count(), 1);
+    let (index, at) = host.state.prompt_times[&rows[0].id];
+    host.state
+        .prompt_times
+        .insert(rows[0].id, (index, at + 60_000));
+    assert!(!draw(&mut host, 110, 26).contains(" UTC"));
+    host.state.prompt_times.insert(rows[0].id, (index, at));
+    host.state.partial_prompts.insert(index);
+    assert!(!draw(&mut host, 110, 26).contains(" UTC"));
+    host.state.partial_prompts.remove(&index);
+    host.state.session_id = Some(Uuid::new_v4());
+    assert!(!draw(&mut host, 110, 26).contains(" UTC"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn fork_clock_rejects_ambiguous_ids_invalid_times_and_a_reloaded_owner() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let messages = two_prompts(&mut host);
+    host.state.mini_replay = Some(2);
+    workspace_shortcut(&mut host, 'b').await;
+    let review = menu(&host).review.clone();
+    let guarded = host.fork_protected().unwrap();
+    assert_eq!(draw(&mut host, 110, 26).matches(" UTC").count(), 1);
+    host.state.mini_replay = Some(4);
+    assert!(!draw(&mut host, 110, 26).contains(" UTC"));
+    host.state.mini_replay = Some(2);
+    host.state.transcript_epoch += 1;
+    assert!(!draw(&mut host, 110, 26).contains(" UTC"));
+    for change in [
+        "nil",
+        "duplicate",
+        "other",
+        "zero",
+        "negative",
+        "overflow",
+        "changed",
+    ] {
+        let mut history = messages.clone();
+        match change {
+            "nil" => history[2].id = Uuid::nil(),
+            "duplicate" => history[0].id = history[2].id,
+            "other" => history[2].session_id = Uuid::new_v4(),
+            "zero" => history[2].created_at = 0,
+            "negative" => history[2].created_at = -1,
+            "overflow" => history[2].created_at = i64::MAX,
+            _ => history[2].parts = vec![MessagePart::text("changed")],
+        }
+        let index = host.state.prompt_times[&messages[2].id].0;
+        host.state
+            .prompt_times
+            .insert(history[2].id, (index, history[2].created_at));
+        host.state.prompt_rows.insert(index, history[2].id);
+        let picker = Picker::new(
+            session,
+            review.clone(),
+            &history,
+            None,
+            &host.state,
+            &guarded,
+        );
+        host.state.overlay = Overlay::Fork(Box::new(picker));
+        let page = draw(&mut host, 110, 26);
+        assert!(
+            page.contains("#2  ") && !page.contains(" UTC"),
+            "{change}: {page}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn picker_preserves_cursor_replay_and_scroll_and_drops_stale_numeric_commands() {
     let provider = MockAnthropic::start().await;

@@ -376,7 +376,7 @@ impl Host {
             review,
             &messages,
             command,
-            self.state.mini_replay,
+            &self.state,
             &protected,
         )));
         Ok(())
@@ -405,7 +405,7 @@ impl Host {
             review,
             &messages,
             None,
-            self.state.mini_replay,
+            &self.state,
             &protected,
         ));
         // Apply the same visibility and size limits as /fork. Retain

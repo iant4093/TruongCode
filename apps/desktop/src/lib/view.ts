@@ -5,7 +5,7 @@
 // reducer lives in `workbench.ts`, host I/O in `contract.ts`.
 
 import type { ModelDto, SessionDto } from '../contract';
-import { formatRelativeTime, modelDisplayName } from './format';
+import { formatRelativeTime } from './format';
 import { modelName } from './modelLabel';
 import {
   KEYMAP_ACTIONS,
@@ -321,7 +321,7 @@ export function modelDisplayLabel(
   style: 'brief' | 'route' = 'brief',
 ): string {
   const model = models.find((entry) => entry.id === modelId);
-  if (!model) return modelDisplayName(modelId);
+  if (!model) return modelName(modelId);
   return `${providerLabel(model.provider)} / ${modelName(model, style)}`;
 }
 
@@ -344,7 +344,7 @@ export function modelOptions(
     const prefix = modelId.includes('/') ? modelId.slice(0, modelId.indexOf('/')) : '';
     options.unshift([
       modelId,
-      modelDisplayName(modelId),
+      modelName(modelId),
       providerLabel(prefix),
     ] as const);
   }

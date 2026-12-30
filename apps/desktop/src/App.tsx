@@ -593,7 +593,6 @@ import {
 } from './lib/ledger';
 import {
   describeError,
-  modelDisplayName,
   pluralize,
 } from './lib/format';
 import {
@@ -863,6 +862,7 @@ import {
   type NewThreadDraftInput,
 } from './lib/newThreadDraft';
 import { DraftRecovery } from './components/DraftRecovery';
+import { draftCounts, type DraftCounts } from './lib/draftPresentation';
 import {
   draftAt,
   draftDelivery,
@@ -1799,6 +1799,27 @@ function waitingSourcesFor(state: Pick<AppState, 'board' | 'questions' | 'secret
   ];
 }
 
+function sessionDraftCounts({ board, pendingAttachments, quotes, parkedAttachments }: AppState) {
+  const { activeSession: chat, workspacePath: workspace } = board;
+  const active = chat && chat.id === board.activeSessionId && chat.parent_id === null &&
+    (pendingAttachments.length || quotes.length);
+  if (!active && !parkedAttachments.length) return;
+  const counts = new Map<string, DraftCounts & { workspace: string; created: number }>();
+  for (const row of parkedAttachments) {
+    if (row.workspace !== workspace) continue;
+    counts.set(row.session, { workspace, created: row.created, ...draftCounts(row.files, row.quotes?.cards.length ?? 0) });
+  }
+  if (active) {
+    const created = chat.created_at;
+    const parked = counts.get(chat.id);
+    // A new quote may sit alongside files awaiting an explicit Restore.
+    const current = !pendingAttachments.length && parked?.created === created
+      ? { ...parked, quoteCount: quotes.length } : draftCounts(pendingAttachments, quotes.length);
+    counts.set(chat.id, { workspace, created, ...current });
+  }
+  return counts;
+}
+
 /**
  * T66: one snapshot of the Inbox inputs, shared by the sidebar model, the
  * palette's unseen availability and the unseen key handler so all three agree.
@@ -1827,6 +1848,7 @@ function inboxInputForState(
     runningSessionId: runningSessionIdFor(state.board),
     runningSessionIds: runningSessionIdsOf(state.board),
     drafts,
+    sessionAttachments: sessionDraftCounts(state),
     newThreadDraft: state.board.activeSessionId === null ? drafts.new ?? null : null,
   };
 }
@@ -23743,6 +23765,16 @@ export function App() {
   // the saved text for the displayed workspace, never that chat's input.
   const newThreadText = board.activeSessionId === null && !isPrivateCommand(state.draft)
     ? state.draft : draftsRef.current.new ?? '';
+  const draftModelId = board.activeSessionId === null ? baseModel(board) : newThreadMeta?.modelId;
+  const draftModelLabel = useMemo(() => {
+    if (!draftModelId) return '';
+    const row = board.models.find((model) => model.id === draftModelId);
+    return 'Model: ' + modelName(row ?? draftModelId);
+  }, [board.models, draftModelId]);
+  const sessionAttachments = useMemo(() => sessionDraftCounts(state), [
+    board.workspacePath, board.activeSessionId, board.activeSession?.id, board.activeSession?.parent_id,
+    board.activeSession?.created_at, state.pendingAttachments, state.quotes.length, state.parkedAttachments,
+  ]);
   const newThreadDraftRow = useMemo(() => {
     const active = board.activeSessionId === null;
     const defaultAccess = defaultAccessMode(fallbackAutoAccept);
@@ -23752,10 +23784,10 @@ export function App() {
       state.newThreadBaselineModelId,
       baseModel(board),
     );
+    const counts = active ? draftCounts(state.pendingAttachments, state.quotes.length) : draftCounts([], 0);
     const input: NewThreadDraftInput = {
       text: newThreadText,
-      imageCount: state.pendingAttachments.length,
-      quoteCount: state.quotes.length,
+      ...counts,
       agent: board.agent,
       defaultAgent: board.defaultAgent,
       modelId: baseModel(board),
@@ -23776,7 +23808,7 @@ export function App() {
       flags.push(
         ...newThreadChoiceFlags(input, {
           agent: `Agent: ${agentDisplayName(board.agent, board.agents)}`,
-          model: `Model: ${modelDisplayName(baseModel(board))}`,
+          model: draftModelLabel,
           access: accessModeLabel(access),
         }),
       );
@@ -23788,7 +23820,7 @@ export function App() {
         newThreadMeta.modelId.length > 0 &&
         newThreadMeta.modelId !== newThreadMeta.baselineModelId
       ) {
-        flags.push(`Model: ${modelDisplayName(newThreadMeta.modelId)}`);
+        flags.push(draftModelLabel);
       }
     }
     if (!active && savedAccessChanged) flags.push(accessModeLabel(access));
@@ -23796,8 +23828,7 @@ export function App() {
     if (effort !== undefined) flags.push(`Effort: ${effort}`);
     return {
       text: newThreadText,
-      imageCount: active ? state.pendingAttachments.length : 0,
-      quoteCount: active ? state.quotes.length : 0,
+      ...counts,
       flags: [...new Set(flags)],
       active: active && state.view === 'workbench',
       projectName: workspaceBasename(board.workspacePath),
@@ -23812,8 +23843,9 @@ export function App() {
     board.modelId,
     board.draftModelId,
     board.workspacePath,
+    draftModelLabel,
     newThreadText,
-    state.pendingAttachments.length,
+    state.pendingAttachments,
     state.quotes.length,
     state.view,
     state.accessModes,
@@ -27232,7 +27264,10 @@ export function App() {
             <>
               {sessionHeader}
               {forkOrigin}
-              <div className="workbench-scroll-wrap">
+              <div className="workbench-scroll-wrap" data-session-find={state.findOpen || undefined}>
+                {/* Keep the scroller out of :first-child as Find mounts and
+                    unmounts. WebKit otherwise restyles the entire chat. */}
+                <span hidden />
                 {state.findOpen && (
                   <FindBar
                     keymap={currentKeymap}
@@ -27765,6 +27800,7 @@ export function App() {
             // Existing-chat draft text is shown in Inbox only. The side
             // rail keeps its separate new-thread row and empty-session filter.
             drafts={inboxLayoutActive || board.activeSessionId === null ? draftsRef.current : undefined}
+            sessionAttachments={sessionAttachments}
             newThreadDraft={newThreadDraftRow}
             waitingSignals={inboxWaitingSignals}
             allSessions={board.sessions}

@@ -2,6 +2,7 @@
 // agent/model/access choices), persisted intent record, snippets and row copy.
 import { describe, expect, it } from 'vitest';
 import type { AccessMode } from '../lib/accessMode';
+import { draftCounts } from '../lib/draftPresentation';
 import {
   NEW_THREAD_DEFAULT_AGENT,
   NEW_THREAD_DRAFT_FALLBACK_TITLE,
@@ -73,6 +74,7 @@ describe('isNewThreadStarted (draft row conditions)', () => {
     expect(isNewThreadStarted(input({ text: 'Fix the sidebar' }))).toBe(true);
     expect(isNewThreadStarted(input({ imageCount: 1 }))).toBe(true);
     expect(isNewThreadStarted(input({ quoteCount: 2 }))).toBe(true);
+    expect(isNewThreadStarted(input({ fileCount: 1 }))).toBe(true);
   });
 
   it('a non-default agent, model or access mode counts as "changed stuff around"', () => {
@@ -116,6 +118,23 @@ describe('isNewThreadStarted (draft row conditions)', () => {
 });
 
 describe('newThreadDraftSnippet / presentation', () => {
+  it('classifies images, PDFs, text, folders and recordings from metadata alone', () => {
+    const files = (['image/png', 'image/webp', 'application/pdf', 'text/plain', 'text/x-directory-list', 'audio/wav'] as const)
+      .map(media_type => ({
+        media_type,
+        get name(): never { throw new Error('read a private name'); },
+        get data(): never { throw new Error('read attachment bytes'); },
+      }));
+    expect(draftCounts(files, 3)).toEqual({ imageCount: 2, fileCount: 4, quoteCount: 3 });
+  });
+
+  it('keeps attachment counts with a text snippet and each choice exactly once', () => {
+    expect(newThreadDraftPresentation({
+      text: 'Fix the parser', imageCount: 1, fileCount: 2, quoteCount: 3,
+      flags: ['2 files', 'Agent: coach', 'Agent: coach'],
+    })).toEqual({ title: 'Fix the parser', detail: '1 image · 2 files · 3 quotes · Agent: coach' });
+  });
+
   it('uses the first non-empty line collapsed and capped with an ellipsis', () => {
     expect(newThreadDraftSnippet('  \n  Fix   the sidebar\nsecond line')).toBe('Fix the sidebar');
     expect(newThreadDraftSnippet('', 20)).toBe('');

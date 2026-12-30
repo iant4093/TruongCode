@@ -316,6 +316,10 @@ impl WorkspaceMenu {
             .and_then(|&index| self.rows.get(index))
     }
 
+    pub(super) fn current_worktrees(&self) -> bool {
+        self.list == WorkspaceList::Worktrees && self.projects.is_none() && self.can_page()
+    }
+
     pub(super) fn can_page(&self) -> bool {
         self.review.is_none()
             && self.checkout.is_none()

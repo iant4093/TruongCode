@@ -281,7 +281,12 @@ fn picker_controls(
     if !model.reasoning_efforts().is_empty() {
         add("→ Effort");
     }
-    add("Ctrl+A Connect");
+    if let Some(key) = state
+        .keymap
+        .modal_hint(crate::tui::keymap::Action::ModelConnect)
+    {
+        add(&format!("{key} Connect"));
+    }
     let [next, previous] = state.favorite_cycle_keys();
     match (next, previous) {
         (Some(next), Some(prev)) => add(&format!("Chat ★ {next} next / {prev} prev")),

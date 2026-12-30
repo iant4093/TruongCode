@@ -119,6 +119,31 @@ describe('modelOptions', () => {
     expect(options).toHaveLength(3);
   });
 
+  it('retains literal IDs for missing routes whose generated names would imply free use', () => {
+    for (const id of ['openrouter/free', 'google/gemma-4-31b-it:free', 'proxy/google/gemma-4-31b-it:free',
+      'proxy/new-family:free']) {
+      expect(modelDisplayLabel([], id)).toBe(id);
+      expect(modelOptions([], id)[0].slice(0, 2)).toEqual([id, id]);
+    }
+    expect(modelDisplayLabel([], 'custom/free-writer')).toBe('Free Writer');
+  });
+
+  it('uses current pricing and authored releases while keeping retired rows out of free labels', () => {
+    const id = 'google/gemma-4-31b-it:free';
+    const offered = { ...models[0], id, provider: 'openrouter', input_cost_per_mtok: 0, output_cost_per_mtok: 0,
+      pricing_unknown: false };
+    expect(modelDisplayLabel([offered], id)).toBe('OpenRouter / Gemma 4 31B (free)');
+    const retired = { ...offered, retired_replacement: 'new' };
+    const priced = { ...offered, output_cost_per_mtok: 3 };
+    const proxy = { ...offered, provider: 'proxy', pricing_unknown: true };
+    for (const row of [retired, priced, proxy]) {
+      expect(modelDisplayLabel([row], id)).toBe(providerLabel(row.provider) + ' / Gemma 4 31B');
+    }
+    const named = { ...proxy, release: { name: 'Free Thinking', released: '2026-01-02' } };
+    expect(modelDisplayLabel([named], id)).toBe('Proxy / Free Thinking');
+    expect(modelOptions([named], id)[0]).toEqual([id, 'Free Thinking · ' + id, 'Proxy']);
+  });
+
   it('keeps raw ids as option values so model switching still sends catalog ids', () => {
     const options = modelOptions(models, 'anthropic/claude-sonnet-4-5');
     expect(options.map(([id]) => id)).toEqual([

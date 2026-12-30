@@ -826,6 +826,62 @@ describe('Sidebar — new-thread draft row (T71)', () => {
     expect(row.getAttribute('title')).toContain('Agent: coach');
   });
 
+  it('announces each staged count and distinct draft flag once, including the fallback title', () => {
+    const props = render({
+      activeSessionId: null,
+      newThreadDraft: draftText('', {
+        imageCount: 2,
+        quoteCount: 1,
+        flags: ['Agent: coach', 'Model: Example', '', 'Accept edits', 'Model: Example', '2 images'],
+        active: true,
+      }),
+    });
+    const row = draftRow()!;
+    const label = 'New thread draft · 2 images · 1 quote · Agent: coach · Model: Example · Accept edits · aurora';
+    expect(row.title).toBe(`${label} · click to open the draft`);
+    expect(row.getAttribute('aria-label')).toBe(label);
+    expect(row.getAttribute('aria-description')).toBe('Open the draft');
+    expect(row.getAttribute('aria-current')).toBe('true');
+    expect(row.querySelector('.session-row-title')?.textContent).toBe('New thread draft');
+    expect(row.querySelector('.session-row-draft-tag')?.textContent).toBe('Draft');
+    act(() => row.click());
+    expect(props.onOpenNewThreadDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves the plain draft title without flags or a workspace', () => {
+    render({ newThreadDraft: draftText('Fix the parser', { projectName: 'No workspace' }) });
+    const row = draftRow()!;
+    expect(row.title).toBe('Fix the parser — New thread draft · click to open the draft');
+    expect(row.getAttribute('aria-label')).toBe('Fix the parser — New thread draft');
+    expect(row.getAttribute('aria-description')).toBe('Open the draft');
+    expect(row.hasAttribute('aria-current')).toBe(false);
+  });
+
+  it('follows a project rename on a staged draft and keeps the selected workspace', () => {
+    const props = render({
+      newThreadDraft: draftText('Review', { imageCount: 1, fileCount: 1, quoteCount: 2 }),
+      projectNames: new Map([[AURORA, 'Design']]),
+    });
+    const text = 'Review · 1 image · 1 file · 2 quotes — New thread draft · ';
+    expect(draftRow()?.getAttribute('aria-label')).toBe(text + 'Design');
+    render({ ...props, projectNames: new Map([[AURORA, 'Tools']]) });
+    expect(draftRow()?.title).toBe(text + 'Tools · click to open the draft');
+    render({ ...props, projectNames: new Map() });
+    expect(draftRow()?.getAttribute('aria-label')).toBe(text + 'aurora');
+    act(() => draftRow()!.click());
+    expect(props.onOpenNewThreadDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it('scopes retained attachment details to the matching local root', () => {
+    const tray = { created: BOARD[0].created_at, workspace: AURORA, fileCount: 1, imageCount: 0, quoteCount: 1 };
+    const props = render({ sessionAttachments: new Map([['a-1', tray], ['b-1', tray], ['a-child', tray]]) });
+    expect(rowById('a-1')?.title).toContain('Draft · 1 file · 1 quote');
+    expect(rowById('a-child')?.title).not.toContain('1 file');
+    expect(rowById('b-1')?.title).not.toContain('1 file');
+    render({ ...props, sessionAttachments: new Map([['a-1', { ...tray, created: tray.created + 1 }]]) });
+    expect(rowById('a-1')?.title).not.toContain('1 file');
+  });
+
   it('keeps the T66 fallback: a saved `new` draft shows while no session is open', () => {
     const props = render({
       activeSessionId: null,

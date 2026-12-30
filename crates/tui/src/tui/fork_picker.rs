@@ -1,6 +1,6 @@
 //! A local fork picker. The selected prompt is restored as an unsent draft,
 //! never queued or replayed as a command. No media bytes live in the picker.
-use std::{fmt, sync::Arc};
+use std::{collections::HashMap, fmt, path::PathBuf, sync::Arc};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_core::{Message, MessagePart, Role};
@@ -12,6 +12,8 @@ use super::{
     find::timeline::Page,
     state::{AppState, Effect, NoticeKind, Overlay},
 };
+
+pub(super) mod pointer;
 
 pub(super) const STALE: &str = "This chat changed. Reopen Fork to review the current prompts.";
 pub(super) const BUSY: &str =
@@ -34,6 +36,10 @@ pub(super) struct Row {
     pub(super) label: String,
     pub(super) files: usize,
     pub(super) available: bool,
+    // A clipped label, even one with few display cells, requires keyboard navigation.
+    pub(super) pointable: bool,
+    // Display only. Never searched or forwarded to a preview or confirmation.
+    pub(super) created_at: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -56,6 +62,10 @@ pub(super) struct Reuse {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Picker {
     pub(super) session: Uuid,
+    workspace: PathBuf,
+    epoch: u64,
+    entries: usize,
+    mini: Option<usize>,
     pub(super) review: ForkReview,
     pub(super) command: Option<String>,
     pub(super) query: String,
@@ -64,6 +74,7 @@ pub struct Picker {
     pub(super) selected: usize,
     pub(super) limited: bool,
     pub(super) visible: bool,
+    pub(super) pointer: pointer::Pointer,
     pub(super) page: usize,
     pub(super) offset: usize,
     pub(super) height: usize,
@@ -137,7 +148,7 @@ impl Picker {
         review: ForkReview,
         messages: &[Message],
         command: Option<String>,
-        mini: Option<usize>,
+        state: &AppState,
         protected: &ProtectedValues,
     ) -> Self {
         let mut rows = vec![Row {
@@ -146,9 +157,11 @@ impl Picker {
             label: "Full session".into(),
             files: 0,
             available: true,
+            pointable: true,
+            created_at: None,
         }];
         let mut number = messages.iter().filter(|m| starts_turn(m)).count();
-        let mut remaining = mini.unwrap_or(usize::MAX);
+        let mut remaining = state.mini_replay.unwrap_or(usize::MAX);
         for message in messages.iter().rev() {
             if matches!(message.role, Role::User | Role::Assistant) {
                 if remaining == 0 {
@@ -164,17 +177,17 @@ impl Picker {
             }
             let prompt = prompt_text(message, protected);
             let available = prompt.is_ok();
-            let label = match prompt {
+            let summary = match prompt {
                 Err(_) => "Unavailable prompt".to_owned(),
                 Ok(text) if text.trim().is_empty() => "Attachments only".to_owned(),
-                Ok(text) => text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(240)
-                    .collect(),
+                Ok(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
             };
+            let mut chars = summary.chars();
+            let label: String = chars.by_ref().take(240).collect();
+            let pointable = available
+                && message.session_id == session
+                && !message.id.is_nil()
+                && chars.next().is_none();
             let files = message
                 .parts
                 .iter()
@@ -190,14 +203,44 @@ impl Picker {
             rows.push(Row {
                 before: Some(message.id),
                 number,
-                label,
                 files,
+                pointable,
+                created_at: (pointable
+                    && message.created_at > 0
+                    && matches!(message.parts.as_slice(), [MessagePart::Text { text }] if text == &label))
+                    .then_some(message.created_at),
+                label,
                 available,
             });
             number = number.saturating_sub(1);
         }
+        // Count only visible candidates, even in a long saved history. A
+        // repeated identifier outside the Mini window is still ambiguous.
+        let mut occurrences: HashMap<_, usize> = rows
+            .iter()
+            .filter(|row| row.pointable)
+            .filter_map(|row| row.before.map(|id| (id, 0)))
+            .collect();
+        for message in messages {
+            if let Some(n) = occurrences.get_mut(&message.id) {
+                *n += 1;
+            }
+        }
+        for row in &mut rows {
+            if row
+                .before
+                .is_some_and(|id| occurrences.get(&id) != Some(&1))
+            {
+                row.pointable = false;
+                row.created_at = None;
+            }
+        }
         Self {
             session,
+            workspace: state.workspace_root.clone(),
+            epoch: state.transcript_epoch,
+            entries: state.transcript.len(),
+            mini: state.mini_replay,
             review,
             command,
             query: String::new(),
@@ -206,6 +249,7 @@ impl Picker {
             selected: 0,
             limited: number > 0,
             visible: false,
+            pointer: Default::default(),
             page: 1,
             offset: 0,
             height: 0,
@@ -217,6 +261,35 @@ impl Picker {
             armed: None,
             warning: None,
         }
+    }
+
+    fn list_current(&self, state: &AppState) -> bool {
+        self.visible
+            && self.warning.is_none()
+            && self.preview.is_none()
+            && self.mini == state.mini_replay
+            && self.workspace == state.workspace_root
+            && self.epoch == state.transcript_epoch
+            && self.entries == state.transcript.len()
+            && state.session_id == Some(self.session)
+            && state.tab_idle()
+            && state.worker_parent.is_none()
+    }
+
+    pub(super) fn prompt_time(&self, state: &AppState, row: &Row) -> Option<i64> {
+        let id = row.before?;
+        let at = row.created_at?;
+        let &(index, current) = state.prompt_times.get(&id)?;
+        (self.list_current(state)
+            && row.available
+            && current == at
+            && state.prompt_rows.get(&index) == Some(&id)
+            && !state.partial_prompts.contains(&index)
+            && !state.prompt_folded(index)
+            && !state.media_history.contains(index)
+            && matches!(state.transcript.get(index),
+                Some(super::state::TranscriptEntry::User { text }) if text == &row.label))
+        .then_some(at)
     }
 
     pub(super) fn current(&self) -> Option<&Row> {
@@ -254,12 +327,41 @@ impl Picker {
             })
     }
 
+    fn request(&mut self, action: Action) -> Effect {
+        self.visible = false;
+        self.armed = Some(action);
+        self.pointer = Default::default();
+        Effect::ForkPicker {
+            session: self.session,
+            action,
+        }
+    }
+
+    fn request_preview(&mut self) -> Option<Effect> {
+        if !self.visible
+            || self.preview.is_some()
+            || self.warning == Some(FILTER)
+            || self.undo.is_some()
+            || self.confirming_reuse()
+        {
+            return None;
+        }
+        if !self.current()?.available {
+            self.reset(Some(INVALID));
+            return None;
+        }
+        Some(self.request(Action::Preview(Uuid::new_v4())))
+    }
+
     pub(super) fn reset(&mut self, warning: Option<&'static str>) {
+        self.pointer = Default::default();
         if warning == Some(INVALID) {
             // A credential may have been saved since the list was opened.
             if let Some(&index) = self.matches.get(self.selected) {
                 if let Some(row) = Arc::make_mut(&mut self.rows).get_mut(index) {
                     row.available = false;
+                    row.pointable = false;
+                    row.created_at = None;
                     row.label = "Unavailable prompt".into();
                 }
             }
@@ -290,7 +392,7 @@ impl Picker {
             }
             self.query.push_str(text);
         } else {
-            self.query.pop();
+            super::palette::erase_filter_grapheme(&mut self.query);
         }
         self.selected = 0;
         let query = self.query.trim().to_lowercase();
@@ -312,6 +414,7 @@ impl Picker {
     }
 
     pub(super) fn navigate(&mut self, key: KeyCode) {
+        self.pointer = Default::default();
         self.armed = None;
         self.visible = false;
         let (cursor, max) = if self.preview.is_some() {
@@ -401,9 +504,14 @@ impl AppState {
             } else {
                 menu.edit(None);
             }
-        } else if menu.preview.is_none() && ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {
+        } else if menu.preview.is_none()
+            && ctrl
+            && press
+            && matches!(key.code, KeyCode::Char('u' | 'U'))
+        {
             menu.query.clear();
             menu.edit(None);
+            self.suppress_repeat = true;
         } else if menu.preview.is_none()
             && (plain || key.modifiers == KeyModifiers::SHIFT)
             && matches!(key.code, KeyCode::Char(_))
@@ -429,28 +537,19 @@ impl AppState {
                 self.suppress_repeat = true;
                 return Vec::new();
             }
-            let action =
+            let effect =
                 if menu.preview.is_some() && ctrl && matches!(key.code, KeyCode::Char('y' | 'Y')) {
-                    Action::Confirm(Uuid::new_v4())
+                    menu.request(Action::Confirm(Uuid::new_v4()))
                 } else if menu.preview.is_none() && plain && key.code == KeyCode::Enter {
-                    let Some(row) = menu.current() else {
+                    let Some(effect) = menu.request_preview() else {
                         return Vec::new();
                     };
-                    if !row.available {
-                        menu.reset(Some(INVALID));
-                        return Vec::new();
-                    }
-                    Action::Preview(Uuid::new_v4())
+                    effect
                 } else {
                     return Vec::new();
                 };
-            menu.visible = false;
-            menu.armed = Some(action);
             self.suppress_repeat = true;
-            return vec![Effect::ForkPicker {
-                session: menu.session,
-                action,
-            }];
+            return vec![effect];
         }
         Vec::new()
     }

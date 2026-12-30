@@ -1144,3 +1144,60 @@ async fn a_named_stash_does_not_display_or_replace_another_historys_saved_drafts
     let display = browse(&mut other).await;
     assert!(!display.contains("ordinary only") && !display.contains("research only"));
 }
+
+#[tokio::test]
+async fn mapped_stash_removal_requires_the_exact_painted_draft_and_preserves_delete() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.keymap =
+        serde_json::from_str(r#"{"keybinds":{"stash.delete":"f6","model.dialog.provider":"f6"}}"#)
+            .unwrap();
+    for draft in ["Older row", "Selected row", "Newer row"] {
+        host.state.composer.set_text(draft);
+        host.state.stash_draft();
+    }
+    terminal_key(&mut host, KeyCode::F(10)).await;
+    type_filter(&mut host, "/selected").await;
+    assert!(draw(&mut host).contains("Selected row"));
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(!host.state.reviewing_delete());
+    terminal_key(&mut host, KeyCode::F(6)).await;
+    assert!(host.state.reviewing_delete());
+    terminal_key(&mut host, KeyCode::F(6)).await;
+    assert_eq!(host.state.stash_len(), 3);
+    let review = draw(&mut host);
+    assert!(review.contains("Selected row") && !review.contains("Older row"));
+    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::F(6),
+        KeyModifiers::NONE,
+        crossterm::event::KeyEventKind::Repeat,
+    )))
+    .await;
+    assert_eq!(host.state.stash_len(), 3);
+    fork_picker::draw(&mut host, 21, 5);
+    terminal_key(&mut host, KeyCode::F(6)).await;
+    assert_eq!(host.state.stash_len(), 3);
+    draw(&mut host);
+    terminal_key(&mut host, KeyCode::F(6)).await;
+    assert_eq!(host.state.stash_len(), 2);
+    terminal_key(&mut host, KeyCode::Esc).await;
+    let after = draw(&mut host);
+    assert!(
+        after.contains("Older row")
+            && after.contains("Newer row")
+            && !after.contains("Selected row")
+    );
+    host.state.keymap = serde_json::from_str(r#"{"keybinds":{"stash.delete":false}}"#).unwrap();
+    draw(&mut host);
+    terminal_key(&mut host, KeyCode::F(6)).await;
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(!host.state.reviewing_delete());
+    terminal_key(&mut host, KeyCode::Delete).await;
+    assert!(draw(&mut host).contains("Press Del again to remove"));
+    terminal_key(&mut host, KeyCode::Delete).await;
+    assert_eq!(host.state.stash_len(), 1);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}

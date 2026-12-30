@@ -176,9 +176,13 @@ impl Editor {
                             | super::Scope::Picker
                             | super::Scope::Workers
                             | super::Scope::Jobs
+                            | super::Scope::Worktree
+                            | super::Scope::WorktreeName
                             | super::Scope::Permission
                             | super::Scope::Sessions
                             | super::Scope::Models
+                            | super::Scope::Stash
+                            | super::Scope::Mcp
                     ) {
                     String::new()
                 } else {
@@ -223,6 +227,12 @@ impl Editor {
                     } else {
                         "With an empty draft, Enter pauses and reviews the queue."
                     }.to_owned());
+                } else if action == Action::McpToggle {
+                    lines.push("MCP manager only. Enter also opens the review. A separate Ctrl+Y is required to connect or disconnect.".to_owned());
+                } else if action == Action::ModelConnect {
+                    lines.push("Only in the model picker. Review the highlighted provider before connecting.".to_owned());
+                } else if action == Action::StashDelete {
+                    lines.push("Only in the memory stash. Press again after reviewing the draft. Delete also works.".to_owned());
                 } else if action == Action::ModelFavorite {
                     lines.push("Only in the model picker. Your current model stays selected. F5 refreshes favorites.".to_owned());
                 } else if action == Action::SessionPin {
@@ -234,6 +244,13 @@ impl Editor {
                     lines.push("Only in permission prompts. Changing the view leaves the request unanswered.".to_owned());
                 } else if action.scope() == super::Scope::Pip {
                     lines.push("Only while a video is in picture-in-picture. The usual chat shortcut still works outside the player.".to_owned());
+                } else if action.scope() == super::Scope::Worktree {
+                    lines.push("Current project worktree list only. Creating, moving or removing needs a separate review.".to_owned());
+                } else if action.scope() == super::Scope::WorktreeName {
+                    lines.push(
+                        "Only in a new worktree name. Shift+Tab restores the name you typed."
+                            .to_owned(),
+                    );
                 } else if matches!(action.scope(), super::Scope::Workers | super::Scope::Jobs) {
                     let panel = if action.scope() == super::Scope::Workers {
                         "Workers"
