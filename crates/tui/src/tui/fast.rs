@@ -69,7 +69,9 @@ impl Host {
             return Err(UNAVAILABLE);
         }
         Ok(FastScope {
-            session,
+            owner: self.state.tabs.find(session).ok_or(STALE)?.identity(),
+            epoch: self.state.transcript_epoch,
+            batch: self.state.pending_files.batch_id(),
             root: config.workspace_root.clone(),
             directory: config.working_dir.clone(),
             agent: agent.to_owned(),
@@ -129,7 +131,9 @@ impl Host {
         }
         self.state.overlay = Overlay::Fast(Box::new(FastReview {
             id: Uuid::new_v4(),
-            visible: false,
+            screen: None,
+            claimed: false,
+            editor: super::ReviewDraft(self.state.composer.projection_revision()),
             scope,
             draft: body.to_owned(),
             files: self.state.pending_files.iter().cloned().collect(),
@@ -137,7 +141,8 @@ impl Host {
     }
 
     pub(super) fn confirm_fast(&mut self, id: Uuid) {
-        if !matches!(&self.state.overlay, Overlay::Fast(review) if review.id == id && review.visible)
+        if !matches!(&self.state.overlay, Overlay::Fast(review)
+            if review.id == id && review.claimed && review.screen.is_some())
         {
             return;
         }
@@ -147,7 +152,9 @@ impl Host {
         else {
             return;
         };
-        if self.fast_scope(review.scope.session).as_ref() != Ok(&review.scope)
+        if self.state.directory_blurred
+            || !review.current(&self.state)
+            || self.fast_scope(review.scope.owner.id).as_ref() != Ok(&review.scope)
             || self.state.composer.text() != review.draft
             || !self.state.pending_files.iter().eq(review.files.iter())
         {

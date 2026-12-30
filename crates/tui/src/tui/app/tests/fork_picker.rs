@@ -348,6 +348,49 @@ async fn reuse_here_stages_the_exact_reviewed_media_without_forking_or_sending()
 }
 
 #[tokio::test]
+async fn docked_chat_does_not_credit_hidden_fork_prompt_rows_for_reuse() {
+    use crate::tui::terminal_pane::Panel;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(4);
+        let text = format!("{}LAST", "x".repeat(280));
+        let saved = saved_media(&mut host, &text);
+        open_saved_prompt(&mut host, false).await;
+        let (dock, _receiver) = Panel::docked_fixture();
+        host.state.terminals = dock;
+        let first = draw(&mut host, 112, 16);
+        assert!(first.contains("PDF · report.pdf") && !first.contains("LAST"));
+        assert!(
+            !first.contains("R reuse here") && !menu(&host).reuse_ready(),
+            "{first}"
+        );
+        fork_press(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+        assert!(!menu(&host).confirming_reuse());
+        fork_press(&mut host, KeyCode::PageDown, KeyModifiers::NONE).await;
+        let last = draw(&mut host, 112, 16);
+        assert!(
+            last.contains("LAST") && last.contains("R reuse here"),
+            "{last}"
+        );
+        assert!(host.state.terminals.shutdown().await);
+        let whole = draw(&mut host, 112, 16);
+        assert!(
+            whole.contains("LAST") && whole.contains("R reuse here"),
+            "{whole}"
+        );
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap(),
+            saved
+        );
+        assert!(!host.state.has_files() && host.state.composer.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn reuse_here_requires_contiguous_text_and_label_pages_and_new_confirmation_after_resize() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

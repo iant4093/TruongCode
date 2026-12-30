@@ -102,6 +102,27 @@ async fn worker_home_and_end_jump_between_visible_bounds_without_stealing_draft_
 }
 
 #[tokio::test]
+async fn docked_chat_enlargement_hint_does_not_authorize_opening_a_worker() {
+    use crate::tui::terminal_pane::Panel;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let root = host.session_id;
+    let child = saved_session(&host, "private title", Some(root));
+    submit_draft(&mut host, "/workers").await;
+    let (dock, _receiver) = Panel::docked_fixture();
+    host.state.terminals = dock;
+    let clipped = fork_picker::draw(&mut host, 112, 14);
+    assert!(clipped.contains("Enlarge") && !panel(&host).visible);
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert_eq!(host.session_id, root);
+    assert!(fork_picker::draw(&mut host, 144, 16).contains("Workers"));
+    assert!(panel(&host).visible);
+    assert_eq!(panel(&host).row().unwrap().id, child.id);
+    assert!(host.state.terminals.shutdown().await);
+    assert_eq!(host.session_id, root);
+}
+
+#[tokio::test]
 async fn workers_open_exact_nested_history_only_on_enter_and_keep_family_navigation() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

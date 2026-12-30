@@ -15,6 +15,17 @@ function store(record?: unknown) {
 }
 
 describe('Concurrent local preference edits', () => {
+  it('writes the Inbox preference alone and rejects a stale acknowledgement', () => {
+    const before = parsePreferences({ interfaceLayout: 'inbox' });
+    const latest = { interfaceLayout: 'inbox', openTabs: [{ id: 'a', sessionId: 'other' }], future: 3 };
+    const { storage, read, setItem } = store(latest);
+    const next = { ...before, inboxNeedsAttentionOnly: true };
+    expect(savePreferenceEdit(before, next, storage)).toEqual(next);
+    expect(read()).toEqual({ ...latest, inboxNeedsAttentionOnly: true });
+    expect(savePreferenceEdit(before, before, storage, { inboxNeedsAttentionOnly: false })).toBe('stale');
+    expect(setItem).toHaveBeenCalledOnce();
+  });
+
   it('edits only zoom while preserving a newer Ask, shortcuts, private tabs and unknown fields', () => {
     const before = parsePreferences({ autoAcceptPermissions: true, zoom: 90 });
     const latest = {

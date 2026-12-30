@@ -149,6 +149,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    if let Overlay::Fast(review) = &mut state.overlay {
+        review.invalidate();
+    }
     state.retire_changed_queue();
     let start = Instant::now();
     let previous_palette = state.palette_pointer.frame.take();
@@ -626,7 +629,7 @@ fn draw_chat(
     if matches!(state.overlay, Overlay::Credentials(_)) {
         let owner = state.credential_owner();
         if let Overlay::Credentials(form) = &mut state.overlay {
-            form.visible = owner && credentials::fits(frame.area(), form);
+            form.visible = owner && credentials::fits(area, form);
         }
     }
     if let Overlay::Highlights(menu) = &mut state.overlay {
@@ -685,7 +688,7 @@ fn draw_chat(
             menu.visible_folder = folder.cloned().map(Box::new);
         }
         if let Some(review) = menu.review.as_mut() {
-            review.visible = owns && move_session::fits(frame.area(), review);
+            review.visible = owns && move_session::fits(area, review);
         }
     }
     let prompt_idle = state.tab_idle() && state.worker_parent.is_none();
@@ -712,7 +715,7 @@ fn draw_chat(
     }
     if let Overlay::Fork(menu) = &mut state.overlay {
         fork::prepare(
-            frame.area(),
+            area,
             menu,
             state.pending_permission.is_none()
                 && state.pending_question.is_none()
@@ -721,29 +724,25 @@ fn draw_chat(
     }
     if let Overlay::Export(menu) = &mut state.overlay {
         export::prepare(
-            frame.area(),
+            area,
+            frame.area().as_size(),
             menu,
             state.pending_permission.is_none()
                 && state.pending_question.is_none()
                 && state.pending_secret.is_none(),
         );
     }
-    let bounds = permission_bounds(frame.area(), state.permission_fullscreen());
+    let bounds = permission_bounds(area, state.permission_fullscreen());
     if matches!(&state.overlay, Overlay::Excerpt(review) if review.find.is_some()) {
         state.check_excerpt_find();
     }
     if let Overlay::Excerpt(review) = &mut state.overlay {
         let clear = state.pending_question.is_none() && state.pending_secret.is_none();
-        excerpt::prepare(
-            frame.area(),
-            review,
-            clear && state.pending_permission.is_none(),
-        );
+        excerpt::prepare(area, review, clear && state.pending_permission.is_none());
         review.grant_visible = state
             .pending_permission
             .as_ref()
             .filter(|modal| {
-                let area = frame.area();
                 clear
                     && matches!(review.phase, super::excerpt::Phase::Reading)
                     && modal.request.action == PermissionAction::Read
@@ -768,7 +767,7 @@ fn draw_chat(
         menu.page = palette::page(frame.area());
     }
     if let Overlay::Diagnostics(menu) = &mut state.overlay {
-        let (rect, page) = diagnostics::layout(frame.area(), menu.expanded);
+        let (rect, page) = diagnostics::layout(area, menu.expanded);
         menu.width = usize::from(rect.width.saturating_sub(2));
         menu.page = page;
     }
@@ -794,7 +793,7 @@ fn draw_chat(
     }
     if let Overlay::Workers(menu) = &mut state.overlay {
         workers::prepare(
-            frame.area(),
+            area,
             menu,
             state.pending_permission.is_none()
                 && state.pending_question.is_none()
@@ -809,7 +808,8 @@ fn draw_chat(
     }
     if let Overlay::Jobs(menu) = &mut state.overlay {
         jobs::prepare(
-            frame.area(),
+            area,
+            frame.area().as_size(),
             menu,
             state.pending_permission.is_none()
                 && state.pending_question.is_none()
@@ -820,7 +820,7 @@ fn draw_chat(
         }
     }
     if let Overlay::Media(menu) = &mut state.overlay {
-        let visible = media::fits(frame.area())
+        let visible = media::fits(area)
             && state.pending_permission.is_none()
             && state.pending_question.is_none()
             && state.pending_secret.is_none();
@@ -832,7 +832,7 @@ fn draw_chat(
             && menu.panel.is_none()
             && (matches!(menu.preview, super::media::Preview::Ready(_))
                 || menu.video() && matches!(menu.preview, super::media::Preview::Metadata)))
-        .then(|| media::preview_area(frame.area()).as_size());
+        .then(|| media::preview_area(area).as_size());
     }
     let steer = state.queue_source();
     let append = state.queue_merge_frame(frame.area().as_size());
@@ -861,20 +861,17 @@ fn draw_chat(
             && state.pending_question.is_none()
             && state.pending_secret.is_none();
     }
-    if let Overlay::Fast(review) = &mut state.overlay {
-        // A key cannot authorize a charge until an unobscured price review
-        // fits in the interactive terminal, including after a resize.
-        review.visible = fast_review_fits(frame.area())
-            && state.pending_permission.is_none()
-            && state.pending_question.is_none()
-            && state.pending_secret.is_none();
-    }
     state.question_page = prior_question;
     if matches!(&state.overlay, Overlay::Overview(menu) if !menu.current(state)) {
         state.close_overlay();
         state.suppress_repeat = true;
     }
     let (viewport, modals) = draw_frame(frame, state, true);
+    if let Overlay::Fast(review) = &mut state.overlay {
+        // The modal reports whether every price and route line actually
+        // fit in the chat pane. Resize checks use the whole terminal.
+        review.screen = modals.fast_visible.then_some(frame.area().as_size());
+    }
     if let Overlay::Queue(menu) = &mut state.overlay {
         menu.pointer = modals.queue_list;
     }
@@ -904,11 +901,13 @@ fn draw_chat(
         if let Some(frame) = menu.frame {
             menu.panel_top = menu.panel_top.min(frame.last);
         }
-        let area = frame.area();
         let stage = media::preview_area(area);
-        state.paint_media_pointer(area.as_size(), media::browser_area(area), stage, || {
-            session_images::painted_cells(frame, stage, &Theme::default())
-        });
+        state.paint_media_pointer(
+            frame.area().as_size(),
+            media::browser_area(area),
+            stage,
+            || session_images::painted_cells(frame, stage, &Theme::default()),
+        );
     }
     state.question_page = modals.question;
     state.question_pointer = modals.question_pointer;
@@ -1118,6 +1117,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    fast_visible: bool,
     compact_visible: bool,
     palette: palette::Paint,
     can_dock: Option<bool>,
@@ -1180,6 +1180,7 @@ fn draw_frame(
             None,
             ModalLayout {
                 palette: palette::Paint::default(),
+                fast_visible: false,
                 compact_visible: false,
                 can_dock: None,
                 overview: sidebar::DrawerLayout::default(),
@@ -6494,6 +6495,7 @@ fn render_modal_overlays(
     let mut delete_visible = false;
     let mut memory_visible = false;
     let mut palette = palette::Paint::default();
+    let mut fast_visible = false;
     let mut compact_visible = false;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
@@ -6567,7 +6569,9 @@ fn render_modal_overlays(
         Overlay::Excerpt(review) => excerpt::draw(frame, area, review, theme),
         Overlay::Export(menu) => export::draw(frame, area, menu, theme),
         Overlay::Fork(menu) => fork_list = fork::draw(frame, area, state, menu, theme),
-        Overlay::Fast(review) => render_fast_review(frame, area, review, theme),
+        Overlay::Fast(review) => {
+            fast_visible = render_fast_review(frame, area, state, review, theme)
+        }
         Overlay::Agent { selected } => {
             agent_page = render_agent_picker(frame, area, state, *selected, theme)
         }
@@ -6648,6 +6652,7 @@ fn render_modal_overlays(
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
         can_dock: None,
+        fast_visible,
         compact_visible,
         palette,
         failure: None,
@@ -9039,28 +9044,24 @@ fn render_tab_picker(
     picker
 }
 
-fn fast_review_fits(area: Rect) -> bool {
-    area.width >= 56 && area.height >= 12
-}
-
 fn render_fast_review(
     frame: &mut Frame,
     area: Rect,
+    state: &AppState,
     review: &super::state::FastReview,
     theme: &Theme,
-) {
+) -> bool {
     let rect = centered_rect(area, area.width.min(76), area.height.min(10));
     let block = modal_block("Fast mode · one turn".into(), theme.warning, theme);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
-    if !fast_review_fits(area) {
+    if state.directory_blurred || !review.current(state) {
         frame.render_widget(
-            Paragraph::new("Enlarge the terminal to review pricing. Esc keeps the draft.")
-                .wrap(ratatui::widgets::Wrap { trim: true }),
+            Paragraph::new("Review paused · Esc keeps the draft."),
             inner,
         );
-        return;
+        return false;
     }
     let scope = &review.scope;
     let preview = markdown::sanitize(&review.draft)
@@ -9108,7 +9109,20 @@ fn render_fast_review(
             Span::raw(" Keep draft"),
         ]),
     ];
+    if area.width < 56
+        || area.height < 12
+        || lines.len() > usize::from(inner.height)
+        || lines.iter().any(|line| line.width() > width)
+    {
+        frame.render_widget(
+            Paragraph::new("Enlarge the terminal to review pricing. Esc keeps the draft.")
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            inner,
+        );
+        return false;
+    }
     frame.render_widget(Paragraph::new(lines), inner);
+    true
 }
 
 fn render_workspaces(

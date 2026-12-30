@@ -131,6 +131,16 @@ export interface KeymapAction {
   defaults: { mac: readonly string[]; other: readonly string[] };
 }
 
+// These alternatives used to be available for assignment. Preserve any
+// saved owner while keeping the original primary shortcuts and their order.
+const MAC_NAVIGATION = { nextTab: 'Mod+Shift+]', prevTab: 'Mod+Shift+[', jumpMessage: 'Mod+Alt+G' };
+const OTHER_NAVIGATION = { toggleHome: 'Alt+Home', jumpMessage: 'Mod+Alt+G' };
+
+export function navigationAlias(action: KeymapActionId, isMac: boolean): string | undefined {
+  const aliases: Partial<Record<KeymapActionId, string>> = isMac ? MAC_NAVIGATION : OTHER_NAVIGATION;
+  return aliases[action];
+}
+
 /**
  * Every editable action in display order. Actions are grouped for Settings;
  * `shortcutGroups` renders them in this order. Defaults reproduce OpenCode
@@ -263,7 +273,7 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     group: 'general',
     label: 'Home',
     description: 'Toggle Home ↔ workbench',
-    defaults: { mac: ['Mod+B'], other: ['Mod+B'] },
+    defaults: { mac: ['Mod+B'], other: ['Mod+B', OTHER_NAVIGATION.toggleHome] },
   },
   {
     id: 'openSettings',
@@ -357,7 +367,7 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     description: 'Switch to the next open tab',
     // OpenCode `tab.next`: mod+alt+right first, ctrl+tab kept as the second chord.
     defaults: {
-      mac: ['Mod+Alt+ArrowRight', 'Ctrl+Tab'],
+      mac: ['Mod+Alt+ArrowRight', 'Ctrl+Tab', MAC_NAVIGATION.nextTab],
       other: ['Mod+Alt+ArrowRight', 'Ctrl+Tab'],
     },
   },
@@ -368,7 +378,7 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     description: 'Switch to the previous open tab',
     // OpenCode `tab.prev`: mod+alt+left first, ctrl+shift+tab kept as the second chord.
     defaults: {
-      mac: ['Mod+Alt+ArrowLeft', 'Ctrl+Shift+Tab'],
+      mac: ['Mod+Alt+ArrowLeft', 'Ctrl+Shift+Tab', MAC_NAVIGATION.prevTab],
       other: ['Mod+Alt+ArrowLeft', 'Ctrl+Shift+Tab'],
     },
   },
@@ -384,7 +394,10 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     group: 'sessions',
     label: 'Jump to message…',
     description: 'Choose a user prompt',
-    defaults: { mac: ['Mod+Shift+J'], other: ['Mod+Shift+J'] },
+    defaults: {
+      mac: ['Mod+Shift+J', MAC_NAVIGATION.jumpMessage],
+      other: ['Mod+Shift+J', OTHER_NAVIGATION.jumpMessage],
+    },
   },
   {
     id: 'previousMessage',
@@ -1478,7 +1491,11 @@ function preserveGlobalBindings(overrides: KeymapOverrides, isMac: boolean) {
  */
 export function effectiveKeymap(overrides: KeymapOverrides, isMac: boolean): EffectiveKeymap {
   const defaults = {} as Record<KeymapActionId, string[]>;
-  for (const action of KEYMAP_ACTIONS) defaults[action.id] = defaultsFor(action.id, isMac);
+  for (const { id } of KEYMAP_ACTIONS) {
+    const chords = defaultsFor(id, isMac);
+    const alias = navigationAlias(id, isMac);
+    defaults[id] = alias ? chords.filter(chord => chord !== alias) : chords;
+  }
 
   // 1) Per-action platform validation. `undefined` means "no valid override"
   //    (use defaults); an array (possibly empty) is a validated override.
@@ -1530,6 +1547,17 @@ export function effectiveKeymap(overrides: KeymapOverrides, isMac: boolean): Eff
     }
   }
 
+  // Only add the new alternatives after resolving conflicts. This keeps a
+  // valid existing assignment on another command and avoids
+  // persisting a synthetic override when a shortcut is already taken.
+  for (const { id } of KEYMAP_ACTIONS) {
+    const alias = navigationAlias(id, isMac);
+    if (alias && acceptedOverride[id] === undefined &&
+        !Object.values(candidate).some(keys => keys.includes(alias))) {
+      candidate[id].push(alias);
+    }
+  }
+
   const bindings = {} as Record<KeymapActionId, string[]>;
   const byChord: Record<string, KeymapActionId> = {};
   for (const action of KEYMAP_ACTIONS) {
@@ -1540,6 +1568,16 @@ export function effectiveKeymap(overrides: KeymapOverrides, isMac: boolean): Eff
     }
   }
   return { isMac, bindings, byChord };
+}
+
+/** Brackets are editable on macOS. Elsewhere the pane-only alias is
+ * available when its direction is enabled and the key is unclaimed. */
+export function paneTabAlias(chord: string | null, keymap: EffectiveKeymap) {
+  if (keymap.isMac || !chord) return null;
+  const action = chord === 'Mod+Shift+[' ? 'prevTab' : chord === 'Mod+Shift+]' ? 'nextTab' : null;
+  if (!action || !keymap.bindings[action].length ||
+      Object.keys(keymap.byChord).some(binding => binding.split(' ').includes(chord))) return null;
+  return action;
 }
 
 /**

@@ -10,13 +10,13 @@ const preferences = displayPrefs({
   openTabs: [{ id: 'tab', sessionId: 'private' }], activeTabId: 'tab',
 });
 
-it('exports exactly the twenty-eight presentation fields and accepts each valid full update and patch', () => {
+it('exports exactly the twenty-nine presentation fields and accepts each valid full update and patch', () => {
   expect(Object.keys(preferences).sort()).toEqual([
     'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion', 'screenReader',
     'timelineShell', 'timelineEdits', 'timelineReasoning', 'timelineWorkers', 'timelineTools',
     'timelineNotices', 'timelineCommentary',
     'timelineWidth', 'highReadability', 'turnTokens', 'wrapCodeBlocks', 'wrapFileLines', 'wrapProseLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
-    'rememberTranscriptPosition', 'findPreviews', 'interfaceLayout', 'sidebarVisible', 'rememberChatPanels',
+    'rememberTranscriptPosition', 'findPreviews', 'interfaceLayout', 'inboxNeedsAttentionOnly', 'sidebarVisible', 'rememberChatPanels',
   ].sort());
   for (const [key, value] of Object.entries(preferences)) {
     const patch = { [key]: value };
@@ -40,6 +40,18 @@ it('exports exactly the twenty-eight presentation fields and accepts each valid 
   expect(validDisplayUpdate({ preferences: missing, tab: 'timeline' })).toBe(false);
   expect(validDisplayPatch({ interfaceLayout: 'inbox', themePreset: 'warm', zoom: 120 })).toBe(true);
   expect(validDisplayPatch({ uiFont: 'serif', codeFont: 'sfmono', textRendering: 'system', timelineWidth: 'wide' })).toBe(true);
+});
+
+it('requires the Inbox preference in full updates and a boolean even in mixed patches', () => {
+  const old: Partial<typeof preferences> = { ...preferences };
+  delete old.inboxNeedsAttentionOnly;
+  expect(validDisplayUpdate({ preferences: old, tab: 'layout' })).toBe(false);
+  for (const inboxNeedsAttentionOnly of [true, false, null, undefined, 1, 'true', {}, []]) {
+    const expected = typeof inboxNeedsAttentionOnly === 'boolean';
+    expect(validSettingsWindowAction({ type: 'change', patch: { inboxNeedsAttentionOnly, interfaceLayout: 'inbox' } }))
+      .toBe(expected);
+    expect(validDisplayUpdate({ preferences: { ...preferences, inboxNeedsAttentionOnly }, tab: 'layout' })).toBe(expected);
+  }
 });
 
 it('requires a boolean high readability setting even in mixed patches and full updates', () => {

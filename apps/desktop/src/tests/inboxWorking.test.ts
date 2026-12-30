@@ -54,6 +54,21 @@ it('keeps drafts, waiting and unread ahead of worker families and restores pins 
   expect(ids(draft.working)).toEqual(['B']);
 });
 
+it('retains unread marks and worker-family order until an approval or question arrives', () => {
+  const data = { unreadIds: ['B', 'A', 'D'], pinnedIds: ['D', 'A'], needsAttentionOnly: true };
+  const runs = ['leafA', 'B'];
+  const before = model(runs, data);
+  expect(ids(before.working)).toEqual(['A', 'B']);
+  expect(before.working[0]).toMatchObject({ workerRunning: true, running: false, unread: true });
+  expect(ids(before.pinned)).toEqual(['D']);
+  expect(ids(before.unseen)).toEqual(['A', 'B', 'D']);
+  const waiting = model(runs, { ...data, waiting: [{ sessionId: 'B', kind: 'approval' }] });
+  expect(ids(waiting.needs)).toEqual(['B']);
+  expect(ids(waiting.working)).toEqual(['A']);
+  expect(ids(waiting.unseen)).toEqual(['B', 'A', 'D']);
+  expect(ids(model([], data).unseen)).toEqual(['D', 'A', 'B']);
+});
+
 it.each(['hiddenIds', 'archivedIds', 'pendingDeletedIds'] as const)(
   'does not infer activity through %s on a child, intermediate or root', key => {
     for (const id of ['leafA', 'subA', 'A']) {

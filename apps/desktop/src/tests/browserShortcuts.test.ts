@@ -73,6 +73,16 @@ describe.each([false, true])('browser keys with isMac=%s', (isMac) => {
     expect(resolve({ commandPalette: ['F3'] })('F3', {}, true)).toBeNull();
   });
 
+  it('routes Mac bracket keys to browser tabs only while assigned to tab navigation', () => {
+    const left = { ...mod, code: 'BracketLeft', shiftKey: true };
+    const right = { ...mod, code: 'BracketRight', shiftKey: true };
+    expect(resolve()('{', left)).toBe(isMac ? 'prevTab' : null);
+    expect(resolve()('}', right)).toBe(isMac ? 'nextTab' : null);
+    expect(resolve({ prevTab: [] })('{', left)).toBeNull();
+    expect(resolve({ nextTab: ['F7'] })('}', right)).toBeNull();
+    expect(resolve({ toggleFiles: ['Mod+Shift+]'] })('}', right)).toBeNull();
+  });
+
   it('keeps Find in page local even with session Find defaults and overrides', () => {
     for (const key of [resolve(), resolve({ findNext: [], findPrevious: ['F7'] })]) {
       for (const modifiers of [mod, { ctrlKey: true }]) {

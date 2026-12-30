@@ -1598,6 +1598,17 @@ impl Host {
                     && matches!(event,Event::Mouse(mouse) if mouse.kind==crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left))))
     }
 
+    // A resize may arrive after an unrelated redraw has already exposed
+    // the new layout. Drain typeahead against the old physical geometry
+    // before replacing a price, tool or question review.
+    fn drain_before_redraw(&self) -> bool {
+        self.awaiting_confirmation_frame()
+            || matches!(self.state.overlay, Overlay::Fast(_))
+            || self.state.question_page.is_some()
+            || self.state.restored_review().is_some()
+            || self.state.painted_tool.is_some()
+    }
+
     /// Delay the first *armed* frame while terminal input predates it.
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
@@ -1709,7 +1720,7 @@ impl Host {
             {
                 !review.visible
             }
-            Overlay::Fast(review) => !review.visible,
+            Overlay::Fast(review) => review.screen.is_none(),
             Overlay::Fork(menu) => {
                 menu.pointer.waiting() || menu.preview.is_some() && !menu.visible
             }
@@ -1748,6 +1759,60 @@ impl Host {
                     || self.state.awaiting_queue_frame()
             }
         }
+    }
+
+    fn window_session_title(&self) -> Option<String> {
+        let state = &self.state;
+        if !self.options.show_chat_title
+            || !state.view.terminal_title
+            || self.options.mini_scrollback
+            || !self.directory_owner()
+        {
+            return None;
+        }
+        let row = self.prompt_owner(self.session_id)?;
+        if row.title != state.session_title || row.title.len() > 256 {
+            return None;
+        }
+        let guard = self.copy_guard().ok()?;
+        let title = if row.title.trim().is_empty() {
+            "New session".to_owned()
+        } else {
+            // Only use a complete visible conversation. Do not load hidden
+            // messages to inspect whether a title copies the first prompt.
+            if state
+                .mini_replay
+                .is_some_and(|limit| state.transcript.len() >= limit)
+                || !state
+                    .transcript
+                    .iter()
+                    .any(|m| matches!(m,TranscriptEntry::Assistant{text,..} if !text.is_empty()))
+            {
+                return None;
+            }
+            let (_, text) = self.first_title_prompt(&guard)?;
+            if !super::mini::splash::safe_name(&row.title, text)
+                || !guard.automatic(&row.title)
+                || !guard.allows_attachment(&row.title)
+            {
+                return None;
+            }
+            if row.title.chars().count() > 40 {
+                let mut name: String = row.title.chars().take(37).collect();
+                name.push_str("...");
+                name
+            } else {
+                row.title.clone()
+            }
+        };
+        let label = format!("TruongCode - {title}");
+        if !guard.automatic(&label)
+            || !guard.allows_attachment(&label)
+            || !self.splash_current(&(row, guard))
+        {
+            return None;
+        }
+        Some(label)
     }
 
     fn splash_review(&self) -> Option<super::mini::splash::Review> {
@@ -1808,6 +1873,8 @@ impl Host {
         // enter_terminal enables capture on both Unix and Windows.
         let mut mouse_capture = true;
         let mut title_failed = false;
+        let mut window_title =
+            super::terminal::title::Window::new(&self.state, self.options.show_chat_title);
         let mut cursor_enabled = super::terminal::cursor::enabled();
         let mut graphics = super::terminal::graphics::Screen::default();
         let mut bell = super::terminal::attention::Screen::default();
@@ -1852,14 +1919,7 @@ impl Host {
             }
             // A key already waiting before a new prompt was drawn cannot
             // confirm it. Leave the prompt unarmed until typeahead drains.
-            // A spinner can expose a new layout before the resize event.
-            // Drain queued input before redrawing a form or tool review.
-            let buffered = if dirty
-                && (self.awaiting_confirmation_frame()
-                    || self.state.question_page.is_some()
-                    || self.state.restored_review().is_some()
-                    || self.state.painted_tool.is_some())
-            {
+            let buffered = if dirty && self.drain_before_redraw() {
                 input.buffered().await?
             } else {
                 false
@@ -1878,7 +1938,11 @@ impl Host {
                 self.prepare_file_search(true);
                 self.refresh_worker_launches();
                 self.expire_compact_preview();
-                if !title_failed && super::terminal::title::update(&self.state).is_err() {
+                if !title_failed
+                    && window_title
+                        .update(&self.state, || self.window_session_title())
+                        .is_err()
+                {
                     title_failed = true;
                     self.state.push_notice(
                         NoticeKind::Warning,
@@ -2135,6 +2199,9 @@ impl Host {
                             {
                                 dirty = true;
                                 continue;
+                            }
+                            if let Overlay::Fast(review) = &mut self.state.overlay {
+                                dirty |= review.check_screen(terminal.size()?);
                             }
                             if let Overlay::Fork(menu) = &mut self.state.overlay {
                                 if menu.pointer.screen_changed(terminal.size()?) {
@@ -3121,6 +3188,16 @@ impl Host {
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         self.state.discard_archive_review();
+        if let Overlay::Fast(review) = &mut self.state.overlay {
+            if review.claimed
+                || matches!(
+                    event,
+                    Event::FocusLost | Event::FocusGained | Event::Resize(..) | Event::Paste(_)
+                )
+            {
+                review.invalidate();
+            }
+        }
         if self.state.fork_input_blocked(&event)
             || self.agent_input_blocked(&event)
             || self.palette_input_blocked(&event)
@@ -10081,6 +10158,61 @@ mod tests {
         }
         assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
         provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn window_title_review_handles_blank_and_renamed_chats_and_refuses_new_protection() {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        host.state.view.terminal_title = true;
+        assert!(host.window_session_title().is_none());
+        host.options.show_chat_title = true;
+        assert_eq!(
+            host.window_session_title().as_deref(),
+            Some("TruongCode - New session")
+        );
+        let repo = host.runtime.repository.clone();
+        let row = repo.get_session(id).unwrap().unwrap();
+        let history = [
+            Message::text(id, Role::User, "Review my parser", row.created_at + 1),
+            Message::text(id, Role::Assistant, "Looks good", row.created_at + 2),
+        ];
+        for message in &history {
+            repo.append_message(message).unwrap();
+        }
+        host.state.begin_session(&row, &history);
+        host.rename_session(id, "Review my parser".into());
+        assert!(host.window_session_title().is_none());
+        host.rename_session(id, "Parsing comments".into());
+        assert_eq!(
+            host.window_session_title().as_deref(),
+            Some("TruongCode - Parsing comments")
+        );
+        host.state.mini_replay = Some(2);
+        assert!(host.window_session_title().is_none());
+        host.state.mini_replay = None;
+        host.secret_store
+            .set(
+                &host.runtime.workspace_root,
+                "TITLE_TEST",
+                "Parsing comments",
+                EnvSecretScope::Project,
+            )
+            .unwrap();
+        assert!(host.window_session_title().is_none());
+        host.rename_session(id, "Token ownership".into());
+        // Sensitive labels never become a public window title, even if
+        // they are distinct from the newly saved secret.
+        assert!(host.window_session_title().is_none());
+        host.rename_session(id, "Parsing imports".into());
+        assert_eq!(
+            host.window_session_title().as_deref(),
+            Some("TruongCode - Parsing imports")
+        );
+        repo.update_session_title(id, "Remote rename").unwrap();
+        assert!(host.window_session_title().is_none());
+        host.runtime.shutdown().await;
     }
 
     #[tokio::test]

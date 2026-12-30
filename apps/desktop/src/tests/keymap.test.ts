@@ -142,7 +142,7 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   manageMcp: ['⌘;'],
   manageProviders: ['⇧⌘;'],
   addFileSelection: ['⇧⌘L'],
-  jumpMessage: ['⇧⌘J'],
+  jumpMessage: ['⇧⌘J', '⌥⌘G'],
   previousMessage: ['⌥⌘['],
   nextMessage: ['⌥⌘]'],
   quickOpen: ['⌘P'],
@@ -167,8 +167,8 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   closeTab: ['⌘W'],
   closeSessionTab: ['⌥⌘W'],
   reopenClosedTab: ['⇧⌘T'],
-  nextTab: ['⌥⌘→', '⌃Tab'],
-  prevTab: ['⌥⌘←', '⌃⇧Tab'],
+  nextTab: ['⌥⌘→', '⌃Tab', '⇧⌘]'],
+  prevTab: ['⌥⌘←', '⌃⇧Tab', '⇧⌘['],
   toggleSidebar: ['⇧⌘B'],
   parentSession: ['⌥⌘↑'],
   workerSessions: ['⌥⌘↓'],
@@ -214,7 +214,7 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   manageMcp: ['Ctrl+;'],
   manageProviders: ['Ctrl+Shift+;'],
   addFileSelection: ['Ctrl+Shift+L'],
-  jumpMessage: ['Ctrl+Shift+J'],
+  jumpMessage: ['Ctrl+Shift+J', 'Ctrl+Alt+G'],
   previousMessage: ['Ctrl+Alt+['],
   nextMessage: ['Ctrl+Alt+]'],
   quickOpen: ['Ctrl+P'],
@@ -222,7 +222,7 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   toggleDock: [],
   toggleReview: ['Ctrl+Shift+R'],
   toggleBrowser: ['Ctrl+Alt+B'],
-  toggleHome: ['Ctrl+B'],
+  toggleHome: ['Ctrl+B', 'Alt+Home'],
   openSettings: ['Ctrl+,'],
   openSettingsWindow: ['Ctrl+Shift+,'],
   openProject: ['Ctrl+O'],
@@ -284,7 +284,7 @@ describe('action registry', () => {
   it('covers the real everyday actions, in groups, with unique ids and canonical defaults', () => {
     expect(new Set(ACTION_IDS).size).toBe(ACTION_IDS.length);
     // T50: four allowed. The macOS composer preserves Control and Command
-    // with and without Shift. All other shipped defaults have at most two.
+    // with and without Shift. Mac tab navigation has three alternatives.
     expect(MAX_CHORDS_PER_ACTION).toBe(4);
     // at least the core everyday set from the task card is editable
     for (const id of [
@@ -374,6 +374,12 @@ describe('action registry', () => {
         else expect(defaults.length, `${action.id}/${isMac}`).toBeGreaterThanOrEqual(1);
         if (isMac && action.id === 'composerSendMod') expect(defaults).toEqual([
           'Mod+Enter', 'Mod+Shift+Enter', 'Ctrl+Enter', 'Ctrl+Shift+Enter',
+        ]);
+        else if (isMac && action.id === 'nextTab') expect(defaults).toEqual([
+          'Mod+Alt+ArrowRight', 'Ctrl+Tab', 'Mod+Shift+]',
+        ]);
+        else if (isMac && action.id === 'prevTab') expect(defaults).toEqual([
+          'Mod+Alt+ArrowLeft', 'Ctrl+Shift+Tab', 'Mod+Shift+[',
         ]);
         else expect(defaults.length, `${action.id}/${isMac}`).toBeLessThanOrEqual(2);
         expect(defaults.length, `${action.id}/${isMac}`).toBeLessThanOrEqual(MAX_CHORDS_PER_ACTION);
@@ -912,8 +918,8 @@ describe('effective keymap: overrides, defaults and corruption fallback', () => 
     expect(other.bindings.renameSession).toEqual(['Mod+R']);
     expect(other.bindings.nextTab).toEqual(['Mod+Alt+ArrowRight', 'Mod+Tab']);
     expect(other.bindings.prevTab).toEqual(['Mod+Alt+ArrowLeft', 'Mod+Shift+Tab']);
-    expect(mac.bindings.nextTab).toEqual(['Mod+Alt+ArrowRight', 'Ctrl+Tab']);
-    expect(mac.bindings.prevTab).toEqual(['Mod+Alt+ArrowLeft', 'Ctrl+Shift+Tab']);
+    expect(mac.bindings.nextTab).toEqual(['Mod+Alt+ArrowRight', 'Ctrl+Tab', 'Mod+Shift+]']);
+    expect(mac.bindings.prevTab).toEqual(['Mod+Alt+ArrowLeft', 'Ctrl+Shift+Tab', 'Mod+Shift+[']);
     // Terminal toggle: ⌘J kept, OpenCode Ctrl+` added (canonical Mod+` off mac).
     expect(mac.bindings.toggleTerminal).toEqual(['Mod+J', 'Ctrl+`']);
     expect(other.bindings.toggleTerminal).toEqual(['Mod+J', 'Mod+`']);
@@ -1806,6 +1812,60 @@ describe('T54 — OpenCode keymap truth (palette ⌘K, model ⌘\', browser ⌃�
     expect(resolveKeymapAction(eventFor('Mod+B', false), other, false)).toBe('toggleHome');
   });
 
+  it('offers extra navigation chords only on their platforms and preserves the primary gestures', () => {
+    for (const mac of [true, false]) {
+      const map = effectiveKeymap({}, mac);
+      const action = (key: string) => resolveKeymapAction(eventFor(key, mac), map);
+      expect(action('Mod+Shift+[')).toBe(mac ? 'prevTab' : null);
+      expect(action('Mod+Shift+]')).toBe(mac ? 'nextTab' : null);
+      expect(action('Alt+Home')).toBe(mac ? null : 'toggleHome');
+      expect(action('Mod+B')).toBe('toggleHome');
+      expect(action('Mod+Shift+J')).toBe('jumpMessage');
+      expect(action('Mod+Alt+G')).toBe('jumpMessage');
+      expect(action('Mod+Alt+[')).toBe('previousMessage');
+      expect(action('Mod+Alt+]')).toBe('nextMessage');
+    }
+  });
+
+  it('keeps saved owners of newly offered keys without fabricating an override or losing the originals', () => {
+    for (const mac of [true, false]) {
+      const keys: KeymapOverrides = {
+        toggleDock: ['Mod+Alt+G'],
+        ...(mac ? { toggleReview: ['Mod+Shift+['], toggleFiles: ['Mod+Shift+]'] } : { toggleFiles: ['Alt+Home'] }),
+      };
+      expect(sanitizeKeymapOverrides(keys, mac)).toEqual(keys);
+      const map = effectiveKeymap(keys, mac);
+      expect(map.bindings.jumpMessage).toEqual(['Mod+Shift+J']);
+      expect(map.bindings.toggleHome).toEqual(['Mod+B']);
+      expect(map.bindings.prevTab).toEqual(['Mod+Alt+ArrowLeft', mac ? 'Ctrl+Shift+Tab' : 'Mod+Shift+Tab']);
+      expect(map.bindings.nextTab).toEqual(['Mod+Alt+ArrowRight', mac ? 'Ctrl+Tab' : 'Mod+Tab']);
+      for (const [owner, [chord]] of Object.entries(keys)) {
+        expect(resolveKeymapAction(eventFor(chord, mac), map)).toBe(owner);
+      }
+      // A rejected assignment cannot suppress an otherwise free default.
+      const corrupt = { toggleDock: ['Mod+Alt+G', 'Mod+B'] };
+      expect(sanitizeKeymapOverrides(corrupt, mac)).toEqual({});
+      expect(effectiveKeymap(corrupt, mac).byChord['Mod+Alt+G']).toBe('jumpMessage');
+    }
+  });
+
+  it('honors an explicit unbind, rebind or removal of just one alternative across reloads', () => {
+    for (const mac of [true, false]) {
+      const overrides = { jumpMessage: [], toggleHome: ['F7'], prevTab: ['F8'], nextTab: [] };
+      expect(sanitizeKeymapOverrides(overrides, mac)).toEqual(overrides);
+      const map = effectiveKeymap(overrides, mac);
+      for (const key of ['Mod+Shift+[', 'Mod+Shift+]', 'Alt+Home', 'Mod+B', 'Mod+Shift+J', 'Mod+Alt+G']) {
+        expect(resolveKeymapAction(eventFor(key, mac), map)).toBeNull();
+      }
+      expect(map.byChord.F7).toBe('toggleHome');
+      expect(map.byChord.F8).toBe('prevTab');
+      const primary = { jumpMessage: ['Mod+Shift+J'] };
+      expect(sanitizeKeymapOverrides(primary, mac)).toEqual(primary);
+      expect(effectiveKeymap(primary, mac).byChord['Mod+Alt+G']).toBeUndefined();
+      expect(effectiveKeymap(resetKeymapAction(primary, 'jumpMessage'), mac).byChord['Mod+Alt+G']).toBe('jumpMessage');
+    }
+  });
+
   it('adds OpenCode tab, terminal, archive and focus-composer chords without losing old defaults', () => {
     for (const isMac of [true, false]) {
       const map = effectiveKeymap({}, isMac);
@@ -1813,10 +1873,12 @@ describe('T54 — OpenCode keymap truth (palette ⌘K, model ⌘\', browser ⌃�
       expect(defaultBindings('nextTab', isMac)).toEqual([
         'Mod+Alt+ArrowRight',
         isMac ? 'Ctrl+Tab' : 'Mod+Tab',
+        ...(isMac ? ['Mod+Shift+]'] : []),
       ]);
       expect(defaultBindings('prevTab', isMac)).toEqual([
         'Mod+Alt+ArrowLeft',
         isMac ? 'Ctrl+Shift+Tab' : 'Mod+Shift+Tab',
+        ...(isMac ? ['Mod+Shift+['] : []),
       ]);
       expect(resolveKeymapAction(eventFor('Mod+Alt+ArrowRight', isMac), map, isMac)).toBe('nextTab');
       expect(resolveKeymapAction(eventFor('Mod+Alt+ArrowLeft', isMac), map, isMac)).toBe('prevTab');

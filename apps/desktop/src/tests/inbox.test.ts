@@ -93,6 +93,62 @@ describe('inboxDraftSnippet', () => {
 });
 
 describe('buildInboxModel — grouping and priority', () => {
+  it('limits Needs attention to requests without dropping or reordering unseen rows within a group', () => {
+    const ids = ['draft', 'approved', 'question', 'newest', 'pin', 'working', 'archived', 'muted', 'hidden', 'deleted'];
+    const sessions = ids.map((id, i) => session({ id, updated_at: NOW - i * MIN }));
+    const data = input({
+      sessions, unreadIds: ids, archivedIds: ['archived', 'question'], mutedIds: ['muted'],
+      pinnedIds: ['working', 'pin'], runningSessionIds: ['working', 'draft'],
+      hiddenIds: ['hidden'], pendingDeletedIds: ['deleted'], drafts: { 'session:draft': 'Unsent' },
+      waiting: [
+        { sessionId: 'draft', kind: 'question' }, { sessionId: 'question', kind: 'question' },
+        { sessionId: 'approved', kind: 'approval' }, { sessionId: 'deleted', kind: 'approval' },
+        { sessionId: 'hidden', kind: 'question' }, { sessionId: 'stale', kind: 'question' },
+      ],
+    });
+    const defaults = buildInboxModel(data);
+    expect(buildInboxModel({ ...data, needsAttentionOnly: false })).toEqual(defaults);
+    expect(unseenIdsOf(defaults)).toEqual(['draft', 'question', 'approved', 'newest', 'pin', 'working', 'archived']);
+    const filtered = buildInboxModel({ ...data, needsAttentionOnly: true });
+    expect(filtered.needs.map(row => row.session.id)).toEqual(['question', 'approved']);
+    expect(filtered.needs.map(row => row.waiting)).toEqual(['question', 'approval']);
+    expect(filtered.drafts).toMatchObject([{ sessionId: 'draft', waiting: 'question', unread: true }]);
+    expect(filtered.working).toMatchObject([{ session: { id: 'working' }, pinned: true, unread: true }]);
+    expect(filtered.pinned).toMatchObject([{ session: { id: 'pin' }, unread: true }]);
+    expect(filtered.recent.map(row => row.session.id)).toEqual(['newest', 'muted']);
+    expect(filtered.archived).toMatchObject([{ session: { id: 'archived' }, unread: true }]);
+    const unseen = unseenIdsOf(filtered);
+    expect(unseen).toEqual(['draft', 'question', 'approved', 'working', 'pin', 'newest', 'archived']);
+    expect(inboxRowCount(filtered)).toBe(8);
+    expect(cycleUnseenId(unseen, 'approved', 'next')).toBe('working');
+    expect(cycleUnseenId(unseen, 'draft', 'previous')).toBe('archived');
+    expect(cycleUnseenId(unseen, 'archived', 'next')).toBe('draft');
+    expect(buildInboxModel(data)).toEqual(defaults);
+  });
+
+  it('removes resolved requests, leaves archived unread alone and never revives a stale draft owner', () => {
+    const old = session({ id: 'active' });
+    const data = input({
+      needsAttentionOnly: true, sessions: [{ ...old, created_at: old.created_at + 1 }],
+      unreadIds: ['active', 'foreign'], overview: overview([OTHER('foreign')]),
+      sessionAttachments: new Map([
+        ['active', { workspace: AURORA, created: old.created_at, imageCount: 1, fileCount: 0, quoteCount: 0 }],
+        ['foreign', { workspace: AURORA, created: old.created_at, imageCount: 1, fileCount: 0, quoteCount: 0 }],
+      ]),
+    });
+    const waiting = buildInboxModel({ ...data, waiting: [{ sessionId: 'active', kind: 'question' }] });
+    expect(inboxGroupForSession(waiting, 'active')).toBe('needs');
+    const resolved = buildInboxModel(data);
+    expect(resolved.drafts).toEqual([]);
+    expect(resolved.needs).toEqual([]);
+    expect(inboxGroupForSession(resolved, 'active')).toBe('recent');
+    expect(unseenIdsOf(resolved)).toEqual(['active', 'foreign']);
+    expect(inboxIsCaughtUp(resolved)).toBe(false);
+    const archived = buildInboxModel({ ...data, unreadIds: ['active'], archivedIds: ['active'] });
+    expect(inboxIsCaughtUp(archived)).toBe(true);
+    expect(unseenIdsOf(archived)).toEqual(['active']);
+  });
+
   it('keeps a files-only root in Drafts with its chat title and without leaking counts to a replacement', () => {
     const root = session();
     const tray = { workspace: AURORA, created: root.created_at, imageCount: 1, fileCount: 2, quoteCount: 1 };

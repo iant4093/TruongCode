@@ -94,6 +94,10 @@ impl AppState {
 
     pub(super) fn handle_paste_from(&mut self, text: &str, original: bool) {
         self.reset_interrupt();
+        if let super::state::Overlay::Fast(review) = &mut self.overlay {
+            // A covering question or masked field still owns its edits.
+            review.invalidate();
+        }
         if let super::state::Overlay::McpPrompt(menu) = &mut self.overlay {
             menu.interrupt_for_paste();
         }

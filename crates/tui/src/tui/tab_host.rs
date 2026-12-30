@@ -440,7 +440,7 @@ impl Host {
     // Only a complete visible first prompt is eligible. Do not skip a
     // private or partial prompt to select a later one. The runner also
     // compares this row against the first eligible row in saved history.
-    fn first_title_prompt(&self, guard: &super::Guard) -> Option<((Uuid, i64), &str)> {
+    pub(super) fn first_title_prompt(&self, guard: &super::Guard) -> Option<((Uuid, i64), &str)> {
         let view = &self.state;
         if view
             .transcript

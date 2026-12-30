@@ -293,6 +293,63 @@ describe('Sidebar — Inbox layout (T66)', () => {
     );
   });
 
+  it('updates group counts and preserves unread markers and destinations while toggling on the same board', () => {
+    const base = render({ unreadIds: [...baseProps().unreadIds!, 'working', 'pinned'] });
+    expect(groupCount('needs')).toBe('6');
+    expect(section('working')).toBeNull();
+    expect(section('pinned')).toBeNull();
+    const filtered = render({ ...base, inboxNeedsAttentionOnly: true });
+    expect(rowIds('needs')).toEqual(['needs-question', 'needs-approval']);
+    expect(groupCount('needs')).toBe('2');
+    expect(groupCount('drafts')).toBe('1');
+    expect(groupCount('working')).toBe('1');
+    expect(groupCount('pinned')).toBe('1');
+    expect(groupCount('recent')).toBe('4');
+    expect(groupCount('archived')).toBe('1');
+    expect(rowIds('recent')).toEqual(['needs-unread', 'recent-1', 'b-unread', 'b-recent']);
+    expect(inboxRow('b-unread')?.dataset.projectPath).toBe(BOREALIS);
+    for (const id of ['working', 'pinned', 'needs-unread', 'b-unread']) {
+      const row = inboxRow(id)!;
+      expect(row.dataset.unread).toBe('true');
+      expect(row.title).toContain('Unread');
+      expect(row.querySelector('.inbox-row-unread-dot')).not.toBeNull();
+    }
+    expect(draftButton('draft-session')?.dataset.unread).toBe('true');
+    act(() => inboxRow('pinned')!.click());
+    expect(filtered.onSelectSession).toHaveBeenCalledExactlyOnceWith('pinned');
+    render({ ...filtered, waitingSignals: [] });
+    expect(section('needs')).toBeNull();
+    expect(groupCount('recent')).toBe('6');
+    render(base);
+    expect(groupCount('needs')).toBe('6');
+    expect(groupCount('recent')).toBe('2');
+  });
+
+  it('keeps an active older Recent row visible and avoids a stale selection after a project change', () => {
+    const base = render({
+      ...overflow, drafts: {}, waitingSignals: [], inboxNeedsAttentionOnly: true,
+      unreadIds: ['d10'], activeSessionId: 'd0', runningSessionId: null,
+    });
+    expect(section('needs')).toBeNull();
+    expect(groupCount('recent')).toBe('11');
+    expect(rowIds('recent')).toEqual(draftIds.slice(0, 8));
+    expect(container.querySelector('[data-testid="inbox-caught-up"]')).toBeNull();
+    render({ ...base, activeSessionId: 'd10', unreadIds: [] });
+    expect(rowIds('recent')).toEqual([...draftIds.slice(0, 7), 'd10']);
+    expect(inboxRow('d10')?.getAttribute('aria-current')).toBe('true');
+    expect(container.querySelector('[data-testid="inbox-caught-up"]')).not.toBeNull();
+    const more = container.querySelector<HTMLButtonElement>('[data-testid="inbox-show-more"]')!;
+    act(() => more.click());
+    expect(rowIds('recent')).toEqual(draftIds);
+    act(() => more.click());
+    expect(rowIds('recent')).toHaveLength(8);
+    const foreign = manyDrafts.map(row => ({ ...row, workspace_path: AURORA }));
+    render({ ...base, activeSessionId: 'd10', workspacePath: BOREALIS, sessions: [], allSessions: [],
+      overview: { workspace_path: BOREALIS, sessions: foreign, projects: PROJECTS } });
+    expect(rowIds('recent')).toEqual(draftIds.slice(0, 8));
+    expect(inboxRow('d10')).toBeNull();
+  });
+
   it('renders Needs attention flags: unread dot, approval/question labels, active row; children hidden', () => {
     render({ activeSessionId: 'needs-unread' });
     // Waiting threads lead, longest-waiting first (question then approval here),

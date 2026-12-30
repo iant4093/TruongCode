@@ -11,10 +11,10 @@
 //  * Drafts          saved composer draft for a session (or the bare new-thread
 //                    draft while no session is open), eight initially;
 //  * Needs attention waiting on a permission/question (current board or the
-//                    running turn) or unread (T20); muted suppresses the unread
+//                    running turn) or, by default, unread. Muting hides the unread
 //                    dot/mark, so muted threads only appear here while waiting;
 //  * Working         one root per active family, in native run order, when
-//                    not already waiting/unread/drafted;
+//                    not already placed in Drafts or Needs attention;
 //  * Pinned          pinned, non-archived threads in pin order;
 //  * Recent          every remaining non-archived thread, newest first (Show
 //                    more reveals all; the group is never truncated here);
@@ -220,6 +220,8 @@ export interface InboxInput {
   pendingDeletedIds?: readonly string[];
   /** Root sessions waiting on a permission/question (T43/T60, current board/running turn). */
   waiting?: readonly InboxWaitingSignal[];
+  /** Group by live requests only. The unread mark and navigation still apply. */
+  needsAttentionOnly?: boolean;
   activeSessionId?: string | null;
   runningSessionId?: string | null;
   /** T70: every running session id (multiple concurrent Working rows). */
@@ -487,10 +489,11 @@ export function buildInboxModel(input: InboxInput): InboxModel {
 
   // 4) Needs attention: waiting (approval/question) first, longest-waiting
   //    first (updated_at is the only timestamp available for a request), then
-  //    unread newest first. Unread archived threads stay in Archived; waiting
+  //    optionally unread newest first. Unread archived threads stay in Archived; waiting
   //    archived ones surface here like OpenCode.
   const needs = newest(
-    remaining.filter((row) => row.waiting !== null || (row.unread && !row.archived)),
+    remaining.filter((row) => row.waiting !== null ||
+      (input.needsAttentionOnly !== true && row.unread && !row.archived)),
     (a, b) => {
       const waiting = Number(b.waiting !== null) - Number(a.waiting !== null);
       if (waiting !== 0) return waiting;
@@ -594,7 +597,8 @@ export function inboxRowCount(model: InboxModel): number {
 
 /** True when no visible thread needs the user or is running (the caught-up hint). */
 export function inboxIsCaughtUp(model: InboxModel): boolean {
-  return model.drafts.length === 0 && model.needs.length === 0 && model.working.length === 0;
+  return model.drafts.length === 0 && model.needs.length === 0 && model.working.length === 0 &&
+    !model.unseen.some(row => !row.archived);
 }
 
 export type UnseenDirection = 'previous' | 'next';

@@ -171,9 +171,14 @@ fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>
     (rect, rows, fits)
 }
 
-pub(super) fn prepare(area: Rect, menu: &mut Dialog, unobscured: bool) {
-    menu.screen = (menu.focused && unobscured && layout(area, menu, &Theme::default()).2)
-        .then_some(area.as_size());
+pub(super) fn prepare(
+    area: Rect,
+    screen: ratatui::layout::Size,
+    menu: &mut Dialog,
+    unobscured: bool,
+) {
+    menu.screen =
+        (menu.focused && unobscured && layout(area, menu, &Theme::default()).2).then_some(screen);
     menu.armed = None;
 }
 

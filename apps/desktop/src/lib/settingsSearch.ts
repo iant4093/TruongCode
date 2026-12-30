@@ -10,6 +10,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   preferences: [
     ['Interface layout', 'side tabs top tabs inbox navigation'],
     ['Sidebar', 'visible toggle navigation'],
+    ['Needs attention', 'inbox only approvals permissions questions requests unread messages chats recent working pinned'],
     ['Close to tray', 'windows minimize hide background taskbar notification area'],
     ['Snooze tabs', 'temporarily close return later wake tomorrow morning snoozed tabs'],
     ['Default external editor', 'open in automatic IDE VS Code vscode cursor zed sublime text'],
@@ -126,7 +127,7 @@ export interface SettingHit {
 
 // Display settings has its own three panels and no permission to open or
 // inspect other sections. Only index labels rendered in that window.
-const layoutLabels = new Set(['Interface layout', 'Sidebar', 'Remember panels per chat']);
+const layoutLabels = new Set(['Interface layout', 'Sidebar', 'Needs attention', 'Remember panels per chat']);
 const buildCatalog = (accents: boolean, display = false) => SETTINGS_TABS.flatMap(({ id, label: title }) => {
   const group = display && id === 'preferences' ? 'Layout' : title;
   const rows = !display || id === 'appearance' || id === 'timeline' ? sections[id]

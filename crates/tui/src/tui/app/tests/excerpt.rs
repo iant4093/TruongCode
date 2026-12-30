@@ -154,6 +154,62 @@ fn line_references_preserve_crlf_positions_and_bound_every_result() {
 }
 
 #[tokio::test]
+async fn docked_chat_excerpt_and_read_approval_each_require_the_complete_visible_path() {
+    use crate::tui::terminal_pane::Panel;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let path = "f".repeat(130);
+    host.state.workspace_files.push(path.clone());
+    let (_, Some(Ok(lines))) = parse("f#1") else {
+        panic!()
+    };
+    host.state
+        .review_editor_lines(host.session_id, &path, lines);
+    assert!(display(&mut host, 112, 12).contains("Read file lines?"));
+    assert!(review(&host).visible);
+    let (dock, _receiver) = Panel::docked_fixture();
+    host.state.terminals = dock;
+    assert!(display(&mut host, 112, 12).contains("Enlarge"));
+    assert!(!review(&host).visible);
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert!(host.active_excerpt.is_none());
+
+    // Use only a simulated permission request. No path is opened.
+    let Overlay::Excerpt(review) = &mut host.state.overlay else {
+        panic!()
+    };
+    review.phase = Phase::Reading;
+    let id = Uuid::new_v4();
+    host.state
+        .present_permission(opencode_core::PermissionRequest {
+            id,
+            session_id: host.session_id,
+            action: PermissionAction::Read,
+            target: path,
+            description: None,
+        });
+    display(&mut host, 112, 12);
+    let Overlay::Excerpt(menu) = &host.state.overlay else {
+        panic!()
+    };
+    assert!(menu.grant_visible.is_none());
+    assert!(host.state.terminals.shutdown().await);
+    display(&mut host, 112, 12);
+    let Overlay::Excerpt(menu) = &host.state.overlay else {
+        panic!()
+    };
+    assert_eq!(menu.grant_visible, Some(id));
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    assert!(host.active_excerpt.is_none());
+}
+
+#[tokio::test]
 async fn nested_selection_needs_visible_read_permission_and_separate_insert() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

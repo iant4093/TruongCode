@@ -29,9 +29,30 @@ pub(in crate::tui) struct Splash {
 fn title_candidate(title: &str, messages: &[Message], limit: usize) -> bool {
     // A full tail may omit the original prompt. Never fetch hidden content
     // to decide whether a title is the runner's local prompt fallback.
-    if messages.len() >= limit
-        || messages.len() > 256
-        || title.is_empty()
+    if messages.len() >= limit || messages.len() > 256 {
+        return false;
+    }
+    let Some(first) = messages.first().filter(|m| m.role == Role::User) else {
+        return false;
+    };
+    let [MessagePart::Text { text }] = first.parts.as_slice() else {
+        return false;
+    };
+    safe_name(title, text)
+        && messages.iter().any(|m| {
+            m.role == Role::Assistant
+                && m.parts
+                    .iter()
+                    .take(32)
+                    .any(|p| matches!(p, MessagePart::Text { text } if !text.is_empty()))
+        })
+}
+
+/// The same plain-text and fallback checks apply to other explicit
+/// disclosures of a window title. The caller verifies the active owner,
+/// visible replay and protected values separately.
+pub(in crate::tui) fn safe_name(title: &str, text: &str) -> bool {
+    if title.is_empty()
         || title.len() > 256
         || title.eq_ignore_ascii_case("untitled")
         || title != tabs::title_text(title)
@@ -44,12 +65,6 @@ fn title_candidate(title: &str, messages: &[Message], limit: usize) -> bool {
     {
         return false;
     }
-    let Some(first) = messages.first().filter(|m| m.role == Role::User) else {
-        return false;
-    };
-    let [MessagePart::Text { text }] = first.parts.as_slice() else {
-        return false;
-    };
     if text.len() > 16 * 1024 || text.trim().is_empty() || text.contains("~~~") {
         return false;
     }
@@ -60,13 +75,6 @@ fn title_candidate(title: &str, messages: &[Message], limit: usize) -> bool {
         .flat_map(|word| word.chars().chain(std::iter::once(' ')))
         .take(title.chars().count());
     !prefix.eq(title.chars())
-        && messages.iter().any(|m| {
-            m.role == Role::Assistant
-                && m.parts
-                    .iter()
-                    .take(32)
-                    .any(|p| matches!(p, MessagePart::Text { text } if !text.is_empty()))
-        })
 }
 
 impl Splash {

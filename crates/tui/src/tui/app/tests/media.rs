@@ -3053,6 +3053,46 @@ async fn reviewed_movie_sound_is_muted_until_a_physical_key_and_fails_closed() {
 }
 
 #[tokio::test]
+async fn docked_chat_media_uses_panel_geometry_and_physical_screen_for_pointer_events() {
+    use crate::tui::terminal_pane::Panel;
+    use ratatui::layout::Size;
+    let _media = MEDIA_TEST.lock().await;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.view.mouse_capture = true;
+    let path = fixture.workspace.join("preview.png");
+    std::fs::write(&path, png(72, 54)).unwrap();
+    host.state.pending_files.append(&path).unwrap();
+    workspace_shortcut(&mut host, 'i').await;
+    finish_preview(&mut host).await;
+    let (dock, _receiver) = Panel::docked_fixture();
+    host.state.terminals = dock;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(112, 16)).unwrap();
+    terminal
+        .draw(|frame| {
+            render::draw_interactive(frame, &mut host.state);
+            assert!(render::graphics::collect(frame, &host.state).is_empty());
+        })
+        .unwrap();
+    let Overlay::Media(menu) = &mut host.state.overlay else {
+        panic!()
+    };
+    let panel = menu.frame.unwrap();
+    assert_eq!(panel.screen, Size::new(112, 16));
+    assert_eq!(panel.dialog.width, 54);
+    assert_eq!(menu.view.painted, Some(Size::new(52, 9)));
+    assert!(menu.pointer.check_screen(Size::new(112, 16)));
+    assert!(!menu.pointer.check_screen(Size::new(56, 16)));
+    assert!(host.state.terminals.shutdown().await);
+    display(&mut host, 112, 16);
+    let Overlay::Media(menu) = &host.state.overlay else {
+        panic!()
+    };
+    assert_eq!(menu.view.painted, Some(Size::new(98, 9)));
+    assert_eq!(menu.frame.unwrap().screen, Size::new(112, 16));
+}
+
+#[tokio::test]
 async fn actual_pixels_show_only_the_reviewed_still_and_preserve_the_draft() {
     let _media = MEDIA_TEST.lock().await;
     let endpoint = MockAnthropic::start().await;

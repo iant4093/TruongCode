@@ -11,7 +11,7 @@ fn display() -> Value {
         "timelineWorkers":"grouped","timelineNotices":"hidden","timelineTools":"separate",
         "timelineCommentary":"grouped","turnTokens":"off",
         "scrollToBottomOnSubmit":true,"rememberTranscriptPosition":false,
-        "findPreviews":true,"interfaceLayout":"side",
+        "findPreviews":true,"interfaceLayout":"side","inboxNeedsAttentionOnly":false,
         "sidebarVisible":true,"rememberChatPanels":true
     })
 }
@@ -109,6 +109,9 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
         let readable = json!({"type":"change","patch":{"highReadability":enabled}});
         submit(readable.clone()).unwrap();
         assert_eq!(receive(), ("main".to_owned(), 11, readable));
+        let attention = json!({"type":"change","patch":{"inboxNeedsAttentionOnly":enabled}});
+        submit(attention.clone()).unwrap();
+        assert_eq!(receive(), ("main".to_owned(), 11, attention));
     }
     for wrap in [true, false] {
         let prose = json!({"type":"change","patch":{"wrapProseLines":wrap}});
@@ -139,6 +142,9 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
         json!({"type":"change","patch":{"zoom":101}}),
         json!({"type":"change","patch":{"uiFont":[]}}),
         json!({"type":"change","patch":{"findPreviews":"true"}}),
+        json!({"type":"change","patch":{"inboxNeedsAttentionOnly":"true"}}),
+        json!({"type":"change","patch":{"inboxNeedsAttentionOnly":1}}),
+        json!({"type":"change","patch":{"interfaceLayout":"inbox","inboxNeedsAttentionOnly":null}}),
         json!({"type":"change","patch":{"highReadability":"true"}}),
         json!({"type":"change","patch":{"highReadability":1}}),
         json!({"type":"change","patch":{"timelineWidth":"wide","highReadability":null}}),
@@ -168,7 +174,16 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
     extra["latestDraft"] = json!("private");
     assert!(sync(extra).is_err());
     let mut missing = display();
-    assert_eq!(missing.as_object().unwrap().len(), 28);
+    assert_eq!(missing.as_object().unwrap().len(), 29);
+    let mut without_attention = display();
+    without_attention
+        .as_object_mut()
+        .unwrap()
+        .remove("inboxNeedsAttentionOnly");
+    assert!(sync(without_attention).is_err());
+    let mut invalid_attention = display();
+    invalid_attention["inboxNeedsAttentionOnly"] = json!({"enabled": true});
+    assert!(sync(invalid_attention).is_err());
     let mut old = display();
     old.as_object_mut().unwrap().remove("highReadability");
     assert!(sync(old).is_err());

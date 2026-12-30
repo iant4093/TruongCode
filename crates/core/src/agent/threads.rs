@@ -1,7 +1,7 @@
 //! Scoped continuation of named child sessions. Hosts may persist the
 //! association. Both local names and session IDs require the same verified binding.
 use crate::{ToolContext, ToolError};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -165,7 +165,7 @@ struct HostResources {
 
 #[derive(Clone, Default)]
 pub(super) struct ActiveChildren {
-    active: Arc<Mutex<HashSet<Uuid>>>,
+    active: Arc<Mutex<HashMap<Uuid, Uuid>>>,
     resources: Arc<std::sync::OnceLock<HostResources>>,
 }
 
@@ -220,7 +220,15 @@ impl ActiveChildren {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&child)
+            .contains_key(&child)
+    }
+
+    pub(super) fn contains_edge(&self, parent: Uuid, child: Uuid) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&child)
+            == Some(&parent)
     }
 
     pub(super) fn enter(&self, parent: Uuid, child: Uuid, parallel: bool) -> ActiveChild {
@@ -232,7 +240,7 @@ impl ActiveChildren {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(child);
+            .insert(child, parent);
         ActiveChild {
             children: self.clone(),
             child,
@@ -255,5 +263,33 @@ impl Drop for ActiveChild {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.child);
         // _resource drops once the child is gone, including failure and abort.
+    }
+}
+
+#[cfg(test)]
+mod active_tests {
+    use super::*;
+
+    #[test]
+    fn activity_tracks_the_launch_parent_only_while_that_child_is_alive() {
+        let active = ActiveChildren::default();
+        let root = Uuid::new_v4();
+        let general = Uuid::new_v4();
+        let helper = Uuid::new_v4();
+        let job = active.enter(root, general, true);
+        {
+            let _nested = active.enter(general, helper, false);
+            assert!(active.contains(helper));
+            assert!(active.contains_edge(root, general));
+            assert!(active.contains_edge(general, helper));
+            assert!(!active.contains_edge(root, helper));
+            assert!(!active.contains_edge(helper, general));
+            assert!(!active.descendant().contains_edge(general, helper));
+        }
+        assert!(!active.contains(helper));
+        assert!(!active.contains_edge(general, helper));
+        assert!(active.contains_edge(root, general));
+        drop(job);
+        assert!(!active.contains_edge(root, general));
     }
 }

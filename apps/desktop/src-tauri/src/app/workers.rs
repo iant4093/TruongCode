@@ -40,6 +40,9 @@ pub(crate) struct Activity {
 pub(crate) struct Row {
     pub id: Uuid,
     pub mode: AgentMode,
+    /// Only present for an active helper of an already-listed live worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Uuid>,
     pub ticket: Option<Uuid>,
 }
 
@@ -110,11 +113,11 @@ impl Target {
 
     // The bounded, same-project storage query excludes archived workers and
     // verifies the root. Never hold the host mutex while collecting the tree.
-    async fn direct(&self, repository: SqliteRepository) -> Result<WorkerInventory, String> {
+    async fn family(&self, repository: SqliteRepository) -> Result<WorkerInventory, String> {
         let root = self.chat.session_id.ok_or(STALE)?;
         let owner = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut inventory = repository
+            let inventory = repository
                 .worker_inventory(root, &owner.chat.workspace)
                 .map_err(|_| STALE)?
                 .ok_or(STALE)?;
@@ -137,7 +140,6 @@ impl Target {
             {
                 return Err(STALE);
             }
-            inventory.rows.retain(|row| row.parent_id == root);
             Ok(inventory)
         })
         .await
@@ -198,20 +200,43 @@ impl AppRuntime {
             });
             repository
         };
-        let inventory = target.direct(repository).await?;
+        let inventory = target.family(repository).await?;
         let mut state = self.inner.lock().await;
         self.workers_available()?;
         let turn = target.live(&state)?;
         let mut actions = HashMap::new();
-        let mut rows = Vec::new();
+        let mut rows: Vec<Row> = Vec::new();
+        let root = turn.session_id;
         for WorkerRecord {
             id,
+            parent_id,
             created_at,
             mode,
             ..
         } in inventory.rows
         {
-            if !turn.runner.is_active_child(id) {
+            if !turn.runner.is_active_child_of(parent_id, id) {
+                continue;
+            }
+            // Storage walks parents first. Only a running direct General
+            // worker may have a registered, read-only Explore helper. Never
+            // manufacture an idle ancestor or a stop action for a helper.
+            if parent_id != root {
+                if mode == AgentMode::Explore
+                    && rows.iter().any(|row| {
+                        row.id == parent_id
+                            && row.parent_id.is_none()
+                            && row.mode == AgentMode::Build
+                    })
+                    && turn.runner.is_active_child_of(root, parent_id)
+                {
+                    rows.push(Row {
+                        id,
+                        parent_id: Some(parent_id),
+                        mode,
+                        ticket: None,
+                    });
+                }
                 continue;
             }
             let ticket = turn.runner.background_worker_cancel(id).map(|request| {
@@ -227,7 +252,12 @@ impl AppRuntime {
                 );
                 ticket
             });
-            rows.push(Row { id, mode, ticket });
+            rows.push(Row {
+                id,
+                parent_id: None,
+                mode,
+                ticket,
+            });
         }
         if !state
             .worker_review
@@ -280,12 +310,13 @@ impl AppRuntime {
             self.workers_available()?;
             (stop, target.live(&state)?.runtime.repository.clone())
         };
-        let current = target.direct(repository).await?;
-        if !current
-            .rows
-            .iter()
-            .any(|row| row.id == id && row.created_at == stop.created_at && row.mode == stop.mode)
-        {
+        let current = target.family(repository).await?;
+        if !current.rows.iter().any(|row| {
+            Some(row.parent_id) == target.chat.session_id
+                && row.id == id
+                && row.created_at == stop.created_at
+                && row.mode == stop.mode
+        }) {
             return Err(STALE.into());
         }
         let state = self.inner.lock().await;
@@ -295,7 +326,7 @@ impl AppRuntime {
             .worker_review
             .as_ref()
             .is_some_and(|r| r.id == review_id && r.owns(&state))
-            || !turn.runner.is_active_child(id)
+            || !turn.runner.is_active_child_of(turn.session_id, id)
             || !(stop.request)()
         {
             return Err(STALE.into());

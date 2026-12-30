@@ -1142,6 +1142,13 @@ impl AgentRunner {
         self.active_children.contains(child)
     }
 
+    /// Check the exact parent that started a live worker. A saved history
+    /// edge alone cannot associate an active helper with a different branch.
+    /// This is display evidence only and grants no control over a job.
+    pub fn is_active_child_of(&self, parent: Uuid, child: Uuid) -> bool {
+        self.active_children.contains_edge(parent, child)
+    }
+
     /// Install optional host resource factories once before running. Hold the
     /// respective resources for the lifetime of each child (parent and child
     /// IDs, and whether they run concurrently), each executing tool after lock

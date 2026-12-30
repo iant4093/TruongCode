@@ -26,7 +26,7 @@ fn label(state: &AppState) -> Option<&'static str> {
 
 #[derive(Default)]
 struct Title {
-    current: Option<&'static str>,
+    current: Option<String>,
     #[cfg(windows)]
     original: Vec<u16>,
 }
@@ -37,8 +37,58 @@ static TITLE: Mutex<Title> = Mutex::new(Title {
     original: Vec::new(),
 });
 
-pub(in crate::tui) fn update(state: &AppState) -> io::Result<()> {
-    change(label(state))
+/// The initial session owns this opt-in. The general activity title can
+/// still follow a tab switch, but consent for a name cannot.
+pub(in crate::tui) struct Window {
+    owner: Option<(uuid::Uuid, u64)>,
+    last: Option<(blake3::Hash, usize)>,
+}
+
+impl Window {
+    pub(in crate::tui) fn new(state: &AppState, show_chat_title: bool) -> Self {
+        let owner = state
+            .session_id
+            .filter(|_| show_chat_title && state.worker_parent.is_none())
+            .map(|id| (id, state.transcript_epoch));
+        Self { owner, last: None }
+    }
+
+    pub(in crate::tui) fn update(
+        &mut self,
+        state: &AppState,
+        check: impl FnOnce() -> Option<String>,
+    ) -> io::Result<()> {
+        let generic = label(state);
+        if self.owner.is_some_and(|(id, epoch)| {
+            state.session_id != Some(id)
+                || state.transcript_epoch != epoch
+                || state.worker_parent.is_some()
+        }) {
+            self.owner = None;
+        }
+        if self.owner.is_none()
+            || generic != Some("TruongCode")
+            || !state.tab_idle()
+            || !state.overlay.is_none()
+            || state.session_title.len() > 256
+        {
+            self.last = None;
+            return change(generic);
+        }
+        // Do not read storage or credentials on animation frames. Each new
+        // disclosure still needs a fresh check, including after a dialog.
+        let key = (
+            blake3::hash(state.session_title.as_bytes()),
+            state.transcript.len(),
+        );
+        if self.last == Some(key) {
+            return Ok(());
+        }
+        let checked = check();
+        change(checked.as_deref().or(generic))?;
+        self.last = Some(key);
+        Ok(())
+    }
 }
 
 pub(super) fn restore() {
@@ -47,11 +97,11 @@ pub(super) fn restore() {
     let _ = change(None);
 }
 
-fn change(desired: Option<&'static str>) -> io::Result<()> {
+fn change(desired: Option<&str>) -> io::Result<()> {
     let mut title = TITLE
         .try_lock()
         .map_err(|_| io::Error::other("Terminal title is busy"))?;
-    if title.current == desired {
+    if title.current.as_deref() == desired {
         return Ok(());
     }
     #[cfg(windows)]
@@ -64,33 +114,29 @@ fn change(desired: Option<&'static str>) -> io::Result<()> {
 
 #[cfg(not(windows))]
 impl Title {
-    fn write(
-        &mut self,
-        output: &mut impl io::Write,
-        desired: Option<&'static str>,
-    ) -> io::Result<()> {
-        if self.current == desired {
+    fn write(&mut self, output: &mut impl io::Write, desired: Option<&str>) -> io::Result<()> {
+        if self.current.as_deref() == desired {
             return Ok(());
         }
         if let Some(label) = desired {
             if self.current.is_none() {
                 output.write_all(b"\x1b[22;2t")?;
                 // If writing the new label fails, the cleanup path still pops.
-                self.current = Some("");
+                self.current = Some(String::new());
             }
             write!(output, "\x1b]2;{label}\x07")?;
         } else {
             // Clear the application label first for terminals without a stack.
             output.write_all(b"\x1b]2;\x07\x1b[23;2t")?;
         }
-        self.current = desired;
+        self.current = desired.map(str::to_owned);
         output.flush()
     }
 }
 
 #[cfg(windows)]
 impl Title {
-    fn set(&mut self, desired: Option<&'static str>) -> io::Result<()> {
+    fn set(&mut self, desired: Option<&str>) -> io::Result<()> {
         use windows_sys::Win32::{
             Foundation::{GetLastError, SetLastError},
             System::Console::{GetConsoleTitleW, SetConsoleTitleW},
@@ -122,7 +168,7 @@ impl Title {
         if unsafe { SetConsoleTitleW(title.as_ptr()) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        self.current = desired;
+        self.current = desired.map(str::to_owned);
         if desired.is_none() {
             self.original.clear();
         }

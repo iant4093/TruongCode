@@ -187,6 +187,21 @@ it('keeps temporary appearance out of storage and the detached window, including
   expect(loadPreferences()).toEqual(latest);
 });
 
+it('syncs a detached Inbox change without passing any message, session or unread data', async () => {
+  await settings();
+  await click(pop);
+  const before = loadPreferences();
+  await action({ type: 'change', patch: { interfaceLayout: 'inbox' } });
+  await action({ type: 'change', patch: { inboxNeedsAttentionOnly: true } });
+  const saved = { ...before, interfaceLayout: 'inbox' as const, inboxNeedsAttentionOnly: true };
+  expect(loadPreferences()).toEqual(saved);
+  expect(host.sync).toHaveBeenLastCalledWith({ preferences: displayPrefs(saved) });
+  expect(JSON.stringify(host.sync.mock.calls)).not.toMatch(/private|Original chat|openTabs|unread|autoAcceptPermissions/);
+  await action({ type: 'change', patch: { inboxNeedsAttentionOnly: 'false' } });
+  await action({ type: 'change', patch: { inboxNeedsAttentionOnly: false, unread: [] } });
+  expect(loadPreferences()).toEqual(saved);
+});
+
 it('syncs only the turn token display choice with detached settings', async () => {
   await settings();
   await click(pop);

@@ -361,6 +361,39 @@ async fn terminal_move_to_an_existing_checkout_never_runs_setup_or_creates_a_spa
 }
 
 #[tokio::test]
+async fn docked_chat_move_cannot_accept_a_hidden_destination() {
+    use crate::tui::terminal_pane::Panel;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let original = host.runtime.workspace_root.clone();
+    let target = second_workspace(&fixture);
+    seed(&mut host, &target);
+    review(&mut host).await;
+    // Use a fixed-width label in this renderer test. Never execute a move.
+    let Overlay::Workspaces(menu) = &mut host.state.overlay else {
+        panic!()
+    };
+    menu.review.as_mut().unwrap().destination.path = "x".repeat(70).into();
+    let height = (14..=30)
+        .find(|h| fork_picker::draw(&mut host, 112, *h).contains("Y Move chat"))
+        .unwrap();
+    let (dock, _receiver) = Panel::docked_fixture();
+    host.state.terminals = dock;
+    let split = fork_picker::draw(&mut host, 112, height);
+    assert!(split.contains("Enlarge to review"));
+    assert!(
+        matches!(&host.state.overlay, Overlay::Workspaces(menu) if !menu.review.as_ref().unwrap().visible)
+    );
+    assert!(press_key(&mut host.state, KeyCode::Char('y')).is_empty());
+    assert!(host.state.terminals.shutdown().await);
+    assert!(fork_picker::draw(&mut host, 112, height).contains("Y Move chat"));
+    assert!(
+        matches!(&host.state.overlay, Overlay::Workspaces(menu) if menu.review.as_ref().unwrap().visible)
+    );
+    assert_eq!(host.runtime.workspace_root, original);
+}
+
+#[tokio::test]
 async fn terminal_move_cannot_confirm_a_review_before_paint_or_after_clipping() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

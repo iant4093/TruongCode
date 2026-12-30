@@ -42,6 +42,8 @@ describe.each([false, true])('terminal tab shortcuts (Mac %s)', isMac => {
       const press = event(key, { ...mod, code, shiftKey: true });
       expect(terminalTabIndex(press, keymap, 0, 3)).toBe(expected);
       expect(terminalTabIndex(press, custom, 0, 3)).toBeNull();
+      const rebound = effectiveKeymap({ prevTab: ['F7'], nextTab: ['F8'] }, isMac);
+      expect(terminalTabIndex(press, rebound, 0, 3)).toBe(isMac ? null : expected);
       expect(terminalTabIndex(press, effectiveKeymap({ nextTab: [], prevTab: [] }, isMac), 0, 3)).toBeNull();
     }
   });

@@ -160,7 +160,7 @@ pub(super) fn render_browser(
     }
     let width = usize::from(inner.width);
     let mut page = PanelFrame {
-        screen: area.as_size(),
+        screen: frame.area().as_size(),
         dock: dock && menu.video() && menu.motion.frame().is_some(),
         dialog: rect,
         page: usize::from(inner.height - 1),

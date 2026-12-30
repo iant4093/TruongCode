@@ -20981,7 +20981,8 @@ html[data-resolved-scheme='light'] .session-result-source {
   display: none;
 }
 
-.tab-digit {
+.tab-digit,
+.session-row-digit {
   display: grid;
   place-items: center;
   width: 17px;
@@ -37951,6 +37952,11 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 .worker-activity-list li + li { border-top: 1px solid var(--border-subtle); }
 .worker-activity-list li > div { min-width: 0; }
 .worker-activity-list button { flex-shrink: 0; }
+.worker-activity-list li.worker-activity-helper {
+  justify-content: flex-start;
+  padding-inline-start: 14px;
+}
+.worker-activity-helper > svg { flex-shrink: 0; color: var(--text-secondary); }
 .worker-activity code {
   display: block;
   font-size: 12px;

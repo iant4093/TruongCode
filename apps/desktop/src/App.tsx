@@ -854,6 +854,7 @@ import {
   resolveInboxWaitingSignals,
   unseenIdsOf,
   type InboxInput,
+  type InboxSessionRow,
 } from './lib/inbox';
 import {
   isNewThreadStarted,
@@ -1090,6 +1091,7 @@ import {
   defaultSwallowChords,
   effectiveKeymap,
   fixedTabIndex,
+  TAB_DIGITS,
   type EffectiveKeymap,
   captionKey,
   windowKeyFree,
@@ -1103,6 +1105,7 @@ import {
   matchesFixedReloadSwallow,
   matchesFixedStopTurn,
   matchesClosedSearch,
+  navigationAlias,
   resolveKeymapAction,
   type KeymapActionId,
 } from './lib/keymap';
@@ -1844,6 +1847,7 @@ function inboxInputForState(
         : [...state.sessionUi.hidden, ...hiddenEmptyIds],
     pendingDeletedIds: state.pendingDelete?.hiddenIds ?? NO_SESSION_IDS,
     waiting: inboxWaitingSignalsFor(state),
+    needsAttentionOnly: state.preferences.interfaceLayout === 'inbox' && state.preferences.inboxNeedsAttentionOnly,
     activeSessionId: state.board.activeSessionId,
     runningSessionId: runningSessionIdFor(state.board),
     runningSessionIds: runningSessionIdsOf(state.board),
@@ -14572,6 +14576,7 @@ export function App() {
       };
       restoreArchived?: boolean;
       fromHistory?: boolean;
+      unseen?: InboxSessionRow;
       restoredTab?: ClosedTab;
       backgroundTab?: BackgroundTab;
       homeResult?: HomeSession;
@@ -14581,7 +14586,8 @@ export function App() {
   ) {
     const fromMention = options.fromMention === true;
     const link = options.link;
-    let openingChat: AppState['openingChat'] = link || options.fromHistory ? { id: sessionId } : undefined;
+    const unseen = options.unseen;
+    let openingChat: AppState['openingChat'] = link || unseen || options.fromHistory ? { id: sessionId } : undefined;
     const mount = replyMount.current;
     const source = document.activeElement;
     const openingState = ref.current;
@@ -14598,7 +14604,7 @@ export function App() {
     const currentOpening = () => {
       if (!openingChat) return true;
       if (!ownsOpening()) return false;
-      if ((!options.fromHistory && !openingChat.awaitingReview) || sameOrigin(ref.current)) return true;
+      if ((!options.fromHistory && !unseen && !openingChat.awaitingReview) || sameOrigin(ref.current)) return true;
       // The originating tab changed while the host was responding. Release
       // only our lock without activating or focusing another tab.
       update(s => ({ ...s, pendingSessionId: null }));
@@ -14667,6 +14673,22 @@ export function App() {
     let expected = link ? link.owner : search ? search.target : restoring ? archivedOwner(cur, project.row)
       : candidate ? backgroundOwner(cur, candidate)
       : background ? backgroundOwner(cur, background) : restored && restoredOwner(cur, restored);
+    if (unseen) {
+      // The row may have been replaced while a pending deletion settled.
+      // Confirm the exact root and project before asking the host to switch.
+      const owner = closedOwner(cur, sessionId);
+      if (!owner || !sameOrigin(cur) || normalizeSessionId(sessionId) !== sessionId ||
+          sessionId === '00000000-0000-0000-0000-000000000000' || unseen.session.id !== sessionId ||
+          owner.workspace !== unseen.workspacePath || owner.createdAt !== unseen.session.created_at ||
+          (owner.workspace !== cur.board.workspacePath && cur.overview?.workspace_path !== cur.board.workspacePath) ||
+          cur.sessionUi.archived.includes(sessionId) !== unseen.archived ||
+          cur.pendingDelete?.hiddenIds.includes(sessionId) || previousHidden.current.includes(sessionId) ||
+          (cur.sessionUi.hidden.includes(sessionId) && sessionId !== cur.board.activeSessionId)) {
+        pushToast('info', 'This chat changed. Check the Inbox and try again.');
+        return;
+      }
+      expected = owner;
+    }
     const stored = project && readSessionState();
     if (project && (!expected || !stored || stored.archived.includes(sessionId) !== restoring || stored.hidden.includes(sessionId) ||
         project.row.id !== sessionId || cur.overview !== project.source ||
@@ -14732,15 +14754,25 @@ export function App() {
         if (replyMount.current !== mount) return;
         if (!expected || !linkCurrent(ref.current, sessionId)) throw new Error('Session unavailable.');
       }
-      let snapshot = await openSessionAnywhere(sessionId, expected && {
+      // The checked native reopen excludes archived sessions. Preserve their
+      // existing display path and verify the returned owner in both cases.
+      let snapshot = await openSessionAnywhere(sessionId, expected && !unseen?.archived ? {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
-      });
+      } : undefined);
       // The native call commits the display before returning. A concurrent
       // archive can suppress a new open but cannot undo this one. Keep the
       // verified display and its own draft, leaving visibility flags alone.
       if (!currentOpening()) return;
       if (link && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
         throw new Error('Session unavailable.');
+      }
+      if (unseen && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
+        // A resolved open may already have switched the host. Never mark a
+        // replacement read or attach its response to the requested chat.
+        update(s => ({ ...s, pendingSessionId: null }));
+        pushToast('info', 'This chat changed. Checking the current workspace.');
+        await syncWorkspace(false, 'focus', 'Could not refresh the current workspace. Choose a chat again.');
+        return;
       }
       if (options.fromHistory && expected && !verifiedHistoryDisplay(snapshot, sessionId, expected)) {
         throw new Error('The closed chat has moved or changed.');
@@ -14876,6 +14908,8 @@ export function App() {
         // way; show the host's clean message (also for session-link chips —
         // never "unavailable") and keep the running turn + displayed session.
         pushToast('info', message);
+      } else if (unseen) {
+        pushToast('error', 'Could not open this chat. Check the Inbox and try again.');
       } else if (options.fromHistory) {
         pushToast('error', changed ? 'This chat moved or changed. Removed from closed tabs.' :
           missing ? 'This chat was deleted. Removed from closed tabs.' :
@@ -16888,20 +16922,25 @@ export function App() {
     ) {
       return;
     }
-    const ids = unseenIdsOf(buildInboxModel(inboxInputForState(cur, draftsRef.current)));
+    const hidden = cur.emptySessionIds.length
+      ? hiddenEmptySessionIds(cur.emptySessionIds, emptyKeepStateFor(cur, draftsRef.current, queuesRef.current))
+      : NO_SESSION_IDS;
+    const model = buildInboxModel(inboxInputForState(cur, draftsRef.current, hidden));
+    const ids = unseenIdsOf(model);
     if (ids.length === 0) {
       pushToast('info', 'No unseen sessions.');
       return;
     }
     const target = cycleUnseenId(ids, cur.board.activeSessionId, direction);
-    if (target === null) {
+    const unseen = model.unseen.find(row => row.session.id === target);
+    if (!unseen) {
       pushToast('info', 'No unseen sessions.');
       return;
     }
     // `handleOpenSession` opens the active workspace's board rows and other
     // projects/archived threads alike, keeps a running turn alive (T56/T64),
     // restores the saved draft and clears the unread mark (T20).
-    void handleOpenSession(target);
+    void handleOpenSession(unseen.session.id, { unseen });
   }
 
   function canUseWorkbenchOverlay(): boolean {
@@ -21723,6 +21762,22 @@ export function App() {
       return;
     }
 
+    // Only the extra navigation shortcuts need these guards. Focused panes
+    // have already had a chance to handle their own tab keys.
+    const alias = action && !sequenceAction && navigationAlias(action, IS_MAC_PLATFORM);
+    if (alias && chordFromEvent(event, IS_MAC_PLATFORM) === alias) {
+      // Some Windows layouts report AltGr as Ctrl+Alt plus the typed character.
+      if (!IS_MAC_PLATFORM && action === 'jumpMessage' && key !== 'g') return;
+      if (modalOpen || document.querySelector('[aria-modal="true"], [role="menu"], .composer-popup, .dropdown-menu') ||
+          (event.target instanceof Element && event.target.closest(
+            'input,textarea,select,[contenteditable],[role="textbox"],[role="combobox"],[role="searchbox"],.cm-editor,.monaco-editor',
+          ))) return;
+      if (event.repeat) {
+        event.preventDefault();
+        return;
+      }
+    }
+
     // Keep macOS Cmd+B and user-assigned chords intact. On Windows, Ctrl+B
     // returns to its usual Home action as soon as the foreground shell exits.
     if (key === 'b' && !event.repeat) backgroundKeyHeld.current = false;
@@ -24410,6 +24465,26 @@ export function App() {
     state.backgroundTabs,
     state.pendingDelete,
   ]);
+  const tabNumberOrder = useMemo(() => visibleSessionTabs(state, tabOwners, runningTabIds), [
+    state.preferences.openTabs, state.preferences.activeTabId, state.preferences.interfaceLayout,
+    state.tabSections, tabOwners, runningTabIds,
+  ]);
+  // Recent and pinned rows are sessions. A tab slot owns an exact view,
+  // so retain all positions, including holes and duplicate views.
+  const sidebarTabOrder = useMemo(() => {
+    if (state.preferences.interfaceLayout !== 'side') return;
+    const unique = new Map<string, string | null>();
+    for (const tab of tabNumberOrder) {
+      unique.set(tab.sessionId, unique.has(tab.sessionId) ? null : tab.id);
+    }
+    return tabNumberOrder.slice(0, TAB_DIGITS.length).map(tab => {
+      const owner = unique.get(tab.sessionId) === tab.id ? closedOwner(state, tab.sessionId) : undefined;
+      const match = owner?.workspace === board.workspacePath && !state.sessionUi.hidden.includes(tab.sessionId)
+        && !state.sessionUi.archived.includes(tab.sessionId) && !state.pendingDelete?.hiddenIds.includes(tab.sessionId);
+      return { id: tab.id, sessionId: tab.sessionId, createdAt: match ? owner.createdAt : undefined };
+    });
+  }, [tabNumberOrder, state.preferences.interfaceLayout, board.workspacePath, board.sessions, board.activeSession,
+    state.overview, state.sessionUi.hidden, state.sessionUi.archived, state.pendingDelete]);
   const sectionsBlocked = !!sectionActionBlocked(state) || !!state.tabSectionDialog;
   useEffect(() => {
     const retireHeldAction = (event?: Event) => {
@@ -25994,7 +26069,7 @@ export function App() {
     !state.findOpen && !state.tabSelection && !state.setupFromComposer && !state.workspaceBusy &&
     !state.resyncing && !state.sessionMenu && !state.projectMenuAnchor && !state.worktreeMenuAnchor &&
     !state.secretRequests.pending.length && !state.questions.pending.length
-    ? visibleSessionTabs(state, tabOwners, runningTabIds) : undefined;
+    ? tabNumberOrder : undefined;
   const sideLayout = !topLayoutActive;
   const showSidebar = sideLayout && (inboxLayoutActive || state.preferences.sidebarVisible);
   const showRail = sideLayout && !showSidebar;
@@ -27824,6 +27899,7 @@ export function App() {
         )}
         {(showSidebar || sidebarPeek.visible) && (
           <Sidebar
+            numberedTabs={numberedTabs && sidebarTabOrder}
             reserveDock={state.view === 'workbench' && state.workspaceDock.open && !coveredWorkbench}
             onClosePreview={sidebarPeek.visible ? sidebarPeek.close : undefined}
             tabSections={tabSectionControls}
@@ -27847,6 +27923,7 @@ export function App() {
             sessionAttachments={sessionAttachments}
             newThreadDraft={newThreadDraftRow}
             waitingSignals={inboxWaitingSignals}
+            inboxNeedsAttentionOnly={state.preferences.inboxNeedsAttentionOnly}
             allSessions={board.sessions}
             pinnedIds={state.sessionUi.pinned}
             archivedIds={state.sessionUi.archived}

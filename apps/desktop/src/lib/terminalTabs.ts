@@ -1,4 +1,4 @@
-import { chordFromEvent, fixedTabIndex, type EffectiveKeymap } from './keymap';
+import { chordFromEvent, fixedTabIndex, paneTabAlias, type EffectiveKeymap } from './keymap';
 
 /** Only for the tab buttons. An absent numbered position is still handled
  * by the strip. The terminal input and name editor never call this resolver. */
@@ -12,11 +12,7 @@ export function terminalTabIndex(
   if (position !== null) return position === 8 ? count - 1 : position;
   const chord = chordFromEvent(event, keymap.isMac);
   if (!chord) return null;
-  const action = keymap.byChord[chord];
-  const bracket = chord === 'Mod+Shift+[' ? 'prevTab' : chord === 'Mod+Shift+]' ? 'nextTab' : null;
-  const alias = bracket && keymap.bindings[bracket].length &&
-    !Object.keys(keymap.byChord).some(binding => binding.split(' ').includes(chord)) ? bracket : null;
-  const step = action ?? alias;
+  const step = keymap.byChord[chord] ?? paneTabAlias(chord, keymap);
   if (step !== 'nextTab' && step !== 'prevTab') return null;
   return active < 0 || count < 1 ? -1 : (active + count + (step === 'nextTab' ? 1 : -1)) % count;
 }

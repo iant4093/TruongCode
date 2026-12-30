@@ -107,14 +107,16 @@ pub(in crate::tui) fn copy_page(page: &Page) -> Option<zeroize::Zeroizing<String
     visible.then_some(text)
 }
 
-pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
-    menu.check_screen(area.as_size());
+pub(super) fn prepare(area: Rect, screen: ratatui::layout::Size, menu: &mut Menu, clear: bool) {
+    // Reflow the copy page inside the dialog, but check for resize
+    // against the physical terminal that produced the frame.
+    menu.check_screen(screen);
     menu.reviewed = None;
     let Some(rect) = geometry(area).filter(|_| clear && menu.focused) else {
         menu.disarm();
         return;
     };
-    menu.screen = menu.pending.is_none().then_some(area.as_size());
+    menu.screen = menu.pending.is_none().then_some(screen);
     menu.page = usize::from(rect.height.saturating_sub(6)).max(1);
     if let Some(tail) = &menu.output {
         let width = usize::from(rect.width.saturating_sub(2));

@@ -1335,6 +1335,103 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
   });
 });
 
+describe('WorkspaceDock — first layout and inherited width', () => {
+  const reads = vi.fn(() => new DOMRect(0, 0, 1125, 800));
+  const deliveries: Array<() => void> = [];
+  const hostWidth = () => container.style.getPropertyValue('--workspace-dock-width');
+  const render = (open: boolean, expanded = false) => act(() => {
+    root.render(createElement(WorkspaceDock, {
+      open, tab: 'review', expanded, onSplitChange: vi.fn(), onTabChange: vi.fn(),
+      onClose: vi.fn(), children: null,
+    }));
+  });
+
+  beforeEach(() => {
+    container.className = 'app-window-frame workspace-body';
+    container.getBoundingClientRect = reads;
+    Object.defineProperty(container, 'currentCSSZoom', { value: 1.25, configurable: true });
+    writeWorkspaceDockWidth(700);
+    deliveries.length = 0;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(receive: () => void) { deliveries.push(receive); }
+      observe() {}
+      disconnect() {}
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    reads.mockReset();
+  });
+
+  it('lets the first closed observer measure without restyling messages, then opens at the measured zoom', () => {
+    render(false);
+    expect(reads).not.toHaveBeenCalled();
+    expect(hostWidth()).toBe('');
+    expect(deliveries).toHaveLength(1);
+    Object.defineProperty(container.querySelector('.workspace-dock-body')!, 'clientHeight', { value: 650 });
+    act(() => deliveries[0]!());
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(separator().getAttribute('aria-valuemax')).toBe('580');
+    expect(hostWidth()).toBe('');
+    render(true);
+    expect(hostWidth()).toBe('580px');
+    expect(container.querySelector('.dock-split-toggle')).not.toBeNull();
+    expect(localStorage.getItem('truongcode.ui.workspaceDockWidth.v1')).toBe('700');
+    press(separator(), 'ArrowRight');
+    expect(hostWidth()).toBe('556px');
+    render(false);
+    expect(hostWidth()).toBe('556px');
+    expect(dockEl().hasAttribute('inert')).toBe(true);
+    act(() => root.render(null));
+    expect(hostWidth()).toBe('');
+    reads.mockClear();
+    act(() => deliveries.forEach(deliver => deliver()));
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it('measures a cold open before any observer callback and ignores the retired callback', () => {
+    render(false);
+    const closed = deliveries[0]!;
+    render(true);
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(hostWidth()).toBe('580px');
+    act(() => closed());
+    expect(reads).toHaveBeenCalledTimes(1);
+    render(true, true);
+    expect(dockEl().dataset.dockExpanded).toBe('true');
+    expect(hostWidth()).toBe('580px');
+    render(true);
+    expect(hostWidth()).toBe('580px');
+  });
+
+  it('measures a restored open panel immediately and follows zoom and resize while hidden', () => {
+    render(true);
+    expect(hostWidth()).toBe('580px');
+    render(false);
+    Object.defineProperty(container, 'currentCSSZoom', { value: 1 });
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(hostWidth()).toBe('700px');
+    render(true);
+    expect(separator().getAttribute('aria-valuenow')).toBe('700');
+    expect(hostWidth()).toBe('700px');
+  });
+
+  it('falls back to immediate measurement and window resize when observers are unavailable', () => {
+    vi.stubGlobal('ResizeObserver', undefined);
+    render(false);
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(separator().getAttribute('aria-valuenow')).toBe('580');
+    expect(hostWidth()).toBe('');
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1200 });
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(separator().getAttribute('aria-valuenow')).toBe('480');
+    render(true);
+    expect(hostWidth()).toBe('480px');
+    expect(localStorage.getItem('truongcode.ui.workspaceDockWidth.v1')).toBe('700');
+  });
+});
+
 describe('WorkspaceDock — one panel, real tabs, real tab bodies', () => {
   it('renders a tablist/tab/tabpanel structure with only Files visible initially', async () => {
     await renderHarness({ open: true, tab: 'files', expanded: false });

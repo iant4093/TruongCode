@@ -85,6 +85,7 @@ import {
 import { isTauri } from '../lib/tauri';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
+import { useTabHints } from './TabHints';
 import { SidebarSession, type SidebarSessionActions } from './SidebarSession';
 import { SidebarListAnchor } from './SidebarListAnchor';
 import { InboxList } from './Inbox';
@@ -144,6 +145,7 @@ const isMacPlatform = typeof navigator !== 'undefined' && /Mac/i.test(navigator.
 const DEFAULT_HINTS = shortcutHints(isMacPlatform);
 
 function SidebarImpl({
+  numberedTabs,
   tabSections,
   hints = DEFAULT_HINTS,
   ariaShortcuts,
@@ -155,6 +157,7 @@ function SidebarImpl({
   overviewError = null,
   /** T66: `side` (default), `top` (no sidebar) or `inbox` (status-sorted rail). */
   layout = 'side',
+  inboxNeedsAttentionOnly = false,
   /** T66: local composer drafts (`session:<id>` / `new`) for the Drafts group. */
   drafts = {},
   sessionAttachments,
@@ -206,6 +209,7 @@ function SidebarImpl({
   /** Effective shortcut hints (follows user rebinds); defaults when omitted. */
   hints?: ShortcutHints;
   tabSections?: TabSectionControls;
+  numberedTabs?: readonly { id: string; sessionId: string; createdAt: number | undefined }[];
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
   ariaShortcuts?: ShortcutAria;
   view: AppView;
@@ -218,6 +222,7 @@ function SidebarImpl({
   overviewError?: string | null;
   /** T66: interface layout; `inbox` replaces the project rail with the Inbox groups. */
   layout?: InterfaceLayout;
+  inboxNeedsAttentionOnly?: boolean;
   /** T66: local composer drafts for the Drafts group (default empty). */
   drafts?: Readonly<Record<string, string>>;
   /** T66: root sessions waiting on a permission/question (Needs attention). */
@@ -424,6 +429,7 @@ function SidebarImpl({
             hiddenIds,
             pendingDeletedIds,
             waiting: waitingSignals,
+            needsAttentionOnly: inboxNeedsAttentionOnly,
             activeSessionId,
             runningSessionId,
             runningSessionIds: runningSessionIds.length > 0 ? runningSessionIds : undefined,
@@ -452,6 +458,7 @@ function SidebarImpl({
       hiddenIds,
       pendingDeletedIds,
       waitingSignals,
+      inboxNeedsAttentionOnly,
       activeSessionId,
       runningSessionId,
       runningSessionIds,
@@ -462,6 +469,9 @@ function SidebarImpl({
   const isAllScope = !inboxMode && scope === 'all';
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
+  const numbers = useTabHints(numberedTabs, tabSections?.isMac, !ready || inboxMode || locked);
+  const sidebarSlots = useMemo(() => new Map(numberedTabs?.filter(tab => tab.createdAt !== undefined)
+    .map(tab => [tab.sessionId, tab])), [numberedTabs]);
   const pins = useMemo(() => pinControls && !inboxMode && rows.length
     ? pinLayout(rows, pinControls.workspace, pinControls.owners, pinControls.folders, pinControls.order) : undefined,
   [rows, pinControls, inboxMode]);
@@ -771,9 +781,13 @@ function SidebarImpl({
     const draftSuffix = attachments ? ' · Draft · ' + attachments.label : '';
     const identity = JSON.stringify([path, id, created_at, parent_id]);
     rowHandlers.set(identity, pick.handle);
+    const slot = path === workspacePath && !row.isChild ? sidebarSlots.get(id) : undefined;
+    const tabId = !pending && slot?.createdAt === created_at ? slot?.id : undefined;
     return (
       <SidebarSession
         key={identity}
+        digit={tabId ? numbers.digit(tabId) : undefined}
+        shortcut={tabId ? numbers.shortcut(tabId) : undefined}
         identity={identity}
         createdAt={created_at}
         actions={rowActions}

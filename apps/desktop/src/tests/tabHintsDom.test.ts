@@ -259,6 +259,51 @@ describe('workbench number hints', () => {
     expect(invoke.mock.calls.filter(([name]) => /^(send_prompt|cancel_turn|new_session|delete_session)$/.test(name))).toEqual([]);
   });
 
+  it('numbers recent side rows against the actual folded tab order and skips ambiguous views', async () => {
+    await workbench('side');
+    const row = (i: number) => container.querySelector<HTMLButtonElement>(
+      '.session-row[data-session-id="' + sessions[i]!.id + '"]',
+    )!;
+    const badge = (i: number) => row(i).querySelector('.session-row-digit')?.textContent;
+    expect(row(0).getAttribute('aria-keyshortcuts')).toBe('Control+1');
+    expect(row(1).hasAttribute('aria-keyshortcuts')).toBe(false);
+    expect(row(2).getAttribute('aria-keyshortcuts')).toBe('Control+2');
+    expect(row(3).hasAttribute('aria-keyshortcuts')).toBe(false);
+    await act(async () => { composer().focus(); composer().setSelectionRange(1, 5); });
+    keyboard('Control', ctrl, 'keydown', composer());
+    tick(399);
+    expect(container.querySelector('.session-row-digit')).toBeNull();
+    tick(1);
+    expect([0,1,2,3].map(badge)).toEqual(['1', undefined, '2', undefined]);
+    expect(digits()).toBe('1234');
+    expect(row(2).querySelector('.session-row-running')).not.toBeNull();
+    expect(document.activeElement).toBe(composer());
+    expect([composer().value, composer().selectionStart, composer().selectionEnd]).toEqual(['Keep this draft', 1, 5]);
+    expect(invoke.mock.calls.some(([name]) => name === 'load_session')).toBe(false);
+    keyboard('Control', {}, 'keyup');
+    expect(container.querySelector('.session-row-digit')).toBeNull();
+  });
+
+  it('withdraws the session numbers when a file tab takes ownership of the digits', async () => {
+    await workbench('side');
+    keyboard('Control', ctrl);
+    tick();
+    expect(digits()).toBe('1234');
+    const strip = document.createElement('div');
+    strip.className = 'dock-file-tabs';
+    const button = document.createElement('button');
+    button.className = 'dock-file-label';
+    strip.append(button);
+    container.append(strip);
+    act(() => { button.focus(); });
+    expect(digits()).toBe('');
+    expect(container.querySelector('.session-row-digit')).toBeNull();
+    keyboard('Control', ctrl, 'keydown', button);
+    tick();
+    expect(digits()).toBe('');
+    strip.remove();
+  });
+
   it('keeps Inbox free of hidden tab hints', async () => {
     await workbench('inbox');
     keyboard('Control', ctrl);

@@ -1039,6 +1039,38 @@ async fn jobs_copy_excludes_placeholders_partial_output_and_transport_errors() {
 }
 
 #[tokio::test]
+async fn docked_chat_copies_only_the_painted_job_page_with_its_original_screen() {
+    use crate::tui::terminal_pane::Panel;
+    use ratatui::layout::Size;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    let rows: Vec<_> = ('A'..='N').map(|ch| ch.to_string().repeat(50)).collect();
+    entry.append_output(format!("{}\n", rows.concat()).as_bytes());
+    preview_output(&mut host).await;
+    let (dock, _receiver) = Panel::docked_fixture();
+    host.state.terminals = dock;
+    let shown = fork_picker::draw(&mut host, 112, 16);
+    let page = panel(&host).reviewed.as_ref().unwrap();
+    assert_eq!((page.width, page.offset, page.rows), (50, 6, 8));
+    assert_eq!(panel(&host).screen, Some(Size::new(112, 16)));
+    assert!(!shown.contains(&rows[5]) && rows[6..].iter().all(|row| shown.contains(row)));
+    key(&mut host, KeyCode::Char('o')).await;
+    assert!(host.job_review.is_some());
+    let decision = copy_decision(&mut host).await;
+    let text = capture_copy(&mut host, decision).await.unwrap();
+    assert_eq!(text, rows[6..].join("\n"));
+    assert!(host.state.terminals.shutdown().await);
+    let full = fork_picker::draw(&mut host, 112, 16);
+    assert!(full.contains(&rows[0]));
+    let page = panel(&host).reviewed.as_ref().unwrap();
+    assert_eq!((page.width, page.offset, page.rows), (102, 0, 8));
+    assert!(!entry.notice_claimed());
+    finish(&entry);
+}
+
+#[tokio::test]
 async fn jobs_copy_respects_soft_wrap_boundaries_and_requires_a_repaint_after_resize() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

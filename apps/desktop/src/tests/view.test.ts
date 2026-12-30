@@ -369,6 +369,9 @@ describe('shortcutAria (T50)', () => {
   it('lists every effective chord in ARIA tokens and omits unbound actions', () => {
     const mac = shortcutAria(true);
     expect(mac.toggleHome).toBe('Meta+B');
+    expect(mac.jumpMessage).toBe('Meta+Shift+J Meta+Alt+G');
+    expect(mac.prevTab).toBe('Meta+Alt+ArrowLeft Control+Shift+Tab Meta+Shift+[');
+    expect(mac.nextTab).toBe('Meta+Alt+ArrowRight Control+Tab Meta+Shift+]');
     expect(mac.searchSessions).toBe('Meta+Shift+F');
     expect(mac.newSession).toBe('Meta+T Meta+N');
     expect(mac.openProject).toBe('Meta+O');
@@ -393,7 +396,8 @@ describe('shortcutAria (T50)', () => {
     expect(mac.nextUnseen).toBe('Alt+Shift+ArrowDown');
 
     const win = shortcutAria(false);
-    expect(win.toggleHome).toBe('Control+B');
+    expect(win.toggleHome).toBe('Control+B Alt+Home');
+    expect(win.jumpMessage).toBe('Control+Shift+J Control+Alt+G');
     expect(win.newSession).toBe('Control+T Control+N');
     expect(win.pickModel).toBe("Control+'");
     expect(win.commandPalette).toBe('Control+K Control+Shift+P');

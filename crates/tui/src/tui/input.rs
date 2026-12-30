@@ -3087,14 +3087,20 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Fast(review) => {
+            Overlay::Fast(_) => {
                 if key.kind == KeyEventKind::Press {
                     if key.modifiers == KeyModifiers::CONTROL
                         && matches!(key.code, KeyCode::Char('y' | 'Y'))
-                        && review.visible
+                        && !self.directory_blurred
                     {
                         self.suppress_repeat = true;
-                        return vec![Effect::ConfirmFast(review.id)];
+                        if let Overlay::Fast(review) = &mut self.overlay {
+                            return review
+                                .claim()
+                                .map(Effect::ConfirmFast)
+                                .into_iter()
+                                .collect();
+                        }
                     }
                     if !ctrl && !alt && matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'N'))
                     {

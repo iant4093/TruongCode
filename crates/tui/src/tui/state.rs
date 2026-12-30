@@ -2388,7 +2388,9 @@ impl SecretModal {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct FastScope {
-    pub(super) session: Uuid,
+    pub(super) owner: super::tabs::Identity,
+    pub(super) epoch: u64,
+    pub(super) batch: Uuid,
     pub(super) root: PathBuf,
     pub(super) directory: PathBuf,
     pub(super) agent: String,
@@ -2403,16 +2405,63 @@ pub(super) struct FastScope {
 #[derive(Clone, PartialEq)]
 pub struct FastReview {
     pub(super) id: Uuid,
-    pub(super) visible: bool,
+    pub(super) screen: Option<ratatui::layout::Size>,
+    pub(super) claimed: bool,
+    pub(super) editor: super::app::ReviewDraft,
     pub(super) scope: FastScope,
     pub(super) draft: String,
     pub(super) files: Vec<opencode_core::agent::UserAttachment>,
 }
 
+impl FastReview {
+    pub(super) fn current(&self, state: &AppState) -> bool {
+        let scope = &self.scope;
+        state.tab_idle()
+            && state.worker_parent.is_none()
+            && state.session_id == Some(scope.owner.id)
+            && state
+                .tabs
+                .find(scope.owner.id)
+                .is_some_and(|tab| tab.identity() == scope.owner)
+            && state.transcript_epoch == scope.epoch
+            && state.workspace_root == scope.root
+            && state.mode == scope.mode
+            && state.active_agent_label() == scope.agent
+            && state.model_id == scope.base_model
+            && state.displayed_model() == scope.model.id
+            && state.pending_files.batch_id() == scope.batch
+            && self.editor.0.ptr_eq(&state.composer.projection_revision())
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.screen = None;
+        self.claimed = false;
+    }
+
+    pub(super) fn check_screen(&mut self, actual: ratatui::layout::Size) -> bool {
+        if self.screen.is_some_and(|painted| painted != actual) {
+            self.invalidate();
+            return true;
+        }
+        false
+    }
+
+    // Only a fresh Ctrl+Y press may issue a confirmation. Even the ID
+    // of the same review before a redraw cannot authorize this press.
+    pub(super) fn claim(&mut self) -> Option<Uuid> {
+        if self.screen.is_none() || self.claimed {
+            return None;
+        }
+        self.claimed = true;
+        self.id = Uuid::new_v4();
+        Some(self.id)
+    }
+}
+
 impl std::fmt::Debug for FastReview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FastReview")
-            .field("session", &self.scope.session)
+            .field("session", &self.scope.owner.id)
             .field("files", &self.files.len())
             .finish_non_exhaustive()
     }
@@ -7042,6 +7091,9 @@ impl AppState {
     }
 
     fn interrupt_review(&mut self) {
+        if let Overlay::Fast(review) = &mut self.overlay {
+            review.invalidate();
+        }
         self.close_pip();
         self.status_typed = false;
         self.status_folder = None;
@@ -7151,6 +7203,7 @@ impl AppState {
                 self.overlay,
                 Overlay::Aside(_)
                     | Overlay::Goal(_)
+                    | Overlay::Fast(_)
                     | Overlay::ChatCopy(_)
                     | Overlay::DirectoryCopy(_)
                     | Overlay::AttachmentReview(_)

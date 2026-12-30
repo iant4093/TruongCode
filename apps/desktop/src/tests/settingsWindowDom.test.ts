@@ -358,6 +358,29 @@ it.each([true, false])('uses platform Find to reach a display control without ch
   expect(host.action).not.toHaveBeenCalled();
 });
 
+it('searches the Inbox preference and waits for the workbench to confirm each change', async () => {
+  await mount();
+  await update(updates('appearance', { interfaceLayout: 'inbox' }));
+  const input = one('#settings-search-input') as HTMLInputElement;
+  await key('f', { metaKey: true });
+  act(() => setFieldValue(input, 'inbox unread', 12));
+  expect(one('[role=option][aria-selected=true]').textContent).toBe('Needs attention');
+  await key('Enter');
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  const control = label('Only approvals and questions in Needs attention');
+  expect(one('.settings-search-highlight').contains(one(control))).toBe(true);
+  expect(one(control).getAttribute('aria-checked')).toBe('false');
+  await click(control);
+  expect(host.action).toHaveBeenCalledExactlyOnceWith({ type: 'change', patch: { inboxNeedsAttentionOnly: true } });
+  expect(one(control).getAttribute('aria-checked')).toBe('false');
+  await update(updates(null, { interfaceLayout: 'inbox', inboxNeedsAttentionOnly: true }));
+  expect(one(control).getAttribute('aria-checked')).toBe('true');
+  await update(updates(null, { interfaceLayout: 'top', inboxNeedsAttentionOnly: true }));
+  expect(one(control).hasAttribute('disabled')).toBe(true);
+  await click(control);
+  expect(host.action).toHaveBeenCalledOnce();
+});
+
 it('withdraws stale search choices and search focus after a display change or disconnect', async () => {
   await mount();
   await update(updates('appearance', { interfaceLayout: 'side' }));

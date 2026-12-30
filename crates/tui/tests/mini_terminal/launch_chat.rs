@@ -152,3 +152,155 @@ async fn explicit_session_shows_a_real_text_delta_before_the_rest_of_the_respons
         server.shutdown().await;
     }
 }
+
+#[test]
+fn opted_in_window_title_clips_the_original_chat_and_restores_the_callers_title() {
+    for mode in ["tui", "mini"] {
+        for name in [
+            "Parser navigation",
+            "Review the longest 東京 session title with another ten words",
+            "private_question",
+            "Needs\nattention",
+            "bad title\u{1b}]2;replacement\u{7}",
+            "safe name \u{202e}text",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let paths =
+                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+            let (mut cmd, id) = Pty::session_fixture(
+                dir,
+                "http://127.0.0.1:1",
+                &[mode, "--show-chat-title"],
+                None,
+                None,
+                None,
+                None,
+            );
+            cmd.args(["-s", &id.to_string()]);
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            db.update_session_title(id, name).unwrap();
+            let before = db.load_messages(id).unwrap();
+            let settings = r#"{"terminal_title":true}"#;
+            fs::write(paths.data_dir.join("tui-view.json"), settings).unwrap();
+            let expected = match name {
+                "Parser navigation" => "TruongCode - Parser navigation".to_owned(),
+                s if s.starts_with("Review") => {
+                    format!("TruongCode - {}...", s.chars().take(37).collect::<String>())
+                }
+                _ => "TruongCode".to_owned(),
+            };
+            let mut term = Pty::attach(cmd, false);
+            term.wait(ENTER);
+            term.wait(&format!("\x1b]2;{expected}\x07"));
+            term.wait("RECENT_REPLY");
+            term.shutdown();
+            let output = String::from_utf8_lossy(&term.bytes);
+            assert_eq!(output.matches("\x1b[22;2t").count(), 1);
+            assert_eq!(output.matches("\x1b]2;\x07\x1b[23;2t").count(), 1);
+            for label in output.split("\x1b]2;").skip(1) {
+                let label = label.split_once('\u{7}').unwrap().0;
+                assert!(
+                    label.is_empty() || label == "TruongCode" || label == expected,
+                    "{label:?}"
+                );
+            }
+            assert_eq!(db.load_messages(id).unwrap(), before);
+            assert_eq!(
+                fs::read_to_string(paths.data_dir.join("tui-view.json")).unwrap(),
+                settings
+            );
+        }
+    }
+}
+
+#[test]
+fn named_windows_obey_disabled_titles_and_never_follow_a_session_switch() {
+    for mode in ["tui", "mini"] {
+        for enabled in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let paths =
+                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+            let (mut cmd, id) = Pty::session_fixture(
+                dir,
+                "http://127.0.0.1:1",
+                &[mode, "--show-chat-title"],
+                None,
+                None,
+                None,
+                None,
+            );
+            cmd.args(["-s", &id.to_string()]);
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            db.update_session_title(id, "Parsing imports").unwrap();
+            let first = db.get_session(id).unwrap().unwrap();
+            let other = db
+                .create_session(
+                    &NewSession::new(&first.workspace_path, "fixture").with_title("Line wrapping"),
+                )
+                .unwrap();
+            for (role, body, time) in [
+                (Role::User, "Review text", 1),
+                (Role::Assistant, "Wrap the lines first.", 2),
+            ] {
+                db.append_message(&Message::text(
+                    other.id,
+                    role,
+                    body,
+                    first.updated_at + time,
+                ))
+                .unwrap();
+            }
+            let settings = format!(r#"{{"terminal_title":{enabled}}}"#);
+            fs::write(paths.data_dir.join("tui-view.json"), &settings).unwrap();
+            let mut term = Pty::attach(cmd, false);
+            term.wait(ENTER);
+            let mut screen = WorkbenchScreen::new();
+            let initial = "\x1b]2;TruongCode - Parsing imports\x07";
+            if enabled {
+                term.wait(initial);
+            }
+            // Parsing a workbench frame advances the raw PTY mark too.
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            let start = term.bytes.len();
+            for (selection, reply, absent) in [
+                ("Line wrapping", "Wrap the lines first.", "RECENT_REPLY"),
+                ("Parsing imports", "RECENT_REPLY", "Wrap the lines first."),
+            ] {
+                term.send(if mode == "mini" { b"\x12" } else { b"\x0c" });
+                screen.wait(&mut term, &["sessions · newest first", selection]);
+                term.send(selection.as_bytes());
+                // The previous title remains in the workbench header. Check
+                // membership in the filtered picker by its row detail.
+                let prior = if selection == "Line wrapping" {
+                    "Parsing imports"
+                } else {
+                    "Line wrapping"
+                };
+                screen.check(
+                    &mut term,
+                    &["sessions · 1 of 2 match", &format!("{selection} · fixture")],
+                    &[&format!("{prior} · fixture")],
+                );
+                term.send(b"\r");
+                screen.check(&mut term, &[reply], &["sessions · newest first", absent]);
+            }
+            term.shutdown();
+            let output = String::from_utf8_lossy(&term.bytes);
+            assert!(!output.contains("\x1b]2;TruongCode - Line wrapping"));
+            if enabled {
+                assert!(output.contains("\x1b]2;TruongCode\x07"));
+                assert!(!String::from_utf8_lossy(&term.bytes[start..]).contains(initial));
+                assert_eq!(output.matches("\x1b[23;2t").count(), 1);
+            } else {
+                assert!(!output.contains("\x1b]2;"));
+                assert!(!output.contains("\x1b[22;2t"));
+            }
+            assert_eq!(
+                fs::read_to_string(paths.data_dir.join("tui-view.json")).unwrap(),
+                settings
+            );
+        }
+    }
+}

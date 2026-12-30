@@ -8,7 +8,7 @@ import type { FileViewModeChoice } from './filePreview';
 import type { MarkdownPosition } from './markdownPosition';
 import { rootSessionIdFor } from './accessMode';
 import { normalizeRelativeWatchPath } from './workspaceWatch';
-import { chordFromEvent, fixedTabIndex, type EffectiveKeymap, type KeymapActionId } from './keymap';
+import { chordFromEvent, fixedTabIndex, paneTabAlias, type EffectiveKeymap, type KeymapActionId } from './keymap';
 
 export const FILE_TABS_KEY = historyKey('truongcode.ui.fileTabs.v1');
 export const FILE_TAB_LIMIT = 24;
@@ -70,11 +70,8 @@ export function fileTabNavigation(
   if (action) return null;
   const index = fixedTabIndex(event, keymap.isMac);
   if (index !== null) return { index: index === 8 ? count - 1 : index };
-  const chord = chordFromEvent(event, keymap.isMac);
-  if (chord !== 'Mod+Shift+[' && chord !== 'Mod+Shift+]') return null;
-  // These pane aliases must not override another action or a sequence stroke.
-  if (Object.keys(keymap.byChord).some(key => key.split(' ').includes(chord))) return null;
-  return { delta: chord === 'Mod+Shift+[' ? -1 : 1 };
+  const alias = paneTabAlias(chordFromEvent(event, keymap.isMac), keymap);
+  return alias ? { delta: alias === 'prevTab' ? -1 : 1 } : null;
 }
 
 export function fileTabFocus(target: EventTarget | null, panel: HTMLElement | null) {

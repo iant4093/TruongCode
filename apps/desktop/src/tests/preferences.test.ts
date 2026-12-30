@@ -269,6 +269,7 @@ describe('UI preference defaults', () => {
       favouriteModels: [],
       modelPresets: [],
       interfaceLayout: 'side',
+      inboxNeedsAttentionOnly: false,
       sidebarVisible: true,
       rememberChatPanels: false,
       snoozeTabs: false,
@@ -1378,6 +1379,21 @@ describe('T22 layout and tabs preferences', () => {
       { id: 'tab:a', sessionId: 'a', lastUsedAt: 1234 },
       { id: 'tab:b', sessionId: 'b' },
     ]);
+  });
+
+  it('opts into live requests only with a persisted boolean and remembers it across layout changes', () => {
+    const storage = memoryStorage();
+    for (const value of [undefined, null, false, 1, 'true', 'on', [], {}]) {
+      expect(parsePreferences({ interfaceLayout: 'inbox', inboxNeedsAttentionOnly: value })
+        .inboxNeedsAttentionOnly).toBe(false);
+    }
+    for (const interfaceLayout of ['inbox', 'side', 'top', 'inbox'] as const) {
+      const prefs = { ...loadPreferences(storage), interfaceLayout, inboxNeedsAttentionOnly: true };
+      expect(savePreferences(prefs, storage)).toBe(true);
+      expect(loadPreferences(storage)).toEqual(prefs);
+    }
+    expect(savePreferences({ ...loadPreferences(storage), inboxNeedsAttentionOnly: false }, storage)).toBe(true);
+    expect(loadPreferences(storage).inboxNeedsAttentionOnly).toBe(false);
   });
 
   it('round-trips layout, sidebar and duplicate tabs through localStorage', () => {

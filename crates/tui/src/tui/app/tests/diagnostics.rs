@@ -403,6 +403,35 @@ async fn problems_alias_filters_sanitized_live_results_and_tracks_the_selected_f
 }
 
 #[tokio::test]
+async fn docked_chat_expanded_diagnostic_reaches_the_last_wrapped_line() {
+    use crate::tui::terminal_pane::Panel;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let path = "src/long.rs";
+    // Keep the complete message below the 320-character admission cap.
+    let text = format!("{} last-word", "界".repeat(285));
+    notify(
+        &mut host,
+        path,
+        vec![issue(path, 1, Severity::Warning, &text)],
+    );
+    workspace_shortcut(&mut host, 'l').await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(viewer(&host).expanded);
+    let (dock, _receiver) = Panel::docked_fixture();
+    host.state.terminals = dock;
+    let first = fork_picker::draw(&mut host, 112, 15);
+    assert_eq!(viewer(&host).width, 52);
+    assert!(!first.contains("last-word"));
+    host_key_plain(&mut host, KeyCode::End).await;
+    let last = fork_picker::draw(&mut host, 112, 15);
+    assert!(last.contains("last-word"), "{last}");
+    assert!(host.state.terminals.shutdown().await);
+    resize(&mut host, 112, 15);
+    assert_eq!(viewer(&host).width, 100);
+}
+
+#[tokio::test]
 async fn diagnostics_keyboard_paging_and_mouse_wheel_never_touch_the_draft_or_pending_files() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

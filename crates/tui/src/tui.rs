@@ -186,6 +186,8 @@ pub struct TuiOptions {
     pub(crate) mini_splash: bool,
     /// Launch-only permission for a resume hint after leaving a private screen.
     pub(crate) resume_hint: bool,
+    /// Explicit permission for the starting chat's window title this launch.
+    pub(crate) show_chat_title: bool,
     /// Show settled assistant answers without intermediate model steps.
     pub(crate) mini_quiet: bool,
     /// Explicit launch choice, never inferred from a project or a stored preference.
@@ -215,6 +217,7 @@ impl TuiOptions {
             mini_scrollback: false,
             mini_splash: false,
             resume_hint: false,
+            show_chat_title: false,
             mini_quiet: false,
             kitty_graphics: false,
             wide_emoji: None,

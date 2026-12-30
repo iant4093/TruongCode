@@ -300,6 +300,38 @@ async fn saved_export_path_rejects_stale_files_owners_and_interrupted_reviews() 
 }
 
 #[tokio::test]
+async fn docked_chat_export_requires_the_whole_destination_and_warning_before_save() {
+    use crate::tui::terminal_pane::Panel;
+    use ratatui::layout::Size;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    conversation(&mut host);
+    workspace_shortcut(&mut host, 'x').await;
+    host_type(&mut host, "notes").await;
+    review(&mut host).await;
+    let target = dialog(&host).shown_path();
+    // Account for platform-specific temporary directory lengths.
+    let height = (12..=28)
+        .find(|h| draw(&mut host, 112, *h).contains("Ctrl+Y save"))
+        .unwrap();
+    let (dock, _receiver) = Panel::docked_fixture();
+    host.state.terminals = dock;
+    let clipped = draw(&mut host, 112, height);
+    assert!(
+        clipped.contains("Enlarge") && dialog(&host).screen.is_none(),
+        "{clipped}"
+    );
+    let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert!(host.state.handle_key(key, Instant::now()).is_empty());
+    assert!(draw(&mut host, 112, 32).contains("Ctrl+Y save"));
+    assert_eq!(dialog(&host).screen, Some(Size::new(112, 32)));
+    assert!(host.state.terminals.shutdown().await);
+    assert!(draw(&mut host, 112, height).contains("Ctrl+Y save"));
+    assert_eq!(dialog(&host).screen, Some(Size::new(112, height)));
+    assert!(!target.exists());
+}
+
+#[tokio::test]
 async fn export_requires_a_visible_choice_and_distinct_confirmation_and_keeps_drafts() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

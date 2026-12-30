@@ -9,7 +9,8 @@ const OVERLAY = '[aria-modal="true"], [role="menu"], .composer-popup, .plus-menu
 function suspended(target: EventTarget | null) {
   if (!(target instanceof Element)) return false;
   if (isTerminalFocusTarget(target) || target.closest(
-    '[inert], [role="dialog"], .browser-panel, .xterm, [data-source-editor], [data-review-comment-input]',
+    '[inert], [role="dialog"], .browser-panel, .xterm, .file-tabs-bar, .dock-file-tabs, ' +
+    '[data-source-editor], [data-review-comment-input]',
   )) return true;
   // The composer and global session search both accept the fixed tab
   // shortcuts. Don't advertise them while editing other fields or secrets.
@@ -105,6 +106,9 @@ export function useTabHints(
     shortcut(id: string) {
       const digit = digits.get(id);
       return digit ? (mac ? 'Meta+' : 'Control+') + digit : undefined;
+    },
+    digit(id: string) {
+      return shown ? digits.get(id) : undefined;
     },
     badge(id: string) {
       const digit = shown && digits.get(id);

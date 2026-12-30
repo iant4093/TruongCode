@@ -8,10 +8,20 @@ it('finds empty Enter queue review independently from queued follow-up behavior'
   expect(searchSettings('follow-up behavior')[0][0].label).toBe('Follow-up behavior');
 });
 
+it('finds the Inbox attention control by request and unread terms from either settings surface', () => {
+  const hit = { group: 'Preferences', tab: 'preferences', label: 'Needs attention' };
+  for (const query of ['needs attention', 'inbox unread', 'approvals questions', 'permission requests']) {
+    expect(searchSettings(query).flat()).toContainEqual(hit);
+    expect(paletteSettings('settings ' + query)).toContainEqual(hit);
+    expect(searchSettings(query, false, 'inbox').flat()).toContainEqual({ ...hit, group: 'Layout' });
+  }
+});
+
 it('indexes only the three display panels and hides Sidebar in the top layout', () => {
   const display = (query: string) => searchSettings(query, false, 'side').flat();
   expect(display('layout').map(hit => [hit.group, hit.label])).toEqual([
-    ['Layout', 'Interface layout'], ['Layout', 'Sidebar'], ['Layout', 'Remember panels per chat'],
+    ['Layout', 'Interface layout'], ['Layout', 'Sidebar'], ['Layout', 'Needs attention'],
+    ['Layout', 'Remember panels per chat'],
   ]);
   expect(display('timeline').map(hit => hit.label)).toEqual([
     'Timeline detail', 'Timeline width', 'High readability', 'Turn tokens', 'Wrap code blocks',

@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { effectiveKeymap } from '../lib/keymap';
 import { defaultPreferences, savePreferences } from '../lib/preferences';
-import { snapshot } from './fixtures';
+import { snapshot, userMessage } from './fixtures';
 
 type Settings = ComponentProps<typeof import('../components/SettingsView').SettingsView>;
 const host = vi.hoisted(() => ({ invoke: vi.fn(), settings: null as Settings | null }));
@@ -85,6 +85,68 @@ it('reuses global bindings between edits and applies a Settings rebind even befo
   } finally {
     act(() => root.unmount());
     container.remove();
+    Element.prototype.scrollIntoView = scroll;
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('leaves AltGr, composition, inline edits and modal focus alone before opening Jump to message', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  const scroll = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = vi.fn();
+  const holder = document.createElement('div');
+  const editor = document.createElement('div');
+  editor.setAttribute('role', 'textbox');
+  editor.tabIndex = 0;
+  document.body.append(holder, editor);
+  const root = createRoot(holder);
+  host.invoke.mockImplementation(async (name: string) => {
+    switch (name) {
+      case 'bootstrap': return snapshot({ messages: [userMessage('request', 'Review this change')] });
+      case 'get_home_overview': return { workspace_path: '/work/demo', projects: [], sessions: [] };
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'list_projects': case 'list_empty_sessions': case 'prune_empty_sessions':
+      case 'pending_questions': case 'pending_secret_requests': return [];
+      default: throw new Error('Unexpected request ' + name);
+    }
+  });
+  const jump = (init: KeyboardEventInit = {}, altGraph = false) => {
+    const event = new KeyboardEvent('keydown', {
+      bubbles: true, cancelable: true, key: 'g', code: 'KeyG', ctrlKey: true, altKey: true, ...init,
+    });
+    if (altGraph) Object.defineProperty(event, 'getModifierState', { value: (key: string) => key === 'AltGraph' });
+    act(() => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  localStorage.clear();
+  try {
+    await act(async () => root.render(createElement(App)));
+    const input = holder.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    const button = holder.querySelector<HTMLButtonElement>('[data-dock-toggle]')!;
+    act(() => input.focus());
+    expect(jump()).toBe(false);
+    act(() => editor.focus());
+    expect(jump()).toBe(false);
+    act(() => button.focus());
+    expect(jump({ key: 'ğ' })).toBe(false);
+    expect(jump({}, true)).toBe(false);
+    expect(jump({ isComposing: true })).toBe(false);
+    expect(jump({ keyCode: 229 })).toBe(false);
+    expect(jump({ repeat: true })).toBe(true);
+    editor.setAttribute('aria-modal', 'true');
+    expect(jump()).toBe(false);
+    editor.removeAttribute('aria-modal');
+    expect(holder.querySelector('.message-nav')).toBeNull();
+    expect(jump()).toBe(true);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(holder.querySelector('.message-nav')?.textContent).toContain('Review this change');
+  } finally {
+    act(() => root.unmount());
+    holder.remove();
+    editor.remove();
     Element.prototype.scrollIntoView = scroll;
     localStorage.clear();
     vi.unstubAllGlobals();

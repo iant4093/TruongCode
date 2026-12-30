@@ -1,4 +1,4 @@
-import type { WorkerActivity, WorkerActivityTarget } from '../contract';
+import type { ActiveWorker, WorkerActivity, WorkerActivityTarget } from '../contract';
 import { workerParentId } from './workerTranscript';
 import type { WorkbenchState } from './workbench';
 import { validAccessWorkspace } from './workspaceAccess';
@@ -57,14 +57,26 @@ export function checkedWorkerActivity(target: WorkerActivityTarget, result: Work
     if (!uuid(id) || seen.has(id)) throw new Error();
     seen.add(id);
   }
-  const rows = result.rows.map(({ id, mode, ticket }) => {
+  const direct: ActiveWorker[] = [];
+  const helpers = new Map<string, ActiveWorker[]>();
+  for (const { id, mode, ticket, parent_id } of result.rows) {
     unique(id);
     if (mode !== 'build' && mode !== 'plan' && mode !== 'explore') throw new Error();
     if (ticket !== null) {
       if (target.mode !== 'build') throw new Error();
       unique(ticket);
     }
-    return { id, mode, ticket };
-  });
+    if (parent_id === undefined) {
+      direct.push({ id, mode, ticket });
+      if (mode === 'build') helpers.set(id, []);
+    } else {
+      // Only a live General worker can request a read-only helper. The
+      // native inventory is parent-first, even when it has been capped.
+      const group = helpers.get(parent_id);
+      if (!group || target.mode !== 'build' || mode !== 'explore' || ticket !== null) throw new Error();
+      group.push({ id, mode, ticket, parent_id });
+    }
+  }
+  const rows = direct.flatMap(worker => [worker, ...(helpers.get(worker.id) ?? [])]);
   return { review_id: result.review_id, truncated: result.truncated, rows };
 }

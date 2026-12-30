@@ -202,6 +202,8 @@ export interface UiPreferences extends TimelineDetail {
   modelPresets: ModelPreset[];
   /** T22/T66 interface layout: Side tabs (default), Top tabs (no sidebar) or Inbox (status-sorted sidebar). */
   interfaceLayout: InterfaceLayout;
+  /** In Inbox, leave unread-only chats in their ordinary groups. */
+  inboxNeedsAttentionOnly: boolean;
   /** T22 sidebar visibility in Side tabs (toggled with ⇧⌘B; persists). Inbox always keeps its sidebar. */
   sidebarVisible: boolean;
   /** Opt in to remembering the safe side panel in each workspace chat. */
@@ -279,6 +281,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   favouriteModels: [],
   modelPresets: [],
   interfaceLayout: 'side',
+  inboxNeedsAttentionOnly: false,
   sidebarVisible: true,
   rememberChatPanels: false,
   snoozeTabs: false,
@@ -546,6 +549,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     favouriteModels: normalizeModelIds(raw.favouriteModels),
     modelPresets: normalizePresets(raw.modelPresets),
     interfaceLayout: layoutOk ? (raw.interfaceLayout as InterfaceLayout) : DEFAULT_PREFERENCES.interfaceLayout,
+    inboxNeedsAttentionOnly: raw.inboxNeedsAttentionOnly === true,
     sidebarVisible: boolOr(raw.sidebarVisible, DEFAULT_PREFERENCES.sidebarVisible),
     rememberChatPanels: boolOr(raw.rememberChatPanels, DEFAULT_PREFERENCES.rememberChatPanels),
     snoozeTabs: raw.snoozeTabs === true,

@@ -329,3 +329,89 @@ async fn worker_activity_foreground_child_is_visible_without_a_stop_ticket() {
     child.shutdown().await;
     main.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_activity_groups_only_live_nested_explore_and_never_grants_a_helper_stop() {
+    let main = MockProvider::start(vec![
+        ScriptedTurn::new(general_tool_turn("private assignment")),
+        ScriptedTurn::new(text_turn("parent done")),
+    ])
+    .await;
+    let (answer, release_general) = ScriptedTurn::gated(text_turn("done looking"));
+    let general = MockProvider::start(vec![
+        ScriptedTurn::new(tool_use_turn(
+            "nested",
+            "subagent",
+            &json!({"agent":"explore","prompt":"private lookup"}),
+        )),
+        answer,
+    ])
+    .await;
+    let (lookup, release_lookup) = ScriptedTurn::gated(text_turn("private result"));
+    let explore = MockProvider::start(vec![lookup]).await;
+    let title = MockProvider::start(vec![ScriptedTurn::new(text_turn("private title"))]).await;
+    let fixture = general_provider_fixture(
+        &main,
+        &general,
+        &explore,
+        &title,
+        Some("agent-model"),
+        Some("general-model"),
+    );
+    let config = std::fs::read_to_string(&fixture.paths.global_config).unwrap();
+    std::fs::write(
+        &fixture.paths.global_config,
+        format!("{config}\n[experimental]\nsubagent_depth = 2\n"),
+    )
+    .unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    let root = runtime.new_session().await.unwrap();
+    let target: Target = serde_json::from_value(json!({
+        "chat":{"session_id":root.session.id,"workspace":workspace_key(&fixture.workspace),
+            "agent":root.agent,"model":root.model_id},
+        "created_at":root.session.created_at,"model_id":root.session.model_id,"mode":root.mode,
+    }))
+    .unwrap();
+    let turn = runtime
+        .send_prompt("delegate")
+        .await
+        .unwrap()
+        .turn_id
+        .unwrap();
+    wait_for_turn_requests(&explore, 1, EVENT_TIMEOUT).await;
+    let live = runtime.list_session_workers(target.clone()).await.unwrap();
+    assert_eq!(live.rows.len(), 2);
+    let parent = &live.rows[0];
+    let leaf = &live.rows[1];
+    assert!(parent.parent_id.is_none() && parent.ticket.is_none());
+    assert_eq!(parent.mode, AgentMode::Build);
+    assert_eq!(leaf.mode, AgentMode::Explore);
+    assert_eq!(leaf.parent_id, Some(parent.id));
+    assert!(leaf.ticket.is_none());
+    let wire = serde_json::to_value(&live).unwrap();
+    assert_eq!(wire["rows"][0].as_object().unwrap().len(), 3);
+    assert_eq!(wire["rows"][1].as_object().unwrap().len(), 4);
+    assert!(!wire.to_string().contains("private"));
+    assert!(runtime
+        .stop_session_worker(target.clone(), live.review_id, leaf.id, Uuid::new_v4())
+        .await
+        .is_err());
+    assert!(runtime
+        .session_worker_launches(target.clone(), turn)
+        .await
+        .unwrap()
+        .is_empty());
+    release_lookup.send(()).unwrap();
+    wait_for_turn_requests(&general, 2, EVENT_TIMEOUT).await;
+    let later = runtime.list_session_workers(target.clone()).await.unwrap();
+    assert_eq!(later.rows.len(), 1);
+    assert_eq!(later.rows[0].id, parent.id);
+    release_general.send(()).unwrap();
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(runtime.list_session_workers(target).await.is_err());
+    runtime.shutdown().await;
+    title.shutdown().await;
+    explore.shutdown().await;
+    general.shutdown().await;
+    main.shutdown().await;
+}

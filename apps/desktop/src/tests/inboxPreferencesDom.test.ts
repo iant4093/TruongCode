@@ -26,14 +26,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function render(preferences: UiPreferences) {
+function render(preferences: UiPreferences, locked = false) {
   const onChangePreferences = vi.fn();
   act(() => {
     root.render(
       createElement(PreferencesPanel, {
         phase: 'ready',
         board: initialState(),
-        locked: false,
+        locked,
         preferences,
         onChangePreferences,
         onOpenWorkspace: vi.fn(),
@@ -55,6 +55,29 @@ const layoutGroup = () =>
   container.querySelector<HTMLElement>('.segmented-control[aria-label="Interface layout"]')!;
 
 describe('Preferences — Interface layout Inbox option (T66)', () => {
+  it('explains the request-only switch, keeps the stored value, and edits just that field in unlocked Inbox', () => {
+    const control = () => container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Only approvals and questions in Needs attention"]',
+    )!;
+    const prefs = { ...defaultPreferences(), interfaceLayout: 'inbox' as const };
+    const onChange = render(prefs);
+    expect(control().getAttribute('aria-checked')).toBe('false');
+    expect(document.getElementById(control().getAttribute('aria-describedby')!)?.textContent)
+      .toContain('Unread chats keep their dots');
+    act(() => control().click());
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ inboxNeedsAttentionOnly: true });
+    const enabled = render({ ...prefs, inboxNeedsAttentionOnly: true });
+    act(() => control().click());
+    expect(enabled).toHaveBeenCalledExactlyOnceWith({ inboxNeedsAttentionOnly: false });
+    for (const interfaceLayout of ['inbox', 'top', 'side'] as const) {
+      const disabled = render({ ...prefs, interfaceLayout, inboxNeedsAttentionOnly: true }, interfaceLayout === 'inbox');
+      expect(control().disabled).toBe(true);
+      expect(control().getAttribute('aria-checked')).toBe('true');
+      act(() => control().click());
+      expect(disabled).not.toHaveBeenCalled();
+    }
+  });
+
   it('renders a three-option segmented control with Inbox last and OpenCode copy', () => {
     render(defaultPreferences());
     const group = layoutGroup();

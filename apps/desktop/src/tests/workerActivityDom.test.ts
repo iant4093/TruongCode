@@ -100,6 +100,45 @@ afterEach(() => {
 });
 
 describe('Active worker review', () => {
+  it('places live helpers directly after their owner and keeps stop controls on the original row only', async () => {
+    const parent = { ...row, mode: 'build' as const };
+    const helper = { id: '53551d85-5fb8-47ec-88aa-f57c6f9ccb55', parent_id: parent.id,
+      mode: 'explore' as const, ticket: null, title: 'private child content' };
+    const second = { ...helper, id: '285975fa-f7ff-4ea6-b792-450d94084e39' };
+    const live = { ...activity, rows: [parent, activity.rows[1]!, helper, second] };
+    const grouped = checkedWorkerActivity(target, live);
+    expect(grouped.rows.map(r => r.id)).toEqual([parent.id, helper.id, second.id, SESSION_ID_2]);
+    expect(grouped.rows[1]).toEqual({ id: helper.id, parent_id: parent.id, mode: 'explore', ticket: null });
+    list.mockResolvedValueOnce(live);
+    await mount();
+    await click(trigger());
+    const items = Array.from(dialog().querySelectorAll('li'));
+    expect(items.map(item => item.querySelector('code')?.textContent)).toEqual(grouped.rows.map(r => r.id));
+    expect(dialog().querySelectorAll('.worker-activity-helper')).toHaveLength(2);
+    expect(items[1]!.textContent).toContain('for worker ' + parent.id);
+    expect(dialog().textContent).not.toContain('private');
+    expect(dialog().querySelectorAll('[data-worker-stop]')).toHaveLength(1);
+    expect(choose().dataset.workerStop).toBe(parent.id);
+    expect(dialog().querySelector('.worker-activity-helper button')).toBeNull();
+    await tick(5000);
+    expect(dialog().querySelector('.worker-activity-helper')).toBeNull();
+    expect(dialog().textContent).not.toContain(helper.id);
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing, stale or recursive worker parents and never accepts a helper ticket', () => {
+    const parent = { ...row, mode: 'build' as const, ticket: null };
+    const helper = { ...activity.rows[1]!, parent_id: parent.id, mode: 'explore' as const };
+    for (const rows of [
+      [helper], [helper, parent], [parent, { ...helper, parent_id: helper.id }],
+      [parent, { ...helper, parent_id: target.chat.session_id }],
+      [parent, { ...helper, ticket }], [row, helper],
+      [{ ...parent, parent_id: helper.id }, helper], [parent, { ...helper, mode: 'build' as const }],
+      [parent, helper, { ...helper, id: '7443fc37-8414-46cd-a618-8402dac90419', parent_id: helper.id }],
+    ]) expect(() => checkedWorkerActivity(target, { ...activity, rows })).toThrow();
+    expect(() => checkedWorkerActivity({ ...target, mode: 'plan' }, { ...activity, rows: [parent, helper] })).toThrow();
+  });
+
   it('only refreshes an open review, keeps confirmation fixed and restores keyboard focus', async () => {
     await mount();
     trigger().focus();

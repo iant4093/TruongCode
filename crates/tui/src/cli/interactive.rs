@@ -68,6 +68,12 @@ pub struct InteractiveArgs {
     /// Run the command from the same project directory.
     #[arg(long)]
     pub resume_hint: bool,
+    /// Include a reviewed chat name in this terminal's window title.
+    ///
+    /// Requires Terminal title in Settings. Other apps can see window titles.
+    /// Only the starting chat on a private screen is eligible for this launch.
+    #[arg(long)]
+    pub show_chat_title: bool,
     /// Open a specific top-level session in this workspace.
     #[arg(short = 's', long, value_name = "UUID")]
     pub session: Option<Uuid>,
@@ -299,6 +305,8 @@ async fn launch_with_layout(
         options.mini_splash = layout.scrollback && layout.splash;
     }
     options.wide_emoji = args.wide_emoji.then_some(true);
+    options.show_chat_title =
+        args.show_chat_title && interactive && _keys.is_none() && !options.mini_scrollback;
     options.targets.cost = args.cost_target;
     options.targets.tokens = args.token_target;
     options.kitty_graphics =

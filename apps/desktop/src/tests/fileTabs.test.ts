@@ -274,6 +274,19 @@ describe.each([true, false])('file shortcuts (macOS %s)', isMac => {
     expect(onNew).toHaveBeenCalledOnce();
   });
 
+  it('keeps bracket aliases off after an explicit unbind or a Mac rebind', () => {
+    const off = pane({ prevTab: [], nextTab: [] });
+    expect(off.press('{', left)).toBe(false);
+    expect(off.press('}', right)).toBe(false);
+    expect(off.onAction).not.toHaveBeenCalled();
+    const rebound = pane({ prevTab: ['F7'], nextTab: ['F8'] });
+    expect(rebound.press('{', left)).toBe(!isMac);
+    expect(rebound.press('}', right)).toBe(!isMac);
+    expect(rebound.press('F7', { metaKey: false, ctrlKey: false })).toBe(true);
+    expect(rebound.press('F8', { metaKey: false, ctrlKey: false })).toBe(true);
+    expect(rebound.onAction).toHaveBeenCalledTimes(isMac ? 2 : 4);
+  });
+
   it('never lets a pane alias shadow a different shortcut or a sequence stroke', () => {
     const { keymap, press, onNew, onAction } = pane({
       toggleReview: ['Mod+Shift+['], toggleFiles: ['Mod+Shift+]'],

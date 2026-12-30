@@ -276,6 +276,10 @@ async fn live_nested_explore_is_counted_under_its_general_worker_without_stop_au
     assert_eq!(row.parent, Some(owner));
     assert_eq!(row.mode, AgentMode::Explore);
     assert!(host.runner.is_active_child(row.id) && row.active && !row.cancel);
+    let helper = row.id;
+    assert!(host.runner.is_active_child_of(root, owner));
+    assert!(host.runner.is_active_child_of(owner, helper));
+    assert!(!host.runner.is_active_child_of(root, helper));
     key(&mut host, KeyCode::Enter).await;
     let view = screen(&mut host);
     assert!(view.contains(&owner.to_string()) && view.contains(&root.to_string()));
@@ -285,6 +289,7 @@ async fn live_nested_explore_is_counted_under_its_general_worker_without_stop_au
     assert!(!host.runner.is_cancelled() && panel(&host).confirm.is_none());
     host.runner.cancel();
     assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+    assert!(!host.runner.is_active_child_of(owner, helper));
     assert_eq!(host.session_id, root);
     provider.shutdown();
 }

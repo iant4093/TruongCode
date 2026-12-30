@@ -116,7 +116,15 @@ export function InboxList({
   }, [draftsExpanded, expandedDraftWorkspace]);
   const archivedExpanded = !collapsedGroups.includes('archived');
   const disabled = !ready || pending || locked;
-  const recentRows = recentExpanded ? model.recent : model.recent.slice(0, INBOX_RECENT_LIMIT);
+  // A keyboard jump can clear an unread marker and move an older chat to
+  // Recent. Keep the active chat in the preview without changing its order.
+  const recentPeek = !recentExpanded && view === 'workbench' && activeSessionId !== null
+    ? model.recent.find((row, index) => index >= INBOX_RECENT_LIMIT &&
+        row.workspacePath === model.workspacePath && row.session.id === activeSessionId)
+    : undefined;
+  const recentRows = recentExpanded ? model.recent : recentPeek
+    ? [...model.recent.slice(0, INBOX_RECENT_LIMIT - 1), recentPeek]
+    : model.recent.slice(0, INBOX_RECENT_LIMIT);
   const recentHidden = model.recent.length - recentRows.length;
   const stoppingIdSet = new Set(stoppingSessionIds);
   // Collapsed Archived peeks the open archived thread (OpenCode #67280), so

@@ -182,6 +182,242 @@ async fn fast_and_recording_file_skill_collisions_keep_only_typed_mentions() {
 }
 
 #[tokio::test]
+async fn fast_focus_and_resize_require_a_new_focused_price_review() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let (mut host, provider) = fast_host(&fixture).await;
+    let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(100);
+        host.state.composer.set_text("leave me unsent");
+        workspace_shortcut(&mut host, 'f').await;
+        for interruption in [
+            Event::Resize(42, 10),
+            Event::Resize(80, 16),
+            Event::FocusLost,
+            Event::FocusGained,
+            Event::Paste("y\r".into()),
+        ] {
+            assert!(display(&mut host, 80, 16).contains("Estimated 2× token cost"));
+            assert!(!host.awaiting_confirmation_frame());
+            assert!(host.drain_before_redraw());
+            host.handle_terminal_event(interruption.clone()).await;
+            assert!(
+                host.state.handle_key(key, Instant::now()).is_empty(),
+                "{interruption:?}"
+            );
+            assert!(host.awaiting_confirmation_frame());
+            if interruption == Event::FocusLost {
+                display(&mut host, 80, 16);
+                assert!(host.state.handle_key(key, Instant::now()).is_empty());
+                host.handle_terminal_event(Event::FocusGained).await;
+                assert!(host.state.handle_key(key, Instant::now()).is_empty());
+            }
+            assert!(display(&mut host, 55, 16).contains("Enlarge"));
+            assert!(host.state.handle_key(key, Instant::now()).is_empty());
+            assert_eq!(host.state.composer.text(), "leave me unsent");
+        }
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        display(&mut host, 80, 16);
+        assert!(!host.drain_before_redraw());
+    }
+    assert!(provider.tiers.lock().unwrap().is_empty());
+    assert!(host.state.composer.history().is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn fast_approval_belongs_to_one_press_and_the_exact_uninterrupted_frame() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let (mut host, provider) = fast_host(&fixture).await;
+    let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    host.state.composer.set_text("confirm once");
+    workspace_shortcut(&mut host, 'f').await;
+    for cause in ["repaint", "paste", "focus", "late resize"] {
+        assert!(display(&mut host, 80, 16).contains("Send Fast"));
+        let Overlay::Fast(review) = &host.state.overlay else {
+            panic!()
+        };
+        let unclaimed = review.id;
+        host.execute_effect(Effect::ConfirmFast(unclaimed)).await;
+        assert!(!host.state.busy && matches!(host.state.overlay, Overlay::Fast(_)));
+        let effects = host.state.handle_key(key, Instant::now());
+        let [Effect::ConfirmFast(ticket)] = effects.as_slice() else {
+            panic!()
+        };
+        assert_ne!(*ticket, unclaimed);
+        assert!(host.state.handle_key(key, Instant::now()).is_empty());
+        match cause {
+            "repaint" => {
+                display(&mut host, 80, 16);
+            }
+            "paste" => host.state.handle_paste("\u{19}"),
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                host.handle_terminal_event(Event::FocusGained).await;
+            }
+            "late resize" => {
+                let Overlay::Fast(review) = &mut host.state.overlay else {
+                    panic!()
+                };
+                assert!(review.check_screen(ratatui::layout::Size::new(80, 15)));
+            }
+            _ => unreachable!(),
+        }
+        host.execute_effect(Effect::ConfirmFast(*ticket)).await;
+        assert!(
+            !host.state.busy && matches!(host.state.overlay, Overlay::Fast(_)),
+            "{cause}"
+        );
+        assert_eq!(host.state.composer.text(), "confirm once");
+        assert!(provider.tiers.lock().unwrap().is_empty());
+    }
+    assert!(display(&mut host, 56, 12).contains("Send Fast"));
+    host.handle_terminal_event(Event::Key(key)).await;
+    assert!(host.state.busy && host.state.overlay.is_none());
+    next_turn(&mut host).await;
+    assert_eq!(*provider.tiers.lock().unwrap(), [true]);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn fast_paint_requires_visible_route_and_unchanged_draft_in_the_chat_pane() {
+    use crate::tui::terminal_pane::Panel;
+    use ratatui::layout::Size;
+    let endpoint = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let (mut host, provider) = fast_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(4);
+        host.state.composer.set_text("never send this");
+        workspace_shortcut(&mut host, 'f').await;
+        // A long synthetic route label exercises actual line fitting
+        // independently of the current provider allowlist.
+        let Overlay::Fast(review) = &mut host.state.overlay else {
+            panic!()
+        };
+        review.scope.model.provider = "p".repeat(44);
+        assert!(display(&mut host, 112, 16).contains("Send Fast"));
+        let (panel, _receiver) = Panel::docked_fixture();
+        host.state.terminals = panel;
+        let split = display(&mut host, 112, 16);
+        assert!(
+            split.contains("Enlarge") && !split.contains("Send Fast"),
+            "{split}"
+        );
+        approve(&mut host).await;
+        assert!(display(&mut host, 150, 16).contains("Send Fast"));
+        let Overlay::Fast(review) = &mut host.state.overlay else {
+            panic!()
+        };
+        assert!(!review.check_screen(Size::new(150, 16)));
+        assert!(review.check_screen(Size::new(75, 16)));
+        assert!(host.state.terminals.shutdown().await);
+
+        host.state.composer.set_text("other");
+        host.state.composer.set_text("never send this");
+        assert!(!display(&mut host, 80, 16).contains("Send Fast"));
+        approve(&mut host).await;
+        assert!(matches!(host.state.overlay, Overlay::Fast(_)));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        workspace_shortcut(&mut host, 'f').await;
+        assert!(display(&mut host, 80, 16).contains("Send Fast"));
+        host.state.transcript_epoch += 1;
+        approve(&mut host).await;
+        assert!(host.state.overlay.is_none() && !host.state.busy);
+        assert_eq!(host.state.composer.text(), "never send this");
+        assert!(provider.tiers.lock().unwrap().is_empty());
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn fast_approval_cannot_cross_a_transient_question_or_masked_field() {
+    use opencode_core::permission::{PermissionAction, PermissionRequest};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let (mut host, provider) = fast_host(&fixture).await;
+    host.state.composer.set_text("pending");
+    workspace_shortcut(&mut host, 'f').await;
+    for prompt in ["permission", "masked", "question"] {
+        assert!(display(&mut host, 80, 16).contains("Send Fast"));
+        let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        let effects = host.state.handle_key(key, Instant::now());
+        let [Effect::ConfirmFast(ticket)] = effects.as_slice() else {
+            panic!()
+        };
+        let session_id = host.session_id;
+        let id = Uuid::new_v4();
+        match prompt {
+            "permission" => {
+                host.state.present_permission(PermissionRequest {
+                    id,
+                    session_id,
+                    action: PermissionAction::Read,
+                    target: "file".into(),
+                    description: None,
+                });
+                let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+                assert!(host.state.handle_key(y, Instant::now()).is_empty());
+                host.state.apply_event(&AgentEvent::PermissionResolved {
+                    request_id: id,
+                    decision: PermissionDecision::Deny,
+                });
+            }
+            "masked" => {
+                host.state.present_secret_request(PendingSecretRequest {
+                    id,
+                    session_id,
+                    call_id: "fixture".into(),
+                    name: "TEST_VALUE".into(),
+                    created_at: 1,
+                    reason: None,
+                    scope: EnvSecretScope::Project,
+                });
+                host.state.handle_paste("masked input");
+                assert_eq!(
+                    host.state.pending_secret.as_ref().unwrap().value,
+                    "masked input"
+                );
+                let screen = display(&mut host, 80, 16);
+                assert!(!screen.contains("masked input") && !screen.contains("Send Fast"));
+                host.state.clear_secret_requests();
+            }
+            "question" => {
+                host.state.present_question(PendingQuestion {
+                    id,
+                    session_id,
+                    call_id: "fixture".into(),
+                    created_at: 1,
+                    mcp: None,
+                    questions: vec![crate::questions::QuestionPrompt {
+                        question: "Which?".into(),
+                        header: None,
+                        options: Vec::new(),
+                        multiple: false,
+                        custom: true,
+                    }],
+                });
+                host.state.clear_questions();
+            }
+            _ => unreachable!(),
+        }
+        host.execute_effect(Effect::ConfirmFast(*ticket)).await;
+        approve(&mut host).await;
+        assert!(matches!(host.state.overlay, Overlay::Fast(_)), "{prompt}");
+        assert!(host.awaiting_confirmation_frame());
+        assert_eq!(host.state.composer.text(), "pending");
+    }
+    assert!(provider.tiers.lock().unwrap().is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn only_rendered_confirmation_can_send_once_and_followups_are_standard() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

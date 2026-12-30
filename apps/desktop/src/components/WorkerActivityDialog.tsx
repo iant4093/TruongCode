@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { GitBranch, RefreshCw, Square, X } from 'lucide-react';
+import { CornerDownRight, GitBranch, RefreshCw, Square, X } from 'lucide-react';
 import {
   dismissSessionWorkers, listSessionWorkers, stopSessionWorker, type ActiveWorker, type WorkerActivity,
 } from '../contract';
@@ -162,10 +162,13 @@ export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props
           {!!review?.rows.length && (
             <ul className="worker-activity-list" aria-label="Workers running in this chat">
               {review.rows.map((row) => (
-                <li key={row.id}>
+                <li key={row.id} className={row.parent_id ? 'worker-activity-helper' : undefined}>
+                  {row.parent_id && <CornerDownRight size={14} aria-hidden="true" />}
                   <div>
                     <span>{row.mode === 'explore' ? 'Explore' : row.mode === 'plan' ? 'Plan' : 'Build'} · {
-                      requested?.includes(row.id) ? 'Stop requested' : row.ticket ? 'Background' : 'Running'}</span>
+                      requested?.includes(row.id) ? 'Stop requested' : row.ticket ? 'Background' : 'Running'}
+                      {row.parent_id && <span className="sr-only"> for worker {row.parent_id}</span>}
+                    </span>
                     <code className="mono">{row.id}</code>
                   </div>
                   {row.ticket && !requested?.includes(row.id) && (

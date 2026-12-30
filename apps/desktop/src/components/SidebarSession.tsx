@@ -15,6 +15,8 @@ export interface SidebarSessionActions {
 
 type Props = SectionRowProps['attributes'] & {
   identity: string;
+  digit?: string;
+  shortcut?: string;
   createdAt: number;
   actions: RefObject<SidebarSessionActions | null>;
   id: string;
@@ -42,7 +44,7 @@ type Props = SectionRowProps['attributes'] & {
 // relative time and drag feedback. Event handlers read the current controls
 // only when invoked, even after a parent-only update.
 export const SidebarSession = memo(function SidebarSession({
-  identity, createdAt, actions, id, path, title, detail, child, depth, active, loading, disabled,
+  identity, digit, shortcut, createdAt, actions, id, path, title, detail, child, depth, active, loading, disabled,
   menuOpen, pinned, movable, muted, unread, running, stopping, mark,
   'data-moving-pin': dragging, 'data-pin-drop': drop, ...section
 }: Props) {
@@ -77,6 +79,7 @@ export const SidebarSession = memo(function SidebarSession({
           muted ? ' is-muted' : ''
         }${running ? ' is-running' : ''}${stopping ? ' is-stopping' : ''}`}
         aria-current={active ? 'true' : undefined}
+        aria-keyshortcuts={shortcut}
         data-worker-depth={child ? depth : undefined}
         data-pin-move={movable || undefined}
         data-session-id={id}
@@ -113,6 +116,8 @@ export const SidebarSession = memo(function SidebarSession({
         <span className="session-row-icon" aria-hidden="true">
           {loading ? (
             <Loader2 size={14} className="spin" />
+          ) : digit ? (
+            <span className="session-row-digit">{digit}</span>
           ) : child ? (
             <CornerDownRight size={14} />
           ) : (

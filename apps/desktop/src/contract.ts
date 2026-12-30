@@ -1975,6 +1975,8 @@ export interface WorkerActivityTarget {
 export interface ActiveWorker {
   id: string;
   mode: AgentMode;
+  /** For a running Explore helper, the active worker that requested it. */
+  parent_id?: string;
   /** Single-use native request for one live background launch. */
   ticket: string | null;
 }

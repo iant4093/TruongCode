@@ -206,6 +206,36 @@ async fn setup_never_expands_an_alias_or_sends_trailing_arguments_to_a_provider(
 }
 
 #[tokio::test]
+async fn docked_chat_masked_form_cannot_save_when_the_review_is_clipped() {
+    use crate::tui::terminal_pane::Panel;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let name = "X".repeat(60);
+    submit_draft(&mut host, &format!("/secret {name}")).await;
+    host.state.handle_paste(VALUE);
+    let height = (12..=25)
+        .find(|h| fork_picker::draw(&mut host, 112, *h).contains("Enter Save locally"))
+        .unwrap();
+    let (dock, _receiver) = Panel::docked_fixture();
+    host.state.terminals = dock;
+    let split = fork_picker::draw(&mut host, 112, height);
+    assert!(
+        split.contains("Enlarge window") && !form(&host).visible,
+        "{split}"
+    );
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert!(form(&host).ticket.is_none());
+    let grown = fork_picker::draw(&mut host, 112, 30);
+    assert!(grown.contains("Enter Save locally") && !grown.contains(VALUE));
+    assert!(form(&host).visible);
+    assert!(host.state.terminals.shutdown().await);
+    let full = fork_picker::draw(&mut host, 112, height);
+    assert!(full.contains(&name) && !full.contains(VALUE));
+    assert!(form(&host).visible);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+}
+
+#[tokio::test]
 async fn palette_preserves_draft_and_handlers_reject_hidden_invalid_or_cancelled_values() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

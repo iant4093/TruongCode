@@ -78,7 +78,7 @@ impl Host {
                         .subtask
                         .as_ref()
                         .map_or(self.session_id, |task| task.child_session_id)
-                && runner.is_active_child(record.id)
+                && runner.is_active_child_of(record.parent_id, record.id)
         });
         // A registered nested Explore helper is visible at its root.
         // Other descendants can belong to a private child registry, so
@@ -100,7 +100,7 @@ impl Host {
                     && runner.config().workspace_root == self.runtime.workspace_root
                     && runner.mode() == AgentMode::Build
                     && !runner.is_cancelled()
-                    && runner.is_active_child(record.id)
+                    && runner.is_active_child_of(record.parent_id, record.id)
             })
     }
 

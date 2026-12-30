@@ -771,8 +771,8 @@ type DisplayPanelProps = {
 };
 
 export function LayoutOptions({
-  preferences, onChangePreferences, sidebarShortcut, children,
-}: DisplayPanelProps & { sidebarShortcut?: string; children?: React.ReactNode }) {
+  preferences, onChangePreferences, sidebarShortcut, children, locked = false,
+}: DisplayPanelProps & { sidebarShortcut?: string; children?: React.ReactNode; locked?: boolean }) {
   return (
     <div className="card settings-pref-card" role="group" aria-label="Interface layout">
       <Row title="Interface layout" description={INTERFACE_LAYOUT_NOTE}>
@@ -809,6 +809,18 @@ export function LayoutOptions({
           </span>
         </Row>
       )}
+      <Row title="Needs attention" descriptionId="inbox-attention-note"
+        description={preferences.interfaceLayout === 'inbox'
+          ? 'Show only approvals and questions here. Unread chats keep their dots in other groups.'
+          : 'Choose Inbox to limit this group to approvals and questions.'}>
+        <ToggleSwitch
+          label="Only approvals and questions in Needs attention"
+          descriptionId="inbox-attention-note"
+          checked={preferences.inboxNeedsAttentionOnly}
+          disabled={locked || preferences.interfaceLayout !== 'inbox'}
+          onChange={(inboxNeedsAttentionOnly) => onChangePreferences({ inboxNeedsAttentionOnly })}
+        />
+      </Row>
       {children}
       <Row title="Remember panels per chat"
         description="Restore Files or Review when returning to a chat. Leave off to share the side panel.">
@@ -968,7 +980,7 @@ export function PreferencesPanel({
 
       <SectionTitle>Interface</SectionTitle>
       <LayoutOptions preferences={preferences} onChangePreferences={onChangePreferences}
-        sidebarShortcut={sidebarShortcut}>
+        sidebarShortcut={sidebarShortcut} locked={locked || phase !== 'ready'}>
         {externalEditor && <ExternalEditorRow choice={externalEditor} locked={locked || !board.workspacePath} />}
         <Row title="Snooze tabs" description={preferences.snoozedTabs.length
           ? 'Turning this off cancels all scheduled returns. Those tabs stay closed.'

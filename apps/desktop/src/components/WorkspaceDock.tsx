@@ -86,16 +86,21 @@ export interface WorkspaceDockProps {
 
 // These layout effects can outlive many chats. Keep their cleanups scoped
 // to the host element and the gesture, outside the per-chat callbacks.
-function useDockWidth(rootRef: RefObject<HTMLDivElement | null>, width: number) {
+function useDockWidth(rootRef: RefObject<HTMLDivElement | null>, width: number, open: boolean) {
+  const host = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
+    // The stylesheet covers a never-opened dock. Setting an inherited
+    // property on startup invalidates every message in the workspace.
+    // Once visible, retain the width through the hide transition.
+    if (!open && !host.current) return;
     const root = rootRef.current;
-    const host = root?.closest<HTMLElement>('.workspace-body') ?? root?.parentElement ?? null;
-    if (host === null) return undefined;
-    host.style.setProperty('--workspace-dock-width', `${width}px`);
-    return () => {
-      host.style.removeProperty('--workspace-dock-width');
-    };
-  }, [rootRef, width]);
+    host.current ??= root?.closest<HTMLElement>('.workspace-body') ?? root?.parentElement ?? null;
+    host.current?.style.setProperty('--workspace-dock-width', `${width}px`);
+  }, [rootRef, width, open]);
+  useLayoutEffect(() => () => {
+    host.current?.style.removeProperty('--workspace-dock-width');
+    host.current = null;
+  }, [rootRef]);
 }
 
 function useResizeCleanup(open: boolean, expanded: boolean, viewport: number, room: number, scale: number) {
@@ -134,7 +139,7 @@ export function WorkspaceDock({
   const [width, setWidth] = useState<number>(() => readWorkspaceDockWidth());
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const { viewport, room, scale, height } = useWorkspaceDockLayout(rootRef, 'dock');
+  const { viewport, room, scale, height } = useWorkspaceDockLayout(rootRef, 'dock', open);
   const effectiveWidth = clampWorkspaceDockWidth(dragWidth ?? width, viewport, room);
   const tabRefs = useRef(new Map<WorkspaceDockTab, HTMLButtonElement>());
   const splitToggle = useRef<HTMLButtonElement>(null);
@@ -204,7 +209,7 @@ export function WorkspaceDock({
   // `.workspace-body`, so the single dock margin follows the same variable as
   // the dock width. Written on the host element (not via App state) to keep
   // the drag smooth.
-  useDockWidth(rootRef, effectiveWidth);
+  useDockWidth(rootRef, effectiveWidth, open);
   const dragCleanupRef = useResizeCleanup(open, expanded, viewport, room, scale);
 
   const beginResize = (event: ReactPointerEvent<HTMLDivElement>) => {
