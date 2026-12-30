@@ -545,6 +545,254 @@ async fn stash_filter_never_matches_a_clipped_suffix_or_acts_on_an_overlong_pref
 }
 
 #[tokio::test]
+async fn memory_stash_hides_folded_pastes_from_lists_search_and_delete_until_expanded() {
+    let f = TuiFixture::new("http://127.0.0.1:1");
+    let block = "QI_HIDDEN_START\nQI_MIDDLE\nlast";
+    let long = format!("QI_SINGLE{}", " λ".repeat(74));
+    let exact = format!("α fox {block} trail {long}");
+    for mini in [false, true] {
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.composer.set_text("α fox ");
+        host.state.composer.insert_paste(block);
+        host.state.composer.insert_str(" trail ");
+        host.state.composer.insert_paste(&long);
+        let prior = host.state.composer.projection_revision();
+        terminal_key(&mut host, KeyCode::F(9)).await;
+        terminal_key(&mut host, KeyCode::F(10)).await;
+        let list = draw(&mut host);
+        let label = "α fox [Pasted 3 lines] trail [Pasted 157 chars]";
+        assert!(list.contains(label) && !list.contains("QI_"), "{list}");
+        assert!(list.contains("S Review saving a copy"));
+        assert_eq!(host.state.memory_candidate(0).unwrap().text, exact);
+        terminal_key(&mut host, KeyCode::Delete).await;
+        let removal = draw(&mut host);
+        assert!(
+            removal.contains("again to remove")
+                && removal.contains(label)
+                && !removal.contains("QI_"),
+            "{removal}"
+        );
+        terminal_key(&mut host, KeyCode::Esc).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.stash_len(), 1);
+        terminal_key(&mut host, KeyCode::F(10)).await;
+        assert!(draw(&mut host).contains(label));
+        type_filter(&mut host, "/qi_hidden").await;
+        let hidden = draw(&mut host);
+        assert!(
+            hidden.contains("No matching drafts") && !hidden.contains("QI_"),
+            "{hidden}"
+        );
+        assert!(host.state.memory_filter().rows().is_empty());
+        // A display preference change at the same width invalidates old matches.
+        host.state.view.paste_summary = false;
+        assert!(draw(&mut host).contains("QI_HIDDEN_START"));
+        assert_eq!(host.state.memory_filter().rows(), &[0]);
+        host.state.view.paste_summary = true;
+        assert!(draw(&mut host).contains("No matching drafts"));
+        assert!(host.state.memory_filter().rows().is_empty());
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        type_filter(&mut host, "trail").await;
+        let filtered = draw(&mut host);
+        assert!(
+            filtered.contains(label)
+                && filtered.contains("Ctrl+S Save")
+                && !filtered.contains("QI_"),
+            "{filtered}"
+        );
+        let narrow = fork_picker::draw(&mut host, 54, 16);
+        assert!(
+            narrow.contains("[Pasted 3 lines]") && !narrow.contains("QI_"),
+            "{narrow}"
+        );
+        draw(&mut host);
+        host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+        let clipped = fork_picker::draw(&mut host, 54, 13);
+        assert!(!clipped.contains("Y Save copy"), "{clipped}");
+        terminal_key(&mut host, KeyCode::Char('y')).await;
+        assert!(!store_path(&host).exists());
+        assert_eq!(host.state.stash_len(), 1);
+        let review = draw(&mut host);
+        assert!(
+            review.contains("Y Save copy")
+                && review.contains("QI_HIDDEN_START")
+                && review.contains("200 characters · 3 lines")
+                && review.contains("plain text copy")
+                && review.contains("QI_MIDDLE")
+                && review.contains("QI_SINGLE"),
+            "{review}"
+        );
+        terminal_key(&mut host, KeyCode::Esc).await;
+        let back = draw(&mut host);
+        assert!(back.contains(label) && !back.contains("QI_"));
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.picker_barrier);
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert_eq!(host.state.composer.text(), exact);
+        assert_eq!(
+            host.state
+                .projected_draft()
+                .chars
+                .iter()
+                .collect::<String>(),
+            label
+        );
+        assert!(!host.state.composer.projection_revision().ptr_eq(&prior));
+        draw(&mut host);
+        host.state.toggle_pastes();
+        terminal_key(&mut host, KeyCode::F(9)).await;
+        terminal_key(&mut host, KeyCode::F(10)).await;
+        type_filter(&mut host, "/qi_hidden").await;
+        let expanded = draw(&mut host);
+        assert!(expanded.contains("QI_HIDDEN_START") && !expanded.contains("QI_MIDDLE"));
+        assert_eq!(host.state.memory_filter().rows(), &[0]);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(
+            host.state
+                .projected_draft()
+                .chars
+                .iter()
+                .collect::<String>(),
+            exact
+        );
+        assert!(!store_path(&host).exists());
+    }
+}
+
+#[tokio::test]
+async fn memory_stash_restores_external_and_delivery_restrictions_only_after_fresh_paint() {
+    let f = TuiFixture::new("http://127.0.0.1:1");
+    let text = "guarded local value λ";
+    for mini in [false, true] {
+        for source in ["external", "unknown", "undelivered", "rewind"] {
+            let mut host = test_host(&f).await;
+            host.state.mini_replay = mini.then_some(20);
+            if source == "external" {
+                host.state.composer.set_external_prompt(text);
+            } else {
+                let draft = &mut host.state.composer;
+                draft.set_text(text);
+                let original = draft.take_accepted_steer(draft.text());
+                draft.restore_steer(original, source == "unknown");
+                draft.restored_steer.as_mut().unwrap().rewind = source == "rewind";
+            }
+            let policy = |host: &Host| {
+                let draft = &host.state.composer;
+                (
+                    draft.can_clear_prompt(),
+                    draft.can_insert_mention(),
+                    host.state.can_edit_externally(true),
+                    host.state.can_edit_externally(false),
+                    draft.attachment_draft(host.session_id, host.state.pending_files.batch_id()),
+                )
+            };
+            let before = policy(&host);
+            assert!(!before.0 && !before.1 && !before.2);
+            draw(&mut host);
+            if source != "external" {
+                assert!(host.state.restored_review().unwrap().painted);
+            }
+            terminal_key(&mut host, KeyCode::F(9)).await;
+            assert_eq!(host.state.stash_len(), 1);
+            assert!(host.state.composer.is_empty());
+            assert!(host.state.memory_candidate(0).is_none());
+            assert!(!host.state.pointer_restorable(0));
+            terminal_key(&mut host, KeyCode::F(10)).await;
+            let rows = draw(&mut host);
+            assert!(
+                rows.contains("Memory only · Tab Saved drafts")
+                    && rows.contains("Memory only ·  Tab ")
+                    && !rows.contains("Review saving")
+                    && !rows.contains("review save"),
+                "{rows}"
+            );
+            terminal_key(&mut host, KeyCode::Char('s')).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.stash_len(), 1);
+            assert!(!store_path(&host).exists());
+            terminal_key(&mut host, KeyCode::F(10)).await;
+            draw(&mut host);
+            type_filter(&mut host, "/guarded").await;
+            let filtered = fork_picker::draw(&mut host, 54, 16);
+            assert!(
+                filtered.contains("Memory only") && !filtered.contains("Ctrl+S Save"),
+                "{filtered}"
+            );
+            draw(&mut host);
+            host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.stash_len(), 1);
+            assert!(!store_path(&host).exists());
+            host_key(&mut host, KeyCode::F(9), KeyModifiers::SHIFT).await;
+            assert_eq!(host.state.composer.text(), text);
+            assert_eq!(policy(&host), before);
+            assert!(!host.state.composer.plain_queue_input());
+            assert!(host.state.picker_barrier);
+            assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+            if source == "external" {
+                assert!(host.state.restored_review().is_none());
+            } else {
+                let review = host.state.restored_review().unwrap();
+                assert!(!review.painted);
+                assert_eq!(review.uncertain, source == "unknown");
+                assert_eq!(review.rewind, source == "rewind");
+                fork_picker::draw(&mut host, 14, 10);
+                assert!(!host.state.restored_review().unwrap().painted);
+                assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+                let hint = match source {
+                    "unknown" => "Delivery unknown",
+                    "rewind" => "Restored prompt",
+                    _ => "Restored steer",
+                };
+                let restored = draw(&mut host);
+                assert!(restored.contains(hint), "{restored}");
+                assert!(host.state.restored_review().unwrap().painted);
+                let held = KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                );
+                assert!(host.state.handle_key(held, Instant::now()).is_empty());
+            }
+            assert_eq!(host.state.composer.text(), text);
+            assert!(host.active_job.is_none());
+            assert!(!store_path(&host).exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_stash_keeps_editable_text_when_local_saved_storage_is_unavailable() {
+    for mini in [false, true] {
+        let f = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(20);
+        let path = store_path(&host);
+        std::fs::create_dir_all(&path).unwrap();
+        let prompt = "before λ after";
+        host.state.composer.set_text(prompt);
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        terminal_key(&mut host, KeyCode::F(9)).await;
+        terminal_key(&mut host, KeyCode::F(10)).await;
+        assert!(draw(&mut host).contains("S Review saving a copy"));
+        terminal_key(&mut host, KeyCode::Char('s')).await;
+        assert!(host.state.overlay.is_none());
+        assert!(host.state.composer.is_empty());
+        assert_eq!(host.state.stash_len(), 1);
+        host_key(&mut host, KeyCode::F(9), KeyModifiers::SHIFT).await;
+        assert_eq!(host.state.composer.text(), prompt);
+        assert_eq!(host.state.composer.cursor(), cursor);
+        draw(&mut host);
+        terminal_key(&mut host, KeyCode::Char('!')).await;
+        assert_eq!(host.state.composer.text(), "before λ afte!r");
+        assert!(host.active_job.is_none());
+        assert!(path.is_dir() && std::fs::read_dir(path).unwrap().next().is_none());
+    }
+}
+
+#[tokio::test]
 async fn memory_stash_filter_keeps_search_separate_from_metadata_and_delete_review() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);
@@ -706,6 +954,244 @@ async fn stash_pages_revoke_the_old_delete_and_wait_for_the_same_visible_draft()
     }
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
+}
+
+fn numbered_draft() -> String {
+    (0..43)
+        .map(|id| format!("QJ_LINE_{id:02} λ"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn read_save_review(host: &mut Host, width: u16, height: u16) -> String {
+    let mut all = String::new();
+    for _ in 0..48 {
+        let screen = fork_picker::draw(host, width, height);
+        assert!(screen.contains("Save memory draft"), "{screen}");
+        assert!(
+            screen.contains("local app data") && screen.contains("PgUp/PgDn"),
+            "{screen}"
+        );
+        all.push_str(&screen);
+        if screen.contains("Y Save copy") {
+            assert!(
+                matches!(&host.state.overlay, Overlay::SavedDrafts(p) if p.armed(host.state.transcript_epoch))
+            );
+            return all;
+        }
+        assert!(
+            screen.contains("PgDn to review more") && !screen.contains("save local copy"),
+            "{screen}"
+        );
+        assert!(press_key(&mut host.state, KeyCode::Char('y')).is_empty());
+        terminal_key(host, KeyCode::PageDown).await;
+        assert!(host.awaiting_confirmation_frame());
+        // A run of buffered pages cannot jump over unread content or
+        // confirm as soon as the last page becomes available.
+        terminal_key(host, KeyCode::PageDown).await;
+        assert!(press_key(&mut host.state, KeyCode::Char('y')).is_empty());
+    }
+    panic!("could not reach the end of the save review");
+}
+
+#[tokio::test]
+async fn saved_review_pages_require_every_line_then_a_separate_key_for_exact_storage() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(12);
+        let path = store_path(&host);
+        let prompt = numbered_draft();
+        host.state.composer.insert_paste(&prompt);
+        terminal_key(&mut host, KeyCode::F(9)).await;
+        terminal_key(&mut host, KeyCode::F(10)).await;
+        assert!(draw(&mut host).contains("[Pasted 43 lines]"));
+        terminal_key(&mut host, KeyCode::Char('s')).await;
+        assert!(press_key(&mut host.state, KeyCode::Char('y')).is_empty());
+        let first = fork_picker::draw(&mut host, 72, 18);
+        assert!(
+            first.contains("Rows 1–")
+                && first.contains("of 43")
+                && first.contains("QJ_LINE_00")
+                && !first.contains("QJ_LINE_42"),
+            "{first}"
+        );
+        for (kind, modifiers) in [
+            (KeyEventKind::Repeat, KeyModifiers::NONE),
+            (KeyEventKind::Press, KeyModifiers::ALT),
+        ] {
+            let key = KeyEvent::new_with_kind(KeyCode::PageDown, modifiers, kind);
+            assert!(host.state.handle_key(key, Instant::now()).is_empty());
+            assert!(fork_picker::draw(&mut host, 72, 18).contains("Rows 1–"));
+        }
+        let pages = read_save_review(&mut host, 72, 18).await;
+        for line in prompt.lines() {
+            assert!(pages.contains(line), "missing {line}");
+        }
+        assert!(!path.exists());
+        let last = fork_picker::draw(&mut host, 72, 18);
+        assert!(
+            last.contains("QJ_LINE_42")
+                && last.contains("–43 of 43")
+                && !last.contains("QJ_LINE_00"),
+            "{last}"
+        );
+        terminal_key(&mut host, KeyCode::PageUp).await;
+        assert!(press_key(&mut host.state, KeyCode::Char('y')).is_empty());
+        let previous = fork_picker::draw(&mut host, 72, 18);
+        assert!(!previous.contains("Y Save copy") && !previous.contains("QJ_LINE_42"));
+        read_save_review(&mut host, 72, 18).await;
+        let held = KeyEvent::new_with_kind(
+            KeyCode::Char('Y'),
+            KeyModifiers::SHIFT,
+            KeyEventKind::Repeat,
+        );
+        assert!(host.state.handle_key(held, Instant::now()).is_empty());
+        assert!(!path.exists());
+        terminal_key(&mut host, KeyCode::Char('y')).await;
+        let saved = draw(&mut host);
+        assert!(
+            saved.contains("Saved drafts")
+                && saved.contains("QJ_LINE_00")
+                && !saved.contains("QJ_LINE_42")
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["entries"][0]["text"], prompt);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), prompt);
+        assert!(host.state.picker_barrier);
+        draw(&mut host);
+        host.state.composer.clear();
+        browse(&mut host).await;
+        terminal_key(&mut host, KeyCode::Delete).await;
+        assert!(draw(&mut host).contains("Delete saved draft?"));
+        terminal_key(&mut host, KeyCode::Char('y')).await;
+        assert!(draw(&mut host).contains("No saved drafts"));
+        assert_eq!(host.state.stash_len(), 1);
+        assert!(host.active_job.is_none());
+    }
+}
+
+#[tokio::test]
+async fn saved_review_pages_restart_on_resize_interruption_or_changed_owner_and_revoke_tickets() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(12);
+        let text = numbered_draft();
+        host.state.composer.set_text(&text);
+        host.state.stash_draft();
+        memory(&mut host, "different row").await;
+        terminal_key(&mut host, KeyCode::Down).await;
+        draw(&mut host);
+        terminal_key(&mut host, KeyCode::Char('s')).await;
+        for change in ["size", "focus", "owner", "small", "replace", "pending"] {
+            read_save_review(&mut host, 112, 27).await;
+            let last = draw(&mut host);
+            assert!(last.contains("Save memory draft 2?") && last.contains("–43 of 43"));
+            let ticket = press_key(&mut host.state, KeyCode::Char('y'))
+                .pop()
+                .unwrap();
+            match change {
+                "size" => {
+                    host.state
+                        .check_draft_screen(ratatui::layout::Size::new(108, 27));
+                    let resized = fork_picker::draw(&mut host, 108, 27);
+                    assert!(resized.contains("Rows 1–") && !resized.contains("Y Save copy"));
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                    assert!(!draw(&mut host).contains("QJ_LINE_"));
+                    host.handle_terminal_event(Event::FocusGained).await;
+                }
+                "owner" => host.state.transcript_epoch += 1,
+                "small" => {
+                    let small = fork_picker::draw(&mut host, 28, 10);
+                    assert!(small.contains("Enlarge to review") && !small.contains("Y Save copy"));
+                }
+                "replace" => {
+                    let Overlay::SavedDrafts(panel) = &mut host.state.overlay else {
+                        panic!()
+                    };
+                    std::sync::Arc::make_mut(&mut panel.rows)[0].text =
+                        text.replace("QJ_LINE_21", "QJ_EDIT_21");
+                    assert!(!panel.armed(host.state.transcript_epoch));
+                }
+                "pending" => terminal_key(&mut host, KeyCode::PageUp).await,
+                _ => unreachable!(),
+            }
+            let first = draw(&mut host);
+            if change != "pending" {
+                assert!(
+                    first.contains("Rows 1–") && first.contains("QJ_LINE_00"),
+                    "{change}: {first}"
+                );
+            }
+            assert!(first.contains("Save memory draft 2?") && !first.contains("Y Save copy"));
+            host.execute_effect(ticket).await;
+            assert!(!store_path(&host).exists() && host.state.composer.is_empty());
+            assert_eq!(host.state.memory_candidate(1).unwrap().text, text);
+            if change == "replace" {
+                let Overlay::SavedDrafts(panel) = &mut host.state.overlay else {
+                    panic!()
+                };
+                std::sync::Arc::make_mut(&mut panel.rows)[0].text = text.clone();
+            }
+        }
+        terminal_key(&mut host, KeyCode::Esc).await;
+        assert!(matches!(
+            host.state.overlay,
+            Overlay::Stash { selected: 1, .. }
+        ));
+        assert_eq!(host.state.stash_len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn saved_review_pages_preserve_explicit_references_and_wrapped_unicode_at_both_edges() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(12);
+        let draft = &mut host.state.composer;
+        draft.set_text("東京 ");
+        draft.insert_worker_name(draft.cursor(), "general").unwrap();
+        draft.insert_str("with ");
+        let start = draft.cursor();
+        draft.insert_str("文/@pair-alpha ");
+        draft.note_file(start, "文/@pair-alpha", false);
+        draft.insert_str("literal @general");
+        draft.insert_str(&format!("\n{}\nQJ_END λ\n", "aλ ".repeat(480)));
+        let original = draft.text();
+        terminal_key(&mut host, KeyCode::F(9)).await;
+        terminal_key(&mut host, KeyCode::F(10)).await;
+        terminal_key(&mut host, KeyCode::Char('s')).await;
+        let first = fork_picker::draw(&mut host, 86, 19);
+        assert!(
+            first.contains(PICKED_CELLS) && !first.contains("QJ_END") && first.contains("4 lines"),
+            "{first}"
+        );
+        let pages = read_save_review(&mut host, 86, 19).await;
+        let last = fork_picker::draw(&mut host, 86, 19);
+        assert!(last.contains("QJ_END λ↵") && last.contains("Y Save copy"));
+        for label in [
+            "Worker @general · character 4",
+            "File 文 /@pair-alpha · character 18",
+            "No file contents",
+        ] {
+            assert!(
+                first.contains(label) && last.contains(label),
+                "{label}: {last}"
+            );
+        }
+        assert!(pages.matches("aλ ").count() >= 450);
+        terminal_key(&mut host, KeyCode::Esc).await;
+        assert!(!store_path(&host).exists());
+        draw(&mut host);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), original);
+    }
 }
 
 #[tokio::test]

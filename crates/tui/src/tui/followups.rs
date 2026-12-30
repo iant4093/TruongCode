@@ -655,6 +655,18 @@ impl Followups {
         self.drafts.get(&session).map(|rows| &rows.text)
     }
 
+    pub(super) fn summary(
+        &self,
+        session: Uuid,
+        index: usize,
+        fold: bool,
+    ) -> Option<std::borrow::Cow<'_, str>> {
+        let rows = self.drafts.get(&session)?;
+        rows.origins
+            .get(index)?
+            .summary(rows.text.get(index)?, fold)
+    }
+
     pub(super) fn mergeable(&self, session: Uuid, index: usize) -> bool {
         self.drafts
             .get(&session)

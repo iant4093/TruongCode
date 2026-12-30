@@ -130,17 +130,16 @@ impl QueueMenu {
         self.offset = 0;
     }
 
-    fn filter(&mut self, queue: &VecDeque<String>) {
+    fn filter(&mut self, followups: &super::followups::Followups, fold: bool) {
         self.reset_selection();
         let query = self.query.to_lowercase();
-        self.matches = queue
-            .iter()
-            .enumerate()
-            .filter_map(|(index, draft)| {
+        let count = followups.list(self.session).map_or(0, VecDeque::len);
+        self.matches = (0..count)
+            .filter_map(|index| {
                 if self.reserved.is_some_and(|(held, _)| held == index) {
                     return None;
                 }
-                let text = draft.to_lowercase();
+                let text = followups.summary(self.session, index, fold)?.to_lowercase();
                 query
                     .split_whitespace()
                     .all(|word| text.contains(word))
@@ -679,9 +678,7 @@ impl AppState {
                     ticket: None,
                     review: None,
                 };
-                if let Some(queue) = self.queued() {
-                    menu.filter(queue);
-                }
+                menu.filter(&self.followups, self.view.paste_summary);
                 // Filter first so a steer that still owns its row can
                 // never be selected. Wait for this exact row to paint.
                 if focus == QueueFocus::Latest {
@@ -730,9 +727,9 @@ impl AppState {
                 } else {
                     self.followups.remove(session, index);
                 }
-                if let Some(queue) = self.followups.list(session) {
+                if self.followups.list(session).is_some() {
                     menu.revision = self.followups.revision();
-                    menu.filter(queue);
+                    menu.filter(&self.followups, self.view.paste_summary);
                 } else {
                     self.close_queue();
                 }
@@ -779,9 +776,7 @@ impl AppState {
             menu.query.truncate(end);
             menu.selected = 0;
         }
-        if let Some(queue) = self.followups.list(menu.session) {
-            menu.filter(queue);
-        }
+        menu.filter(&self.followups, self.view.paste_summary);
     }
 
     pub(super) fn handle_queue_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -898,13 +893,12 @@ impl AppState {
             }
         } else if plain && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
             let (width, rows) = menu.preview_size;
-            if let Some(draft) = self
-                .followups
-                .list(menu.session)
-                .and_then(|list| list.get(menu.selection()?))
-            {
+            if let Some(draft) = menu.selection().and_then(|index| {
+                self.followups
+                    .summary(menu.session, index, self.view.paste_summary)
+            }) {
                 let lines = super::markdown::render_text_block(
-                    draft,
+                    &draft,
                     width.max(1),
                     Default::default(),
                     &[],

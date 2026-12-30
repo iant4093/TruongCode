@@ -154,6 +154,11 @@ impl Composer {
     }
 
     #[cfg(test)]
+    pub(in crate::tui) fn has_prompt_history(&self) -> bool {
+        self.history.local.iter().any(Option::is_some)
+    }
+
+    #[cfg(test)]
     pub(in crate::tui) fn record_prompt(&mut self, prompt: &str) {
         self.history.push(prompt, Some(Marks::default()));
     }
@@ -178,7 +183,8 @@ impl Composer {
         prompt: String,
         origin: QueueOrigin,
     ) -> Submission {
-        self.record_marked(prompt, origin.into_marks(), true)
+        let (marks, local) = origin.into_recall(&prompt);
+        self.record_marked(prompt, marks, local)
     }
 
     fn record_marked(&mut self, text: String, marks: Marks, local: bool) -> Submission {

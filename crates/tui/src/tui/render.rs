@@ -655,9 +655,14 @@ fn draw_chat(
     let draft_ready = allow_chat && state.stash_available() && !state.draft_picker_blurred();
     state.project_drafts(stash::preview_width(area));
     if let Overlay::SavedDrafts(panel) = &mut state.overlay {
-        let visible =
-            draft_ready && state.session_id == Some(panel.session) && stash::fits(area, panel);
-        panel.paint(visible, state.transcript_epoch);
+        let ready = draft_ready && state.session_id == Some(panel.session);
+        stash::prepare(
+            area,
+            frame.area().as_size(),
+            panel,
+            state.transcript_epoch,
+            ready,
+        );
     }
     let checkout_ready = state.can_create_checkout();
     if let Overlay::Workspaces(menu) = &mut state.overlay {
@@ -4128,6 +4133,12 @@ fn render_composer(
             if inner.height <= 1 {
                 break;
             }
+            let Some(summary) = state
+                .followups
+                .summary(session, index, state.view.paste_summary)
+            else {
+                break;
+            };
             let label = if index > 0 {
                 "  2 · ".to_owned()
             } else if inner.width < 48 {
@@ -4148,7 +4159,7 @@ fn render_composer(
                 format!("{} {status} · {edit} edit · {restore}", queue.len())
             };
             let width = usize::from(inner.width);
-            let preview = draft
+            let preview = summary
                 .chars()
                 .take(width)
                 .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -4193,6 +4204,7 @@ fn render_composer(
                         .as_ref()
                         .is_some_and(|hits| hits[super::queue::STEER_LABEL].is_some());
                 front_visible = pending_visible
+                    && summary.as_ref() == draft
                     && offset + Span::raw(draft.as_str()).width() <= width
                     && painted_text(frame, row, row.x, &label)
                     && painted_text(frame, row, row.x + offset as u16, draft);
@@ -4874,7 +4886,14 @@ fn footer_with_hint(
                             }
                         }
                     }
-                    Mode::Save => add_key_hint(&mut spans, "Y", "save local copy", theme),
+                    Mode::Save => {
+                        if panel.armed(state.transcript_epoch) {
+                            add_key_hint(&mut spans, "Y", "save local copy", theme);
+                        }
+                        if panel.paged() {
+                            add_key_hint(&mut spans, "PgUp/PgDn", "read", theme);
+                        }
+                    }
                     Mode::Restore => add_key_hint(&mut spans, "Y", "copy to prompt", theme),
                     Mode::Delete => add_key_hint(&mut spans, "Y", "delete saved copy", theme),
                 }
@@ -4883,7 +4902,7 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Esc", "back", theme);
             }
         }
-        Overlay::Stash { deleting, .. } => {
+        Overlay::Stash { selected, deleting } => {
             let remove = state
                 .keymap
                 .modal_hint(super::keymap::Action::StashDelete)
@@ -4891,18 +4910,26 @@ fn footer_with_hint(
             if *deleting {
                 add_key_hint(&mut spans, &remove, "confirm removal", theme);
             } else {
-                add_key_hint(&mut spans, "Tab", "saved drafts", theme);
                 let search = state.memory_filter().active();
+                let has_row =
+                    state.stash_len() != 0 && (!search || !state.memory_filter().rows().is_empty());
+                let memory_only = has_row && state.memory_only_draft(*selected);
+                if memory_only {
+                    spans.push(Span::styled("Memory only", theme.muted_style()));
+                }
+                add_key_hint(&mut spans, "Tab", "saved drafts", theme);
                 if !search {
                     add_key_hint(&mut spans, "/ or Ctrl+F", "find", theme);
                 }
-                if state.stash_len() != 0 && (!search || !state.memory_filter().rows().is_empty()) {
-                    add_key_hint(
-                        &mut spans,
-                        if search { "Ctrl+S" } else { "S" },
-                        "review save",
-                        theme,
-                    );
+                if has_row {
+                    if !memory_only {
+                        add_key_hint(
+                            &mut spans,
+                            if search { "Ctrl+S" } else { "S" },
+                            "review save",
+                            theme,
+                        );
+                    }
                     add_key_hint(&mut spans, "Enter", "restore", theme);
                     add_key_hint(&mut spans, "↑↓", "choose", theme);
                     add_key_hint(&mut spans, &remove, "remove", theme);
@@ -6613,7 +6640,9 @@ fn render_modal_overlays(
         Overlay::SavedDrafts(panel)
             if state.tab_idle()
                 && state.stash_available()
-                && (!panel.filter.active() || !state.draft_picker_blurred())
+                && (!state.draft_picker_blurred()
+                    || !panel.filter.active()
+                        && panel.mode != super::state::stash::saved::Mode::Save)
                 && state.session_id == Some(panel.session) =>
         {
             draft_list = stash::draw(frame, area, state, panel, theme);
@@ -7765,6 +7794,8 @@ fn render_stash(
     if !deleting {
         let hints = if count == 0 {
             "Tab Saved drafts · / Find"
+        } else if state.memory_only_draft(selected) {
+            "Memory only · Tab Saved drafts · / Find"
         } else {
             "Tab Saved drafts · S Review saving a copy · / Find"
         };
@@ -8434,7 +8465,13 @@ fn render_queue(
     menu: &super::queue::QueueMenu,
     theme: &Theme,
 ) -> Option<Box<super::queue::pointer::Frame>> {
-    let queue = state.queued()?;
+    state.queued()?;
+    let session = state.session_id?;
+    let summary = |index| {
+        state
+            .followups
+            .summary(session, index, state.view.paste_summary)
+    };
     let (rect, rows, preview) = queue_geometry(area, menu.matches.len());
     let title = if rect.width >= 48 && state.may_resume_queue() {
         format!(
@@ -8513,7 +8550,7 @@ fn render_queue(
     }
     let start = visible_window(menu.selected, menu.matches.len(), rows);
     for (position, &index) in menu.matches.iter().enumerate().skip(start).take(rows) {
-        let Some(prompt) = queue.get(index) else {
+        let Some(prompt) = summary(index) else {
             continue;
         };
         let (marker, style) = if position == menu.selected {
@@ -8590,8 +8627,8 @@ fn render_queue(
     ));
     let mut pointer = None;
     if let Some(index) = menu.selection().filter(|_| preview > 0) {
-        if let Some(draft) = queue.get(index) {
-            let detail = render_text_block(draft, width, Style::new().fg(theme.text), &[]);
+        if let Some(draft) = summary(index) {
+            let detail = render_text_block(&draft, width, Style::new().fg(theme.text), &[]);
             let count = detail.len();
             let top = menu.offset.min(count.saturating_sub(preview));
             let title = if count > preview {

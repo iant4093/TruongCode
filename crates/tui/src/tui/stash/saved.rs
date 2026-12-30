@@ -2,8 +2,10 @@
 //! boundary. The in-memory picker never indexes this separate list.
 use super::super::marks::{Marks, SavedReference};
 use super::{filter::Filter, AppState, NoticeKind, Overlay, MAX_TEXT_BYTES};
+use crate::tui::find::timeline::Page;
 use crate::tui::{credentials, editor::sensitive_line, palette::unsafe_character, state::Effect};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Rect, Size};
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
 use uuid::Uuid;
@@ -89,6 +91,10 @@ struct Paint {
     epoch: u64,
     mode: Mode,
     index: usize,
+    memory: usize,
+    memory_id: Option<Uuid>,
+    screen: Size,
+    area: Rect,
     rows: Arc<[Entry]>,
 }
 
@@ -105,6 +111,7 @@ pub struct Panel {
     pub(in crate::tui) pending: Option<(Uuid, Action)>,
     pub(in crate::tui) filter: Filter,
     painted: Option<Paint>,
+    page: Page,
 }
 
 impl fmt::Debug for Panel {
@@ -121,7 +128,7 @@ impl Panel {
         self.rows.get(self.selected).is_some_and(Entry::marked)
     }
 
-    fn receipt(&self, epoch: u64) -> Option<Paint> {
+    fn receipt(&self, epoch: u64, screen: Size, area: Rect) -> Option<Paint> {
         self.filter.rank(self.selected)?;
         self.rows.get(self.selected)?;
         Some(Paint {
@@ -129,26 +136,81 @@ impl Panel {
             epoch,
             mode: self.mode,
             index: self.selected,
+            memory: self.memory,
+            memory_id: self.memory_id,
+            screen,
+            area,
             rows: self.rows.clone(),
         })
     }
 
-    pub(in crate::tui) fn paint(&mut self, visible: bool, epoch: u64) {
+    /// A page request preserves the last target, but never its authority
+    /// to save. A different owner, entry or viewport restarts the review.
+    pub(in crate::tui) fn review_page(&self, epoch: u64, screen: Size, area: Rect) -> Page {
+        if self.mode == Mode::Save
+            && self.painted.is_some()
+            && self.painted == self.receipt(epoch, screen, area)
+        {
+            self.page.clone()
+        } else {
+            Page::default()
+        }
+    }
+
+    pub(in crate::tui) fn paint(
+        &mut self,
+        visible: bool,
+        epoch: u64,
+        screen: Size,
+        area: Rect,
+        page: Page,
+    ) {
         self.visible = visible;
-        let next = if visible { self.receipt(epoch) } else { None };
-        if self.painted.is_some() && self.painted != next {
+        let next = visible.then(|| self.receipt(epoch, screen, area)).flatten();
+        if self.painted.is_some() && (self.painted != next || self.page != page) {
             self.pending = None;
         }
         self.painted = next;
+        self.page = if visible { page } else { Page::default() };
+    }
+
+    fn current(&self, epoch: u64) -> bool {
+        self.visible
+            && self
+                .painted
+                .as_ref()
+                .is_some_and(|paint| self.painted == self.receipt(epoch, paint.screen, paint.area))
     }
 
     pub(in crate::tui) fn armed(&self, epoch: u64) -> bool {
-        self.visible && self.painted.is_some() && self.painted == self.receipt(epoch)
+        self.current(epoch) && (self.mode != Mode::Save || self.page.complete())
+    }
+
+    pub(in crate::tui) fn paged(&self) -> bool {
+        self.mode == Mode::Save && self.page.total > self.page.size
+    }
+
+    fn turn_page(&mut self, epoch: u64, down: bool) {
+        if !self.paged() || !self.current(epoch) {
+            return;
+        }
+        let page = &mut self.page;
+        let next = if down {
+            (page.top + page.size).min(page.total.saturating_sub(page.size))
+        } else {
+            page.top.saturating_sub(page.size)
+        };
+        if next != page.top {
+            page.top = next;
+            self.visible = false;
+            self.pending = None;
+        }
     }
 
     pub(in crate::tui) fn disarm(&mut self) {
         self.visible = false;
         self.painted = None;
+        self.page = Page::default();
         self.pending = None;
     }
 
@@ -207,8 +269,7 @@ impl AppState {
 
     pub(in crate::tui) fn memory_candidate(&self, index: usize) -> Option<Entry> {
         let draft = self.stash.entries.get(index)?;
-        if draft.marks.memory_only || draft.marks.mcp_pin.is_some() || draft.files.iter().len() != 0
-        {
+        if draft.memory_only() {
             return None;
         }
         let entry = Entry {
@@ -283,6 +344,7 @@ impl AppState {
             pending: None,
             filter: Filter::default(),
             painted: None,
+            page: Page::default(),
         });
         let effects = panel.issue(if save { Action::Review } else { Action::Load });
         self.overlay = Overlay::SavedDrafts(panel);
@@ -322,6 +384,13 @@ impl AppState {
                     panel.mode = Mode::List;
                 }
             }
+        } else if panel.mode == Mode::Save
+            && press
+            && plain
+            && matches!(key.code, KeyCode::PageDown | KeyCode::PageUp)
+        {
+            self.suppress_repeat = true;
+            panel.turn_page(self.transcript_epoch, key.code == KeyCode::PageDown);
         } else if panel.mode != Mode::List {
             if press
                 && (key.modifiers - KeyModifiers::SHIFT).is_empty()

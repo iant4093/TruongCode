@@ -128,6 +128,8 @@ mod proposal;
 mod reply_link;
 #[path = "mini_terminal/run_progress.rs"]
 mod run_progress;
+#[path = "mini_terminal/saved_drafts.rs"]
+mod saved_drafts;
 #[path = "mini_terminal/session_listing.rs"]
 mod session_listing;
 #[path = "mini_terminal/settings_keys.rs"]

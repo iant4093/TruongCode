@@ -84,31 +84,54 @@ fn boundary(points: &[Anchor], at: usize, right: usize) -> usize {
         .max(points.partition_point(|p| p.at < at))
 }
 
-/// The queue stores text separately. Keep only the selected references needed
-/// to distinguish a path or worker from a typed skill on dispatch or restoration.
+/// Origins move with their queue rows, including identical text with
+/// different selections. Never keep an editor journal, live authority or
+/// attachment here. The digest binds the bounded metadata to its row text.
 #[derive(Clone)]
 pub(in crate::tui) struct QueueOrigin {
     pub(in crate::tui) mergeable: bool,
-    files: Vec<Mark>,
+    editor: Option<Box<QueuedEditor>>,
+}
+
+#[derive(Clone)]
+struct QueuedEditor {
+    digest: blake3::Hash,
+    cursor: usize,
+    marks: Marks,
+    external: bool,
+    warning: Option<super::RestoredSteer>,
 }
 
 impl QueueOrigin {
     pub(in crate::tui) fn plain() -> Self {
         Self {
             mergeable: true,
-            files: Vec::new(),
+            editor: None,
         }
     }
 
-    pub(super) fn into_marks(self) -> Marks {
-        Marks {
-            memory_only: self
-                .files
-                .iter()
-                .any(|m| matches!(m.kind, Kind::File { included: true, .. })),
-            entries: self.files,
-            ..Marks::default()
+    fn current(&self, text: &str) -> bool {
+        // Only a plain row returned by Undo Merge needs no editor metadata.
+        self.editor.as_ref().map_or(self.mergeable, |row| {
+            row.digest == blake3::hash(text.as_bytes())
+        })
+    }
+
+    pub(in crate::tui) fn summary<'a>(&self, text: &'a str, fold: bool) -> Option<Cow<'a, str>> {
+        self.current(text).then(|| match &self.editor {
+            Some(row) => row.marks.summary(text, fold),
+            None => Cow::Borrowed(text),
+        })
+    }
+
+    pub(super) fn into_recall(self, text: &str) -> (Marks, bool) {
+        if !self.current(text) {
+            return (Marks::default(), false);
         }
+        self.editor.map_or_else(
+            || (Marks::default(), true),
+            |row| (row.marks, !row.external),
+        )
     }
 }
 
@@ -189,7 +212,48 @@ impl Mark {
     }
 }
 
+fn paste_label(lines: usize, chars: usize) -> String {
+    if lines > 1 {
+        format!("[Pasted {lines} lines]")
+    } else {
+        format!("[Pasted {chars} chars]")
+    }
+}
+
 impl Marks {
+    /// An inactive draft has no caret to reveal a folded block. Project
+    /// the same character spans for both browsing and search. Explicit
+    /// reviews and delivery always use the original text.
+    pub(super) fn summary<'a>(&self, text: &'a str, fold: bool) -> Cow<'a, str> {
+        if !fold || !self.has_folded_paste() {
+            return Cow::Borrowed(text);
+        }
+        let mut chars = text.chars();
+        let mut position = 0;
+        let mut summary = String::new();
+        for mark in &self.entries {
+            let Kind::Paste {
+                lines,
+                folded: true,
+            } = mark.kind
+            else {
+                continue;
+            };
+            let span = &mark.span;
+            if span.start < position || span.is_empty() {
+                return Cow::Borrowed("[Pasted text]");
+            }
+            summary.extend(chars.by_ref().take(span.start - position));
+            if chars.nth(span.len() - 1).is_none() {
+                return Cow::Borrowed("[Pasted text]");
+            }
+            summary.push_str(&paste_label(lines, span.len()));
+            position = span.end;
+        }
+        summary.push_str(chars.as_str());
+        Cow::Owned(summary)
+    }
+
     /// Marks use character offsets. Walk the submitted text once, in order,
     /// to find byte ranges. Editing *beside* a file can join it to a longer
     /// token without intersecting the original mark, so recheck both edges.
@@ -368,14 +432,22 @@ impl Marks {
         }
     }
 
-    fn queue_origin(&self, draft: &str, mergeable: bool) -> QueueOrigin {
-        QueueOrigin {
-            mergeable,
-            files: self
-                .occupied_mentions(draft)
-                .map(|(mark, _)| mark.clone())
-                .collect(),
-        }
+    fn queued_editor(&self, text: &str, cursor: usize, external: bool) -> Box<QueuedEditor> {
+        Box::new(QueuedEditor {
+            digest: blake3::hash(text.as_bytes()),
+            cursor,
+            external,
+            warning: None,
+            marks: Marks {
+                memory_only: self.memory_only || self.mcp_pin.is_some(),
+                native_command: self.native_command || self.mcp_pin.is_some(),
+                no_queue_merge: self.no_queue_merge,
+                mixed_path: self.mixed_path,
+                expand_new_pastes: self.expand_new_pastes,
+                entries: self.entries.clone(),
+                ..Marks::default()
+            },
+        })
     }
 
     fn add(&mut self, span: Range<usize>, kind: Kind) {
@@ -522,7 +594,13 @@ impl Preview<'_> {
 
 impl SteerDraft {
     pub(in crate::tui) fn queue_origin(&self) -> QueueOrigin {
-        self.marks.queue_origin(&self.text, false)
+        QueueOrigin {
+            mergeable: false,
+            editor: Some(
+                self.marks
+                    .queued_editor(&self.text, self.cursor, self.external),
+            ),
+        }
     }
 }
 
@@ -547,12 +625,35 @@ impl Composer {
     }
 
     pub(in crate::tui) fn queue_origin(&self, draft: &str) -> QueueOrigin {
-        self.marks.queue_origin(draft, self.plain_queue_input())
+        let same = self.chars.iter().copied().eq(draft.chars());
+        QueueOrigin {
+            mergeable: same && self.plain_queue_input(),
+            editor: same.then(|| {
+                let mut row =
+                    self.marks
+                        .queued_editor(draft, self.cursor, self.edit.external_input);
+                row.marks.memory_only |= self.edit.private || self.rejected_setup;
+                row.marks.no_queue_merge |= self.history_pos.is_some();
+                row.warning = self.restored_steer.map(|warning| super::RestoredSteer {
+                    painted: false,
+                    ..warning
+                });
+                row
+            }),
+        }
     }
 
     pub(in crate::tui) fn restore_queued(&mut self, draft: &str, origin: QueueOrigin) {
+        if !origin.current(draft) {
+            return;
+        }
         self.set_text(draft);
-        self.marks = origin.into_marks();
+        if let Some(row) = origin.editor {
+            self.cursor = row.cursor.min(self.chars.len());
+            self.marks = row.marks;
+            self.edit.external_input = row.external;
+            self.restored_steer = row.warning;
+        }
     }
 
     /// Escape and price review detach the Fast prefix as one local edit.
@@ -909,11 +1010,7 @@ impl Composer {
                 continue;
             }
             chars.extend_from_slice(&self.chars[start..span.start]);
-            let label = if lines > 1 {
-                format!("[Pasted {lines} lines]")
-            } else {
-                format!("[Pasted {} chars]", span.len())
-            };
+            let label = paste_label(lines, span.len());
             let label_span = chars.len()..chars.len() + label.len();
             let map = |offset: &mut usize| {
                 if *offset >= label_span.start + span.len() {

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::tui::{
     app::draft_pointer::Frame as DraftFrame,
+    find::timeline::Page,
     markdown::{wrap_line, WrapMode},
     sessions::format_session_age,
     state::{
@@ -99,6 +100,8 @@ pub(super) fn draw_memory_search(
         theme,
         if deleting {
             "Del again to remove · Esc Cancel"
+        } else if state.memory_only_draft(selected) {
+            "Memory only · Esc Clear · Enter Restore · Tab Saved"
         } else {
             "Esc Clear · Enter Restore · Ctrl+S Save · Tab Saved"
         },
@@ -156,11 +159,12 @@ fn body(
     panel: &Panel,
     theme: &Theme,
     indices: &mut Vec<usize>,
+    page: &mut Page,
 ) -> Option<Vec<Line<'static>>> {
     let width = usize::from(area.width.saturating_sub(4)).min(90);
     let marked = panel.marked() && matches!(panel.mode, Mode::Save | Mode::Restore);
     let max_height = usize::from(area.height.saturating_sub(4));
-    let height = if marked {
+    let height = if marked || panel.mode == Mode::Save {
         max_height
     } else {
         max_height.min(16)
@@ -225,15 +229,21 @@ fn body(
         ));
     } else {
         let entry = panel.rows.get(panel.selected)?;
-        lines.push(Line::styled(
-            sample(entry, width),
-            Style::new().fg(theme.text),
-        ));
+        if panel.mode != Mode::Save {
+            lines.push(Line::styled(
+                sample(entry, width),
+                Style::new().fg(theme.text),
+            ));
+        }
         lines.push(Line::styled(
             format!(
                 "{} characters · {} lines",
                 entry.text.chars().count(),
-                entry.text.lines().count()
+                if panel.mode == Mode::Save {
+                    entry.text.split('\n').count()
+                } else {
+                    entry.text.lines().count()
+                }
             ),
             theme.muted_style(),
         ));
@@ -282,12 +292,50 @@ fn body(
                 accent
             },
         ));
+        if panel.mode == Mode::Save {
+            // The passive row may have been folded or clipped. The explicit
+            // review must present the whole literal text and all labels.
+            let room = height.saturating_sub(lines.len());
+            // Use every row for a short review. Only a longer prompt
+            // needs to reserve an extra row for its position.
+            let size = room.saturating_sub(usize::from(page.width == width && page.total > room));
+            let layout = |size| super::timeline::prompt_page(&entry.text, width, size, page, theme);
+            let (mut rows, mut next) = layout(size)?;
+            if next.total > room {
+                if size == room {
+                    (rows, next) = layout(room.saturating_sub(1))?;
+                }
+                let first = next.top + 1;
+                let last = (next.top + next.size).min(next.total);
+                rows.truncate(last);
+                rows.drain(..next.top);
+                rows.push(Line::styled(
+                    format!("Rows {first}–{last} of {} · PgUp/PgDn", next.total),
+                    theme.muted_style(),
+                ));
+                if !next.complete() {
+                    *lines.last_mut()? = Line::styled("PgDn to review more · Esc Cancel", accent);
+                }
+            }
+            *page = next;
+            rows.append(&mut lines);
+            lines = rows;
+        }
     }
     (lines.len() <= height && lines.iter().all(|line| line.width() <= width)).then_some(lines)
 }
 
-pub(super) fn fits(area: Rect, panel: &Panel) -> bool {
-    body(area, panel, &Theme::default(), &mut Vec::new()).is_some()
+pub(super) fn prepare(
+    area: Rect,
+    screen: ratatui::layout::Size,
+    panel: &mut Panel,
+    epoch: u64,
+    ready: bool,
+) {
+    let mut page = panel.review_page(epoch, screen, area);
+    let visible =
+        ready && body(area, panel, &Theme::default(), &mut Vec::new(), &mut page).is_some();
+    panel.paint(visible, epoch, screen, area, page);
 }
 
 pub(super) fn draw(
@@ -298,7 +346,8 @@ pub(super) fn draw(
     theme: &Theme,
 ) -> Option<Box<DraftFrame>> {
     let mut indices = Vec::new();
-    let rows = body(area, panel, theme, &mut indices).unwrap_or_else(|| {
+    let mut page = panel.review_page(state.transcript_epoch, frame.area().as_size(), area);
+    let rows = body(area, panel, theme, &mut indices, &mut page).unwrap_or_else(|| {
         indices.clear();
         vec![
             Line::styled("Enlarge to review", Style::new().fg(theme.warning)),

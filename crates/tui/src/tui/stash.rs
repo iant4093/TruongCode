@@ -38,15 +38,34 @@ struct Draft {
     cursor: usize,
     selection: super::edit::Selection,
     marks: super::marks::Marks,
+    external: bool,
+    warning: Option<super::RestoredSteer>,
     files: PendingFiles,
     bytes: usize,
     created: i64,
+}
+
+impl Draft {
+    /// A plain saved copy could not restore these restrictions. Keep them
+    /// separate from the marks so a memory restore keeps its original policy.
+    fn memory_only(&self) -> bool {
+        self.external
+            || self.warning.is_some()
+            || self.marks.memory_only
+            || self.marks.mcp_pin.is_some()
+            || self.files.iter().len() != 0
+    }
+
+    fn summary(&self, fold: bool) -> std::borrow::Cow<'_, str> {
+        self.marks.summary(&self.text, fold)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Stash {
     entries: VecDeque<Draft>,
     pub(super) filter: filter::Filter,
+    filter_fold: bool,
     paging: bool,
     blurred: bool,
     screen: Option<Size>,
@@ -85,9 +104,16 @@ impl AppState {
         &self.stash.filter
     }
 
+    pub(in crate::tui) fn memory_only_draft(&self, index: usize) -> bool {
+        self.stash
+            .entries
+            .get(index)
+            .is_some_and(Draft::memory_only)
+    }
+
     pub(in crate::tui) fn memory_sample(&self, index: usize, width: usize) -> Option<String> {
         let draft = self.stash.entries.get(index)?;
-        let sample = filter::preview(&draft.text, width);
+        let sample = filter::preview(&draft.summary(self.view.paste_summary), width);
         Some(if sample.is_empty() {
             "(files only)".into()
         } else {
@@ -101,9 +127,14 @@ impl AppState {
                 selected,
                 deleting: false,
             } => {
+                let fold = self.view.paste_summary;
+                if self.stash.filter_fold != fold {
+                    self.stash.filter_fold = fold;
+                    self.stash.filter.invalidate();
+                }
                 self.stash.filter.project(
                     width,
-                    self.stash.entries.iter().map(|row| row.text.as_str()),
+                    self.stash.entries.iter().map(|row| row.summary(fold)),
                     selected,
                 );
             }
@@ -324,7 +355,7 @@ impl AppState {
             n => format!(" · {n} files"),
         };
         let preview: String = draft
-            .text
+            .summary(self.view.paste_summary)
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
@@ -416,12 +447,18 @@ impl AppState {
         };
         self.composer.marks.memory_only |=
             self.composer.edit.private || self.composer.rejected_setup;
+        // No previous drawing, pointer target or send authorization can
+        // stand in for seeing the draft again after a restore.
+        self.composer.marks.invalidate_projection();
+        self.composer.invalidate_steer();
         self.stash.entries.push_front(Draft {
             id: uuid::Uuid::new_v4(),
             text: self.composer.text(),
             cursor: self.composer.cursor(),
             selection: std::mem::take(&mut self.composer.edit.selection),
             marks: std::mem::take(&mut self.composer.marks),
+            external: self.composer.edit.external_input,
+            warning: self.composer.restored_steer,
             files: std::mem::take(&mut self.pending_files),
             bytes,
             created: opencode_core::now_millis(),
@@ -485,6 +522,8 @@ impl AppState {
         self.composer.cursor = draft.cursor;
         self.composer.edit.selection = draft.selection;
         self.composer.marks = draft.marks;
+        self.composer.edit.external_input = draft.external;
+        self.composer.restored_steer = draft.warning;
         self.pending_files = draft.files;
         self.suppress_repeat = true;
         // Some terminals encode a held key as several independent presses.

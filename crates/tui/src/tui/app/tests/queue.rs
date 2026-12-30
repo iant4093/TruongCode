@@ -364,6 +364,198 @@ async fn interrupted_prompt_never_reopens_private_busy_steered_or_obsolete_work(
 }
 
 #[tokio::test]
+async fn queue_keeps_folded_rows_distinct_through_moves_removal_and_stale_requests() {
+    let body = "  東京\nHIDDEN_MIDDLE\nlast   ";
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(100);
+        prepare_queue_job(&mut host);
+        let session = host.session_id;
+        queue_text(&mut host, body).await;
+        host.state.composer.insert_paste(body);
+        ctrl_key(&mut host, 'q').await;
+        queue_text(&mut host, "remove me").await;
+        let restore = |host: &mut Host| {
+            host.state
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                    Instant::now(),
+                )
+                .pop()
+                .unwrap()
+        };
+        let stale = restore(&mut host);
+        assert_eq!(host.state.followups.move_prompt(session, 1, true), Some(0));
+        host.execute_effect(stale).await;
+        let stale = restore(&mut host);
+        assert_eq!(
+            host.state.followups.remove(session, 2).as_deref(),
+            Some("remove me")
+        );
+        host.execute_effect(stale).await;
+        let stale = restore(&mut host);
+        host.state.session_id = Some(Uuid::new_v4());
+        host.execute_effect(stale).await;
+        host.state.session_id = Some(session);
+        assert!(host.state.composer.is_empty());
+        assert_eq!(waiting(&host), [body, body]);
+        assert!(!host.state.followups.mergeable(session, 0));
+        assert!(host.state.followups.mergeable(session, 1));
+        ctrl_key(&mut host, 'k').await;
+        assert!(host.state.picker_barrier);
+        ctrl_key(&mut host, 'q').await;
+        assert_eq!(waiting(&host), [body]);
+        assert!(display(&mut host, 110, 28).contains("[Pasted 3 lines]"));
+        assert!(!host.state.can_edit_externally(false));
+        assert_eq!(host.state.composer.take_prompt().as_deref(), Some(body));
+        ctrl_key(&mut host, 'k').await;
+        assert_eq!(host.state.composer.text(), body);
+        assert!(host.state.composer.plain_queue_input());
+        assert!(host.state.queued().is_none());
+    }
+}
+
+#[tokio::test]
+async fn queue_preserves_in_memory_boundaries_warning_and_atomic_file_tokens() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(100);
+        prepare_queue_job(&mut host);
+        for case in [
+            "reference",
+            "edited",
+            "clipboard",
+            "external",
+            "uncertain",
+            "file",
+            "short",
+        ] {
+            let draft = &mut host.state.composer;
+            draft.clear();
+            match case {
+                "external" => draft.set_external_prompt("launch prompt"),
+                "clipboard" => {
+                    draft.set_text("/status");
+                    draft.mark_clipboard_command();
+                    draft.replace_token(0, 0, "explain ");
+                }
+                "uncertain" => {
+                    draft.set_text("waiting for receipt");
+                    let held = draft.take_accepted_steer(draft.text());
+                    draft.restore_steer(held, true);
+                }
+                "file" => {
+                    draft.set_text("docs/東京 sample.rs ");
+                    draft.note_file(0, "docs/東京 sample.rs", false);
+                }
+                "short" => draft.insert_paste("small paste"),
+                _ => {
+                    draft.set_text("inspect ");
+                    draft.append_reference("src/main.rs\nMEMORY_ONLY\n\n", 8, "src/main.rs");
+                    if case == "edited" {
+                        draft.replace_token(11, 12, "X");
+                    }
+                }
+            }
+            let body = draft.text();
+            let cursor = draft.cursor();
+            let revision = draft.projection_revision();
+            display(&mut host, 110, 28);
+            ctrl_key(&mut host, 'q').await;
+            assert_eq!(waiting(&host), [body.as_str()], "{case}");
+            ctrl_key(&mut host, 'k').await;
+            let draft = &host.state.composer;
+            assert_eq!(draft.text(), body);
+            assert_eq!(draft.cursor(), cursor);
+            assert!(!revision.ptr_eq(&draft.projection_revision()));
+            assert!(!draft.plain_queue_input());
+            if case == "uncertain" {
+                assert!(draft
+                    .restored_steer
+                    .is_some_and(|r| r.uncertain && !r.painted));
+            }
+            display(&mut host, 110, 28);
+            if case == "file" {
+                host.state.composer.backspace();
+                host.state.composer.backspace();
+                assert!(host.state.composer.is_empty());
+            } else if case != "short" {
+                assert!(!host.state.composer.can_clear_prompt(), "{case}");
+                if case == "clipboard" {
+                    host.state.composer.replace_token(0, 8, "");
+                    assert!(host.state.composer.clipboard_command());
+                }
+                if matches!(case, "clipboard" | "reference" | "edited") {
+                    assert!(!host.state.can_edit_externally(false));
+                    let before = host.state.stash_len();
+                    host.state.stash_draft();
+                    assert_eq!(host.state.stash_len(), before + 1);
+                    assert!(host.state.memory_candidate(0).is_none());
+                }
+            }
+        }
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn queued_history_and_withdrawn_pastes_retain_only_their_own_origins() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let body = "  lead\nhidden\ntail   ";
+    let draft = &mut host.state.composer;
+    draft.insert_paste(body);
+    let origin = draft.queue_origin(body);
+    let stale = draft.queue_origin("something else");
+    let held = draft.take_accepted_steer(body.to_owned());
+    assert!(held.portable());
+    host.state.followups.park_withdrawn(session, held);
+    ctrl_key(&mut host, 'k').await;
+    assert!(display(&mut host, 110, 28).contains("[Pasted 3 lines]"));
+    let draft = &mut host.state.composer;
+    assert_eq!(draft.text(), body);
+    draft.set_text("do not replace");
+    draft.restore_queued("  lead\nedited\ntail   ", origin.clone());
+    draft.restore_queued("something else", stale);
+    assert_eq!(draft.text(), "do not replace");
+    draft.clear();
+    draft.record_queued("unverified".into(), origin);
+    assert!(!draft.has_prompt_history());
+    draft.set_external_prompt("external");
+    draft.record_queued("external".into(), draft.queue_origin("external"));
+    assert!(!draft.has_prompt_history());
+    draft.clear();
+    prepare_queue_job(&mut host);
+    host.state.composer.insert_paste(body);
+    ctrl_key(&mut host, 'q').await;
+    host.state.busy = false;
+    host.state.turn_finished_seen = true;
+    let submission = host
+        .state
+        .finish_followups(session, host.job_seq, true)
+        .unwrap();
+    assert_eq!(submission.text, body);
+    assert!(host.state.composer.history_prev());
+    assert_eq!(
+        host.state
+            .projected_draft()
+            .chars
+            .iter()
+            .collect::<String>(),
+        "[Pasted 3 lines]"
+    );
+    assert_eq!(host.state.composer.take_prompt().as_deref(), Some(body));
+}
+
+#[tokio::test]
 async fn queued_file_skill_collisions_follow_the_row_through_reorder_dispatch_and_recall() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);
@@ -774,6 +966,176 @@ async fn queued_prompt_shortcuts_only_affect_the_painted_picker_and_keep_recover
     assert_eq!(host.state.composer.text(), "third");
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn queue_summaries_hide_folded_pastes_in_ribbon_rows_paging_and_filter() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let block = format!("QH_FIRST\n{}QH_LAST", "QH_MIDDLE\n".repeat(25));
+    let long = format!("QH_SINGLE{}", "界".repeat(150));
+    let exact = format!("fox λ {block} trail {long}");
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        prepare_queue_job(&mut host);
+        host.state.composer.set_text("fox λ ");
+        host.state.composer.insert_paste(&block);
+        host.state.composer.insert_str(" trail ");
+        host.state.composer.insert_paste(&long);
+        ctrl_key(&mut host, 'q').await;
+        host.state.composer.insert_paste("QH_SECOND\nline\nline");
+        ctrl_key(&mut host, 'q').await;
+        assert_eq!(waiting(&host), [exact.as_str(), "QH_SECOND\nline\nline"]);
+        let ribbon = display(&mut host, 116, 28);
+        assert!(
+            ribbon.contains("fox λ [Pasted 27 lines]") && !ribbon.contains("QH_"),
+            "{ribbon}"
+        );
+        workspace_shortcut(&mut host, 'q').await;
+        let wide = display(&mut host, 116, 28);
+        assert!(
+            wide.contains("fox λ [Pasted 27 lines] trail [Pasted 159 chars]")
+                && wide.contains("[Pasted 3 lines]")
+                && !wide.contains("QH_"),
+            "{wide}"
+        );
+        let narrow = display(&mut host, 58, 18);
+        assert!(
+            narrow.contains("[Pasted 27 lines]") && !narrow.contains("QH_"),
+            "{narrow}"
+        );
+        host_key_plain(&mut host, KeyCode::PageDown).await;
+        assert!(matches!(&host.state.overlay,Overlay::Queue(menu) if menu.offset == 0));
+        host.state.handle_paste("fox TRAIL chars");
+        assert!(matches!(&host.state.overlay,Overlay::Queue(menu) if menu.matches == [0]));
+        host.state.handle_paste(" qh_middle");
+        assert!(matches!(&host.state.overlay,Overlay::Queue(menu) if menu.matches.is_empty()));
+        let filtered = display(&mut host, 116, 28);
+        assert!(
+            filtered.contains("No matching prompts") && !filtered.contains("QH_"),
+            "{filtered}"
+        );
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(waiting(&host), [exact.as_str(), "QH_SECOND\nline\nline"]);
+        assert!(host.state.composer.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn queue_summaries_respect_expansion_and_restore_only_the_selected_row() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let block = "one\nQH_VISIBLE\nend";
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        prepare_queue_job(&mut host);
+        host.state.composer.insert_paste(block);
+        ctrl_key(&mut host, 'q').await;
+        host.state.composer.insert_paste(block);
+        host.state.toggle_pastes();
+        ctrl_key(&mut host, 'q').await;
+        queue_text(&mut host, block).await;
+        workspace_shortcut(&mut host, 'q').await;
+        display(&mut host, 116, 28);
+        host.state.handle_paste("visible");
+        assert!(matches!(&host.state.overlay,Overlay::Queue(menu) if menu.matches == [1, 2]));
+        let expanded = display(&mut host, 116, 28);
+        // Only the menu is filtered. The ribbon behind it still shows
+        // the first waiting draft with its original fold.
+        let panel = expanded
+            .split_once("◆ Queued prompts")
+            .unwrap()
+            .1
+            .split_once('└')
+            .unwrap()
+            .0;
+        assert!(
+            panel.contains("› 2  one QH_VISIBLE end")
+                && panel.contains("Prompt 2")
+                && !panel.contains("[Pasted"),
+            "{expanded}"
+        );
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(waiting(&host), [block, block]);
+        assert_eq!(host.state.composer.text(), block);
+        assert_eq!(
+            host.state
+                .projected_draft()
+                .chars
+                .iter()
+                .collect::<String>(),
+            block
+        );
+        assert!(display(&mut host, 116, 28).contains("QH_VISIBLE"));
+        assert!(!host.state.composer.plain_queue_input());
+        assert_eq!(host.state.composer.take_prompt().as_deref(), Some(block));
+        assert!(!host.state.followups.mergeable(host.session_id, 0));
+        assert!(host.state.followups.mergeable(host.session_id, 1));
+        host.state.view.paste_summary = false;
+        workspace_shortcut(&mut host, 'q').await;
+        display(&mut host, 116, 28);
+        host.state.handle_paste("visible");
+        assert!(matches!(&host.state.overlay,Overlay::Queue(menu) if menu.matches == [0, 1]));
+    }
+}
+
+#[tokio::test]
+async fn queue_summaries_keep_full_literal_text_for_deliberate_steer_and_resume_reviews() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for mini in [false, true] {
+        for (key, hint) in [('s', "Ctrl+Y Steer"), ('r', "Ctrl+Y Resume")] {
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini.then_some(20);
+            prepare_steer_job(&mut host);
+            let block = if key == 's' {
+                let block = "hello\nQH_EXPLICIT\nend";
+                host.state.composer.insert_paste(block);
+                ctrl_key(&mut host, 'q').await;
+                block
+            } else {
+                let block = "hello QH_EXPLICIT end";
+                queue_text(&mut host, block).await;
+                block
+            };
+            workspace_shortcut(&mut host, 'q').await;
+            let masked = display(&mut host, 116, 28);
+            if key == 's' {
+                assert!(masked.contains("[Pasted 3 lines]") && !masked.contains("QH_EXPLICIT"));
+                // A folded paste can be reviewed alone but never qualifies
+                // for the ordinary text-only batch resume shortcut.
+                assert!(!host.state.may_resume_queue());
+                ctrl_key(&mut host, 'r').await;
+                let rejected = display(&mut host, 116, 28);
+                assert!(!rejected.contains("QH_EXPLICIT") && !rejected.contains("Ctrl+Y Resume"));
+                assert!(host.state.displayed_queue_steer().is_none());
+            } else {
+                assert!(masked.contains(block) && host.state.may_resume_queue());
+            }
+            ctrl_key(&mut host, key).await;
+            ctrl_key(&mut host, 'y').await;
+            let review = display(&mut host, 116, 28);
+            assert!(
+                review.contains(hint)
+                    && review.contains("QH_EXPLICIT")
+                    && review.contains("model costs"),
+                "{review}"
+            );
+            assert_eq!(host.state.displayed_queue_steer().unwrap().1, block);
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            let again = display(&mut host, 116, 28);
+            if key == 's' {
+                assert!(
+                    !again.contains("QH_EXPLICIT") && again.contains("[Pasted 3 lines]"),
+                    "{again}"
+                );
+            } else {
+                assert!(again.contains(block));
+            }
+            assert_eq!(waiting(&host), [block]);
+            assert!(!host.state.followups.running(host.session_id));
+            assert_eq!(host.runner.pending_steers(), 0);
+        }
+    }
 }
 
 #[tokio::test]

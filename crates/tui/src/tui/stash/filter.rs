@@ -142,10 +142,10 @@ impl Filter {
 
     // Project on paint, after sizing the actual panel. Narrowing the
     // terminal cannot keep a match for text that no longer fits.
-    pub(super) fn project<'a>(
+    pub(super) fn project<S: AsRef<str>>(
         &mut self,
         width: usize,
-        rows: impl Iterator<Item = &'a str>,
+        rows: impl Iterator<Item = S>,
         selected: &mut usize,
     ) {
         let Some(query) = &self.query else { return };
@@ -158,7 +158,9 @@ impl Filter {
             return;
         }
         for (i, text) in rows.enumerate() {
-            if query.is_empty() || fuzzy_match(query, &visible_text(text, width).0).is_some() {
+            if query.is_empty()
+                || fuzzy_match(query, &visible_text(text.as_ref(), width).0).is_some()
+            {
                 self.indices.push(i);
             }
         }
