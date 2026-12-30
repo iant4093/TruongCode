@@ -1330,3 +1330,50 @@ fn native_shell_activity_follows_the_current_foreground_owner_and_worker() {
     state.transcript_epoch += 1;
     assert!(!measured_footer(&state, 120).contains("shell"));
 }
+
+#[test]
+fn native_pending_shell_count_fits_after_controls_and_only_on_a_settled_owner() {
+    use crate::tui::display::MiniFooter;
+    let mut state = shell_chat();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    for footer in [
+        MiniFooter::Standard,
+        MiniFooter::Compact,
+        MiniFooter::Detailed,
+    ] {
+        state.view.mini_footer = footer;
+        for width in 35..=125 {
+            state.update_shell_results(vec![]);
+            let baseline = measured_footer(&state, width);
+            assert!(state.update_shell_results(vec![first, second]));
+            assert!(state.running_shells().is_none());
+            let shown = measured_footer(&state, width);
+            if shown != baseline {
+                assert_eq!(
+                    shown.replace("   2 shell results   /jobs", ""),
+                    baseline,
+                    "{width} {shown}"
+                );
+                assert!(
+                    !shown.contains(&first.to_string()) && !shown.contains(&second.to_string())
+                );
+            }
+        }
+        assert!(!measured_footer(&state, 38).contains("shell"));
+        assert!(measured_footer(&state, 120).contains("2 shell results   /jobs"));
+        assert!(state.update_shell_results(vec![first]));
+        assert!(measured_footer(&state, 120).contains("1 shell result   /jobs"));
+        let finishing = footer::Preview::default()
+            .draw(&state, 120, false, &|| panic!("unexpected protection"));
+        assert!(!finishing.contains("/jobs"));
+        state.mini_quiet = true;
+        assert!(!measured_footer(&state, 120).contains("/jobs"));
+        state.mini_quiet = false;
+        state.directory_blurred = true;
+        assert!(!measured_footer(&state, 120).contains("/jobs"));
+        state.directory_blurred = false;
+        state.transcript_epoch += 1;
+        assert!(!measured_footer(&state, 120).contains("/jobs"));
+    }
+}

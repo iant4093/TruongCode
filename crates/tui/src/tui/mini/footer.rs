@@ -90,6 +90,22 @@ fn shell_status(state: &AppState, status: &str, room: usize) -> Option<String> {
     (active.len() <= room).then_some(active)
 }
 
+// Keep navigation and status intact. Native scrollback can retain only
+// a full aggregate and its local review command, never result details.
+fn add_shell_results(state: &AppState, title: &mut String, room: usize) {
+    if state.mini_replay.is_none() || state.mini_quiet {
+        return;
+    }
+    let Some(count) = state.shell_results() else {
+        return;
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    let hint = format!("   {count} shell result{plural}   /jobs");
+    if title.len() + hint.len() <= room {
+        title.push_str(&hint);
+    }
+}
+
 fn compact_title(state: &AppState, status: &str, room: usize) -> String {
     if state.leader_pending() {
         return format!(" {}   ? guide   Esc cancel", state.leader_label());
@@ -374,7 +390,10 @@ impl Preview {
             // A layout change can happen during a stream. Discard any
             // cached text and never ask for its protection in this layout.
             *self = Self::default();
-            let title = compact_title(state, status, room);
+            let mut title = compact_title(state, status, room);
+            if settled {
+                add_shell_results(state, &mut title, room);
+            }
             return format!(
                 "{heading}{}\x1b[0m\r\n{keys}{}\x1b[0m\r\x1b[1A",
                 truncate_display(&title, room),
@@ -408,6 +427,9 @@ impl Preview {
             } else {
                 add_meter(&mut first, state, room);
             }
+        }
+        if settled {
+            add_shell_results(state, &mut first, room);
         }
         let detail = if leader {
             format!(" {}   ? guide   Esc cancel", state.leader_label())

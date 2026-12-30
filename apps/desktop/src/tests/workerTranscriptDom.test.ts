@@ -208,6 +208,108 @@ async function reloadCommand(term = 'config.reload') {
   }
 }
 
+describe('printable keyboard layout text', () => {
+  async function press(target: HTMLElement, key: string, code: string,
+    { graph, ...init }: KeyboardEventInit & { graph?: boolean } = {}) {
+    const event = new KeyboardEvent('keydown', {
+      key, code, ctrlKey: true, altKey: true, bubbles: true, cancelable: true, ...init,
+    });
+    if (graph) Object.defineProperty(event, 'getModifierState', { value: (name: string) => name === 'AltGraph' });
+    await act(async () => {
+      target.focus();
+      target.dispatchEvent(event);
+    });
+    return event.defaultPrevented;
+  }
+
+  it.each([true, false])('leaves layout input in the draft with active bindings (%s)', async bound => {
+    if (!bound) localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      keymapOverrides: { closeSessionTab: [], toggleBrowser: [], newTerminal: [] },
+    }));
+    await mount(false, false, 'build');
+    const input = await typeDraft('Keep the draft');
+    expect(await press(input, 'w', 'KeyW', { graph: true })).toBe(false);
+    expect(await press(input, 'w', 'KeyW', { isComposing: true })).toBe(false);
+    expect(await press(input, 'w', 'KeyW', { keyCode: 229 })).toBe(false);
+    expect(await press(input, 'Dead', 'KeyW')).toBe(false);
+    expect(await press(input, '|', 'KeyW')).toBe(false);
+    expect(await press(input, '{', 'KeyB')).toBe(false);
+    expect(await press(input, '[', 'KeyT')).toBe(false);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('Keep the draft');
+    expect(bridge.invoke.mock.calls.some(([cmd]) => ['terminal_open', 'browser_tabs_open', 'load_session'].includes(cmd)))
+      .toBe(false);
+    expectNoSubmissions();
+  });
+
+  it.each(['base key', 'button', 'read-only field'])('keeps an intentional remap on %s', async origin => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { commandPalette: ['Mod+Alt+2'] } }));
+    await mount(false, false, 'build');
+    const input = await typeDraft('Keep this');
+    const search = container.appendChild(document.createElement('input'));
+    search.type = 'search';
+    const scroll = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn();
+    try {
+      expect(await press(search, '@', 'Digit2')).toBe(false);
+      expect(await press(input, '@', 'Digit2')).toBe(false);
+      expect(container.querySelector('.palette-search-input')).toBeNull();
+      const target = origin === 'button' ? container.appendChild(document.createElement('button'))
+        : origin === 'base key' ? input : search;
+      search.readOnly = true;
+      expect(await press(target, origin === 'base key' ? '2' : '@', 'Digit2')).toBe(true);
+      expect(container.querySelector('.palette-search-input')).not.toBeNull();
+      expectNoSubmissions();
+    } finally {
+      Element.prototype.scrollIntoView = scroll;
+    }
+  });
+});
+
+it.each(['send', 'steer', 'queue'])('holds %s shortcuts on a visible empty workspace lookup', async action => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    keymapOverrides: { composerSend: ['F2'], composerQueue: ['F3'] },
+  }));
+  await mount(action !== 'send', false, 'build', false, [], '');
+  const host = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'search_workspace_files') return [];
+    if (name === 'send_prompt' || name === 'steer_prompt') return { session_id: owner.id, message_id: 'accepted' };
+    return host(name, args);
+  });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const draft = 'Check @file9999';
+    const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    await act(async () => input.focus());
+    await typeDraft(draft);
+    await act(async () => { await vi.advanceTimersByTimeAsync(160); });
+    expect(container.querySelector('.composer-popup')?.textContent).toContain('No matching files');
+    const key = async (key: string) => act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true }));
+    });
+    const shortcut = action === 'queue' ? 'F3' : 'F2';
+    await key(shortcut);
+    await enterDraft(action === 'queue');
+    expectNoSubmissions();
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expect(input.value).toBe(draft);
+    await key('Escape');
+    await key(shortcut);
+    if (action === 'queue') {
+      expect(queueForSession(loadQueueStore(), owner.id).map(row => row.text)).toEqual([draft]);
+      expectNoSubmissions();
+    } else {
+      expect(bridge.invoke).toHaveBeenCalledWith(action === 'send' ? 'send_prompt' : 'steer_prompt',
+        expect.objectContaining({ prompt: draft }));
+    }
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'search_workspace_files')).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 describe('workspace commands before the first menu', () => {
   const command: ComposerCommand = {
     name: 'inspect', description: 'Inspect', hint: null, template: 'Check $ARGUMENTS',

@@ -226,7 +226,8 @@ import { reviewTurn } from '../lib/reviewTurn';
 import type { TurnView } from '../lib/ledger';
 import { MAX_REVIEW_PATH_QUERY, reviewPaths } from '../lib/reviewPaths';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
-import { reviewFileKeys, stepReviewFile, stepReviewHunk } from '../lib/reviewKeys';
+import { enterReviewLines, reviewFileKeys, reviewTextSelection, stepReviewFile, stepReviewHunk } from '../lib/reviewKeys';
+import { useReviewSelection } from '../lib/reviewSelection';
 import { useReviewActivation } from '../lib/reviewActivation';
 import type { HunkChoice, HunkStep } from '../lib/reviewHunks';
 import { ReviewHunks } from './ReviewHunks';
@@ -539,7 +540,7 @@ export function ReviewPanel({
   }, []);
   const onCountChangeRef = useRef(onCountChange);
   onCountChangeRef.current = onCountChange;
-  const [selectionQuote, setSelectionQuote] = useState<ReviewSelectionQuote | null>(null);
+  const [capture, setSelectionQuote] = useState<{ scope: symbol; quote: ReviewSelectionQuote } | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const errorDetails = useRef<HTMLDetailsElement>(null);
   // A retry or source change can settle within a single paint. Never carry
@@ -859,28 +860,41 @@ export function ReviewPanel({
     onCountChangeRef.current?.(changedFileCount);
   }, [changedFileCount]);
 
+  const canOpenFile = open && phase === 'ready' && loadedFor.current?.view === view &&
+    (!sessionId || review?.session_id === sessionId);
+  // A pending refresh keeps the last result in memory after removing its
+  // rows. Retire actions at the read boundary, even on an identical reply.
+  const readySelection = canOpenFile && !!selectedPath && !collapsedPaths.has(selectedPath) &&
+    loadedFor.current?.refreshKey === refreshKey && loadedFor.current?.reloadKey === reloadKey;
+  const selectionScope = useMemo(() => readySelection ? Symbol() : null,
+    [readySelection, view, review, selectedPath, layout.split, refreshKey, reloadKey]);
+  const selectionQuote = capture?.scope === selectionScope ? capture.quote : null;
+  const selectionActivation = useReviewActivation(useMemo(() => Symbol(), [selectionScope, selectionQuote]));
+
   // T49: track a live selection inside the diff body so the header Quote
   // action enables only when there is something honest to quote. The shared
   // floating button resolves the same selection independently; both paths go
   // through `onQuote` → App's `handleAddQuote` (cap/dedupe/limit/compose).
   useEffect(() => {
-    setSelectionQuote(null);
-    if (!open) return undefined;
+    if (!selectionScope) {
+      setSelectionQuote(null);
+      return;
+    }
     const recompute = () => {
-      const next = resolveReviewQuoteSelection();
+      const next = resolveReviewQuoteSelection(reviewTextSelection(diffRef.current));
       setSelectionQuote((previous) => {
-        if (previous === null) return next;
         if (next === null) return null;
-        return sameReviewActions(previous, next) ? previous : next;
+        return previous?.scope === selectionScope && sameReviewActions(previous.quote, next)
+          ? previous : { scope: selectionScope, quote: next };
       });
     };
     recompute();
     document.addEventListener('selectionchange', recompute);
     return () => document.removeEventListener('selectionchange', recompute);
-  }, [open, selectedPath, layout.split, review]);
+  }, [selectionScope]);
 
   const quoteSelectedDiff = useCallback(() => {
-    const current = resolveReviewQuoteSelection();
+    const current = resolveReviewQuoteSelection(reviewTextSelection(diffRef.current));
     if (!selectionQuote || !current || !sameReviewSelection(selectionQuote, current)) {
       setSelectionQuote(null);
       return;
@@ -912,8 +926,6 @@ export function ReviewPanel({
   const groups = useMemo(() => byFolder ? [] : groupReviewFiles(paths.files), [byFolder, paths.files]);
   const inList = paths.index >= 0;
   const showFilter = !fileRequest && (flat.length > 1 || !!pathQuery);
-  const canOpenFile = open && phase === 'ready' && loadedFor.current?.view === view &&
-    (!sessionId || review?.session_id === sessionId);
   // Review progress belongs to this displayed result, never a file name.
   // A new response, owner, filter that changes the patch, or source clears it.
   const markScope = useMemo(() => canOpenFile && !fileRequest && !incomplete &&
@@ -950,6 +962,7 @@ export function ReviewPanel({
   const openHere = !historical && !!navigation && workspace === navigation.workspace;
   const hunkOwner = useMemo(() => Symbol(), [view, review, selected, canOpenFile, fileRequest,
     native, change, refreshKey, reloadKey, selectedCollapsed, context.view, displayDiff, openHere]);
+  useReviewSelection(diffRef, hunkOwner, readySelection, layout.split);
   const [chosen, setChosen] = useState<{ owner: symbol; hunk: HunkChoice }>();
   const chooseHunk = useCallback((hunk?: HunkChoice) => {
     setChosen(hunk && { owner: hunkOwner, hunk });
@@ -1146,8 +1159,10 @@ export function ReviewPanel({
     return false;
   }, [draftMemory, owner]);
 
+  const pendingDraftReveal = useRef<ReviewAnchorLine | null>(null);
   const startLineDraft = useCallback((anchor: ReviewAnchorLine) => {
     if (!spaceForDraft()) return false;
+    pendingDraftReveal.current = anchor;
     setShowComments(true);
     setConfirmDeleteId(null);
     setComposer({
@@ -1164,7 +1179,6 @@ export function ReviewPanel({
     return true;
   }, [spaceForDraft]);
 
-  const fromSelection = useRef<ReviewAnchorLine | null>(null);
   const allowSelectionComment = !!draftScope && !pinnedComment && !savingComment && !patchBusy &&
     !context.pending && !selectedCollapsed && !selected?.truncated;
   useLayoutEffect(() => {
@@ -1179,16 +1193,14 @@ export function ReviewPanel({
       },
       open: anchor => {
         if (getContextMenuRequest() || document.querySelector('[aria-modal="true"], dialog[open]')) return false;
-        if (!startLineDraft(anchor)) return false;
-        fromSelection.current = anchor;
-        return true;
+        return startLineDraft(anchor);
       },
     });
   }, [allowSelectionComment, draftScope, selectedAnchors, layout.split, startLineDraft]);
 
   useEffect(() => {
-    const anchor = fromSelection.current;
-    fromSelection.current = null;
+    const anchor = pendingDraftReveal.current;
+    pendingDraftReveal.current = null;
     if (!anchor || composer?.anchor !== anchor || document.activeElement !== textareaRef.current) return;
     textareaRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [composer]);
@@ -1296,7 +1308,12 @@ export function ReviewPanel({
     setFocusRequest(null);
   }, [focusRequest]);
 
+  // Workspace notes can be made on the currently displayed patch while
+  // additional context is pending. Opening one cancels that expansion.
+  const lineReady = open && phase === 'ready' && loadedFor.current?.view === view && !savingComment && !patchBusy &&
+    loadedFor.current?.refreshKey === refreshKey && loadedFor.current?.reloadKey === reloadKey;
   const openComposerForLine = (anchor: ReviewAnchorLine, extend = false) => {
+    if (!lineReady) return;
     if (extend && composer) {
       const span = composer.mode === 'new' && selected && !selected.truncated
         ? indexReviewRanges(selectedAnchors)(composer.targetKey, anchor.key)
@@ -1735,7 +1752,7 @@ export function ReviewPanel({
     if (collapsed) {
       // Collapsing unmounts the diff rows: drop any diff selection so the
       // Quote action can't keep a stale draft for hidden code.
-      clearTranscriptSelection();
+      if (reviewTextSelection(diffRef.current)) clearTranscriptSelection();
       setSelectionQuote(null);
     }
   };
@@ -2033,6 +2050,7 @@ export function ReviewPanel({
   };
 
   const paneKeysEnabled = canOpenFile && !readingKeys && !find.open && !composer && !confirmDeleteId && !patchBusy;
+  const lineKeys = lineReady && canOpenFile && !readingKeys && !find.open && !confirmDeleteId;
   const canBrowse = canOpenFile && !pinnedComment && !patchBusy && pathComposition === null &&
     paths.files.length > 0 && indices.size === flat.length;
   const canStep = canBrowse && (paths.files.length > 1 || !inList);
@@ -2097,6 +2115,7 @@ export function ReviewPanel({
       return;
     }
     if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      if (getContextMenuRequest() || document.querySelector('[aria-modal="true"], dialog[open]')) return;
       event.preventDefault();
       event.stopPropagation();
       // T77: Esc backs out of the innermost comment UI first (composer, then
@@ -2121,6 +2140,15 @@ export function ReviewPanel({
         cancelDelete();
         return;
       }
+      const pane = diffRef.current;
+      // Select all from the keyboard menu returns focus to the same
+      // line control. Escape should still clear that range first.
+      if (pane && target && pane.contains(target) && pane.ownerDocument.activeElement === target &&
+          !target.closest('[data-review-comment-ui]') && reviewTextSelection(pane)) {
+        clearTranscriptSelection();
+        setSelectionQuote(null);
+        return;
+      }
       // T61: Esc leaves the full-width state first, then a second Esc closes.
       if (expanded) {
         changeExpanded(false);
@@ -2134,11 +2162,13 @@ export function ReviewPanel({
     if (target?.closest('.review-state-error')) return;
     // T77: arrow/Home/End/Enter inside the comment thread/composer are ordinary
     // control navigation, never changed-file selection.
-    if (target?.closest('[data-review-comment-ui], [data-review-overview], [data-review-folders], [data-review-hunks]')) return;
+    if (target?.closest('[data-review-comment-button], [data-review-comment-ui], [data-review-overview], [data-review-folders], [data-review-hunks]')) return;
     if (stepReviewHunk(event, diffRef.current, keymap, hunkStep.current)) return;
     if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     if (!paths.files.length || pinnedComment || target?.closest('.review-path-tools')) return;
     if (target === diffRef.current && !paneKeysEnabled) return;
+    if (target && diffRef.current?.contains(target) && reviewTextSelection(diffRef.current)) return;
+    if (lineKeys && target && target === diffRef.current && enterReviewLines(event, target, keymap)) return;
     if (cycleDiffFiles && stepReviewFile(event, diffRef.current, keymap, stepFile)) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       if (!canBrowse) return;
@@ -2976,6 +3006,7 @@ export function ReviewPanel({
                 aria-label={QUOTE_COPY.quoteSelection}
                 title="Quote selection into chat"
                 data-testid="review-quote-action"
+                {...selectionActivation}
                 disabled={selectionQuote === null}
                 onMouseDown={(event) => {
                   // Keep the live range available for validation on click.
@@ -2991,6 +3022,7 @@ export function ReviewPanel({
                 aria-label="Comment on selected lines"
                 title="Comment on selected lines on one side of the diff"
                 data-testid="review-comment-selection"
+                {...selectionActivation}
                 disabled={!allowSelectionComment || !canCommentOnSelection(selectionQuote)}
                 onMouseDown={event => event.preventDefault()}
                 onClick={() => commentOnSelection(selectionQuote)}
@@ -3433,6 +3465,10 @@ export function ReviewPanel({
               role="group"
               aria-label={selected ? `Diff for ${selected.path}` : 'Diff'}
               {...(cycleDiffFiles && reviewFileKeys)}
+              {...(lineKeys && selectedAnchors.length > 0 && !selectedCollapsed && !composer && {
+                'aria-description': (cycleDiffFiles ? reviewFileKeys['aria-description'] + ' ' : '') +
+                  'Press Enter to navigate line comments.',
+              })}
             >
               {selected !== null ? (
                 <>
@@ -3710,6 +3746,9 @@ export function ReviewPanel({
                       <div className="review-diff" id="review-diff-body" data-review-wrap={layout.wrapped}>
                         <ReviewDiff
                           path={selected.path}
+                          revision={hunkOwner}
+                          lineKeys={lineKeys}
+                          keymap={keymap}
                           oldPath={selected.old_path ?? null}
                           diff={displayDiff}
                           threads={visibleThreads}

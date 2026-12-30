@@ -880,3 +880,85 @@ fn committed_context_checks_dense_literal_paths_and_size_before_object_read() {
         )
         .is_none());
 }
+
+#[test]
+fn identical_commits_skip_subprocesses_but_still_list_local_changes() {
+    let repo = RepoFixture::new();
+    repo.write("tracked", "old\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-qb", "topic"]);
+    repo.write("tracked", "new\n");
+    repo.write("untracked", "local\n");
+    let observe = |source| {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let observe = |command: &str| {
+            calls.borrow_mut().push(command.to_owned());
+            true
+        };
+        let commands = guarded::Commands::new(&observe);
+        let ctx = detect_with_commands(
+            &repo.workspace,
+            Instant::now() + MAX_REVIEW_GIT_TIME,
+            Some(&commands),
+        )
+        .unwrap()
+        .unwrap();
+        let review = review_in_repo(
+            &ctx,
+            Uuid::new_v4(),
+            source,
+            Some("main"),
+            GitReviewOptions::default(),
+            Some(&|_| true),
+        )
+        .unwrap();
+        let seen = |operation: &str| {
+            calls
+                .borrow()
+                .iter()
+                .any(|cmd| cmd.split_ascii_whitespace().any(|word| word == operation))
+        };
+        assert!(seen("rev-parse"));
+        (review, seen("merge-base"), seen("diff"))
+    };
+    let (review, merge, diff) = observe(ReviewSource::Committed);
+    assert!(!merge && !diff);
+    assert!(review.files.is_empty() && !review.totals.truncated);
+    assert_eq!(review.label.as_deref(), Some("Commits vs main"));
+    let (review, merge, diff) = observe(ReviewSource::Branch);
+    assert!(!merge && diff);
+    assert_eq!(paths(&review), ["tracked", "untracked"]);
+    assert!(file(&review, "tracked").diff.contains("+new"));
+
+    repo.commit("topic now ahead");
+    repo.git(&["branch", "-f", "main", "HEAD"]);
+    repo.git(&["checkout", "-q", "--detach", "HEAD^"]);
+    let (review, merge, diff) = observe(ReviewSource::Committed);
+    assert!(merge && !diff);
+    assert!(review.files.is_empty() && !review.totals.truncated);
+}
+
+#[test]
+fn identical_commits_still_require_current_and_permitted_references() {
+    let repo = RepoFixture::new();
+    repo.write("tracked", "original\n");
+    repo.commit("initial");
+    repo.git(&["checkout", "-qb", "topic"]);
+    let (view, revision) = review_committed_changes_guarded(
+        &repo.workspace,
+        Uuid::new_v4(),
+        Some("main"),
+        GitReviewOptions::default(),
+        |_| true,
+        |_| true,
+        |_| true,
+    )
+    .unwrap();
+    assert!(view.files.is_empty());
+    assert_eq!(view.current_branch.as_deref(), Some("topic"));
+    assert!(!revision.permitted(|name| name != "refs/heads/main"));
+    assert!(!revision.commands_permitted(|cmd| !cmd.starts_with("git merge-base ")));
+    assert!(revision.current(&repo.workspace, |_| true, |_| true));
+    repo.git(&["commit", "--allow-empty", "-qm", "different head"]);
+    assert!(!revision.current(&repo.workspace, |_| true, |_| true));
+}

@@ -1052,7 +1052,7 @@ import {
   tabMenuSections,
   type ContextMenuPoint,
 } from './lib/contextMenu';
-import { composerFallback, pointFromElement } from './lib/fieldEdit';
+import { composerFallback, isTextField, pointFromElement } from './lib/fieldEdit';
 import { subscribeToasts } from './lib/toastBus';
 import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
@@ -1105,6 +1105,7 @@ import {
 import {
   chordFromEvent,
   defaultSwallowChords,
+  producesLayoutText,
   effectiveKeymap,
   fixedTabIndex,
   TAB_DIGITS,
@@ -14763,6 +14764,7 @@ export function App() {
     sessionId: string,
     options: {
       fromMention?: boolean;
+      focusComposer?: boolean;
       link?: {
         owner: NonNullable<ReturnType<typeof closedOwner>> | undefined;
         mcpReturn?: { request: PendingQuestion; form: QuestionForm };
@@ -15064,7 +15066,7 @@ export function App() {
         followLatest: true,
         showJump: false,
         searchInitialQuery: '',
-        ...(!excluded && entryFocus(s, nextBoard.activeSessionId)),
+        ...(!excluded && options.focusComposer !== false && entryFocus(s, nextBoard.activeSessionId)),
         projectMenuAnchor: null,
         sessionMenu: null,
         worktreeMenuAnchor: null,
@@ -16100,7 +16102,7 @@ export function App() {
    *  another workspace (cross-workspace tabs delegate to the cross-workspace
    *  opener); the running turn keeps running. */
   async function activateTabRecord(
-    tabId: string, localFocus?: () => boolean, destination?: TabDestination, resume = false,
+    tabId: string, localFocus?: false | (() => boolean), destination?: TabDestination, resume = false,
   ) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || cur.retainedSubmission) return;
@@ -16134,7 +16136,7 @@ export function App() {
         view: 'workbench',
         // A deferred duplicate keyboard hop reaches the already loaded
         // session. Transfer focus only after its exact view is active.
-        ...(localTab && localFocus?.() ? sessionEntryFocus()(s, tab.sessionId) : returningTabFocus(s)),
+        ...(localTab && localFocus && localFocus() ? sessionEntryFocus()(s, tab.sessionId) : returningTabFocus(s)),
         projectMenuAnchor: null,
         sessionMenu: null,
         searchInitialQuery: '',
@@ -16174,7 +16176,9 @@ export function App() {
     if (inBoard) await handleSelectSession(tab.sessionId, {
       focusComposer: localFocus, localOnly: !!localFocus || !!localTab, localTab, resume,
     });
-    else if (!localFocus) await handleOpenSession(tab.sessionId, { backgroundTab, inboxTab: destination });
+    else if (!localFocus) await handleOpenSession(tab.sessionId, {
+      backgroundTab, inboxTab: destination, focusComposer: localFocus,
+    });
     const after = ref.current;
     if (localTab && (after.board.workspacePath !== localTab.workspace ||
         after.preferences.activeTabId !== tab.id || after.pendingSessionId !== null)) return;
@@ -16237,14 +16241,19 @@ export function App() {
   /** Close a tab: non-active closes immediately; the active tab selects its
    *  neighbour or lands on Home. T56: closing the active tab while a turn runs
    *  only changes what is displayed; the turn keeps running in the background. */
-  async function closeTabById(tabId: string, checkedNext?: TabDestination) {
+  async function closeTabById(tabId: string, checkedNext?: TabDestination, focusNeighbor?: () => void) {
     if (ref.current.navigating) return;
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     const prefs = cur.preferences;
     const result = closeTabRecord(prefs.openTabs, prefs.activeTabId, tabId);
     if (result.closed === null) return;
+    // The selected tab is provisional until its load settles. Never remove
+    // the displayed view needed for rollback or the view being loaded.
+    if (cur.pendingSessionId && (result.closed.sessionId === cur.board.activeSessionId ||
+        result.closed.sessionId === cur.pendingSessionId || tabId === prefs.activeTabId)) return;
     if (tabId !== prefs.activeTabId) {
+      focusNeighbor?.();
       updatePreferences({ openTabs: result.tabs });
       rememberClosed([result.closed], cur);
       return;
@@ -16255,11 +16264,14 @@ export function App() {
       return;
     }
     if (result.activeTabId !== null && result.nextSessionId !== null) {
-      await activateTabRecord(result.activeTabId, undefined, checkedNext);
+      // Enter on Close must not land the next Enter in a restored draft.
+      const ticket = focusReturnTicket.current;
+      await activateTabRecord(result.activeTabId, focusNeighbor ? false : undefined, checkedNext);
       const after = ref.current;
       if (after.board.activeSessionId === result.nextSessionId &&
           after.preferences.activeTabId === result.activeTabId &&
           after.preferences.openTabs.some((entry) => entry.id === tabId && entry.sessionId === result.closed?.sessionId)) {
+        if (focusReturnTicket.current === ticket) focusNeighbor?.();
         updatePreferences({
           openTabs: after.preferences.openTabs.filter((entry) => entry.id !== tabId),
           activeTabId: result.activeTabId,
@@ -21964,6 +21976,10 @@ export function App() {
     // An IME composition owns the key event; never resolve shortcuts mid-compose.
     if (event.isComposing || event.keyCode === 229 || event.getModifierState?.('AltGraph') ||
         /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
+    // Yield before both shortcut dispatch and swallowing retired defaults.
+    if (producesLayoutText(event, IS_MAC_PLATFORM) && event.target instanceof HTMLElement &&
+        event.target === document.activeElement && (event.target.isContentEditable ||
+          (isTextField(event.target) && !event.target.readOnly && !event.target.disabled))) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
     // The original Escape can have dismissed a picker or restored focus
@@ -23136,21 +23152,23 @@ export function App() {
   const onReasoningEffortStable = useCallback((effort: ReasoningEffort | null) => {
     void handleSelectReasoningEffort(effort);
   }, [displayedEffort, state.selectionRevision]);
-  // A click rendered before an owner, input, catalog or selection change
-  // cannot run against the replacement draft, even on an A → B → A switch.
-  const ownsAction = useCallback(() => {
+  // A file name lookup belongs to the exact draft, even across a menu
+  // refresh. Every action still requires the catalog it was rendered with.
+  const ownsDraftRevision = useCallback(() => {
     const current = ref.current;
     return state.composerOwner === current.composerOwner &&
       state.composerRevision === current.composerRevision &&
-      state.selectionRevision === current.selectionRevision &&
-      state.composerMenu === current.composerMenu;
-  }, [state.composerOwner, state.composerRevision, state.selectionRevision, state.composerMenu]);
-  // The callback identity also marks the original draft revision. Revalidate
-  // live refs before accepting native events arriving between React commits.
-  const ownsPrimaryPrompt = useCallback(() =>
-    ownsAction() && state.preferences.activeTabId === ref.current.preferences.activeTabId &&
+      state.selectionRevision === current.selectionRevision;
+  }, [state.composerOwner, state.composerRevision, state.selectionRevision]);
+  const ownsAction = useCallback(() => ownsDraftRevision() && state.composerMenu === ref.current.composerMenu,
+    [ownsDraftRevision, state.composerMenu]);
+  // Revalidate live refs before accepting native events between React commits.
+  const promptAvailable = useCallback(() =>
+    state.preferences.activeTabId === ref.current.preferences.activeTabId &&
     primaryComposerAvailable(ref.current) && !sendInFlightRef.current && !mcpPromptBusyRef.current,
-  [ownsAction, state.preferences.activeTabId]);
+  [state.preferences.activeTabId]);
+  const ownsPrimaryPrompt = useCallback(() => ownsAction() && promptAvailable(), [ownsAction, promptAvailable]);
+  const ownsFileLookup = useCallback(() => ownsDraftRevision() && promptAvailable(), [ownsDraftRevision, promptAvailable]);
   const draftEditing = useMemo<DraftEditing | undefined>(() => {
     const chat = state.board.activeSessionId;
     const editor = state.composerEditor;
@@ -25200,6 +25218,7 @@ export function App() {
     return {
       id: tab.id,
       sessionId: tab.sessionId,
+      lastUsedAt: tab.lastUsedAt,
       ...tabDetailsFor(tab.sessionId, board.activeSession),
       active,
       waiting: waitingByTab?.waiting.get(tab.sessionId),
@@ -27815,6 +27834,7 @@ export function App() {
               todoIndicator={todoIndicator}
               composeTarget={composeInput.target}
               ownsDictation={primaryAvailable ? ownsPrimaryPrompt : undefined}
+              ownsFileLookup={primaryAvailable ? ownsFileLookup : undefined}
               mcpSkillSignal={primaryAvailable && !state.shellMode && isTauri() ? mcpSkillSignal : undefined}
               promptHistory={primaryAvailable ? promptHistory : undefined}
               editFirstQueued={queueActions?.search?.editFirst}
@@ -27979,7 +27999,7 @@ export function App() {
               clearTabSelection();
               void activateTabRecord(tabId);
             }}
-            onCloseTab={(tabId) => void closeTabById(tabId)}
+            onCloseTab={(tabId, focus) => void closeTabById(tabId, undefined, focus)}
             onDuplicateTab={duplicateActiveTab}
             onReopenTab={() => void reopenClosedTab()}
             onCloseOthers={closeOtherTabsAction}
@@ -28545,7 +28565,7 @@ export function App() {
               clearTabSelection();
               void activateTabRecord(tabId);
             }}
-            onCloseTab={(tabId) => void closeTabById(tabId)}
+            onCloseTab={(tabId, focus) => void closeTabById(tabId, undefined, focus)}
             onDuplicateTab={duplicateActiveTab}
             onReopenTab={() => void reopenClosedTab()}
             onCloseOthers={closeOtherTabsAction}

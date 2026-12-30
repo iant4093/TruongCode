@@ -23905,6 +23905,14 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   background: transparent;
 }
 
+/* Select all copies the patch display without embedded notes. Let native
+   gestures in the note or its editor keep normal selection feedback. */
+.review-diff-view[data-review-select-all] .review-comment-thread::selection,
+.review-diff-view[data-review-select-all] .review-comment-thread :not(input, textarea, [contenteditable])::selection {
+  background: transparent;
+  color: currentColor;
+}
+
 .review-diff-truncated {
   margin: 8px 10px 0;
   font-size: 11px;

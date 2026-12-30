@@ -48,6 +48,7 @@ mod binding;
 mod iterations;
 mod redacted;
 mod tool_ids;
+mod tool_updates;
 
 use crate::response_error::{self, Media};
 #[cfg(test)]
@@ -150,6 +151,7 @@ impl Default for RetryPolicy {
 
 /// Native Anthropic Messages API streaming provider.
 pub struct AnthropicProvider {
+    tool_history: crate::tool_updates::History,
     thinking_titles: bool,
     thinking_updates: bool,
     config: AnthropicConfig,
@@ -171,6 +173,7 @@ impl AnthropicProvider {
         Self {
             config,
             provider_id: None,
+            tool_history: Default::default(),
             thinking_titles: false,
             thinking_updates: false,
             retry: RetryPolicy::default(),
@@ -233,7 +236,7 @@ impl AnthropicProvider {
                 .header("content-type", "application/json")
                 .header("accept", "text/event-stream")
                 .body(prepared.encode()?);
-            if let Some(beta) = prepared.beta_header {
+            if let Some(beta) = prepared.betas().as_deref() {
                 post = post.header("anthropic-beta", beta);
             }
             Ok(post)
@@ -448,6 +451,9 @@ impl AnthropicProvider {
             // HTTP and SSE diagnostics may quote the submitted schema.
             prepared.private = true;
         }
+        let tool_plan = self
+            .stage_tool_additions(&request, &mut prepared)
+            .map(Box::new);
         // Capture owns the validated anchor. A binding repair may only
         // adjust output settings and cannot change that anchor.
         let capture = prepared
@@ -456,7 +462,7 @@ impl AnthropicProvider {
             .and_then(|scope| redacted::Capture::new(scope, request.messages.last()?));
         drop(request);
         let response = self.send_with_retry(&mut prepared, on_retry).await?;
-        Ok(self.timeouts.guard_stream(stream_limits::decode_sse(
+        let stream = self.timeouts.guard_stream(stream_limits::decode_sse(
             stream_limits::reusable(&response),
             Box::pin(response.bytes_stream()),
             |body| {
@@ -471,7 +477,8 @@ impl AnthropicProvider {
                     self.is_direct(),
                 )
             },
-        )))
+        ));
+        Ok(self.tool_history.watch(stream, tool_plan))
     }
 }
 
@@ -662,6 +669,9 @@ struct WireMessage {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireBlock {
+    ToolAddition {
+        tool: Box<tool_updates::InlineDefinition>,
+    },
     Text {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]

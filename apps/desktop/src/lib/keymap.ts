@@ -1232,6 +1232,18 @@ function keyFromEventKey(rawKey: string): { key: string; autoShift: boolean } | 
 }
 
 /**
+ * In text fields, Option or an unflagged Windows AltGr can type ASCII
+ * symbols on shortcut keys. Keep the shortcut for the base character and
+ * US Option symbols such as ™, which also use the model preset keys.
+ */
+export function producesLayoutText(event: KeyEventLike, isMac: boolean): boolean {
+  if (!event.altKey || event.metaKey || (isMac ? event.ctrlKey : !event.ctrlKey) ||
+      !/^[!-~]$/.test(event.key)) return false;
+  const base = keyFromCode(event.code ?? '') ?? keyFromEventKey(event.key)?.key;
+  return event.key.toLowerCase() !== base;
+}
+
+/**
  * Capture the chord for a keydown event. Returns the canonical chord string,
  * or `null` for pure modifier presses, composing/IME input and unidentifiable
  * keys. The caller decides what to do with `Escape` (the Settings recorder

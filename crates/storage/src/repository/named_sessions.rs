@@ -43,6 +43,9 @@ impl FromStr for SessionName {
 }
 
 pub(super) fn ensure_table(connection: &Connection) -> Result<(), StorageError> {
+    if connection.is_readonly(rusqlite::MAIN_DB)? {
+        return Ok(());
+    }
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS session_names (
             name TEXT NOT NULL PRIMARY KEY,
@@ -80,6 +83,22 @@ impl SqliteRepository {
             return Err(StorageError::InvalidWorkspacePath);
         }
         self.create_configured_session(new, agent, None, None, Some(name))
+    }
+
+    /// Save an explicit model variant alongside a new local name and
+    /// primary agent. A missing effort explicitly selects provider default.
+    /// Use [Self::create_named_session] to inherit the runtime preference.
+    pub fn create_named_session_with_effort(
+        &self,
+        new: &NewSession,
+        agent: Option<&str>,
+        name: &SessionName,
+        effort: Option<opencode_core::provider::ReasoningEffort>,
+    ) -> Result<SessionRecord, StorageError> {
+        if new.workspace_path.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        self.create_configured_session(new, agent, None, Some((&new.model_id, effort)), Some(name))
     }
 
     /// Delete an explicitly confirmed local root. Claim lookup and the
@@ -123,11 +142,14 @@ impl SqliteRepository {
 impl SessionName {
     // The caller holds a transaction or a verified immutable view. Never
     // resolve on a different connection before selecting the conversation.
-    pub(super) fn lookup(
+    pub(crate) fn lookup(
         &self,
         db: &Connection,
         workspace: &str,
     ) -> Result<Option<SessionRecord>, StorageError> {
+        if db.is_readonly(rusqlite::MAIN_DB)? && !db.table_exists(None, "session_names")? {
+            return Ok(None);
+        }
         let Some(id) = db
             .query_row(
                 "SELECT session_id FROM session_names WHERE name=?1",

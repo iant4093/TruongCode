@@ -396,6 +396,35 @@ it('keeps a literal hash filename and guards malformed ranges until dismissed', 
   expect(calls('send_prompt')).toEqual([{ displayTarget, prompt: '@Report#7-2' }]);
 });
 
+it.each(['preview', 'mention'])('keeps file names but retires a %s press across a command refresh', async action => {
+  const prior = bridge.invoke.getMockImplementation()!;
+  let done!: (value: unknown) => void;
+  const menu = new Promise(resolve => { done = resolve; });
+  bridge.invoke.mockImplementation((name, args) => name === 'get_composer_menu' ? menu : prior(name, args));
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1600);
+  onTestFinished(() => clock.mockRestore());
+  const menus = calls('get_composer_menu').length;
+  await choose();
+  expect(calls('get_composer_menu')).toHaveLength(menus + 1);
+  const target = () => action === 'preview' ? review()! : host.querySelector<HTMLElement>('[data-mention-kind=file]')!;
+  const point = (type: string) => act(async () => {
+    target().dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0, detail: 1 }));
+  });
+  await point('pointerdown');
+  await act(async () => done({ files: [], commands: [inspectCommand], skills: [], mcp_prompts: [] }));
+  expect(review()).not.toBeNull();
+  await point('click');
+  await advance();
+  expect(calls('search_workspace_files')).toHaveLength(1);
+  expect(calls(preview)).toEqual([]);
+  expect(field().value).toBe(draft);
+  await point('pointerdown');
+  await point('click');
+  if (action === 'preview') expect(calls(preview)).toHaveLength(1);
+  else expect(field().value).toBe(complete);
+  expect(calls('send_prompt')).toEqual([]);
+});
+
 it('does not revive a pointer press from an older result, even on the same path', async () => {
   await choose();
   await act(async () => {
@@ -462,6 +491,29 @@ it('requires fresh, exact preview and explicit confirmation, then stages the pat
     displayTarget, prompt: complete.trimEnd() + ' [local context 1 of 1, file] ',
     attachments: [{ media_type: file.media_type, name: file.name, data: file.data }],
   }]);
+});
+
+it('cancels a pending file search on permission and never revives its preview on resolution', async () => {
+  const prior = bridge.invoke.getMockImplementation()!;
+  let finish!: () => void;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'search_workspace_files') await new Promise<void>(resolve => { finish = resolve; });
+    return prior(name, args);
+  });
+  await text(draft);
+  await advance();
+  const [search] = calls('search_workspace_files');
+  expect(search.query).toBe('Report');
+  await emit({ type: 'permission_requested', request: { id: 'hold', action: 'read', target: path, session_id: SESSION_ID } });
+  expect(calls('cancel_workspace_file_search')).toEqual([{ request: search.request }]);
+  await emit({ type: 'permission_resolved', decision: 'allow', request_id: 'hold' });
+  await act(async () => finish());
+  await advance();
+  expect(review()).toBeNull();
+  await key('F4');
+  expect(calls('search_workspace_files')).toHaveLength(1);
+  expect(calls(preview)).toEqual([]);
+  expect(field().value).toBe(draft);
 });
 
 it('does not hide the running Read permission behind the review dialog', async () => {

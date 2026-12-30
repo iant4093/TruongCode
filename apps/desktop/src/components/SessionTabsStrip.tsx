@@ -31,10 +31,10 @@ import { MAX_OPEN_TABS } from '../lib/tabs';
 import type { PrepareTabMove } from '../lib/tabDrag';
 import { SessionTabStatus } from './SessionTabStatus';
 import { useTabHints } from './TabHints';
-import { middleClose, useTabRename, type PrepareTabRename } from '../lib/sessionTabs';
+import { middleClose, tabCloseButton, useTabRename, type CloseSessionTab, type PrepareTabRename } from '../lib/sessionTabs';
 import { TAB_MOVE_HINT, useTabDrag } from './TabDrag';
 import { GroupSelected, sectionTabs, type TabSectionControls } from './TabSections';
-import { useSessionTabPreview, type SessionPreviewTab } from './SessionTabPreview';
+import { useSessionTabPreview, useSessionTabReveal, type SessionPreviewTab } from './SessionTabPreview';
 import {
   shortcutTitle,
   type ShortcutAria,
@@ -81,7 +81,7 @@ export function SessionTabsStrip({
   onSelectTab: (tabId: string) => void;
   onPrepareTabMove?: PrepareTabMove;
   onPrepareTabRename?: PrepareTabRename;
-  onCloseTab: (tabId: string) => void;
+  onCloseTab: CloseSessionTab;
   onDuplicateTab: () => void;
   onReopenTab: () => void;
   onCloseOthers: () => void;
@@ -93,30 +93,11 @@ export function SessionTabsStrip({
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const activeTab = tabs.find((tab) => tab.active) ?? null;
+  const { activeTab, scrollRef } = useSessionTabReveal(tabs);
   const drag = useTabDrag(onPrepareTabMove, disabled || menuOpen || !!tabSections?.blocked);
   const preview = useSessionTabPreview(tabs, disabled || menuOpen || drag.active);
   const numbers = useTabHints(numberedTabs, tabSections?.isMac, disabled || menuOpen || drag.active);
   const rename = useTabRename(onPrepareTabRename, disabled || menuOpen || drag.active || !!tabSections?.selection);
-
-  // Keep the active tab visible when the strip overflows (e.g. 940×640).
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller || typeof scroller.scrollTo !== 'function') return;
-    const element = scroller.querySelector<HTMLElement>('.session-tab.is-active');
-    if (!element) return;
-    const left = element.offsetLeft;
-    const right = left + element.offsetWidth;
-    if (left < scroller.scrollLeft) {
-      scroller.scrollTo({ left: Math.max(0, left - 6), behavior: 'smooth' });
-    } else if (right > scroller.scrollLeft + scroller.clientWidth) {
-      scroller.scrollTo({
-        left: Math.max(0, right - scroller.clientWidth + 6),
-        behavior: 'smooth',
-      });
-    }
-  }, [activeTab?.id, tabs.length]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -222,10 +203,7 @@ export function SessionTabsStrip({
               aria-label={`Close ${tab.title}`}
               aria-keyshortcuts={tab.active ? ariaShortcuts?.closeSessionTab : undefined}
               title={shortcutTitle('Close session tab', tab.active ? hints?.closeSessionTab ?? '' : '')}
-              onClick={(event) => {
-                event.stopPropagation();
-                onCloseTab(tab.id);
-              }}
+              {...tabCloseButton(tab.id, onCloseTab)}
             >
               <X size={11} aria-hidden="true" />
               {numbers.badge(tab.id)}

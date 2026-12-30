@@ -35,10 +35,10 @@ import { MAX_OPEN_TABS } from '../lib/tabs';
 import type { PrepareTabMove } from '../lib/tabDrag';
 import { SessionTabStatus } from './SessionTabStatus';
 import { useTabHints } from './TabHints';
-import { middleClose, useTabRename, type PrepareTabRename } from '../lib/sessionTabs';
+import { middleClose, tabCloseButton, useTabRename, type CloseSessionTab, type PrepareTabRename } from '../lib/sessionTabs';
 import { TAB_MOVE_HINT, useTabDrag } from './TabDrag';
 import { GroupSelected, sectionTabs, type TabSectionControls } from './TabSections';
-import { useSessionTabPreview, type SessionPreviewTab } from './SessionTabPreview';
+import { useSessionTabPreview, useSessionTabReveal, type SessionPreviewTab } from './SessionTabPreview';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 import { guardStopKey } from '../lib/sessionStop';
@@ -90,7 +90,7 @@ export function TopTabsBar({
   onSelectTab: (tabId: string) => void;
   onPrepareTabMove?: PrepareTabMove;
   onPrepareTabRename?: PrepareTabRename;
-  onCloseTab: (tabId: string) => void;
+  onCloseTab: CloseSessionTab;
   onDuplicateTab: () => void;
   onReopenTab: () => void;
   onCloseOthers: () => void;
@@ -102,7 +102,7 @@ export function TopTabsBar({
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement>(null);
-  const activeTab = tabs.find((tab) => tab.active) ?? null;
+  const { activeTab, scrollRef } = useSessionTabReveal(tabs);
   const drag = useTabDrag(onPrepareTabMove, disabled || menuOpen || !!tabSections?.blocked);
   const preview = useSessionTabPreview(tabs, disabled || menuOpen || drag.active);
   const numbers = useTabHints(numberedTabs, tabSections?.isMac, disabled || menuOpen || drag.active);
@@ -179,7 +179,7 @@ export function TopTabsBar({
         </div>
 
         <div className="top-tabs-strip-wrap">
-          <div className="top-tabs-scroll" role="tablist" aria-label="Open tabs"
+          <div className="top-tabs-scroll" ref={scrollRef} role="tablist" aria-label="Open tabs"
             aria-description={onPrepareTabMove && TAB_MOVE_HINT} {...drag.stripProps}>
             {sectionTabs(tabs, tabSections, (tab, pick) => (
               <div
@@ -240,10 +240,7 @@ export function TopTabsBar({
                   aria-label={`Close ${tab.title}`}
                   aria-keyshortcuts={tab.active ? ariaShortcuts?.closeSessionTab : undefined}
                   title={shortcutTitle('Close session tab', tab.active ? hints?.closeSessionTab ?? '' : '')}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onCloseTab(tab.id);
-                  }}
+                  {...tabCloseButton(tab.id, onCloseTab)}
                 >
                   <X size={12} aria-hidden="true" />
                   {numbers.badge(tab.id)}

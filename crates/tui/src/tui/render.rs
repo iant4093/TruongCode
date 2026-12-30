@@ -1790,7 +1790,13 @@ fn render_status(
     // The jump target is right-aligned. Insert before it only if the
     // entire count fits without displacing controls or the mode label.
     let mut activity = super::display::ActivityLinks::default();
-    let jobs = state.running_shells().map_or(0, |(_, count)| count);
+    let (label, jobs) = match state.shell_results() {
+        Some(count) => ("shell result", count),
+        None => (
+            "shell",
+            state.running_shells().map_or(0, |(_, count)| count),
+        ),
+    };
     for (label, count, slot, can_open) in [
         (
             "worker",
@@ -1798,7 +1804,7 @@ fn render_status(
             &mut activity.workers,
             state.worker_link(),
         ),
-        ("shell", jobs, &mut activity.shells, jobs > 0),
+        (label, jobs, &mut activity.shells, jobs > 0),
     ] {
         if count == 0 {
             continue;

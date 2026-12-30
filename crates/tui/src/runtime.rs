@@ -2212,13 +2212,11 @@ impl Runtime {
 
     // Only an explicit read grant for the actual target may supply new
     // bytes. A custom primary can narrow it but cannot grant a new read.
-    fn instruction_source(
+    fn instruction_policy(
         &self,
-        session: &SessionRecord,
         primary: Option<&ResolvedCustomAgent>,
         config: &AgentRunnerConfig,
-        prefix: String,
-    ) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+    ) -> impl Fn(&Path, &Path) -> PermissionEffect + Send + Sync + 'static {
         use opencode_tools::path_guard::DenyFilter;
         let custom = primary
             .map(|entry| Self::agent_policy(&entry.definition))
@@ -2245,50 +2243,134 @@ impl Runtime {
         let startup_only = primary.is_none()
             && Arc::ptr_eq(&base, &effective)
             && only_project_default(self.loaded.config.permission_rules());
-        let instructions =
-            self.loaded
-                .turn_instructions(&self.workspace_root, move |logical, physical| {
-                    let action = PermissionAction::Read;
-                    let Ok(policy) = &custom else {
-                        return PermissionEffect::Deny;
-                    };
-                    if startup_only && only_project_default(&engine.rules()) {
-                        // Ask reuses the pinned, unchanged source. It cannot
-                        // read new bytes, a replacement or a fallback file.
-                        return PermissionEffect::Ask;
+        move |logical, physical| {
+            let action = PermissionAction::Read;
+            let Ok(policy) = &custom else {
+                return PermissionEffect::Deny;
+            };
+            if startup_only && only_project_default(&engine.rules()) {
+                // Ask reuses the pinned, unchanged source. It cannot
+                // read new bytes, a replacement or a fallback file.
+                return PermissionEffect::Ask;
+            }
+            for requester in [&base, &effective] {
+                let Ok(filter) = DenyFilter::for_workspace(Arc::clone(requester), action, &root)
+                else {
+                    return PermissionEffect::Deny;
+                };
+                if filter.selection_blocked(logical, physical) {
+                    return PermissionEffect::Deny;
+                }
+            }
+            let mut permitted = allow_reads;
+            for path in [logical, physical] {
+                let target = opencode_core::normalize_path(path);
+                let local = policy
+                    .as_ref()
+                    .and_then(|rules| rules.evaluate(action, &target));
+                match (engine.evaluate(action, &target), local) {
+                    (PermissionEffect::Deny, _) | (_, Some(PermissionEffect::Deny)) => {
+                        return PermissionEffect::Deny
                     }
-                    for requester in [&base, &effective] {
-                        let Ok(filter) =
-                            DenyFilter::for_workspace(Arc::clone(requester), action, &root)
-                        else {
-                            return PermissionEffect::Deny;
-                        };
-                        if filter.selection_blocked(logical, physical) {
-                            return PermissionEffect::Deny;
-                        }
+                    (PermissionEffect::Ask, _) | (_, Some(PermissionEffect::Ask)) => {
+                        permitted = false
                     }
-                    let mut permitted = allow_reads;
-                    for path in [logical, physical] {
-                        let target = opencode_core::normalize_path(path);
-                        let local = policy
-                            .as_ref()
-                            .and_then(|rules| rules.evaluate(action, &target));
-                        match (engine.evaluate(action, &target), local) {
-                            (PermissionEffect::Deny, _) | (_, Some(PermissionEffect::Deny)) => {
-                                return PermissionEffect::Deny
-                            }
-                            (PermissionEffect::Ask, _) | (_, Some(PermissionEffect::Ask)) => {
-                                permitted = false
-                            }
-                            _ => {}
-                        }
+                    _ => {}
+                }
+            }
+            if permitted {
+                PermissionEffect::Allow
+            } else {
+                PermissionEffect::Ask
+            }
+        }
+    }
+
+    fn directory_source(
+        &self,
+        session: &SessionRecord,
+        primary: Option<&ResolvedCustomAgent>,
+        config: &AgentRunnerConfig,
+    ) -> impl Fn(&Path) -> Option<String> + Send + Sync + 'static {
+        let root = self.workspace_root.clone();
+        use opencode_integrations::config::{load_config, load_custom_agents};
+        use opencode_tools::path_guard::DenyFilter;
+        let instructions = self.loaded.directory_instructions(&root);
+        let policy = self.instruction_policy(primary, config);
+        let paths = self.loaded.paths.clone();
+        let permissions = self.loaded.config.permissions.clone();
+        let agent = primary.map(|entry| entry.definition.clone());
+        let mode = self.permission_engine.mode();
+        let events = self.events.clone();
+        let id = session.id;
+        let created = session.created_at;
+        let repo = self.repository.clone();
+        let key = self.workspace_key.clone();
+        let launch = config.working_dir.clone();
+        let secrets = self.env_secret_provider.clone();
+        move |folder| {
+            let action = PermissionAction::Read;
+            // Directory guidance is optional. A stale owner, agent or
+            // read policy means skip the file without prompting.
+            let current = || {
+                let rows = repo.unarchived_session_owners(&[id], false).ok()?;
+                let [(owner, path, stamp)] = rows.as_slice() else {
+                    return None;
+                };
+                if *owner != id
+                    || path != &key
+                    || *stamp != created
+                    || cd::current(&repo, id, &root, &launch).ok()? != folder
+                    || load_config(&paths).ok()?.permissions != permissions
+                {
+                    return None;
+                }
+                if let Some(expected) = &agent {
+                    let custom = load_custom_agents(&paths).ok()?;
+                    if custom.agents.get(&expected.name) != Some(expected) {
+                        return None;
                     }
-                    if permitted {
-                        PermissionEffect::Allow
-                    } else {
-                        PermissionEffect::Ask
-                    }
-                });
+                }
+                let mut saved = repo.list_approvals(&key).ok()?;
+                saved.retain(|rule| rule.action == action);
+                Some(saved)
+            };
+            // Include reductions saved in other windows since the cached
+            // runner was constructed. They can never grant a new read.
+            let before = current()?;
+            let rules = permissions
+                .iter()
+                .cloned()
+                .chain(before.iter().map(|item| item.to_rule()));
+            let saved = Arc::new(PermissionEngine::new(events.clone(), rules, mode).ok()?);
+            let filter = DenyFilter::for_workspace(saved.clone(), action, &root).ok()?;
+            let text = instructions(folder, &|logical, physical| {
+                if filter.selection_blocked(logical, physical)
+                    || [logical, physical].into_iter().any(|path| {
+                        saved.evaluate(action, &opencode_core::normalize_path(path))
+                            != PermissionEffect::Allow
+                    })
+                {
+                    return PermissionEffect::Deny;
+                }
+                policy(logical, physical)
+            })?;
+            let redactor = secrets.as_ref()?.output_redactor(&[]).ok()?;
+            (before == current()?).then(|| redactor.redact(&text))
+        }
+    }
+
+    fn instruction_source(
+        &self,
+        session: &SessionRecord,
+        primary: Option<&ResolvedCustomAgent>,
+        config: &AgentRunnerConfig,
+        prefix: String,
+    ) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+        let instructions = self.loaded.turn_instructions(
+            &self.workspace_root,
+            self.instruction_policy(primary, config),
+        );
         let repository = self.repository.clone();
         let key = self.workspace_key.clone();
         let id = session.id;
@@ -2613,7 +2695,12 @@ impl Runtime {
                 .iter()
                 .any(|tool| tool.name() == SKILL_TOOL_NAME);
         let mention_policy = config.permission_requester.clone();
-        let source = root_mode.map(|_| self.instruction_source(session, primary, &config, prefix));
+        let source = root_mode.map(|_| {
+            (
+                self.instruction_source(session, primary, &config, prefix),
+                self.directory_source(session, primary, &config),
+            )
+        });
         let runner = AgentRunner::new_with_children_and_compaction(
             config,
             Arc::new(self.repository.clone()),
@@ -2642,7 +2729,9 @@ impl Runtime {
             cd::current(&cwd_repository, id, root, launch)
         }));
         let runner = match source {
-            Some(source) => runner.with_turn_system_prompt(source),
+            Some((source, directory)) => runner
+                .with_turn_system_prompt(source)
+                .with_directory_guidance(directory),
             None => runner,
         };
         if self.temporary.is_some() {

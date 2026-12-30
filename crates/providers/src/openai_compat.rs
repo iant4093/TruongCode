@@ -29,6 +29,7 @@ mod responses_stream;
 mod routes;
 #[cfg(test)]
 mod termination;
+mod tool_updates;
 mod usage;
 use responses_stream::replay::Scope;
 
@@ -88,6 +89,7 @@ enum PrivateHistory {
     Patch,
     Responses,
     Structured,
+    ToolUpdate,
 }
 
 enum ChatCapture {
@@ -259,6 +261,7 @@ impl Default for RetryPolicy {
 
 /// Streaming client for OpenAI-compatible Chat Completions APIs.
 pub struct OpenAiCompatProvider {
+    tool_history: crate::tool_updates::History,
     socket: Option<responses_socket::Pool>,
     client: Result<reqwest::Client, ProviderError>,
     timeouts: ProviderTimeouts,
@@ -298,6 +301,7 @@ impl OpenAiCompatProvider {
             };
         Self {
             socket,
+            tool_history: Default::default(),
             client: http_client(roots),
             timeouts: ProviderTimeouts::default(),
             config,
@@ -881,6 +885,12 @@ impl OpenAiCompatProvider {
         // Reject malformed credentials before a failed upgrade could
         // disable the socket pool or fall back to another transport.
         crate::timeout::api_key_header(&self.config.api_key)?;
+        let tool_plan = self
+            .stage_tool_additions(&url, &request, &mut body)
+            .map(Box::new);
+        let inline = tool_plan
+            .as_ref()
+            .is_some_and(|plan| !plan.additions.is_empty());
         let socket = self.socket.as_ref().and_then(|pool| {
             responses_socket::eligible(&self.provider_id, &url, &request, &body)
                 .map(|key| (pool, key))
@@ -897,7 +907,8 @@ impl OpenAiCompatProvider {
             {
                 // This consumes the exclusive lease. No fallback or
                 // automatic retransmission once writing can begin.
-                return connection.start(self, protocol, body).await;
+                let stream = connection.start(self, protocol, body).await?;
+                return Ok(self.tool_history.watch(stream, tool_plan));
             }
         }
         let may_parse_pdf = media.may_parse_pdf(&self.provider_id, &url);
@@ -905,6 +916,7 @@ impl OpenAiCompatProvider {
             .private_history(&body)
             .or((media != Media::None).then_some(PrivateHistory::Media))
             .or(schema.is_some().then_some(PrivateHistory::Structured))
+            .or(inline.then_some(PrivateHistory::ToolUpdate))
             .or_else(|| self.mistral_privacy());
         let post = self.build_post(client, &url, &body)?;
         drop(body);
@@ -919,10 +931,12 @@ impl OpenAiCompatProvider {
                     let stream = self.response_stream(
                         response,
                         protocol,
-                        media != Media::None || schema.is_some(),
+                        media != Media::None || schema.is_some() || inline,
                         has_tools,
                     );
-                    return Ok(self.timeouts.guard_stream(stream));
+                    return Ok(self
+                        .tool_history
+                        .watch(self.timeouts.guard_stream(stream), tool_plan));
                 }
                 Ok(Ok(response)) => {
                     let (error, veto) = self

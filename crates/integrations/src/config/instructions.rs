@@ -20,6 +20,8 @@ use super::fs_util::definition::{instruction_identity, FileId};
 use super::fs_util::{read_optional_text, read_project_text, DirectoryPin, PROJECT_FILE_LIMIT};
 use super::paths::ConfigPaths;
 
+pub(super) type DirectoryPolicy<'a> = dyn Fn(&Path, &Path) -> PermissionEffect + 'a;
+
 /// Instruction filename looked up in the global config directory and in the
 /// workspace root / working-directory ancestors.
 pub const AGENTS_FILENAME: &str = "AGENTS.md";
@@ -236,6 +238,70 @@ impl RootInstructions {
             && DirectoryPin::instruction_root(&self.canonical)
                 .and_then(|current| current.id())
                 .is_ok_and(|id| id == self.id)
+    }
+
+    /// A selected folder adds one local source. The root and global
+    /// layers already have their own turn snapshot. Do not walk unrelated
+    /// ancestors, ask for new access or reuse a cached project file here.
+    pub(super) fn directory(
+        &self,
+        workspace: &Path,
+        folder: &Path,
+        policy: &DirectoryPolicy<'_>,
+    ) -> Option<String> {
+        let relative = folder.strip_prefix(workspace).ok()?;
+        if relative.as_os_str().is_empty()
+            || relative.components().count() > 32
+            || relative.to_str()?.contains(char::is_control)
+            || relative
+                .components()
+                .any(|p| !matches!(p, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        let physical = self.canonical.join(relative);
+        let allowed =
+            |logical: &Path, real: &Path| policy(logical, real) == PermissionEffect::Allow;
+        let pin = || {
+            if !allowed(folder, &physical) {
+                return None;
+            }
+            let root = DirectoryPin::instruction_root(&self.canonical).ok()?;
+            if !self.current(workspace, &root) {
+                return None;
+            }
+            let child = root.instruction_child(relative).ok()?;
+            (folder.canonicalize().ok()? == physical).then_some(child)
+        };
+        let child = pin()?;
+        let id = child.id().ok()?;
+        let source = Candidate::inspect(&physical).ok()??;
+        let logical = folder.join(source.name);
+        // Match the nearby-instruction budget of the read and cd tools.
+        if source.size > 12 * 1024 || !allowed(&logical, &source.physical) {
+            return None;
+        }
+        let unchanged = || {
+            let current = pin()?;
+            if current.id().ok()? != id
+                || Candidate::inspect(&physical).ok()?? != source
+                || !allowed(&logical, &source.physical)
+            {
+                return None;
+            }
+            Some(())
+        };
+        unchanged()?;
+        let text = child
+            .read_instruction(source.name.as_ref(), source.id)
+            .ok()?;
+        unchanged()?;
+        if text.contains('\0') || text.trim().is_empty() {
+            return None;
+        }
+        let label = opencode_core::normalize_path(&relative.join(source.name));
+        let guidance = format!("Instructions from: {label}\n{}", text.trim());
+        (guidance.len() <= 12 * 1024 && guidance.lines().count() <= 80).then_some(guidance)
     }
 
     pub(super) fn refresh(

@@ -15,6 +15,7 @@ mod stream_limits;
 mod timeout;
 mod tool_documents;
 mod tool_ids;
+mod tool_updates;
 
 pub use fast::supports_fast_mode;
 pub use openai_compat::supports_native_compaction;

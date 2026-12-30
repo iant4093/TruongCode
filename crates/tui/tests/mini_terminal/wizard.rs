@@ -1075,3 +1075,73 @@ fn session_list_wizard_rejects_a_fresh_zero_before_review_and_cancels_without_op
     assert!(finish_export(&mut term, 0).is_empty());
     assert!(!database_path(&paths).exists());
 }
+
+#[test]
+fn session_new_wizard_keeps_title_first_and_reviews_the_optional_local_name_separately() {
+    for approve in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let cmd = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &[
+                "session",
+                "new",
+                "--model",
+                "gpt-6.2-sol",
+                "--json",
+                "--name",
+                "ses_review",
+                "--title",
+                "Review plan",
+                "--wizard",
+            ],
+        );
+        let mut term = Pty::attach(cmd, true);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(
+            &mut term,
+            &[
+                "Command wizard",
+                "› --title",
+                "Review plan",
+                "--name",
+                "ses_review",
+            ],
+        );
+        term.send(b"\x1b[21~");
+        screen.wait(
+            &mut term,
+            &[
+                "Run this command",
+                "--title  \"Review plan\"",
+                "--name  \"ses_review\"",
+                "Y Run",
+            ],
+        );
+        assert!(!database_path(&paths).exists());
+        term.send(if approve { b"y" } else { b"n" });
+        let output = finish_export(&mut term, 0);
+        assert!(Pty::primary(&term.bytes).trim().is_empty());
+        if approve {
+            let receipt: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            let db = SqliteRepository::open_existing(database_path(&paths))
+                .unwrap()
+                .unwrap();
+            let rows = db.list_sessions().unwrap();
+            assert_eq!(rows.len(), 1);
+            let name = "ses_review".parse().unwrap();
+            let saved = db
+                .named_session(&name, &rows[0].workspace_path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.title, "Review plan");
+            assert_eq!(saved.id, rows[0].id);
+            assert_eq!(receipt["session_id"], saved.id.to_string());
+            assert!(db.load_messages(saved.id).unwrap().is_empty());
+        } else {
+            assert!(output.is_empty());
+            assert!(!database_path(&paths).exists());
+        }
+    }
+}

@@ -307,6 +307,79 @@ describe('resume the previous primary chat', () => {
   });
 });
 
+describe.each([false, true])('tab Close focus and rollback (top=%s)', top => {
+  const button = (id: string) => tab(id).querySelector<HTMLButtonElement>('.session-tab-close, .top-tab-close')!;
+  const close = (id: string, detail = 0) => act(async () => {
+    const target = button(id);
+    target.focus();
+    target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail }));
+  });
+
+  it.each([false, true])('keeps the next draft out of the path of Enter (busy=%s)', async busy => {
+    if (busy) {
+      const prior = host.invoke.getMockImplementation()!;
+      host.invoke.mockImplementation((name, args) => name === 'bootstrap'
+        ? Promise.resolve({ ...display(alpha), busy, running_session_id: alpha.id, running_session_ids: [alpha.id] })
+        : prior(name, args));
+    }
+    await mount(top);
+    await close('Alpha');
+    await finish(beta, busy ? { ...display(beta), running_session_id: alpha.id, running_session_ids: [alpha.id] } : undefined);
+    expect(tab('Alpha')).toBeNull();
+    expect(active()).toBe('Beta');
+    expect(composer().value).toBe('B draft');
+    expect(document.activeElement).toBe(button('Beta'));
+    await press('Enter', { repeat: true }, button('Beta'));
+    expect(loads()).toEqual([beta.id]);
+    expect(loadDrafts()[draftStorageKey(alpha.id)]).toBe('A draft');
+    await close('Beta');
+    await finish(gamma);
+    expect(document.activeElement).toBe(button('Gamma'));
+    expect(loadDrafts()[draftStorageKey(beta.id)]).toBe('B draft');
+  });
+
+  it.each([0, 1])('keeps origin and destination while the adjacent load can still fail (click detail %s)', async detail => {
+    await mount(top);
+    await close('Alpha', detail);
+    await close('Beta', detail);
+    await close('Alpha', detail);
+    await finish(beta, 'fail');
+    expect(loads()).toEqual([beta.id]);
+    expect(active()).toBe('Alpha');
+    expect(loadPreferences().openTabs.map(t => t.id)).toEqual(['Alpha', 'Beta', 'Gamma', 'Delta', 'Beta2', 'Outside']);
+    expect(composer().value).toBe('A draft');
+    expect(document.activeElement).toBe(button('Alpha'));
+  });
+
+  it('follows the next then previous visible close button without activating either chat', async () => {
+    await mount(top);
+    await close('Delta');
+    expect(document.activeElement).toBe(button('Beta2'));
+    await close('Outside');
+    expect(document.activeElement).toBe(button('Beta2'));
+    expect(active()).toBe('Alpha');
+    expect(loads()).toEqual([]);
+    expect(composer().value).toBe('A draft');
+  });
+
+  it('preserves deliberate focus movement during a slow keyboard close', async () => {
+    await mount(top);
+    await close('Alpha');
+    await act(async () => { tab('Delta').focus(); });
+    await finish(beta);
+    expect(active()).toBe('Beta');
+    expect(document.activeElement).toBe(tab('Delta'));
+  });
+
+  it('keeps the normal composer focus after a pointer close', async () => {
+    await mount(top);
+    await close('Alpha', 1);
+    await finish(beta);
+    expect(document.activeElement).toBe(composer());
+    expect(composer().value).toBe('B draft');
+  });
+});
+
 describe('keyboard tab loads', () => {
   it.each([false, true])('resolves each repeat, mixed direction and digit against the intended view (top=%s)', async (top) => {
     await mount(top);

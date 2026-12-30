@@ -117,6 +117,26 @@ it('tracks a reviewed file across another group arriving and updates the active 
   expect(onChange.mock.calls[0]?.[0]).toBe('@beta ');
 });
 
+it.each(['Enter', 'Tab'])('keeps AltGraph+%s from running a selected slash command', action => {
+  const { key, selected, input, unchanged, onCommand } = mount({ value: '/al' });
+  const row = selected();
+  expect(row?.getAttribute('aria-label')).toBe('/alpha');
+  for (const physical of [false, true]) {
+    const event = new KeyboardEvent('keydown', {
+      key: action, code: action, ctrlKey: physical, altKey: physical, bubbles: true, cancelable: true,
+    });
+    Object.defineProperty(event, 'getModifierState', { value: (name: string) => name === 'AltGraph' });
+    act(() => { input.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+    expect(input.value).toBe('/al');
+    expect(document.activeElement).toBe(input);
+    expect(selected()).toBe(row);
+    unchanged();
+  }
+  expect(key(action)).toBe(true);
+  expect(onCommand).toHaveBeenCalledExactlyOnceWith(commands[0]);
+});
+
 it('applies only the selected slash template after a reordered response', () => {
   const { key, refresh, onCommand } = mount({ value: '/' });
   key('ArrowDown');

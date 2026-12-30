@@ -13,7 +13,56 @@ export type DismissRow = (row: { workspace: string } & (
   { id: string; createdAt: number } | { id: null }
 )) => void;
 
-const middlePresses = new WeakMap<HTMLElement, string | null>();
+type MiddlePress = { owner: string; cancel: () => void };
+const middlePresses = new WeakMap<HTMLElement, MiddlePress | null>();
+
+function visibleRow(row: HTMLElement) {
+  return row.isConnected && !row.closest('[hidden],[inert]') &&
+    !row.ownerDocument.hidden && !row.ownerDocument.querySelector(OVERLAY);
+}
+
+// The release may still reach the same row after Escape or a window switch.
+// Keep a cancelled press distinct from an assistive, standalone auxclick.
+function armMiddleClose(row: HTMLElement, owner: string): MiddlePress | null {
+  const doc = row.ownerDocument;
+  const view = doc.defaultView;
+  if (!view) return null;
+  const control = new view.AbortController();
+  const options = { capture: true, signal: control.signal };
+  const cancel = () => {
+    control.abort();
+    middlePresses.set(row, null);
+  };
+  view.addEventListener('keydown', event => {
+    cancel();
+    // The first plain Escape belongs to the press, before the shell
+    // can use it to stop work in another chat.
+    if (event.key !== 'Escape' || event.defaultPrevented || event.repeat ||
+        event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+        event.isComposing || event.keyCode === 229 || !visibleRow(row)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, options);
+  for (const type of ['pointerdown', 'mousedown', 'pointercancel', 'contextmenu', 'dragstart', 'focusin', 'compositionstart']) {
+    view.addEventListener(type, cancel, options);
+  }
+  view.addEventListener('blur', cancel, { signal: control.signal });
+  view.addEventListener('pagehide', cancel, options);
+  doc.addEventListener('visibilitychange', cancel, options);
+  // A release outside may have no auxclick at all. Also bound a lost
+  // release if the row was removed while its button was held.
+  let timer = view.setTimeout(cancel, 30_000);
+  control.signal.addEventListener('abort', () => view.clearTimeout(timer));
+  view.addEventListener('mouseup', event => {
+    if (event.button !== 1 || !(event.target instanceof view.Node) || !row.contains(event.target)) {
+      cancel();
+      return;
+    }
+    view.clearTimeout(timer);
+    timer = view.setTimeout(cancel, 0);
+  }, options);
+  return { owner, cancel };
+}
 
 /** Cancel middle-down before autoscroll or a native focus change. Only
  * release can close a view. Preserve a blocked press across rerenders,
@@ -22,21 +71,22 @@ export function middleClose(owner: string, close?: () => void) {
   function eligible(event: MouseEvent<HTMLElement>) {
     const row = event.currentTarget;
     return !!close && !event.defaultPrevented && !event.ctrlKey && !event.metaKey && !event.altKey &&
-      !event.shiftKey && event.detail < 2 && row.isConnected && !row.closest('[hidden],[inert]') &&
-      !row.ownerDocument.hidden && !row.ownerDocument.querySelector(OVERLAY);
+      !event.shiftKey && event.detail < 2 && visibleRow(row);
   }
   return {
     onMouseDown(event: MouseEvent<HTMLElement>) {
       if (event.button !== 1) return;
-      middlePresses.set(event.currentTarget, eligible(event) ? owner : null);
+      const row = event.currentTarget;
+      middlePresses.set(row, eligible(event) ? armMiddleClose(row, owner) : null);
       event.preventDefault();
       event.stopPropagation();
     },
     onAuxClick(event: MouseEvent<HTMLElement>) {
       if (event.button !== 1) return;
       const prior = middlePresses.get(event.currentTarget);
+      prior?.cancel();
       middlePresses.delete(event.currentTarget);
-      const activate = eligible(event) && (prior === owner || (prior === undefined && !event.detail));
+      const activate = eligible(event) && (prior?.owner === owner || (prior === undefined && !event.detail));
       event.preventDefault();
       event.stopPropagation();
       if (activate) close?.();
@@ -167,4 +217,35 @@ export function useTabRename(prepare: PrepareTabRename | undefined, disabled: bo
   }
 
   return { select, props: { onClickCapture, onDoubleClick } };
+}
+
+export type CloseSessionTab = (id: string, focusNeighbor?: () => void) => void;
+
+/** Move through the visible close buttons without activating another chat.
+ * The caller runs the handoff just before removing a successfully closed view. */
+export function tabCloseButton(id: string, close: CloseSessionTab) {
+  return {
+    'data-tab-close': id,
+    onKeyDown(event: React.KeyboardEvent<HTMLButtonElement>) {
+      if ((event.key === 'Enter' || event.key === ' ') &&
+          (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    onClick(event: MouseEvent<HTMLButtonElement>) {
+      event.stopPropagation();
+      const button = event.currentTarget;
+      const doc = button.ownerDocument;
+      if (event.detail || doc.activeElement !== button) return close(id);
+      const strip = button.closest('[role="tablist"]');
+      close(id, () => {
+        if (!strip || !button.isConnected || doc.activeElement !== button || doc.hidden ||
+            button.closest('[hidden], [inert]') || doc.querySelector(OVERLAY)) return;
+        const controls = Array.from(strip.querySelectorAll<HTMLButtonElement>('[data-tab-close]'));
+        const index = controls.indexOf(button);
+        if (index >= 0) (controls[index + 1] ?? controls[index - 1])?.focus();
+      });
+    },
+  };
 }

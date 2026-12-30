@@ -171,6 +171,108 @@ it('debounces to just the token, inserts the off-sample path and dispatches it o
   expect(calls(cancel)).toEqual([]);
 });
 
+async function delayMenu() {
+  await act(async () => root.render(null));
+  vi.stubGlobal('__TAURI_INTERNALS__', undefined);
+  const prior = bridge.invoke.getMockImplementation()!;
+  let done!: (menu: unknown) => void, fail!: (reason: string) => void;
+  const menu = new Promise((resolve, reject) => { done = resolve; fail = reject; });
+  bridge.invoke.mockClear().mockImplementation((name, args) => name === 'get_composer_menu' ? menu : prior(name, args));
+  await act(async () => root.render(createElement(App)));
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  return (files: string[] | null = sample) => act(async () => {
+    if (files) done({ files, commands: [], skills: [], mcp_prompts: [] });
+    else fail('menu unavailable');
+  });
+}
+
+it.each(['debouncing', 'pending', 'matched', 'empty', 'failed', 'menu failed'])(
+  'keeps one scoped file lookup when the initial menu arrives (%s)', async status => {
+    const deliver = await delayMenu();
+    const draft = 'Inspect @RareNeedle#7-8', path = 'lib/Rare Needle.ts';
+    await type(draft);
+    await advance(status === 'debouncing' ? 100 : 160);
+    if (status === 'matched' || status === 'menu failed') await finish(0, path);
+    if (status === 'failed') await act(async () => pending[0].reject('search unavailable'));
+    if (status === 'empty') await finish(0);
+    const visible = popup()?.textContent;
+    const files = status === 'failed' ? sample : ['RareNeedle-old.ts', ...sample.slice(1)];
+    await deliver(status === 'menu failed' ? null : files);
+    if (!['pending', 'debouncing'].includes(status)) expect(popup()?.textContent).toBe(visible);
+    if (status === 'debouncing') await advance(60);
+    expect(calls(search).map(request => request.query)).toEqual(['RareNeedle']);
+    await advance();
+    expect(calls(cancel)).toEqual([]);
+    expect(calls(search)).toHaveLength(1);
+    expect(calls('get_composer_menu')).toHaveLength(1);
+    if (status === 'pending' || status === 'debouncing') await finish(0, path);
+    const found = status !== 'failed' && status !== 'empty';
+    if (found) expect(fileNames()).toEqual([path]);
+    else expect(popup()?.textContent).toContain(status === 'failed' ? 'search unavailable' : 'Press Esc');
+    await key('Enter');
+    expect(field().value).toBe(found ? 'Inspect @lib/Rare Needle.ts#7-8 ' : draft);
+    expect(calls('send_prompt')).toEqual([]);
+  },
+);
+
+it('leaves local file suggestions available on search failure without retrying the query', async () => {
+  const deliver = await delayMenu();
+  await type('@RareNeedle');
+  await advance();
+  await act(async () => pending[0].reject('search unavailable'));
+  await deliver(['RareNeedle.ts']);
+  expect(popup()?.textContent).toContain('Workspace search unavailable');
+  expect(fileNames()).toEqual(['RareNeedle.ts']);
+  await advance();
+  expect(calls(search)).toHaveLength(1);
+  await key('Tab');
+  expect(field().value).toBe('@RareNeedle.ts ');
+});
+
+it('cancels a pending range when a late menu proves it is a literal path', async () => {
+  const deliver = await delayMenu();
+  await type('Inspect @literal#7');
+  await advance();
+  expect(calls(search).map(request => request.query)).toEqual(['literal']);
+  await deliver(['literal#7.rs']);
+  expect(calls(cancel)).toEqual([{ request: calls(search)[0].request }]);
+  await finish(0, 'stale/literal.rs');
+  await advance();
+  expect(calls(search)).toHaveLength(1);
+  expect(fileNames()).toEqual(['literal#7.rs']);
+  await key('Enter');
+  expect(field().value).toBe('Inspect @literal#7.rs ');
+  expect(calls('send_prompt')).toEqual([]);
+});
+
+it('checks the live selection before a debounced lookup can leave the editor', async () => {
+  await type('Inspect @RareNeedle');
+  field().setSelectionRange(0, 7);
+  await advance();
+  expect(calls(search)).toEqual([]);
+  expect(field().value).toBe('Inspect @RareNeedle');
+});
+
+it.each(['Enter', 'Tab'])('keeps AltGraph+%s from inserting a selected workspace range', async action => {
+  await type('Inspect @RareNeedle#7-8');
+  await advance();
+  await finish(0, 'app/Rare Needle.rs');
+  const event = new KeyboardEvent('keydown', {
+    key: action, code: action, ctrlKey: true, altKey: true, bubbles: true, cancelable: true,
+  });
+  Object.defineProperty(event, 'getModifierState', { value: (name: string) => name === 'AltGraph' });
+  await act(async () => { field().dispatchEvent(event); });
+  expect(event.defaultPrevented).toBe(true);
+  expect(field().value).toBe('Inspect @RareNeedle#7-8');
+  expect(document.activeElement).toBe(field());
+  expect(selected()).toBe('app/Rare Needle.rs');
+  expect(calls('preview_workspace_context')).toEqual([]);
+  await key(action);
+  expect(field().value).toBe('Inspect @app/Rare Needle.rs#7-8 ');
+  expect(calls('send_prompt')).toEqual([]);
+  expect(calls(search)).toHaveLength(1);
+});
+
 it('rejects old replies after editing away and back, then cancels only this popup on Escape', async () => {
   for (const token of ['Rare', 'Other', 'Rare']) {
     await type('@' + token);
@@ -257,6 +359,74 @@ it('cancels on a different chat even when the next query is identical', async ()
   await finish(1, 'Missing-from-current-chat.rs');
   expect(selected()).toBe('Missing-from-current-chat.rs');
   expect(field().value).toBe('@Missing');
+});
+
+it('keeps an empty scoped search in the editor until Escape, during and after the read', async () => {
+  const draft = 'Check @file9999#7-12';
+  await type(draft);
+  await advance();
+  const stroke = async (key: string, modifiers: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true, ...modifiers });
+    await act(async () => { field().dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect(await stroke('Enter')).toBe(true);
+  expect(await stroke('Tab')).toBe(true);
+  expect(calls('send_prompt')).toEqual([]);
+  await finish(0);
+  expect(popup()?.textContent).toContain('No matching files');
+  expect(selected()).toBeUndefined();
+  for (const name of ['Tab', 'Enter']) {
+    expect(await stroke(name)).toBe(true);
+    expect(await stroke(name, { repeat: true })).toBe(true);
+  }
+  expect(await stroke('Enter', { isComposing: true })).toBe(false);
+  expect(await stroke('Enter', { shiftKey: true })).toBe(false);
+  expect(await stroke('Tab', { shiftKey: true })).toBe(false);
+  expect(calls('send_prompt')).toEqual([]);
+  expect([field().value, field().selectionStart, field().selectionEnd]).toEqual([draft, draft.length, draft.length]);
+  const empty = popup()!.querySelector('.composer-popup-empty')!;
+  expect(empty.textContent).toContain('Press Esc to keep this as text.');
+  expect(field().getAttribute('aria-describedby')?.split(' ')).toContain(empty.id);
+  expect(await stroke('Escape')).toBe(true);
+  expect(popup()).toBeNull();
+  expect(field().value).toBe(draft);
+  // Closing an empty list never submits a prompt on an overlapping Enter.
+  // Release both keys, then exercise a fresh press with the retained text.
+  expect(await stroke('Enter')).toBe(true);
+  expect(calls('send_prompt')).toEqual([]);
+  expect(field().value).toBe(draft);
+  await act(async () => {
+    field().dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }));
+    field().dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', bubbles: true }));
+  });
+  await key('Enter');
+  expect(calls('send_prompt')).toEqual([{ displayTarget, prompt: draft }]);
+  expect(calls(search)).toHaveLength(1);
+});
+
+it.each(['explicit send', 'text after the token', 'new query'])('allows %s after an empty file result', async intent => {
+  const draft = 'Check @absent';
+  await type(draft);
+  await advance();
+  await finish(0);
+  if (intent === 'new query') {
+    await type('Check @found');
+    await advance();
+    await finish(1, 'src/found.ts');
+    await key('Enter');
+    expect(field().value).toBe('Check @src/found.ts ');
+    expect(calls('send_prompt')).toEqual([]);
+    return;
+  }
+  if (intent === 'explicit send') {
+    await act(async () => host.querySelector<HTMLButtonElement>('.composer-send')!.click());
+  } else {
+    await type(draft + ' literally');
+    await key('Enter');
+  }
+  expect(calls('send_prompt')).toEqual([{ displayTarget, prompt: intent === 'explicit send' ? draft : draft + ' literally' }]);
+  expect(calls(search)).toHaveLength(1);
 });
 
 it('shows only safe errors, never retries unbound and keeps the draft intact', async () => {

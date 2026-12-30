@@ -312,3 +312,39 @@ async fn exit_palette_prepares_a_verb_and_keeps_enter_and_yes_separate() {
     assert!(endpoint.requests.lock().unwrap().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn reviewed_exit_blocks_shell_resume_and_keeps_a_fresh_stay_or_quit_choice() {
+    let provider = MockAnthropic::start().await;
+    for stay in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        type_text(&mut host, "/exit").await;
+        key(&mut host, KeyCode::Enter).await;
+        assert!(paint(&mut host, 92, 24).contains("y Exit"));
+        let entry = finish_shell(&host, "LOCAL_SHELL_RESULT\n", false);
+        let wake = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(wake, Background::ShellCompleted { session_id } if session_id == host.session_id)
+        );
+        host.handle_background(wake).await;
+        host.sync_jobs();
+        idle(&host, "/exit");
+        assert!(host.deferred_shell.is_none() && !entry.notice_claimed());
+        assert!(paint(&mut host, 92, 24).contains("y Exit"));
+        key(&mut host, KeyCode::Char(if stay { 'n' } else { 'y' })).await;
+        host.sync_jobs();
+        assert_eq!(host.quitting, !stay);
+        assert!(!host.state.busy && host.active_job.is_none() && !entry.notice_claimed());
+        if stay {
+            idle(&host, "/exit");
+            assert!(host.state.overlay.is_none());
+        }
+        BackgroundShells::global().remove_finished(host.session_id);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

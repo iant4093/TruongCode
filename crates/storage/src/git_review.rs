@@ -620,7 +620,14 @@ fn review_at_head(
                 review.bases.insert(0, label.clone());
                 review.bases.truncate(MAX_REVIEW_BASES);
             }
-            let start = merge_base(runner, &base_sha, &head, &label)?;
+            // Equal verified commit IDs already identify their merge base.
+            // The working tree may still differ, including untracked files.
+            let start = if base_sha == head {
+                head.clone()
+            } else {
+                merge_base(runner, &base_sha, &head, &label)?
+            };
+            let empty_range = source == ReviewSource::Committed && start == head;
             review.base = Some(label.clone());
             let reference = if source == ReviewSource::Committed {
                 review.label = Some(format!("Commits vs {label}"));
@@ -633,7 +640,13 @@ fn review_at_head(
                 review.label = Some(format!("vs {label}"));
                 start
             };
-            let tracked = collect_tracked(runner, &reference, ignore_whitespace, policy)?;
+            // A branch behind the selected base also has an empty committed
+            // range. Keep the normal final checkout and ref revalidation.
+            let tracked = if empty_range {
+                TrackedChanges::default()
+            } else {
+                collect_tracked(runner, &reference, ignore_whitespace, policy)?
+            };
             let (untracked, untracked_truncated) = if source == ReviewSource::Committed {
                 (Vec::new(), false)
             } else {
@@ -1153,6 +1166,7 @@ fn merge_base(
 
 /// Tracked changes for a committed range or between a single ref and the
 /// working tree, with rename/copy detection.
+#[derive(Default)]
 struct TrackedChanges {
     entries: Vec<StatusEntry>,
     stats: HashMap<String, NumstatEntry>,

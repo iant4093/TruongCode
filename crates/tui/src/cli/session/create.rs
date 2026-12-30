@@ -8,7 +8,7 @@ use opencode_core::{normalize_path, AgentMode};
 use opencode_integrations::config::{
     catalog_for, load_config, load_custom_agents, resolve_model, Config, ConfigPaths,
 };
-use opencode_storage::repository::{NewSession, SqliteRepository};
+use opencode_storage::repository::{NewSession, SessionName, SqliteRepository, StorageError};
 use serde_json::json;
 use std::io::{self, Write};
 
@@ -36,6 +36,10 @@ pub(super) struct NewArgs {
     /// Print a JSON object containing session_id instead of the bare UUID.
     #[arg(long)]
     json: bool,
+    /// Reserve a new local name such as ses_review for run -s.
+    /// Fails if taken. The printed ID is always a fresh UUID.
+    #[arg(long, value_name = "ses_NAME")]
+    name: Option<SessionName>,
 }
 
 impl NewArgs {
@@ -198,13 +202,22 @@ pub(super) fn command(args: NewArgs) -> Result<i32, CliError> {
     if !workspace.is_current() {
         return Err(changed());
     }
-    let row = match variant {
-        Some(model::Variant(effort)) => {
+    let row = match (args.name.as_ref(), variant) {
+        (Some(name), Some(model::Variant(effort))) => {
+            repo.create_named_session_with_effort(&new, agent, name, effort)
+        }
+        (Some(name), None) => repo.create_named_session(&new, agent, name),
+        (None, Some(model::Variant(effort))) => {
             repo.create_session_with_effort(&new, agent, None, &id, effort)
         }
-        None => repo.create_session_with_settings(&new, agent, None),
+        (None, None) => repo.create_session_with_settings(&new, agent, None),
     }
-    .map_err(|_| error("Cannot save the new chat. Check the local history and try again."))?;
+    .map_err(|err| match err {
+        StorageError::SessionNameUnavailable => error(
+            "That session name is unavailable. Choose a different --name or check session names.",
+        ),
+        _ => error("Cannot save the new chat. Check the local history and try again."),
+    })?;
     // The row is already committed. A failed receipt must not delete a
     // conversation another client could now be using.
     let mut stdout = io::stdout().lock();

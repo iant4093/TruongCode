@@ -112,6 +112,142 @@ describe.each(['top', 'side'])('%s session tab previews', (layout) => {
     return input;
   }
 
+  // The strip starts well to the right of its offset parent. Model a zoomed
+  // viewport without relying on jsdom to calculate layout or native scrolling.
+  function overflow(zoom = 1.2) {
+    const strip = container.querySelector<HTMLElement>('[role="tablist"]')!;
+    let width = 130, scroll = 0;
+    const rect = (x: number, w: number) => new DOMRect(360 + x * zoom, 30, w * zoom, 30);
+    Object.defineProperties(strip, {
+      offsetWidth: { get: () => width },
+      clientWidth: { get: () => width },
+      scrollWidth: { value: 272 },
+      scrollLeft: {
+        get: () => scroll,
+        set: (x: number) => { scroll = Math.max(0, Math.min(272 - width, x)); },
+      },
+    });
+    vi.spyOn(strip, 'getBoundingClientRect').mockImplementation(() => rect(0, width));
+    for (const row of strip.querySelectorAll<HTMLElement>('[role="tab"]')) {
+      vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() =>
+        rect(1 + Array.from(strip.children).indexOf(row) * 90 - scroll, 90));
+    }
+    return {
+      strip,
+      resize(to: number) {
+        width = to;
+        act(() => { window.dispatchEvent(new Event('resize')); });
+      },
+      visible(index: number) {
+        const row = tab(index).getBoundingClientRect(), bounds = strip.getBoundingClientRect();
+        return row.left >= bounds.left && row.right <= bounds.right;
+      },
+    };
+  }
+
+  it('reveals the exact selected view at either edge and after reordering without taking focus', () => {
+    const input = render();
+    const { strip, visible } = overflow();
+    const last = tabs.map((item, i) => ({ ...item, active: i === 2, sessionId: 'shared' }));
+    render({ ...input, tabs: last });
+    expect(visible(2)).toBe(true);
+    expect(strip.scrollLeft).toBeGreaterThan(0);
+    render({ ...input, tabs: [...last].reverse() });
+    expect(visible(0)).toBe(true);
+    render({ ...input, tabs: last });
+    expect(visible(2)).toBe(true);
+    render(input);
+    expect(visible(0)).toBe(true);
+    expect(document.activeElement).toBe(document.body);
+    expect(input.onSelectTab).not.toHaveBeenCalled();
+  });
+
+  it('tracks a narrower window without snapping back after manual scroll, metadata updates or drag', () => {
+    const input = render({ ...props(), tabs: tabs.map((item, i) => ({ ...item, active: i === 2 })) });
+    const { strip, visible, resize } = overflow(0.9);
+    resize(272);
+    resize(115);
+    expect(visible(2)).toBe(true);
+    strip.scrollLeft = 0;
+    render({ ...input, tabs: input.tabs.map((item) => ({ ...item, busy: true, title: 'Updated' })) });
+    expect(strip.scrollLeft).toBe(0);
+    strip.dataset.tabDragging = 'move';
+    resize(102);
+    expect(strip.scrollLeft).toBe(0);
+    delete strip.dataset.tabDragging;
+    render(input);
+    expect(strip.scrollLeft).toBe(0);
+    resize(100);
+    expect(visible(2)).toBe(true);
+  });
+
+  it('reveals the same active tab only when it is deliberately selected again', () => {
+    const input = render({ ...props(), tabs: tabs.map((item) => ({ ...item, lastUsedAt: 8 })) });
+    const { strip, visible } = overflow();
+    strip.scrollLeft = 140;
+    render({ ...input, tabs: input.tabs.map((item) => item.active ? item : { ...item, lastUsedAt: 9 }) });
+    expect(strip.scrollLeft).toBe(140);
+    render({ ...input, tabs: input.tabs.map((item) => item.active ? { ...item, lastUsedAt: 10 } : item) });
+    expect(visible(0)).toBe(true);
+    expect(input.onSelectTab).not.toHaveBeenCalled();
+  });
+
+  it('preserves manual scroll when an inactive tab to the left closes', () => {
+    const input = render({ ...props(), tabs: tabs.map((item, i) => ({ ...item, active: i === 2 })) });
+    const { strip, visible, resize } = overflow();
+    resize(115);
+    expect(visible(2)).toBe(true);
+    strip.scrollLeft = 0;
+    render({ ...input, tabs: input.tabs.slice(1) });
+    expect(strip.scrollLeft).toBe(0);
+    expect(input.onSelectTab).not.toHaveBeenCalled();
+  });
+
+  it('observes changes to just the strip width and disconnects when the tabs disappear', () => {
+    let notify!: () => void;
+    const observe = vi.fn(), disconnect = vi.fn();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { notify = callback; }
+      observe = observe;
+      disconnect = disconnect;
+    });
+    try {
+      const input = render({ ...props(), tabs: tabs.map((item, i) => ({ ...item, active: i === 2 })) });
+      const { strip, visible, resize } = overflow();
+      expect(observe).toHaveBeenCalledWith(strip);
+      resize(110);
+      act(notify);
+      expect(visible(2)).toBe(true);
+      strip.scrollLeft = 0;
+      act(notify);
+      expect(strip.scrollLeft).toBe(0);
+      render({ ...input, tabs: [] });
+      expect(disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps an inspected tab or its close button visible without activating the chat', () => {
+    const input = render();
+    const { visible, resize } = overflow();
+    act(() => tab(0).focus());
+    key(tab(0), 'End');
+    expect(visible(2)).toBe(true);
+    tick(750);
+    expect(preview()?.textContent).toBe('New thread');
+    resize(112);
+    expect(visible(2)).toBe(true);
+    expect(document.activeElement).toBe(tab(2));
+    const close = tab(1).querySelector<HTMLButtonElement>('[data-tab-close]')!;
+    act(() => close.focus());
+    resize(102);
+    expect(document.activeElement).toBe(close);
+    expect(visible(1)).toBe(true);
+    expect(tab(0).getAttribute('aria-selected')).toBe('true');
+    expect(input.onSelectTab).not.toHaveBeenCalled();
+  });
+
   it('waits for a deliberate hover, then switches immediately for half a second', () => {
     const { onSelectTab } = render();
     point(tab(0));

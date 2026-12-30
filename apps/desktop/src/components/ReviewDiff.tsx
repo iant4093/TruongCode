@@ -54,6 +54,9 @@ import { diffFileHeading, diffLineLabel, numberedHunks } from '../lib/diffAccess
 import type { ReviewFindMark, ReviewFindMarks } from '../lib/reviewFind';
 import { reviewQuotePaths } from '../lib/reviewQuoteRange';
 import { reviewSplitRows } from '../lib/reviewLayout';
+import { useReviewActivation } from '../lib/reviewActivation';
+import { canStepReview, useReviewLines } from '../lib/reviewKeys';
+import type { EffectiveKeymap } from '../lib/keymap';
 import { splitReviewSelectionText } from '../lib/messageQuotesDom';
 import { emitToast } from '../lib/toastBus';
 import { HighlightedLine, tokenStyle, useCodeHighlight } from './CodeTokens';
@@ -193,6 +196,9 @@ export interface ReviewDiffProps {
   findMarks?: ReviewFindMarks;
   /** Open the inline composer for a line (ReviewPanel also reveals comments). */
   onCommentClick: (anchor: ReviewAnchorLine, extend?: boolean) => void;
+  revision?: symbol;
+  lineKeys?: boolean;
+  keymap?: EffectiveKeymap;
   /**
    * T102: show intra-line word marks (default true). ReviewPanel's optional
    * "Inline changes" toggle can turn them off without touching the diff text.
@@ -218,6 +224,9 @@ export function ReviewDiff({
   changeKey = null,
   findMarks,
   onCommentClick,
+  revision,
+  lineKeys = true,
+  keymap,
   showWordDiff = true,
   split = false,
   renderCommentSlot,
@@ -237,6 +246,9 @@ export function ReviewDiff({
   }, [threads, showComments]);
   const grid = useMemo(() => split ? files.map((file) => file.hunks.map(reviewSplitRows)) : null, [files, split]);
   const view = useRef<HTMLDivElement>(null);
+  const owner = useMemo(() => Symbol(), [files, path, oldPath, revision]);
+  const lines = useReviewLines(view, owner, split);
+  const activation = useReviewActivation(owner);
 
   useEffect(() => {
     const root = view.current;
@@ -444,9 +456,13 @@ export function ReviewDiff({
                           }`}
                           data-review-comment-button={anchor.key}
                           data-review-comment-resolved={allResolved ? 'true' : 'false'}
+                          tabIndex={-1}
+                          {...activation}
+                          onFocus={event => lines.focus(event.currentTarget)}
                           aria-keyshortcuts="Shift+Enter Shift+Space"
                           aria-description={
                             (inDraft ? 'In selected range. ' : range ? 'In a commented range. ' : '') +
+                            (lineKeys ? 'Use arrows, Home, End and Page Up or Down to move. Press C or Enter to comment. ' : '') +
                             'Shift-click or press Shift+Enter to extend a new comment to this line.'
                           }
                           aria-label={
@@ -473,7 +489,17 @@ export function ReviewDiff({
                             } else onCommentClick(anchor);
                           }}
                           onKeyDown={event => {
-                            if (!event.shiftKey || event.ctrlKey || event.metaKey || event.altKey ||
+                            if (!event.ctrlKey && !event.altKey && !event.metaKey &&
+                                (event.key === 'Enter' || event.key === ' ') &&
+                                (!lineKeys || !canStepReview(event.currentTarget))) {
+                              event.preventDefault();
+                              return;
+                            }
+                            if (!event.shiftKey) {
+                              lines.key(event, lineKeys, keymap);
+                              return;
+                            }
+                            if (event.ctrlKey || event.metaKey || event.altKey ||
                                 (event.key !== 'Enter' && event.key !== ' ')) return;
                             event.preventDefault();
                             event.stopPropagation();
@@ -513,7 +539,7 @@ export function ReviewDiff({
                           data-review-column={column}
                           data-review-old-line={column !== 'new' ? line.oldLine ?? undefined : undefined}
                           data-review-new-line={line.newLine ?? undefined}
-                          data-review-blank={split && !line.text ? '' : undefined}
+                          data-review-blank={!line.text ? '' : undefined}
                           data-review-highlighted={highlighted ? 'true' : 'false'}
                           data-review-word-diff={hasWordMarks ? 'true' : 'false'}
                         >

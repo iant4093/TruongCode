@@ -16,6 +16,7 @@ import {
   captionKey,
   checkKeymapChord,
   chordFromEvent,
+  producesLayoutText,
   customizedActionCount,
   defaultBindings,
   defaultSwallowChords,
@@ -582,6 +583,34 @@ describe('capturing keydown events', () => {
     expect(chordFromEvent({ key: 'Dead' }, true)).toBeNull();
     expect(chordFromEvent({ key: 'F13' }, true)).toBeNull();
     expect(chordFromEvent({ key: 'Escape', code: 'Escape' }, true)).toBe('Escape');
+  });
+});
+
+describe('printable keyboard layout text', () => {
+  it('distinguishes Option and Ctrl+Alt characters from their base shortcut keys', () => {
+    for (const mac of [true, false]) {
+      const mods = { altKey: true, ctrlKey: !mac };
+      const text = (key: string, code?: string, extra: Partial<KeyEventLike> = {}) =>
+        producesLayoutText({ ...mods, key, code, ...extra }, mac);
+      expect(text('@', 'Digit2')).toBe(true);
+      expect(text('[', 'Digit5')).toBe(true);
+      expect(text('{', 'KeyB')).toBe(true);
+      expect(text('|', 'KeyW')).toBe(true);
+      expect(text('2', 'Digit2')).toBe(false);
+      expect(text('W', 'KeyW', { shiftKey: true })).toBe(false);
+      expect(text('[', 'BracketLeft')).toBe(false);
+      expect(text('@', 'Digit2', { metaKey: true })).toBe(false);
+      expect(text('@', 'Digit2', { ctrlKey: mac })).toBe(false);
+      expect(text('@', 'Digit2', { altKey: false })).toBe(false);
+      // With no usable code, preserve direct bindings and recognize
+      // shifted symbols through the same fallback as shortcut capture.
+      expect(text('w')).toBe(false);
+      expect(text('@')).toBe(true);
+      expect(text('@', 'Unidentified')).toBe(true);
+      for (const key of ['Dead', 'Compose', 'Process', 'Unidentified', 'Enter', 'Tab', ' ', '™', '¡']) {
+        expect(text(key, 'Digit2'), key).toBe(false);
+      }
+    }
   });
 });
 

@@ -5,6 +5,26 @@ use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
 use opencode_core::AgentMode;
 use uuid::Uuid;
 
+#[derive(Clone, PartialEq)]
+enum ShellIds {
+    Running(Vec<String>),
+    Results(Vec<Uuid>),
+}
+
+impl ShellIds {
+    fn count(&self) -> usize {
+        match self {
+            Self::Running(ids) => ids.len(),
+            Self::Results(ids) => ids.len(),
+        }
+    }
+
+    fn eligible(&self, state: &AppState) -> bool {
+        state.can_show_shells()
+            && (matches!(self, Self::Running(_)) || (!state.busy && !state.directory_blurred))
+    }
+}
+
 /// Opaque registrations only. A replacement shell with the same count
 /// cannot inherit a mouse press from the previous list.
 #[derive(Clone)]
@@ -13,7 +33,7 @@ pub(super) struct ShellActivity {
     workspace: std::path::PathBuf,
     turn: Option<u64>,
     epoch: u64,
-    ids: Vec<String>,
+    ids: ShellIds,
     stamp: Uuid,
 }
 
@@ -29,7 +49,7 @@ impl ShellActivity {
             && state.workspace_root == self.workspace
             && state.shell_turn == self.turn
             && state.transcript_epoch == self.epoch
-            && state.can_show_shells()
+            && self.ids.eligible(state)
     }
 }
 
@@ -89,9 +109,17 @@ impl AppState {
     }
 
     pub(in crate::tui) fn update_shell_activity(&mut self, ids: Vec<String>) -> bool {
+        self.show_shells(ShellIds::Running(ids))
+    }
+
+    pub(in crate::tui) fn update_shell_results(&mut self, notices: Vec<Uuid>) -> bool {
+        self.show_shells(ShellIds::Results(notices))
+    }
+
+    fn show_shells(&mut self, ids: ShellIds) -> bool {
         let Some(session) = self
             .session_id
-            .filter(|_| !ids.is_empty() && self.can_show_shells())
+            .filter(|_| ids.count() > 0 && ids.eligible(self))
         else {
             return self.shell_activity.take().is_some();
         };
@@ -113,11 +141,25 @@ impl AppState {
         true
     }
 
-    pub(in crate::tui) fn running_shells(&self) -> Option<(Uuid, usize)> {
+    pub(in crate::tui) fn visible_shells(&self) -> Option<(Uuid, usize)> {
         self.shell_activity
             .as_ref()
             .filter(|scope| scope.current(self))
-            .map(|scope| (scope.stamp, scope.ids.len()))
+            .map(|scope| (scope.stamp, scope.ids.count()))
+    }
+
+    pub(in crate::tui) fn running_shells(&self) -> Option<(Uuid, usize)> {
+        match &self.shell_activity.as_ref()?.ids {
+            ShellIds::Running(_) => self.visible_shells(),
+            ShellIds::Results(_) => None,
+        }
+    }
+
+    pub(in crate::tui) fn shell_results(&self) -> Option<usize> {
+        match &self.shell_activity.as_ref()?.ids {
+            ShellIds::Results(_) => self.visible_shells().map(|(_, count)| count),
+            ShellIds::Running(_) => None,
+        }
     }
 
     pub(in crate::tui) fn worker_link(&self) -> bool {

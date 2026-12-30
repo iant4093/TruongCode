@@ -386,3 +386,68 @@ async fn session_delete_by_name_requires_confirmation_and_reports_the_exact_dele
     assert_eq!(db.list_sessions().unwrap(), [survivor]);
     assert!(db.named_session(&name, &root).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn archive_and_restore_by_name_only_use_the_current_local_claim() {
+    let env = TestEnv::new();
+    let label = "ses_PRIVATE";
+    let key = normalize_path(&env.workspace);
+    let missing = env
+        .run_cli(&["session", "archive", label], None, None)
+        .await;
+    assert_exit(&missing, 1, "unknown name");
+    assert!(!env.db_path().exists());
+    let db = env.repository();
+    let name = label.parse().unwrap();
+    let original = db
+        .create_named_session(
+            &NewSession::new(&key, TEST_MODEL).with_title("PRIVATE_TITLE"),
+            Some("review"),
+            &name,
+        )
+        .unwrap();
+    db.create_session(&NewSession::new(&key, TEST_MODEL).with_title(label))
+        .unwrap();
+    let before = db.list_sessions().unwrap();
+    for (cmd, archived) in [("archive", true), ("unarchive", false)] {
+        let flags = ["session", cmd, label, "--json"];
+        let blocked = env
+            .run_cli_in(&env.other_workspace, &flags, None, None)
+            .await;
+        assert_exit(&blocked, 1, "name is not in this workspace");
+        assert_eq!(stderr_of(&blocked), stderr_of(&missing));
+        let message = stderr_of(&blocked);
+        assert!(!message.contains("PRIVATE") && !message.contains(&original.id.to_string()));
+        assert!(blocked.stdout.is_empty());
+        assert_ne!(
+            db.session_archives().unwrap().get(&original.id),
+            Some(&archived)
+        );
+        let ok = env.run_cli(&flags, None, None).await;
+        assert_exit(&ok, 0, cmd);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&ok.stdout).unwrap(),
+            serde_json::json!({"session_id":original.id,"archived":archived})
+        );
+        assert_eq!(
+            db.session_archives().unwrap(),
+            std::collections::BTreeMap::from([(original.id, archived)])
+        );
+        assert_eq!(db.list_sessions().unwrap(), before);
+        assert_eq!(
+            db.get_session_agent(original.id).unwrap().as_deref(),
+            Some("review")
+        );
+        let repeated = env.run_cli(&["session", cmd, label], None, None).await;
+        assert_exit(&repeated, 0, cmd);
+        let action = if archived { "Archived" } else { "Unarchived" };
+        assert_eq!(
+            stdout_of(&repeated).trim(),
+            format!("{action} local session {}.", original.id)
+        );
+        assert_eq!(
+            db.named_session(&name, &key).unwrap().as_ref(),
+            Some(&original)
+        );
+    }
+}

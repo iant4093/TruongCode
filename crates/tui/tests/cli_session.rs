@@ -1776,6 +1776,145 @@ fn session_new_sees_live_wal_and_keeps_the_existing_chat() {
 }
 
 #[test]
+fn session_new_reserves_names_without_contacting_a_provider_or_reusing_a_chat() {
+    let lab = allocation_fixture("guide");
+    std::fs::write(
+        lab.paths.global_agents_dir.join("guide.md"),
+        "---\nmode: primary\nmodel: gpt-6.2-sol\n---\nGUIDE\n",
+    )
+    .unwrap();
+    let path = database_path(&lab.paths);
+    let bad = lab.offline(&["session", "new", "--name", "not-a-name"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty() && !path.exists());
+    let invalid = lab.offline(&["session", "new", "--name", "ses_build", "-m", "bad_model"]);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty() && !path.exists());
+    let key = normalize_path(&lab.paths.workspace_root);
+    let id = new_id(
+        lab.offline(&[
+            "session",
+            "new",
+            "--name",
+            "ses_build",
+            "--title",
+            "PRIVATE_WORK",
+            "-m",
+            "openai/gpt-6.2-sol#high",
+            "--json",
+        ]),
+        true,
+    );
+    let db = SqliteRepository::open(&path).unwrap();
+    let name = "ses_build".parse().unwrap();
+    let saved = db.named_session(&name, &key).unwrap().unwrap();
+    assert_eq!(saved.id, id);
+    assert_eq!(saved.title, "PRIVATE_WORK");
+    assert_eq!(saved.model_id, "gpt-6.2-sol");
+    assert_eq!(db.get_session_agent(id).unwrap().as_deref(), Some("guide"));
+    assert_eq!(
+        db.session_effort(&saved, "guide", &saved.model_id).unwrap(),
+        Some(Some(opencode_core::provider::ReasoningEffort::High))
+    );
+    assert!(db.load_messages(id).unwrap().is_empty());
+    let foreign = lab.root.path().join("other");
+    std::fs::create_dir(&foreign).unwrap();
+    for cwd in [&lab.paths.workspace_root, &foreign] {
+        let duplicate = lab
+            .command(&[
+                "session",
+                "create",
+                "--name",
+                "ses_build",
+                "--agent",
+                "build",
+                "--model",
+                "gpt-6.2-sol",
+                "--title",
+                "REPLACEMENT",
+            ])
+            .current_dir(cwd)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("OPENCODE_RS_MODELS")
+            .output()
+            .unwrap();
+        assert_eq!(duplicate.status.code(), Some(1));
+        assert!(duplicate.stdout.is_empty());
+        let error = String::from_utf8(duplicate.stderr).unwrap();
+        assert!(error.contains("name is unavailable"), "{error}");
+        for private in [
+            "PRIVATE_WORK",
+            "REPLACEMENT",
+            "ses_build",
+            &id.to_string(),
+            &key,
+        ] {
+            assert!(!error.contains(private), "{error}");
+        }
+        assert_eq!(db.list_sessions().unwrap(), std::slice::from_ref(&saved));
+    }
+    let second = new_id(
+        lab.offline(&["session", "create", "--name=ses_Build", "--agent", "build"]),
+        false,
+    );
+    assert_ne!(id, second);
+    let row = db
+        .named_session(&"ses_Build".parse().unwrap(), &key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.id, second);
+    assert_eq!(
+        db.session_effort(&row, "build", &row.model_id).unwrap(),
+        None
+    );
+    assert!(!lab.paths.auth_file.exists());
+}
+
+#[test]
+fn failed_session_variant_rolls_back_name_and_primary_before_a_clean_retry() {
+    let lab = allocation_fixture("guide");
+    std::fs::write(
+        lab.paths.global_agents_dir.join("guide.md"),
+        "---\nmode: primary\nmodel: gpt-6.2-sol\n---\nGUIDE\n",
+    )
+    .unwrap();
+    let path = database_path(&lab.paths);
+    let db = SqliteRepository::open(&path).unwrap();
+    let local = rusqlite::Connection::open(&path).unwrap();
+    local.execute_batch("CREATE TRIGGER fail_primary BEFORE INSERT ON session_agents BEGIN SELECT RAISE(ABORT,'PRIVATE_RECORD'); END;").unwrap();
+    let args = [
+        "session",
+        "new",
+        "--name",
+        "ses_variant",
+        "--model",
+        "openai/gpt-6.2-sol#default",
+    ];
+    let failed = lab.offline(&args);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    let error = String::from_utf8(failed.stderr).unwrap();
+    assert!(
+        error.contains("Cannot save the new chat") && !error.contains("PRIVATE_RECORD"),
+        "{error}"
+    );
+    assert!(db.list_sessions().unwrap().is_empty());
+    let name = "ses_variant".parse().unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    assert!(db.named_session(&name, &key).unwrap().is_none());
+    local.execute_batch("DROP TRIGGER fail_primary").unwrap();
+    let id = new_id(lab.offline(&args), false);
+    let session = db.named_session(&name, &key).unwrap().unwrap();
+    assert_eq!(session.id, id);
+    assert_eq!(
+        db.session_effort(&session, "guide", &session.model_id)
+            .unwrap(),
+        Some(None)
+    );
+}
+
+#[test]
 fn session_new_creates_only_fresh_visible_primary_ids_and_survives_empty_chat_cleanup() {
     use opencode_core::AgentMode;
     let lab = Lab::new();

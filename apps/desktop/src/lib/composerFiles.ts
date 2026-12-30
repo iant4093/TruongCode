@@ -66,6 +66,7 @@ interface PromptSearch {
   workspace: string;
   owner: object;
   current?: () => boolean;
+  lookupCurrent?: () => boolean;
   field: RefObject<HTMLTextAreaElement | null>;
   trigger: ComposerTrigger | null;
 }
@@ -124,31 +125,35 @@ function authoredToken(
 
 /** One cancellable, metadata-only search for this editor. A click or edit
  * arms it, never merely mounting a restored draft or receiving a focus bump. */
-export function useComposerFiles({ workspace, owner, current, field, trigger }: PromptSearch) {
+export function useComposerFiles({ workspace, owner, current, lookupCurrent, field, trigger }: PromptSearch) {
   const schedule = useWorkspaceFileSearch();
   const typed = useRef<TypedToken | null>(null);
   const [armed, setArmed] = useState<FileGesture | null>(null);
   const [answer, setAnswer] = useState<Answer | null>(null);
-  const query = current && armed?.owner === owner && trigger?.kind === 'mention' &&
+  // Local gates still retire this gesture. Only the metadata lookup can
+  // survive an unrelated command refresh, never a pending click or preview.
+  const lookup = current && (lookupCurrent ?? current);
+  const query = lookup && armed?.owner === owner && trigger?.kind === 'mention' &&
     trigger.end === armed.end && trigger.query === armed.token ? armed.query : null;
   // A fresh object also separates A → B → A edits, even when the text and
   // caret happen to match again before the first response arrives.
   const request = useMemo(() => query ? {} : null,
-    [query, current, workspace, trigger, armed]);
+    [query, lookup, workspace, trigger, armed]);
+  const action = useMemo(() => ({}), [request, current]);
 
   useLayoutEffect(() => {
-    if (!request || !current || !query || !trigger) {
+    if (!request || !lookup || !query || !trigger) {
       setAnswer(null);
       setArmed(null);
       return;
     }
     const editor = field.current;
     const { start, end, query: token } = trigger;
-    const valid = () => editor?.isConnected && field.current === editor && !editor.ownerDocument.hidden &&
+    const valid = () => !!editor?.isConnected && field.current === editor && !editor.ownerDocument.hidden &&
       editor.ownerDocument.activeElement === editor &&
       !editor.disabled && !editor.readOnly && !editor.dataset.composing && !editor.closest('[inert], [hidden]') &&
       editor.selectionStart === end && editor.selectionEnd === end && editor.value.slice(start, end) === '@' + token &&
-      current();
+      lookup();
     if (!valid()) {
       setAnswer({ request, rows: null });
       return;
@@ -157,11 +162,11 @@ export function useComposerFiles({ workspace, owner, current, field, trigger }: 
       setAnswer({ request, rows: valid() ? rows : null });
     };
     return schedule({
-      workspace, query, limit: LIMIT, delay: 160,
+      workspace, query, limit: LIMIT, delay: 160, current: valid,
       result: rows => finish(composerFileRows(workspace, rows)),
       error: () => finish(null),
     });
-  }, [field, request, current, query, trigger, workspace, schedule]);
+  }, [field, request, lookup, query, trigger, workspace, schedule]);
 
   const active = request && answer?.request === request ? answer : null;
   const pending = !!request && !active;
@@ -175,7 +180,7 @@ export function useComposerFiles({ workspace, owner, current, field, trigger }: 
   return {
     query, paths: rows?.paths, pending, incomplete: pending || failed || !!rows?.partial, hint,
     lines: query ? armed?.lines ?? null : null,
-    review: rows && armed?.typed ? request : null,
+    action, review: rows && armed?.typed ? action : null,
     arm: (edit?: DirectoryEdit | 'composition') => {
       const editor = field.current;
       const span = current && editor && isTauri() ? activeToken(editor) : null;

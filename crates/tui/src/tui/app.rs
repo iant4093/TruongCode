@@ -1053,6 +1053,7 @@ pub(crate) struct Host {
     job_source: Option<Box<jobs_host::OutputSource>>,
     worker_review: Option<Box<workers_host::Active>>,
     deferred_shell: Option<Uuid>,
+    shell_reviews: Option<jobs_host::ShellReviews>,
     file_index: search_host::Index,
     bells: attention::Signals,
     job_seq: u64,
@@ -1459,6 +1460,7 @@ impl Host {
             job_source: None,
             worker_review: None,
             deferred_shell: None,
+            shell_reviews: auto_resume.then(jobs_host::ShellReviews::default),
             file_index,
             bells: Default::default(),
             job_seq: 0,
@@ -3517,6 +3519,7 @@ impl Host {
     }
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
+        self.observe_shell_review();
         self.state.discard_archive_review();
         self.prompt_history_input(&event);
         if self.check_undo_frame(&event) {
@@ -7248,48 +7251,68 @@ impl Host {
         true
     }
 
-    /// T90: start a normal turn that delivers pending background-shell
-    /// completion notices to the currently displayed session, without a user
-    /// prompt. The caller has already checked `!busy`, `!quitting`, the session
-    /// id and that at least one notice is pending; the runner re-checks the
-    /// notices at its first step boundary (and finishes with zero steps and no
-    /// provider call if they disappeared in the meantime).
+    fn blocks_shell_resume(&self) -> bool {
+        self.state.overlay.is_modal() && !matches!(self.state.overlay, Overlay::Fast(_))
+    }
+
+    // Only these existing review panels hold a wake-up for dismissal.
+    // Closing any other modal is never a request for another model turn.
+    fn defers_shell_resume(&self) -> bool {
+        matches!(
+            self.state.overlay,
+            Overlay::Jobs(_)
+                | Overlay::Workers(_)
+                | Overlay::Diff(_)
+                | Overlay::Handoffs(_)
+                | Overlay::Approvals(_)
+                | Overlay::Update(_)
+                | Overlay::Aside(_)
+                | Overlay::Goal(_)
+                | Overlay::TurnRedo(_)
+                | Overlay::PendingSteers(_)
+                | Overlay::ChatCopy(_)
+                | Overlay::DirectoryCopy(_)
+                | Overlay::AttachmentReview(_)
+                | Overlay::ToolOutput(_)
+        )
+    }
+
+    // The ordinary runner collects notices by session. A pending result
+    // from another workspace must not ride along with a valid completion
+    // after a checkout change. Inspect only the registry metadata.
+    fn pending_shell_resume(&self) -> bool {
+        let mut pending = false;
+        for entry in BackgroundShells::global().list(self.session_id) {
+            if entry.notice_claimed() {
+                continue;
+            }
+            // Even a live job may finish before the runner claims notices.
+            if entry.workspace_root() != self.runtime.workspace_root {
+                return false;
+            }
+            pending |= entry.status().is_finished()
+                && !self
+                    .shell_reviews
+                    .as_ref()
+                    .is_some_and(|reviews| reviews.holds(self.session_id, entry.notification_id()));
+        }
+        pending
+    }
+
+    /// Deliver pending background-shell notices without a user prompt. The
+    /// runner checks again before its first provider step and finishes with
+    /// zero steps if an inline wait or kill has already claimed the notices.
     fn start_auto_resume_turn(&mut self) {
+        // All immediate and deferred wake-ups meet here. A new modal must
+        // opt in explicitly. Fast already expires on a background update.
         if self.state.checking_out()
-            || self.state.worker_parent.is_some()
             || self.state.busy
+            || self.active_job.is_some()
+            || self.turn_runner.is_some()
             || self.quitting
-            || matches!(
-                self.state.overlay,
-                Overlay::Queue(_)
-                    | Overlay::TurnRedo(_)
-                    | Overlay::PendingSteers(_)
-                    | Overlay::Credentials(_)
-                    | Overlay::Media(_)
-                    | Overlay::Jobs(_)
-                    | Overlay::Workers(_)
-                    | Overlay::Diff(_)
-                    | Overlay::Handoffs(_)
-                    | Overlay::Approvals(_)
-                    | Overlay::Update(_)
-                    | Overlay::Aside(_)
-                    | Overlay::Goal(_)
-                    | Overlay::ChatCopy(_)
-                    | Overlay::DirectoryCopy(_)
-                    | Overlay::AttachmentReview(_)
-                    | Overlay::ToolOutput(_)
-                    | Overlay::Diagnostics(_)
-                    | Overlay::Todos(_)
-                    | Overlay::Overview(_)
-                    | Overlay::Highlights(_)
-                    | Overlay::Stats(_)
-                    | Overlay::Debug(_)
-                    | Overlay::Lineage(_)
-                    | Overlay::Palette(_)
-                    | Overlay::Excerpt(_)
-                    | Overlay::Export(_)
-                    | Overlay::Fork(_)
-            )
+            || self.blocks_shell_resume()
+            || !self.status_review_owner(self.session_id)
+            || !self.pending_shell_resume()
         {
             return;
         }
@@ -9118,6 +9141,15 @@ impl Host {
     }
 
     async fn handle_background(&mut self, message: Background) {
+        if matches!(
+            &message,
+            Background::ShellCompleted { .. } | Background::Turn { .. }
+        ) {
+            self.observe_shell_review();
+            if let Some(reviews) = &mut self.shell_reviews {
+                reviews.retire();
+            }
+        }
         match message {
             Background::Clipboard { id, content } => self.finish_clipboard(id, content),
             Background::TitleSuggestion {
@@ -9195,29 +9227,13 @@ impl Host {
                 {
                     return;
                 }
-                if BackgroundShells::global().pending_notice_count(session_id) == 0 {
+                if self.defers_shell_resume() {
+                    if self.pending_shell_resume() {
+                        self.deferred_shell = Some(session_id);
+                    }
                     return;
                 }
-                if matches!(
-                    self.state.overlay,
-                    Overlay::Jobs(_)
-                        | Overlay::Workers(_)
-                        | Overlay::Diff(_)
-                        | Overlay::Handoffs(_)
-                        | Overlay::Approvals(_)
-                        | Overlay::Update(_)
-                        | Overlay::Aside(_)
-                        | Overlay::Goal(_)
-                        | Overlay::TurnRedo(_)
-                        | Overlay::PendingSteers(_)
-                        | Overlay::ChatCopy(_)
-                        | Overlay::DirectoryCopy(_)
-                        | Overlay::AttachmentReview(_)
-                        | Overlay::ToolOutput(_)
-                ) {
-                    self.deferred_shell = Some(session_id);
-                    return;
-                }
+                self.deferred_shell = None;
                 self.start_auto_resume_turn();
             }
             Background::Turn { job_id, result } => {

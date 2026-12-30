@@ -7492,3 +7492,45 @@ async fn queue_resume_rejects_filtered_sensitive_and_unread_rows_until_a_complet
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn closing_a_paused_queue_neither_resumes_the_shell_nor_submits_waiting_text() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.rename_session(host.session_id, "review fixture".into());
+    submit_draft(&mut host, "initial request").await;
+    queue_text(&mut host, "HELD_FOLLOWUP").await;
+    host.state.composer.set_text("PRIVATE_EDITOR_TEXT");
+    workspace_shortcut(&mut host, 'q').await;
+    assert!(display(&mut host, 110, 30).contains("1 paused"));
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    let entry = finish_shell(&host, "RESULT_FOR_A_LATER_TURN\n", false);
+    let wake = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(wake, Background::ShellCompleted { session_id } if session_id == host.session_id)
+    );
+    host.handle_background(wake).await;
+    host.sync_jobs();
+    assert!(host.deferred_shell.is_none() && !host.state.busy);
+    assert!(display(&mut host, 110, 30).contains("1 paused"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.sync_jobs();
+    // A duplicate, still-debouncing completion cannot release the queue.
+    host.handle_background(Background::ShellCompleted {
+        session_id: host.session_id,
+    })
+    .await;
+    assert!(host.active_job.is_none() && !host.state.busy && !entry.notice_claimed());
+    assert_eq!(waiting(&host), ["HELD_FOLLOWUP"]);
+    assert!(!host.state.followups.running(host.session_id));
+    assert_eq!(host.state.composer.text(), "PRIVATE_EDITOR_TEXT");
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].contains("HELD_FOLLOWUP") && !requests[0].contains("PRIVATE_EDITOR_TEXT"));
+    BackgroundShells::global().remove_finished(host.session_id);
+    provider.shutdown();
+}

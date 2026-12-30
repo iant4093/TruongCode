@@ -148,6 +148,58 @@ it.each(['rename', 'drag'])('uses the live %s action, preserves a held gesture a
   expect(options.signal?.aborted).toBe(true);
 });
 
+it.each(['side', 'top'])('cancels interrupted middle presses before Escape can stop work in the %s layout', layout => {
+  const onCloseTab = vi.fn();
+  if (layout === 'side') renderStrip({ onCloseTab });
+  else act(() => root.render(createElement(TopTabsBar, topProps({ onCloseTab }))));
+  const tab = container.querySelector<HTMLElement>('[data-tab-id="tab:a"]')!;
+  const press = (type: string, target: EventTarget = tab, detail = 1) => {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 1, detail });
+    act(() => { target.dispatchEvent(event); });
+  };
+  const escape = (extra: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, ...extra });
+    act(() => { document.body.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  const shell = vi.fn();
+  window.addEventListener('keydown', shell);
+  try {
+    press('mousedown');
+    expect(escape()).toBe(true);
+    expect(shell).not.toHaveBeenCalled();
+    press('auxclick', tab, 0);
+    expect(escape()).toBe(false);
+    expect(shell).toHaveBeenCalledOnce();
+    for (const extra of [{ isComposing: true }, { keyCode: 229 }, { ctrlKey: true }, { key: 'Tab' }]) {
+      press('mousedown');
+      expect(escape(extra)).toBe(false);
+      press('auxclick');
+    }
+    for (const interrupt of [
+      () => window.dispatchEvent(new Event('blur')),
+      () => document.dispatchEvent(new Event('visibilitychange')),
+      () => tab.dispatchEvent(new Event('pointercancel', { bubbles: true })),
+      () => tab.dispatchEvent(new Event('dragstart', { bubbles: true })),
+      () => press('mouseup', document.body),
+      () => press('mousedown', document.body),
+    ]) {
+      press('mousedown');
+      act(() => { interrupt(); });
+      press('auxclick');
+      expect(escape()).toBe(false);
+    }
+    expect(onCloseTab).not.toHaveBeenCalled();
+    press('mousedown');
+    press('mouseup');
+    press('auxclick');
+    expect(onCloseTab).toHaveBeenCalledExactlyOnceWith('tab:a');
+    expect(escape()).toBe(false);
+  } finally {
+    window.removeEventListener('keydown', shell);
+  }
+});
+
 describe('SessionTabsStrip — compact Side-layout tab strip (T73)', () => {
   it('prevents middle autoscroll and closes on release, preserving focus, modifiers and blocked states', () => {
     const props = renderStrip();

@@ -295,12 +295,14 @@ async fn native_shell_count_tracks_a_handoff_until_completion_without_another_tu
     fs::write(project.join("finish"), []).unwrap();
     // No click, resize or further model request should be needed.
     term.wait("Ready   F12 transcript");
+    term.wait("1 shell result   /jobs");
     term.wait("Type to edit");
     term.shutdown();
     let public = Pty::primary(&term.bytes);
     let (_, after) = public.split_once("Ready  1 shell active").unwrap();
     let (_, idle) = after.split_once("Ready   F12 transcript").unwrap();
     assert!(!idle.contains("shell active"));
+    assert!(idle.contains("1 shell result   /jobs"));
     for private in [
         "PRIVATE_",
         "output <1 KiB",
@@ -394,11 +396,105 @@ async fn handoff_reports_the_exit_code_before_refreshing_final_output_in_both_la
             .set_size(30.try_into().unwrap(), 120.try_into().unwrap());
         screen.wait(&mut term, &["Shell ID", "Elapsed", &outcome]);
         term.send(b"\x1b");
-        screen.check(&mut term, &["ready"], &["Shell ID", "FINAL_VISIBLE_ROW"]);
+        screen.check(
+            &mut term,
+            &["ready", "1 shell result"],
+            &["Shell ID", "FINAL_VISIBLE_ROW", &outcome],
+        );
         term.shutdown();
         assert_eq!(server.request_count(), 2);
         let public = Pty::primary(&term.bytes);
         assert!(!public.contains("FINAL_VISIBLE_ROW") && !public.contains(&outcome));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_completion_does_not_submit_behind_exit_or_on_staying_in_either_layout() {
+    use opencode_core::background_shells::BACKGROUND_RESUME_DEBOUNCE;
+    for (mode, early) in [
+        ("tui", false),
+        ("mini", false),
+        ("tui", true),
+        ("mini", true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = root.join("project");
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), project.clone());
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.global_config,
+            "auto_resume=true\n[permissions]\nshell=\"allow\"\n",
+        )
+        .unwrap();
+        let command = "n=0; while [ ! -e finish ] && [ $n -lt 300 ]; do \
+            sleep 0.05; n=$((n+1)); done; printf x > finished";
+        let cassette = root.join("exit-handoff.jsonl");
+        fs::write(
+            &cassette,
+            approval_cassette("bash", serde_json::json!({"command":command})),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = Pty::launch_mode(root, server.base_url(), &[mode], None, None);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"check this command\r");
+        screen.wait(&mut term, &["bash · running", "Ctrl+B"]);
+        term.send(b"\x02");
+        screen.wait(&mut term, &["All done", "1 shell", "● ready"]);
+        term.send(b"exit\r");
+        screen.wait(&mut term, &["Exit TruongCode?", "y Exit"]);
+        assert_eq!(server.request_count(), 2);
+        fs::write(project.join("finish"), []).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !project.join("finished").exists() {
+            assert!(Instant::now() < deadline);
+            term.pump();
+        }
+        // Dismiss on either side of the debounce. In both cases the
+        // original completion must still be waiting after Stay.
+        for stay in [false, true] {
+            if stay {
+                term.send(b"\x1b");
+                screen.check(&mut term, &["exit", "● ready"], &["Exit TruongCode?"]);
+            }
+            let delay = if !stay && early {
+                BACKGROUND_RESUME_DEBOUNCE / 3
+            } else {
+                BACKGROUND_RESUME_DEBOUNCE * 4
+            };
+            let until = Instant::now() + delay;
+            while Instant::now() < until {
+                term.pump();
+                assert_eq!(
+                    server.request_count(),
+                    2,
+                    "{mode} early={early} stay={stay}"
+                );
+            }
+            if !stay {
+                screen.check(
+                    &mut term,
+                    &["Exit TruongCode?", "y Exit"],
+                    &["Exit paused."],
+                );
+            }
+        }
+        // The notice remains available for a normal later user turn.
+        term.send(b"\r");
+        screen.wait(&mut term, &["Exit TruongCode?", "y Exit"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["● ready", "1 shell result"],
+            &["Exit TruongCode?", "exit 0"],
+        );
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        assert!(!Pty::primary(&term.bytes).contains("Exit TruongCode?"));
         server.shutdown().await;
     }
 }

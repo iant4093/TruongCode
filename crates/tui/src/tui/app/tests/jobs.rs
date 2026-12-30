@@ -1432,3 +1432,358 @@ async fn jobs_follow_reports_a_signal_without_disclosing_the_final_output_before
     finish(&entry);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn auto_resume_does_not_cross_an_unrelated_modal_or_a_replaced_owner() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "commands",
+        "help",
+        "exit after jobs",
+        "agent",
+        "archive",
+        "workspace",
+        "mixed roots",
+        "foreign running",
+        "workers",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("auto_resume=true\n[permissions]\nshell=\"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        let session_id = host.session_id;
+        let deferred = !matches!(case, "commands" | "help");
+        if deferred {
+            submit_draft(
+                &mut host,
+                if case == "workers" {
+                    "/workers"
+                } else {
+                    "/jobs"
+                },
+            )
+            .await;
+            settle(&mut host).await;
+            assert!(matches!(
+                host.state.overlay,
+                Overlay::Jobs(_) | Overlay::Workers(_)
+            ));
+        }
+        host.state.composer.set_text("UNSENT_LOCAL_WORDS");
+        if case == "commands" {
+            ctrl(&mut host, 'p').await;
+            assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+        } else if case == "help" {
+            key(&mut host, KeyCode::F(1)).await;
+            assert!(matches!(host.state.overlay, Overlay::Help));
+        }
+        screen(&mut host);
+        let entry = finish_shell(&host, "MATCHED_SHELL_NOTICE\n", false);
+        let wake = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(wake, Background::ShellCompleted { session_id: id } if id == session_id));
+        host.handle_background(wake).await;
+        assert_eq!(
+            host.deferred_shell,
+            deferred.then_some(session_id),
+            "{case}"
+        );
+        assert!(!host.state.busy && host.active_job.is_none());
+        let mut foreign = None;
+        match case {
+            "exit after jobs" => {
+                host.state.overlay = Overlay::ConfirmExit;
+                host.sync_jobs();
+                assert!(host.deferred_shell.is_none());
+                host.state.close_overlay();
+            }
+            "agent" => host.state.active_agent = Some("changed".into()),
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(session_id, true)
+                .unwrap(),
+            "workspace" => host.state.workspace_root.push("moved"),
+            "mixed roots" | "foreign running" => {
+                let other = register(session_id, host.runtime.workspace_root.join("nested"));
+                other.append_output(b"WRONG_WORKSPACE\n");
+                if case == "mixed roots" {
+                    other.finish(ShellCompletion {
+                        status: ShellStatus::Exited,
+                        exit_code: Some(0),
+                        signal: None,
+                        completed_at: opencode_core::now_millis(),
+                    });
+                }
+                foreign = Some(other);
+            }
+            _ => {}
+        }
+        if host.state.overlay.is_modal() {
+            key(&mut host, KeyCode::Esc).await;
+        }
+        host.sync_jobs();
+        assert!(host.deferred_shell.is_none(), "{case}");
+        assert_eq!(host.state.composer.text(), "UNSENT_LOCAL_WORDS", "{case}");
+        if case == "workers" {
+            assert!(host.state.busy);
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+            assert!(entry.notice_claimed());
+        } else {
+            assert!(
+                host.active_job.is_none() && !host.state.busy && !entry.notice_claimed(),
+                "{case}"
+            );
+            if let Some(other) = foreign {
+                assert!(!other.notice_claimed());
+                finish(&other);
+            }
+            assert!(provider.turn_requests().is_empty(), "{case}");
+        }
+        BackgroundShells::global().remove_finished(session_id);
+    }
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("MATCHED_SHELL_NOTICE"));
+    assert!(
+        !requests[0].contains("UNSENT_LOCAL_WORDS") && !requests[0].contains("WRONG_WORKSPACE")
+    );
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn dismissal_holds_completed_notices_across_reopen_but_allows_a_new_completion_or_turn() {
+    for case in [
+        "reopen",
+        "claimed",
+        "removed",
+        "another completion",
+        "explicit turn",
+    ] {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("auto_resume=true\n[permissions]\nshell=\"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        let session_id = host.session_id;
+        host.rename_session(session_id, "notice fixture".into());
+        ctrl(&mut host, 'p').await;
+        assert!(screen(&mut host).contains("Commands"));
+        let entry = finish_shell(&host, "ALREADY_FINISHED\n", false);
+        let running = (case == "another completion")
+            .then(|| register(session_id, host.runtime.workspace_root.clone()));
+        // Deliver Esc before draining the debounced notification, independent
+        // of wall-clock timing. No notice is consumed by this transition.
+        key(&mut host, KeyCode::Esc).await;
+        host.sync_jobs();
+        let held = |host: &Host| {
+            host.shell_reviews
+                .as_ref()
+                .unwrap()
+                .holds(session_id, entry.notification_id())
+        };
+        assert!(held(&host) && !entry.notice_claimed(), "{case}");
+        match case {
+            "reopen" => {
+                host.new_session();
+                assert_ne!(host.session_id, session_id);
+                host.sync_jobs();
+                host.load_session(session_id).await;
+                assert_eq!(host.session_id, session_id);
+                host.sync_jobs();
+                assert!(held(&host));
+            }
+            "claimed" => assert!(entry.claim_notice()),
+            "removed" => BackgroundShells::global().remove_finished(session_id),
+            _ => {}
+        }
+        let wake = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(wake, Background::ShellCompleted { session_id: id } if id == session_id));
+        host.handle_background(wake).await;
+        assert!(
+            !host.state.busy && host.active_job.is_none() && host.deferred_shell.is_none(),
+            "{case}"
+        );
+        assert!(provider.turn_requests().is_empty());
+        assert_eq!(held(&host), !matches!(case, "claimed" | "removed"));
+        if let Some(other) = &running {
+            assert!(!host
+                .shell_reviews
+                .as_ref()
+                .unwrap()
+                .holds(session_id, other.notification_id()));
+            other.append_output(b"JUST_FINISHED\n");
+            other.finish(ShellCompletion {
+                status: ShellStatus::Exited,
+                exit_code: Some(0),
+                signal: None,
+                completed_at: opencode_core::now_millis(),
+            });
+            let wake = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(wake, Background::ShellCompleted { session_id: id } if id == session_id)
+            );
+            host.handle_background(wake).await;
+        } else if case == "explicit turn" {
+            submit_draft(&mut host, "Continue normally").await;
+        }
+        if running.is_some() || case == "explicit turn" {
+            assert!(host.state.busy);
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+            assert!(entry.notice_claimed() && !held(&host));
+            let requests = provider.turn_requests();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].contains("ALREADY_FINISHED"));
+            if let Some(other) = running {
+                assert!(other.notice_claimed() && requests[0].contains("JUST_FINISHED"));
+            } else {
+                assert!(requests[0].contains("Continue normally"));
+            }
+        }
+        BackgroundShells::global().remove_finished(session_id);
+        provider.shutdown();
+    }
+}
+
+fn narrow_jobs(host: &mut Host, fixture: &TuiFixture, entry: &ShellEntry, change: &str) {
+    use opencode_core::{PermissionAction, PermissionEffect};
+    match change {
+        "list" | "item" | "stop" => {
+            let target = match change {
+                "list" => "bash_output list".to_string(),
+                "stop" => format!("bash_kill {}", entry.id()),
+                _ => format!("bash_output {}", entry.id()),
+            };
+            host.runtime
+                .repository
+                .upsert_approval(
+                    &host.runtime.workspace_key,
+                    PermissionAction::Shell,
+                    &target,
+                    PermissionEffect::Deny,
+                )
+                .unwrap();
+        }
+        "project" => std::fs::write(
+            &fixture.paths.project_config,
+            "[permissions]\nshell=\"deny\"\n",
+        )
+        .unwrap(),
+        "archive" => host
+            .runtime
+            .repository
+            .set_session_archived(host.session_id, true)
+            .unwrap(),
+        "requester" => {
+            host.runtime.permission_requester =
+                Arc::new(opencode_core::agent::AllowAllPermissionRequester);
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn jobs_list_and_stop_recheck_live_policy_and_visible_owner_after_approval() {
+    let provider = MockAnthropic::start().await;
+    for stop in [false, true] {
+        for change in ["list", "item", "project", "archive", "requester", "stop"] {
+            if !stop && change == "stop" {
+                continue;
+            }
+            let fixture = TuiFixture::new(&provider.base_url);
+            fixture.write_global_config(ALLOW);
+            let mut host = test_host(&fixture).await;
+            let entry = register(host.session_id, host.runtime.workspace_root.clone());
+            submit_draft(&mut host, "/jobs").await;
+            if stop {
+                settle(&mut host).await;
+                assert!(screen(&mut host).contains(entry.id()));
+                ctrl(&mut host, 'd').await;
+                assert!(screen(&mut host).contains(&format!("Stop {}?", entry.id())));
+                ctrl(&mut host, 'y').await;
+            }
+            assert!(host.job_review.is_some());
+            let decision = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(decision, Background::Jobs { allowed: true, .. }));
+            narrow_jobs(&mut host, &fixture, &entry, change);
+            host.handle_background(decision).await;
+            assert!(host.job_review.is_none() && host.state.pending_permission.is_none());
+            assert!(panel(&host).rows.is_empty() && panel(&host).output.is_none());
+            assert!(
+                screen(&mut host).contains("Job changed."),
+                "{change}, stop {stop}"
+            );
+            assert!(entry.kill_reason().is_none() && !entry.notice_claimed());
+            finish(&entry);
+            host.runtime.shutdown().await;
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_saved_item_denial_preserves_list_consent_without_naming_the_job() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("auto_resume=false\n[permissions]\nshell=\"ask\"\n");
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    narrow_jobs(&mut host, &fixture, &entry, "item");
+    submit_draft(&mut host, "/jobs").await;
+    consent(&mut host, "bash_output list", 'y').await;
+    settle(&mut host).await;
+    let denied = screen(&mut host);
+    assert!(denied.contains("Shell access was denied.") && !denied.contains(entry.id()));
+    assert!(host.state.pending_permission.is_none() && host.job_review.is_none());
+    assert!(panel(&host).rows.is_empty() && panel(&host).output.is_none());
+    assert!(entry.kill_reason().is_none() && !entry.notice_claimed());
+    assert!(provider.turn_requests().is_empty());
+    finish(&entry);
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_f5_rechecks_a_custom_primary_that_lost_shell_tools() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    fixture.write_project_agent("observer", "---\nmode: primary\n---\nObserve.");
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/agent observer").await;
+    assert_eq!(host.active_agent.as_deref(), Some("observer"));
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    assert!(!host.sync_shell_activity());
+    submit_draft(&mut host, "/jobs").await;
+    settle(&mut host).await;
+    let first = screen(&mut host);
+    assert!(first.contains(entry.id()), "{first}");
+    key(&mut host, KeyCode::F(5)).await;
+    let decision = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(decision, Background::Jobs { allowed: true, .. }));
+    fixture.write_project_agent("observer", "---\nmode: primary\ntools: glob\n---\nObserve.");
+    host.handle_background(decision).await;
+    assert!(screen(&mut host).contains("Job changed."));
+    assert!(panel(&host).rows.is_empty() && panel(&host).output.is_none());
+    key(&mut host, KeyCode::F(5)).await;
+    assert!(host.job_review.is_none() && host.state.pending_permission.is_none());
+    assert!(!screen(&mut host).contains(entry.id()));
+    assert!(entry.kill_reason().is_none() && !entry.notice_claimed());
+    assert!(provider.turn_requests().is_empty());
+    finish(&entry);
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}

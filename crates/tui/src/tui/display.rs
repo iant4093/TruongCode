@@ -1138,7 +1138,7 @@ impl Latest {
             && self.mode == state.mode
             && self.turn == state.shell_turn
             && state.active_workers().eq(self.workers.iter().copied())
-            && state.running_shells() == self.shells
+            && state.visible_shells() == self.shells
             && (self.links.workers.is_none() || state.worker_link())
             && state.view == self.view
             && state.view.mouse_capture
@@ -1244,7 +1244,7 @@ impl AppState {
             mode: self.mode,
             turn: self.shell_turn,
             workers: self.active_workers().collect(),
-            shells: self.running_shells(),
+            shells: self.visible_shells(),
             pressed: None,
             owner: owner.identity(),
             epoch: self.transcript_epoch,

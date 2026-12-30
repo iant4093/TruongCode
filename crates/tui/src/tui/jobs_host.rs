@@ -15,6 +15,8 @@ use opencode_core::{
 };
 use ratatui::layout::Size;
 use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -28,6 +30,67 @@ const UNAVAILABLE: &str = "Shell tool unavailable in this agent.";
 const MANUAL: &str = "Manual refresh only. Press F5 to check again.";
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(1);
 
+/// A shell can finish under a modal and its debounced wake-up can arrive
+/// just after dismissal. Remember only the opaque notices already waiting
+/// at dismissal, including when another chat was opened from the modal.
+#[derive(Default)]
+pub(super) struct ShellReviews {
+    open: Option<(Uuid, PathBuf)>,
+    held: HashMap<Uuid, HashSet<Uuid>>,
+}
+
+impl ShellReviews {
+    fn observe(&mut self, session: Uuid, root: &Path, protecting: bool) {
+        if protecting
+            && self
+                .open
+                .as_ref()
+                .is_some_and(|(id, path)| *id == session && path == root)
+        {
+            return;
+        }
+        if let Some((previous, workspace)) = self.open.take() {
+            let waiting: HashSet<_> = BackgroundShells::global()
+                .list(previous)
+                .iter()
+                .filter(|entry| {
+                    entry.session_id() == previous
+                        && entry.workspace_root() == workspace
+                        && entry.status().is_finished()
+                        && !entry.notice_claimed()
+                })
+                .map(|entry| entry.notification_id())
+                .collect();
+            if waiting.is_empty() {
+                self.held.remove(&previous);
+            } else {
+                self.held.insert(previous, waiting);
+            }
+        }
+        if protecting {
+            self.open = Some((session, root.to_owned()));
+        }
+    }
+
+    pub(super) fn holds(&self, session: Uuid, notification: Uuid) -> bool {
+        self.held
+            .get(&session)
+            .is_some_and(|ids| ids.contains(&notification))
+    }
+
+    pub(super) fn retire(&mut self) {
+        self.held.retain(|session, ids| {
+            let entries = BackgroundShells::global().list(*session);
+            ids.retain(|id| {
+                entries
+                    .iter()
+                    .any(|entry| entry.notification_id() == *id && !entry.notice_claimed())
+            });
+            !ids.is_empty()
+        });
+    }
+}
+
 /// Bind the view to the requester that authorized its original output.
 /// Never retain a one-shot decision or an active permission task.
 pub(super) struct OutputSource {
@@ -36,6 +99,12 @@ pub(super) struct OutputSource {
     turn: Option<u64>,
     created: i64,
     requester: Weak<dyn PermissionRequester>,
+}
+
+#[derive(Default)]
+struct ShellCounts {
+    running: Vec<String>,
+    results: Vec<Uuid>,
 }
 
 enum Update {
@@ -50,6 +119,7 @@ pub(super) struct Active {
     ctx: ToolContext,
     started: i64,
     jobs: Vec<Key>,
+    access: Vec<PermissionEffect>,
     task: AbortHandle,
 }
 
@@ -93,6 +163,49 @@ fn snapshot(entry: &ShellEntry) -> Row {
         signal: completion.and_then(|done| done.signal),
         elapsed_ms: elapsed,
         stopping: entry.kill_reason().is_some(),
+    }
+}
+
+/// The runner knows the rules it started with. Another client can also
+/// narrow access by saving a new restriction while this chat is open.
+struct ShellPolicy<'a> {
+    requester: &'a dyn PermissionRequester,
+    live: &'a PermissionEngine,
+    fresh: PermissionEngine,
+}
+
+impl ShellPolicy<'_> {
+    fn evaluate(&self, target: &str) -> PermissionEffect {
+        use PermissionEffect::{Allow, Ask, Deny};
+        let action = PermissionAction::Shell;
+        if self.requester.is_explicitly_denied(action, target) {
+            return Deny;
+        }
+        match (
+            self.live.evaluate(action, target),
+            self.fresh.evaluate(action, target),
+        ) {
+            (Allow, Allow) => Allow,
+            (Ask, Allow | Ask) => Ask,
+            // A newly required Ask must not pass a still-automatic requester.
+            _ => Deny,
+        }
+    }
+
+    /// Record the applicable effects, never the user's decisions, so a
+    /// permission that changes during review requires a fresh check.
+    fn manual(&self, op: &Pending) -> Vec<PermissionEffect> {
+        let mut access = Vec::with_capacity(op.checks.len() + 2);
+        // Reading and stopping a selected row still rely on the reviewed
+        // list. Do not request new grants for these earlier prerequisites.
+        if !matches!(op.action, Action::List) {
+            access.push(self.evaluate("bash_output list"));
+        }
+        if let Action::Stop(key) = &op.action {
+            access.push(self.evaluate(&format!("bash_output {}", key.id)));
+        }
+        access.extend(op.checks.iter().map(|(_, target)| self.evaluate(target)));
+        access
     }
 }
 
@@ -178,14 +291,8 @@ impl Host {
         if self.active_excerpt.is_some()
             || (matches!(op.action, Action::Copy(..)) && self.active_agent.is_some())
             || self.runner.is_cancelled()
-            || row.mode != AgentMode::Build
-            || self
-                .runtime
-                .repository
-                .get_session_agent(session)
-                .map_err(|_| STALE)?
-                != self.active_agent
-            || row.model_id != self.state.model_id
+            || !self.visible_copy_owner(&row)
+            || !self.foreground_owner_matches(&row)
         {
             return Err(STALE);
         }
@@ -204,6 +311,54 @@ impl Host {
             workspace_context(runner, format!("jobs-{}", op.id)),
             row.created_at,
         ))
+    }
+
+    fn current_shell_policy<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+    ) -> Result<ShellPolicy<'a>, &'static str> {
+        let loaded = &self.runtime.loaded;
+        // Only an explicit idle review can come from a custom primary.
+        // Revalidate that agent's tool policy as well as the workspace.
+        let current = if self.active_agent.is_some() {
+            self.runtime.handoff_settings_current()
+        } else {
+            opencode_integrations::config::load_config(&loaded.paths)
+                .is_ok_and(|config| config.permission_rules() == loaded.config.permission_rules())
+        };
+        if !current {
+            return Err(STALE);
+        }
+        self.saved_shell_policy(ctx)
+    }
+
+    fn saved_shell_policy<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+    ) -> Result<ShellPolicy<'a>, &'static str> {
+        let runtime = &self.runtime;
+        let saved = runtime
+            .repository
+            .list_approvals(&runtime.workspace_key)
+            .map_err(|_| STALE)?;
+        let rules = runtime
+            .loaded
+            .config
+            .permissions
+            .iter()
+            .cloned()
+            .chain(saved.iter().map(|approval| approval.to_rule()));
+        let fresh = PermissionEngine::new(
+            runtime.events.clone(),
+            rules,
+            runtime.permission_engine.mode(),
+        )
+        .map_err(|_| STALE)?;
+        Ok(ShellPolicy {
+            requester: ctx.permission_requester.as_ref(),
+            live: runtime.permission_engine.as_ref(),
+            fresh,
+        })
     }
 
     fn fail_jobs(&mut self, id: Uuid, message: &'static str) {
@@ -280,6 +435,17 @@ impl Host {
                 ));
             }
         }
+        let access = match self.current_shell_policy(&ctx) {
+            Ok(policy) => policy.manual(&op),
+            Err(message) => return self.fail_jobs(id, message),
+        };
+        // Ask about listing before disclosing whether an individual job
+        // is denied. A denial must never trigger a request naming that job.
+        let denied = access.contains(&PermissionEffect::Deny);
+        if denied && !(op.action == Action::List && access.first() == Some(&PermissionEffect::Ask))
+        {
+            return self.fail_jobs(id, DENIED);
+        }
         let Overlay::Jobs(menu) = &mut self.state.overlay else {
             return;
         };
@@ -287,10 +453,13 @@ impl Host {
         let requester = ctx.permission_requester.clone();
         let cancel = ctx.cancel.clone();
         let sender = self.bg_tx.clone();
-        let checks = op.checks.clone();
+        let mut checks = op.checks.clone();
+        if denied {
+            checks.truncate(1);
+        }
         let copying = matches!(op.action, Action::Copy(..));
         let task = tokio::spawn(async move {
-            let mut allowed = true;
+            let mut allowed = !denied;
             for (request_id, target) in checks {
                 let request = PermissionRequest {
                     id: request_id,
@@ -316,6 +485,7 @@ impl Host {
             ctx,
             started,
             jobs,
+            access,
             task: task.abort_handle(),
         }));
     }
@@ -327,15 +497,8 @@ impl Host {
             || active.ctx.cancel.is_cancelled()
             || active.ctx.workspace_root != ctx.workspace_root
             || !Arc::ptr_eq(&active.ctx.permission_requester, &ctx.permission_requester)
-            || active.op.checks.iter().any(|(_, target)| {
-                self.runtime
-                    .permission_engine
-                    .evaluate(PermissionAction::Shell, target)
-                    == PermissionEffect::Deny
-                    || ctx
-                        .permission_requester
-                        .is_explicitly_denied(PermissionAction::Shell, target)
-            })
+            || active.access.contains(&PermissionEffect::Deny)
+            || self.current_shell_policy(&ctx)?.manual(&active.op) != active.access
         {
             return Err(STALE);
         }
@@ -499,11 +662,7 @@ impl Host {
             checks: Vec::new(),
         };
         let (ctx, created) = self.jobs_context(menu.session, menu.turn, &op)?;
-        let owner = self.prompt_owner(menu.session).ok_or(STALE)?;
         if created != source.created
-            || owner.created_at != created
-            || !self.visible_copy_owner(&owner)
-            || !self.foreground_owner_matches(&owner)
             || !Weak::ptr_eq(
                 &source.requester,
                 &Arc::downgrade(&ctx.permission_requester),
@@ -511,38 +670,13 @@ impl Host {
         {
             return Err(STALE);
         }
-        let runtime = &self.runtime;
-        let saved = runtime
-            .repository
-            .list_approvals(&runtime.workspace_key)
-            .map_err(|_| STALE)?;
-        let rules = runtime
-            .loaded
-            .config
-            .permissions
-            .iter()
-            .cloned()
-            .chain(saved.iter().map(|approval| approval.to_rule()));
-        let fresh = PermissionEngine::new(
-            runtime.events.clone(),
-            rules,
-            runtime.permission_engine.mode(),
-        )
-        .map_err(|_| STALE)?;
+        let policy = self.saved_shell_policy(&ctx)?;
         let mut manual = false;
         for target in ["bash_output list", &format!("bash_output {}", key.id)] {
-            if ctx
-                .permission_requester
-                .is_explicitly_denied(PermissionAction::Shell, target)
-            {
-                return Err(STALE);
-            }
-            for engine in [&fresh, runtime.permission_engine.as_ref()] {
-                match engine.evaluate(PermissionAction::Shell, target) {
-                    PermissionEffect::Deny => return Err(STALE),
-                    PermissionEffect::Ask => manual = true,
-                    PermissionEffect::Allow => {}
-                }
+            match policy.evaluate(target) {
+                PermissionEffect::Deny => return Err(STALE),
+                PermissionEffect::Ask => manual = true,
+                PermissionEffect::Allow => {}
             }
         }
         if manual {
@@ -556,7 +690,8 @@ impl Host {
         if !read {
             return Ok(Update::Following(row, None));
         }
-        let protected = reference_protection(runtime, &self.secret_store).map_err(|_| STALE)?;
+        let protected =
+            reference_protection(&self.runtime, &self.secret_store).map_err(|_| STALE)?;
         let tail = output::read(&entry, &protected);
         if ctx.cancel.is_cancelled() || !Arc::ptr_eq(&entry, &lookup(&ctx, key)?) {
             return Err(STALE);
@@ -660,22 +795,26 @@ impl Host {
         {
             return false;
         }
-        !self.readable_running_shells().is_empty()
+        !self.readable_shells().running.is_empty()
     }
 
     pub(super) fn sync_shell_activity(&mut self) -> bool {
-        let ids = if self.state.can_show_shells() {
-            self.readable_running_shells()
+        let counts = if self.state.can_show_shells() {
+            self.readable_shells()
         } else {
-            Vec::new()
+            ShellCounts::default()
         };
-        self.state.update_shell_activity(ids)
+        if counts.running.is_empty() && !counts.results.is_empty() {
+            self.state.update_shell_results(counts.results)
+        } else {
+            self.state.update_shell_activity(counts.running)
+        }
     }
 
     /// Check list permission before touching the inventory. An empty list
     /// never needs a database lookup. With jobs present, require the full
     /// current owner and per-entry policy even to disclose an aggregate.
-    fn readable_running_shells(&self) -> Vec<String> {
+    fn readable_shells(&self) -> ShellCounts {
         let permission = PermissionAction::Shell;
         let target = "bash_output list";
         if self.active_agent.is_some()
@@ -688,11 +827,26 @@ impl Host {
                 .permission_requester
                 .is_explicitly_denied(permission, target)
         {
-            return Vec::new();
+            return ShellCounts::default();
         }
         let entries = BackgroundShells::global().list(self.session_id);
-        if !entries.iter().any(|entry| entry.status().is_running()) {
-            return Vec::new();
+        let idle =
+            !self.state.busy && !self.state.directory_blurred && self.state.can_show_shells();
+        // Only auto-resume being disabled or a held notice is a reason
+        // to advertise a completed shell. Never flash a pending wake-up.
+        let manual = |entry: &ShellEntry| {
+            idle && self
+                .shell_reviews
+                .as_ref()
+                .is_none_or(|reviews| reviews.holds(self.session_id, entry.notification_id()))
+        };
+        if !entries.iter().any(|entry| {
+            entry.session_id() == self.session_id
+                && entry.workspace_root() == self.runtime.workspace_root
+                && !entry.notice_claimed()
+                && (entry.status().is_running() || manual(entry))
+        }) {
+            return ShellCounts::default();
         }
         let list = Pending {
             id: Uuid::new_v4(),
@@ -700,21 +854,16 @@ impl Host {
             checks: Vec::new(),
         };
         let Ok((ctx, _)) = self.jobs_context(self.session_id, self.state.shell_turn, &list) else {
-            return Vec::new();
+            return ShellCounts::default();
         };
-        let allowed = |target: &str| {
-            self.runtime
-                .permission_engine
-                .evaluate(PermissionAction::Shell, target)
-                == PermissionEffect::Allow
-                && !ctx
-                    .permission_requester
-                    .is_explicitly_denied(PermissionAction::Shell, target)
+        let Ok(policy) = self.current_shell_policy(&ctx) else {
+            return ShellCounts::default();
         };
-        if !allowed("bash_output list") {
-            return Vec::new();
+        if policy.evaluate(target) != PermissionEffect::Allow {
+            return ShellCounts::default();
         }
-        let mut running = Vec::new();
+        let mut counts = ShellCounts::default();
+        let mut waking = false;
         for entry in entries {
             if entry.session_id() != ctx.session_id
                 || entry.workspace_root() != ctx.workspace_root
@@ -722,17 +871,37 @@ impl Host {
             {
                 continue;
             }
-            if !allowed(&format!("bash_output {}", entry.id())) {
-                return Vec::new();
+            if policy.evaluate(&format!("bash_output {}", entry.id())) != PermissionEffect::Allow {
+                return ShellCounts::default();
             }
             if entry.status().is_running() {
-                running.push(entry.id().to_owned());
+                counts.running.push(entry.id().to_owned());
+            } else if manual(&entry) {
+                counts.results.push(entry.notification_id());
+            } else {
+                waking = true;
             }
         }
-        running
+        // A newly eligible completion also delivers any earlier held
+        // notices. Do not briefly advertise those during the debounce.
+        if waking {
+            counts.results.clear();
+        }
+        counts
+    }
+
+    pub(super) fn observe_shell_review(&mut self) {
+        let protecting = self.blocks_shell_resume()
+            && !self.defers_shell_resume()
+            && self.state.session_id == Some(self.session_id)
+            && self.state.workspace_root == self.runtime.workspace_root;
+        if let Some(reviews) = &mut self.shell_reviews {
+            reviews.observe(self.session_id, &self.runtime.workspace_root, protecting);
+        }
     }
 
     pub(super) fn sync_jobs(&mut self) {
+        self.observe_shell_review();
         if !matches!(&self.state.overlay, Overlay::Jobs(menu) if menu.output.is_some()) {
             self.job_source = None;
         }
@@ -770,13 +939,16 @@ impl Host {
             self.job_review = None;
         }
         if let Some(session) = self.deferred_shell {
-            if session != self.session_id || self.state.busy || self.quitting {
+            if session != self.session_id
+                || self.state.busy
+                || self.quitting
+                || self.state.overlay.is_modal() && !self.defers_shell_resume()
+            {
+                // A different modal must not inherit a Jobs/Workers wake-up.
                 self.deferred_shell = None;
             } else if !self.state.overlay.is_modal() && self.state.prompt_available() {
                 self.deferred_shell = None;
-                if BackgroundShells::global().pending_notice_count(session) > 0 {
-                    self.start_auto_resume_turn();
-                }
+                self.start_auto_resume_turn();
             }
         }
     }

@@ -866,6 +866,7 @@ pub struct AgentRunner {
     /// One-shot guard: titling is attempted at most once per runner.
     pub(crate) title_attempted: Arc<AtomicBool>,
     turn_system_prompt: Option<Arc<TurnSystemPrompt>>,
+    directory_guidance: Option<Arc<super::cwd::DirectoryGuidance>>,
     saved_message: Option<Arc<SavedMessage>>,
     // Only names, never executable handles or schemas for denied tools.
     pub(super) denied_mcp: Arc<HashSet<String>>,
@@ -1049,6 +1050,18 @@ impl AgentRunner {
         source: impl Fn() -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.turn_system_prompt = Some(Arc::new(source));
+        self
+    }
+
+    /// Supply optional local instructions for the selected subdirectory.
+    /// Runs on a blocking worker for explicit steps offering read. The
+    /// host owns selection, authorization, bounds and redaction. Nothing
+    /// from the source is persisted in a message or inherited by a child.
+    pub fn with_directory_guidance(
+        mut self,
+        source: impl Fn(&std::path::Path) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.directory_guidance = Some(Arc::new(source));
         self
     }
 
@@ -1417,6 +1430,7 @@ impl AgentRunner {
             todos: Arc::new(std::sync::Mutex::new(None)),
             title_attempted: Arc::new(AtomicBool::new(false)),
             turn_system_prompt: None,
+            directory_guidance: None,
             saved_message: None,
             denied_mcp: Arc::default(),
             skill_mentions: None,
@@ -2398,6 +2412,16 @@ impl AgentRunner {
                 self.describe_checkpoint_work(&mut request, step_mode, assistant_id, &directory);
             }
             directory.describe(&config.workspace_root, &mut request.system_prompt);
+            if !config.cancel.is_cancelled() {
+                directory
+                    .describe_guidance(
+                        &config.workspace_root,
+                        self.directory_guidance.as_ref(),
+                        submitted.filter(|_| !report_only),
+                        &mut request,
+                    )
+                    .await;
+            }
 
             let responses_replay = |part: &MessagePart| matches!(part, MessagePart::ProviderReplay(record) if record.provider == "openai_responses");
             if !rejected_replay.is_empty() {

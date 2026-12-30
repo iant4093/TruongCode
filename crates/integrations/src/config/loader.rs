@@ -9,7 +9,7 @@ use super::agents::{load_custom_agents, CustomAgentDefinition};
 use super::auth::AuthStore;
 use super::commands::{load_commands, CommandDefinition};
 use super::error::ConfigError;
-use super::instructions::{load_instructions_for, Instructions, RootInstructions};
+use super::instructions::{load_instructions_for, DirectoryPolicy, Instructions, RootInstructions};
 use super::model::{catalog_for, resolve_model, ResolvedModel};
 use super::paths::ConfigPaths;
 use super::prompt::{load_system_prompt, SystemPrompt};
@@ -84,6 +84,18 @@ impl LoadedConfig {
         let files = self.instructions.files.clone();
         let workspace = workspace.to_owned();
         move || root.as_ref()?.refresh(&workspace, &files, &policy)
+    }
+
+    /// Read bounded instructions for one selected workspace subdirectory.
+    /// Missing or disallowed files yield no additional guidance. Both the
+    /// directory and file require an explicit current read grant.
+    pub fn directory_instructions(
+        &self,
+        workspace: &Path,
+    ) -> impl Fn(&Path, &DirectoryPolicy<'_>) -> Option<String> + Send + Sync + 'static {
+        let root = self.root_instructions.clone();
+        let workspace = workspace.to_owned();
+        move |folder, policy| root.as_ref()?.directory(&workspace, folder, policy)
     }
 
     /// An optional trusted (mode, primary) pair for a new, unconfigured chat.

@@ -21,6 +21,7 @@ import {
 import type { QuoteDraft } from '../lib/messageQuotes';
 import { reviewQuoteTarget, type ReviewCommentRequest } from '../lib/reviewCommentReveal';
 import { REVIEW_BACKUP_KEY } from '../lib/reviewRecovery';
+import { REVIEW_LAYOUT_KEY } from '../lib/reviewLayout';
 import { MAX_REVIEW_DRAFTS, MAX_REVIEW_DRAFT_LENGTH, type ReviewDraftMemory } from '../lib/reviewDrafts';
 
 vi.mock('../contract', async (importOriginal) => {
@@ -347,7 +348,15 @@ describe('ReviewPanel — line comment anchors + gutter (T77)', () => {
     expect(lineButton('new:4').getAttribute('aria-label')).toBe('Comment on line 4');
     expect(lineButton('old:2').getAttribute('aria-label')).toBe('Comment on line 2 (old)');
     expect(lineButton('old:2').getAttribute('title')).toBe('Add a comment on line 2');
-    // Every gutter button is a native button in the tab order (no roving tabindex).
+    // Every real line remains keyboard reachable through one tab stop.
+    const active = () => lineButtonKeys().filter(key => lineButton(key).tabIndex === 0);
+    expect(active()).toEqual(['new:1']);
+    lineButton('new:1').focus();
+    for (const key of ['old:2', 'new:2', 'new:3']) {
+      pressKey(document.activeElement as HTMLElement, 'ArrowDown');
+      expect(document.activeElement).toBe(lineButton(key));
+      expect(active()).toEqual([key]);
+    }
     expect(lineButton('new:3').tagName).toBe('BUTTON');
     expect(lineButton('new:3').tabIndex).toBe(0);
     // No line has a comment marker yet.
@@ -359,6 +368,119 @@ describe('ReviewPanel — line comment anchors + gutter (T77)', () => {
     expect(toggle.getAttribute('data-review-comment-total')).toBe('0');
     // T49 selection quote stays present and disabled without a selection.
     expect(container.querySelector<HTMLButtonElement>('[data-testid="review-quote-action"]')?.disabled).toBe(true);
+  });
+
+  it('enters a diff once, moves through real lines and opens only the focused note without saving it', async () => {
+    const changed = { ...OTHER_FILE, additions: 24, diff: [
+      '--- /dev/null', '+++ b/src/other.ts', '@@ -0,0 +1,24 @@',
+      ...Array.from({ length: 24 }, (_, i) => '+line ' + (i + 1)), '',
+    ].join('\n') };
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview([APP_FILE, GONE_FILE, changed]));
+    await renderPanel();
+    const pane = () => container.querySelector<HTMLElement>('[data-review-diff]')!;
+    const move = (key: string, target: string) => {
+      pressKey(document.activeElement as HTMLElement, key);
+      expect(document.activeElement).toBe(lineButton(target));
+      expect(lineButtonKeys().filter(k => lineButton(k).tabIndex === 0)).toEqual([target]);
+    };
+    pane().focus();
+    move('Enter', 'new:1');
+    move('ArrowUp', 'new:1');
+    move('ArrowDown', 'old:2');
+    pressKey(lineButton('old:2'), 'c');
+    expect(textarea().getAttribute('aria-label')).toBe('Comment on src/app.ts:2 (old)');
+    expect(document.activeElement).toBe(textarea());
+    move('Escape', 'old:2');
+    move('End', 'new:5');
+    move('ArrowDown', 'new:5');
+    move('Home', 'new:1');
+    click(row(changed.path));
+    pane().focus();
+    move('Enter', 'new:1');
+    move('PageDown', 'new:21');
+    move('PageDown', 'new:24');
+    move('PageUp', 'new:4');
+    pressKey(lineButton('new:4'), 'Enter');
+    expect(textarea().getAttribute('aria-label')).toBe('Comment on src/other.ts:4');
+    typeInto(textarea(), 'current note');
+    lineButton('new:4').focus();
+    move('ArrowDown', 'new:5');
+    pressKey(lineButton('new:5'), 'Enter', { shiftKey: true });
+    expect(textarea().value).toBe('current note');
+    expect(textarea().getAttribute('aria-label')).toBe('Comment on src/other.ts:4–5');
+    move('Escape', 'new:4');
+    click(row(GONE_FILE.path));
+    pane().focus();
+    move('Enter', 'old:1');
+    move('End', 'old:2');
+    pressKey(lineButton('old:2'), 'C');
+    expect(textarea().getAttribute('aria-label')).toBe('Comment on src/gone.ts:2 (old)');
+    expect(stored()).toEqual([]);
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
+
+  it('uses displayed pairs in a split hunk and reindexes the same cursor on a compact resize', async () => {
+    localStorage.setItem(REVIEW_LAYOUT_KEY, 'split');
+    await renderPanel();
+    const pane = container.querySelector<HTMLElement>('[data-review-diff]')!;
+    const resize = (width: number) => {
+      Object.defineProperty(pane, 'clientWidth', { configurable: true, value: width });
+      act(() => { window.dispatchEvent(new Event('resize')); });
+    };
+    resize(810);
+    expect(container.querySelector('[data-review-layout="split"]')).not.toBeNull();
+    lineButton('new:1').focus();
+    pressKey(lineButton('new:1'), 'ArrowDown');
+    expect(document.activeElement).toBe(lineButton('new:2'));
+    pressKey(lineButton('new:2'), 'ArrowLeft');
+    expect(document.activeElement).toBe(lineButton('old:2'));
+    pressKey(lineButton('old:2'), 'ArrowRight');
+    expect(document.activeElement).toBe(lineButton('new:2'));
+    pressKey(lineButton('new:2'), 'ArrowDown');
+    expect(document.activeElement).toBe(lineButton('new:3'));
+    pressKey(lineButton('new:3'), 'ArrowLeft');
+    expect(document.activeElement).toBe(lineButton('new:3'));
+    resize(480);
+    expect(container.querySelector('[data-review-layout="unified"]')).not.toBeNull();
+    expect(document.activeElement).toBe(lineButton('new:3'));
+    pressKey(lineButton('new:3'), 'ArrowUp');
+    pressKey(lineButton('new:2'), 'ArrowUp');
+    expect(document.activeElement).toBe(lineButton('old:2'));
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
+
+  it('retires a previous line on collapse, a delayed same-path refresh and a replacement chat', async () => {
+    await renderPanel();
+    const collapse = container.querySelector<HTMLButtonElement>('[aria-label="Collapse file"]')!;
+    const first = lineButton('new:4');
+    first.focus();
+    click(collapse);
+    expect(first.isConnected).toBe(false);
+    pressKey(first, 'c');
+    click(container.querySelector<HTMLButtonElement>('[aria-label="Expand file"]')!);
+    expect(lineButton('new:1').tabIndex).toBe(0);
+    const old = lineButton('old:2');
+    old.focus();
+    let finish!: (result: SessionReview) => void;
+    vi.mocked(reviewChanges).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await rerender({ refreshKey: 1 });
+    pressKey(old, 'c');
+    click(old);
+    expect(composerEl()).toBeNull();
+    await act(async () => finish(makeReview([{ ...APP_FILE, diff: APP_DIFF.replace('hi ', 'hello ') }])));
+    const current = lineButton('old:2');
+    expect(current).not.toBe(old);
+    expect(current.tabIndex).toBe(-1);
+    expect(lineButton('new:1').tabIndex).toBe(0);
+    current.focus();
+    vi.mocked(reviewChanges).mockResolvedValue({ ...REVIEW, session_id: SESSION_ID_2 });
+    await rerender({ sessionId: SESSION_ID_2 });
+    pressKey(current, 'Enter');
+    expect(composerEl()).toBeNull();
+    expect(lineButton('new:1').tabIndex).toBe(0);
+    expect(lineButton('old:2').tabIndex).toBe(-1);
+    expect(stored()).toEqual([]);
   });
 
   it('anchors old-side comments to removed lines (including a deleted file) and keeps sides separate', async () => {
@@ -2015,6 +2137,40 @@ describe('ReviewPanel Comment on selected lines', () => {
     selection.setBaseAndExtent(last, last.childNodes.length, first, 0);
     act(() => { document.dispatchEvent(new Event('selectionchange')); });
   }
+
+  it.each(['quote', 'comment'])('retires a pressed %s immediately on refresh, including byte-identical results', async kind => {
+    await renderPanel();
+    select('new:2', 'new:4');
+    const target = kind === 'quote' ? quote : control;
+    const previous = target();
+    expect(previous.disabled).toBe(false);
+    act(() => { previous.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true })); });
+    let finish!: (result: SessionReview) => void;
+    vi.mocked(reviewChanges).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await rerender({ refreshKey: 1 });
+    expect(container.querySelector('[data-review-diff]')).toBeNull();
+    expect(quote().disabled).toBe(true);
+    expect(control().disabled).toBe(true);
+    await act(async () => finish(REVIEW));
+    expect(quote().disabled).toBe(true);
+    expect(control().disabled).toBe(true);
+    select('new:2', 'new:4');
+    expect(target().disabled).toBe(false);
+    click(previous);
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(composerEl()).toBeNull();
+    expect(window.getSelection()?.isCollapsed).toBe(false);
+    click(target());
+    if (kind === 'quote') {
+      expect(onQuote).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ detail: PATH + ':2-4 (new)' }));
+      expect(composerEl()).toBeNull();
+    } else {
+      expect(textarea().getAttribute('aria-label')).toBe('Comment on src/app.ts:2–4');
+      expect(onQuote).not.toHaveBeenCalled();
+    }
+    expect(reviewChanges).toHaveBeenCalledTimes(2);
+    expect(stored()).toEqual([]);
+  });
 
   it('offers an accessible header action, opens a blank composer and keeps saving explicit', async () => {
     await renderPanel();

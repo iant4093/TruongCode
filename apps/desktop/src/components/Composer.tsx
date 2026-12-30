@@ -470,6 +470,7 @@ function ComposerImpl({
   viewport,
   composeTarget,
   ownsDictation,
+  ownsFileLookup,
   mcpSkillSignal,
   sessionId,
   value,
@@ -602,6 +603,8 @@ function ComposerImpl({
   composeTarget?: Ref<ComposeTarget>;
   /** Issued only to a primary prompt. Changes on every owner or input revision. */
   ownsDictation?: () => boolean;
+  /** Only for workspace file names. All edits and reads remain menu-bound. */
+  ownsFileLookup?: () => boolean;
   /** Only main, active chat editors may request the native MCP listing. */
   mcpSkillSignal?: number;
   onChange: (next: string, media?: MediaChange, directory?: DirectoryEdit) => void;
@@ -827,6 +830,7 @@ function ComposerImpl({
   const referenceRead = reference?.read;
   const [workspaceReview, setWorkspaceReview] = useState<WorkspaceReview | null>(null);
   const reviewButton = useRef<HTMLButtonElement>(null);
+  const filePress = useRef<object | null>(null);
   const reviewPress = useRef<{ request: object; path: string } | null>(null);
   const referenceFocus = useRef<HTMLElement | null>(null);
   const [attachmentBusy, setAttachmentBusy] = useState<'image' | 'document' | 'recording' | 'context' | null>(null);
@@ -1234,7 +1238,7 @@ function ComposerImpl({
   }, [localSkills, mcpSkills.rows]);
   const fileSearch = useComposerFiles({
     field: textareaRef, workspace: workspacePath, owner: searchOwner, current: currentPrompt,
-    trigger: mentioning && !literal && !exactSession ? trigger : null,
+    lookupCurrent: ownsFileLookup, trigger: mentioning && !literal && !exactSession ? trigger : null,
   });
   // After success the fresh query replaces the small menu sample. A removed
   // match must not be reintroduced by an older list or by a late response.
@@ -1395,10 +1399,14 @@ function ComposerImpl({
     trigger.query.length <= 528 && !workspaceMention(trigger.query) &&
     !!composerFileQuery(workspacePath, trigger.query.slice(0, hash));
   const missingSession = !!exactSession && !items.length;
-  const unresolvedMention = missingSession || invalidRange || (!items.length && (fileSearch.incomplete || mcpSkills.loading));
   const checkingSkills = mcpSkills.loading && items.length === 0;
   const mentionEmpty = !missingSession && !invalidRange && !changedChoice && !fileSearch.hint &&
     !checkingSkills && mentioning && items.length === 0;
+  // An empty scoped lookup still owns the completion keys. A plain @
+  // without a search and a dismissed list keep normal submission behavior.
+  const noFileMatches = mentionEmpty && fileSearch.paths !== undefined;
+  const unresolvedMention = missingSession || invalidRange || noFileMatches ||
+    (!items.length && (fileSearch.incomplete || mcpSkills.loading));
   const popupOpen = trigger !== null && (items.length > 0 || mentioning || changedChoice);
   const choice = items[active];
   const reviewPath = choice?.kind === 'file' && !choice.path.includes('#') && fileSearch.review &&
@@ -2915,7 +2923,9 @@ function ComposerImpl({
     // steer or history recall. Require a new choice, an edit or Escape.
     const guarded = changedChoice || unresolvedMention || editingSelection;
     const accepts = submitting || (event.key === 'Tab' && !event.shiftKey);
-    if (isCatalog(choice) && accepts && (event.altKey || event.metaKey || event.ctrlKey)) {
+    // Enter and Tab can accept a row even when composerKey ignores AltGraph.
+    if (accepts && ((popupOpen && event.getModifierState('AltGraph')) ||
+        (isCatalog(choice) && (event.altKey || event.metaKey || event.ctrlKey)))) {
       event.preventDefault();
       event.stopPropagation();
       return;
@@ -3151,10 +3161,15 @@ function ComposerImpl({
       },
       onPointerDown: (event: PointerEvent) => {
         if (event.button !== 0) return;
+        filePress.current = item.kind === 'file' ? fileSearch.action : null;
         popupPointer.current = { x: event.clientX, y: event.clientY };
         highlight(index);
       },
+      onPointerCancel: () => { filePress.current = null; },
       onClick: (event: MouseEvent) => {
+        const pressed = filePress.current;
+        filePress.current = null;
+        if (event.detail && item.kind === 'file' && pressed !== fileSearch.action) return;
         if (event.detail === 0 || (popupChoice && selected)) selectItem(index);
       },
     } as const;
@@ -3373,6 +3388,7 @@ function ComposerImpl({
           {mentionEmpty ? (
             <div id={listId + "-empty"} className="composer-popup-empty" role="presentation">
               {mentionEmptyLabel(mentionSkills, mentionSessions, mentionAgents, choices.length > 0)}
+              {noFileMatches && '. Press Esc to keep this as text.'}
             </div>
           ) : showMentionSections ? (
             mentionGroups.map((group) => (

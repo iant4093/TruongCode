@@ -375,6 +375,17 @@ export function extractReviewDiffSelectionText(range: Range): string {
   }
 }
 
+/** Copy preserves indentation, blank lines and trailing spaces. Never fall
+ * back to a fragment's textContent, which can include comment controls. */
+export function copyReviewPassage(range: Range): string {
+  try {
+    return reviewPassage(range).chunks.map(({ element, text }) =>
+      element.hasAttribute('data-review-blank') ? '' : text).join('\n');
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Resolve the current (or supplied) document selection to a Review quote when
  * both endpoints sit in diff text inside the same Review diff pane and file.

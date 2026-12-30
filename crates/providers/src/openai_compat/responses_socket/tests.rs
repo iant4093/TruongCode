@@ -97,7 +97,10 @@ async fn begin(
     url: &str,
     request: CompletionRequest,
 ) -> ProviderStream {
-    let (endpoint, protocol, body) = provider.prepare(&request, false).unwrap();
+    let (endpoint, protocol, mut body) = provider.prepare(&request, false).unwrap();
+    let plan = provider
+        .stage_tool_additions(&endpoint, &request, &mut body)
+        .map(Box::new);
     let key = eligible("openai", &endpoint, &request, &body).unwrap();
     let pool = provider.socket.as_ref().unwrap();
     let connection = timeout(LIMIT, pool.acquire(key, url, TOKEN, provider.timeouts))
@@ -105,7 +108,8 @@ async fn begin(
         .unwrap()
         .unwrap()
         .unwrap();
-    connection.start(provider, protocol, body).await.unwrap()
+    let stream = connection.start(provider, protocol, body).await.unwrap();
+    provider.tool_history.watch(stream, plan)
 }
 
 #[test]
@@ -826,5 +830,58 @@ async fn no_replay_after_a_first_event_usage_ambiguous_failure_or_second_cache_m
             .iter()
             .any(|item| matches!(item, Ok(StreamChunk::ToolCallStart { .. }))));
     }
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_updates_resend_the_full_change_then_reuse_its_exact_socket_prefix() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = url(&listener);
+    let worker = tokio::spawn(async move {
+        let mut socket = open(&listener).await;
+        let first = incoming(&mut socket).await;
+        send(
+            &mut socket,
+            completed("resp_first", json!([function("a")])),
+            &first["stream_id"],
+        )
+        .await;
+        let change = incoming(&mut socket).await;
+        assert_eq!(change["tools"], first["tools"]);
+        assert_eq!(change["input"][2]["call_id"], "a");
+        assert_eq!(change["input"][3]["type"], "additional_tools");
+        assert_eq!(change["input"][3]["tools"][0]["name"], "glob");
+        send(
+            &mut socket,
+            completed("resp_second", json!([function("b")])),
+            &change["stream_id"],
+        )
+        .await;
+        let suffix = raw_incoming(&mut socket).await;
+        check_tail(&suffix, "resp_second", "b");
+        send(&mut socket, missing(), &suffix["stream_id"]).await;
+        let recovery = incoming(&mut socket).await;
+        assert_eq!(recovery["input"][3], change["input"][3]);
+        assert_eq!(recovery["input"][5]["call_id"], "b");
+        assert_eq!(recovery["input"].as_array().unwrap().len(), 6);
+        send(
+            &mut socket,
+            completed("resp_third", json!([function("c")])),
+            &recovery["stream_id"],
+        )
+        .await;
+    });
+    let provider = client();
+    let id = Uuid::new_v4();
+    let mut req = tool_request(id);
+    req.model_id = "gpt-6.3-astra".into();
+    for call in ["a", "b"] {
+        let proof = run_calls(&provider, &endpoint, &req).await;
+        append(&mut req, id, call, proof);
+        if call == "a" {
+            req.tools.push(crate::tool_updates::tests::tool("glob"));
+        }
+    }
+    run_calls(&provider, &endpoint, &req).await;
     worker.await.unwrap();
 }

@@ -49,6 +49,19 @@ impl DirectoryPin {
         self.0.id()
     }
 
+    /// Start from the verified workspace handle and refuse links at
+    /// every step. Never create a directory while looking up guidance.
+    pub(in crate::config) fn instruction_child(self, relative: &Path) -> io::Result<Self> {
+        let mut dir = self.0;
+        for part in relative.components() {
+            let Component::Normal(name) = part else {
+                return Err(invalid());
+            };
+            dir = dir.child(name, false)?;
+        }
+        Ok(Self(dir))
+    }
+
     pub(in crate::config) fn read_instruction(
         &self,
         name: &OsStr,

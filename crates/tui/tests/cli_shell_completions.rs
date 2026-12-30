@@ -310,6 +310,7 @@ probe --log-level=
             "{shell}"
         );
         assert!(result[1].contains("--title") && !result[1].contains("--max-count"));
+        assert!(result[1].contains("--name"), "{shell}");
         for row in &result[2..5] {
             assert_eq!(row, &result[1], "{shell}");
         }

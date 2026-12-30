@@ -369,3 +369,358 @@ async fn global_specific_and_late_denials_remove_even_a_pinned_root_configuratio
         chat.runtime.shutdown().await;
     }
 }
+
+impl Chat {
+    fn select_dir(&self, folder: &str) {
+        assert!(self
+            .runtime
+            .repository
+            .set_manual_directory(self.owner.id, &self.runtime.workspace_key, folder)
+            .unwrap());
+    }
+}
+
+#[tokio::test]
+async fn manual_directory_guidance_follows_selection_edits_fallback_and_reset_only_on_the_wire() {
+    let chat = Chat::new("allow").await;
+    let main = chat.runtime.runner_for(&chat.owner);
+    let sub = chat.runtime.workspace_root.join("lib/inner");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(
+        sub.parent().unwrap().join("AGENTS.md"),
+        "UNVISITED_PARENT_GUIDANCE",
+    )
+    .unwrap();
+    fs::write(sub.join("CLAUDE.md"), "NESTED_FALLBACK").unwrap();
+    fs::write(sub.join("AGENTS.md"), "NESTED_PRIMARY").unwrap();
+    for (change, folder, marker) in [
+        ("initial", ".", ""),
+        ("manual", "lib/inner", "NESTED_PRIMARY"),
+        ("edit", "lib/inner", "NESTED_EDITED"),
+        ("remove", "lib/inner", "NESTED_FALLBACK"),
+        ("reset", ".", ""),
+    ] {
+        match change {
+            "edit" => fs::write(sub.join("AGENTS.md"), "NESTED_EDITED").unwrap(),
+            "remove" => fs::remove_file(sub.join("AGENTS.md")).unwrap(),
+            _ => chat.select_dir(folder),
+        }
+        main.run_turn("which style applies?").await.unwrap();
+        let request = chat.recorder.last();
+        let prompt = &request.system_prompt;
+        assert_eq!(
+            prompt.contains("Current working directory (path data)"),
+            folder != "."
+        );
+        assert!(prompt.contains("STARTUP_PROJECT"));
+        assert!(!prompt.contains("UNVISITED_PARENT_GUIDANCE"));
+        assert_eq!(
+            prompt.matches("NESTED_").count(),
+            usize::from(!marker.is_empty())
+        );
+        if !marker.is_empty() {
+            let file = if change == "remove" {
+                "CLAUDE.md"
+            } else {
+                "AGENTS.md"
+            };
+            assert!(
+                prompt.ends_with(&format!("Instructions from: lib/inner/{file}\n{marker}")),
+                "{change}"
+            );
+        }
+        assert!(!serde_json::to_string(&request.messages)
+            .unwrap()
+            .contains("NESTED_"));
+    }
+    let saved = main.config().store.load_messages(chat.owner.id).unwrap();
+    assert!(!serde_json::to_string(&saved).unwrap().contains("NESTED_"));
+    chat.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_directory_guidance_needs_live_read_access_and_a_current_unarchived_owner() {
+    let chat = Chat::new("allow").await;
+    let sub = chat.runtime.workspace_root.join("inner");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("AGENTS.md"), "NESTED_ONLY").unwrap();
+    chat.select_dir("inner");
+    for name in ["review", "disabled", "restricted", "ask"] {
+        let runner = chat.runtime.runner_for_agent(&chat.owner, Some(name));
+        runner.run_turn("what applies").await.unwrap();
+        assert_eq!(
+            chat.recorder.last().system_prompt.contains("NESTED_ONLY"),
+            name == "review",
+            "{name}"
+        );
+    }
+    let main = chat.runtime.runner_for(&chat.owner);
+    let source = chat
+        .runtime
+        .directory_source(&chat.owner, None, main.config());
+    assert!(source(&sub).is_some());
+    assert!(source(&chat.runtime.workspace_root).is_none());
+    chat.select_dir(".");
+    assert!(source(&sub).is_none());
+    chat.select_dir("inner");
+    chat.runtime
+        .repository
+        .set_session_archived(chat.owner.id, true)
+        .unwrap();
+    assert!(source(&sub).is_none());
+    chat.runtime.shutdown().await;
+
+    for read in ["ask", "deny"] {
+        let chat = Chat::new(read).await;
+        let sub = chat.runtime.workspace_root.join("inner");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("AGENTS.md"), "NESTED_ONLY").unwrap();
+        chat.select_dir("inner");
+        let runner = chat.runtime.runner_for(&chat.owner);
+        runner.run_turn("test").await.unwrap();
+        assert!(!chat.recorder.last().system_prompt.contains("NESTED_ONLY"));
+        chat.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn manual_directory_guidance_skips_unreadable_and_linked_files_without_a_fallback() {
+    let chat = Chat::new("allow").await;
+    let sub = chat.runtime.workspace_root.join("inner");
+    fs::create_dir(&sub).unwrap();
+    let path = sub.join("AGENTS.md");
+    fs::write(sub.join("CLAUDE.md"), "NESTED_FALLBACK").unwrap();
+    chat.select_dir("inner");
+    let main = chat.runtime.runner_for(&chat.owner);
+    let source = chat
+        .runtime
+        .directory_source(&chat.owner, None, main.config());
+    assert!(source(&sub).is_some());
+    for value in [
+        vec![0xff; 80],
+        vec![0; 80],
+        vec![b'x'; 12 * 1024 + 1],
+        b"line\n".repeat(81),
+    ] {
+        fs::write(&path, value).unwrap();
+        assert!(source(&sub).is_none());
+    }
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(&chat.agent, &path).unwrap();
+    assert!(source(&sub).is_none());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&chat.agent, &path).unwrap();
+        assert!(source(&sub).is_none());
+    }
+    chat.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_directory_guidance_rechecks_policy_and_masks_private_values() {
+    let mut chat = Chat::new("allow").await;
+    let sub = chat.runtime.workspace_root.join("inner");
+    fs::create_dir(&sub).unwrap();
+    let secret = "synthetic-local-test-setting-1234";
+    chat.runtime.env_secret_provider = Some(Arc::new(
+        opencode_tools::env_secrets::StaticEnvSecrets::from_pairs([("SETTING", secret)]),
+    ));
+    fs::write(sub.join("AGENTS.md"), format!("LOCAL_PATTERN {secret}")).unwrap();
+    fs::write(sub.join("CLAUDE.md"), "LOCAL_FALLBACK").unwrap();
+    chat.select_dir("inner");
+    let runner = chat.runtime.runner_for(&chat.owner);
+    runner.run_turn("first").await.unwrap();
+    let request = chat.recorder.last();
+    assert!(request.system_prompt.contains("LOCAL_PATTERN"));
+    assert!(!request.system_prompt.contains(secret));
+    chat.runtime
+        .permission_engine
+        .add_rule(PermissionRule {
+            action: PermissionAction::Read,
+            pattern: "inner/AGENTS.md".into(),
+            effect: PermissionEffect::Deny,
+            scope: PermissionScope::Global,
+        })
+        .unwrap();
+    runner.run_turn("second").await.unwrap();
+    let prompt = chat.recorder.last().system_prompt;
+    assert!(!prompt.contains("LOCAL_PATTERN") && !prompt.contains("LOCAL_FALLBACK"));
+    chat.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_directory_guidance_detects_permission_revocation_before_returning_bytes() {
+    let chat = Chat::new("allow").await;
+    let root = &chat.runtime.workspace_root;
+    let folder = root.join("inner");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("AGENTS.md"), "LOCAL_CONTENT").unwrap();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = count.clone();
+    let source = chat.runtime.loaded.directory_instructions(root);
+    let policy = move |logical: &Path, _: &Path| {
+        if logical.ends_with("AGENTS.md")
+            && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
+        {
+            PermissionEffect::Deny
+        } else {
+            PermissionEffect::Allow
+        }
+    };
+    assert!(source(&folder, &policy).is_none());
+    assert!(count.load(std::sync::atomic::Ordering::SeqCst) > 1);
+    assert!(source(&root.join("../config"), &policy).is_none());
+    #[cfg(unix)]
+    {
+        let alias = root.join("other");
+        std::os::unix::fs::symlink(&folder, &alias).unwrap();
+        let allowed = |path: &Path| source(path, &|_, _| PermissionEffect::Allow);
+        assert!(allowed(&alias).is_none());
+        assert!(allowed(&folder).is_some());
+    }
+    chat.runtime.shutdown().await;
+}
+
+#[derive(Default)]
+struct ChangeFolder(Mutex<Vec<CompletionRequest>>);
+
+#[async_trait::async_trait]
+impl Provider for ChangeFolder {
+    fn name(&self) -> &str {
+        "offline"
+    }
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> std::result::Result<ProviderStream, ProviderError> {
+        let mut requests = self.0.lock().unwrap();
+        requests.push(request);
+        let parts = if requests.len() == 1 {
+            vec![
+                StreamChunk::ToolCallStart {
+                    call_id: "move".into(),
+                    name: "cd".into(),
+                },
+                StreamChunk::ToolCallArgsDelta {
+                    call_id: "move".into(),
+                    delta: r#"{"path":"../next"}"#.into(),
+                },
+                StreamChunk::Done {
+                    stop_reason: "tool_calls".into(),
+                },
+            ]
+        } else {
+            vec![
+                StreamChunk::TextDelta("finished".into()),
+                StreamChunk::Done {
+                    stop_reason: "stop".into(),
+                },
+            ]
+        };
+        Ok(Box::pin(futures::stream::iter(parts.into_iter().map(Ok))))
+    }
+}
+
+#[tokio::test]
+async fn an_agent_directory_change_replaces_guidance_on_the_next_step_of_the_same_turn() {
+    let mut chat = Chat::new("allow").await;
+    let provider = Arc::new(ChangeFolder::default());
+    chat.runtime.provider = provider.clone();
+    for (dir, instruction) in [("first", "FIRST_LOCAL"), ("next", "NEXT_LOCAL")] {
+        let sub = chat.runtime.workspace_root.join(dir);
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("AGENTS.md"), instruction).unwrap();
+    }
+    chat.select_dir("first");
+    let runner = chat.runtime.runner_for(&chat.owner);
+    runner.run_turn("go to the other directory").await.unwrap();
+    {
+        let requests = provider.0.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].system_prompt.ends_with("FIRST_LOCAL"));
+        assert!(requests[1].system_prompt.ends_with("NEXT_LOCAL"));
+        assert!(!requests[1].system_prompt.contains("FIRST_LOCAL"));
+        let messages = serde_json::to_string(&requests[1].messages).unwrap();
+        assert!(messages.contains("Working directory from the next step: "));
+        assert!(!messages.contains("NEXT_LOCAL"));
+    }
+    let path = chat.runtime.workspace_root.join("next/AGENTS.md");
+    fs::write(&path, "EDITED_LOCAL").unwrap();
+    runner.run_turn("edited").await.unwrap();
+    fs::remove_file(&path).unwrap();
+    runner.run_turn("removed").await.unwrap();
+    chat.select_dir(".");
+    runner.run_turn("reset").await.unwrap();
+    {
+        let requests = provider.0.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[2].system_prompt.ends_with("EDITED_LOCAL"));
+        for request in &requests[2..] {
+            let wire = serde_json::to_string(&request.messages).unwrap();
+            assert!(wire.contains("Working directory from the next step: "));
+            assert!(!wire.contains("NEXT_LOCAL") && !wire.contains("EDITED_LOCAL"));
+            assert!(!request.system_prompt.contains("NEXT_LOCAL"));
+        }
+        for request in &requests[3..] {
+            assert!(!request.system_prompt.contains("EDITED_LOCAL"));
+        }
+    }
+    let history = runner.config().store.load_messages(chat.owner.id).unwrap();
+    let saved = serde_json::to_string(&history).unwrap();
+    assert_eq!(saved.matches("NEXT_LOCAL").count(), 1);
+    assert!(!saved.contains("EDITED_LOCAL"));
+    chat.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn directory_guidance_follows_persisted_restrictions_from_a_second_window() {
+    for change in ["project", "saved", "agent"] {
+        let chat = Chat::new("allow").await;
+        let sub = chat.runtime.workspace_root.join("inner");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("AGENTS.md"), "SELECTED_NESTED").unwrap();
+        chat.select_dir("inner");
+        let runner = chat.runtime.runner_for_agent(&chat.owner, Some("review"));
+        runner.run_turn("first").await.unwrap();
+        assert!(chat
+            .recorder
+            .last()
+            .system_prompt
+            .contains("SELECTED_NESTED"));
+        let paths = &chat.runtime.loaded.paths;
+        match change {
+            "project" => {
+                fs::write(&paths.project_config, "[permissions]\nread = \"deny\"\n").unwrap()
+            }
+            "agent" => fs::write(
+                chat.runtime
+                    .workspace_root
+                    .join(".opencode/agents/review.md"),
+                "---\nmode: primary\ntools: grep\n---\nRESTRICTED",
+            )
+            .unwrap(),
+            _ => {
+                chat.runtime
+                    .repository
+                    .upsert_approval(
+                        &chat.runtime.workspace_key,
+                        PermissionAction::Read,
+                        "inner/AGENTS.md",
+                        PermissionEffect::Deny,
+                    )
+                    .unwrap();
+            }
+        }
+        runner.run_turn("second").await.unwrap();
+        assert!(
+            !chat
+                .recorder
+                .last()
+                .system_prompt
+                .contains("SELECTED_NESTED"),
+            "{change}"
+        );
+        chat.runtime.shutdown().await;
+    }
+}

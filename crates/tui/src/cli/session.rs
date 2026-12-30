@@ -119,9 +119,9 @@ impl SessionArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 struct ArchiveArgs {
-    /// Top-level session in the current workspace.
-    #[arg(value_name = "UUID")]
-    id: Uuid,
+    /// Top-level session UUID or exact local name in the current workspace.
+    #[arg(value_name = "UUID|ses_NAME")]
+    id: super::LaunchSession,
     /// Emit the session ID and resulting archive status as JSON.
     #[arg(long)]
     json: bool,
@@ -427,14 +427,29 @@ fn apply_rename(
 
 fn archive_command(args: ArchiveArgs, archived: bool) -> Result<i32, CliError> {
     let workspace = runtime::current_workspace_root()?;
-    let repo = existing_repository(&runtime::config_paths(&workspace)?)?
-        .ok_or_else(|| unavailable(args.id))?;
-    set_archived(&repo, args.id, &normalize_path(&workspace), archived)?;
+    let missing = || match &args.id {
+        super::LaunchSession::Id(id) => unavailable(*id),
+        super::LaunchSession::Named(_) => CliError::Message(
+            "Choose a named top-level session in this workspace. That name is unavailable.".into(),
+        ),
+    };
+    let repo = existing_repository(&runtime::config_paths(&workspace)?)?.ok_or_else(missing)?;
+    let key = normalize_path(&workspace);
+    let id = match &args.id {
+        super::LaunchSession::Id(id) => {
+            set_archived(&repo, *id, &key, archived)?;
+            *id
+        }
+        super::LaunchSession::Named(name) => repo
+            .set_named_session_archived(name, &key, archived)
+            .map_err(|_| history_unavailable())?
+            .ok_or_else(missing)?,
+    };
     let receipt = if args.json {
-        json!({"session_id": args.id, "archived": archived}).to_string()
+        json!({"session_id": id, "archived": archived}).to_string()
     } else {
         let action = if archived { "Archived" } else { "Unarchived" };
-        format!("{action} local session {}.", args.id)
+        format!("{action} local session {id}.")
     };
     let failed = if archived {
         "The chat was archived but printing failed. Check session list --archived --full before retrying."

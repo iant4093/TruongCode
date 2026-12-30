@@ -8,6 +8,8 @@ import { workspaceBasename } from '../lib/view';
 export interface SessionPreviewTab extends TabView {
   /** Only the owning workspace from already loaded session metadata. */
   workspacePath?: string;
+  /** An explicit re-selection can touch the active tab without changing its id. */
+  lastUsedAt?: number;
 }
 
 type LocalRow = Pick<SessionDto, 'id' | 'title'>;
@@ -50,6 +52,64 @@ const SWITCH_MS = 500;
 function blocked(anchor: HTMLElement): boolean {
   return document.hidden || !anchor.isConnected || !!anchor.closest('[inert], [hidden]') ||
     !!document.querySelector('[role="menu"], [aria-modal="true"]');
+}
+
+// Bounds include shell zoom. scrollLeft is in the strip's own CSS pixels,
+// and scrolling a parent would move unrelated workbench content.
+function revealTab(strip: HTMLElement | null, preferFocus = false) {
+  if (!strip || strip.hasAttribute('data-tab-dragging') || !strip.clientWidth ||
+      strip.scrollWidth <= strip.clientWidth) return;
+  const focused = preferFocus && strip.contains(document.activeElement)
+    ? document.activeElement?.closest<HTMLElement>('[role="tab"]') : null;
+  const tab = focused ?? strip.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+  if (!tab) return;
+  const bounds = strip.getBoundingClientRect();
+  const row = tab.getBoundingClientRect();
+  const zoom = strip.currentCSSZoom || (strip.offsetWidth && bounds.width / strip.offsetWidth);
+  if (!zoom) return;
+  if (row.left < bounds.left) strip.scrollLeft -= Math.ceil((bounds.left - row.left) / zoom);
+  else if (row.right > bounds.right) strip.scrollLeft += Math.ceil((row.right - bounds.right) / zoom);
+}
+
+/** Follow selection and reordering. Ordinary chat updates and manual browsing
+ * leave the scroll position alone, even when the active tab is out of view. */
+export function useSessionTabReveal(tabs: readonly SessionPreviewTab[]) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const index = tabs.findIndex((tab) => tab.active);
+  const activeTab = index < 0 ? null : tabs[index];
+  const id = activeTab?.id, used = activeTab?.lastUsedAt, count = tabs.length;
+  const previous = useRef({ id, used, count });
+  useLayoutEffect(() => {
+    const strip = scrollRef.current;
+    const prior = previous.current;
+    const selected = id !== prior.id || used !== prior.used;
+    // An inactive close can shift the active index while someone is
+    // browsing the other end of the strip. Keep that position intact.
+    if (selected || count === prior.count || strip?.contains(document.activeElement)) {
+      revealTab(strip, !selected);
+    }
+    previous.current = { id, used, count };
+  }, [id, used, index, count]);
+
+  const hasTabs = tabs.length > 0;
+  useLayoutEffect(() => {
+    const strip = scrollRef.current;
+    if (!strip || !hasTabs) return;
+    let width = strip.clientWidth;
+    const resize = () => {
+      if (width === strip.clientWidth) return;
+      width = strip.clientWidth;
+      revealTab(strip, true);
+    };
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', resize);
+      return () => window.removeEventListener('resize', resize);
+    }
+    const observer = new ResizeObserver(resize);
+    observer.observe(strip);
+    return () => observer.disconnect();
+  }, [hasTabs]);
+  return { activeTab, scrollRef };
 }
 
 // The active tab is the normal Tab stop. Let keyboard users inspect the other
@@ -157,9 +217,9 @@ export function useSessionTabPreview(tabs: readonly SessionPreviewTab[], disable
       },
       onPointerLeave: (event) => leave(event.currentTarget, false),
       onFocus(event) {
-        if (event.currentTarget === event.target && event.target.matches(':focus-visible')) {
-          enter(entry, event.currentTarget, true);
-        }
+        if (!event.target.matches(':focus-visible')) return;
+        revealTab(event.currentTarget.parentElement, true);
+        if (event.currentTarget === event.target) enter(entry, event.currentTarget, true);
       },
       onBlur: (event) => leave(event.currentTarget, true),
       onKeyDownCapture: disabled ? undefined : focusNeighbor,

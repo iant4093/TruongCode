@@ -471,3 +471,215 @@ async fn native_shell_count_disappears_when_list_or_individual_access_is_revoked
     assert!(server.turn_requests().is_empty());
     server.shutdown();
 }
+
+#[tokio::test]
+async fn shell_activity_revalidates_saved_denials_and_current_chat_before_click_or_list() {
+    use crate::tui::mini::tests::measured_footer;
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        for change in ["list", "item", "project", "archive", "requester"] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            fixture.write_global_config(ALLOW);
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini.then_some(0);
+            let entry = register(host.session_id, host.runtime.workspace_root.clone());
+            assert!(host.sync_shell_activity());
+            assert!(screen(&mut host).contains("1 shell"));
+            if mini {
+                assert!(measured_footer(&host.state, 120).contains("1 shell active"));
+            }
+            let x = hit(&mut host, "1 shell");
+            host.handle_terminal_event(event(Down(Left), x)).await;
+            narrow_jobs(&mut host, &fixture, &entry, change);
+            host.handle_terminal_event(event(Up(Left), x)).await;
+            assert!(
+                host.state.overlay.is_none() && host.job_review.is_none(),
+                "{change}"
+            );
+            host.sync_shell_activity();
+            assert!(host.state.running_shells().is_none(), "{change}");
+            assert!(!screen(&mut host).contains("1 shell"));
+            if mini {
+                assert!(!measured_footer(&host.state, 120).contains("shell"));
+            }
+            submit_draft(&mut host, "/jobs").await;
+            assert!(
+                host.job_review.is_none() && host.state.pending_permission.is_none(),
+                "{change}"
+            );
+            assert!(panel(&host).rows.is_empty() && panel(&host).output.is_none());
+            assert!(!screen(&mut host).contains(entry.id()));
+            assert!(entry.kill_reason().is_none() && !entry.notice_claimed());
+            finish(&entry);
+            host.runtime.shutdown().await;
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn visible_pending_shell_results_open_only_the_same_authorized_list() {
+    use crate::tui::mini::tests::measured_footer;
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(0);
+        host.state.composer.set_text("untouched");
+        let session = host.session_id;
+        let running = register(session, host.runtime.workspace_root.clone());
+        let pending = finish_shell(&host, "PRIVATE_SHELL_CONTENT\n", false);
+        let nested = register(session, host.runtime.workspace_root.join("nested"));
+        let complete = |entry: &ShellEntry| {
+            entry.finish(ShellCompletion {
+                status: ShellStatus::Exited,
+                exit_code: Some(37),
+                signal: None,
+                completed_at: opencode_core::now_millis(),
+            })
+        };
+        complete(&nested);
+        assert!(host.sync_shell_activity());
+        assert!(host.state.shell_results().is_none());
+        let x = hit(&mut host, "1 shell");
+        host.handle_terminal_event(event(Down(Left), x)).await;
+        complete(&running);
+        host.handle_terminal_event(event(Up(Left), x)).await;
+        assert!(host.state.overlay.is_none() && host.job_review.is_none());
+        assert!(host.state.running_shells().is_none());
+        assert_eq!(host.state.shell_results(), Some(2));
+        let visible = screen(&mut host);
+        assert!(visible.contains("2 shell results"), "{visible}");
+        assert!(!fork_picker::draw(&mut host, 22, 10).contains("shell"));
+        let native = if mini {
+            measured_footer(&host.state, 120)
+        } else {
+            String::new()
+        };
+        if mini {
+            assert!(native.contains("2 shell results   /jobs"));
+        }
+        for hidden in [
+            running.id(),
+            pending.id(),
+            nested.id(),
+            "TUI_AUTO_DONE",
+            "PRIVATE_",
+            "exit 37",
+            "sensitiveFlag",
+        ] {
+            assert!(!visible.contains(hidden) && !native.contains(hidden));
+        }
+        let x = hit(&mut host, "2 shell results");
+        host.handle_terminal_event(event(Down(Left), x)).await;
+        assert_eq!(hit(&mut host, "2 shell results"), x);
+        host.handle_terminal_event(event(Up(Left), x)).await;
+        settle(&mut host).await;
+        let shown = screen(&mut host);
+        assert!(shown.contains(pending.id()) && shown.contains(running.id()));
+        assert!(!shown.contains(nested.id()) && !shown.contains("PRIVATE_"));
+        assert!(panel(&host).output.is_none() && panel(&host).confirm.is_none());
+        key(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "untouched");
+        assert!(!pending.notice_claimed() && !running.notice_claimed());
+        assert!(running.claim_notice());
+        host.sync_shell_activity();
+        let x = hit(&mut host, "1 shell result");
+        host.handle_terminal_event(event(Down(Left), x)).await;
+        assert!(pending.claim_notice());
+        let replacement = finish_shell(&host, "PRIVATE_REPLACEMENT\n", false);
+        host.handle_terminal_event(event(Up(Left), x)).await;
+        assert!(host.state.overlay.is_none() && host.job_review.is_none());
+        assert_eq!(host.state.shell_results(), Some(1));
+        assert!(replacement.claim_notice());
+        assert!(host.sync_shell_activity());
+        assert!(host.state.visible_shells().is_none());
+        BackgroundShells::global().remove_finished(session);
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn shell_results_do_not_flash_for_auto_resume_or_its_debounced_batch() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("auto_resume=true\n[permissions]\nshell=\"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(0);
+        let normal = finish_shell(&host, "PRIVATE_NORMAL\n", false);
+        assert!(!host.sync_shell_activity());
+        assert!(host.state.visible_shells().is_none() && normal.claim_notice());
+        ctrl(&mut host, 'p').await;
+        assert!(screen(&mut host).contains("Commands"));
+        let held = finish_shell(&host, "PRIVATE_HELD\n", false);
+        assert!(!host.sync_shell_activity());
+        key(&mut host, KeyCode::Esc).await;
+        host.sync_jobs();
+        assert!(host.sync_shell_activity());
+        assert_eq!(host.state.shell_results(), Some(1));
+        assert!(screen(&mut host).contains("1 shell result"));
+        let next = finish_shell(&host, "PRIVATE_NEXT\n", false);
+        assert!(host.sync_shell_activity());
+        assert!(host.state.visible_shells().is_none());
+        assert!(!held.notice_claimed() && !next.notice_claimed());
+        assert!(!host.state.busy && host.job_review.is_none());
+        BackgroundShells::global().remove_finished(host.session_id);
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn pending_shell_results_stay_hidden_on_denial_blur_or_owner_change() {
+    use crate::tui::mini::tests::measured_footer;
+    let provider = MockAnthropic::start().await;
+    for change in [
+        "list",
+        "item",
+        "archive",
+        "project",
+        "requester",
+        "ask",
+        "hidden",
+        "quiet",
+        "blur",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(if change == "ask" {
+            "auto_resume=false\n[permissions]\nshell=\"ask\"\n"
+        } else {
+            ALLOW
+        });
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = Some(0);
+        let entry = finish_shell(&host, "PRIVATE_HIDDEN\n", false);
+        if change != "ask" {
+            assert!(host.sync_shell_activity());
+            let x = hit(&mut host, "1 shell result");
+            host.handle_terminal_event(event(Down(Left), x)).await;
+            match change {
+                "hidden" => host.state.view.hide_tool_details = true,
+                "quiet" => host.state.mini_quiet = true,
+                "blur" => host.state.directory_blurred = true,
+                _ => narrow_jobs(&mut host, &fixture, &entry, change),
+            }
+            host.handle_terminal_event(event(Up(Left), x)).await;
+        }
+        host.sync_shell_activity();
+        assert!(host.state.visible_shells().is_none(), "{change}");
+        assert!(host.state.overlay.is_none() && host.job_review.is_none());
+        assert!(!screen(&mut host).contains("shell result"));
+        assert!(!measured_footer(&host.state, 120).contains("/jobs"));
+        assert!(host.state.pending_permission.is_none() && !entry.notice_claimed());
+        BackgroundShells::global().remove_finished(host.session_id);
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

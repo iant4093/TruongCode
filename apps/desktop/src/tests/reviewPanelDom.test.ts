@@ -520,6 +520,122 @@ describe('ReviewPanel diff navigation', () => {
     expect(filter().value).toBe('');
   });
 
+  it('keeps line keys local to the active control and defers to selection, input, shortcuts and overlays', async () => {
+    const keymap = effectiveKeymap({}, false);
+    await renderPanel({ keymap });
+    const button = pane().querySelector<HTMLButtonElement>('[data-review-comment-button]')!;
+    expect(pane().getAttribute('aria-description')).toContain('Enter');
+    expect(button.getAttribute('aria-description')).toContain('Page Up');
+    pane().focus();
+    expect(arrow('ArrowDown', button)).toBe(false);
+    expect(arrow('c', button)).toBe(false);
+    button.focus();
+    for (const extra of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { shiftKey: true },
+      { keyCode: 229 }, { isComposing: true }]) {
+      expect(arrow('ArrowDown', button, extra)).toBe(false);
+      expect(arrow('c', button, extra)).toBe(false);
+    }
+    expect(arrow('c', button, {}, true)).toBe(false);
+    expect(arrow('c', button, { repeat: true })).toBe(true);
+    keymap.byChord.C = 'commandPalette';
+    expect(arrow('c', button)).toBe(false);
+    const dialog = document.createElement('div');
+    dialog.setAttribute('aria-modal', 'true');
+    container.append(dialog);
+    expect(arrow('End', button)).toBe(false);
+    dialog.remove();
+    selectDiffLine(pane().querySelector('.diff-text')!);
+    expect(arrow('PageDown', button)).toBe(false);
+    expect(window.getSelection()?.isCollapsed).toBe(false);
+    window.getSelection()?.removeAllRanges();
+    await rerender({ readingKeys: true });
+    expect(arrow('Home', button)).toBe(false);
+    await rerender({ readingKeys: false });
+    expect(current()).toBe(LONG_PATH);
+    expect(container.querySelector('[data-review-composer]')).toBeNull();
+    expect(reviewChanges).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('clears the selection without closing Review when a diff menu returned focus to a line control', async () => {
+    await renderPanel();
+    const row = pane().querySelector<HTMLButtonElement>('[data-review-comment-button]')!;
+    row.focus();
+    selectDiffLine(pane().querySelector('.diff-text')!);
+    expect(action('Quote selection').disabled).toBe(false);
+    expect(arrow('Escape', row)).toBe(true);
+    expect(window.getSelection()?.isCollapsed).toBe(true);
+    expect(document.activeElement).toBe(row);
+    expect(action('Quote selection').disabled).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(arrow('Escape', row)).toBe(true);
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
+
+  it('preserves live diff text during vertical navigation and clears it before leaving expanded Review', async () => {
+    await renderPanel();
+    act(() => expandButton().click());
+    const diff = pane();
+    diff.focus();
+    const line = diff.querySelector('.diff-text')!;
+    selectDiffLine(line);
+    const selection = window.getSelection()!;
+    const selected = selection.toString();
+    expect(selected.length).toBeGreaterThan(0);
+    for (const key of ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', 'Enter']) {
+      expect(arrow(key)).toBe(false);
+      expect(selection.toString()).toBe(selected);
+      expect(current()).toBe(LONG_PATH);
+      expect(document.activeElement).toBe(diff);
+    }
+    expect(arrow('Escape', diff, { isComposing: true })).toBe(false);
+    expect(arrow('Escape', diff, { shiftKey: true })).toBe(false);
+    expect(arrow('Escape', diff, { repeat: true })).toBe(true);
+    expect(selection.toString()).toBe(selected);
+    expect(action('Quote selection').disabled).toBe(false);
+    const dialog = document.createElement('div');
+    dialog.setAttribute('aria-modal', 'true');
+    container.append(dialog);
+    expect(arrow('Escape')).toBe(false);
+    expect(selection.toString()).toBe(selected);
+    dialog.remove();
+    expect(arrow('Escape')).toBe(true);
+    expect(selection.isCollapsed).toBe(true);
+    expect(action('Quote selection').disabled).toBe(true);
+    expect(document.activeElement).toBe(diff);
+    expect(slot().classList.contains('is-expanded')).toBe(true);
+    expect(arrow('Escape')).toBe(true);
+    expect(slot().classList.contains('is-expanded')).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(arrow('Escape')).toBe(true);
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(reviewChanges).toHaveBeenCalledOnce();
+    expect(onQuote).not.toHaveBeenCalled();
+  });
+
+  it('keeps explicit file movement and never borrows or clears a selection from another review', async () => {
+    await renderPanel();
+    pane().focus();
+    selectDiffLine(pane().querySelector('.diff-text')!);
+    expect(action('Quote selection').disabled).toBe(false);
+    act(() => next().click());
+    expect(current()).toBe(FILES[1].path);
+    expect(action('Quote selection').disabled).toBe(true);
+    const other = pane().cloneNode(true) as HTMLElement;
+    container.append(other);
+    pane().focus();
+    selectDiffLine(other.querySelector('.diff-text')!);
+    const selection = window.getSelection()!;
+    const selected = selection.toString();
+    expect(selected.length).toBeGreaterThan(0);
+    expect(action('Quote selection').disabled).toBe(true);
+    act(() => action('Collapse file').click());
+    expect(selection.toString()).toBe(selected);
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
+
   it('wraps in displayed order, keeps focus and reveals a new diff from its start', async () => {
     await renderPanel();
     const diff = pane();
@@ -546,6 +662,21 @@ describe('ReviewPanel diff navigation', () => {
 
   const separated = () => reviewFile(LONG_PATH, 'modified', MODIFIED_DIFF +
     '@@ -41 +41 @@\n-previous\n+middle\n@@ -95 +95 @@\n-then\n+now\n', 3, 3);
+
+  it('enters the explicitly displayed hunk and keeps its current line on reentry', async () => {
+    vi.mocked(reviewChanges).mockResolvedValue(gitReview({ source: 'session', files: [separated(), FILES[1]] }));
+    await renderPanel();
+    pane().focus();
+    expect(arrow(']', pane(), { shiftKey: true })).toBe(true);
+    expect(arrow('Enter')).toBe(true);
+    expect(document.activeElement?.getAttribute('data-review-comment-button')).toBe('old:41');
+    expect(arrow('ArrowDown', document.activeElement as HTMLElement)).toBe(true);
+    pane().focus();
+    expect(arrow('Enter')).toBe(true);
+    expect(document.activeElement?.getAttribute('data-review-comment-button')).toBe('new:41');
+    expect(current()).toBe(LONG_PATH);
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
 
   it('retargets Open after an explicit hunk step, guarding an earlier press even on a round trip', async () => {
     const open = vi.fn();

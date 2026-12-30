@@ -6,8 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::repository::{
-    matches_session_key, parse_uuid, select_session, session_key, SessionRecord, SqliteRepository,
-    StorageError,
+    matches_session_key, parse_uuid, select_session, session_key, SessionName, SessionRecord,
+    SqliteRepository, StorageError,
 };
 
 pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
@@ -102,6 +102,31 @@ impl SqliteRepository {
             return Err(StorageError::InvalidWorkspacePath);
         }
         self.record_archive(id, Some(workspace), archived)
+    }
+
+    /// Resolve an exact launch name and update that root in the same
+    /// transaction. An absent or foreign claim does not create anything.
+    pub fn set_named_session_archived(
+        &self,
+        name: &SessionName,
+        workspace: &str,
+        archived: bool,
+    ) -> Result<Option<Uuid>, StorageError> {
+        if workspace.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row = match name.lookup(&tx, workspace) {
+            Ok(Some(row)) => row,
+            Ok(None) | Err(StorageError::SessionNameUnavailable) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !Self::record_archive_on(&tx, row.id, Some(workspace), archived)? {
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(Some(row.id))
     }
 
     /// Change the reviewed picker row only if both chat records and the
@@ -244,12 +269,19 @@ impl SqliteRepository {
         } else {
             "AND NOT EXISTS(SELECT 1 FROM session_fork_origins WHERE session_id=s.id OR source_session_id=s.id)"
         };
+        // A named launch can be waiting for its first message in a
+        // different client. Older read-only histories have no alias table.
+        let names = if db.table_exists(None, "session_names")? {
+            "AND NOT EXISTS(SELECT 1 FROM session_names WHERE session_id=s.id)"
+        } else {
+            ""
+        };
         let mut query = db.prepare(&format!(
             "SELECT s.id, s.title FROM sessions s
              WHERE s.parent_id IS NULL AND (?1 IS NULL OR s.workspace_path=?1)
                AND NOT EXISTS(SELECT 1 FROM sessions WHERE parent_id=s.id)
                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=s.id)
-               {filter} {forks}
+               {filter} {forks} {names}
              ORDER BY s.updated_at DESC, s.rowid DESC"
         ))?;
         let mut rows = query.query([workspace])?;
@@ -301,6 +333,7 @@ impl SqliteRepository {
                AND (?3 IS NULL OR workspace_path=?3)
                AND NOT EXISTS(SELECT 1 FROM sessions WHERE parent_id=?1)
                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1)
+               AND NOT EXISTS(SELECT 1 FROM session_names WHERE session_id=?1)
                AND NOT EXISTS(SELECT 1 FROM session_fork_origins WHERE session_id=?1 OR source_session_id=?1)
                AND NOT EXISTS(SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
             params![id.to_string(), title, workspace],
@@ -601,6 +634,130 @@ mod tests {
         assert_eq!(
             db.session_archives().unwrap(),
             BTreeMap::from([(parent, false)])
+        );
+    }
+
+    #[test]
+    fn empty_cleanup_keeps_named_launches_and_rechecks_claims_at_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let host = SqliteRepository::open(&path).unwrap();
+        let cli = SqliteRepository::open(&path).unwrap();
+        let workspace = "/work";
+        let spec = NewSession::new(workspace, "local").with_title("Untitled");
+        let name = "ses_build".parse().unwrap();
+        let launch = cli.create_named_session(&spec, None, &name).unwrap();
+        let ordinary = cli.create_session(&spec).unwrap();
+        let late = cli.create_session(&spec).unwrap();
+        let all = host.empty_session_candidates().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(!all.iter().any(|(id, _)| *id == launch.id));
+        assert_eq!(
+            host.workspace_empty_session_candidates(workspace).unwrap(),
+            all
+        );
+        assert!(all.contains(&(late.id, late.title.clone())));
+
+        cli.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO session_names(name,session_id) VALUES ('ses_late',?1)",
+                [late.id.to_string()],
+            )
+            .unwrap();
+        for row in [&launch, &late] {
+            assert!(!host.prune_empty_session(row.id, &row.title).unwrap());
+            assert!(!host
+                .prune_workspace_empty_session(workspace, row.id, &row.title)
+                .unwrap());
+        }
+        assert!(host
+            .prune_workspace_empty_session(workspace, ordinary.id, &ordinary.title)
+            .unwrap());
+        assert!(host.empty_session_candidates().unwrap().is_empty());
+        assert_eq!(
+            cli.named_session(&name, workspace).unwrap(),
+            Some(launch.clone())
+        );
+        assert_eq!(
+            cli.named_session(&"ses_late".parse().unwrap(), workspace)
+                .unwrap(),
+            Some(late)
+        );
+        assert_eq!(
+            cli.delete_named_session_tree(&name, workspace).unwrap(),
+            Some((launch.id, 1))
+        );
+    }
+
+    #[test]
+    fn legacy_empty_scan_works_without_creating_a_names_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let row = db
+            .create_session(&NewSession::new("/workspace", "model"))
+            .unwrap();
+        db.lock()
+            .unwrap()
+            .execute("DROP TABLE session_names", [])
+            .unwrap();
+        drop(db);
+        let old = SqliteRepository::from_connection(
+            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            old.workspace_empty_session_candidates("/workspace")
+                .unwrap(),
+            [(row.id, row.title)]
+        );
+        assert!(old
+            .named_session(&"ses_unknown".parse().unwrap(), "/workspace")
+            .unwrap()
+            .is_none());
+        assert!(!old
+            .lock()
+            .unwrap()
+            .table_exists(None, "session_names")
+            .unwrap());
+    }
+
+    #[test]
+    fn archive_by_name_checks_the_claim_and_current_top_level_workspace_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let host = SqliteRepository::open(&path).unwrap();
+        let other = SqliteRepository::open(&path).unwrap();
+        let name = "ses_one".parse().unwrap();
+        let spec = NewSession::new("/work", "model");
+        let owner = host.create_named_session(&spec, None, &name).unwrap();
+        let change = |scope: &str, archived| {
+            host.set_named_session_archived(&name, scope, archived)
+                .unwrap()
+        };
+        assert_eq!(change("/foreign", true), None);
+        assert!(host.session_archives().unwrap().is_empty());
+        assert_eq!(change("/work", true), Some(owner.id));
+        assert_eq!(
+            other.session_archives().unwrap().get(&owner.id),
+            Some(&true)
+        );
+        assert_eq!(change("/work", false), Some(owner.id));
+        let child = other
+            .create_session(&spec.with_parent_id(owner.id))
+            .unwrap();
+        for id in [child.id.to_string(), "invalid".to_string()] {
+            let db = other.lock().unwrap();
+            db.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+            db.execute("UPDATE session_names SET session_id=?1", [id])
+                .unwrap();
+            db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+            assert_eq!(change("/work", true), None);
+        }
+        assert_eq!(
+            host.session_archives().unwrap(),
+            BTreeMap::from([(owner.id, false)])
         );
     }
 
