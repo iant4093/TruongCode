@@ -27,6 +27,7 @@ pub(super) struct Selection {
 struct Change {
     span: Range<usize>,
     removed: Vec<char>,
+    external: bool,
     marks: Marks,
     // A queue append is the same bounded text edit, with an origin
     // but no second copy of the prompt.
@@ -182,10 +183,12 @@ impl Composer {
         self.edit.typed_end = 0;
         self.edit.path_paste = None;
         let marks = self.marks.clone();
+        let external = self.edit.external_input;
+        let replacing_all = span.start == 0 && span.end == self.chars.len();
         // An undo must recover the original clipboard restriction. Only
         // replacing the entire draft can remove it, and privacy marks on
         // this edit journal must survive even a complete deletion.
-        if span.start == 0 && span.end == self.chars.len() {
+        if replacing_all {
             self.marks.native_command = false;
             self.marks.no_queue_merge = false;
             self.marks.mixed_path = false;
@@ -202,7 +205,13 @@ impl Composer {
         };
         self.clear_file_selection();
         let right = self.marks.edit_at(span.clone(), inserted.len(), right);
-        let removed = self.chars.splice(span, inserted).collect();
+        let removed: Vec<_> = self.chars.splice(span, inserted).collect();
+        // Edits to a launch prompt can still leave its original text in
+        // place. Only a different, complete replacement starts a local
+        // draft. Undo and redo restore the origin alongside the text.
+        if external && replacing_all && self.chars != removed {
+            self.edit.external_input = false;
+        }
         let selection = std::mem::take(&mut self.edit.selection);
         self.edit.selection.right = right;
         if self.edit.private
@@ -210,6 +219,7 @@ impl Composer {
                 Change {
                     span: start..end,
                     removed,
+                    external,
                     marks,
                     appended: None,
                     cursor: self.cursor,
@@ -222,7 +232,6 @@ impl Composer {
         }
         self.cursor = end;
         self.history_pos = None;
-        self.edit.external_input = false;
     }
 
     pub(in crate::tui) fn append_waiting(&mut self, origin: Identity, index: usize, prompt: &str) {
@@ -249,6 +258,7 @@ impl Composer {
         let inverse = Change {
             span: change.span.start..change.span.start + change.removed.len(),
             removed: self.chars.splice(change.span, change.removed).collect(),
+            external: std::mem::replace(&mut self.edit.external_input, change.external),
             marks: std::mem::replace(&mut self.marks, change.marks),
             appended: None,
             cursor: std::mem::replace(&mut self.cursor, change.cursor),
@@ -342,6 +352,7 @@ impl Composer {
         self.chars.truncate(change.cursor);
         self.cursor = change.cursor;
         self.edit.selection = change.selection;
+        self.edit.external_input = change.external;
         self.marks = change.marks;
         self.marks.invalidate_projection();
         self.edit.typed_end = self.cursor;

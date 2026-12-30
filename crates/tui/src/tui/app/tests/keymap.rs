@@ -508,6 +508,58 @@ fn external_editor_duplicate_does_not_move_a_selection_or_consume_the_draft() {
     assert_eq!(draft.text(), "a a ");
 }
 
+#[tokio::test]
+async fn launched_draft_undo_does_not_arm_a_slash_editor_or_promote_edited_text() {
+    for mini in [false, true] {
+        let f = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(12);
+        let original = "/editor launched";
+        host.state.composer.set_external_prompt(original);
+        plain(&mut host, KeyCode::Char('x')).await;
+        hit(&mut host, KeyCode::Char('-'), KeyModifiers::ALT).await;
+        assert_eq!(host.state.composer.text(), original);
+        assert!(!host.state.can_edit_externally(true));
+        draw(&mut host);
+        plain(&mut host, KeyCode::Enter).await;
+        assert!(host.terminal_action.is_none() && host.editor_owner.is_none());
+        assert!(host.active_job.is_none());
+        host.state
+            .composer
+            .set_external_prompt("visible launch text");
+        draw(&mut host);
+        editor_chord(&mut host, 'e').await;
+        assert_eq!(
+            host.terminal_action.take(),
+            Some(TerminalAction::Editor { slash: false })
+        );
+        assert!(host.take_editor_owner(false).is_some());
+        let draft = &mut host.state.composer;
+        draft
+            .accept_editor_text("visible launch text\nsecond row")
+            .unwrap();
+        draft.insert_char('🦀');
+        draft.undo_edit(false);
+        assert_eq!(draft.text(), "visible launch text\nsecond row");
+        assert!(!draft.can_clear_prompt() && !draft.plain_queue_input());
+        draft
+            .accept_editor_text("visible launch text\nsecond row")
+            .unwrap();
+        draft.undo_edit(true);
+        assert_eq!(draft.text(), "visible launch text\nsecond row🦀");
+        assert!(!draft.can_clear_prompt());
+        draft.select_drag(0..draft.chars().len(), true);
+        draft.backspace();
+        assert!(draft.is_empty());
+        draft.insert_char('b');
+        assert!(draft.plain_queue_input());
+        draft.undo_edit(false);
+        draft.undo_edit(false);
+        assert_eq!(draft.text(), "visible launch text\nsecond row🦀");
+        assert!(!draft.can_clear_prompt());
+    }
+}
+
 #[test]
 fn external_editor_preserves_external_and_paste_restrictions() {
     let mut draft = crate::tui::state::Composer::default();

@@ -1,6 +1,60 @@
 use super::*;
 
 #[test]
+fn terminal_stash_launched_draft_undo_restores_the_original_memory_only_boundary() {
+    for mode in ["tui", "mini", "scrollback"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let url = "http://127.0.0.1:1";
+        let initial = "/fast QM_EXTERNAL";
+        let mut term = if mode == "scrollback" {
+            Pty::launch(dir, url, &["--replay-limit", "2", "--prompt", initial])
+        } else {
+            Pty::launch_mode(dir, url, &[mode, "--prompt", initial], None, None)
+        };
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY", initial]);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        term.send(b"\x1b");
+        screen.check(&mut term, &["QM_EXTERNAL"], &[initial]);
+        for edit in [false, true] {
+            if edit {
+                term.send(b"x");
+                screen.wait(&mut term, &["QM_EXTERNALx"]);
+                term.send(b"\x1b-");
+                screen.check(&mut term, &["QM_EXTERNAL"], &["QM_EXTERNALx"]);
+            }
+            term.send(b"\x1b[20~\x1b[21~");
+            screen.check(
+                &mut term,
+                &["Memory only", "QM_EXTERNAL"],
+                &["S Review saving", "Y Save copy"],
+            );
+            term.send(b"\x1b");
+            screen.check(
+                &mut term,
+                &["RECENT_REPLY"],
+                &["Memory only", "QM_EXTERNAL"],
+            );
+            term.send(b"\x1b[20;2~");
+            screen.check(&mut term, &["QM_EXTERNAL"], &["Memory only", initial]);
+        }
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert!(!Pty::primary(&term.bytes).contains("QM_EXTERNAL"));
+        assert!(!std::fs::read_dir(paths.data_dir).unwrap().any(|f| f
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("tui-drafts-")));
+    }
+}
+
+#[test]
 fn terminal_stash_save_reviews_all_lines_privately_before_accepting_a_separate_key() {
     let prompt = (0..46)
         .map(|row| format!("QJ_PRIVATE_{row:02}"))

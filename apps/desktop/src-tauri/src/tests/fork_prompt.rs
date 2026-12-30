@@ -115,6 +115,87 @@ async fn fork_prompt_ipc_stages_exact_audio_and_full_copy_only_after_a_main_wind
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn classic_fork_preserves_the_displayed_question_on_refusal_and_when_copying_another_chat() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(question_tool_turn(
+            "toolu_fork_question",
+            &two_question_args(),
+        )),
+        ScriptedTurn::new(text_turn("Continued after the fork.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let questions = Arc::new(RecordingQuestionSink::default());
+    let broker = Arc::new(QuestionBroker::new(questions.clone()));
+    let (runtime, sink) = start_runtime_with_questions(&fixture, broker).await;
+    let idle = runtime.new_session().await.unwrap().session;
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let message = Message::text(idle.id, Role::User, "Idle chat", 1);
+    db.append_message(&message).unwrap();
+    let active = runtime.new_session().await.unwrap().session;
+    runtime.send_prompt("Ask before continuing").await.unwrap();
+    let pending = wait_for_pending_questions(&runtime, 1, EVENT_TIMEOUT).await;
+    let count = db.list_sessions().unwrap().len();
+    let before = db.load_messages(active.id).unwrap();
+    let current = active.id.to_string();
+    let busy = "Turn is running in this session. Stop it first, then fork.";
+
+    for target in [None, Some(current.as_str())] {
+        assert_eq!(runtime.fork_session(target).await.unwrap_err(), busy);
+    }
+    for invalid in [String::from("bad id"), Uuid::new_v4().to_string()] {
+        assert!(runtime.fork_session(Some(&invalid)).await.is_err());
+    }
+    let unchanged = runtime.bootstrap().await.unwrap();
+    assert!(unchanged.busy);
+    assert_eq!(unchanged.session.unwrap().id, active.id);
+    assert_eq!(db.list_sessions().unwrap().len(), count);
+    assert_eq!(runtime.pending_questions(), pending);
+    assert_eq!(db.load_messages(active.id).unwrap(), before);
+
+    let opened = runtime
+        .fork_session(Some(&idle.id.to_string()))
+        .await
+        .unwrap();
+    let copy = opened.session.unwrap();
+    assert_ne!(copy.id, idle.id);
+    assert_ne!(copy.id, active.id);
+    assert!(!opened.busy);
+    assert_eq!(opened.running_session_ids, std::slice::from_ref(&current));
+    assert_eq!(db.list_sessions().unwrap().len(), count + 1);
+    assert_eq!(db.load_messages(idle.id).unwrap(), [message]);
+    assert_eq!(opened.messages.len(), 1);
+    assert_eq!(opened.messages[0].session_id, copy.id);
+    assert_eq!(
+        runtime.fork_session(Some(&current)).await.unwrap_err(),
+        busy
+    );
+    assert_eq!(runtime.pending_questions(), pending);
+    assert!(questions.resolved().is_empty());
+    assert_eq!(non_title_requests(&provider).len(), 1);
+
+    let resolved = runtime
+        .answer_question(&pending[0].id.to_string(), &two_question_answers())
+        .await
+        .unwrap();
+    assert_eq!(resolved.status, QuestionResolution::Answered);
+    assert!(matches!(
+        wait_for_turn_finished(&sink, active.id, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    assert_eq!(non_title_requests(&provider).len(), 2);
+    assert_eq!(
+        runtime.bootstrap().await.unwrap().session.unwrap().id,
+        copy.id
+    );
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_prompt_rejects_malformed_private_and_stale_requests_without_partial_sessions() {
     let provider = MockProvider::start(vec![]).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);

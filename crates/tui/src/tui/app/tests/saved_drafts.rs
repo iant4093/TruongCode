@@ -661,6 +661,69 @@ async fn memory_stash_hides_folded_pastes_from_lists_search_and_delete_until_exp
 }
 
 #[tokio::test]
+async fn launched_draft_edits_and_undo_stay_memory_only_through_stash_and_folded_paste() {
+    let original = "launched λ";
+    for mini in [false, true] {
+        for case in ["partial", "undo", "redo", "same", "same-paste", "folded"] {
+            let f = TuiFixture::new("http://127.0.0.1:1");
+            let mut host = test_host(&f).await;
+            host.state.mini_replay = mini.then_some(12);
+            host.state.composer.set_external_prompt(original);
+            let draft = &mut host.state.composer;
+            match case {
+                "same" | "same-paste" => {
+                    draft.select_drag(0..original.chars().count(), false);
+                    if case == "same" {
+                        draft.insert_str(original);
+                    } else {
+                        draft.insert_paste(original);
+                    }
+                    assert_eq!(draft.text(), original);
+                }
+                "folded" => {
+                    draft.insert_paste("HIDDEN_1\nHIDDEN_2\nHIDDEN_3");
+                    draft.undo_edit(false);
+                    draft.undo_edit(true);
+                }
+                _ => {
+                    draft.insert_char('x');
+                    if case != "partial" {
+                        draft.undo_edit(false);
+                        assert_eq!(draft.text(), original);
+                        if case == "redo" {
+                            draft.undo_edit(true);
+                        }
+                    }
+                }
+            }
+            let expected = draft.text();
+            assert!(
+                !draft.can_clear_prompt() && !draft.plain_queue_input(),
+                "{case}"
+            );
+            terminal_key(&mut host, KeyCode::F(9)).await;
+            assert!(host.state.memory_candidate(0).is_none(), "{case}");
+            terminal_key(&mut host, KeyCode::F(10)).await;
+            let screen = draw(&mut host);
+            assert!(
+                screen.contains("Memory only") && !screen.contains("Review saving"),
+                "{case} {screen}"
+            );
+            if case == "folded" {
+                assert!(screen.contains("[Pasted 3 lines]") && !screen.contains("HIDDEN_"));
+            }
+            terminal_key(&mut host, KeyCode::Esc).await;
+            draw(&mut host);
+            host_key(&mut host, KeyCode::F(9), KeyModifiers::SHIFT).await;
+            assert_eq!(host.state.composer.text(), expected);
+            assert!(!host.state.composer.can_clear_prompt());
+            assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+            assert!(host.active_job.is_none() && !store_path(&host).exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn memory_stash_restores_external_and_delivery_restrictions_only_after_fresh_paint() {
     let f = TuiFixture::new("http://127.0.0.1:1");
     let text = "guarded local value λ";

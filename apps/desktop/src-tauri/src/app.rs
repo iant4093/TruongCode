@@ -1324,6 +1324,18 @@ impl Inner {
             || self.pending_turns.contains(&id)
     }
 
+    fn check_fork_target(&self, id: Uuid) -> Result<(), String> {
+        if self.session_turn_busy(id) {
+            return Err("Turn is running in this session. Stop it first, then fork.".into());
+        }
+        // A turn still building its runtime cannot commit during a transition.
+        // Let the pending send finish claiming its session first.
+        if self.pending_new_session || !self.pending_turns.is_empty() {
+            return Err("Wait for the pending message before forking.".into());
+        }
+        Ok(())
+    }
+
     /// T78: whether any running/starting turn (or a fresh-draft send being
     /// prepared) can touch the workspace rooted at `workspace_key`.
     ///
@@ -6520,7 +6532,8 @@ impl AppRuntime {
     /// permission approvals are workspace/session-scoped and are **not**
     /// copied (the fork starts without undo history; approvals are per
     /// workspace and still apply). The source must belong to the current
-    /// workspace; unknown/malformed ids are clean errors.
+    /// workspace; unknown/malformed ids are clean errors. Only an idle
+    /// source can be copied. Other chats keep running when the fork opens.
     pub async fn fork_session(
         &self,
         session_id: Option<&str>,
@@ -6538,25 +6551,22 @@ impl AppRuntime {
                 let id = explicit
                     .or_else(|| state.session.as_ref().map(|row| row.id))
                     .ok_or("There is no active session to fork.")?;
+                let owner = state.local_owner(runtime, id)?;
+                state.check_fork_target(id)?;
                 let live = state
                     .session
                     .as_ref()
                     .filter(|s| s.id == id)
                     .map(|_| state.mode);
-                Ok(((state.local_owner(runtime, id)?, live), true))
+                // This copy changes the display only. Each running turn
+                // owns its own runtime and any outstanding questions.
+                Ok(((owner, live), false))
             })
             .await?;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let source = owner.read(&runtime)?;
-            // T78: copying a background session that is still streaming would
-            // snapshot a half-written transcript, so refuse that target without
-            // touching its turn. (A displayed running turn was already
-            // cancelled by `begin_transition`, preserving the classic fork
-            // semantics for the active thread.)
-            if self.inner.lock().await.session_turn_busy(source.id) {
-                return Err("Turn is running in this session. Stop it first, then fork.".to_owned());
-            }
+            self.inner.lock().await.check_fork_target(source.id)?;
             // Read the raw sidecar without clearing a stale selection on the
             // source. Only a currently available primary agent is inherited.
             let stored = runtime
@@ -12660,6 +12670,26 @@ async fn join_turn_task(task: JoinHandle<()>) {
         task.abort();
         let _ = task.await;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn classic_fork_waits_for_reserved_sends_before_claiming_a_transition() {
+    let mut state = Inner::new(AgentMode::Build);
+    let target = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    assert!(state.check_fork_target(target).is_ok());
+    state.pending_turns.insert(target);
+    assert!(state.check_fork_target(target).is_err());
+    state.pending_turns.remove(&target);
+    state.pending_turns.insert(other);
+    assert!(state.check_fork_target(target).is_err());
+    assert!(state.pending_turns.contains(&other));
+    state.pending_turns.clear();
+    state.pending_new_session = true;
+    assert!(state.check_fork_target(target).is_err());
+    state.pending_new_session = false;
+    assert!(state.check_fork_target(target).is_ok());
 }
 
 #[cfg(test)]

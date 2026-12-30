@@ -22,6 +22,19 @@ const flat = (options: SessionMenuOptions = TOP_LEVEL) =>
   sessionMenuSections(options).flatMap((section) => section.items);
 
 describe('sessionMenuSections', () => {
+  it('disables Fork for the running or stopping row, including a worker and another project', () => {
+    const fork = (opts: Partial<SessionMenuOptions>) =>
+      flat({ ...TOP_LEVEL, ...opts }).find(row => row.id === 'fork');
+    for (const row of [{}, { isChild: true }, { crossProject: true }]) {
+      expect(fork(row)?.disabled).toBeUndefined();
+      for (const stopping of [false, true]) {
+        expect(fork({ ...row, running: true, stopping })).toMatchObject({
+          disabled: true, hint: 'Stop the turn before forking',
+        });
+      }
+    }
+  });
+
   it('only offers OpenCode JSON for an eligible active primary chat', () => {
     const item = (data: Partial<SessionMenuOptions> = {}) =>
       flat({ ...TOP_LEVEL, openCodeExport: {}, ...data }).find(entry => entry.id === 'save-opencode');

@@ -159,6 +159,7 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
       id: 'fork',
       label: 'Fork session',
       description: 'Copy thread and history',
+      ...(options.running ? { disabled: true, hint: 'Stop the turn before forking' } : {}),
     },
     // T89: top-level threads only — moving a root cascades its subagent
     // children, so child rows keep their transcript anchored to the parent.

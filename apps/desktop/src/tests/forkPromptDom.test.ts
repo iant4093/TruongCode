@@ -105,6 +105,9 @@ async function mount(view: WorkspaceSnapshot = initial) {
   host.invoke.mockReset().mockImplementation(async (name: string, args) => {
     switch (name) {
       case 'bootstrap': return view;
+      case 'load_session':
+        if (view.session?.id === args.sessionId) return view;
+        throw new Error('Unexpected session');
       case 'prepare_session_fork': return host.prepare(args);
       case 'confirm_session_fork': return host.confirm(args);
       case 'discard_session_fork': return host.discard(args);
@@ -441,3 +444,136 @@ it('leaves a parked draft alone when /fork was chosen directly from the slash li
   expect(draftForSessionId(loadDrafts(), source.id)).toBe(originalDraft);
   expect(editor().value).toBe('');
 });
+
+const neighbor = session({ id: '40000000-1000-4000-8000-100000000003', title: 'Other thread' });
+const chats = { ...initial, sessions: [source, neighbor] };
+const external = (row: SessionDto): AgentEvent => ({
+  type: 'external_prompt', session_id: row.id, workspace_path: chats.workspace_path,
+  message_id: '40000000-1000-4000-8000-100000000004', text: 'Started in another window',
+});
+const chatButton = (row: SessionDto) => find('.session-row[data-session-id="' + row.id + '"]');
+
+it('keeps the editor when the durable draft does not match the visible one', async () => {
+  await mount(chats);
+  saveDrafts({ ...loadDrafts(), [draftStorageKey(source.id)]: 'Newer text in another window' });
+  await commands();
+  await click(command('Fork session'));
+  expect(host.legacy).not.toHaveBeenCalled();
+  expect(editor().value).toBe(originalDraft);
+  expect(draftForSessionId(loadDrafts(), source.id)).toBe('Newer text in another window');
+});
+
+it('retains a live reply and the source draft when deliberately forking an idle neighbor', async () => {
+  let finish!: (result: WorkspaceSnapshot) => void;
+  host.legacy.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await mount({ ...chats, busy: true, running_session_id: source.id, running_session_ids: [source.id] });
+  await click(await forkItem(neighbor));
+  expect(host.legacy).toHaveBeenCalledExactlyOnceWith('fork_session', { sessionId: neighbor.id });
+  const delta = { type: 'text_delta', session_id: source.id, message_id: 'in-flight', delta: 'In progress' } as const;
+  expect(find('.composer-status').textContent).toContain('Creating the fork…');
+  expect(editor().readOnly || editor().disabled).toBe(true);
+  const owned = { ...copy, fork_origin: { ...copy.fork_origin!, session_id: neighbor.id } };
+  await act(async () => {
+    emit(delta);
+    finish({ ...created, session: owned, sessions: [owned, ...chats.sessions],
+      running_session_id: source.id, running_session_ids: [source.id] });
+  });
+  expect(chatButton(owned).classList.contains('is-active')).toBe(true);
+  expect(chatButton(source).querySelector('.session-row-running')).toBeTruthy();
+  expect(container.textContent).not.toContain(delta.delta);
+  await act(async () => emit({ ...delta, delta: ' and still working' }));
+  await click(chatButton(source));
+  await frame();
+  expect(editor().value).toBe(originalDraft);
+  expect(find('.md-streaming').textContent).toContain('In progress and still working');
+});
+
+it.each(['start', 'finish'] as const)('retains a background %s that races a whole-chat copy', async action => {
+  let finish!: (result: WorkspaceSnapshot) => void;
+  const status = action === 'finish' ? { running_session_id: neighbor.id, running_session_ids: [neighbor.id] } : {};
+  host.legacy.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await mount({ ...chats, ...status });
+  await commands();
+  await click(command('Fork session'));
+  await act(async () => {
+    emit(action === 'start' ? external(neighbor)
+      : { type: 'turn_finished', session_id: neighbor.id, steps: 1, reason: 'completed' });
+    finish({ ...created, ...status, sessions: [copy, ...chats.sessions] });
+  });
+  expect(chatButton(copy).classList.contains('is-active')).toBe(true);
+  expect(!!chatButton(neighbor).querySelector('.session-row-running')).toBe(action === 'start');
+  expect(editor().value).toBe('');
+});
+
+async function forkItem(row: SessionDto) {
+  await act(async () => {
+    chatButton(row).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
+  });
+  return [...document.querySelectorAll<HTMLButtonElement>('[role=menuitem]')]
+    .find(item => item.textContent?.includes('Fork session'))!;
+}
+
+it('disables both fork commands for a running display and keeps its row reachable for Stop', async () => {
+  await mount({ ...chats, busy: true, running_session_id: source.id, running_session_ids: [source.id] });
+  await commands();
+  expect(command('Fork session').getAttribute('aria-disabled')).toBe('true');
+  expect(command().getAttribute('aria-disabled')).toBe('true');
+  await key('Enter');
+  await key('Escape');
+  const item = await forkItem(source);
+  expect(item.disabled).toBe(true);
+  expect(document.querySelector('[role=menu]')?.textContent).toContain('Stop turn');
+  await click(item);
+  expect(host.legacy).not.toHaveBeenCalled();
+  expect(host.prepare).not.toHaveBeenCalled();
+  expect(editor().value).toBe(originalDraft);
+});
+
+it('rechecks the precise background row at click time, including a start before React commits', async () => {
+  await mount(chats);
+  const item = await forkItem(neighbor);
+  expect(item.disabled).toBe(false);
+  await act(async () => {
+    emit(external(neighbor));
+    item.click();
+  });
+  expect(host.legacy).not.toHaveBeenCalled();
+  expect((await forkItem(neighbor)).disabled).toBe(true);
+  await key('Escape');
+  await commands();
+  expect(command('Fork session').getAttribute('aria-disabled')).toBeNull();
+  expect(editor().value).toBe(originalDraft);
+});
+
+it('requires the palette to reopen if the selected owner changes and returns', async () => {
+  await mount(chats);
+  await commands();
+  const item = command('Fork session');
+  retireOwner();
+  await click(item);
+  expect(host.legacy).not.toHaveBeenCalled();
+  expect(editor().value).toBe(originalDraft);
+});
+
+it.each(['owner', 'target', 'workspace', 'provenance', 'original'] as const)(
+  'does not adopt an invalid or superseded whole-chat fork after a late %s change', async cause => {
+    let finish!: (result: WorkspaceSnapshot) => void;
+    host.legacy.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await mount(chats);
+    await click(await forkItem(neighbor));
+    expect(host.legacy).toHaveBeenCalledExactlyOnceWith('fork_session', { sessionId: neighbor.id });
+    expect(editor().disabled || editor().readOnly).toBe(true);
+    if (cause === 'owner') retireOwner();
+    if (cause === 'target') act(() => announce({ ...neighbor, created_at: neighbor.created_at + 1 }));
+    const ownedCopy = { ...copy, fork_origin: { ...copy.fork_origin!, session_id: neighbor.id } };
+    const result = { ...created, session: ownedCopy, sessions: [ownedCopy, ...chats.sessions] };
+    await act(async () => {
+      if (cause === 'original') finish(chats);
+      else if (cause === 'workspace') finish({ ...result, workspace_path: '/somewhere/else' });
+      else finish(cause === 'provenance' ? created : result);
+    });
+    expect(editor().disabled || editor().readOnly).toBe(false);
+    expect(editor().value).toBe(originalDraft);
+    expect(chatButton(source).classList.contains('is-active')).toBe(true);
+  },
+);

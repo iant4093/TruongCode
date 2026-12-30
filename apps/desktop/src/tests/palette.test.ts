@@ -87,6 +87,14 @@ const BASE: PaletteCommandInput = {
 };
 const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
 
+it('keeps Fork visible with the specific running or changed target explanation', () => {
+  for (const busy of [false, true]) {
+    const forkBlocked = busy ? 'Stop this turn before forking.' : 'Reopen the palette for this chat';
+    expect(paletteCommands(commandInput({ busy, forkBlocked })).find(row => row.id === 'fork-session'))
+      .toMatchObject({ disabled: true, disabledReason: forkBlocked });
+  }
+});
+
 it('keeps OpenCode export distinct from the existing JSON actions and scoped to the current desktop chat', () => {
   const match = (args: Partial<PaletteCommandInput> = {}) =>
     filterPaletteCommands(paletteCommands(commandInput(args)), 'Save OpenCode JSON');

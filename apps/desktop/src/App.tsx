@@ -4980,6 +4980,10 @@ export function App() {
             beforeRefresh.preferences.activeTabId !== s.preferences.activeTabId ||
             !sameComposerOrigin(origin, s.board))) return { ...s, resyncing: false };
         const switching = beforeRefresh.pendingSessionId !== null || s.pendingSessionId !== null;
+        // Fork adopts its own display receipt. A concurrent completion may
+        // refresh before the host releases the finished run and resurrect
+        // its busy marker, or replace a still-streaming neighboring chat.
+        if (s.forkRequest && preserveDisplay) return { ...s, resyncing: false };
         if (switching && (beforeRefresh.composerOwner !== s.composerOwner ||
             origin.activeSession?.created_at !== snapshot.session?.created_at)) return { ...s, resyncing: false };
         if ((preserveDisplay || switching) && (!sameComposerOrigin(origin, s.board) ||
@@ -12260,7 +12264,7 @@ export function App() {
         void handleSessionMenuRename(sessionId);
         return;
       case 'fork':
-        void handleForkSession(sessionId);
+        void handleForkSession(sessionId, menu);
         return;
       case 'move':
         // T89: the row/tab menu already disabled Move for a running session;
@@ -12929,7 +12933,15 @@ export function App() {
     handleOpenRename();
   }
 
-  function forkInputBlocked(cur: AppState) {
+  function forkInputBlocked(cur: AppState, target = cur.board.activeSessionId, verifyDraft = false) {
+    const active = cur.board.activeSessionId;
+    if (target && ((target === active && (cur.board.busy || cur.board.cancelling)) ||
+        runningSessionIdsOf(cur.board).includes(target) || cur.stoppingSessionIds.includes(target))) {
+      return FORK_BUSY_MESSAGE;
+    }
+    if (verifyDraft && active && draftForSession(active) !== draftForSessionId(loadDrafts(), active)) {
+      return 'Could not verify the saved draft. Check your text before forking.';
+    }
     return historySwitchBlocked(cur) ?? (cur.historyCursor !== null || cur.historyDraft || cur.fast ||
       cur.pendingDelete || cur.forkRequest || hasUnsent(cur) || cur.attachmentRead ||
       document.querySelector('[data-source-editor], [data-review-comment-input], .followup-queue-edit-input, .dictation-status')
@@ -12943,7 +12955,7 @@ export function App() {
       return 'Open a primary chat first.';
     }
     if (cur.board.busy || cur.board.cancelling) return FORK_BUSY_MESSAGE;
-    const blocked = forkInputBlocked(cur);
+    const blocked = forkInputBlocked(cur, id, checkStored);
     if (blocked) return blocked;
     if (!primaryComposerAvailable(cur) || cur.setupFromComposer || cur.secretReview || cur.rewinding ||
         cur.compacting || cur.undoing || cur.redoing || cur.sendingTurnId || firstSendRef.current ||
@@ -12974,18 +12986,13 @@ export function App() {
       cur.board.workspacePath === menu.full.request.workspace && !forkPromptBlocked(cur, true);
   }
 
-  async function handleForkSession(sessionId?: string) {
+  async function handleForkSession(target: string, menu?: SessionMenuTarget) {
     let cur = ref.current;
-    const target = sessionId ?? cur.board.activeSessionId;
-    if (target === null || target === undefined) {
-      pushToast('info', 'Start a conversation before forking.');
-      return;
-    }
     if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(target)) {
       pushToast('info', 'Session deleted.');
       return;
     }
-    const blocked = forkInputBlocked(cur);
+    const blocked = forkInputBlocked(cur, target, true);
     if (blocked) return pushToast('info', blocked);
     const inBoard =
       cur.board.sessions.some((entry) => entry.id === target) ||
@@ -13012,6 +13019,9 @@ export function App() {
       await handleOpenSession(target);
       cur = ref.current;
       if (cur.board.activeSessionId !== target) return;
+      if (!menu || !sessionMenuRow({ ...menu, source: 'board' }, cur.board, [], cur.pendingDelete?.hiddenIds ?? [])) {
+        return pushToast('info', 'The chat changed. Review the fork again.');
+      }
     }
     if (
       cur.phase !== 'ready' ||
@@ -13070,8 +13080,15 @@ export function App() {
   async function createFork(
     sessionId: string, messageId?: string, reviewed?: { menu: ForkMenu; review: ReviewedFork },
   ) {
-    const blocked = forkInputBlocked(ref.current);
-    if (blocked || (reviewed && !ownsForkMenu(reviewed.menu))) {
+    const cur = ref.current;
+    const blocked = forkInputBlocked(cur, sessionId, true);
+    const session = cur.board.activeSessionId === sessionId ? cur.board.activeSession
+      : cur.board.sessions.find(row => row.id === sessionId);
+    const owner: SessionMenuTarget | null = session ? {
+      session, sessionId, workspacePath: cur.board.workspacePath, source: 'board',
+    } : null;
+    const ownsSource = (s: AppState) => owner && sessionMenuRow(owner, s.board, [], s.pendingDelete?.hiddenIds ?? []);
+    if (blocked || !ownsSource(cur) || (reviewed && !ownsForkMenu(reviewed.menu))) {
       if (reviewed) {
         void discardSessionFork(reviewed.review.ticket).catch(() => {});
         closeMessageNav();
@@ -13088,24 +13105,26 @@ export function App() {
     const origin = ref.current;
     function current() {
       const now = ref.current;
+      const unlocked = { ...now, pendingSessionId: null, forkRequest: null };
       return mount === replyMount.current && now.forkRequest === token && now.pendingSessionId === sessionId &&
         now.composerOwner === origin.composerOwner && now.composerRevision === origin.composerRevision &&
         now.preferences.activeTabId === origin.preferences.activeTabId && sameComposerOrigin(origin.board, now.board) &&
         now.board.activeSession?.created_at === origin.board.activeSession?.created_at &&
-        (!reviewed || (now.board.turns === origin.board.turns &&
-          !forkPromptBlocked({ ...now, pendingSessionId: null, forkRequest: null }, true)));
+        !!ownsSource(now) && (reviewed ? now.board.turns === origin.board.turns && !forkPromptBlocked(unlocked, true)
+          : !forkInputBlocked(unlocked, sessionId, true));
     }
     try {
       let snapshot = reviewed ? await confirmSessionFork(reviewed.review.ticket)
         : messageId !== undefined ? await forkSessionFromMessage(sessionId, messageId) : await forkSession(sessionId);
       if (!current()) return;
       const id = snapshot.session?.id;
+      if (!id || id === sessionId || snapshot.workspace_path !== origin.board.workspacePath ||
+          snapshot.session?.parent_id !== null || origin.board.sessions.some(row => row.id === id) ||
+          (snapshot.session.fork_origin && snapshot.session.fork_origin.session_id !== sessionId) ||
+          !sameHandoffTarget(snapshot, snapshot, id)) {
+        throw new Error('Could not verify the new chat.');
+      }
       if (!reviewed && displayNeedsReview()) {
-        if (!id || id === sessionId || snapshot.workspace_path !== origin.board.workspacePath ||
-            snapshot.session?.parent_id !== null || origin.board.sessions.some(row => row.id === id) ||
-            !sameHandoffTarget(snapshot, snapshot, id)) {
-          throw new Error('Could not verify the new chat.');
-        }
         const held = holdDisplayReview(sessionId);
         const owned = () => current() && ref.current.openingChat === held;
         while (displayNeedsReview()) {
@@ -13115,12 +13134,27 @@ export function App() {
           snapshot = display;
         }
       }
-      if (reviewed && (!id || !matchesFork(reviewed.menu, reviewed.review, snapshot, origin.board.mode) ||
+      if (reviewed && (!matchesFork(reviewed.menu, reviewed.review, snapshot, origin.board.mode) ||
           snapshot.model_id !== origin.board.modelId || snapshot.agent !== origin.board.agent ||
-          origin.board.sessions.some(row => row.id === id) || draftForSession(id) || draftForSessionId(loadDrafts(), id) ||
+          draftForSession(id) || draftForSessionId(loadDrafts(), id) ||
           allSessionPrompts(queuesRef.current, id).length || allSessionPrompts(loadQueueStore(), id).length)) {
         pushToast('error', 'Could not verify the new chat. The draft was not restored.');
         return;
+      }
+      // The source may be idle while a different chat continues streaming.
+      // Preserve its latest visible deltas and reconcile starts/stops that
+      // arrived after the host captured its roster.
+      flushPendingDeltas();
+      captureHiddenRunningView();
+      const before = runningSessionIdsOf(origin.board);
+      const after = runningSessionIdsOf(ref.current.board);
+      if (after !== before) {
+        const ids = new Set(snapshot.running_session_ids ?? (snapshot.running_session_id ? [snapshot.running_session_id] : []));
+        for (const running of before) if (!after.includes(running)) ids.delete(running);
+        for (const running of after) if (!before.includes(running)) ids.add(running);
+        snapshot = { ...snapshot, running_session_ids: [...ids],
+          running_session_id: snapshot.running_session_id && ids.has(snapshot.running_session_id)
+            ? snapshot.running_session_id : ids.values().next().value ?? null };
       }
       const board = stateFromSnapshot(snapshot, undefined, {
         fresh: true, titleSource: ref.current.openingChat?.awaitingReview ? ref.current.board : undefined,
@@ -18576,12 +18610,14 @@ export function App() {
       case 'redo-turn':
         openTurnCommand(id === 'redo-turn' ? 'redo' : 'undo', 'palette', id === 'undo-turn-keep-files');
         return;
+      case 'fork-session':
       case 'fork-prompt': {
         if (!cur.paletteOpen || !cur.paletteTurns || cur.paletteTurns !== state.paletteTurns ||
             !sameComposerOrigin(state.board, cur.board)) return;
         const anchor = paletteReturnFocusRef.current;
         closePalette(false);
-        openForkPicker(anchor);
+        if (id === 'fork-prompt') openForkPicker(anchor);
+        else if (cur.board.activeSessionId) void handleForkSession(cur.board.activeSessionId);
         return;
       }
       case 'jump-message':
@@ -18905,11 +18941,6 @@ export function App() {
       case 'save-session-markdown':
         void handleSaveSessionExport(id === 'save-session-markdown' ? 'markdown' : 'json');
         return;
-      case 'fork-session': {
-        const target = cur.board.activeSessionId;
-        if (target !== null) void handleForkSession(target);
-        return;
-      }
       case 'delete-session': {
         void handleOpenDelete(cur.board.activeSessionId);
         return;
@@ -20928,7 +20959,7 @@ export function App() {
       if (command.name === 'fork') {
         // The slash menu can be opened by a bare '/' while an earlier
         // draft is parked. Leave that draft alone if the switch is blocked.
-        const blocked = forkInputBlocked({ ...cur, draft: '', fast: null });
+        const blocked = forkInputBlocked({ ...cur, draft: '', fast: null }, cur.board.activeSessionId, true);
         if (blocked) return pushToast('info', blocked);
       }
       if (command.name === 'fast' || command.name === 'speed') {
@@ -25327,7 +25358,7 @@ export function App() {
     openCodeExport: isTauri() ? { blocked: openCodeExportBlocked(state) } : undefined,
     titleGenerationBlocked: titleGenerationBlocked(state),
     importBlocked: importBlockReason({ ...state, paletteOpen: false }),
-    forkBlocked: forkInputBlocked(state),
+    forkBlocked: forkInputBlocked(state) ?? (!state.paletteTurns ? 'Reopen the palette for this chat' : undefined),
     forkPrompt: paletteScope && state.view === 'workbench' && board.activeSession && !workerParent
       ? { blocked: state.paletteTurns ? forkPromptBlocked(paletteScope) : 'Reopen the palette for this chat' } : undefined,
     shellMode: state.shellMode,
@@ -27578,7 +27609,7 @@ export function App() {
               onChange={handleDraftChange}
               busy={board.busy}
               cancelling={board.cancelling}
-              statusText={statusText}
+              statusText={state.forkRequest && board.busy ? 'Creating the fork…' : statusText}
               canSend={canSend}
               locked={state.resyncing || !!state.forkRequest || !!state.retainedSubmission || !!state.openingChat}
               lockedStatus={state.retainedSubmission ? 'Waiting for acceptance…' : state.forkRequest ? 'Creating the fork…'

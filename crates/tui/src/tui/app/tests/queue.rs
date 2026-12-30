@@ -417,6 +417,51 @@ async fn queue_keeps_folded_rows_distinct_through_moves_removal_and_stale_reques
 }
 
 #[tokio::test]
+async fn launched_draft_undo_cannot_authorize_queue_append_or_interactive_recall() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(12);
+        prepare_queue_job(&mut host);
+        let body = "startup text λ";
+        host.state.composer.set_external_prompt(body);
+        for after_restore in [false, true] {
+            let draft = &mut host.state.composer;
+            if after_restore {
+                draft.select_drag(0..body.chars().count(), true);
+                draft.insert_str("different local replacement");
+                assert!(draft.plain_queue_input() && draft.can_clear_prompt());
+                draft.undo_edit(false);
+                assert!(!draft.can_clear_prompt());
+                draft.undo_edit(true);
+                assert!(draft.can_clear_prompt());
+            } else {
+                draft.insert_char('x');
+            }
+            draft.undo_edit(false);
+            draft.deselect();
+            assert_eq!(draft.text(), body);
+            assert!(!draft.can_clear_prompt() && !draft.plain_queue_input());
+            display(&mut host, 110, 28);
+            ctrl_key(&mut host, 'q').await;
+            assert_eq!(waiting(&host), [body]);
+            assert!(!host.state.followups.mergeable(host.session_id, 0));
+            ctrl_key(&mut host, 'k').await;
+            display(&mut host, 110, 28);
+            assert_eq!(host.state.composer.text(), body);
+            assert!(!host.state.composer.can_clear_prompt());
+        }
+        let draft = &mut host.state.composer;
+        draft.record_queued(body.to_owned(), draft.queue_origin(body));
+        assert!(!draft.has_prompt_history());
+        draft.replace_token(0, body.chars().count(), "new local question");
+        assert!(draft.plain_queue_input());
+        assert_eq!(draft.take_prompt().as_deref(), Some("new local question"));
+        assert!(draft.has_prompt_history());
+    }
+}
+
+#[tokio::test]
 async fn queue_preserves_in_memory_boundaries_warning_and_atomic_file_tokens() {
     for mini in [false, true] {
         let fixture = TuiFixture::new("http://127.0.0.1:1");
