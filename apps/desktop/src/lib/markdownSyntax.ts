@@ -1,3 +1,5 @@
+import { bundledLanguage } from './highlight';
+
 // The ordinary source viewer caps syntax at 96 Ki UTF-16 units, 2,000
 // lines and 2,000 units per line. Share that staged allowance across a
 // Markdown view, including segments separated by diagrams, with a small
@@ -50,6 +52,72 @@ export function markdownSyntaxBudget() {
     pages.push(lines.slice(start).join('\n'));
     return pages;
   };
+}
+
+// Observe the code, not the enclosing reply. A long answer can have
+// several screens of text before its first fence. Share one observer across
+// the entire feed and retain no code or detached targets after cleanup.
+function syntaxObserver(root: Element | Document) {
+  const targets = new Map<Element, () => void>();
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting && entry.target.isConnected) targets.get(entry.target)?.();
+    }
+  }, { root: root instanceof Document ? null : root, rootMargin: '400px 0px' });
+  if (typeof observer.unobserve !== 'function' || typeof observer.disconnect !== 'function') {
+    throw new Error('Incomplete IntersectionObserver');
+  }
+  return { observer, targets };
+}
+const observers = new WeakMap<Node, ReturnType<typeof syntaxObserver>>();
+
+/** Each language is activated once per reply, within the small inline
+ * budget. A WebView without a working observer keeps eager highlighting. */
+export function observeReplySyntax(
+  root: HTMLElement, fences: ReadonlyMap<number, string>, start: (languages: string[]) => void,
+) {
+  const viewport = root.closest('.workbench-scroll') ?? root.ownerDocument;
+  const pending = new Set(fences.values());
+  const observed: Element[] = [];
+  function clear() {
+    const group = observers.get(viewport);
+    if (!group) return;
+    for (const target of observed) {
+      group.observer.unobserve(target);
+      group.targets.delete(target);
+    }
+    if (!group.targets.size) {
+      group.observer.disconnect();
+      observers.delete(viewport);
+    }
+  }
+  try {
+    let group = observers.get(viewport);
+    if (!group) {
+      group = syntaxObserver(viewport);
+      observers.set(viewport, group);
+    }
+    // Ordinals count only bundled languages, just like the renderer. An
+    // oversized fence sharing a language must never activate a later snippet.
+    let index = 0;
+    for (const card of root.querySelectorAll<HTMLElement>('.md-code[data-lang]')) {
+      const language = bundledLanguage(card.dataset.lang ?? '');
+      if (!language || fences.get(index++) !== language) continue;
+      const pre = card.querySelector('pre.md-code-plain');
+      if (!pre) continue;
+      observed.push(pre);
+      group.targets.set(pre, () => {
+        if (pending.delete(language)) start([language]);
+      });
+      group.observer.observe(pre);
+      if (observed.length === fences.size) break;
+    }
+    if (observed.length) return clear;
+  } catch {
+    // Some embedded WebViews expose an incomplete observer implementation.
+  }
+  clear();
+  start([...pending]);
 }
 
 /** Updating the HTML of one small snippet would also replace neighboring

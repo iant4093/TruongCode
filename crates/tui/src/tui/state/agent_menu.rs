@@ -18,6 +18,8 @@ pub(in crate::tui) struct AgentMenu {
     pub(in crate::tui) painted: bool,
     pub(in crate::tui) new_chat_visible: bool,
     pub(in crate::tui) page: usize,
+    pub(in crate::tui) pointer: crate::tui::app::agent_pointer::Pointer,
+    draft: super::stash::Stamp,
 }
 
 impl std::fmt::Debug for AgentMenu {
@@ -203,6 +205,7 @@ impl AgentMenu {
     ) -> Overlay {
         let selected = requested.min(self.rows.len().saturating_sub(1));
         self.painted = false;
+        self.pointer = Default::default();
         self.selected = self
             .rows
             .get(selected)
@@ -235,6 +238,8 @@ impl AgentMenu {
             painted: false,
             new_chat_visible: false,
             page: 1,
+            pointer: Default::default(),
+            draft: state.stash_stamp(),
         };
         Some((Box::new(menu), selected))
     }
@@ -274,6 +279,7 @@ impl AppState {
             return;
         };
         menu.painted = false;
+        menu.pointer = Default::default();
         // A stream of individual keys after a rejected private prefix
         // must not leave the remainder visible as a fresh search.
         if menu.invalid && text.is_some_and(|part| !part.is_empty()) {
@@ -298,7 +304,13 @@ impl AppState {
                 }
             }
             None => {
-                menu.query.pop();
+                // A combining mark or a joined emoji belongs to the same
+                // editable unit as its base character.
+                let end = ratatui::text::Span::raw(menu.query.as_str())
+                    .styled_graphemes(ratatui::style::Style::new())
+                    .last()
+                    .map_or(0, |cluster| menu.query.len() - cluster.symbol.len());
+                menu.query.truncate(end);
             }
         }
         let query = menu.query.trim().to_lowercase();
@@ -352,6 +364,14 @@ impl AppState {
                 .count()
                 == 1)
             .then_some(id)
+    }
+
+    pub(in crate::tui) fn pointed_agent(&self) -> Option<&str> {
+        let menu = self.current_agent_menu()?;
+        if !menu.painted || menu.draft != self.stash_stamp() {
+            return None;
+        }
+        self.selected_primary()
     }
 
     pub(in crate::tui) fn new_chat_agent(&self) -> Option<&str> {

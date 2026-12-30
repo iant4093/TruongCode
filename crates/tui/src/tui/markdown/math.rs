@@ -4,10 +4,12 @@
 use super::{fence_closing, fence_open};
 use std::str::Split;
 
+mod environments;
 #[cfg(test)]
 mod tests;
 
 const MAX_INPUT: usize = 2048;
+const MAX_OUTPUT: usize = MAX_INPUT * 4;
 const MAX_LINES: usize = 24;
 const MAX_DEPTH: u8 = 14;
 const MAX_INLINE: usize = 384;
@@ -158,13 +160,13 @@ fn formula(chars: &[char]) -> Option<String> {
     if chars.is_empty()
         || chars.len() > MAX_INPUT
         || chars.iter().any(|&c| {
-            crate::tui::palette::unsafe_character(c) || matches!(c, '$' | '`' | '%' | '&' | '#')
+            crate::tui::palette::unsafe_character(c) || matches!(c, '$' | '`' | '%' | '#')
         })
     {
         return None;
     }
     let mut parser = Parser { chars, index: 0 };
-    let result = parser.parts(0, false)?;
+    let result = parser.parts(0, Stop::Input)?;
     let text = result.trim();
     (parser.index == chars.len() && !text.is_empty()).then(|| text.to_owned())
 }
@@ -172,6 +174,13 @@ fn formula(chars: &[char]) -> Option<String> {
 struct Parser<'a> {
     chars: &'a [char],
     index: usize,
+}
+
+#[derive(PartialEq, Eq)]
+enum Stop {
+    Input,
+    Group,
+    Cell,
 }
 
 impl Parser<'_> {
@@ -191,22 +200,26 @@ impl Parser<'_> {
         }
     }
 
-    fn parts(&mut self, depth: u8, group: bool) -> Option<String> {
+    fn parts(&mut self, depth: u8, stop: Stop) -> Option<String> {
         if depth > MAX_DEPTH {
             return None;
         }
         let mut out = String::new();
-        while let Some(ch) = self.take() {
+        while let Some(&ch) = self.chars.get(self.index) {
+            if stop == Stop::Cell && self.at_cell_boundary() {
+                return Some(out);
+            }
+            self.index += 1;
             match ch {
-                '}' if group => return (!out.is_empty()).then_some(out),
-                '}' => return None,
+                '}' if stop == Stop::Group => return (!out.is_empty()).then_some(out),
+                '}' | '&' => return None,
                 '{' => {
-                    let inner = self.parts(depth + 1, true)?;
+                    let inner = self.parts(depth + 1, Stop::Group)?;
                     // TeX groups are invisible. Keep grouping explicit in
                     // linear text so {x+y}^2 never reads as x+y².
                     out.push_str(&operand(&inner));
                 }
-                '\\' => out.push_str(&self.control(depth + 1)?),
+                '\\' => out.push_str(&self.control(depth + 1, stop == Stop::Cell)?),
                 '^' | '_' => {
                     if out.trim_end().is_empty() {
                         return None;
@@ -220,11 +233,11 @@ impl Parser<'_> {
                 }
                 _ => out.push(ch),
             }
-            if out.len() > MAX_INPUT * 4 {
+            if out.len() > MAX_OUTPUT {
                 return None;
             }
         }
-        (!group).then_some(out)
+        (stop == Stop::Input).then_some(out)
     }
 
     fn argument(&mut self, depth: u8) -> Option<String> {
@@ -233,14 +246,14 @@ impl Parser<'_> {
         }
         self.spaces();
         match self.take()? {
-            '{' => self.parts(depth, true),
-            '\\' => self.control(depth + 1),
-            '^' | '_' | '}' => None,
+            '{' => self.parts(depth, Stop::Group),
+            '\\' => self.control(depth + 1, false),
+            '^' | '_' | '}' | '&' => None,
             c => Some(c.to_string()),
         }
     }
 
-    fn control(&mut self, depth: u8) -> Option<String> {
+    fn control(&mut self, depth: u8, in_cell: bool) -> Option<String> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -262,6 +275,7 @@ impl Parser<'_> {
         }
         let name: String = self.chars[start..self.index].iter().collect();
         let symbol = match name.as_str() {
+            "begin" => return self.environment(depth, in_cell),
             "frac" | "tfrac" | "dfrac" => {
                 let a = self.argument(depth)?;
                 let b = self.argument(depth)?;
@@ -305,7 +319,7 @@ impl Parser<'_> {
                 if self.take()? != '{' {
                     return None;
                 }
-                return self.parts(depth, true);
+                return self.parts(depth, Stop::Group);
             }
             "mathbb" => match self.argument(depth)?.as_str() {
                 "R" => "ℝ",

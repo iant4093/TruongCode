@@ -62,7 +62,7 @@ fn filter_line(menu: &Palette, width: usize, theme: &Theme) -> Line<'static> {
     ])
 }
 
-fn near_caret(text: &str, width: usize, before: bool) -> String {
+pub(super) fn near_caret(text: &str, width: usize, before: bool) -> String {
     if width == 0 {
         return String::new();
     }

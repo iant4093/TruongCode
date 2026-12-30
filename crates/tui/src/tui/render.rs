@@ -152,7 +152,14 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     state.retire_changed_queue();
     let start = Instant::now();
     let previous_palette = state.palette_pointer.frame.take();
+    let previous_agent = state
+        .agent_menu
+        .as_deref_mut()
+        .and_then(|menu| menu.pointer.frame.take());
     let terminal = draw_active_screen(frame, state);
+    if let Some(menu) = state.agent_menu.as_deref_mut() {
+        menu.pointer.finish_frame(previous_agent);
+    }
     state.palette_pointer.finish_frame(previous_palette);
     // Apply monochrome to every cell. Color modes leave the embedded
     // terminal's palette and ANSI attributes up to the running program.
@@ -963,10 +970,11 @@ fn draw_chat(
     if let Some(menu) = &mut state.skill_menu {
         menu.pointer.bind(modals.painted_skill);
     }
-    if let (Some(menu), Some((page, new_chat))) = (&mut state.agent_menu, modals.agent_page) {
-        menu.page = page;
+    if let (Some(menu), Some(page)) = (&mut state.agent_menu, modals.agent_page) {
+        menu.page = page.page;
         menu.painted = true;
-        menu.new_chat_visible = new_chat;
+        menu.new_chat_visible = page.new_chat;
+        menu.pointer.frame = Some(page);
     }
     state.bind_recent(modals.file_path.as_ref().and_then(|shown| shown.recent));
     state.bind_worker(modals.file_path.as_ref().and_then(|shown| shown.worker));
@@ -1115,7 +1123,7 @@ struct ModalLayout {
     secret_visible: bool,
     delete_visible: bool,
     memory_visible: bool,
-    agent_page: Option<(usize, bool)>,
+    agent_page: Option<Box<super::app::agent_pointer::Frame>>,
     painted_skill: Option<Box<super::app::skill_pointer::Frame>>,
     local_session: Option<uuid::Uuid>,
     saved_ready: bool,
@@ -7268,7 +7276,7 @@ fn render_agent_picker(
     state: &AppState,
     selected: usize,
     theme: &Theme,
-) -> Option<(usize, bool)> {
+) -> Option<Box<super::app::agent_pointer::Frame>> {
     let mut notice = |text: &str| {
         let rect = centered_rect(area, 60, 1);
         frame.render_widget(Clear, rect);
@@ -7311,14 +7319,11 @@ fn render_agent_picker(
     let height = desired.min(max_height).max(4);
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
-    let block = modal_block(
-        format!(
-            "agent · current {}",
-            state.agent_labels.name(state.active_agent_label())
-        ),
-        theme.accent,
-        theme,
+    let current = format!(
+        "agent · current {}",
+        state.agent_labels.name(state.active_agent_label())
     );
+    let block = modal_frame(theme.accent, theme);
     let inner = block.inner(rect);
     let inner_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
@@ -7327,6 +7332,30 @@ fn render_agent_picker(
         .get(selected)
         .and_then(|&index| state.agents.get(index))
         .is_some_and(|agent| Span::raw(&agent.id).width() + 2 <= inner_width);
+    // Keep the current profile ahead of the live field on a wide terminal.
+    // On smaller screens use the reserved hint row for the current profile.
+    let prefix = format!("◆ {current}   ");
+    let inline = Span::raw(&prefix).width() + Span::raw("▌Search agents").width() <= inner_width;
+    let prefix = if inline { prefix } else { "◆ ".to_owned() };
+    let field_width = inner_width.saturating_sub(Span::raw(&prefix).width());
+    let field = if menu.invalid || menu.query.is_empty() {
+        let compact = "▌Search agents · ↑↓ Enter Esc";
+        if !inline && Span::raw(compact).width() <= field_width {
+            compact.to_owned()
+        } else {
+            "▌Search agents".to_owned()
+        }
+    } else {
+        let query = palette::near_caret(&menu.query, field_width.saturating_sub(3), true);
+        format!("› {query}▌")
+    };
+    let block = block.title(Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(field, Style::new().fg(theme.accent_soft)),
+    ]));
     let (hint, color) = if menu.invalid {
         (
             "Use one line up to 128 characters. Ctrl+U clears.".to_owned(),
@@ -7334,22 +7363,11 @@ fn render_agent_picker(
         )
     } else if !complete && !rows.is_empty() {
         ("Widen to see the full agent ID.".to_owned(), theme.warning)
-    } else if menu.query.is_empty() {
-        (
-            if inner_width < 48 {
-                "Search agents · ↑↓ Enter Esc"
-            } else {
-                "Search agents · name, description, model or tools"
-            }
-            .to_owned(),
-            theme.accent,
-        )
+    } else if !inline {
+        (current, theme.accent)
     } else {
         (
-            format!(
-                "› {}▌",
-                tail_display(&menu.query, inner_width.saturating_sub(3))
-            ),
+            "Filter by name, description, model or tools".to_owned(),
             theme.accent,
         )
     };
@@ -7366,6 +7384,7 @@ fn render_agent_picker(
     let window = visible_window(selected, count, visible_rows);
     let current_id = state.active_agent.as_deref().unwrap_or("build");
     let mut new_chat = false;
+    let mut painted = Vec::new();
     for (position, &agent_index) in rows.iter().enumerate().skip(window).take(visible_rows) {
         let agent = state.agents.get(agent_index)?;
         let [id, description, model, tools] = agent.picker_fields(&state.agent_labels)?;
@@ -7416,7 +7435,30 @@ fn render_agent_picker(
             first.push(Span::styled("  ● current", Style::new().fg(theme.success)));
         }
         let mut line = Line::from(first);
+        let detail = format!("{description}  ·  tools: {tools}");
+        let visible = state.view.mouse_capture
+            && !menu.invalid
+            && lines.len() + 2 <= inner_height
+            && line.width() <= inner_width
+            && Span::raw(&detail).width() + 2 <= inner_width
+            && Span::raw(id).width() + 2 <= inner_width
+            && description == agent.description
+            && model == agent.model
+            && tools == agent.tools;
+        painted.push(visible.then(|| agent.clone()));
         if is_selected {
+            if visible
+                && inline
+                && new_chat
+                && menu
+                    .pointer
+                    .armed(frame.area().as_size(), state.mini_replay, selected)
+            {
+                lines[0] = Line::styled(
+                    "Enter or click again to switch",
+                    Style::new().fg(theme.accent_soft),
+                );
+            }
             let padding = inner_width.saturating_sub(line.width());
             if padding > 0 {
                 line.spans.push(Span::styled(
@@ -7428,7 +7470,6 @@ fn render_agent_picker(
         }
         lines.push(line);
 
-        let detail = format!("{description}  ·  tools: {tools}");
         let mut second = Line::from(vec![
             Span::styled("  ", Style::new()),
             Span::styled(
@@ -7464,7 +7505,23 @@ fn render_agent_picker(
     };
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
-    (complete && !menu.invalid).then_some((visible_rows, new_chat))
+    (complete && !menu.invalid).then(|| {
+        Box::new(super::app::agent_pointer::Frame {
+            screen: frame.area().as_size(),
+            mini: state.mini_replay,
+            page: visible_rows,
+            new_chat,
+            area: Rect::new(
+                inner.x,
+                inner.y + 1,
+                inner.width,
+                inner.height.saturating_sub(1),
+            ),
+            start: window,
+            selected,
+            rows: painted,
+        })
+    })
 }
 
 fn render_stash(

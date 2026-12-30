@@ -17,6 +17,28 @@ pub enum WorktreeAccess<'a> {
 }
 
 impl WorktreeAccess<'_> {
+    /// Check the source checkout as well as the destination before an
+    /// agent asks for the one-time worktree approval. A policy can name
+    /// the root as "." or as the workspace's normalized absolute path.
+    pub fn permitted_in(self, engine: &PermissionEngine, workspace: &str) -> bool {
+        if !self.permitted(engine) {
+            return false;
+        }
+        let name = match self {
+            Self::Inspect | Self::Move { .. } => return true,
+            Self::Create { name, .. } | Self::Remove { name, .. } => name,
+        };
+        let edit =
+            |path: &str| engine.evaluate(PermissionAction::Edit, path) != PermissionEffect::Deny;
+        let root = workspace.trim_end_matches('/');
+        !workspace.is_empty()
+            && edit(".")
+            && edit(workspace)
+            && edit(&format!("{root}/.git/worktrees/{name}"))
+            && (!matches!(self, Self::Create { .. })
+                || edit(&format!("{root}/.git/refs/heads/truongcode/{name}")))
+    }
+
     /// Reject denied filesystem and Git operations before review and again
     /// at commit time, even if the user allowed session control generally.
     pub fn permitted(self, engine: &PermissionEngine) -> bool {

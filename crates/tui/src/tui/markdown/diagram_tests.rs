@@ -209,3 +209,54 @@ fn unsupported_or_nested_diagrams_always_leave_code_and_following_blocks_intact(
     assert!(!drawing(md, 100).contains('\u{1b}'));
     assert!(!search_text(md, false).contains('\u{1b}'));
 }
+
+#[test]
+fn timeline_and_state_find_match_only_completed_visible_diagrams() {
+    use super::search_projection;
+    for (body,visible,hidden) in [
+        ("timeline\ntitle Goals\n2027 : First release\n: Next release", "Next release", "timeline"),
+        ("stateDiagram-v2\n[*] --> internal_id\nstate \"Ready\" as internal_id\ninternal_id --> [*]", "Ready", "internal_id")
+    ] {
+        let partial = format!("~~~mermaid\n{body}\n~~");
+        assert!(drawing(&partial,90).contains(hidden));
+        assert!(search_projection(&partial,false,true,90).contains(hidden));
+        let text=format!("{partial}~\n\n# After");
+        let view=drawing(&text,90);
+        let found=search_projection(&text,false,true,90);
+        for label in [visible,"After"]{
+            assert!(view.contains(label) && found.contains(label),"{view:?} {found:?}");
+        }
+        assert!(!view.contains(hidden) && !found.contains(hidden));
+        assert!(search_text(&text,true).contains(hidden));
+        assert_eq!(drawing(&text.replace('\n',"\r\n"),90),view);
+    }
+    let tiny = "~~~mermaid\ntimeline\n2027 : Event\n~~~";
+    assert!(search_projection(tiny, false, true, 5).contains("timeline"));
+    assert_eq!(
+        drawing(tiny, 5),
+        drawing(&tiny.replace("mermaid", "mermaid extra"), 5)
+    );
+}
+
+#[test]
+fn schedule_find_tracks_rendered_titles_and_dates_until_source_or_tiny_width() {
+    use super::search_projection;
+    let body = "~~~mermaid\ngantt\ntitle Sprint\nsection Prep\nBuild :done, private_id, 2024-02-28, 2d\nShip :milestone, after private_id, 0d\n";
+    let text = format!("{body}~~~\n# After");
+    for width in [8, 28, 80] {
+        let visible = search_projection(&text, false, true, width);
+        assert!(!visible.contains("private_id"));
+        assert!(
+            visible.contains("2024-03-01")
+                && visible.contains("Build [done]")
+                && visible.contains("After")
+        );
+        assert!(drawing(&text, width).contains('◆'));
+        assert!(search_projection(&text, true, true, width).contains("private_id"));
+        assert!(search_projection(body, false, true, width).contains("private_id"));
+    }
+    assert!(search_projection(&text, false, true, 7).contains("private_id"));
+    let invalid = text.replace("after private_id", "after undefined");
+    assert!(drawing(&invalid, 80).contains("after undefined"));
+    assert!(drawing(&invalid, 80).contains("Build :done, private_id"));
+}

@@ -47,7 +47,7 @@ pub(super) fn scope(
     };
     if host.active_agent.is_some()
         || host.options.auto_approve
-        || !access.permitted(&runtime.permission_engine)
+        || !access.permitted_in(&runtime.permission_engine, &runtime.workspace_key)
         || runtime
             .repository
             .get_session_agent(owner.id)

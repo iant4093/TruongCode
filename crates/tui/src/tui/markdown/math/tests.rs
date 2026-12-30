@@ -160,3 +160,150 @@ fn oversized_or_malformed_math_does_not_consume_following_markdown() {
         assert!(lines(&message, 28).contains("after x₅"));
     }
 }
+
+#[test]
+fn matrices_preserve_delimiters_and_row_order_inline_and_in_find() {
+    for (name, left, right) in [
+        ("matrix", "", ""),
+        ("smallmatrix", "", ""),
+        ("pmatrix", "(", ")"),
+        ("bmatrix", "[", "]"),
+        ("Bmatrix", "{", "}"),
+        ("vmatrix", "│", "│"),
+        ("Vmatrix", "║", "║"),
+    ] {
+        let md = format!(r"Use $\begin{{{name}}}a&b\\c&d\end{{{name}}}$ here.");
+        let shown = format!("Use {left}a, b; c, d{right} here.");
+        assert_eq!(lines(&md, 70), shown);
+        assert_eq!(search_text(&md, false), shown);
+        assert_eq!(search_text(&md, true), md);
+    }
+    let nested = r"\(\left[\begin{matrix}x^2&\begin{pmatrix}a\\b\end{pmatrix}\end{matrix}\right]\)";
+    assert_eq!(lines(nested, 70), "[x², (a; b)]");
+    let nested = r"$\begin{pmatrix}\begin{matrix}a&b\end{matrix}&c\end{pmatrix}$";
+    assert_eq!(lines(nested, 70), "((a, b), c)");
+    assert_eq!(lines(r"$\begin{matrix}a&b\end{matrix}^2$", 70), "(a, b)²");
+}
+
+#[test]
+fn display_matrices_wrap_without_losing_unicode_cells_or_scripts() {
+    let body = r"M=\begin{bmatrix}
+        \frac{1}{2} & x_i^2 \\
+        \sqrt{y} & \text{東京} \\
+        \end{bmatrix}";
+    let shown = "M=[½, xᵢ²; √y, 東京]";
+    for (open, close) in [("$$", "$$"), (r"\[", r"\]"), ("~~~latex", "~~~")] {
+        let md = format!("{open}\n{body}\n{close}");
+        assert_eq!(search_text(&md, false), shown);
+        assert_eq!(search_text(&md, true), md);
+        assert_eq!(lines(&md, 45), format!("│ {shown}"));
+        for width in 2..=28 {
+            let compact = lines(&md, width).replace(['│', ' ', '\n'], "");
+            assert_eq!(compact, shown.replace(' ', ""), "width {width}");
+        }
+    }
+}
+
+#[test]
+fn equations_distinguish_alignment_points_from_matrix_columns() {
+    for (input, expected) in [
+        (
+            r"\begin{aligned}x &= 1 \\ y &= 2\end{aligned}",
+            "x = 1; y = 2",
+        ),
+        (r"\begin{align}x&=1 & y&=2\end{align}", "x = 1, y = 2"),
+        (
+            r"\begin{align}x&=-1\\y&=\sqrt{2}\end{align}",
+            "x = -1; y = √2",
+        ),
+        (r"\begin{align*}a&=b+c\\ &=d\end{align*}", "a = b+c; = d"),
+        (r"\begin{gather}x^2\\y_i\end{gather}", "x²; yᵢ"),
+        (r"\begin{gather*}\alpha\\\beta\end{gather*}", "α; β"),
+        (r"\begin{gathered}x=1\\y=2\end{gathered}", "x=1; y=2"),
+        (
+            r"f(x)=\begin{cases}x & x \ge 0 \\ -x & x < 0\end{cases}",
+            "f(x)={x, x ≥ 0; -x, x < 0",
+        ),
+    ] {
+        let md = format!("$${input}$$");
+        assert_eq!(lines(&md, 70), format!("│ {expected}"));
+        assert_eq!(search_text(&md, false), expected);
+        for width in 1..=10 {
+            let compact = lines(&md, width).replace(['│', ' ', '\n'], "");
+            assert_eq!(compact, expected.replace(' ', ""), "width {width}");
+        }
+    }
+}
+
+#[test]
+fn invalid_environments_and_misplaced_ampersands_stay_literal() {
+    for input in [
+        r"a&b",
+        r"x^&",
+        r"\frac&1",
+        r"\text{A&B}",
+        r"\begin{unknown}x\end{unknown}",
+        r"\end{matrix}",
+        r"\begin{matrix}\end{matrix}",
+        r"\begin{matrix}a&b\end{pmatrix}",
+        r"\begin{matrix}a&b\\c\end{matrix}",
+        r"\begin{matrix}a&&b\end{matrix}",
+        r"\begin{matrix}a&\end{matrix}",
+        r"\begin{matrix}a\\[3pt]b\end{matrix}",
+        r"\begin{matrix}a&\unsupported{x}\end{matrix}",
+        r"\begin{matrix}\frac{1&2}{x}\end{matrix}",
+        r"\begin{matrix}a\end{matrix}&b",
+        r"\begin{cases}1&2&3\end{cases}",
+        r"\begin{aligned}x&\end{aligned}",
+        r"\begin{gather}x&=2\end{gather}",
+    ] {
+        assert!(
+            formula(&input.chars().collect::<Vec<_>>()).is_none(),
+            "{input}"
+        );
+        let md = format!("${input}$");
+        assert_eq!(search_text(&md, false), md);
+        assert_eq!(lines(&md, 100), md);
+    }
+}
+
+#[test]
+fn streamed_environment_requires_a_matching_end_and_never_consumes_prose() {
+    use crate::tui::markdown::search_projection;
+
+    let body = r"\begin{bmatrix}α&x^2\\y&z\end{bmatrix}";
+    for (end, _) in body.char_indices() {
+        let prefix = &body[..end];
+        let mut source = prefix.split('\n');
+        assert!(display("~~~math", &mut source, true).is_none(), "{prefix}");
+        assert_eq!(source.next(), Some(prefix));
+    }
+    let live = format!("~~~math\n{body}");
+    let shown = "[α, x²; y, z]";
+    assert_eq!(search_projection(&live, false, true, 40), shown);
+    assert!(search_projection(&live, false, false, 40).contains(body));
+    let closed = format!("{live}\n~~~");
+    assert_eq!(search_projection(&closed, false, false, 40), shown);
+    let broken = format!("{live} &\n~~~\n\n# Next $x^2$");
+    let visible = search_projection(&broken, false, true, 40);
+    assert!(visible.contains(body) && visible.ends_with("Next x²"));
+    assert_eq!(search_text(&broken, true), broken);
+}
+
+#[test]
+fn matrix_dimensions_and_nested_environments_are_bounded() {
+    let parse = |body: &str| {
+        let tex = format!(r"\begin{{matrix}}{body}\end{{matrix}}");
+        formula(&tex.chars().collect::<Vec<_>>())
+    };
+    for separator in ["&", r"\\"] {
+        assert!(parse(&["a"; 24].join(separator)).is_some());
+        assert!(parse(&["a"; 25].join(separator)).is_none());
+    }
+    let deep = format!(
+        "{}x{}",
+        r"\begin{pmatrix}".repeat(20),
+        r"\end{pmatrix}".repeat(20)
+    );
+    assert!(parse(&deep).is_none());
+}

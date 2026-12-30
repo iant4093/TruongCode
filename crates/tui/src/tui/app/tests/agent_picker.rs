@@ -468,6 +468,327 @@ async fn agent_picker_does_not_reuse_a_stale_choice_or_untrusted_paste() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+fn profile_cell(host: &mut Host, label: &str) -> (u16, u16) {
+    let buffer = super::slash_pointer::paint(host, 106, 24);
+    for row in 0..24 {
+        let line = (0..106)
+            .map(|col| buffer[(col, row)].symbol())
+            .collect::<String>();
+        if let Some((left, _)) = line.split_once(label) {
+            return (left.chars().count() as u16, row);
+        }
+    }
+    panic!("missing {label} in {buffer:?}");
+}
+
+#[tokio::test]
+async fn agent_pointer_selects_then_switches_the_reviewed_profile_without_sending_or_opening_a_chat(
+) {
+    use super::slash_pointer::click;
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = roster(&provider);
+        let mut options = fixture.options();
+        options.mini_replay = mini.then_some(20);
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let mut host = Host::new(runtime, options).unwrap();
+        host.state.view.mouse_capture = true;
+        host.state.composer.set_text("my existing draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        let original = host.session_id;
+        host.state.open_agents();
+        let point = profile_cell(&mut host, "Release guide");
+        click(&mut host, point).await;
+        assert!(matches!(host.state.overlay, Overlay::Agent { selected: 1 }));
+        press(&mut host, KeyCode::Enter).await;
+        press(&mut host, KeyCode::Tab).await;
+        new_chat(&mut host).await;
+        unchanged(&host);
+        assert!(fork_picker::draw(&mut host, 106, 24).contains("Enter or click again to switch"));
+        let selected = profile_cell(&mut host, "▸ coach");
+        click(&mut host, selected).await;
+        press(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.active_agent.as_deref(), Some("coach"));
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        assert_eq!(host.session_id, original);
+        assert_eq!(
+            host.runtime.repository.get_session_agent(original).unwrap(),
+            host.active_agent
+        );
+        assert!(host.state.overlay.is_none() && !host.state.busy);
+        assert_eq!(host.state.composer.text(), "my existing draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(original)
+            .unwrap()
+            .is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn agent_pointer_rechecks_owner_policy_route_and_the_complete_gesture() {
+    use super::slash_pointer::{click, event, paint, DOWN, UP};
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let provider = MockAnthropic::start().await;
+    for change in [
+        "release",
+        "drag",
+        "held",
+        "new chat",
+        "resize",
+        "physical",
+        "capture",
+        "layout",
+        "reopen",
+        "owner",
+        "workspace",
+        "permission",
+        "draft",
+        "auto",
+        "policy",
+        "body",
+        "host transition",
+        "catalog",
+        "selection",
+        "paste",
+        "busy",
+    ] {
+        let fixture = roster(&provider);
+        let mut host = test_host(&fixture).await;
+        let original = host.session_id;
+        host.state.view.mouse_capture = true;
+        host.state.composer.set_text("my existing draft");
+        host.state.open_agents();
+        let cell = profile_cell(&mut host, "Release guide");
+        click(&mut host, cell).await;
+        let cell = profile_cell(&mut host, "▸ coach");
+        if change != "release" {
+            host.handle_terminal_event(event(DOWN, cell)).await;
+        }
+        match change {
+            "release" => {}
+            "drag" => {
+                host.handle_terminal_event(event(MouseEventKind::Drag(MouseButton::Left), cell))
+                    .await;
+            }
+            "held" => press(&mut host, KeyCode::Enter).await,
+            "new chat" => new_chat(&mut host).await,
+            "resize" => {
+                paint(&mut host, 80, 22);
+                paint(&mut host, 106, 24);
+            }
+            "physical" => {
+                let menu = host.state.agent_menu.as_deref_mut().unwrap();
+                assert!(menu
+                    .pointer
+                    .screen_changed(ratatui::layout::Size::new(105, 24)));
+            }
+            "capture" => host.state.view.mouse_capture = false,
+            "layout" => host.state.mini_replay = Some(10),
+            "reopen" => {
+                press(&mut host, KeyCode::Esc).await;
+                host.state.open_agents();
+                paint(&mut host, 106, 24);
+            }
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "workspace" => host.state.workspace_root = fixture.workspace.join("other"),
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: original,
+                action: PermissionAction::Read,
+                target: "check.txt".into(),
+                description: None,
+            }),
+            "draft" => host.state.composer.set_text("different draft"),
+            "auto" => host.options.auto_approve = true,
+            "policy" => fixture.write_global_config("[permissions]\nread = \"deny\"\n"),
+            "body" => fixture.write_project_agent(
+                "coach",
+                concat!(
+                    "---\ndescription: Release guide\nmode: primary\n",
+                    "model: test-cheap\ntools: read, glob\n---\nUPDATED_POLICY"
+                ),
+            ),
+            "catalog" => {
+                let path = fixture.paths.model_catalog.as_ref().unwrap();
+                let catalog = std::fs::read_to_string(path).unwrap();
+                let changed = catalog.replace(
+                    provider.base_url.trim_end_matches('/'),
+                    "http://127.0.0.1:1",
+                );
+                assert_ne!(catalog, changed);
+                std::fs::write(path, changed).unwrap();
+            }
+            "selection" => host.state.agents.swap(0, 1),
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("coach\n/clear".into()))
+                    .await;
+            }
+            "host transition" => host.active_job = Some(7),
+            "busy" => host.state.busy = true,
+            _ => unreachable!(),
+        }
+        host.handle_terminal_event(event(UP, cell)).await;
+        assert_eq!(host.session_id, original, "{change}");
+        assert_eq!(
+            host.runtime.repository.list_sessions().unwrap().len(),
+            1,
+            "{change}"
+        );
+        if change == "draft" {
+            assert_eq!(host.state.composer.text(), "different draft");
+            assert!(host.active_agent.is_none());
+        } else {
+            unchanged(&host);
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn agent_pointer_ignores_hidden_or_truncated_profiles_and_wheels_only_over_the_list() {
+    use super::slash_pointer::{click, event, paint};
+    use crossterm::event::MouseEventKind;
+    let provider = MockAnthropic::start().await;
+    let fixture = roster(&provider);
+    for field in ["model", "tools", "description", "narrow", "wheel"] {
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        host.state.composer.set_text("my existing draft");
+        let protected = "token=DO_NOT_DISPLAY";
+        match field {
+            "model" => host.state.agents[1].model = protected.into(),
+            "tools" => host.state.agents[1].tools = protected.into(),
+            "description" => host.state.agents[1].description = protected.into(),
+            _ => {}
+        }
+        host.state.open_agents();
+        let point = profile_cell(&mut host, "coach");
+        if field == "wheel" {
+            host.handle_terminal_event(event(MouseEventKind::ScrollDown, (0, 0)))
+                .await;
+            assert!(matches!(host.state.overlay, Overlay::Agent { selected: 0 }));
+            host.handle_terminal_event(event(MouseEventKind::ScrollDown, point))
+                .await;
+            assert!(matches!(host.state.overlay, Overlay::Agent { selected: 1 }));
+            press(&mut host, KeyCode::Enter).await;
+            paint(&mut host, 106, 24);
+            click(&mut host, point).await;
+            unchanged(&host);
+            continue;
+        }
+        let (width, point) = if field == "narrow" {
+            (34, (4, point.1))
+        } else {
+            (106, point)
+        };
+        for _ in 0..2 {
+            let screen = fork_picker::draw(&mut host, width, 24);
+            assert!(!screen.contains(protected) && screen.contains("coach"));
+            if field != "narrow" {
+                assert!(screen.contains("(hidden)"));
+            }
+            click(&mut host, point).await;
+            assert!(
+                matches!(host.state.overlay, Overlay::Agent { selected: 0 }),
+                "{field}"
+            );
+        }
+        unchanged(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn agent_search_heading_keeps_the_caret_and_clips_only_whole_clusters() {
+    use super::slash_pointer::paint;
+    let provider = MockAnthropic::start().await;
+    let fixture = roster(&provider);
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(12);
+        host.state.open_agents();
+        let opening = paint(&mut host, 100, 26);
+        let title = opening
+            .content()
+            .chunks(100)
+            .find_map(|cells| {
+                let line = cells.iter().map(|cell| cell.symbol()).collect::<String>();
+                line.contains("agent · current build").then_some(line)
+            })
+            .unwrap();
+        assert!(title.contains("▌Search agents"));
+        let query = format!("HEAD{}TAIL", "👩‍💻界e\u{301}".repeat(18));
+        host.handle_terminal_event(Event::Paste(query.clone()))
+            .await;
+        for width in 30..=107 {
+            let screen = paint(&mut host, width, 26);
+            let line = screen
+                .content()
+                .chunks(usize::from(width))
+                .find(|cells| cells.iter().any(|cell| cell.symbol() == "▌"))
+                .unwrap();
+            let text = line.iter().map(|cell| cell.symbol()).collect::<String>();
+            assert!(
+                text.contains("TAIL▌") && text.contains('…') && !text.contains("HEAD"),
+                "{width} {text}"
+            );
+            for cell in line {
+                let glyph = cell.symbol();
+                if glyph.contains(['👩', '💻']) {
+                    assert_eq!(glyph, "👩‍💻");
+                }
+                if glyph.contains('\u{301}') {
+                    assert_eq!(glyph, "e\u{301}");
+                }
+            }
+        }
+        assert_eq!(
+            host.state.current_agent_menu().unwrap().query.as_str(),
+            query
+        );
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        host.handle_terminal_event(Event::Paste("token=NEVER_REVEAL".into()))
+            .await;
+        let invalid = fork_picker::draw(&mut host, 90, 23);
+        assert!(invalid.contains("Use one line") && !invalid.contains("NEVER_REVEAL"));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn agent_search_backspace_erases_entire_graphemes_in_both_layouts() {
+    let provider = MockAnthropic::start().await;
+    let fixture = roster(&provider);
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(12);
+        host.state.composer.set_text("my existing draft");
+        host.state.open_agents();
+        host.handle_terminal_event(Event::Paste("co👩‍💻e\u{301}".into()))
+            .await;
+        for expected in ["co👩‍💻", "co", "c", ""] {
+            press(&mut host, KeyCode::Backspace).await;
+            assert_eq!(
+                host.state.current_agent_menu().unwrap().query.as_str(),
+                expected
+            );
+        }
+        unchanged(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn agent_picker_pages_visible_profiles_and_keeps_policy_search_private() {
     let provider = MockAnthropic::start().await;

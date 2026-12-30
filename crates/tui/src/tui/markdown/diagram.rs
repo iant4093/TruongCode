@@ -1,10 +1,13 @@
 //! Inert, bounded Markdown diagrams. Accept a complete supported diagram or
 //! leave the entire fence to the code renderer, including while streaming.
 mod flow;
+mod gantt;
 mod gitgraph;
 mod labels;
 mod layout;
 mod sequence;
+mod state;
+mod timeline;
 
 #[cfg(test)]
 mod tests;
@@ -24,11 +27,12 @@ pub(super) struct Diagram {
     edges: Vec<Edge>,
 }
 
-#[derive(Clone, Copy)]
 enum Kind {
     Flow(flow::Direction),
-    Sequence,
+    Sequence(sequence::Sequence),
     GitGraph,
+    Gantt(gantt::Schedule),
+    Timeline(timeline::Timeline),
 }
 
 struct Node {
@@ -95,9 +99,17 @@ pub(super) fn parse(body: &str) -> Option<Diagram> {
         rows.push(line);
     }
     let header = *rows.first()?;
+    let state = header.eq_ignore_ascii_case("stateDiagram")
+        || header.eq_ignore_ascii_case("stateDiagram-v2");
     let mut diagram = Diagram {
-        kind: if header == "sequenceDiagram" {
-            Kind::Sequence
+        kind: if state {
+            Kind::Flow(flow::Direction::Down)
+        } else if header.eq_ignore_ascii_case("gantt") {
+            Kind::Gantt(gantt::parse(&rows[1..])?)
+        } else if timeline::header(header) {
+            Kind::Timeline(timeline::parse(&rows[1..])?)
+        } else if header.eq_ignore_ascii_case("sequenceDiagram") {
+            Kind::Sequence(sequence::Sequence::default())
         } else if matches!(header, "gitGraph" | "gitGraph:") {
             Kind::GitGraph
         } else {
@@ -107,8 +119,14 @@ pub(super) fn parse(body: &str) -> Option<Diagram> {
         edges: Vec::new(),
     };
     match diagram.kind {
+        Kind::Flow(_) if state => {
+            diagram.kind = Kind::Flow(state::parse(&mut diagram, &rows[1..])?)
+        }
         Kind::Flow(_) => flow::parse(&mut diagram, &rows)?,
-        Kind::Sequence => sequence::parse(&mut diagram, &rows[1..])?,
+        Kind::Timeline(_) | Kind::Gantt(_) => return Some(diagram),
+        Kind::Sequence(_) => {
+            diagram.kind = Kind::Sequence(sequence::parse(&mut diagram, &rows[1..])?)
+        }
         Kind::GitGraph => gitgraph::parse(&mut diagram, &rows[1..])?,
     }
     // A single fan-out can multiply a long caption across many links.
@@ -163,17 +181,29 @@ impl Diagram {
     }
 
     pub(super) fn text(&self) -> String {
-        self.labels().collect::<Vec<_>>().join("\n")
+        match &self.kind {
+            Kind::Gantt(schedule) => schedule.text(),
+            Kind::Timeline(timeline) => timeline.text(),
+            Kind::Sequence(sequence) => sequence.text(self),
+            _ => self.labels().collect::<Vec<_>>().join("\n"),
+        }
     }
 
     // A split or clipped parent list can suggest a different merge. Let
     // the ordinary code renderer handle the entire fence in that case.
     pub(super) fn fits(&self, width: usize, intact: bool) -> bool {
-        !matches!(self.kind, Kind::GitGraph)
-            || intact
-                && self
-                    .labels()
-                    .all(|row| layout::cells(row) + 2 <= width.min(MAX_COLUMNS))
+        match &self.kind {
+            Kind::Gantt(schedule) => intact && schedule.fits(width),
+            Kind::Timeline(_) => intact && width >= 6,
+            Kind::Sequence(_) => intact,
+            Kind::GitGraph => {
+                intact
+                    && self
+                        .labels()
+                        .all(|row| layout::cells(row) + 2 <= width.min(MAX_COLUMNS))
+            }
+            _ => true,
+        }
     }
 
     pub(super) fn render(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
@@ -183,8 +213,10 @@ impl Diagram {
         }
         let lines = match self.kind {
             Kind::Flow(direction) => flow::render(self, direction, width, theme),
-            Kind::Sequence => sequence::render(self, width, theme),
+            Kind::Sequence(ref sequence) => return sequence.render(self, width, theme),
             Kind::GitGraph => Some(gitgraph::render(self, theme)),
+            Kind::Gantt(ref schedule) => return schedule.render(width, theme),
+            Kind::Timeline(ref timeline) => return timeline.render(width, theme),
         };
         lines
             .filter(|rows| rows.iter().all(|row| row.width() <= width))

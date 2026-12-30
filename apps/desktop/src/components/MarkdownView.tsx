@@ -30,7 +30,7 @@ import { escapeHtml, inlineFileBudget, renderMarkdown, type MarkdownOptions } fr
 import { observeMarkdownTables } from '../lib/markdownTables';
 import { formulaPlan } from '../lib/mathFormula';
 import { observeFormulas } from '../lib/mathLoader';
-import { markdownSyntaxBudget, whenMarkdownIdle } from '../lib/markdownSyntax';
+import { markdownSyntaxBudget, observeReplySyntax, whenMarkdownIdle } from '../lib/markdownSyntax';
 import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
 import { bindFindReplyLinks } from '../lib/findDom';
 import { bindInlineFiles, guardPreviewCode } from '../lib/inlineFile';
@@ -145,22 +145,35 @@ const MarkdownViewImpl: FC<{
   uiPreviews?: boolean;
 }> = ({ text, findMessageId, sessionLinks, siblingSource, onOpenSessionLink, navigation, previewTab, previewCode,
   mermaid = false, uiPreviews = false, math = false, imageDocument, completeTables = true }) => {
-  const [appearanceTick, setAppearanceTick] = useState(0);
+  // Only completed replies use transcript mode. A new reply starts with
+  // plain code even if a different tab has already loaded the grammar.
+  // Find can toggle message IDs without replacing the actual reply.
+  const defer = mermaid === 'closed' && typeof IntersectionObserver === 'function';
+  const source = useMemo(() => Symbol(), [text, mermaid, uiPreviews, math, navigation?.workspace, navigation?.sessionId]);
+  const scope = defer ? source : null;
+  const [appearance, setAppearance] = useState<{ scope: symbol | null; visible: ReadonlySet<string> }>();
+  const visible = useRef<Set<string> | undefined>(undefined);
   const [pageTick, setPageTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
   const root = useRef<HTMLDivElement>(null);
   const waiting = useRef<(() => void) | undefined>(undefined);
-  const repaint = useCallback(() => {
-    if (!root.current || waiting.current) return;
+  const repaint = useCallback((languages: string[] = []) => {
+    if (!root.current) return;
+    if (defer) {
+      visible.current ??= new Set();
+      for (const language of languages) visible.current.add(language);
+    }
+    if (waiting.current) return;
     waiting.current = whenMarkdownIdle(root.current, () => {
       waiting.current = undefined;
-      setAppearanceTick((tick) => tick + 1);
+      setAppearance({ scope, visible: new Set(visible.current) });
     });
-  }, []);
+  }, [scope, defer]);
   useLayoutEffect(() => () => {
     waiting.current?.();
     waiting.current = undefined;
-  }, [text, mermaid, uiPreviews, math, findMessageId, navigation?.workspace, navigation?.sessionId]);
+    visible.current = undefined;
+  }, [source]);
 
   // A refreshed chat can replace the link callbacks while a grammar or
   // palette repaint is waiting for selection/focus to clear. Rebuild those
@@ -168,15 +181,16 @@ const MarkdownViewImpl: FC<{
   // The syntax budget limits this to 16 snippets / 4 Ki UTF-16 units.
   const inlineSyntax = useMemo(() => {
     let paints: Map<string, string | null | undefined> | undefined;
-    return (code: string, language: string) => {
+    return (code: string, language: string, bundle: string) => {
+      if (defer && (appearance?.scope !== scope || !appearance.visible.has(bundle))) return;
       paints ??= new Map();
       const key = language + '\n' + code;
       if (!paints.has(key)) {
-        paints.set(key, isHighlighterReady(language) ? highlightCode(code, language) : undefined);
+        paints.set(key, isHighlighterReady(bundle) ? highlightCode(code, language) : undefined);
       }
       return paints.get(key);
     };
-  }, [text, mermaid, uiPreviews, math, findMessageId, navigation?.workspace, navigation?.sessionId, appearanceTick]);
+  }, [source, scope, defer, appearance]);
 
   useEffect(() => {
     const pending = timers.current;
@@ -223,10 +237,12 @@ const MarkdownViewImpl: FC<{
   // T104: with `mermaid` enabled, split fences before rendering so only the
   // non-Mermaid Markdown goes through marked → DOMPurify. With no fences the
   // output is the exact single-container HTML as before.
-  const { rendered, pending, hasSyntax, paged, chips, siblingKey, formulas, pictures, imageMentions, clips } = useMemo(() => {
+  const { rendered, pending, targets, hasSyntax, paged, chips, siblingKey, formulas, pictures, imageMentions, clips } = useMemo(() => {
     // Let the Markdown renderer identify actual code. Inline examples, raw
     // HTML, diagrams and unfenced prose must not start grammar downloads.
     const missing = new Set<string>();
+    let targets: Map<number, string> | undefined;
+    let fences = 0;
     const budget = markdownSyntaxBudget();
     let hasSyntax = false;
     let paged = false;
@@ -274,6 +290,7 @@ const MarkdownViewImpl: FC<{
       highlight(code, lang) {
         const language = bundledLanguage(lang);
         if (!language) return null;
+        const index = fences++;
         const plan = budget(code);
         if (plan === 'plain') return null;
         if (plan !== 'inline') {
@@ -282,8 +299,11 @@ const MarkdownViewImpl: FC<{
             '<span class="md-code-page">' + escapeHtml(part) + '</span>').join('\n') + '</code></pre>';
         }
         hasSyntax = true;
-        const painted = inlineSyntax(code, lang);
-        if (painted === undefined) missing.add(language);
+        const painted = inlineSyntax(code, lang, language);
+        if (painted === undefined) {
+          missing.add(language);
+          if (defer) (targets ??= new Map()).set(index, language);
+        }
         return painted ?? null;
       },
     });
@@ -301,8 +321,8 @@ const MarkdownViewImpl: FC<{
     // Identical HTML can describe a re-created target. Retire the old
     // button even when its id, path and visible title did not change.
     const siblingKey = owners.length ? JSON.stringify([navigation?.workspace, navigation?.sessionId, owners]) : undefined;
-    return { rendered, hasSyntax, paged, chips, siblingKey, formulas, pictures, imageMentions, clips, pending: [...missing].sort().join(' ') };
-  }, [text, renderOptions, mermaid, uiPreviews, inlineSyntax, previewCode, math, imageDocument, navigation?.pictures,
+    return { rendered, targets, hasSyntax, paged, chips, siblingKey, formulas, pictures, imageMentions, clips, pending: [...missing].sort().join(' ') };
+  }, [text, renderOptions, mermaid, uiPreviews, defer, inlineSyntax, previewCode, math, imageDocument, navigation?.pictures,
     links, siblingSource, navigation?.workspace, navigation?.sessionId]);
 
   useLayoutEffect(() => {
@@ -338,24 +358,36 @@ const MarkdownViewImpl: FC<{
     return () => { for (const unbind of release) unbind?.(); };
   }, [chips, renderOptions]);
 
-  // Keep the same subscription during streaming unless the missing
-  // languages or active palette change. Never retry on each text delta.
+  // Rebind deferred observers to the actual nodes after an HTML change.
+  // Other surfaces retain their subscription across streaming text deltas.
   const pendingTheme = pending ? currentShikiTheme() : null;
   useEffect(() => {
-    if (!pendingTheme) return;
+    const node = root.current;
+    if (!node || !pendingTheme) return;
     let cancelled = false;
-    let unsubscribe: (() => void) | undefined;
-    const refresh = () => {
-      if (!cancelled && currentShikiTheme() === pendingTheme) repaint();
+    const subscriptions: (() => void)[] = [];
+    const current = () => !cancelled && (!targets || root.current === node) && currentShikiTheme() === pendingTheme;
+    const start = (languages: string[]) => {
+      if (!current()) return;
+      const refresh = () => { if (current()) repaint(languages); };
+      if (languages.every((lang) => isHighlighterReady(lang, pendingTheme))) return refresh();
+      void Promise.all(languages.map(language => ensureHighlighter(language))).then((loaded) => {
+        if (!current()) return;
+        if ((!targets && loaded.some(Boolean)) || languages.some((lang) => isHighlighterReady(lang, pendingTheme))) {
+          refresh();
+        } else {
+          const unsubscribe = onThemeRecovery(pendingTheme, refresh);
+          if (unsubscribe) subscriptions.push(unsubscribe);
+        }
+      });
     };
-    const languages = pending.split(' ');
-    void Promise.all(languages.map(ensureHighlighter)).then((loaded) => {
-      if (cancelled || currentShikiTheme() !== pendingTheme) return;
-      if (loaded.some(Boolean) || languages.some((lang) => isHighlighterReady(lang, pendingTheme))) refresh();
-      else unsubscribe = onThemeRecovery(pendingTheme, refresh);
-    });
-    return () => { cancelled = true; unsubscribe?.(); };
-  }, [pending, pendingTheme, repaint]);
+    const cleanup = targets ? observeReplySyntax(node, targets, start) : start(pending.split(' '));
+    return () => {
+      cancelled = true;
+      cleanup?.();
+      for (const unsubscribe of subscriptions) unsubscribe();
+    };
+  }, [pending, pendingTheme, repaint, targets]);
 
   useEffect(() => {
     if (!hasSyntax && !paged) return;

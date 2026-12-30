@@ -471,6 +471,17 @@ async fn terminal_named_agent_keeps_its_hidden_model_on_the_wire_only() {
             ],
             &[KEY, "PRIVATE_BODY_ROUTE", "PRIVATE_BODY_CLIPPED"],
         );
+        // The redacted route is never a pointer target, including when it
+        // belongs to the current agent. The search must still own typing.
+        for _ in 0..2 {
+            super::assistant_palette::click_profile(&mut term, &screen, "model: (hidden)", false);
+        }
+        term.send(b"observer");
+        screen.check(
+            &mut term,
+            &["› observer▌", "agent · current guide", "Custom agent"],
+            &[KEY, "PRIVATE_BODY_ROUTE", "PRIVATE_BODY_CLIPPED"],
+        );
         term.send(b"\x1b");
         screen.check(&mut term, &["agent: guide"], &["Search agents", KEY]);
         bench.idle();

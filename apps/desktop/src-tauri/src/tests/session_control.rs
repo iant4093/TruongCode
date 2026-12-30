@@ -920,3 +920,45 @@ async fn changed_provider_catalog_or_credentials_revokes_a_desktop_handoff() {
         provider.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_agent_checks_project_root_and_absolute_git_edit_rules_before_review() {
+    for suffix in [
+        "",
+        "/.git/worktrees/delta",
+        "/.git/refs/heads/truongcode/delta",
+    ] {
+        let provider = MockProvider::start(vec![]).await;
+        let fixture = enabled(&provider);
+        init_git_workspace(&fixture.workspace);
+        let denied = format!("{}{suffix}", workspace_key(&fixture.workspace));
+        std::fs::write(&fixture.paths.global_config,
+            format!("session_control = true\n[permissions]\nsubagent='allow'\nedit = {{ {} = 'deny' }}\n",json!(denied))).unwrap();
+        let (app, sink) = start_runtime(&fixture).await;
+        let source = app.new_session().await.unwrap().session.id;
+        app.rename_session("Prepare").await.unwrap();
+        let before = app.list_worktrees().await.unwrap();
+        let offset = sink.events().len();
+        script(
+            &provider,
+            vec![
+                tool(json!({"action":"worktree_create","name":"delta"})),
+                answer(),
+            ],
+        );
+        app.send_prompt("Prepare the checkout").await.unwrap();
+        wait_for_turn_finished_from(&sink, source, offset, EVENT_TIMEOUT).await;
+        wait_until_idle(&app, EVENT_TIMEOUT).await;
+        assert!(!sink
+            .events()
+            .iter()
+            .skip(offset)
+            .any(|e| matches!(e, AgentEvent::PermissionRequested { .. })));
+        let after = app.list_worktrees().await.unwrap();
+        assert_eq!(after.worktrees.len(), 1);
+        assert_eq!(after.branches, before.branches);
+        assert!(!Path::new(&before.worktrees_dir).join("delta").exists());
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}

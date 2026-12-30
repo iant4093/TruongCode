@@ -43,7 +43,7 @@ impl Preview {
             || host.workspaces.parked_checkout(path)
             || host.state.user_shell != super::super::UserShell::Off
             || worktrees::scope(host, ctx, None)? != self.owner
-            || !policy.permitted(&runtime.permission_engine)
+            || !policy.permitted_in(&runtime.permission_engine, &runtime.workspace_key)
             || runtime
                 .repository
                 .worktree_has_sessions(path)

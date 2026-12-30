@@ -448,6 +448,7 @@ impl ReviewScreen {
     }
 }
 
+pub(in crate::tui) mod agent_pointer;
 pub(in crate::tui) mod attachment_pointer;
 mod attachment_review;
 mod background_pointer;
@@ -2084,6 +2085,11 @@ impl Host {
                                 dirty = true;
                                 continue;
                             }
+                            if let Some(menu) = self.state.agent_menu.as_deref_mut() {
+                                if menu.pointer.screen_changed(terminal.size()?) {
+                                    menu.painted = false;
+                                }
+                            }
                             if matches!(self.state.overlay,Overlay::Model{..}) {
                                 self.state.model_menu.check_screen(terminal.size()?);
                             }
@@ -3052,7 +3058,7 @@ impl Host {
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         self.state.discard_archive_review();
-        if self.palette_input_blocked(&event) {
+        if self.agent_input_blocked(&event) || self.palette_input_blocked(&event) {
             return true;
         }
         let model_press = self.state.model_menu.pointer.take_press(&event);
@@ -4392,6 +4398,20 @@ impl Host {
                     }
                     self.state.handle_mouse(mouse.kind);
                     self.start_preview();
+                    return true;
+                }
+                if matches!(self.state.overlay, Overlay::Agent { .. })
+                    && self.state.prompt_available()
+                {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    if let Some(effects) = self.agent_mouse(mouse, blocked || selected) {
+                        for effect in effects {
+                            self.execute_effect(effect).await;
+                        }
+                        self.state.picker_barrier = true;
+                        self.state.suppress_repeat = true;
+                    }
                     return true;
                 }
                 if matches!(self.state.overlay, Overlay::Palette(_))
@@ -6692,7 +6712,7 @@ impl Host {
         self.state.picker_barrier = true;
     }
 
-    fn save_agent_chat(&self, agent: &str) -> Result<SessionRecord, &'static str> {
+    fn checked_agent_profile(&self, agent: &str) -> Result<SessionRecord, &'static str> {
         use opencode_core::permission::engine::PermissionMode;
         const STALE: &str = "Chat or agent changed. Reload the project and choose an agent again.";
         self.check_tab_origin(self.session_id)?;
@@ -6724,6 +6744,11 @@ impl Host {
         {
             return Err(STALE);
         }
+        Ok(source)
+    }
+
+    fn save_agent_chat(&self, agent: &str) -> Result<SessionRecord, &'static str> {
+        let source = self.checked_agent_profile(agent)?;
         let new = NewSession::new(source.workspace_path, source.model_id).with_mode(source.mode);
         self.runtime
             .repository

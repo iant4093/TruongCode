@@ -74,96 +74,211 @@ function prepareIndents(code: HTMLElement, budget: { rows: number; chars: number
 }
 
 interface Block {
-  index: number;
   card: HTMLElement;
   pre: HTMLPreElement;
   code: HTMLElement;
   button: HTMLButtonElement | null;
+  budget: { rows: number; chars: number };
+  wrapped: () => boolean;
   width: number;
+  natural: number;
+  zoom: string;
   overflows: boolean;
+}
+
+function clipped({ code, pre }: Block) {
+  return code.getBoundingClientRect().right > pre.getBoundingClientRect().right + 0.5;
+}
+
+function apply(block: Block, fade?: boolean) {
+  const { button, card, pre, overflows } = block;
+  const wrap = block.wrapped();
+  card.toggleAttribute('data-code-wrapped', wrap);
+  if (button) {
+    // Most replies already have exactly this hidden Wrap control. Even
+    // writing the same text can invalidate layout for the next reply.
+    if (button.hidden === overflows) button.hidden = !overflows;
+    if (button.getAttribute('aria-pressed') !== String(wrap)) button.setAttribute('aria-pressed', String(wrap));
+    const label = wrap ? 'Unwrap' : 'Wrap';
+    if (button.textContent !== label) button.textContent = label;
+  }
+  if (overflows && !wrap) {
+    if (pre.tabIndex !== 0) pre.tabIndex = 0;
+    if (!pre.hasAttribute('aria-keyshortcuts')) pre.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight');
+    card.toggleAttribute('data-code-fade', fade ?? clipped(block));
+  } else {
+    if (pre === pre.ownerDocument.activeElement) {
+      if (pre.tabIndex !== -1) pre.tabIndex = -1;
+    } else pre.removeAttribute('tabindex');
+    pre.removeAttribute('aria-keyshortcuts');
+    card.removeAttribute('data-code-fade');
+  }
+}
+
+/** A chat can mount many separate Markdown roots in the same commit.
+ * Prepare every indent before the first layout read. Then measure all
+ * changing widths, unwrap together, read natural sizes and apply together. */
+function measure(blocks: Iterable<Block>, force = false) {
+  const changed: { block: Block; right: number; fade: boolean; reuse: boolean }[] = [];
+  for (const block of blocks) {
+    const { width, right } = block.pre.getBoundingClientRect();
+    // Wrapping can change height, but cannot change the underlying line
+    // lengths. A new font is an exception even if the viewport is unchanged.
+    const zoom = block.pre.ownerDocument.documentElement.style.getPropertyValue('--ui-zoom');
+    if (!force && width === block.width && block.zoom === zoom) continue;
+    // An animated dock can change width on every frame. Temporarily
+    // unwrapping inside a ResizeObserver callback also changes height and
+    // invalidates the enclosing transcript observer. At the same zoom the
+    // natural line width remains valid until text or fonts change.
+    const reuse = !force && block.natural > 0 && block.zoom === zoom &&
+      block.card.hasAttribute('data-code-wrapped');
+    block.width = width;
+    block.zoom = zoom;
+    changed.push({ block, right, fade: false, reuse });
+  }
+  for (const { block, reuse } of changed) {
+    if (!reuse) block.card.removeAttribute('data-code-wrapped');
+  }
+  for (const item of changed) {
+    const { block } = item;
+    // Compare both boxes in the same fractional coordinate system. At
+    // 120% WebKit can report scrollWidth > clientWidth even on empty lines.
+    if (!item.reuse) {
+      const content = block.code.getBoundingClientRect();
+      block.natural = content.width;
+      item.fade = content.right > item.right + 0.5;
+    }
+    block.overflows = block.width > 0 && block.natural > block.width;
+  }
+  for (const { block, fade } of changed) apply(block, fade);
+}
+
+const pending = new Set<Block>();
+function schedule(blocks: Iterable<Block>) {
+  const queued = pending.size > 0;
+  for (const block of blocks) pending.add(block);
+  if (queued || !pending.size) return;
+  queueMicrotask(() => {
+    const batch = [...pending];
+    pending.clear();
+    for (const block of batch) prepareIndents(block.code, block.budget);
+    measure(batch, true);
+  });
+}
+
+interface CodeLayout {
+  blocks: Map<Element, Block>;
+  observer?: ResizeObserver;
+  stop: () => void;
+}
+const layouts = new WeakMap<Document, CodeLayout>();
+
+/** One resize callback per document so resizing a dock also batches
+ * across replies. Retire all listeners with the final Markdown root. */
+function layoutFor(doc: Document): CodeLayout {
+  const active = layouts.get(doc);
+  if (active) return active;
+  const blocks = new Map<Element, Block>();
+  const controller = new AbortController();
+  const { signal } = controller;
+  const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(entries => {
+    const changed = entries?.map(entry => blocks.get(entry.target)).filter(block => !!block);
+    measure(changed ?? blocks.values());
+  });
+  if (!observer) doc.defaultView?.addEventListener('resize', () => measure(blocks.values()), { signal });
+  const fonts = () => schedule(blocks.values());
+  doc.fonts?.addEventListener('loadingdone', fonts, { signal });
+  doc.fonts?.addEventListener('loadingerror', fonts, { signal });
+  const layout = {
+    blocks, observer,
+    stop() {
+      controller.abort();
+      observer?.disconnect();
+      layouts.delete(doc);
+    },
+  };
+  layouts.set(doc, layout);
+  return layout;
 }
 
 /** Measure the actual scrollport, including the effect of list/quote indents,
  * panel resizing and zoom. Never duplicate or rewrite the selectable source. */
 export function observeCodeBlocks(root: HTMLElement, overrides: Map<number, boolean>) {
-  const blocks: Block[] = [];
-  const budget = { rows: 2_000, chars: 96 * 1024 };
-  for (const card of root.querySelectorAll<HTMLElement>('.md-code')) {
-    const pre = card.querySelector('pre');
-    const code = pre?.querySelector('code');
-    if (code) prepareIndents(code, budget);
-    if (pre && code) blocks.push({
-      card, pre, code, index: blocks.length, button: card.querySelector('[data-code-wrap]'),
-      width: -1, overflows: false,
-    });
-  }
-  if (!blocks.length) return;
+  const cards = root.querySelectorAll<HTMLElement>('.md-code');
+  if (!cards.length) return;
   // File previews have their own block controls. The chat default belongs
   // only to the transcript and never changes the file editor's wrapping.
   const shell = root.closest('.transcript-content')?.closest('.workbench-shell');
   const wrapDefault = () => !!shell?.hasAttribute('data-wrap-code');
-  const wrapped = (block: Block) => overrides.get(block.index) ?? wrapDefault();
-
-  function fade({ card, code, pre }: Block) {
-    card.toggleAttribute('data-code-fade', code.getBoundingClientRect().right > pre.getBoundingClientRect().right + 0.5);
-  }
-  function apply(block: Block) {
-    const { button, card, pre, overflows } = block;
-    const wrap = wrapped(block);
-    card.toggleAttribute('data-code-wrapped', wrap);
-    if (button) {
-      button.hidden = !overflows;
-      button.setAttribute('aria-pressed', String(wrap));
-      button.textContent = wrap ? 'Unwrap' : 'Wrap';
-    }
-    if (overflows && !wrap) {
-      pre.tabIndex = 0;
-      fade(block);
-    } else {
-      pre.removeAttribute('tabindex');
-      card.removeAttribute('data-code-fade');
-    }
-  }
-  function measure() {
-    // Batch layout reads. Wrapping can change the height observed below,
-    // but only a width change needs to measure unwrapped lines again.
-    const changed = blocks.filter((block) => {
-      const width = block.pre.getBoundingClientRect().width;
-      if (width === block.width) return false;
-      block.width = width;
-      return true;
-    });
-    for (const { card } of changed) card.removeAttribute('data-code-wrapped');
-    for (const block of changed) {
-      // Compare both boxes in the same fractional coordinate system. At
-      // 120% WebKit can report scrollWidth > clientWidth even on empty lines.
-      block.overflows = block.width > 0 && block.code.getBoundingClientRect().width > block.width;
-    }
-    changed.forEach(apply);
-  }
-
+  const budget = { rows: 2_000, chars: 96 * 1024 };
+  const blocks: Block[] = [];
   const controller = new AbortController();
   const { signal } = controller;
-  const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
-  const settings = shell ? new MutationObserver(() => blocks.forEach(apply)) : null;
-  if (shell) settings?.observe(shell, { attributes: true, attributeFilter: ['data-wrap-code'] });
-  for (const block of blocks) {
-    const { button, index, pre } = block;
-    button?.addEventListener('click', () => {
+  for (const card of cards) {
+    const pre = card.querySelector('pre');
+    const code = pre?.querySelector('code');
+    if (!pre || !code) continue;
+    const index = blocks.length;
+    const block: Block = {
+      card, pre, code, budget, button: card.querySelector('[data-code-wrap]'),
+      wrapped: () => overrides.get(index) ?? wrapDefault(),
+      width: -1, natural: 0, zoom: '', overflows: false,
+    };
+    blocks.push(block);
+    block.button?.addEventListener('click', () => {
       if (!block.overflows) return;
-      const next = !wrapped(block);
+      const next = !block.wrapped();
       if (next === wrapDefault()) overrides.delete(index);
       else overrides.set(index, next);
       apply(block);
     }, { signal });
-    pre.addEventListener('scroll', () => fade(block), { passive: true, signal });
-    observer?.observe(pre);
+    // WebKit can ignore the first arrow on an overflow scroller. Only
+    // handle a plain horizontal arrow on the focused, unwrapped code pane.
+    pre.addEventListener('keydown', event => {
+      if ((event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') || !event.cancelable || event.defaultPrevented ||
+          event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.isComposing || event.keyCode === 229 ||
+          event.target !== pre || pre.ownerDocument.activeElement !== pre || !block.overflows || block.wrapped() ||
+          pre.ownerDocument.getSelection()?.isCollapsed === false || pre.closest('[hidden],[inert]')) return;
+      // Clamp explicitly. Fractional RTL boxes can report a one-pixel
+      // movement past the right edge even when starting at zero.
+      const extent = pre.scrollWidth - pre.clientWidth;
+      if (extent <= 0) return;
+      const rtl = getComputedStyle(pre).direction === 'rtl';
+      const left = pre.scrollLeft;
+      const right = event.key === 'ArrowRight';
+      const next = right ? Math.min(rtl ? 0 : extent, left + 40) : Math.max(rtl ? -extent : 0, left - 40);
+      if (right ? next <= left : next >= left) return;
+      pre.scrollLeft = next;
+      if (pre.scrollLeft === left) return;
+      event.preventDefault();
+      event.stopPropagation();
+    }, { signal });
+    pre.addEventListener('scroll', () => {
+      card.toggleAttribute('data-code-fade', block.overflows && !block.wrapped() && clipped(block));
+    }, { passive: true, signal });
   }
-  if (!observer) window.addEventListener('resize', measure, { signal });
-  measure();
+  if (!blocks.length) return;
+
+  const layout = layoutFor(root.ownerDocument);
+  const settings = shell ? new MutationObserver(() => {
+    schedule(blocks.filter(block => block.wrapped() !== block.card.hasAttribute('data-code-wrapped')));
+  }) : null;
+  if (shell) settings?.observe(shell, { attributes: true, attributeFilter: ['data-wrap-code'] });
+  for (const block of blocks) {
+    layout.blocks.set(block.pre, block);
+    layout.observer?.observe(block.pre);
+  }
+  schedule(blocks);
   return () => {
+    if (signal.aborted) return;
     controller.abort();
-    observer?.disconnect();
     settings?.disconnect();
+    for (const block of blocks) {
+      pending.delete(block);
+      if (layout.blocks.get(block.pre) !== block) continue;
+      layout.blocks.delete(block.pre);
+      layout.observer?.unobserve?.(block.pre);
+    }
+    if (!layout.blocks.size) layout.stop();
   };
 }

@@ -21,7 +21,10 @@ pub(super) fn can_inspect(origin: &Origin) -> bool {
 }
 
 fn can_create(origin: &Origin, name: &str, destination: &str) -> bool {
-    WorktreeAccess::Create { name, destination }.permitted(&origin.runtime.permission_engine)
+    WorktreeAccess::Create { name, destination }.permitted_in(
+        &origin.runtime.permission_engine,
+        &origin.runtime.workspace_key,
+    )
 }
 
 pub(super) async fn list(
@@ -156,7 +159,10 @@ pub(super) async fn create(
 }
 
 fn can_remove(origin: &Origin, name: &str, destination: &str) -> bool {
-    WorktreeAccess::Remove { name, destination }.permitted(&origin.runtime.permission_engine)
+    WorktreeAccess::Remove { name, destination }.permitted_in(
+        &origin.runtime.permission_engine,
+        &origin.runtime.workspace_key,
+    )
 }
 
 pub(super) async fn remove(

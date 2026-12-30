@@ -243,3 +243,108 @@ release={name="Old Model",released="2025-01-03"}
         }
     }
 }
+
+pub(super) fn click_profile(
+    term: &mut Pty,
+    screen: &WorkbenchScreen,
+    label: &str,
+    queued_enter: bool,
+) {
+    let (x, y) = screen
+        .parser
+        .screen()
+        .rows(0, 80)
+        .enumerate()
+        .find_map(|(y, line)| {
+            let (before, _) = line.split_once(label)?;
+            Some((before.chars().count() + 1, y + 1))
+        })
+        .unwrap_or_else(|| panic!("missing {label} in {}", screen.parser.screen().contents()));
+    let suffix = if queued_enter { "\r" } else { "" };
+    term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m{suffix}").as_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_pointer_waits_for_the_visible_policy_and_keeps_buffered_enter_out_of_the_next_turn()
+{
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let bench = completion_choices::Workbench::new(root.path(), mode).await;
+        bench.write(".opencode/agents/guide.md",
+            "---\ndescription: Release guide\nmode: primary\ntools: read\n---\nPRIVATE_BODY_GUIDE_POINTER");
+        let (mut term, mut screen) = bench.launch();
+        let draft = "KEPT_PROFILE_DRAFT";
+        term.send(draft.as_bytes());
+        screen.wait(&mut term, &[draft]);
+        choose(
+            &mut term,
+            &mut screen,
+            "switch agent",
+            "Choose an agent",
+            "/agent",
+        );
+        screen.wait(
+            &mut term,
+            &["agent · current build", "▌Search agents", "Release guide"],
+        );
+        assert!(screen
+            .parser
+            .screen()
+            .rows(0, 80)
+            .any(|line| line.contains("agent · current build") && line.contains("▌Search agents")));
+        term.send("\x1b[200~g👩‍💻e\u{301}\x1b[201~".as_bytes());
+        screen.wait(&mut term, &["No matching primary agents"]);
+        term.send(b"\x7f\x7f");
+        screen.wait(&mut term, &["› g▌", "Release guide"]);
+        term.send(b"\x15");
+        screen.wait(&mut term, &["▌Search agents", "Release guide"]);
+        click_profile(&mut term, &screen, "Release guide", true);
+        screen.wait(
+            &mut term,
+            &[
+                "▸ guide",
+                "Enter or click again to switch",
+                "tools: Only: read",
+            ],
+        );
+        assert_eq!(bench.db.get_session_agent(bench.session).unwrap(), None);
+        bench.idle();
+        click_profile(&mut term, &screen, "▸ guide", true);
+        screen.check(
+            &mut term,
+            &["Agent switched to", "guide", draft],
+            &["Search agents", "Enter or click again"],
+        );
+        assert_eq!(
+            bench
+                .db
+                .get_session_agent(bench.session)
+                .unwrap()
+                .as_deref(),
+            Some("guide")
+        );
+        bench.idle();
+        let body = bench
+            .send(
+                term,
+                screen,
+                draft,
+                &[
+                    draft,
+                    "PRIVATE_BODY_GUIDE_POINTER",
+                    "Enter or click again to switch",
+                ],
+            )
+            .await;
+        assert!(body["system"]
+            .to_string()
+            .contains("PRIVATE_BODY_GUIDE_POINTER"));
+        let tools = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(tools, ["read"]);
+    }
+}

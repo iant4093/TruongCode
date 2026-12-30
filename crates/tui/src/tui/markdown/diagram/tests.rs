@@ -339,3 +339,89 @@ fn mixed_operators_and_wrapping_retain_every_label_and_bound_every_cell() {
         }
     }
 }
+
+#[test]
+fn timeline_groups_quoted_events_continuations_and_wide_periods() {
+    let timeline = diagram("Timeline LR\ntitle Ship\nsection Build\n09:30 : 'Step: one' : O'Brien\n: \"Tests: green\"\n公開 : 👩‍🚀 e\u{301}tage\nLater");
+    assert_eq!(
+        timeline.text(),
+        "Ship\nBuild\n09:30\nStep: one\nO'Brien\nTests: green\n公開\n👩‍🚀 e\u{301}tage\nLater"
+    );
+    let wide = output(&timeline, 56);
+    assert!(
+        wide.lines()
+            .any(|row| row.contains("09:30") && row.contains("Step: one")),
+        "{wide}"
+    );
+    assert!(wide.contains("公開") && wide.contains("👩‍🚀 e\u{301}tage"));
+    for width in 0..=100 {
+        let drawn = output(&timeline, width);
+        assert_eq!(timeline.fits(width, true), width >= 6);
+        assert!(!timeline.fits(width, false));
+        if width >= 6 {
+            assert!(
+                drawn.contains("👩‍🚀") && drawn.contains("e\u{301}"),
+                "{drawn}"
+            );
+            assert_eq!(drawn.matches('●').count(), 3);
+        }
+    }
+}
+
+#[test]
+fn states_resolve_aliases_markers_notes_and_choices_through_cycles() {
+    let state = diagram("stateDiagram-v2\ndirection LR\n[*] --> build_id\nbuild_id --> gate : check\nstate \"Compile\" as build_id\nstate gate <<choice>>\ngate --> [*] : passed\ngate --> build_id : retry\nnote right of gate: Decide");
+    assert_eq!(state.nodes.len(), 4);
+    assert_eq!(state.edges.len(), 4);
+    for label in [
+        "●",
+        "Compile",
+        "gate — Decide",
+        "◎",
+        "check",
+        "passed",
+        "retry",
+    ] {
+        assert!(state.text().contains(label), "{label}");
+        assert!(output(&state, 100).contains(label), "{label}");
+    }
+    assert!(!state.text().contains("build_id"));
+    assert!(output(&state, 100).contains('◇'));
+    let nested = diagram("stateDiagram\n[*] --> Deploy\nstate Deploy {\n[*]-->Start\nStart: 準備\nnote left of Start\nRead docs\nTest\nend note\nStart --> [*]\n}\nDeploy --> [*]");
+    assert!(nested.text().contains("Deploy › 準備 — Read docs · Test"));
+    assert_eq!(nested.nodes[nested.edges[0].to].title(), "Deploy › ●");
+    assert_eq!(nested.nodes[nested.edges[3].from].title(), "Deploy › ◎");
+    for width in 0..=90 {
+        output(&nested, width);
+        output(&state, width);
+    }
+}
+
+#[test]
+fn timelines_and_states_reject_partial_or_ambiguous_input_atomically() {
+    for invalid in [
+        "timeline\nsection first",
+        "timeline\ntitle Test\n: orphan",
+        "timeline TD\nperiod : ok\nsection next\n: orphan",
+        "timeline\none : ok : ",
+        "timeline\none : \"unfinished",
+        "timeline\none : ok\n: <img>",
+        "timeline\none : [link](abc)",
+        "timeline\none : ok\n: https://example.com",
+        "timeline\none : one\n: x\u{202e}",
+        "stateDiagram\nA --> B\nB -->",
+        "stateDiagram\nA --> B : ",
+        "stateDiagram-v2\nA --> B --> C",
+        "stateDiagram-v2\nA --> B\nC : <i>",
+        "stateDiagram\nstate \"Alias\" as a\nstate \"Conflict\" as a",
+        "stateDiagram\nA --> B\nnote right of C: missing",
+        "stateDiagram\nA --> B\nnote right of B\npartial",
+        "stateDiagram\nstate A {\nA --> B\n}",
+        "stateDiagram\nstate P {\nA --> B",
+        "stateDiagram\nstate P {\nstate P {\nA --> B\n}\n}",
+        "stateDiagram\nA --> B\nclick B callback",
+    ] {
+        assert!(parse(invalid).is_none(), "unexpected diagram {invalid}");
+    }
+    assert!(parse(&format!("timeline\nperiod{}", " : event".repeat(MAX_ROWS))).is_none());
+}

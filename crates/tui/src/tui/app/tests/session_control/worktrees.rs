@@ -185,6 +185,10 @@ async fn terminal_worktree_refuses_untrusted_input_and_denied_git_actions_before
             json!({"action":"worktree_create","name":"forbidden"}),
             "edit='deny'",
         ),
+        (
+            json!({"action":"worktree_create","name":"forbidden"}),
+            "edit={'.'='deny'}",
+        ),
         (json!({"action":"worktree_list"}), "shell='deny'"),
         (json!({"action":"worktree_list"}), "read='deny'"),
     ] {
