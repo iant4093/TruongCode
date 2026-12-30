@@ -143,10 +143,10 @@ impl AppState {
                     self.open_models();
                     if matches!(self.overlay, Overlay::Model { .. }) {
                         self.edit_model_query(Some(&id));
-                        let selected = self
-                            .model_picker_rows()
-                            .iter()
-                            .position(|model| model.provider == provider && model.id == id);
+                        let selected = self.model_picker_entries().iter().position(|row| {
+                            row.model()
+                                .is_some_and(|model| model.provider == provider && model.id == id)
+                        });
                         if let Some(selected) = selected {
                             self.overlay = Overlay::Model { selected };
                         } else {

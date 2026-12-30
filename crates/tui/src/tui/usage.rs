@@ -143,6 +143,16 @@ impl fmt::Debug for Usage {
 }
 
 impl Usage {
+    // A missing step can hide both tokens and cost. A priced step without
+    // counts still contributes a valid charge.
+    fn incomplete_steps(&self) -> bool {
+        self.partial || self.missing_receipt
+    }
+
+    fn incomplete_tokens(&self) -> bool {
+        self.incomplete_steps() || self.missing_tokens
+    }
+
     pub(super) fn catalog(&mut self, catalog: &ModelCatalog) {
         self.providers = catalog.providers.len();
         self.free_routes = catalog
@@ -549,20 +559,30 @@ impl AppState {
     }
 
     pub(super) fn token_label(&self) -> String {
-        let partial = self.usage.partial || (self.usage.current.is_some() && self.usage.ambiguous);
+        let partial = self.usage.incomplete_tokens()
+            || (self.usage.current.is_some() && self.usage.ambiguous);
+        let tokens = self.total_tokens();
+        if partial && tokens == 0 {
+            return "tok —".into();
+        }
         let marker = if partial { "≥" } else { "" };
-        format!("tok {marker}{}", format_tokens(self.total_tokens()))
+        format!("tok {marker}{}", format_tokens(tokens))
+    }
+
+    pub(super) fn price_unavailable(&self) -> bool {
+        self.usage.invalid_cost || (self.usage.incomplete_steps() && self.tokens.steps == 0)
     }
 
     pub(super) fn total_cost(&self, precision: usize) -> String {
-        if self.usage.invalid_cost {
+        let incomplete = self.usage.incomplete_steps();
+        if self.price_unavailable() {
             return "cost unavailable".into();
         }
         if self.tokens.steps == 0 && self.tokens.cost_usd == 0.0 {
             // No steps yet is distinct from a step without a reported price.
             return format!("${:.precision$}", 0.0);
         }
-        observed_cost(self.tokens.cost_usd, precision, self.usage.partial)
+        observed_cost(self.tokens.cost_usd, precision, incomplete)
     }
 
     pub(super) fn status_cost(&self) -> String {
@@ -576,7 +596,7 @@ impl AppState {
     }
 
     pub(super) fn sidebar_usage_scope(&self) -> (&'static str, &'static str) {
-        let incomplete = self.usage.partial || self.usage.ambiguous;
+        let incomplete = self.usage.incomplete_tokens() || self.usage.ambiguous;
         match (self.mini_replay.is_some(), incomplete) {
             (false, false) => ("Session usage", "Total"),
             (false, true) => ("Session usage · incomplete", "Recorded"),
@@ -594,7 +614,7 @@ impl AppState {
             return None;
         }
         let mut label = money(cost, 4);
-        if self.usage.partial || self.usage.unpriced != 0 {
+        if self.usage.incomplete_steps() || self.usage.unpriced != 0 {
             label.push_str(" partial");
         }
         // In particular never clip away the fractional digits or the
@@ -667,28 +687,40 @@ impl AppState {
             });
         }
         let totals = &self.tokens;
-        let label = if self.mini_replay.is_some() {
-            "Displayed usage"
-        } else if self.usage.partial {
-            "Recorded usage · incomplete"
-        } else {
-            "Session usage"
+        let incomplete = self.usage.incomplete_tokens();
+        let label = match (self.mini_replay.is_some(), incomplete) {
+            (true, true) => "Displayed usage · incomplete",
+            (true, false) => "Displayed usage",
+            (false, true) => "Recorded usage · incomplete",
+            (false, false) => "Session usage",
         };
-        let input = if self.usage.ambiguous {
-            format!("{} reported input", totals.input_tokens)
+        let no_counts = incomplete && self.total_tokens() == 0;
+        let counts = if no_counts {
+            "tokens unavailable".to_owned()
+        } else if self.usage.ambiguous {
+            format!(
+                "{} reported input · {} out",
+                totals.input_tokens, totals.output_tokens
+            )
         } else {
             format!(
-                "{} prompt",
-                totals.input_tokens.saturating_add(self.usage.extra_prompt)
+                "{} prompt · {} out",
+                totals.input_tokens.saturating_add(self.usage.extra_prompt),
+                totals.output_tokens
             )
         };
         let steps = if totals.steps == 1 { "step" } else { "steps" };
         lines.push(format!(
-            "{label} · {} {steps} · {input} · {} out · {}",
+            "{label} · {} {steps} · {counts} · {}",
             totals.steps,
-            totals.output_tokens,
             self.total_cost(5)
         ));
+        if self.usage.missing_receipt {
+            lines.push("Some replies have no usage report.".into());
+        }
+        if self.usage.missing_tokens {
+            lines.push("Some steps have no token counts.".into());
+        }
         self.describe_targets(&mut lines);
         let unpriced = self.usage.unpriced;
         if unpriced != 0 {
@@ -702,10 +734,12 @@ impl AppState {
                 "{unpriced} {steps} without a reported price{partial}"
             ));
         }
-        lines.push(format!(
-            "Recorded cache · {} read · {} written",
-            totals.cache_read_tokens, totals.cache_write_tokens
-        ));
+        if !no_counts {
+            lines.push(format!(
+                "Recorded cache · {} read · {} written",
+                totals.cache_read_tokens, totals.cache_write_tokens
+            ));
+        }
         if self.usage.ambiguous {
             lines.push("Older model cache accounting unavailable".into());
         }

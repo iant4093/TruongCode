@@ -40,6 +40,342 @@ async fn click_model(host: &mut Host, point: (u16, u16)) {
     point_model(host, point, Up(Left)).await;
 }
 
+pub(super) fn grouped_fixture() -> TuiFixture {
+    let fixture = variant_fixture("http://127.0.0.1:1");
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut catalog = std::fs::read_to_string(path).unwrap();
+    for (id, version, month) in [
+        ("granite-mid", "3.9", 2),
+        ("granite-new", "3.10", 3),
+        ("granite-old", "3", 1),
+    ] {
+        catalog.push_str(&format!(
+            r#"
+[[models]]
+id="{id}"
+provider="anthropic"
+context_window=170000
+max_output=8000
+supports_thinking=true
+reasoning_efforts=["low","high"]
+release={{name="Granite {version} Pro", released="2026-{month:02}-01", family="granite"}}
+"#
+        ));
+    }
+    std::fs::write(path, catalog).unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn model_picker_distinguishes_formats_limits_and_recording_support_without_opening_files() {
+    use crate::cli::attachments::recording_fixture::{VIDEO, WAVE};
+    use opencode_core::{ImageInput, InputMedia, RecordingInput};
+    for mini in [false, true] {
+        let fixture = variant_fixture("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        let mut image = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([12, 34, 56, 255]))
+            .write_to(&mut image, image::ImageFormat::Png)
+            .unwrap();
+        for (name, bytes) in [
+            ("private.png", image.get_ref().as_slice()),
+            ("private.wav", WAVE),
+            ("private.webm", VIDEO),
+        ] {
+            // Like a relative /attach, resolve from the trusted checkout
+            // root. The platform temporary directory can be an alias.
+            let path = host.state.workspace_root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            host.state.pending_files.append(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+        let batch = host.state.pending_files.batch_id();
+        let base = InputMedia {
+            images: Some([ImageInput::Png].into_iter().collect()),
+            recordings: Some(RecordingInput::AudioVideo),
+            ..Default::default()
+        };
+        let mut show = |media: Option<InputMedia>| {
+            host.state.close_overlay();
+            host.state
+                .catalog_models
+                .iter_mut()
+                .find(|m| m.id == "test-model")
+                .unwrap()
+                .input_media = media;
+            host.state.open_models();
+            let screen = paint(&mut host);
+            assert!(
+                !screen.contains("UklG") && !screen.contains("GkXf") && !screen.contains("iVBOR")
+            );
+            assert_eq!(host.state.pending_files.batch_id(), batch);
+            screen
+        };
+        // Unknown image support makes no claim. Recording support
+        // requires a verified direct protocol.
+        let unknown = show(None);
+        assert!(
+            unknown.contains("Staged audio, video unsupported"),
+            "{unknown}"
+        );
+        let restricted = show(Some(InputMedia {
+            images: Some([ImageInput::Jpeg].into_iter().collect()),
+            recordings: Some(RecordingInput::Audio),
+            ..Default::default()
+        }));
+        assert!(
+            restricted.contains("Staged image, video unsupported")
+                && restricted.contains("JPEG · Audio except FLAC"),
+            "{restricted}"
+        );
+        let limited = show(Some(InputMedia {
+            max_encoded_image_bytes: std::num::NonZeroUsize::new(1),
+            ..base.clone()
+        }));
+        assert!(
+            limited.contains("Staged images exceed model limits"),
+            "{limited}"
+        );
+        let eligible = show(Some(base));
+        assert!(
+            eligible.contains("PNG · Audio and video") && !eligible.contains("unsupported"),
+            "{eligible}"
+        );
+        assert_eq!(host.state.pending_files.iter().len(), 3);
+        assert_eq!(host.runner.config().model.id, "test-model");
+    }
+}
+
+#[tokio::test]
+async fn model_picker_warns_about_staged_pdf_and_possible_gateway_parsing_before_switching() {
+    use opencode_core::{InputMedia, PdfInput};
+    for mini in [false, true] {
+        let fixture = variant_fixture("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.composer.set_text("Unsent document question");
+        fixture.write_workspace_file("private/draft.pdf", "%PDF-1.7\nNOT_IN_MENU\n%%EOF");
+        let path = fixture.workspace.join("private/draft.pdf");
+        host.state.pending_files.append(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let batch = host.state.pending_files.batch_id();
+        for model in &mut host.state.catalog_models {
+            model.input_media = Some(InputMedia {
+                pdf: Some(if model.id == "test-cheap" {
+                    PdfInput::Gateway
+                } else {
+                    PdfInput::Unsupported
+                }),
+                ..Default::default()
+            });
+        }
+        host.state.open_models();
+        let screen = paint(&mut host);
+        assert!(screen.contains("Staged PDF unsupported"), "{screen}");
+        host_key_plain(&mut host, KeyCode::Down).await;
+        let screen = paint(&mut host);
+        assert!(screen.contains("PDF parsing may cost extra"), "{screen}");
+        // The local workspace footer can itself contain /private/ on macOS.
+        // Bound the path and filename checks to the actual modal. The
+        // ordinary composer keeps showing the staged filename as usual.
+        assert!(!screen.contains("NOT_IN_MENU") && !screen.contains("private/draft.pdf"));
+        let popup = screen
+            .split_once("◆ switch model")
+            .unwrap()
+            .1
+            .split_once('└')
+            .unwrap()
+            .0;
+        assert!(popup.contains("PDF parsing may cost extra"));
+        assert!(!popup.contains("private/") && !popup.contains("draft.pdf"));
+        assert!(!popup.contains("JVBER") && !popup.contains("NOT_IN_MENU"));
+        let narrow = fork_picker::draw(&mut host, 36, 14);
+        assert!(narrow.contains("PDF parsing may cost extra"), "{narrow}");
+        host_key_plain(&mut host, KeyCode::Right).await;
+        let detail = paint(&mut host);
+        assert!(
+            detail.contains("Reasoning effort") && detail.contains("PDF parsing may cost extra"),
+            "{detail}"
+        );
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.runner.config().model.id, "test-model");
+        assert_eq!(host.state.composer.text(), "Unsent document question");
+        assert_eq!(host.state.pending_files.batch_id(), batch);
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn model_disclosure_requires_a_visible_expansion_then_a_fresh_choice() {
+    for mini in [false, true] {
+        let fixture = grouped_fixture();
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.composer.set_text("unsubmitted release question");
+        host.state.open_models();
+        let screen = paint(&mut host);
+        assert!(
+            screen.contains("▌Search models") && screen.contains("granite-new"),
+            "{screen}"
+        );
+        assert!(screen.contains("+2 more · anthropic"));
+        assert!(!screen.contains("granite-mid") && !screen.contains("granite-old"));
+        host_key_plain(&mut host, KeyCode::End).await;
+        assert!(host.state.selected_model().is_none());
+        assert!(host.state.accept_overlay_selection().is_empty());
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert!(host.state.selected_group().is_some());
+        fork_picker::draw(&mut host, 22, 16);
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.state.selected_group().is_some());
+        let narrow = fork_picker::draw(&mut host, 26, 16);
+        assert!(narrow.contains("Enter Expand"), "{narrow}");
+        let screen = paint(&mut host);
+        assert!(
+            screen.contains("▸ +2 more · anthropic") && screen.contains("Enter Show older models"),
+            "{screen}"
+        );
+        for false_hint in [
+            "Ctrl+A Connect",
+            "Add favorite",
+            "→ Effort",
+            "Enter Switch",
+            " per 1M",
+        ] {
+            assert!(!screen.contains(false_hint), "{screen}");
+        }
+        for key in [
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+        ] {
+            assert!(
+                host.state.handle_key(key, Instant::now()).is_empty(),
+                "{key:?}"
+            );
+            assert!(host.state.selected_group().is_some());
+            assert!(host.state.model_menu.effort.is_none());
+        }
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.selected_model().unwrap().id, "granite-mid");
+        assert!(host.state.awaiting_model_effort());
+        for code in [KeyCode::Tab, KeyCode::Right, KeyCode::Enter] {
+            assert!(press_key(&mut host.state, code).is_empty());
+        }
+        assert!(host.state.accept_overlay_selection().is_empty());
+        let screen = paint(&mut host);
+        assert!(
+            screen.contains("granite-mid")
+                && screen.contains("granite-old")
+                && !screen.contains("+2 more")
+        );
+        assert!(!host.state.awaiting_model_effort());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host.state.open_models();
+        assert!(paint(&mut host).contains("+2 more · anthropic"));
+        host.state.handle_paste("anthropic/granite-old high");
+        let screen = paint(&mut host);
+        assert!(
+            screen.contains("› anthropic/granite-old high▌")
+                && screen.contains("Enter Apply anthropic/granite-old · High"),
+            "{screen}"
+        );
+        assert!(!screen.contains("+2 more"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.runner.config().model.id, "test-model");
+        assert_eq!(host.state.composer.text(), "unsubmitted release question");
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn model_disclosure_rechecks_owner_revision_and_target_provider_on_click_or_enter() {
+    for case in [
+        "owner",
+        "resize",
+        "catalog",
+        "profile",
+        "stale click",
+        "drag",
+        "fresh click",
+    ] {
+        let fixture = grouped_fixture();
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        host.state.open_models();
+        let point = model_cell(&mut host, "+2 more");
+        click_model(&mut host, point).await;
+        assert!(host.state.selected_group().is_some());
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        let screen = paint(&mut host);
+        assert!(
+            screen.contains("Enter Show older models · or click again"),
+            "{case}: {screen}"
+        );
+        if matches!(case, "stale click" | "drag" | "fresh click") {
+            point_model(&mut host, point, Down(Left)).await;
+            if case == "stale click" {
+                host.state.recent_models.push("granite-mid".to_owned());
+            } else if case == "drag" {
+                point_model(&mut host, point, MouseEventKind::Drag(Left)).await;
+            }
+            point_model(&mut host, point, Up(Left)).await;
+        } else {
+            match case {
+                "owner" => host.state.session_id = Some(Uuid::new_v4()),
+                "resize" => host
+                    .state
+                    .model_menu
+                    .check_screen(ratatui::layout::Size::new(85, 20)),
+                "catalog" => host.state.recent_models.push("granite-old".to_owned()),
+                "profile" => {
+                    host.state.keymap =
+                        serde_json::from_str(r#"{"model.dialog.favorite":"f7"}"#).unwrap()
+                }
+                _ => unreachable!(),
+            }
+            assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        }
+        assert_eq!(
+            host.state.model_menu.expanded.contains("anthropic"),
+            case == "fresh click",
+            "{case}"
+        );
+        assert_eq!(host.runner.config().model.id, "test-model");
+        assert!(matches!(host.state.overlay, Overlay::Model { .. }));
+    }
+}
+
+#[tokio::test]
+async fn model_search_backspace_removes_one_visible_character_in_both_layouts() {
+    let fixture = variant_fixture("http://127.0.0.1:1");
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.open_models();
+        host.state.edit_model_query(Some("mo👩‍💻e\u{301}"));
+        assert_eq!(host.state.model_menu.query, "mo👩‍💻e\u{301}");
+        host.state.edit_model_query(None);
+        assert_eq!(host.state.model_menu.query, "mo👩‍💻");
+        host.state.edit_model_query(None);
+        assert_eq!(host.state.model_menu.query, "mo");
+    }
+}
+
 #[tokio::test]
 async fn model_pointer_highlights_first_then_chooses_the_exact_model_in_both_layouts() {
     let provider = MockAnthropic::start().await;

@@ -1,6 +1,6 @@
 //! Favorite persistence and explicit model changes stay on the host side.
 //! Switching never consumes composer text, attachments or waiting prompts.
-use super::{Host, NoticeKind, Overlay, Uuid};
+use super::{Host, NoticeKind, Uuid};
 use crate::runtime::offline_catalog;
 use crate::tui::favorites::Favorites;
 use crate::tui::models::ModelEffort;
@@ -58,7 +58,11 @@ impl Host {
         let directory = &self.runtime.loaded.paths.data_dir;
         let catalog = &self.state.catalog_models;
         let selected = self.state.selected_model();
-        let focus = selected.map(|model| model.id.clone());
+        let focus = selected.map(|model| (model.provider.clone(), model.id.clone()));
+        let group = selected
+            .is_none()
+            .then(|| self.state.selected_group())
+            .flatten();
         let (result, failure) = match request.action {
             FavoriteAction::Refresh => (
                 Favorites::load(directory, catalog),
@@ -84,15 +88,7 @@ impl Host {
         self.state.favorites = favorites;
         self.state.model_menu.load_failed = false;
         // Keep focus on the actual model even if its star moved it across the list.
-        let index = focus
-            .and_then(|id| {
-                self.state
-                    .model_picker_rows()
-                    .iter()
-                    .position(|model| model.id == id)
-            })
-            .unwrap_or_default();
-        self.state.overlay = Overlay::Model { selected: index };
+        self.state.restore_model_focus(focus, group);
     }
 
     /// Both lists wrap, but only an explicit favorite selection promotes a

@@ -33,3 +33,11 @@ it('indexes only the three display panels and hides Sidebar in the top layout', 
   expect(searchSettings('sidebar', false, 'top')).toEqual([]);
   expect(searchSettings('sidebar').flat()[0].group).toBe('Preferences');
 });
+
+it('finds installed language formatters through both settings and the command palette', () => {
+  const hit = { group: 'Preferences', tab: 'preferences', label: 'Format on edit' };
+  for (const program of ['clang-format', 'ktlint', 'terraform', 'ocamlformat', 'nixfmt', 'oxfmt']) {
+    expect(searchSettings(program).flat()).toEqual([hit]);
+    expect(paletteSettings('settings ' + program)).toContainEqual(hit);
+  }
+});

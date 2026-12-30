@@ -1085,3 +1085,53 @@ fn empty_enter_requires_a_distinct_scoped_binding_and_cannot_shadow_draft_or_fin
         assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn dialog_select_profile_roundtrips_without_claiming_prompt_or_completion_keys() {
+    let raw = r#"{"keybinds":{
+      "dialog.select.prev":["up",{"name":"p","ctrl":true}],
+      "dialog.select.next":"down,ctrl+n",
+      "dialog.select.page_up":"pageup","dialog.select.page_down":"pagedown",
+      "dialog.select.home":"home","dialog.select.end":"end",
+      "session.new":"ctrl+n","prompt.autocomplete.next":"down,ctrl+n",
+      "prompt.autocomplete.prev":"up,ctrl+p"
+    }}"#;
+    let map: Keymap = serde_json::from_str(raw).unwrap();
+    for (suffix, label) in [
+        ("next", "Down / Ctrl+N"),
+        ("prev", "Up / Ctrl+P"),
+        ("home", "Home"),
+        ("end", "End"),
+        ("page_up", "PageUp"),
+        ("page_down", "PageDown"),
+    ] {
+        let action = Action::from_id(&format!("dialog.select.{suffix}")).unwrap();
+        assert!(action.scope() == Scope::Picker);
+        assert_eq!(map.label_for(action, "Ctrl+X"), label);
+        let saved = map.revised(action, Some(&map.active(action))).unwrap();
+        assert_eq!(saved.active(action), map.active(action));
+    }
+    for bad in [
+        "enter",
+        "escape",
+        "ctrl+c",
+        "ctrl+z",
+        "ctrl+f",
+        "ctrl+v",
+        "f2",
+        "y",
+        "ctrl+alt+j",
+        "<leader>n",
+        "ctrl+p",
+        "ctrl+shift+n",
+    ] {
+        let raw = format!(r#"{{"dialog.select.next":"{bad}"}}"#);
+        assert!(serde_json::from_str::<Keymap>(&raw).is_err(), "{bad}");
+    }
+    for bad in [
+        r#"{"dialog.select.next":"alt+j","dialog.select.prev":"alt+j"}"#,
+        r#"{"keybinds":{"dialog.select.prev":{"key":"up","event":"release"}}}"#,
+    ] {
+        assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
+    }
+}

@@ -73,7 +73,10 @@ const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "clang-format",
-        extensions: &["c", "cc", "cpp", "cxx", "h", "hpp", "m", "mm", "java"],
+        extensions: &[
+            "c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "h++", "ino", "m", "mm",
+            "java",
+        ],
         command: &["clang-format", "-i", "$FILE"],
     },
     Builtin {
@@ -93,7 +96,8 @@ const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "biome",
         extensions: &[
-            "js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "jsonc", "css",
+            "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "json", "jsonc", "css",
+            "graphql", "gql",
         ],
         command: &["biome", "format", "--write", "$FILE"],
     },
@@ -112,6 +116,117 @@ const BUILTINS: &[Builtin] = &[
         extensions: &["zig", "zon"],
         command: &["zig", "fmt", "$FILE"],
     },
+    // Additional standalone tools follow existing choices. In particular a
+    // successful web formatter still wins over a newly installed oxfmt.
+    Builtin {
+        name: "oxfmt",
+        extensions: &["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"],
+        command: &["oxfmt", "--write", "$FILE"],
+    },
+    Builtin {
+        name: "mix",
+        extensions: &["ex", "exs", "eex", "heex", "leex", "neex", "sface"],
+        command: &["mix", "format", "$FILE"],
+    },
+    Builtin {
+        name: "ktlint",
+        extensions: &["kt", "kts"],
+        command: &["ktlint", "-F", "$FILE"],
+    },
+    Builtin {
+        name: "dart",
+        extensions: &["dart"],
+        command: &["dart", "format", "$FILE"],
+    },
+    Builtin {
+        name: "htmlbeautifier",
+        extensions: &["erb"],
+        command: &["htmlbeautifier", "$FILE"],
+    },
+    Builtin {
+        name: "ocamlformat",
+        extensions: &["ml", "mli"],
+        command: &[
+            "ocamlformat",
+            "--enable-outside-detected-project",
+            "-i",
+            "$FILE",
+        ],
+    },
+    Builtin {
+        name: "terraform",
+        extensions: &["tf", "tfvars"],
+        command: &["terraform", "fmt", "$FILE"],
+    },
+    Builtin {
+        name: "latexindent",
+        extensions: &["tex"],
+        command: &["latexindent", "-w", "-s", "$FILE"],
+    },
+    Builtin {
+        name: "gleam",
+        extensions: &["gleam"],
+        command: &["gleam", "format", "$FILE"],
+    },
+    Builtin {
+        name: "nixfmt",
+        extensions: &["nix"],
+        command: &["nixfmt", "$FILE"],
+    },
+    Builtin {
+        name: "ormolu",
+        extensions: &["hs"],
+        command: &["ormolu", "-i", "$FILE"],
+    },
+    Builtin {
+        name: "cljfmt",
+        extensions: &["clj", "cljs", "cljc", "edn"],
+        command: &["cljfmt", "fix", "--quiet", "$FILE"],
+    },
+    Builtin {
+        name: "dfmt",
+        extensions: &["d"],
+        command: &["dfmt", "-i", "$FILE"],
+    },
+];
+
+// Require an explicit global [formatter.NAME] selection for executables
+// with unrelated namesakes, package managers and Ruby autocorrect rules.
+// Never look for project-local vendor scripts or download a formatter.
+const EXPLICIT: &[Builtin] = &[
+    Builtin {
+        name: "air",
+        extensions: &["r"],
+        command: &["air", "format", "$FILE"],
+    },
+    Builtin {
+        name: "uv",
+        extensions: &["py", "pyi"],
+        command: &[
+            "uv",
+            "--offline",
+            "--no-config",
+            "format",
+            "--",
+            "--isolated",
+            "$FILE",
+        ],
+    },
+    Builtin {
+        name: "pint",
+        extensions: &["php"],
+        command: &["pint", "$FILE"],
+    },
+    Builtin {
+        name: "rubocop",
+        extensions: &["rb", "rake", "gemspec", "ru"],
+        command: &["rubocop", "--autocorrect", "$FILE"],
+    },
+    Builtin {
+        name: "standardrb",
+        extensions: &["rb", "rake", "gemspec", "ru"],
+        command: &["standardrb", "--fix", "$FILE"],
+    },
 ];
 
 fn setting(name: &str, raw: Entry, path: &Path) -> Result<FormatterSetting, ConfigError> {
@@ -119,7 +234,10 @@ fn setting(name: &str, raw: Entry, path: &Path) -> Result<FormatterSetting, Conf
         path: path.to_path_buf(),
         message: format!("[formatter.{name}] {message}"),
     };
-    let default = BUILTINS.iter().find(|item| item.name == name);
+    let default = BUILTINS
+        .iter()
+        .chain(EXPLICIT)
+        .find(|item| item.name == name);
     let strings = |values: &[&str]| values.iter().copied().map(str::to_owned).collect();
     let command = raw
         .command
@@ -244,4 +362,100 @@ pub(super) fn resolve(
         _ => {}
     }
     Ok(settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn selected(input: &str, project: &str) -> Vec<FormatterSetting> {
+        let read = |src: &str| src.parse::<toml::Table>().unwrap().remove("formatter");
+        resolve(read(input), read(project), Path::new("config.toml")).unwrap()
+    }
+
+    #[test]
+    fn standalone_presets_cover_added_languages_without_changing_existing_priority() {
+        let enabled = selected("formatter=true", "");
+        let names = |ext: &str| {
+            enabled
+                .iter()
+                .filter(|f| f.extensions.iter().any(|x| x == ext))
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("ts"), ["prettier", "biome", "oxfmt"]);
+        assert_eq!(names("cpp"), ["clang-format"]);
+        assert_eq!(names("py"), ["ruff", "black"]);
+        for (ext, expected) in [
+            ("h++", "clang-format"),
+            ("ino", "clang-format"),
+            ("exs", "mix"),
+            ("kts", "ktlint"),
+            ("dart", "dart"),
+            ("erb", "htmlbeautifier"),
+            ("mli", "ocamlformat"),
+            ("tfvars", "terraform"),
+            ("tex", "latexindent"),
+            ("gleam", "gleam"),
+            ("nix", "nixfmt"),
+            ("hs", "ormolu"),
+            ("edn", "cljfmt"),
+            ("d", "dfmt"),
+        ] {
+            assert_eq!(names(ext), [expected], "{ext}");
+        }
+        assert_eq!(
+            selected("[formatter.terraform]", "")[0].command,
+            ["terraform", "fmt", "$FILE"]
+        );
+        assert_eq!(
+            selected("[formatter.ktlint]", "")[0].command,
+            ["ktlint", "-F", "$FILE"]
+        );
+    }
+
+    #[test]
+    fn restricted_presets_require_individual_global_selection() {
+        let auto = selected("formatter=true", "");
+        let mut names = BTreeSet::new();
+        for preset in BUILTINS.iter().chain(EXPLICIT) {
+            assert!(names.insert(preset.name));
+            assert_eq!(preset.command[0], preset.name);
+            assert_eq!(preset.command.last(), Some(&"$FILE"));
+            let entry = format!("[formatter.{}]", preset.name);
+            let enabled = selected(&entry, "");
+            assert_eq!(enabled.len(), 1);
+            assert_eq!(enabled[0].command, preset.command);
+            assert_eq!(enabled[0].extensions, preset.extensions);
+            assert!(selected("", &entry).is_empty());
+            assert!(selected(&entry, &format!("{entry}\ndisabled=true")).is_empty());
+            assert_eq!(
+                selected(&entry, &format!("{entry}\ncommand=['project']")),
+                enabled
+            );
+        }
+        for preset in EXPLICIT {
+            assert!(!auto.iter().any(|f| f.name == preset.name));
+        }
+        let uv = selected("[formatter.uv]", "");
+        assert_eq!(
+            uv[0].command,
+            [
+                "uv",
+                "--offline",
+                "--no-config",
+                "format",
+                "--",
+                "--isolated",
+                "$FILE"
+            ]
+        );
+        let custom = selected(
+            "[formatter.air]\nextensions=['.Rmd']\ncommand=['local-r-format']",
+            "",
+        );
+        assert_eq!(custom[0].command, ["local-r-format"]);
+        assert_eq!(custom[0].extensions, ["rmd"]);
+    }
 }

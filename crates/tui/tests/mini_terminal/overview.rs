@@ -128,7 +128,7 @@ fn overview_links_use_only_the_painted_tasks_and_servers_footer_in_each_private_
 #[test]
 fn usage_scope_distinguishes_the_private_mini_replay_tail_from_the_whole_chat() {
     use opencode_core::MessagePart;
-    for mini in [false, true] {
+    for (mini, complete) in [(false, false), (true, false), (false, true)] {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let args: &[&str] = if mini {
@@ -141,6 +141,17 @@ fn usage_scope_distinguishes_the_private_mini_replay_tail_from_the_whole_chat() 
         let paths =
             ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
         let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        // The original restored chat has two earlier replies with no
+        // usage receipts. Also exercise the exact same reported totals
+        // on a separate chat whose entire history is accounted for.
+        let session = if complete {
+            let workspace = db.get_session(session).unwrap().unwrap().workspace_path;
+            db.create_session(&NewSession::new(workspace, "fixture").with_title("Accounted"))
+                .unwrap()
+                .id
+        } else {
+            session
+        };
         let time = db.get_session(session).unwrap().unwrap().created_at + 100;
         for (at, label, input, price) in [
             (time, "PRIVATE_OLD_USAGE", 92, 0.0),
@@ -183,14 +194,24 @@ fn usage_scope_distinguishes_the_private_mini_replay_tail_from_the_whole_chat() 
                 ],
                 &["PRIVATE_OLD_USAGE", "tok 128", "$0.0500 partial"],
             );
-        } else {
+        } else if complete {
             screen.check(
                 &mut term,
                 &[
                     "Total            tok 128",
                     "Tracked cost     $0.0500 partial",
                 ],
-                &["displayed only"],
+                &["displayed only", "incomplete", "tok ≥128"],
+            );
+        } else {
+            screen.check(
+                &mut term,
+                &[
+                    "Session usage · incomplete",
+                    "Recorded         tok ≥128",
+                    "Tracked cost     $0.0500 partial",
+                ],
+                &["displayed only", "Total            tok 128"],
             );
         }
         term.send(b"\x1b");

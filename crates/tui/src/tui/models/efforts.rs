@@ -9,7 +9,7 @@ use ratatui::layout::Size;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(in crate::tui) struct ModelEffort {
+pub(super) struct PickerOwner {
     owner: Identity,
     agent: Option<String>,
     workspace: PathBuf,
@@ -20,13 +20,18 @@ pub(in crate::tui) struct ModelEffort {
     revision: Uuid,
     query: String,
     shortcuts: crate::tui::keymap::Keymap,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::tui) struct ModelEffort {
+    picker: PickerOwner,
     pub(in crate::tui) model: ModelSpec,
     pub(in crate::tui) choices: Vec<Option<ReasoningEffort>>,
     pub(in crate::tui) selected: usize,
 }
 
-impl ModelEffort {
-    pub(in crate::tui) fn owner_current(&self, state: &AppState) -> bool {
+impl PickerOwner {
+    fn current(&self, state: &AppState) -> bool {
         state.tab_idle()
             && state.worker_parent.is_none()
             && !state.selection.active()
@@ -47,6 +52,12 @@ impl ModelEffort {
                 .open
                 .iter()
                 .any(|tab| tab.identity() == self.owner)
+    }
+}
+
+impl ModelEffort {
+    pub(in crate::tui) fn owner_current(&self, state: &AppState) -> bool {
+        self.picker.current(state)
             && state
                 .catalog_models
                 .iter()
@@ -81,7 +92,10 @@ impl ModelMenu {
 impl AppState {
     pub(in crate::tui) fn awaiting_model_effort(&self) -> bool {
         self.model_menu.pointer.waiting()
-            || (self.model_menu.effort.is_some() || self.model_menu.requested_effort().is_some())
+            || self.model_menu.revealing
+            || (self.model_menu.effort.is_some()
+                || self.model_menu.requested_effort().is_some()
+                || self.selected_group().is_some())
                 && self.model_menu.screen.is_none()
     }
 
@@ -89,6 +103,10 @@ impl AppState {
     // one-step application. Merely filtering, or rendering a snapshot,
     // leaves Enter inert.
     pub(in crate::tui) fn paint_model_effort(&mut self, size: Size, visible: bool, named: bool) {
+        if visible {
+            self.model_menu.more = self.expansion_offer();
+            self.model_menu.revealing = false;
+        }
         self.model_menu.visible = visible;
         self.model_menu.screen = visible.then_some(size);
         self.model_menu.named = if visible && named && self.model_menu.effort.is_none() {
@@ -102,14 +120,30 @@ impl AppState {
         self.model_pick().filter(|choice| choice.choices.len() > 1)
     }
 
-    pub(in crate::tui) fn model_pick(&self) -> Option<ModelEffort> {
-        let model = self.selected_model()?;
-        let efforts = model.reasoning_efforts();
+    pub(super) fn picker_owner(&self) -> Option<PickerOwner> {
         let tab = self
             .tabs
             .open
             .iter()
             .find(|t| Some(t.id) == self.session_id && t.parent.is_none())?;
+        let picker = PickerOwner {
+            owner: tab.identity(),
+            agent: self.active_agent.clone(),
+            workspace: self.workspace_root.clone(),
+            mode: self.mode,
+            epoch: self.transcript_epoch,
+            original: self.model_menu.stored_model.clone(),
+            base: self.model_id.clone(),
+            revision: self.model_menu.revision,
+            query: self.model_menu.query.clone(),
+            shortcuts: self.keymap.clone(),
+        };
+        picker.current(self).then_some(picker)
+    }
+
+    pub(in crate::tui) fn model_pick(&self) -> Option<ModelEffort> {
+        let model = self.selected_model()?;
+        let efforts = model.reasoning_efforts();
         let choices = std::iter::once(None)
             .chain(efforts.into_iter().map(Some))
             .collect::<Vec<_>>();
@@ -124,16 +158,7 @@ impl AppState {
             0
         };
         let offer = ModelEffort {
-            owner: tab.identity(),
-            agent: self.active_agent.clone(),
-            workspace: self.workspace_root.clone(),
-            mode: self.mode,
-            epoch: self.transcript_epoch,
-            original: self.model_menu.stored_model.clone(),
-            base: self.model_id.clone(),
-            revision: self.model_menu.revision,
-            query: self.model_menu.query.clone(),
-            shortcuts: self.keymap.clone(),
+            picker: self.picker_owner()?,
             model: model.clone(),
             choices,
             selected,
@@ -174,6 +199,10 @@ impl AppState {
                 return Vec::new();
             }
             return self.review_model_effort(menu);
+        }
+        if self.model_menu.more.is_some() || self.selected_group().is_some() {
+            self.expand_models();
+            return Vec::new();
         }
         let Some(level) = self.model_menu.requested_effort() else {
             return self.accept_overlay_selection();

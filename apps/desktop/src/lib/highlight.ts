@@ -124,11 +124,27 @@ const failedThemes = new Map<CodeThemeId, { attempts: number; waiting: Set<() =>
 
 /** One engine with independent grammar and palette registration. */
 async function createEngine(): Promise<Highlighter> {
-  const [{ createHighlighterCore }, { createJavaScriptRegexEngine }] = await Promise.all([
+  const [{ createHighlighterCore }, { createJavaScriptRegexEngine, defaultJavaScriptRegexConstructor }] = await Promise.all([
     import('shiki/core'),
     import('shiki/engine/javascript'),
   ]);
-  return createHighlighterCore({ engine: createJavaScriptRegexEngine(), themes: [], langs: [] });
+  const engine = createJavaScriptRegexEngine({
+    regexConstructor(pattern) {
+      // On WebKit, compiling Unicode sets for TypeScript identifiers can
+      // exhaust Shiki's 500 ms line budget. Its u-mode compiler handles
+      // these classes cheaply. Scoped case flags still need the native
+      // target, e.g. to preserve the distinction between HTML tag names.
+      if ((pattern.includes('[:alpha:]') || pattern.includes('[:alnum:]')) && !/\(\?[a-z-]*i/.test(pattern)) {
+        try {
+          return defaultJavaScriptRegexConstructor(pattern, { target: 'ES2018', accuracy: 'strict' });
+        } catch {
+          // Intersections and other newer constructs require the full engine.
+        }
+      }
+      return defaultJavaScriptRegexConstructor(pattern);
+    },
+  });
+  return createHighlighterCore({ engine, themes: [], langs: [] });
 }
 
 function loadTheme(id: CodeThemeId): Promise<boolean> {

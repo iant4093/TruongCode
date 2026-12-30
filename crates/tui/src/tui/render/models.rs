@@ -1,9 +1,10 @@
 //! Searchable Copper Tide picker with a persistent favorite marker and a
 //! highlighted route, release and cost details.
 use super::{
-    centered_rect, modal_block, tail_display, truncate_display, visible_window, AppState, Clear,
-    Frame, Line, Modifier, Paragraph, Rect, Span, Style, Text, Theme,
+    centered_rect, modal_block, modal_frame, tail_display, truncate_display, visible_window,
+    AppState, Clear, Frame, Line, Modifier, Paragraph, Rect, Span, Style, Text, Theme,
 };
+use crate::tui::models::PickerRow;
 
 pub(super) fn fits(area: Rect) -> bool {
     area.width >= 12 && area.height >= 6
@@ -97,8 +98,20 @@ fn effort_area(area: Rect, menu: &ModelEffort) -> Option<Rect> {
     Some(centered_rect(area, width, height))
 }
 
+fn group_fits(label: &str, width: usize) -> bool {
+    label.chars().all(crate::tui::find::safe_character) && Span::raw(label).width() + 2 <= width
+}
+
 pub(super) fn ready(area: Rect, state: &AppState) -> bool {
     fits(area)
+        && state.selected_group().is_none_or(|group| {
+            area.height >= 8
+                && group_fits(
+                    &group.label(),
+                    usize::from(picker_width(area, state).0.saturating_sub(2)),
+                )
+        })
+        && (!state.model_menu.revealing || area.height >= 8)
         && state.tab_idle()
         && !state.selection.active()
         && !state.directory_blurred
@@ -107,6 +120,74 @@ pub(super) fn ready(area: Rect, state: &AppState) -> bool {
             .effort
             .as_deref()
             .is_none_or(|menu| menu.current(state) && effort_area(area, menu).is_some())
+}
+
+fn staged_warning(
+    state: &AppState,
+    model: &opencode_core::model::ModelSpec,
+    width: usize,
+    theme: &Theme,
+) -> Option<Line<'static>> {
+    let (full, short, tiny) = state.draft_model_warning(model)?;
+    let hint = [full.as_str(), short, tiny, "Files!"]
+        .into_iter()
+        .find(|label| Span::raw(*label).width() <= width)?;
+    Some(Line::styled(
+        hint.to_owned(),
+        Style::new().fg(theme.warning),
+    ))
+}
+
+// Omitted media flags mean unknown support. Keep format qualifiers
+// intact on narrow screens instead of promising generic image support.
+fn input_facts(
+    model: &opencode_core::model::ModelSpec,
+    width: usize,
+    show_filters: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    use opencode_core::{ImageInput, PdfInput, RecordingInput};
+    let mut line = String::new();
+    let mut add = |fact: &str| {
+        let sep = if line.is_empty() { "" } else { " · " };
+        if Span::raw(&line).width() + Span::raw(sep).width() + Span::raw(fact).width() <= width {
+            line.push_str(sep);
+            line.push_str(fact);
+        }
+    };
+    if let Some(input) = &model.input_media {
+        if let Some(kind) = input.pdf {
+            match kind {
+                PdfInput::Native => add("Native PDF"),
+                PdfInput::Parsed => add("Parsed PDF"),
+                PdfInput::Gateway => add("PDF via gateway"),
+                PdfInput::Unsupported => {}
+            }
+        }
+        if let Some(formats) = input.images.as_ref().filter(|set| !set.is_empty()) {
+            let formats = formats
+                .iter()
+                .map(|format| match format {
+                    ImageInput::Png => "PNG",
+                    ImageInput::Jpeg => "JPEG",
+                    ImageInput::Gif => "GIF",
+                    ImageInput::Webp => "WebP",
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            add(&formats);
+        }
+        if let Some(recordings) = input.recordings {
+            add(match recordings {
+                RecordingInput::Audio => "Audio except FLAC",
+                RecordingInput::AudioVideo => "Audio and video",
+            });
+        }
+    }
+    if show_filters {
+        add("Filters  is:image  is:pdf  is:audio  is:video  is:free");
+    }
+    Line::styled(line, theme.muted_style())
 }
 
 fn draw_effort(frame: &mut Frame, area: Rect, state: &AppState, menu: &ModelEffort, theme: &Theme) {
@@ -130,13 +211,15 @@ fn draw_effort(frame: &mut Frame, area: Rect, state: &AppState, menu: &ModelEffo
         );
         return;
     };
+    let width = usize::from(rect.width.saturating_sub(2));
     let mut lines = vec![
         Line::styled(
             format!(" {}", menu.model.id),
             Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
         ),
         Line::styled(format!(" {}", menu.model.provider), theme.muted_style()),
-        Line::default(),
+        staged_warning(state, &menu.model, width, theme)
+            .unwrap_or_else(|| input_facts(&menu.model, width, false, theme)),
     ];
     for (index, choice) in menu.choices.iter().enumerate() {
         let selected = index == menu.selected;
@@ -248,6 +331,7 @@ struct Layout {
     show_release: bool,
     show_effort: bool,
     separate_rates: bool,
+    show_inputs: bool,
     start: usize,
     rows: usize,
 }
@@ -256,7 +340,7 @@ fn layout(
     area: Rect,
     state: &AppState,
     selected: usize,
-    models: &[&opencode_core::model::ModelSpec],
+    models: &[PickerRow<&opencode_core::model::ModelSpec>],
 ) -> Layout {
     let (width, releases) = picker_width(area, state);
     let name_width = route_width(usize::from(width.saturating_sub(2)));
@@ -267,6 +351,7 @@ fn layout(
         && area.height >= 10
         && models
             .iter()
+            .filter_map(PickerRow::model)
             .any(|model| Span::raw(&model.id).width() > name_width);
     let show_effort =
         state.model_menu.requested_effort().is_some() && models.get(selected).is_some();
@@ -275,6 +360,12 @@ fn layout(
     // a prefix of a number as the quoted rate.
     let separate_rates = width < 90 && area.height >= 9 + extra;
     let extra = extra + u16::from(separate_rates);
+    let show_inputs = area.height >= 9 + extra
+        && state.catalog_models.iter().any(|model| {
+            model.retired_replacement.is_none()
+                && (model.input_media.is_some() || state.free_model(model))
+        });
+    let extra = extra + u16::from(show_inputs);
     let height = u16::try_from(models.len().max(1))
         .unwrap_or(u16::MAX)
         .saturating_add(5 + extra)
@@ -292,6 +383,7 @@ fn layout(
         show_release,
         show_effort,
         separate_rates,
+        show_inputs,
         start,
         rows,
     }
@@ -328,7 +420,7 @@ pub(super) fn pointer_frame(
     let super::Overlay::Model { selected } = state.overlay else {
         return None;
     };
-    let models = state.model_picker_rows();
+    let models = state.model_picker_entries();
     let focused = models.get(selected)?;
     let menu = layout(area, state, selected, &models);
     let width = menu.rect.width.saturating_sub(2);
@@ -339,7 +431,7 @@ pub(super) fn pointer_frame(
         .iter()
         .skip(menu.start)
         .take(count)
-        .map(|row| (*row).clone())
+        .map(PickerRow::snapshot)
         .collect::<Vec<_>>();
     if shown.is_empty() {
         return None;
@@ -348,7 +440,11 @@ pub(super) fn pointer_frame(
     let complete = if menu.show_effort {
         named_label(area, state).is_some()
     } else {
-        bounds.bottom() < limit && switch_label(focused, usize::from(width)).is_some()
+        bounds.bottom() < limit
+            && match focused {
+                PickerRow::Model(model) => switch_label(model, usize::from(width)).is_some(),
+                PickerRow::More(group) => group_fits(&group.label(), usize::from(width)),
+            }
     };
     PointerFrame::new(state, screen, bounds, menu.start, shown, complete)
 }
@@ -367,7 +463,7 @@ pub(super) fn render_picker(
         draw_effort(frame, area, state, menu, theme);
         return;
     }
-    let models = state.model_picker_rows();
+    let models = state.model_picker_entries();
     let Layout {
         rect,
         name_width,
@@ -376,20 +472,38 @@ pub(super) fn render_picker(
         show_release,
         show_effort,
         separate_rates,
+        show_inputs,
         start,
         rows,
     } = layout(area, state, selected, &models);
     let current = state.displayed_model();
-    let block = modal_block(
-        format!("switch model · current {current}"),
-        theme.accent,
-        theme,
-    );
+    let block = modal_frame(theme.accent, theme);
     let inner = block.inner(rect);
+    let width = usize::from(inner.width);
+    let title = format!("switch model · current {current}");
+    let prefix = format!("◆ {title}   ");
+    let inline = Span::raw(&prefix).width() + Span::raw("▌Search models").width() <= width;
+    let prefix = if inline { prefix } else { "◆ ".to_owned() };
+    let room = width.saturating_sub(Span::raw(&prefix).width());
+    let field = if state.model_menu.query.is_empty() {
+        truncate_display("▌Search models", room)
+    } else {
+        let query =
+            super::palette::near_caret(&state.model_menu.query, room.saturating_sub(3), true);
+        format!("› {query}▌")
+    };
+    let block = block.title(Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(field, Style::new().fg(theme.accent_soft)),
+    ]));
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
-    let width = usize::from(inner.width);
-    let query = if state.model_menu.query.is_empty() {
+    let hint = if !inline {
+        truncate_display(&title, width)
+    } else if state.model_menu.query.is_empty() {
         let mut prompt = if releases {
             "Type to filter by model, provider, family or date".to_owned()
         } else {
@@ -397,7 +511,7 @@ pub(super) fn render_picker(
         };
         let tip = " · Add an effort like high";
         if prompt.len() + tip.len() + 3 <= width
-            && models.iter().any(|row| {
+            && models.iter().filter_map(PickerRow::model).any(|row| {
                 row.reasoning_efforts()
                     .contains(&opencode_core::ReasoningEffort::High)
             })
@@ -406,12 +520,15 @@ pub(super) fn render_picker(
         }
         prompt
     } else {
-        tail_display(&state.model_menu.query, width.saturating_sub(3))
+        match models.len() {
+            1 => "1 match".to_owned(),
+            n => format!("{n} matches"),
+        }
     };
-    let mut lines = vec![Line::styled(
-        format!("› {query}▌"),
-        Style::new().fg(theme.accent),
-    )];
+    let focused = models.get(selected).and_then(PickerRow::model);
+    let mut lines = vec![focused
+        .and_then(|model| staged_warning(state, model, width, theme))
+        .unwrap_or_else(|| Line::styled(hint, theme.muted_style()))];
     if let Some(warning) = state.model_menu.search_warning() {
         lines.push(Line::styled(
             truncate_display(warning, width),
@@ -434,8 +551,26 @@ pub(super) fn render_picker(
             ));
         }
     }
-    for (index, model) in models.iter().enumerate().skip(start).take(rows) {
+    for (index, row) in models.iter().enumerate().skip(start).take(rows) {
         let focused = selected == index;
+        let model = match row {
+            PickerRow::Model(model) => *model,
+            PickerRow::More(group) => {
+                let prefix = if focused { "▸ " } else { "  " };
+                let label = truncate_display(&group.label(), width.saturating_sub(2));
+                let mut line = Line::styled(
+                    format!("{prefix}{label}"),
+                    Style::new().fg(theme.accent_soft),
+                );
+                if focused {
+                    line.spans
+                        .push(Span::raw(" ".repeat(width.saturating_sub(line.width()))));
+                    line.style = Style::new().bg(theme.selection_bg);
+                }
+                lines.push(line);
+                continue;
+            }
+        };
         let active = current == model.id;
         let star = state.favorites.position(model).is_some();
         let mut title = Line::from(vec![
@@ -490,14 +625,32 @@ pub(super) fn render_picker(
         }
         lines.push(title);
     }
-    let focused = models.get(selected);
     let hint = state.model_menu.notice.or_else(|| {
         state
             .model_menu
             .load_failed
             .then_some("Could not read favorites. F5 to retry.")
     });
-    let (action, color) = if state.model_menu.pointer.reviewing() && !show_effort {
+    let (action, color) = if let Some(PickerRow::More(group)) = models.get(selected) {
+        if !group_fits(&group.label(), width) || area.height < 8 {
+            ("Enlarge for provider".to_owned(), theme.warning)
+        } else {
+            let full = "Enter Show older models";
+            let mut action = if full.len() <= width {
+                full
+            } else {
+                "Enter Expand"
+            }
+            .to_owned();
+            let extra = " · or click again";
+            if state.model_menu.pointer.can_click_again()
+                && action.len() + Span::raw(extra).width() <= width
+            {
+                action.push_str(extra);
+            }
+            (action, theme.accent_soft)
+        }
+    } else if state.model_menu.pointer.reviewing() && !show_effort {
         match focused.and_then(|model| switch_label(model, width)) {
             Some(mut label) => {
                 let extra = " · or click again";
@@ -541,6 +694,9 @@ pub(super) fn render_picker(
         Style::new().fg(color),
     ));
     if let Some(model) = focused {
+        if show_inputs {
+            lines.push(input_facts(model, width, true, theme));
+        }
         if show_route && Span::raw(&model.id).width() > name_width {
             // The list shows the route prefix. Preserve its suffix here
             // too when an unusually long ID cannot fit even a whole line.
@@ -559,10 +715,7 @@ pub(super) fn render_picker(
         }
         let input = model.input_cost_per_mtok;
         let output = model.output_cost_per_mtok;
-        let rates = if input == 0.0
-            && output == 0.0
-            && state.usage.free_routes.get(&model.id) == Some(&model.provider)
-        {
+        let rates = if state.free_model(model) {
             "Free".to_owned()
         } else if ![input, output].iter().all(|v| v.is_finite() && *v >= 0.0)
             || (input == 0.0 && output == 0.0)

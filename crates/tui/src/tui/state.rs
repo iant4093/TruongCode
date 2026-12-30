@@ -7547,7 +7547,7 @@ impl AppState {
                 return;
             }
             self.overlay = Overlay::Model {
-                selected: wrap_index(selected, self.model_picker_rows().len(), delta),
+                selected: wrap_index(selected, self.model_picker_entries().len(), delta),
             };
             self.model_menu.invalidate();
             return;
@@ -7836,18 +7836,14 @@ impl AppState {
                 };
                 self.select_workspace_file(&query, selected, token_start, &file.path, false)
             }
-            Overlay::Model { selected } => {
+            Overlay::Model { .. } => {
                 if !self.pointer_model_ready()
                     || self.model_menu.effort.is_some()
                     || self.model_menu.requested_effort().is_some()
                 {
                     return Vec::new();
                 }
-                let Some(model) = self
-                    .model_picker_rows()
-                    .get(selected)
-                    .map(|model| model.id.clone())
-                else {
+                let Some(model) = self.selected_model().map(|model| model.id.clone()) else {
                     return Vec::new();
                 };
                 self.model_menu.pending = self.session_id.map(|session| (session, model.clone()));

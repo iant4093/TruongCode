@@ -66,6 +66,9 @@ pub(super) struct Monitor {
     history: VecDeque<Entry>,
 }
 
+// Include the trailing gap before right-aligned activity.
+pub(super) const LOCAL_LABEL_SPACE: usize = "  DEBUG UI".len() + 1;
+
 impl Monitor {
     /// The interactive terminal supplies the inherited value once. Neither
     /// configuration reloads nor opening a chat can re-enable a hidden bar.
@@ -101,7 +104,7 @@ impl Monitor {
             return None;
         }
         // No placeholders or extra redraws while awaiting the first paint.
-        let mut label = if available >= 11 {
+        let mut label = if available >= LOCAL_LABEL_SPACE {
             "  DEBUG UI"
         } else {
             "  DEBUG"

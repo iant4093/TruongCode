@@ -1828,6 +1828,24 @@ fn render_status(
             .into();
         }
     }
+    // Missing receipts need an explicit unknown price. When the long
+    // label alone would crowd out the local debug badge, use the same
+    // dash as the token count. Fit before measuring any click targets.
+    let debug_rail =
+        interactive && hovered.is_none() && state.prompt_available() && state.debug.local_bar();
+    if debug_rail && state.mini_replay.is_none() && state.price_unavailable() {
+        let used = left.iter().map(Span::width).sum::<usize>();
+        let compact = "cost —";
+        let saved = left[workspace_at - 2]
+            .width()
+            .saturating_sub(Span::raw(compact).width());
+        let fits = |width| {
+            usize::from(left_width).saturating_sub(width) >= super::debug::LOCAL_LABEL_SPACE
+        };
+        if !fits(used) && fits(used.saturating_sub(saved)) {
+            left[workspace_at - 2].content = compact.into();
+        }
+    }
     // Only complete, visibly underlined readings open the private drawer.
     // Skip the gaps around them and any partially clipped final value.
     let mut meter = None;
@@ -1879,7 +1897,7 @@ fn render_status(
     // Preserve status controls, their hit rectangles and the entire existing
     // header. Diagnostics only borrow cells that would otherwise be empty.
     let mut local_debug = false;
-    if interactive && hovered.is_none() && state.prompt_available() && state.debug.local_bar() {
+    if debug_rail {
         let occupied = left.iter().map(Span::width).sum::<usize>();
         if let Some(label) = state
             .debug
@@ -4712,6 +4730,8 @@ fn footer_with_hint(
                 {
                     add_key_hint(&mut spans, "Enter", "switch", theme);
                 }
+            } else if state.selected_group().is_some() {
+                add_key_hint(&mut spans, "Enter", "expand", theme);
             }
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
@@ -7424,6 +7444,7 @@ fn render_agent_picker(
             // Do not advertise or authorize a fresh chat with a clipped
             // agent/model pair, hidden policy, or unattended approval.
             new_chat = complete
+                && !state.keymap.agent_ctrl_n_moves()
                 && !menu.invalid
                 && !state.auto_approve
                 && state.tabs.running.is_empty()
@@ -8278,34 +8299,65 @@ fn render_queue(
 ) {
     let Some(queue) = state.queued() else { return };
     let (rect, rows, preview) = queue_geometry(area, menu.matches.len());
-    let block = modal_block(
-        if rect.width >= 48 && state.may_resume_queue() {
-            format!(
-                "Queued prompts · {} paused · Ctrl+R Resume",
-                state.waiting_count()
-            )
-        } else {
-            format!("Queued prompts · {} paused", state.waiting_count())
-        },
-        theme.accent,
-        theme,
-    );
+    let title = if rect.width >= 48 && state.may_resume_queue() {
+        format!(
+            "Queued prompts · {} paused · Ctrl+R Resume",
+            state.waiting_count()
+        )
+    } else {
+        format!("Queued prompts · {} paused", state.waiting_count())
+    };
+    let block = modal_frame(theme.accent, theme);
     let inner = block.inner(rect);
+    let width = usize::from(inner.width);
+    let prefix = format!("◆ {title}   ");
+    let placeholder = "▌Search queued prompts";
+    let inline = Span::raw(&prefix).width() + Span::raw(placeholder).width() <= width;
+    let prefix = if inline { prefix } else { "◆ ".to_owned() };
+    let room = width.saturating_sub(Span::raw(&prefix).width());
+    let field = if menu.query.is_empty() || menu.filter_rejected {
+        if Span::raw(placeholder).width() <= room {
+            placeholder.to_owned()
+        } else {
+            truncate_display("▌Search", room)
+        }
+    } else {
+        let query = palette::near_caret(&menu.query, room.saturating_sub(3), true);
+        format!("› {query}▌")
+    };
+    let block = block.title(Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(field, Style::new().fg(theme.accent_soft)),
+    ]));
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
-    let width = usize::from(inner.width);
     if width < 1 || inner.height < 3 {
         frame.render_widget(Paragraph::new("Enlarge to review"), inner);
         return;
     }
-    let query = if menu.query.is_empty() {
-        "Type to filter".to_owned()
+    // Keep a reserved row for the summary so filtering does not move
+    // prompts or change the number of lines available for preview.
+    let hint = if !inline {
+        title
+    } else if menu.filter_rejected {
+        "Filter unavailable".to_owned()
     } else {
-        tail_display(&menu.query, width.saturating_sub(3))
+        let mut label = match (menu.query.is_empty(), menu.matches.len()) {
+            (true, _) => "Type to filter".to_owned(),
+            (false, 1) => "1 match".to_owned(),
+            (_, count) => format!("{count} matches"),
+        };
+        if menu.matches.len() > 1 && !menu.deleting && !menu.click_wait {
+            label.push_str(" · Home / End First / last");
+        }
+        label
     };
     let mut lines = vec![Line::styled(
-        format!("› {query}▌"),
-        Style::new().fg(theme.accent),
+        truncate_display(&hint, width),
+        theme.muted_style(),
     )];
     if menu.filter_rejected {
         lines.push(Line::styled(

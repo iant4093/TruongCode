@@ -10,6 +10,7 @@ mod edit_tests;
 pub(super) mod editor;
 mod help;
 mod hints;
+mod picker;
 mod profile;
 #[cfg(test)]
 mod profile_tests;
@@ -165,6 +166,12 @@ actions! {
     Find => ("session.find","Find messages","ctrl+f"),
     FindNext => ("session.find.next","Find · Next match","f3"),
     FindPrevious => ("session.find.previous","Find · Previous match","shift+f3"),
+    PickerPrevious => ("dialog.select.prev","Pickers · Previous item","up"),
+    PickerNext => ("dialog.select.next","Pickers · Next item","down,ctrl+n"),
+    PickerPageUp => ("dialog.select.page_up","Pickers · Previous page","pageup"),
+    PickerPageDown => ("dialog.select.page_down","Pickers · Next page","pagedown"),
+    PickerHome => ("dialog.select.home","Pickers · First item","home"),
+    PickerEnd => ("dialog.select.end","Pickers · Last item","end"),
     ModelFavorite => ("model.dialog.favorite","Models · Add or remove a favorite","ctrl+f"),
     SessionPin => ("session.pin.toggle","Sessions · Pin or unpin the selected chat","ctrl+f"),
     PermissionFullscreen => ("permission.prompt.fullscreen","Permission prompt · Toggle full screen","ctrl+f"),
@@ -260,6 +267,7 @@ enum Scope {
     Permission,
     Models,
     Sessions,
+    Picker,
     Autocomplete,
     KeyBrowser,
     Pip,
@@ -313,6 +321,12 @@ impl Action {
             Self::FindNext | Self::FindPrevious => Scope::Find,
             Self::ModelFavorite => Scope::Models,
             Self::SessionPin => Scope::Sessions,
+            Self::PickerPrevious
+            | Self::PickerNext
+            | Self::PickerPageUp
+            | Self::PickerPageDown
+            | Self::PickerHome
+            | Self::PickerEnd => Scope::Picker,
             Self::PermissionFullscreen => Scope::Permission,
             Self::AutocompletePrevious
             | Self::AutocompleteNext
@@ -399,6 +413,9 @@ impl Action {
     // Their implicit bindings belong exclusively to the visible popup.
     fn initial_keys(self) -> Option<Vec<Stroke>> {
         match self {
+            // Ctrl+P belongs to the built-in palette elsewhere and is
+            // intentionally rejected by the generic shortcut parser.
+            Self::PickerPrevious => self.parse("up,ctrl+p"),
             Self::AutocompleteHide => Some(vec![Stroke::ESCAPE]),
             Self::AutocompleteSelect => Some(vec![Stroke::PLAIN_ENTER]),
             _ => self.parse(self.browser_keys().unwrap_or_else(|| self.defaults())),
@@ -416,7 +433,7 @@ impl Action {
         }
         let mut keys: Vec<Stroke> = Vec::new();
         for key in raw.split(',') {
-            let key = if self.scope() == Scope::Autocomplete {
+            let key = if matches!(self.scope(), Scope::Autocomplete | Scope::Picker) {
                 Stroke::popup_key(key)?
             } else if self.scope() == Scope::KeyBrowser {
                 Stroke::browser_key(key)?

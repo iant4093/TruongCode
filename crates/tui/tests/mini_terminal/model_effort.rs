@@ -1,24 +1,240 @@
 use super::*;
 
+fn cell(screen: &WorkbenchScreen, target: &str) -> (usize, usize) {
+    screen
+        .parser
+        .screen()
+        .rows(0, 120)
+        .enumerate()
+        .find_map(|(y, line)| {
+            let (before, _) = line.split_once(target)?;
+            Some((1 + before.chars().count(), 1 + y))
+        })
+        .unwrap_or_else(|| panic!("missing {target} in {}", screen.parser.screen().contents()))
+}
+
+fn click(term: &mut Pty, (x, y): (usize, usize)) {
+    term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
+}
+
+#[test]
+fn model_picker_input_filters_preview_document_limits_before_switching_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut command, id) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        command.args(["-s", &id.to_string()]);
+        let path = dir.join("models.toml");
+        let mut catalog = fs::read_to_string(&path).unwrap();
+        catalog.push_str(
+            r#"
+input_media={images=[], pdf="native"}
+[[models]]
+id="compact"
+provider="anthropic"
+context_window=100000
+max_output=8000
+input_cost_per_mtok=1.0
+output_cost_per_mtok=2.0
+input_media={images=["image/jpeg"],pdf="unsupported"}
+[[models]]
+id="scan"
+provider="anthropic"
+context_window=180000
+max_output=8000
+supports_thinking=true
+reasoning_efforts=["low","high"]
+input_cost_per_mtok=1.0
+output_cost_per_mtok=2.0
+input_media={images=["image/png"],pdf="gateway"}
+"#,
+        );
+        fs::write(path, catalog).unwrap();
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        let pdf = paths.workspace_root.join("private-note.pdf");
+        fs::write(&pdf, b"%PDF-1.7\nHIDDEN_PAYLOAD\n%%EOF").unwrap();
+        term.send(b"/attach private-note.pdf\r");
+        screen.wait(&mut term, &["1 staged", "1 private-note.pdf"]);
+        fs::remove_file(pdf).unwrap();
+        term.send(b"UNSENT_NOTE\x18m");
+        screen.wait(
+            &mut term,
+            &[
+                "switch model · current fixture",
+                "Native PDF",
+                "is:image",
+                "is:free",
+            ],
+        );
+        term.send(b"\x1b[B");
+        screen.wait(&mut term, &["Staged PDF unsupported", "JPEG"]);
+        term.send(b"is:pdf is:image high");
+        screen.check(
+            &mut term,
+            &[
+                "› is:pdf is:image high▌",
+                "Enter Apply anthropic/scan · High",
+                "PDF parsing may cost extra",
+                "PDF via gateway · PNG",
+            ],
+            &["Staged PDF unsupported", "HIDDEN_PAYLOAD"],
+        );
+        term.send(b"\x1b[C");
+        screen.wait(
+            &mut term,
+            &["Reasoning effort", "PDF parsing may cost extra"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Enter Apply anthropic/scan · High"],
+            &["Reasoning effort"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["[PDF 1]UNSENT_NOTE"],
+            &["switch model · current"],
+        );
+        term.send(b"\x18m");
+        screen.wait(&mut term, &["switch model · current fixture"]);
+        term.send(b"is:free");
+        screen.wait(&mut term, &["› is:free▌", "No matching models"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["[PDF 1]UNSENT_NOTE"],
+            &["switch model · current"],
+        );
+        term.shutdown();
+        assert_eq!(db.get_session(id).unwrap().unwrap().model_id, "fixture");
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "UNSENT_NOTE",
+            "private-note.pdf",
+            "PDF parsing may cost extra",
+            "HIDDEN_PAYLOAD",
+            "is:pdf",
+        ] {
+            assert!(!public.contains(private), "{mode}");
+        }
+    }
+}
+
+#[test]
+fn model_older_versions_expand_on_fresh_keyboard_and_pointer_choices_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let (mut command, id) =
+            Pty::session_fixture(path, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        command.args(["-s", &id.to_string()]);
+        let file = path.join("models.toml");
+        let mut catalog = fs::read_to_string(&file).unwrap();
+        for (id, month) in [("granite-old", 1), ("granite-mid", 2), ("granite-new", 3)] {
+            catalog.push_str(&format!(
+                r#"
+[[models]]
+id="{id}"
+provider="anthropic"
+context_window=180000
+max_output=16384
+release={{name="Granite {month} Flash", released="2026-{month:02}-01", family="granite"}}
+"#
+            ));
+        }
+        fs::write(file, catalog).unwrap();
+        let paths =
+            ConfigPaths::from_roots(path.join("config"), path.join("data"), path.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"UNSENT_RELEASE");
+        screen.wait(&mut term, &["UNSENT_RELEASE"]);
+        for pointer in [false, true] {
+            term.send(b"\x18m");
+            screen.check(
+                &mut term,
+                &[
+                    "switch model · current fixture",
+                    "▌Search models",
+                    "granite-new",
+                    "+2 more · anthropic",
+                ],
+                &["granite-mid", "granite-old"],
+            );
+            if pointer {
+                click(&mut term, cell(&screen, "+2 more"));
+                screen.wait(
+                    &mut term,
+                    &["▸ +2 more", "Enter Show older models · or click again"],
+                );
+                click(&mut term, cell(&screen, "+2 more"));
+            } else {
+                term.send(b"\x1b[F");
+                screen.wait(&mut term, &["▸ +2 more", "Enter Show older models"]);
+                // No action aimed at a disclosure may activate a route.
+                // The second Enter predates the expanded list.
+                term.send(b"\x1b[C\t\x06\x01\r\r");
+            }
+            screen.check(
+                &mut term,
+                &[
+                    "granite-old",
+                    "granite-mid",
+                    "granite-new",
+                    "switch model · current fixture",
+                ],
+                &["+2 more", "Enter Show older models"],
+            );
+            assert_eq!(db.get_session(id).unwrap().unwrap().model_id, "fixture");
+            term.send(b"\x1b");
+            screen.check(
+                &mut term,
+                &["UNSENT_RELEASE"],
+                &["switch model · current", "granite-mid"],
+            );
+        }
+        term.send(b"\x18m");
+        screen.wait(&mut term, &["+2 more · anthropic"]);
+        term.send(b"anthropic/granite-old");
+        screen.check(
+            &mut term,
+            &["› anthropic/granite-old▌", "1 match", "granite-old"],
+            &["+2 more", "granite-new", "granite-mid"],
+        );
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &["Model switched to granite-old", "UNSENT_RELEASE"],
+        );
+        term.shutdown();
+        assert_eq!(db.get_session(id).unwrap().unwrap().model_id, "granite-old");
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        let primary = Pty::primary(&term.bytes);
+        for private in [
+            "UNSENT_RELEASE",
+            "granite-mid",
+            "anthropic/granite-old",
+            "Enter Show older models",
+        ] {
+            assert!(!primary.contains(private), "{mode}");
+        }
+    }
+}
+
 #[test]
 fn model_pointer_gestures_in_both_layouts_only_choose_reviewed_rows_and_preserve_unsent_work() {
-    fn cell(screen: &WorkbenchScreen, target: &str) -> (usize, usize) {
-        screen
-            .parser
-            .screen()
-            .rows(0, 120)
-            .enumerate()
-            .find_map(|(y, line)| {
-                let (before, _) = line.split_once(target)?;
-                Some((1 + before.chars().count(), 1 + y))
-            })
-            .unwrap_or_else(|| panic!("missing {target} in {}", screen.parser.screen().contents()))
-    }
-
-    fn click(term: &mut Pty, (x, y): (usize, usize)) {
-        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
-    }
-
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path();

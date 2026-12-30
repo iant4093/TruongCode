@@ -317,6 +317,116 @@ async fn saved_metadata_compaction_and_duplicate_delivery_preserve_the_correct_s
 }
 
 #[tokio::test]
+async fn restored_replies_without_receipts_keep_usage_and_cost_subtotals_incomplete() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let row = saved_session(&host, "Restored", None);
+    let reply = Message::text(row.id, Role::Assistant, "private reply", 1);
+    host.runtime.repository.save_message(&reply).unwrap();
+    let saved = host.runtime.repository.load_messages(row.id).unwrap();
+    host.activate_session(row.clone(), &saved).await;
+    host.state.view.sidebar = true;
+    submit_draft(&mut host, "/usage").await;
+    let info = notice(&host);
+    assert!(info
+        .contains("Recorded usage · incomplete · 0 steps · tokens unavailable · cost unavailable"));
+    assert!(info.contains("Some replies have no usage report."));
+    assert!(
+        !info.contains('$') && !info.contains("private reply") && !info.contains("Recorded cache")
+    );
+    let frame = fork_picker::draw(&mut host, 142, 29);
+    let header: String = frame.chars().take(142).collect();
+    assert!(header.contains("tok —  cost unavailable"), "{header}");
+    assert!(frame.contains("Session usage · incomplete"));
+    assert!(frame.contains("Recorded         tok —"));
+
+    let paid = stored(row.id, [10, 2, 3, 1], 0.000001);
+    host.runtime.repository.save_message(&paid).unwrap();
+    let saved = host.runtime.repository.load_messages(row.id).unwrap();
+    host.activate_session(row.clone(), &saved).await;
+    submit_draft(&mut host, "/status").await;
+    let info = notice(&host);
+    assert!(info.contains("Last context · 16 tokens"));
+    assert!(info
+        .contains("Recorded usage · incomplete · 1 step · 14 prompt · 2 out · <$0.00001 recorded"));
+    assert!(!info.contains("≥<") && !info.contains("no token counts"));
+    let frame = fork_picker::draw(&mut host, 142, 29);
+    assert!(frame.contains("Recorded         tok ≥16"));
+    assert!(frame.contains("Tracked cost     <$0.0001 partial"));
+    let header: String = frame.chars().take(142).collect();
+    assert!(header.contains("tok ≥16  <$0.0001 recorded"), "{header}");
+    host.handle_agent_event(step(
+        row.id,
+        Uuid::new_v4(),
+        "test-model",
+        [12, 0, 0, 0],
+        0.25,
+    ));
+    assert_eq!(host.state.status_cost(), "≥$0.2500");
+    assert_eq!(host.state.meter().unwrap().tokens, 12);
+    assert_eq!(host.state.total_tokens(), 28);
+    assert!(host.state.usage_details().contains("≥$0.25000"));
+
+    host.new_session();
+    assert_eq!(host.state.token_label(), "tok 0");
+    assert_eq!(host.state.status_cost(), "$0.0000");
+    assert!(!host.state.usage_details().contains("incomplete"));
+    assert!(!host.state.usage_details().contains("no usage report"));
+}
+
+#[tokio::test]
+async fn missing_token_counts_keep_reported_prices_and_later_context_exact() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.view.sidebar = true;
+    let session = host.session_id;
+    host.handle_agent_event(step(session, Uuid::new_v4(), "test-model", [0; 4], 0.25));
+    submit_draft(&mut host, "/usage").await;
+    let info = notice(&host);
+    assert!(info.contains("Recorded usage · incomplete · 1 step · tokens unavailable · $0.25000"));
+    assert!(info.contains("Some steps have no token counts."));
+    assert!(!info.contains("no usage report") && !info.contains("partial cost"));
+    assert!(host.state.meter().is_none());
+    let frame = fork_picker::draw(&mut host, 142, 29);
+    let header: String = frame.chars().take(142).collect();
+    assert!(header.contains("tok —  $0.2500"), "{header}");
+    assert!(frame.contains("Recorded         tok —"));
+    assert!(frame.contains("Tracked cost     $0.2500") && !frame.contains("$0.2500 partial"));
+
+    host.handle_agent_event(step(
+        session,
+        Uuid::new_v4(),
+        "test-model",
+        [50, 0, 0, 0],
+        0.125,
+    ));
+    assert_eq!(host.state.token_label(), "tok ≥50");
+    assert_eq!(host.state.status_cost(), "$0.3750");
+    assert_eq!(host.state.meter().unwrap().tokens, 50);
+    assert!(host
+        .state
+        .usage_details()
+        .contains("2 steps · 50 prompt · 0 out · $0.37500"));
+    host.state.mini_replay = Some(2);
+    assert!(host
+        .state
+        .usage_details()
+        .contains("Displayed usage · incomplete"));
+    host.state.mini_replay = None;
+    host.new_session();
+    host.handle_agent_event(step(
+        host.session_id,
+        Uuid::new_v4(),
+        "test-model",
+        [50, 0, 0, 0],
+        0.0,
+    ));
+    assert_eq!(host.state.token_label(), "tok 50");
+    assert_eq!(host.state.status_cost(), "unpriced");
+    assert!(!host.state.usage_details().contains("no token counts"));
+}
+
+#[tokio::test]
 async fn interrupted_usage_recovers_only_the_exact_saved_assistant_without_exposing_content() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

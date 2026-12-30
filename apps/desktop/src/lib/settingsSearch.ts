@@ -19,7 +19,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Submit question answers with', 'enter keyboard return shortcut'],
     ['Spellcheck', 'spelling editor'],
     ['Language server navigation', 'lsp tool language servers editor files outline symbols go to definition source project trusted routes extensions'],
-    ['Format on edit', 'formatter auto format after changes rustfmt prettier gofmt ruff'],
+    ['Format on edit', 'formatter auto format after changes rustfmt prettier gofmt ruff black biome clang-format shfmt stylua zig oxfmt mix ktlint dart htmlbeautifier ocamlformat terraform latexindent gleam nixfmt ormolu cljfmt dfmt'],
     ['OpenAI classifications', 'decisions gpt-6 luna classify tool billed permission'],
     ['Google classifications', 'google_decisions Gemini Decision 2 1 classify tool billed permission subagent'],
     ['Anthropic thinking titles', 'adaptive thinking progress summaries reasoning effort beta messages'],

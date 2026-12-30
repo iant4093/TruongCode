@@ -325,6 +325,26 @@ impl Stroke {
                 && self.mods.is_empty()
                 && matches!(self.code, KeyCode::Char('a'..='z'));
         }
+        if action.scope() == super::Scope::Picker {
+            // No text, confirmation, cancellation, modifier chords used by
+            // IMEs, pin toggles, or model and session operations.
+            return !self.leader
+                && match (self.code, self.mods) {
+                    (KeyCode::Char('p'), Mods::CONTROL) => action == Action::PickerPrevious,
+                    (KeyCode::Char('n'), Mods::CONTROL) => action == Action::PickerNext,
+                    (KeyCode::Char('j' | 'k'), Mods::ALT) => true,
+                    (
+                        KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown,
+                        Mods::NONE,
+                    ) => true,
+                    _ => false,
+                };
+        }
         if action.scope() == super::Scope::Autocomplete {
             if self.leader {
                 return false;

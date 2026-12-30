@@ -1621,6 +1621,41 @@ async fn workspace_rank_orders_the_full_page_before_selection_and_retains_exact_
 }
 
 #[tokio::test]
+async fn project_ctrl_n_waits_for_a_visible_row_after_paging_with_default_and_custom_keys() {
+    for profile in ["{}", r#"{"dialog.select.next":"ctrl+n,alt+j"}"#] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        for i in 0..4 {
+            let path = fixture._root.path().join(format!("ProjectStep-{i}"));
+            std::fs::create_dir(&path).unwrap();
+            saved(
+                &host,
+                &crate::runtime::canonicalize_workspace(&path).unwrap(),
+                "step",
+                "test-model",
+            );
+        }
+        workspace_shortcut(&mut host, 'p').await;
+        host.state.handle_paste("ProjectStep-");
+        paint_workspace_selection(&mut host);
+        assert_eq!(menu(&host).matches.len(), 4);
+        host_key_plain(&mut host, KeyCode::End).await;
+        assert_eq!(menu(&host).selected, 3);
+        frame(&mut host, 24, 10);
+        host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+        assert_eq!(menu(&host).selected, 3);
+        assert!(menu(&host).checkout.is_none() && menu(&host).review.is_none());
+        paint_workspace_selection(&mut host);
+        host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+        assert_eq!(menu(&host).selected, 0);
+        assert_eq!(host.session_id, session);
+        assert!(menu(&host).checkout.is_none() && menu(&host).review.is_none());
+    }
+}
+
+#[tokio::test]
 async fn workspace_pages_follow_filtered_projects_and_revoke_stale_ownership() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

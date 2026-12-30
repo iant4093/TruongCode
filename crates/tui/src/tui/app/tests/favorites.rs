@@ -257,6 +257,242 @@ release = {name="Separate limits", released="2026-09-01",family="limits"}
 }
 
 #[tokio::test]
+async fn model_picker_capability_queries_require_confirmed_routes_and_preserve_literals_and_efforts(
+) {
+    use opencode_core::{ImageInput, InputMedia, PdfInput, RecordingInput};
+    let fixture = variant_fixture("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let proto = host.state.catalog_models[0].clone();
+    let state = &mut host.state;
+    let route = |id: &str, input: Option<InputMedia>| {
+        let mut row = proto.clone();
+        row.id = id.to_owned();
+        row.input_media = input;
+        row.input_cost_per_mtok = 0.;
+        row.output_cost_per_mtok = 0.;
+        row
+    };
+    state.catalog_models = vec![
+        route("test-model", None),
+        route("advertised-free", Some(Default::default())),
+        route(
+            "blocked",
+            Some(InputMedia {
+                images: Some(Default::default()),
+                pdf: Some(PdfInput::Unsupported),
+                ..Default::default()
+            }),
+        ),
+        route(
+            "native",
+            Some(InputMedia {
+                images: Some([ImageInput::Png, ImageInput::Jpeg].into_iter().collect()),
+                pdf: Some(PdfInput::Native),
+                recordings: Some(RecordingInput::Audio),
+                ..Default::default()
+            }),
+        ),
+        route(
+            "gateway",
+            Some(InputMedia {
+                pdf: Some(PdfInput::Gateway),
+                ..Default::default()
+            }),
+        ),
+        route(
+            "cinema",
+            Some(InputMedia {
+                images: Some([ImageInput::Webp].into_iter().collect()),
+                pdf: Some(PdfInput::Parsed),
+                recordings: Some(RecordingInput::AudioVideo),
+                ..Default::default()
+            }),
+        ),
+    ];
+    state.catalog_models[0].input_cost_per_mtok = 1.;
+    let mut retired = state.catalog_models.last().unwrap().clone();
+    retired.id = "retired".into();
+    retired.retired_replacement = Some("native".into());
+    state.catalog_models.push(retired);
+    state.usage.free_routes = [
+        ("native".to_owned(), "anthropic".to_owned()),
+        ("test-model".to_owned(), "anthropic".to_owned()),
+        ("cinema".to_owned(), "another-provider".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let search = |state: &mut AppState, query: &str| {
+        state.close_overlay();
+        state.open_models();
+        state.edit_model_query(Some(query));
+        state
+            .model_picker_rows()
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(search(state, "is:free"), ["native"]);
+    assert_eq!(search(state, "is:image"), ["native", "cinema"]);
+    assert_eq!(search(state, "IS:PDF"), ["native", "gateway", "cinema"]);
+    assert_eq!(search(state, "is:audio"), ["native", "cinema"]);
+    assert_eq!(search(state, "is:video"), ["cinema"]);
+    assert_eq!(
+        search(state, "is:pdf is:audio is:image is:free"),
+        ["native"]
+    );
+    assert!(search(state, "is:free is:video").is_empty());
+    assert_eq!(search(state, "anthropic/cinema IS:VIDEO high"), ["cinema"]);
+    assert_eq!(
+        state.model_menu.requested_effort(),
+        Some(opencode_core::ReasoningEffort::High)
+    );
+    assert_eq!(search(state, "free"), ["advertised-free"]);
+    // Even custom IDs that look like filters are still routable.
+    state.catalog_models.push(route("is:pdf", None));
+    state.catalog_models.push(route("is:audio high", None));
+    for query in ["is:pdf", "ANTHROPIC/IS:PDF"] {
+        assert_eq!(search(state, query)[0], "is:pdf");
+    }
+    assert_eq!(search(state, "is:audio high")[0], "is:audio high");
+    assert!(state.model_menu.requested_effort().is_none());
+}
+
+#[tokio::test]
+async fn model_series_keep_variants_ambiguous_labels_and_every_protected_route() {
+    let fixture = variant_fixture("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let proto = host.state.catalog_models[0].clone();
+    let mut rows = Vec::new();
+    let mut expected = Vec::new();
+    for (id, name, month, provider, family) in [
+        ("old", "Granite 2.9 Flash", 1, "anthropic", "granite"),
+        ("new", "Granite 2.10 Flash", 2, "anthropic", "granite"),
+        ("mini", "Granite 2.8 Flash Mini", 1, "anthropic", "granite"),
+        ("size-small", "Granite 20B", 1, "anthropic", "granite"),
+        ("size-big", "Granite 120B", 2, "anthropic", "granite"),
+        ("space-small", "Granite 7 B", 1, "anthropic", "granite"),
+        ("space-big", "Granite 8 B", 2, "anthropic", "granite"),
+        ("twice", "Granite 2 Instruct 7", 1, "anthropic", "granite"),
+        (
+            "twice-new",
+            "Granite 3 Instruct 8",
+            2,
+            "anthropic",
+            "granite",
+        ),
+        ("missing", "Granite 1 Flash", 1, "anthropic", ""),
+        ("elsewhere", "Granite 1 Flash", 1, "elsewhere", "granite"),
+        ("another", "Granite 1 Flash", 1, "anthropic", "other"),
+        ("tie", "Quartz 1", 1, "anthropic", "quartz"),
+        ("tie-next", "Quartz 2", 1, "anthropic", "quartz"),
+        ("same", "Marble 3", 1, "anthropic", "marble"),
+        ("same-again", "Marble 3", 2, "anthropic", "marble"),
+        ("reissue", "Agate 2", 1, "anthropic", "agate"),
+        ("backport", "Agate 1", 2, "anthropic", "agate"),
+        ("test-model", "Gem 1", 1, "anthropic", "gem"),
+        ("test-cheap", "Gem 2", 2, "anthropic", "gem"),
+        ("stored", "Gem 3", 3, "anthropic", "gem"),
+        ("recent", "Gem 4", 4, "anthropic", "gem"),
+        ("favorite", "Gem 5", 5, "anthropic", "gem"),
+        ("earlier", "Gem 6", 6, "anthropic", "gem"),
+        ("latest", "Gem 7", 7, "anthropic", "gem"),
+        ("second-old", "Gem 1", 1, "other", "gem"),
+        ("second-new", "Gem 2", 2, "other", "gem"),
+    ] {
+        let mut model = proto.clone();
+        model.id = id.to_owned();
+        model.provider = provider.to_owned();
+        model.release = Some(opencode_core::model::ModelRelease {
+            name: name.to_owned(),
+            released: format!("2026-{month:02}-01"),
+            family: (!family.is_empty()).then(|| family.to_owned()),
+        });
+        rows.push(model);
+        if !matches!(id, "old" | "earlier" | "second-old") {
+            expected.push(id);
+        }
+    }
+    host.state.catalog_models = rows;
+    host.state.model_menu.stored_model = "stored".to_owned();
+    host.state.active_agent = Some("coach".to_owned());
+    host.state.recent_models = vec!["recent".to_owned()];
+    let models = &host.state.catalog_models;
+    host.state.favorites = crate::tui::favorites::Favorites::set(
+        &fixture.paths.data_dir,
+        models,
+        models.iter().find(|m| m.id == "favorite").unwrap(),
+        true,
+    )
+    .unwrap();
+    host.state.open_models();
+    assert_eq!(host.state.displayed_model(), "test-cheap");
+    assert_eq!(selected(&host), Some("test-cheap"));
+    let entries = host.state.model_picker_entries();
+    let mut visible = entries
+        .iter()
+        .filter_map(|row| row.model().map(|model| model.id.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(visible[..2], ["favorite", "recent"]);
+    expected.sort_unstable();
+    visible.sort_unstable();
+    assert_eq!(visible, expected);
+    let groups = entries
+        .iter()
+        .filter_map(|row| match row {
+            crate::tui::models::PickerRow::More(group) => Some(group.label()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(groups, ["+2 more · anthropic", "+1 more · other"]);
+    host.state.edit_model_query(Some("Gem"));
+    let entries = host.state.model_picker_entries();
+    for route in ["earlier", "second-old", "latest"] {
+        assert!(entries
+            .iter()
+            .any(|row| row.model().is_some_and(|model| model.id == route)));
+    }
+    assert!(entries.iter().all(|row| row.model().is_some()));
+}
+
+#[tokio::test]
+async fn model_series_keep_focus_after_unstarring_and_refreshing_older_releases() {
+    let fixture = model_effort::grouped_fixture();
+    let mut host = test_host(&fixture).await;
+    host.state.open_models();
+    host.state.handle_paste("granite-old");
+    star(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.open_models();
+    host_key_plain(&mut host, KeyCode::Home).await;
+    assert_eq!(selected(&host), Some("granite-old"));
+    star(&mut host).await;
+    assert!(ids(&host).is_empty());
+    assert_eq!(selected(&host), Some("granite-old"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.open_models();
+    host_key_plain(&mut host, KeyCode::End).await;
+    assert_eq!(
+        host.state.selected_group().unwrap().label(),
+        "+2 more · anthropic"
+    );
+    let models = &host.state.catalog_models;
+    for model in models
+        .iter()
+        .filter(|row| matches!(row.id.as_str(), "granite-mid" | "granite-old"))
+    {
+        crate::tui::favorites::Favorites::set(&fixture.paths.data_dir, models, model, true)
+            .unwrap();
+    }
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert_eq!(ids(&host).len(), 2);
+    assert!(host.state.selected_group().is_none());
+    assert_eq!(selected(&host), Some("granite-mid"));
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert!(fork_picker::draw(&mut host, 110, 30).contains("granite-old"));
+    assert_eq!(host.runner.config().model.id, "test-model");
+}
+
+#[tokio::test]
 async fn model_picker_releases_keep_favorites_recents_and_variants_on_exact_routes() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

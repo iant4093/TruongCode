@@ -1,13 +1,15 @@
 //! The model picker orders favorites before workspace recents. Selection,
 //! rendering, filtering and favorite actions all use exactly the same rows.
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use opencode_core::{model::ModelSpec, ReasoningEffort};
+use opencode_core::{model::ModelSpec, PdfInput, ReasoningEffort, RecordingInput};
 use uuid::Uuid;
 
 use super::state::{AppState, Effect, NoticeKind, Overlay};
 
 mod efforts;
+mod groups;
 pub(super) use efforts::ModelEffort;
+pub(super) use groups::{Expansion, PickerRow};
 
 const FILTER_LIMIT: usize = 128;
 
@@ -80,6 +82,148 @@ fn model_match(model: &ModelSpec, raw: &str, query: &str) -> Option<(Match, usiz
     Some((rank, approximate, score))
 }
 
+// Search terms are opt-in. A custom route, including a route named
+// "is:pdf" or a route ending in a reasoning level, always wins.
+fn literal_route(raw: &str, catalog: &[ModelSpec]) -> bool {
+    catalog.iter().any(|model| {
+        model.retired_replacement.is_none()
+            && (model.id.eq_ignore_ascii_case(raw)
+                || raw.split_once('/').is_some_and(|(provider, id)| {
+                    model.provider.eq_ignore_ascii_case(provider)
+                        && model.id.eq_ignore_ascii_case(id)
+                }))
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Capability {
+    Image,
+    Pdf,
+    Audio,
+    Video,
+    Free,
+}
+
+impl Capability {
+    fn terms<'a>(raw: &'a str, catalog: &[ModelSpec]) -> (std::borrow::Cow<'a, str>, Vec<Self>) {
+        let mut filters = Vec::new();
+        if !raw.contains(':') || literal_route(raw, catalog) {
+            return (raw.into(), filters);
+        }
+        let mut text = Vec::new();
+        for word in raw.split_whitespace() {
+            match word.to_ascii_lowercase().as_str() {
+                "is:image" => filters.push(Self::Image),
+                "is:pdf" => filters.push(Self::Pdf),
+                "is:audio" => filters.push(Self::Audio),
+                "is:video" => filters.push(Self::Video),
+                "is:free" => filters.push(Self::Free),
+                _ => text.push(word),
+            }
+        }
+        if filters.is_empty() {
+            (raw.into(), filters)
+        } else {
+            (text.join(" ").into(), filters)
+        }
+    }
+
+    fn accepts(self, state: &AppState, model: &ModelSpec) -> bool {
+        let input = model.input_media.as_ref();
+        match self {
+            Self::Image => input
+                .and_then(|m| m.images.as_ref())
+                .is_some_and(|formats| !formats.is_empty()),
+            Self::Pdf => input
+                .and_then(|m| m.pdf)
+                .is_some_and(|pdf| pdf != PdfInput::Unsupported),
+            Self::Audio => input.and_then(|m| m.recordings).is_some(),
+            Self::Video => input.and_then(|m| m.recordings) == Some(RecordingInput::AudioVideo),
+            Self::Free => state.free_model(model),
+        }
+    }
+}
+
+impl AppState {
+    pub(super) fn free_model(&self, model: &ModelSpec) -> bool {
+        model.input_cost_per_mtok == 0.0
+            && model.output_cost_per_mtok == 0.0
+            && self.usage.free_routes.get(&model.id) == Some(&model.provider)
+    }
+
+    // Advisory only. No file access, payload decoding or provider calls on
+    // a hover. Actual submission still runs the full attachment validator.
+    pub(super) fn draft_model_warning(
+        &self,
+        model: &ModelSpec,
+    ) -> Option<(String, &'static str, &'static str)> {
+        use opencode_core::agent::{validate_model_attachments, UserAttachment};
+        if !self.has_files() {
+            return None;
+        }
+        let input = model.input_media.as_ref();
+        let mut refused = Vec::new();
+        let mut limits = false;
+        let mut gateway = false;
+        let images = self
+            .pending_files
+            .iter()
+            .filter(|file| matches!(file, UserAttachment::Image(_)));
+        if validate_model_attachments(model, images).is_err() {
+            if self.pending_files.iter().any(|file| {
+                matches!(file,UserAttachment::Image(image)
+                if input.is_some_and(|m|!m.permits_image(&image.media_type)))
+            }) {
+                refused.push("image");
+            } else {
+                limits = true;
+            }
+        }
+        for file in self.pending_files.iter() {
+            let kind = match file {
+                UserAttachment::Document(_) => match input.and_then(|m| m.pdf) {
+                    Some(PdfInput::Unsupported) => "PDF",
+                    Some(PdfInput::Gateway) => {
+                        gateway = true;
+                        continue;
+                    }
+                    _ => continue,
+                },
+                UserAttachment::Recording(recording)
+                    if !input.is_some_and(|m| m.permits_recording(&recording.media_type)) =>
+                {
+                    if recording.media_type.starts_with("video/") {
+                        "video"
+                    } else {
+                        "audio"
+                    }
+                }
+                _ => continue,
+            };
+            if !refused.contains(&kind) {
+                refused.push(kind);
+            }
+        }
+        let mut reasons = Vec::new();
+        if !refused.is_empty() {
+            reasons.push(format!("Staged {} unsupported", refused.join(", ")));
+        }
+        if limits {
+            reasons.push("Staged images exceed model limits".to_owned());
+        }
+        let (short, tiny) = match (gateway, reasons.is_empty()) {
+            (false, true) => return None,
+            (false, false) => ("Files blocked", "File issue"),
+            (true, true) => ("PDF may cost extra", "PDF fees?"),
+            (true, false) => ("Files blocked · PDF may cost extra", "Check PDF"),
+        };
+        if gateway {
+            reasons.push("PDF parsing may cost extra".to_owned());
+        }
+        Some((reasons.join(" · "), short, tiny))
+    }
+}
+
 // Keep the original spelling in the editor. A named effort narrows the
 // ordinary ranking to models that actually support the requested level.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -110,14 +254,7 @@ impl Filter {
         };
         // Custom model IDs can themselves end in a level name. A complete
         // literal route must continue to work as an ordinary model search.
-        if catalog.iter().any(|model| {
-            model.retired_replacement.is_none()
-                && (model.id.eq_ignore_ascii_case(raw)
-                    || raw.split_once('/').is_some_and(|(provider, id)| {
-                        model.provider.eq_ignore_ascii_case(provider)
-                            && model.id.eq_ignore_ascii_case(id)
-                    }))
-        }) {
+        if literal_route(raw, catalog) {
             return Self::Plain;
         }
         if levels.next().is_some() {
@@ -135,6 +272,9 @@ impl Filter {
 pub(super) struct ModelMenu {
     pub(super) pointer: super::app::model_pointer::Pointer,
     filter: Filter,
+    pub(super) expanded: std::collections::HashSet<String>,
+    more: Option<Box<Expansion>>,
+    pub(super) revealing: bool,
     named: Option<Box<ModelEffort>>,
     pub(super) query: String,
     pub(super) notice: Option<&'static str>,
@@ -167,6 +307,8 @@ struct Connection {
 impl ModelMenu {
     pub(super) fn reset_query(&mut self) {
         self.query.clear();
+        self.expanded.clear();
+        self.revealing = false;
         self.filter = Filter::Plain;
     }
 
@@ -192,6 +334,7 @@ impl ModelMenu {
         self.pending = None;
         self.effort = None;
         self.reviewed = None;
+        self.more = None;
         self.pointer = Default::default();
         self.interrupt_effort();
         self.connection = None;
@@ -255,12 +398,14 @@ impl AppState {
             Filter::Named { needle, effort } => (needle.as_str(), Some(*effort)),
             Filter::Rejected | Filter::Ambiguous => return Vec::new(),
         };
+        let (raw, capabilities) = Capability::terms(raw, &self.catalog_models);
         let query = raw.to_lowercase();
         let mut rows: Vec<_> = self
             .catalog_models
             .iter()
             .filter(|model| model.retired_replacement.is_none())
-            .filter_map(|model| Some((model, model_match(model, raw, &query)?)))
+            .filter(|model| capabilities.iter().all(|cap| cap.accepts(self, model)))
+            .filter_map(|model| Some((model, model_match(model, &raw, &query)?)))
             .filter(|(model, _)| {
                 level.is_none_or(|level| model.reasoning_efforts().contains(&level))
             })
@@ -294,7 +439,7 @@ impl AppState {
         }
         self.model_menu.reset_query();
         self.model_menu.invalidate();
-        let rows = self.model_picker_rows();
+        let rows = self.model_picker_entries();
         if rows.is_empty() {
             self.push_notice(
                 NoticeKind::Warning,
@@ -304,7 +449,10 @@ impl AppState {
         }
         let selected = rows
             .iter()
-            .position(|model| model.id == self.displayed_model())
+            .position(|row| {
+                row.model()
+                    .is_some_and(|model| model.id == self.displayed_model())
+            })
             .unwrap_or(0);
         self.overlay = Overlay::Model { selected };
     }
@@ -330,7 +478,12 @@ impl AppState {
             }
             self.model_menu.query.push_str(text);
         } else if self.model_menu.filter != Filter::Rejected {
-            self.model_menu.query.pop();
+            let query = &mut self.model_menu.query;
+            let end = ratatui::text::Span::raw(query.as_str())
+                .styled_graphemes(ratatui::style::Style::new())
+                .last()
+                .map_or(0, |cluster| query.len() - cluster.symbol.len());
+            query.truncate(end);
         }
         self.model_menu.filter = Filter::classify(&self.model_menu.query, &self.catalog_models);
         *selected = 0;
@@ -340,7 +493,7 @@ impl AppState {
         let Overlay::Model { selected } = self.overlay else {
             return None;
         };
-        self.model_picker_rows().get(selected).copied()
+        self.model_picker_entries().get(selected)?.model()
     }
 
     pub(super) fn consume_favorite_request(&mut self, request: &FavoriteRequest) -> bool {
@@ -440,9 +593,9 @@ impl AppState {
             return;
         };
         let Some(selected) = self
-            .model_picker_rows()
-            .into_iter()
-            .position(|row| row == model)
+            .model_picker_entries()
+            .iter()
+            .position(|row| row.model() == Some(model))
         else {
             return;
         };
@@ -454,6 +607,16 @@ impl AppState {
     pub(super) fn handle_model_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if self.model_menu.effort.is_some() {
             return self.effort_key(key);
+        }
+        // An expansion can put a different route under the highlight.
+        // Drain buffered actions until that row has actually been shown.
+        if self.model_input_pending()
+            && (matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::Right)
+                || key.modifiers == KeyModifiers::CONTROL
+                || self.keymap.model_favorite_shortcut(key))
+        {
+            self.suppress_repeat = true;
+            return Vec::new();
         }
         if key.code == KeyCode::Right && key.modifiers.is_empty() && key.kind == KeyEventKind::Press
         {
@@ -508,7 +671,8 @@ impl AppState {
                     self.suppress_repeat = true;
                     if key.code == KeyCode::Tab
                         && (self.model_menu.requested_effort().is_some()
-                            || self.model_menu.pointer.reviewing())
+                            || self.model_menu.pointer.reviewing()
+                            || self.selected_group().is_some())
                     {
                         return Vec::new();
                     }
@@ -518,7 +682,7 @@ impl AppState {
                 KeyCode::Up => self.move_overlay_selection(-1),
                 KeyCode::Down => self.move_overlay_selection(1),
                 KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
-                    let last = self.model_picker_rows().len().saturating_sub(1);
+                    let last = self.model_picker_entries().len().saturating_sub(1);
                     if let Overlay::Model { selected } = &mut self.overlay {
                         *selected = match key.code {
                             KeyCode::Home => 0,

@@ -258,7 +258,9 @@ async fn workspace_pointer_selects_the_project_worktree_without_checking_out_or_
     assert_eq!(menu(&host).selection(), Some(&expected));
     assert!(menu(&host).visible_folder.is_none());
     host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(menu(&host).selection(), Some(&expected));
     host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    assert_eq!(menu(&host).selection(), Some(&expected));
     host_key(&mut host, KeyCode::Char('m'), KeyModifiers::CONTROL).await;
     assert!(menu(&host).review.is_none() && menu(&host).checkout.is_none());
     paint_workspace_selection(&mut host);
@@ -664,4 +666,31 @@ fn project_tree_rejects_malformed_or_redirected_registrations_before_following_t
         })
         .is_err());
     }
+}
+
+#[tokio::test]
+async fn project_worktrees_reserve_ctrl_n_even_when_next_row_is_explicitly_mapped() {
+    let provider = MockAnthropic::start().await;
+    let here = TuiFixture::new(&provider.base_url);
+    let there = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&here).await;
+    project(&host, &there);
+    host.state.keymap =
+        serde_json::from_str(r#"{"keybinds":{"dialog.select.next":"ctrl+n,alt+j"}}"#).unwrap();
+    select_project(&mut host).await;
+    inspect(&mut host).await;
+    paint_workspace_selection(&mut host);
+    let first = menu(&host).selection().unwrap().clone();
+    let second = menu(&host).rows[menu(&host).matches[1]].clone();
+    host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    assert_eq!(menu(&host).selection(), Some(&first));
+    assert_eq!(menu(&host).visible_folder.as_deref(), Some(&first));
+    host_key(&mut host, KeyCode::Char('j'), KeyModifiers::ALT).await;
+    assert_eq!(menu(&host).selection(), Some(&second));
+    host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    paint_workspace_selection(&mut host);
+    assert_eq!(menu(&host).visible_folder.as_deref(), Some(&second));
+    assert!(menu(&host).review.is_none() && menu(&host).checkout.is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
 }

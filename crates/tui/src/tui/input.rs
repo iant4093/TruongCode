@@ -477,18 +477,20 @@ impl AppState {
         let typing = matches!(key.code, KeyCode::Char(_))
             && (key.modifiers - KeyModifiers::SHIFT).is_empty();
         let navigation = self.paging_chats
-            && key.modifiers.is_empty()
             && picker
-            && matches!(
-                key.code,
-                KeyCode::PageUp
-                    | KeyCode::PageDown
-                    | KeyCode::Home
-                    | KeyCode::End
-                    | KeyCode::Up
-                    | KeyCode::Down
-                    | KeyCode::Backspace
-            );
+            && self.picker_navigation(key).is_some_and(|navigation| {
+                navigation.modifiers.is_empty()
+                    && matches!(
+                        navigation.code,
+                        KeyCode::PageUp
+                            | KeyCode::PageDown
+                            | KeyCode::Home
+                            | KeyCode::End
+                            | KeyCode::Up
+                            | KeyCode::Down
+                            | KeyCode::Backspace
+                    )
+            });
         !(cancel || typing || navigation || altgr_candidate(key, windows).is_some())
     }
 
@@ -715,6 +717,23 @@ impl AppState {
             }
             return self.leader_key(key);
         }
+        // A focused list owns its own movement keys. Unmodified navigation
+        // then follows the same path as the physical arrows, including any
+        // selection, pending review, pointer and repaint checks.
+        let Some(navigation) = self.picker_navigation(key) else {
+            return Vec::new();
+        };
+        // A remapped step can be adjacent to Enter in a single terminal
+        // read. Use the page-jump barrier until the new row has painted.
+        if navigation != key
+            && matches!(
+                self.overlay,
+                Overlay::Tabs { .. } | Overlay::Sessions { .. } | Overlay::Workspaces(_)
+            )
+        {
+            self.await_picker_frame();
+        }
+        let key = navigation;
         // A shortcut must never end up in a masked value, a form or a
         // shell draft, including the Super+K variant on enhanced terminals.
         if super::palette::shortcut(key) && !matches!(self.overlay, Overlay::Palette(_)) {

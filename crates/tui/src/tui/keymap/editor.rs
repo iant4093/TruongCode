@@ -173,6 +173,7 @@ impl Editor {
                         action.scope(),
                         super::Scope::Queue
                             | super::Scope::Autocomplete
+                            | super::Scope::Picker
                             | super::Scope::Permission
                             | super::Scope::Sessions
                             | super::Scope::Models
@@ -231,6 +232,11 @@ impl Editor {
                     lines.push("Only in permission prompts. Changing the view leaves the request unanswered.".to_owned());
                 } else if action.scope() == super::Scope::Pip {
                     lines.push("Only while a video is in picture-in-picture. The usual chat shortcut still works outside the player.".to_owned());
+                } else if action.scope() == super::Scope::Picker {
+                    lines.push("Moves the highlight in Models, Agents, Sessions, Tabs and Projects. Enter confirms the visible row.".to_owned());
+                    if action == super::Action::PickerNext && next.agent_ctrl_n_moves() {
+                        lines.push("Ctrl+N moves down in Agents instead of starting a chat. It still creates worktrees and the first session.".to_owned());
+                    }
                 } else if action.scope() == super::Scope::Autocomplete {
                     lines.push("Only in a completion list. A custom shortcut fills a slash command. Press Enter to confirm it.".to_owned());
                 } else if action.scope() == super::Scope::Find {

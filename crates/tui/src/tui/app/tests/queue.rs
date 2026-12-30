@@ -777,6 +777,79 @@ async fn queued_prompt_shortcuts_only_affect_the_painted_picker_and_keep_recover
 }
 
 #[tokio::test]
+async fn queue_filter_uses_whole_graphemes_and_home_end_revoke_stale_row_choices() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        prepare_queue_job(&mut host);
+        for prompt in ["Core first", "Different", "Core last"] {
+            queue_text(&mut host, prompt).await;
+        }
+        workspace_shortcut(&mut host, 'q').await;
+        let heading = display(&mut host, 110, 24);
+        assert!(
+            heading.contains("Queued prompts · 3 paused   ▌Search queued prompts"),
+            "{heading}"
+        );
+        assert!(heading.contains("Home / End"));
+        host.state.handle_paste("core👩‍💻e\u{301}");
+        let screen = display(&mut host, 110, 24);
+        assert!(screen.contains("No matching prompts"));
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Queue(menu) if menu.query=="core👩‍💻" && menu.matches.is_empty())
+        );
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Queue(menu) if menu.query=="core" && menu.matches==[0,2])
+        );
+        let screen = display(&mut host, 110, 24);
+        assert!(
+            screen.contains("Queued prompts · 3 paused   › core▌") && screen.contains("2 matches"),
+            "{screen}"
+        );
+        let restore = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+        host_key_plain(&mut host, KeyCode::End).await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Queue(menu) if menu.selection()==Some(2) && menu.click_wait)
+        );
+        host.execute_effect(restore).await;
+        for code in [KeyCode::Enter, KeyCode::Delete, KeyCode::Delete] {
+            host_key_plain(&mut host, code).await;
+        }
+        assert_eq!(waiting(&host), ["Core first", "Different", "Core last"]);
+        assert!(host.state.composer.is_empty());
+        let narrow = display(&mut host, 25, 14);
+        assert!(
+            narrow.contains("Queued prompts") && narrow.contains("› core▌"),
+            "{narrow}"
+        );
+        ctrl_key(&mut host, 'u').await;
+        assert!(host.state.composer.is_empty());
+        assert!(display(&mut host, 110, 24).contains("› 3  Core last"));
+        host_key_plain(&mut host, KeyCode::Home).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        assert!(display(&mut host, 110, 24).contains("› 1  Core first"));
+        host.state.handle_paste("\u{202e}private");
+        let rejected = display(&mut host, 110, 24);
+        assert!(rejected.contains("Backspace to restore") && !rejected.contains('\u{202e}'));
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        assert!(display(&mut host, 110, 24).contains("› core▌"));
+        ctrl_key(&mut host, 'u').await;
+        assert_eq!(host.state.composer.text(), "Core first");
+        assert_eq!(waiting(&host), ["Different", "Core last"]);
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
 async fn queue_filter_rejects_a_long_slash_search_without_truncating_or_consuming_the_prompt() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);
@@ -3636,6 +3709,83 @@ mod pointer {
         next_turn(&mut host).await;
         assert_eq!(endpoint.turn_requests().len(), 1);
         endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn busy_steer_after_grapheme_backspace_still_requires_a_fresh_visible_owner() {
+        for mini in [false, true] {
+            let (fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
+            host.state.mini_replay = mini.then_some(8);
+            host.state.view.mouse_capture = !mini;
+            std::fs::write(fixture.paths.data_dir.join("tui-keys.json"), STEER_PROFILE).unwrap();
+            host.state.keymap = serde_json::from_str(STEER_PROFILE).unwrap();
+            let original = Arc::clone(&host.checkout_owner);
+            for (case, prefix, cluster) in [
+                ("owner", "No delivery", "e\u{301}"),
+                ("hidden", "Private line", "👩‍💻"),
+                ("settled", "Still drafting", "🇨🇦"),
+                ("pasted", "Untrusted line", "e\u{301}"),
+                ("fresh", "Keep this edit", "👩‍💻"),
+            ] {
+                host.state.composer.clear();
+                let typed = format!("{prefix}{cluster}");
+                if case == "pasted" {
+                    host.handle_terminal_event(Event::Paste(typed.clone()))
+                        .await;
+                } else {
+                    physical_line(&mut host, &typed).await;
+                }
+                assert_eq!(host.state.composer.text(), typed);
+                physical_key(&mut host, KeyCode::Backspace, KeyModifiers::NONE).await;
+                assert_eq!(host.state.composer.text(), prefix, "{case}");
+                let screen = busy_screen(&mut host, 116);
+                assert_eq!(
+                    screen.contains(ENTER_STEERS),
+                    case != "pasted",
+                    "{case} {screen}"
+                );
+                match case {
+                    "owner" => host.checkout_owner = Arc::new(()),
+                    "hidden" => assert!(!busy_screen(&mut host, 18).contains(ENTER_STEERS)),
+                    "settled" => {
+                        host.state.busy = false;
+                        host.active_job = None;
+                    }
+                    _ => {}
+                }
+                physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+                assert!(waiting(&host).is_empty());
+                if case == "fresh" {
+                    assert!(host.state.composer.is_empty());
+                    assert_eq!(host.runner.pending_steers(), 1);
+                } else {
+                    assert_eq!(host.runner.pending_steers(), 0, "{case}");
+                    assert_eq!(host.state.composer.text(), prefix, "{case}");
+                    host.checkout_owner = Arc::clone(&original);
+                    host.state.busy = true;
+                    host.active_job = Some(host.job_seq);
+                }
+            }
+            release.send(()).unwrap();
+            next_turn(&mut host).await;
+            let requests = endpoint.turn_requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].matches("Keep this edit").count(), 1);
+            for hidden in [
+                "No delivery",
+                "Private line",
+                "Still drafting",
+                "Untrusted line",
+                "👩‍💻",
+                "🇨🇦",
+            ] {
+                assert!(
+                    !requests.iter().any(|request| request.contains(hidden)),
+                    "{hidden}"
+                );
+            }
+            endpoint.shutdown();
+        }
     }
 
     #[tokio::test]

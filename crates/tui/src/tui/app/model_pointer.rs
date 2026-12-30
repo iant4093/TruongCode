@@ -1,14 +1,14 @@
 //! A pointer can select only rows painted on the model picker or its
 //! reasoning page. A second gesture needs a fresh, complete review.
 use super::{AppState, Effect, Host, Overlay};
-use crate::tui::models::ModelEffort;
+use crate::tui::models::{Expansion, ModelEffort, PickerRow};
 use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
 use opencode_core::model::ModelSpec;
 use ratatui::layout::{Position, Rect, Size};
 
 #[derive(Debug, PartialEq)]
 struct Review {
-    choice: ModelEffort,
+    choice: PickerRow<Box<ModelEffort>, Box<Expansion>>,
     detail: bool,
     index: usize,
     mini: Option<usize>,
@@ -21,9 +21,12 @@ impl Review {
         };
         let detail = state.model_menu.effort.as_deref();
         let choice = match detail {
-            Some(menu) if menu.current(state) => menu.clone(),
+            Some(menu) if menu.current(state) => PickerRow::Model(Box::new(menu.clone())),
             Some(_) => return None,
-            None => state.model_pick()?,
+            None => match state.model_pick() {
+                Some(model) => PickerRow::Model(Box::new(model)),
+                None => PickerRow::More(state.expansion_offer()?),
+            },
         };
         Some(Self {
             index: detail.map_or(selected, |menu| menu.selected),
@@ -34,16 +37,7 @@ impl Review {
     }
 
     fn current(&self, state: &AppState) -> bool {
-        self.mini == state.mini_replay
-            && state.view.mouse_capture
-            && self.choice.current(state)
-            && match state.model_menu.effort.as_deref() {
-                Some(menu) => self.detail && menu == &self.choice,
-                None => {
-                    !self.detail
-                        && matches!(state.overlay,Overlay::Model{selected} if selected==self.index)
-                }
-            }
+        state.view.mouse_capture && Self::selected(state).as_ref() == Some(self)
     }
 }
 
@@ -53,7 +47,7 @@ pub(in crate::tui) struct Frame {
     rows: Rect,
     start: usize,
     selected: Review,
-    models: Vec<ModelSpec>,
+    models: Vec<PickerRow<Box<ModelSpec>>>,
     complete: bool,
 }
 
@@ -63,7 +57,7 @@ impl Frame {
         screen: Size,
         rows: Rect,
         start: usize,
-        models: Vec<ModelSpec>,
+        models: Vec<PickerRow<Box<ModelSpec>>>,
         complete: bool,
     ) -> Option<Self> {
         let selected = Review::selected(state)?;
@@ -84,11 +78,14 @@ impl Frame {
         let row = usize::from(point.y - self.rows.y);
         let index = self.start + row;
         if self.selected.detail {
-            self.selected.choice.choices.get(index)?;
-            return Some((index, self.selected.choice.choices.len()));
+            let PickerRow::Model(menu) = &self.selected.choice else {
+                return None;
+            };
+            menu.choices.get(index)?;
+            return Some((index, menu.choices.len()));
         }
-        let rows = state.model_picker_rows();
-        (rows.get(index).copied() == Some(self.models.get(row)?)).then_some((index, rows.len()))
+        let rows = state.model_picker_entries();
+        (rows.get(index)?.snapshot() == *self.models.get(row)?).then_some((index, rows.len()))
     }
 }
 
@@ -153,7 +150,8 @@ impl Pointer {
 impl AppState {
     pub(in crate::tui) fn pointer_model_ready(&self) -> bool {
         let pointer = &self.model_menu.pointer;
-        pointer.pressed.is_none()
+        !self.model_input_pending()
+            && pointer.pressed.is_none()
             && pointer.review.as_deref().is_none_or(|review| {
                 pointer.frame.as_deref().is_some_and(|frame| {
                     frame.complete && frame.selected == *review && review.current(self)
@@ -182,17 +180,20 @@ impl AppState {
         let Some(review) = self.model_menu.pointer.review.take() else {
             return true;
         };
+        let PickerRow::Model(choice) = &review.choice else {
+            return false;
+        };
         self.model_menu
             .pointer
             .frame
             .take()
             .is_some_and(|frame| frame.complete && frame.selected == *review)
             && !review.detail
-            && review.choice.model.id == id
+            && choice.model.id == id
             && self.overlay.is_none()
             && self.view.mouse_capture
             && self.mini_replay == review.mini
-            && review.choice.owner_current(self)
+            && choice.owner_current(self)
     }
 }
 

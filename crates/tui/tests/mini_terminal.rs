@@ -9,6 +9,8 @@ mod cli_prompt;
 mod assistant_palette;
 #[path = "mini_terminal/model_effort.rs"]
 mod model_effort;
+#[path = "mini_terminal/picker_keys.rs"]
+mod picker_keys;
 
 #[path = "mini_terminal/auth_backup.rs"]
 mod auth_backup;
@@ -6687,8 +6689,18 @@ fn terminal_primary_agent_opens_a_separate_empty_chat_from_the_visible_picker() 
         term.send(b"\x0e");
         // A different session always uses a fresh private draft frame,
         // including when Mini started on the original replay surface.
-        term.wait("agent: coach");
-        term.wait_for_draft_frame("new session");
+        term.wait_for_draft_frame("agent: coach");
+        // The new title can reuse cells from the previous frame. Check
+        // the entire resized screen, including cells Ratatui did not send.
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(27.try_into().unwrap(), 109.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        screen.check(
+            &mut term,
+            &["agent: coach", "new session"],
+            &["Release guide", "Ctrl+N new chat here"],
+        );
         term.shutdown();
         let public = Pty::primary(&term.bytes);
         for private in ["Release guide", "RLS GDE glob", "Ctrl+N new chat here"] {
@@ -8571,15 +8583,18 @@ async fn terminal_direct_steer_recovery_needs_a_fresh_visible_send_and_keeps_min
     }
 }
 
-async fn held_queue_turn(
-    mini: bool,
-    name: &str,
-) -> (
+type HeldQueue = (
     tempfile::TempDir,
     MockCassetteServer,
     Pty,
     tokio::sync::oneshot::Sender<()>,
-) {
+);
+
+async fn held_queue_turn(mini: bool, name: &str) -> HeldQueue {
+    held_queue_with_keys(mini, name, None).await
+}
+
+async fn held_queue_with_keys(mini: bool, name: &str, profile: Option<&str>) -> HeldQueue {
     let root = tempfile::tempdir().unwrap();
     let cassette = root.path().join(name);
     let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
@@ -8590,11 +8605,19 @@ async fn held_queue_turn(
     let (arrived, ready) = tokio::sync::oneshot::channel();
     let (release, held) = tokio::sync::oneshot::channel();
     let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
-    let mut term = if mini {
-        Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+    let args: &[&str] = if mini {
+        &["mini", "--scrollback", "--replay-limit", "1"]
     } else {
-        Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        &["tui"]
     };
+    let dir = root.path();
+    let cmd = Pty::fixture_command(dir, server.base_url(), args, None, None, None, None);
+    if let Some(profile) = profile {
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        fs::write(paths.data_dir.join("tui-keys.json"), profile).unwrap();
+    }
+    let mut term = Pty::attach(cmd, false);
     term.wait("RECENT_REPLY");
     if mini {
         term.wait("Scrollback on");
@@ -8707,6 +8730,96 @@ async fn terminal_steer_preserves_pasted_shell_drafts_in_both_layouts() {
         assert_eq!(sent[1].body.matches("PRIVATE_REVISION").count(), 1);
         let public = Pty::primary(&term.bytes);
         assert!(!public.contains("PRIVATE_LOCAL_ONLY") && !public.contains("PRIVATE_REVISION"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_queue_grapheme_search_and_filtered_edges_never_restore_a_buffered_choice() {
+    for mini in [true, false] {
+        let (_root, server, mut term, release) =
+            held_queue_turn(mini, "queue-graphemes.jsonl").await;
+        if mini {
+            term.wait("Working");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"PRIVATE_CORE_FIRST\x11PRIVATE_MIDDLE\x11PRIVATE_CORE_LAST\x11\x18q");
+        screen.wait(
+            &mut term,
+            &[
+                "Queued prompts · 3 paused",
+                "▌Search queued prompts",
+                "Home / End",
+                "PRIVATE_CORE_LAST",
+            ],
+        );
+        term.send("core👩‍💻e\u{301}".as_bytes());
+        screen.wait(&mut term, &["No matching prompts"]);
+        term.send(b"\x7f\x7f");
+        screen.wait(
+            &mut term,
+            &["› core▌", "2 matches", "› 1  PRIVATE_CORE_FIRST"],
+        );
+        term.send(b"\x1b[F\r");
+        screen.wait(&mut term, &["Queued prompts", "› 3  PRIVATE_CORE_LAST"]);
+        term.send(b"\x1b[H\x15");
+        screen.wait(&mut term, &["Queued prompts", "› 1  PRIVATE_CORE_FIRST"]);
+        term.send(b"\x15");
+        screen.check(
+            &mut term,
+            &["2 paused", "PRIVATE_CORE_FIRST"],
+            &["Queued prompts"],
+        );
+        term.send(b"_restored");
+        screen.wait(&mut term, &["PRIVATE_CORE_FIRST_restored"]);
+        release.send(()).unwrap();
+        screen.wait(
+            &mut term,
+            &[
+                if mini { "1 step" } else { "Turn complete" },
+                "2 paused",
+                "PRIVATE_CORE_FIRST_restored",
+            ],
+        );
+        term.shutdown();
+        let sent = server.recorded_requests();
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].body.contains("PRIVATE_"));
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_") && !public.contains("Search queued prompts"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_busy_steer_keeps_the_visible_line_after_removing_joined_characters() {
+    for mini in [true, false] {
+        let profile = r#"{"prompt.steer.busy":"enter"}"#;
+        let (_root, server, mut term, release) =
+            held_queue_with_keys(mini, "steer-graphemes.jsonl", Some(profile)).await;
+        if mini {
+            term.wait("Working");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        let mut screen = WorkbenchScreen::new();
+        term.send("PRIVATE_REVISED👩‍💻e\u{301}\x7f\x7f!".as_bytes());
+        screen.wait(&mut term, &["PRIVATE_REVISED!", "Enter steers this turn"]);
+        term.send(b"\r\r");
+        screen.wait(&mut term, &["Steer accepted"]);
+        assert_eq!(server.request_count(), 1);
+        release.send(()).unwrap();
+        screen.wait(&mut term, &["ready", "PRIVATE_REVISED!"]);
+        term.shutdown();
+        let sent = server.recorded_requests();
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[0].body.contains("PRIVATE_REVISED"));
+        assert_eq!(sent[1].body.matches("PRIVATE_REVISED!").count(), 1);
+        assert!(!sent[1].body.contains("👩‍💻"));
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_REVISED") && !public.contains("Enter steers this turn"));
         server.shutdown().await;
     }
 }

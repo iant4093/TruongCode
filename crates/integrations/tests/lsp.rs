@@ -83,11 +83,13 @@ async fn command_transport_scrubs_provider_keys_and_keeps_explicit_environment()
     const EXPLICIT: &str = "TRUONGCODE_TEST_LSP_EXPLICIT_API_KEY";
     // Run twice through the transport. The intermediate child supplies
     // the inherited dummy key without mutating the parallel test runner.
+    // Serial libtest prints its progress prefix without a newline. Start
+    // each child's success marker on a separate line for the exact match.
     let stage = std::env::var(STAGE).unwrap_or_default();
     if stage == "probe" {
         assert!(std::env::var_os(SECRET).is_none());
         assert_eq!(std::env::var(EXPLICIT).unwrap(), "configured");
-        println!("transport-probe-passed");
+        println!("\ntransport-probe-passed");
         return;
     }
     let executable = std::env::current_exe().unwrap();
@@ -111,7 +113,7 @@ async fn command_transport_scrubs_provider_keys_and_keeps_explicit_environment()
         stdout.lines().any(|line| line == "transport-probe-passed"),
         "{stdout}"
     );
-    println!("transport-probe-passed");
+    println!("\ntransport-probe-passed");
 }
 
 async fn command_output(server: LspServerConfig) -> String {
@@ -1874,6 +1876,85 @@ async fn web_document_ids_share_one_typescript_server_and_respect_disable() {
         Language::for_document(Path::new("types.pyi")),
         Some((Language::Python, "python"))
     );
+}
+
+#[tokio::test]
+async fn installed_clangd_preset_is_lazy_and_shares_one_process_across_c_and_cpp() {
+    use opencode_integrations::config::{load_config, ConfigPaths};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        dir.path().join("trusted"),
+        dir.path().join("data"),
+        dir.path(),
+    );
+    let documents = [
+        ("client.c", "c"),
+        ("api.H", "c"),
+        ("library.CPP", "cpp"),
+        ("api.hpp", "cpp"),
+    ];
+    let server = fake_server(move |mut io| async move {
+        let init = accept_initialize(&mut io, 2).await;
+        assert_eq!(
+            init["params"]["initializationOptions"],
+            json!({"trusted":true})
+        );
+        for (_, expected) in documents {
+            let open = io.expect_recv("preset didOpen").await;
+            assert_eq!(open["method"], "textDocument/didOpen");
+            let doc = &open["params"]["textDocument"];
+            assert_eq!(doc["languageId"], expected);
+            publish_diagnostics(
+                &mut io,
+                doc["uri"].as_str().unwrap(),
+                json!([diagnostic_error(expected)]),
+                0,
+            )
+            .await;
+        }
+        serve_until_shutdown(&mut io).await;
+    });
+    let file = dir.path().join("client.c");
+    std::fs::write(&file, "int main(void);").unwrap();
+    let config = || load_config(&paths).unwrap().lsp.with_root(dir.path());
+    std::fs::write(&paths.project_config, "[lsp.clangd]").unwrap();
+    let untrusted = server.manager(config());
+    assert!(untrusted.diagnostics(&file).await.is_empty());
+    untrusted.shutdown().await;
+
+    std::fs::create_dir_all(&paths.global_config_dir).unwrap();
+    std::fs::write(
+        &paths.global_config,
+        "[lsp.clangd]\ninitialization={trusted=true}",
+    )
+    .unwrap();
+    std::fs::write(&paths.project_config, "[lsp]\nclangd=false").unwrap();
+    let vetoed = server.manager(config());
+    assert!(vetoed.diagnostics(&file).await.is_empty());
+    vetoed.shutdown().await;
+
+    std::fs::write(
+        &paths.project_config,
+        "[lsp.clangd]\ncommand=['other']\ninitialization={trusted=false}",
+    )
+    .unwrap();
+    let manager = server.manager(config());
+    assert_eq!(server.transport.call_count(), 0);
+    for (name, id) in documents {
+        let file = dir.path().join(name);
+        std::fs::write(&file, "int example(void);").unwrap();
+        let diagnostics = manager.diagnostics(&file).await;
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].message, id);
+    }
+    let calls = server.transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(matches!(calls[0].0, Language::Configured(_)));
+    assert_eq!(calls[0].1.command, "clangd");
+    assert!(calls[0].1.args.is_empty());
+    manager.shutdown().await;
+    wait_for_method(&server, "exit").await;
 }
 
 #[tokio::test]

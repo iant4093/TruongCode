@@ -6,14 +6,22 @@
 //! ```toml
 //! [lsp]
 //! tool = true # optional, expose navigation as well as diagnostics
-//! [lsp.go]
-//! command = ["gopls"]
-//! extensions = [".go"]
-//! [lsp.go.initialization]
+//! [lsp.gopls]
+//! [lsp.gopls.initialization]
 //! staticcheck = true
 //! ```
+//! Other opt-in tables are `clangd`, `bash`, `yaml-ls`, `lua-ls`, `zls`,
+//! `nixd`, `texlab`, `tinymist` and `terraform`. The clangd preset treats
+//! ambiguous `.h` files as C and `.hh`, `.hpp` and `.hxx` as C++. To choose
+//! different routing, supply both `command` and `extensions`. These custom
+//! entries use the table name as their default document language ID.
+//!
 //! Use bare `lsp = false` to turn off diagnostics or
 //! `[lsp.rust]` with `disabled = true` to turn off rust-analyzer alone.
+
+#[cfg(test)]
+mod preset_tests;
+mod presets;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -74,6 +82,12 @@ fn install(
         path: path.to_path_buf(),
         message: format!("[lsp.{name}] {message}"),
     };
+    // An existing custom entry may happen to share a preset's name. Neither
+    // its command nor its document IDs should inherit any preset defaults.
+    let preset = match (&entry.command, &entry.extensions, &entry.language_id) {
+        (None, None, None) => presets::get(name),
+        _ => None,
+    };
     let mut server = if let Some(command) = entry.command {
         let Some((program, args)) = command.split_first() else {
             return Err(invalid("provide a server command"));
@@ -92,6 +106,8 @@ fn install(
             ));
         }
         LspServerConfig::new(program).with_args(args)
+    } else if let Some(preset) = preset {
+        LspServerConfig::new(preset.program).with_args(preset.args.iter().copied())
     } else {
         config
             .servers
@@ -123,7 +139,20 @@ fn install(
         server.initialization = Some(value);
     }
 
-    if let Some(extensions) = entry.extensions {
+    let mut assign = |ext: String, id: &str| {
+        config.restricted.insert(key);
+        if config.routes.insert(ext, (key, id.to_owned())).is_some() {
+            return Err(invalid(
+                "a file extension is already assigned to an explicit route",
+            ));
+        }
+        Ok(())
+    };
+    if let Some(preset) = preset {
+        for &(extension, id) in preset.documents {
+            assign(extension.to_owned(), id)?;
+        }
+    } else if let Some(extensions) = entry.extensions {
         if extensions.is_empty()
             || extensions.len() > MAX_EXTENSIONS
             || entry.language_id.as_deref().is_some_and(|id| !token(id))
@@ -132,7 +161,6 @@ fn install(
                 "provide 1–64 extensions and a simple optional language_id",
             ));
         }
-        config.restricted.insert(key);
         for extension in extensions {
             let ext = extension
                 .strip_prefix('.')
@@ -148,12 +176,7 @@ fn install(
                     .filter(|(family, _)| *family == key)
                     .map_or(key.language_id(), |(_, id)| id),
             };
-            let id = entry.language_id.as_deref().unwrap_or(fallback);
-            if config.routes.insert(ext, (key, id.to_owned())).is_some() {
-                return Err(invalid(
-                    "a file extension is already assigned to an explicit route",
-                ));
-            }
+            assign(ext, entry.language_id.as_deref().unwrap_or(fallback))?;
         }
     } else if matches!(key, Language::Configured(_)) || entry.language_id.is_some() {
         return Err(invalid(

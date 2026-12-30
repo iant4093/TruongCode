@@ -157,10 +157,11 @@ impl AppState {
             | DiffPrevFile | DiffTree | DiffSingle | DiffChoose | DiffView | DiffFull
             | DiffMark | DiffWrap | DiffHelp | QueueUndo | QueueDelete | BusySteer
             | QueuedSteer | FindNext | FindPrevious | PermissionFullscreen | SessionPin
-            | ModelFavorite | AutocompletePrevious | AutocompleteNext | AutocompleteHide
-            | AutocompleteSelect | AutocompleteComplete | PipToggle | PipExpand | PipClose
-            | KeysLayout | KeysPending | KeysPrevious | KeysNext | KeysUp | KeysDown
-            | KeysPageUp | KeysPageDown | KeysHome | KeysEnd => {}
+            | PickerPrevious | PickerNext | PickerPageUp | PickerPageDown | PickerHome
+            | PickerEnd | ModelFavorite | AutocompletePrevious | AutocompleteNext
+            | AutocompleteHide | AutocompleteSelect | AutocompleteComplete | PipToggle
+            | PipExpand | PipClose | KeysLayout | KeysPending | KeysPrevious | KeysNext
+            | KeysUp | KeysDown | KeysPageUp | KeysPageDown | KeysHome | KeysEnd => {}
             NextTab | PreviousTab | UnreadPrevious | UnreadNext => {
                 return self.tab_request(
                     TabAction::Cycle {

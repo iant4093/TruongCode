@@ -232,7 +232,7 @@ impl AppState {
             {
                 Some(length + 1)
             }
-            KeyCode::Backspace if key.modifiers.is_empty() => length.checked_sub(1),
+            KeyCode::Backspace if key.modifiers.is_empty() => self.composer.typed_backspace_end(),
             _ => None,
         }
     }
@@ -624,7 +624,7 @@ impl AppState {
                     let Some(command) = draft.as_deref().and_then(|s| s.strip_prefix('/')) else {
                         return;
                     };
-                    if command.chars().any(char::is_control) {
+                    if !command.chars().all(super::find::safe_character) {
                         self.push_notice(NoticeKind::Warning, "Use one line to search the queue.");
                         return;
                     }
@@ -759,7 +759,7 @@ impl AppState {
             menu.click_wait = true;
         } else if let Some(text) = text {
             if text.len() > QUERY_CHARS * 4
-                || text.chars().any(char::is_control)
+                || !text.chars().all(super::find::safe_character)
                 || menu.query.chars().count() + text.chars().count() > QUERY_CHARS
             {
                 menu.matches.clear();
@@ -769,7 +769,11 @@ impl AppState {
             menu.query.push_str(text);
             menu.selected = 0;
         } else {
-            menu.query.pop();
+            let end = ratatui::text::Span::raw(menu.query.as_str())
+                .styled_graphemes(ratatui::style::Style::new())
+                .last()
+                .map_or(0, |cluster| menu.query.len() - cluster.symbol.len());
+            menu.query.truncate(end);
             menu.selected = 0;
         }
         if let Some(queue) = self.followups.list(menu.session) {
@@ -814,6 +818,8 @@ impl AppState {
                         key.code,
                         KeyCode::Up
                             | KeyCode::Down
+                            | KeyCode::Home
+                            | KeyCode::End
                             | KeyCode::PageUp
                             | KeyCode::PageDown
                             | KeyCode::Backspace
@@ -874,6 +880,18 @@ impl AppState {
                 self.move_overlay_selection(if earlier { -1 } else { 1 });
             } else if press && matches!(key.modifiers, KeyModifiers::SHIFT | KeyModifiers::ALT) {
                 return self.queue_request(QueueAction::Move { earlier });
+            }
+        } else if plain && press && matches!(key.code, KeyCode::Home | KeyCode::End) {
+            let target = if key.code == KeyCode::Home {
+                0
+            } else {
+                menu.matches.len().saturating_sub(1)
+            };
+            if menu.selected != target {
+                menu.reset_selection();
+                menu.selected = target;
+                // A buffered restore or delete still belongs to the old row.
+                menu.click_wait = true;
             }
         } else if plain && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
             let (width, rows) = menu.preview_size;

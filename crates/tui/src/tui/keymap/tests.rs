@@ -2648,3 +2648,177 @@ fn browser_brackets_preserve_windows_altgr_text_outside_the_unfiltered_list() {
         assert!(Action::KeysNext.parse(&invalid).is_none());
     }
 }
+
+fn picker_tabs(state: &mut AppState) {
+    let ids = (0..15).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+    state.overlay = Overlay::Tabs {
+        closed: false,
+        painted: Some(ids[0]),
+        query: "private".to_owned(),
+        filter_rejected: false,
+        matches: ids,
+        selected: 0,
+    };
+}
+
+fn selected_tab(state: &AppState) -> usize {
+    let Overlay::Tabs {
+        selected, query, ..
+    } = &state.overlay
+    else {
+        panic!("tabs unexpectedly closed")
+    };
+    assert_eq!(query, "private");
+    *selected
+}
+
+#[test]
+fn picker_control_steps_keep_session_and_palette_keys_local_to_visible_browsing() {
+    use KeyCode::*;
+    let mut s = state("{}");
+    s.composer.set_text("kept draft");
+    let id = s.session_id;
+    picker_tabs(&mut s);
+    for (key, want) in [('n', 1), ('N', 2), ('p', 1), ('P', 0), ('p', 14)] {
+        assert!(press(&mut s, Char(key), CTRL).is_empty());
+        assert_eq!(selected_tab(&s), want, "{key}");
+        assert!(matches!(s.overlay, Overlay::Tabs { painted: None, .. }));
+    }
+    assert!(s
+        .handle_key(
+            KeyEvent::new_with_kind(Char('n'), CTRL, KeyEventKind::Release),
+            Instant::now()
+        )
+        .is_empty());
+    assert_eq!(selected_tab(&s), 14);
+    assert!(press(&mut s, Enter, NONE).is_empty());
+    assert_eq!(s.session_id, id);
+    assert_eq!(s.composer.text(), "kept draft");
+    s.close_overlay();
+    // An unpainted dismissal must not deliver buffered shortcuts to the
+    // prompt either. Once it has drawn, Ctrl+P belongs to the palette again.
+    assert!(press(&mut s, Char('p'), CTRL).is_empty());
+    assert!(s.overlay.is_none());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(112, 34)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut s))
+        .unwrap();
+    assert!(press(&mut s, Char('p'), CTRL).is_empty());
+    assert!(matches!(s.overlay, Overlay::Palette(_)));
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut s))
+        .unwrap();
+    assert!(press(&mut s, Char('p'), CTRL).is_empty());
+    assert!(s.overlay.is_none());
+    s.open_sessions(Vec::new());
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut s))
+        .unwrap();
+    assert!(matches!(
+        press(&mut s, Char('n'), CTRL).as_slice(),
+        [Effect::NewSession]
+    ));
+    assert_eq!(s.composer.text(), "kept draft");
+}
+
+#[test]
+fn picker_remaps_consume_displaced_keys_and_clear_row_approval_before_navigation() {
+    use KeyCode::*;
+    let mut s = state(
+        r#"{"keybinds":{
+        "dialog.select.prev":"alt+k","dialog.select.next":"alt+j",
+        "dialog.select.home":"end","dialog.select.end":"home",
+        "dialog.select.page_up":"pagedown","dialog.select.page_down":"pageup"
+    }}"#,
+    );
+    picker_tabs(&mut s);
+    for (code, mods) in [
+        (Char('p'), CTRL),
+        (Char('n'), CTRL),
+        (Up, NONE),
+        (Down, NONE),
+    ] {
+        assert!(press(&mut s, code, mods).is_empty());
+        assert_eq!(selected_tab(&s), 0);
+    }
+    for (code, mods, expected) in [
+        (Char('k'), Mods::ALT, 14),
+        (Char('j'), Mods::ALT, 0),
+        (Home, NONE, 14),
+        (End, NONE, 0),
+        (PageUp, NONE, 10),
+        (PageDown, NONE, 0),
+    ] {
+        assert!(press(&mut s, code, mods).is_empty());
+        assert_eq!(selected_tab(&s), expected, "{code:?}");
+        assert!(matches!(s.overlay, Overlay::Tabs { painted: None, .. }));
+    }
+    assert!(press(&mut s, Enter, NONE).is_empty());
+    assert_eq!(selected_tab(&s), 0);
+}
+
+#[test]
+fn picker_motion_does_not_own_forms_masks_or_hidden_filters() {
+    use KeyCode::*;
+    let mut s = state("{}");
+    let step = KeyEvent::new(Char('n'), CTRL);
+    for overlay in [Overlay::None, Overlay::ConfirmExit, Overlay::Help] {
+        s.overlay = overlay;
+        assert_eq!(s.picker_navigation(step), Some(step));
+    }
+    picker_tabs(&mut s);
+    s.directory_blurred = true;
+    assert_eq!(s.picker_navigation(step), Some(step));
+    s.directory_blurred = false;
+    let mut repeated = step;
+    repeated.kind = KeyEventKind::Repeat;
+    let moved = s.picker_navigation(repeated).unwrap();
+    assert_eq!(moved.code, Down);
+    assert_eq!(moved.kind, KeyEventKind::Repeat);
+    for mods in [
+        CTRL | Mods::SHIFT,
+        CTRL | Mods::ALT,
+        Mods::SHIFT,
+        Mods::SUPER,
+    ] {
+        let other = KeyEvent::new(Char('n'), mods);
+        assert_eq!(s.picker_navigation(other), Some(other));
+    }
+    let id = Uuid::new_v4();
+    s.present_permission(PermissionRequest {
+        id,
+        session_id: s.session_id.unwrap(),
+        action: PermissionAction::Read,
+        target: "note.txt".into(),
+        description: None,
+    });
+    assert_eq!(s.picker_navigation(step), Some(step));
+    assert_eq!(s.pending_permission.as_ref().unwrap().request.id, id);
+}
+
+#[test]
+fn picker_ctrl_n_keeps_the_checkout_form_and_requires_an_explicit_agent_override() {
+    use crate::tui::workspace::{WorkspaceList, WorkspaceMenu};
+    let step = KeyEvent::new(KeyCode::Char('n'), CTRL);
+    for (raw, agent_next) in [
+        ("{}", false),
+        (r#"{"dialog.select.next":"alt+j"}"#, false),
+        (r#"{"keybinds":{"dialog.select.next":"down,ctrl+n"}}"#, true),
+    ] {
+        let mut s = state(raw);
+        s.overlay = Overlay::Agent { selected: 0 };
+        assert_eq!(s.keymap.agent_ctrl_n_moves(), agent_next);
+        let agent_code = if agent_next { KeyCode::Down } else { step.code };
+        assert_eq!(s.picker_navigation(step).unwrap().code, agent_code);
+        s.overlay = Overlay::Workspaces(WorkspaceMenu::new(
+            s.session_id.unwrap(),
+            WorkspaceList::Worktrees,
+            vec![],
+            "",
+            None,
+        ));
+        assert_eq!(s.picker_navigation(step), Some(step));
+        assert!(press(&mut s, step.code, CTRL).is_empty());
+        assert!(matches!(s.overlay,Overlay::Workspaces(ref menu) if menu.checkout.is_some()));
+    }
+}

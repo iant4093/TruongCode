@@ -74,6 +74,7 @@ impl Host {
                 matches!(key.code, KeyCode::Enter | KeyCode::Tab)
                     || key.modifiers == KeyModifiers::CONTROL
                         && matches!(key.code, KeyCode::Char('n' | 'N'))
+                        && !self.state.keymap.agent_ctrl_n_moves()
             }
             _ => false,
         };

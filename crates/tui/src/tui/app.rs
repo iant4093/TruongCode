@@ -3959,6 +3959,7 @@ impl Host {
                     && self.state.prompt_available()
                     && key.modifiers == crossterm::event::KeyModifiers::CONTROL
                     && matches!(key.code, crossterm::event::KeyCode::Char('n' | 'N'))
+                    && !self.state.keymap.agent_ctrl_n_moves()
                 {
                     if key.kind == crossterm::event::KeyEventKind::Press && !selected && !clipboard
                     {

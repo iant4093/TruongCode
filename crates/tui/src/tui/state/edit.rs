@@ -479,6 +479,13 @@ impl Composer {
         self.erase(self.cursor.min(to)..self.cursor.max(to))
     }
 
+    /// The expected length after a direct Backspace on a plain typed
+    /// line. Never infer ownership from a selection or a protected token.
+    pub(in crate::tui) fn typed_backspace_end(&self) -> Option<usize> {
+        (self.cursor > 0 && self.cursor == self.chars.len() && self.plain_queue_input())
+            .then(|| self.cluster_boundary(false))
+    }
+
     /// Delete the selection or the preceding character.
     pub fn backspace(&mut self) -> bool {
         if let Some(span) = self.selection() {
