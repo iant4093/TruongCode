@@ -1179,6 +1179,70 @@ async fn retry_can_succeed_on_the_fourth_attempt() {
 }
 
 #[tokio::test]
+async fn quota_exhaustion_ends_chat_and_responses_without_replaying_or_echoing() {
+    for endpoint in ["v1", "responses"] {
+        for code in ["insufficient_quota", "billing_error", "usage_not_included"] {
+            let turn = CassetteTurn {
+                status: 429,
+                headers: HashMap::from([("retry-after".into(), "0".into())]),
+                sse_frames: vec![
+                    json!({"error":{"type":"rate_limit_error", "code":code, "message":"PRIVATE"}})
+                        .to_string(),
+                ],
+            };
+            let server = MockServer::start(vec![turn; 2]).await;
+            let provider = provider(&format!("{}/{endpoint}", server.base_url));
+            for request in [base_request(), media_request(false)] {
+                let Err(error) = provider.stream(request).await else {
+                    panic!("quota exhaustion must stop the request")
+                };
+                assert!(!error.is_retryable());
+                assert!(error.to_string().contains("quota exhausted"), "{error:?}");
+                assert!(!error.to_string().contains("PRIVATE"));
+            }
+            assert_eq!(server.requests().len(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn quota_stream_failures_keep_usage_and_never_confirm_staged_work() {
+    let error = json!({"code":"insufficient_quota","message":"PRIVATE"});
+    let value = json!({"error":error,"usage":{"prompt_tokens":13,"completion_tokens":3}});
+    let chat = |name: &str| CassetteTurn {
+        status: 200,
+        headers: HashMap::new(),
+        sse_frames: vec![
+            format!("{name}data: {value}\n\n"),
+            "data: [DONE]\n\n".into(),
+        ],
+    };
+    let responses = responses_turn(vec![json!({
+        "type":"response.failed",
+        "response":{"status":"failed","error":error,"usage":{"input_tokens":13,"output_tokens":3}}
+    })]);
+    for (endpoint, turn) in [
+        ("v1", chat("")),
+        ("v1", chat("event: error\n")),
+        ("responses", responses),
+    ] {
+        let server = MockServer::start(vec![turn]).await;
+        let items = collect_chunks(
+            &provider(&format!("{}/{endpoint}", server.base_url)),
+            media_request(false),
+        )
+        .await;
+        assert!(
+            matches!(items.as_slice(),[Ok(StreamChunk::Usage(u)),Err(ProviderError::Stream{message})]
+            if u.input_tokens==13 && u.output_tokens==3 && message.contains("quota exhausted")),
+            "{items:?}"
+        );
+        assert!(!format!("{items:?}").contains("PRIVATE"));
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn rate_limit_exhaustion_returns_rate_limited_error() {
     let limited = CassetteTurn {
         status: 429,
@@ -1964,6 +2028,49 @@ async fn a_started_tool_cannot_be_rebound_or_move_to_another_index() {
             "{items:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn scalar_stream_ignores_late_signed_text_and_summary_echoes() {
+    for field in ["reasoning", "reasoning_content", "reasoning_text"] {
+        let items=replay_deltas(vec![
+            json!({(field):"Reason "}),
+            json!({(field):"once.", "reasoning_details":[{"type":"reasoning.text","text":"Reason once."}]}),
+            json!({"reasoning_details":[
+                {"type":"reasoning.text","text":"Reason once.","signature":"PRIVATE"},
+                {"type":"summary","summary":"duplicate"},
+                {"type":"reasoning.summary","summary":"duplicate"},
+            ]}),
+            json!({"content":"Answer."}),
+        ]).await;
+        assert_eq!(
+            items,
+            vec![
+                Ok(StreamChunk::ReasoningDelta("Reason ".into())),
+                Ok(StreamChunk::ReasoningDelta("once.".into())),
+                Ok(StreamChunk::TextDelta("Answer.".into())),
+                Ok(StreamChunk::Done {
+                    stop_reason: "stop".into()
+                }),
+            ]
+        );
+    }
+    let items=replay_deltas(vec![
+        json!({"reasoning_content":"", "reasoning_details":[{"type":"summary","summary":"Start."}]}),
+        json!({"reasoning_details":[{"type":"reasoning.text","text":"End."}]}),
+        json!({"content":"OK"}),
+    ]).await;
+    assert_eq!(
+        items,
+        vec![
+            Ok(StreamChunk::ReasoningDelta("Start.".into())),
+            Ok(StreamChunk::ReasoningDelta("End.".into())),
+            Ok(StreamChunk::TextDelta("OK".into())),
+            Ok(StreamChunk::Done {
+                stop_reason: "stop".into()
+            }),
+        ]
+    );
 }
 
 #[tokio::test]

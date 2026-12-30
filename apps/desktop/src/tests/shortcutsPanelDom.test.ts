@@ -151,7 +151,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 69 editable rows and 12 fixed rows with no edit controls on fixed rows', () => {
+  it('renders six groups, 70 editable rows and 12 fixed rows with no edit controls on fixed rows', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -163,9 +163,12 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(69);
+    expect(editable).toHaveLength(70);
     expect(row('toggleDock').textContent).toContain('Toggle workspace dock');
     expect(row('toggleDock').textContent).toContain('Not bound');
+    expect(row('expandReview').textContent).toContain('Expand or restore Review');
+    expect(row('expandReview').textContent).toContain('Not bound');
+    expect(row('expandReview').querySelector('[data-shortcut-edit="expandReview"]')).not.toBeNull();
     expect(row('toggleDock').querySelector('[data-shortcut-edit="toggleDock"]')).not.toBeNull();
     expect(row('cycleDraftWorkspace').textContent).toContain('⌥⌘L');
     expect(row('openSettingsWindow').textContent).toContain('⇧⌘,');
@@ -260,7 +263,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
       expect(visible()).toEqual([]);
       expect(container.querySelector('.shortcut-filter-count')?.textContent).toBe('No shortcuts match');
       click(button('[aria-label="Clear shortcut filter"]'));
-      expect(visible()).toHaveLength(81);
+      expect(visible()).toHaveLength(82);
       expect(visible()).toContain('toggleDock');
       expect(visible()).toContain('newTerminal');
       expect(document.activeElement).toBe(search());
@@ -297,7 +300,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(find());
     filterKey('Backspace');
     expect(search().value).toBe('');
-    expect(visible()).toHaveLength(81);
+    expect(visible()).toHaveLength(82);
     expect(visible()).toContain('toggleDock');
     expect(visible()).toContain('newTerminal');
     expect(changes).toEqual([]);

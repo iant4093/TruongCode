@@ -153,6 +153,10 @@ pub(super) fn draw(
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
+    if menu.recovering_media() && !menu.owner_current(state) {
+        frame.render_widget(Paragraph::new("This chat changed. Esc cancels."), inner);
+        return None;
+    }
     if page < 3 {
         frame.render_widget(
             Paragraph::new("Enlarge to review the selected prompt. Esc cancels.")
@@ -244,6 +248,12 @@ pub(super) fn draw(
                     "Ctrl+D reuse   Backspace back   Esc cancel"
                 } else {
                     "PgUp/Dn read   Backspace back   Esc cancel"
+                }
+            } else if menu.recovering_media() {
+                if menu.recovery_ready() {
+                    "Ctrl+Y fork   Esc cancel"
+                } else {
+                    "PgUp/Dn read   Esc cancel"
                 }
             } else if menu.reuse_ready() {
                 "Ctrl+Y fork   R reuse here   Esc cancel"

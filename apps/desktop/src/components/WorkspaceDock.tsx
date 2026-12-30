@@ -183,6 +183,32 @@ export function WorkspaceDock({
     writeWorkspaceDockWidth(next);
   }
 
+  // A shortcut can remove a focused tree row before the next layout.
+  // Only that keystroke may reclaim focus from the document body.
+  const panelKey = useRef<KeyboardEvent | null>(null);
+  const priorSelection = useRef({ open, tab, chatScope, splitOwner });
+  const targeted = (tab === 'files' && filesHasFocusTarget) || (tab === 'review' && reviewHasFocusTarget) ||
+    (tab === 'inspector' && inspectorHasFocusTarget);
+  useLayoutEffect(() => {
+    const previous = priorSelection.current;
+    priorSelection.current = { open, tab, chatScope, splitOwner };
+    const key = panelKey.current;
+    panelKey.current = null;
+    if (!open || !previous.open || !tab || !previous.tab || tab === previous.tab ||
+        previous.chatScope !== chatScope || previous.splitOwner !== splitOwner || targeted) return;
+    const active = document.activeElement;
+    const origin = key?.target;
+    const hidden = key?.defaultPrevented && origin instanceof HTMLElement &&
+      (active === origin || active === document.body) &&
+      (!origin.isConnected || origin.closest('[hidden], [inert]'));
+    if (active !== tabRefs.current.get(previous.tab) && !hidden) return;
+    const target = tabRefs.current.get(tab);
+    if (target?.isConnected && !target.closest('[hidden], [inert]') && !document.hidden && !getContextMenuRequest() &&
+        !document.querySelector('[aria-modal="true"], dialog[open], [role="menu"]')) {
+      target.focus({ preventScroll: true });
+    }
+  }, [open, tab, chatScope, splitOwner, targeted]);
+
   // Opening the dock from outside (top-right trigger / shortcut / palette /
   // dock toggle) moves keyboard focus onto the active tab: ←/→ then switch
   // tabs, Tab enters the panel and Esc closes the dock. In-dock tab changes
@@ -195,15 +221,13 @@ export function WorkspaceDock({
     wasOpenRef.current = open;
     const recalled = previousScope.current !== chatScope;
     previousScope.current = chatScope;
-    if (!open || wasOpen || tab === null || recalled) return undefined;
-    if ((tab === 'files' && filesHasFocusTarget) || (tab === 'review' && reviewHasFocusTarget) ||
-        (tab === 'inspector' && inspectorHasFocusTarget)) return undefined;
+    if (!open || wasOpen || tab === null || recalled || targeted) return undefined;
     const origin = document.activeElement;
     const timer = window.setTimeout(() => {
       if (document.activeElement === origin) tabRefs.current.get(tab)?.focus();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [open, tab, chatScope, reviewHasFocusTarget, filesHasFocusTarget, inspectorHasFocusTarget]);
+  }, [open, tab, chatScope, targeted]);
 
   // The workbench shell's `margin-right` reads `--workspace-dock-width` from
   // `.workspace-body`, so the single dock margin follows the same variable as
@@ -302,8 +326,10 @@ export function WorkspaceDock({
     event.stopPropagation();
     const next = WORKSPACE_DOCK_TABS[nextIndex];
     if (next === undefined) return;
+    // App may reject a switch until an in-progress Review note is safe.
+    // Move from the current tab only when the new selection commits.
+    if (document.activeElement !== event.currentTarget) event.currentTarget.focus({ preventScroll: true });
     if (next !== current || activeTab !== next) onTabChange(next);
-    tabRefs.current.get(next)?.focus();
   };
 
   return (
@@ -317,6 +343,16 @@ export function WorkspaceDock({
       aria-label="Workspace dock"
       aria-hidden={!open}
       inert={!open}
+      onKeyDownCapture={event => {
+        const key = event.nativeEvent;
+        const origin = event.target;
+        if (!open || !tab || key.isComposing || key.repeat ||
+            (!key.ctrlKey && !key.altKey && !key.metaKey && !/^F\d+$/.test(key.key)) || !(origin instanceof HTMLElement) ||
+            origin !== document.activeElement || origin.closest<HTMLElement>('[data-dock-panel]')?.dataset.dockPanel !== tab ||
+            !event.currentTarget.contains(origin)) return;
+        panelKey.current = key;
+        window.setTimeout(() => { if (panelKey.current === key) panelKey.current = null; }, 0);
+      }}
       onFocusCapture={event => {
         splitFocus.current = event.target.matches('.dock-split-toggle') ||
           (lower && !!event.target.closest(lowerSelector));
@@ -333,6 +369,10 @@ export function WorkspaceDock({
         ) {
           return;
         }
+        // The first plain Esc on the strip restores Review to its original width.
+        // Let App handle it just as it does outside the dock.
+        if (expanded && tab === 'review' && target?.closest('.workspace-dock-tabs') &&
+            !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) return;
         event.preventDefault();
         event.stopPropagation();
         if (event.repeat) return;

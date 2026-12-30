@@ -86,6 +86,8 @@ impl Drop for TempDir {
 enum Script {
     /// Yield these stream items in order, then end the stream.
     Items(Vec<Result<StreamChunk, ProviderError>>),
+    /// Cancel while the runner waits for another chunk after this prefix.
+    Interrupt(Vec<StreamChunk>, CancellationToken),
     /// Fail before a stream is opened (`Provider::stream` returns `Err`).
     LaunchError(ProviderError),
 }
@@ -145,6 +147,14 @@ impl Provider for ScriptedProvider {
                 let stream: Pin<Box<dyn Stream<Item = Result<StreamChunk, ProviderError>> + Send>> =
                     Box::pin(futures::stream::iter(items));
                 Ok(stream)
+            }
+            Script::Interrupt(chunks, stop) => {
+                let prefix = futures::stream::iter(chunks.into_iter().map(Ok));
+                let pause = futures::stream::once(async move {
+                    stop.cancel();
+                    std::future::pending().await
+                });
+                Ok(Box::pin(futures::StreamExt::chain(prefix, pause)))
             }
             Script::LaunchError(error) => Err(error),
         }
@@ -369,6 +379,7 @@ struct TestStore {
 
 #[derive(Default)]
 struct TestStoreState {
+    reject_assistant: bool,
     auxiliary: Vec<opencode_core::agent::AuxiliaryUsage>,
     messages: Vec<Message>,
     sessions: HashMap<Uuid, SessionInfo>,
@@ -451,6 +462,9 @@ impl MessageStore for TestStore {
 
     fn save_message(&self, message: &Message) -> Result<(), AgentError> {
         let mut state = self.state.lock().expect("state lock");
+        if state.reject_assistant && message.role == Role::Assistant {
+            return Err(AgentError::Storage("rejected assistant".into()));
+        }
         match state
             .messages
             .iter_mut()
@@ -2513,6 +2527,99 @@ async fn saved_message_receipts_include_compaction_in_exact_position() {
         [MessagePart::Compaction { .. }]
     ));
     assert_eq!(Some(rows[4].id), outcome.final_message_id);
+}
+
+#[tokio::test]
+async fn saved_message_receipts_observe_only_durable_interrupted_and_completed_rows_once() {
+    for case in [
+        "reasoning",
+        "usage",
+        "empty",
+        "failed",
+        "rejected",
+        "complete",
+    ] {
+        let mut h = harness(Options::new(vec![]));
+        let reason = || StreamChunk::ReasoningDelta("in progress".into());
+        let script = match case {
+            "complete" => Script::ok(vec![text("done"), usage(19, 3), done()]),
+            "empty" => Script::Interrupt(vec![], h.cancel.clone()),
+            "usage" => Script::Interrupt(vec![usage(19, 3)], h.cancel.clone()),
+            "failed" => Script::Items(vec![
+                Ok(usage(19, 3)),
+                Err(ProviderError::Other("stream ended".into())),
+            ]),
+            _ => Script::Interrupt(vec![reason(), usage(19, 3)], h.cancel.clone()),
+        };
+        h.provider.scripts.lock().unwrap().push_back(script);
+        h.store.state.lock().unwrap().reject_assistant = case == "rejected";
+        let owner = h.session_id;
+        let store = h.store.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let target = seen.clone();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.runner
+                .clone()
+                .run_turn_with_saved_messages("question", move |row| {
+                    assert_eq!(row.session_id, owner);
+                    assert_eq!(store.messages_for(owner).last(), Some(row));
+                    target.lock().unwrap().push(row.clone());
+                }),
+        )
+        .await
+        .unwrap();
+        let saved = h.messages(owner);
+        assert_eq!(saved[0].role, Role::User);
+        assert_eq!(*seen.lock().unwrap(), saved, "{case}");
+        assert_eq!(Arc::strong_count(&seen), 1);
+        if matches!(case, "empty" | "rejected") {
+            assert_eq!(saved.len(), 1);
+        } else {
+            assert_eq!(saved.len(), 2);
+            assert_eq!(saved[1].role, Role::Assistant);
+            let (charge, content) = saved[1].parts.split_last().unwrap();
+            assert!(matches!(
+                charge,
+                MessagePart::StepMeta {
+                    input_tokens: 19,
+                    output_tokens: 3,
+                    ..
+                }
+            ));
+            match case {
+                "reasoning" => assert!(matches!(content, [MessagePart::Reasoning { .. }])),
+                "complete" => assert!(matches!(content, [MessagePart::Text { .. }])),
+                _ => assert!(content.is_empty()),
+            }
+        }
+        let expected = match case {
+            "rejected" => {
+                assert!(
+                    matches!(result, Err(AgentError::Storage(error)) if error=="rejected assistant")
+                );
+                TurnStopReason::Error
+            }
+            "failed" => {
+                assert!(matches!(result, Err(AgentError::Provider(_))));
+                TurnStopReason::Error
+            }
+            _ => {
+                let outcome = result.unwrap();
+                assert_eq!(outcome.final_message_id, saved.get(1).map(|row| row.id));
+                let expected = if case == "complete" {
+                    TurnStopReason::Completed
+                } else {
+                    TurnStopReason::Cancelled
+                };
+                assert_eq!(outcome.reason, expected);
+                expected
+            }
+        };
+        h.drain_events();
+        assert_eq!(turn_finished_for(h.events(), owner), [(1, expected)]);
+        assert_eq!(h.requests().len(), 1);
+    }
 }
 
 #[tokio::test]

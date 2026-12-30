@@ -164,6 +164,23 @@ it('finds the workspace dock by side without displacing the sidebar or changing 
   }
 });
 
+it('offers only the current Review width action with its own shortcut and panel.focus alias', () => {
+  const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
+  expect(commands().some(row => row.id === 'expand-review')).toBe(false);
+  for (const expanded of [false, true]) {
+    const reviewExpansion = { expanded, shortcut: 'F8' };
+    const rows = commands({ reviewExpansion });
+    const label = expanded ? 'Restore Review' : 'Expand Review';
+    for (const query of [label, 'panel.focus']) {
+      expect(filterPaletteCommands(rows, query)[0]).toMatchObject({
+        id: 'expand-review', label, shortcut: 'F8', disabled: false,
+      });
+    }
+    expect(commands({ reviewExpansion, settingsLocked: true }).find(row => row.id === 'expand-review'))
+      .toMatchObject({ disabled: true, disabledReason: 'Another action is in progress' });
+  }
+});
+
 it('matches canonical user navigation aliases without exposing unavailable prompts', () => {
   const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
   for (const [name, id] of [

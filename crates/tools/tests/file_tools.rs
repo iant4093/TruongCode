@@ -3153,6 +3153,195 @@ async fn edit_miss_suggests_already_applied_without_echoing_file_contents() {
     assert!(h.snapshots.calls().is_empty());
 }
 
+async fn remember_page(
+    h: &Harness,
+    args: serde_json::Value,
+    pages: &opencode_tools::edit::ReadPages,
+) {
+    let secrets =
+        opencode_tools::env_secrets::StaticEnvSecrets::from_pairs([("VARIABLE", "PRIVATE")]);
+    ReadTool::execute_tracking_pages(args, &h.ctx, &secrets, Some(pages))
+        .await
+        .expect("explicit workspace read");
+}
+
+#[tokio::test]
+async fn edit_uses_only_the_latest_read_page_for_ambiguous_matches() {
+    let h = Harness::new(AgentMode::Build);
+    let pages = opencode_tools::edit::ReadPages::default();
+    let tool = EditTool::new().with_read_pages(pages.clone());
+    for (file, source, needle, expected) in [
+        (
+            "exact",
+            "key\r\nkey key\r\nPRIVATE key\r\nkey",
+            "key",
+            "2 (2 matches), 3",
+        ),
+        ("folded", "\"k\"\n“k”\r\n🥭“k” “k”\n“k”", "‘k’", ""),
+        (
+            "punctuation",
+            "“k”\n“k”\r\n🥭“k” “k”\n“k”",
+            "\"k\"",
+            "2, 3 (2 matches)",
+        ),
+        ("trim", "  a\n  b\n  a\n  b\n  a\n  b\n", "a\nb", "3"),
+        ("prefix", "\r\nkey\r\nkey\r\nkey", "\nkey", "2, 3"),
+    ] {
+        h.write_fixture(file, source);
+        remember_page(&h, json!({"path":file,"offset":2,"limit":2}), &pages).await;
+        let message = expect_invalid_input(
+            tool.execute(
+                json!({"path":file,"old_string":needle,"new_string":"value"}),
+                &h.ctx,
+            )
+            .await
+            .unwrap_err(),
+        );
+        if expected.is_empty() {
+            assert!(!message.contains("Matches on"), "{message}");
+        } else {
+            assert!(
+                message.ends_with(&format!("Matches on previously read lines: {expected}.")),
+                "{message}"
+            );
+        }
+        assert!(!message.contains("PRIVATE"));
+        assert_eq!(h.read_fixture(file), source);
+    }
+    assert_eq!(h.permissions.requests().len(), 10);
+    assert!(h.snapshots.calls().is_empty());
+}
+
+#[tokio::test]
+async fn edit_miss_points_to_the_first_differing_read_line_without_file_text() {
+    let h = Harness::new(AgentMode::Build);
+    let pages = opencode_tools::edit::ReadPages::default();
+    let tool = EditTool::new().with_read_pages(pages.clone());
+    let file = "retry.txt";
+    let source = "PRIVATE\nstart();\noldSetting = green;\nfinish();\nlast();\n";
+    h.write_fixture(file, source);
+    remember_page(&h, json!({"path":file}), &pages).await;
+    for (old, relative, line) in [
+        ("oldSettin = green;", 1, 3),
+        (
+            "start();\noldSetting = blue;\nfinish();\ndifferent();",
+            2,
+            3,
+        ),
+        (
+            "\n\nstart();\noldSetting = blue;\nfinish();\ndifferent();\n\n",
+            4,
+            3,
+        ),
+        ("oldSettin = green;\nfinsh();", 1, 3),
+    ] {
+        let message = expect_invalid_input(
+            tool.execute(
+                json!({"path":file,"old_string":old,"new_string":"new"}),
+                &h.ctx,
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains(&format!(
+                "old_string line {relative} with previously read line {line}."
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("offset={line} and limit=1")),
+            "{message}"
+        );
+        assert!(!message.contains("PRIVATE") && !message.contains("green"));
+    }
+    for old in ["no match", "\n\n\n\n", "z"] {
+        let message = expect_invalid_input(
+            tool.execute(
+                json!({"path":file,"old_string":old,"new_string":"new"}),
+                &h.ctx,
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert!(!message.contains("previously read"), "{message}");
+    }
+    assert_eq!(h.read_fixture(file), source);
+    assert!(h.snapshots.calls().is_empty());
+}
+
+#[tokio::test]
+async fn edit_hints_expire_with_owner_page_fingerprint_or_read_permission() {
+    use opencode_tools::edit::ReadPages;
+    struct NoRead;
+    #[async_trait]
+    impl PermissionRequester for NoRead {
+        fn is_explicitly_denied(&self, action: PermissionAction, _target: &str) -> bool {
+            action == PermissionAction::Read
+        }
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            assert_eq!(request.action, PermissionAction::Edit);
+            Ok(PermissionDecision::Allow)
+        }
+    }
+
+    let h = Harness::new(AgentMode::Build);
+    let pages = ReadPages::default();
+    let tool = EditTool::new().with_read_pages(pages.clone());
+    let path = "rows.txt";
+    let original = "key\nkey\nPRIVATE";
+    let file = h.write_fixture(path, original);
+    let args = json!({"path":path,"old_string":"key","new_string":"x"});
+    let failure = |err| expect_invalid_input(err).contains("previously read");
+    read_file(&h, path).await;
+    assert!(!failure(
+        tool.execute(args.clone(), &h.ctx).await.unwrap_err()
+    ));
+    remember_page(&h, json!({"path":path}), &pages).await;
+    assert!(failure(
+        tool.execute(args.clone(), &h.ctx).await.unwrap_err()
+    ));
+    let mut other = h.ctx.clone();
+    other.session_id = Uuid::new_v4();
+    assert!(!failure(
+        tool.execute(args.clone(), &other).await.unwrap_err()
+    ));
+    other = h.ctx.clone();
+    other.permission_requester = Arc::new(NoRead);
+    assert!(!failure(
+        tool.execute(args.clone(), &other).await.unwrap_err()
+    ));
+    remember_page(&h, json!({"path":path,"offset":3}), &pages).await;
+    assert!(!failure(
+        tool.execute(args.clone(), &h.ctx).await.unwrap_err()
+    ));
+    remember_page(&h, json!({"path":path}), &pages).await;
+    std::fs::write(&file, "key\nkey\nmore").unwrap();
+    assert!(matches!(
+        tool.execute(args.clone(), &h.ctx).await,
+        Err(ToolError::StaleFile(_))
+    ));
+    read_file(&h, path).await;
+    assert!(!failure(
+        tool.execute(args.clone(), &h.ctx).await.unwrap_err()
+    ));
+
+    // A long omitted line and a redacted single-column read do not count
+    // as a read of the corresponding source lines.
+    std::fs::write(&file, format!("key\nkey\n{}", "x".repeat(90_000))).unwrap();
+    remember_page(&h, json!({"path":path}), &pages).await;
+    remember_page(&h, json!({"path":path,"offset":1,"column":1}), &pages).await;
+    assert!(!failure(tool.execute(args, &h.ctx).await.unwrap_err()));
+    h.write_fixture(".env", "key\nkey\n");
+    remember_page(&h, json!({"path":".env"}), &pages).await;
+    let sensitive = json!({"path":".env","old_string":"key","new_string":"x"});
+    assert!(!failure(tool.execute(sensitive, &h.ctx).await.unwrap_err()));
+    assert!(h.snapshots.calls().is_empty());
+}
+
 #[tokio::test]
 async fn edit_publishes_lsp_diagnostics_event() {
     let mut h = Harness::new(AgentMode::Build);

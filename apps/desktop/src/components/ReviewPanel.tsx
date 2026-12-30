@@ -230,7 +230,8 @@ import { reviewFileKeys, stepReviewFile, stepReviewHunk } from '../lib/reviewKey
 import { useReviewActivation } from '../lib/reviewActivation';
 import type { HunkChoice, HunkStep } from '../lib/reviewHunks';
 import { ReviewHunks } from './ReviewHunks';
-import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import { resolveKeymapAction, reviewExpansionShortcut, type EffectiveKeymap } from '../lib/keymap';
+import { shortcutTitle } from '../lib/view';
 import { hasCodeSelection, reviewSelectionAnchor, useReviewLayout } from '../lib/reviewLayoutView';
 import { firstFileIndices, type PrepareFileMention } from '../lib/fileMention';
 import { useFileMention } from './FileMention';
@@ -529,6 +530,7 @@ export function ReviewPanel({
   // the `is-expanded` width); the local state keeps standalone renders working.
   const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
   const expanded = controlledExpanded ?? uncontrolledExpanded;
+  const widthKey = reviewExpansionShortcut(keymap);
   const onExpandedChangeRef = useRef(onExpandedChange);
   onExpandedChangeRef.current = onExpandedChange;
   const changeExpanded = useCallback((next: boolean) => {
@@ -3052,11 +3054,9 @@ export function ReviewPanel({
                 className="icon-button review-action review-expand-action"
                 aria-label={expanded ? 'Restore review' : 'Expand review'}
                 aria-pressed={expanded}
-                title={
-                  expanded
-                    ? 'Restore the dock'
-                    : 'Expand Review to the full workspace width'
-                }
+                aria-keyshortcuts={widthKey?.aria}
+                title={shortcutTitle(expanded ? 'Restore the dock' : 'Expand Review to the full workspace width',
+                  widthKey?.hint ?? '')}
                 data-testid="review-expand-action"
                 onClick={() => changeExpanded(!expanded)}
               >

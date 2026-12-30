@@ -497,6 +497,11 @@ impl OpenAiCompatProvider {
             let (error, stop) = google::quota::classify(&body, complete, retry_after);
             return (error, veto || stop);
         }
+        if status == 429 && !parsed {
+            if let Some(message) = response_error::quota_from_body(&body) {
+                return (ProviderError::Other(format!("HTTP 429: {message}")), true);
+            }
+        }
         let repair_allowed = !veto && !parsed && retry_after.is_none_or(|d| d.is_zero());
         let excerpt = if parsed {
             if let Some(limit) = response_error::input_limit(status, &body) {
@@ -1687,7 +1692,7 @@ struct ResponseState<B = Vec<u8>> {
     conflicting_finish: bool,
     late_content: bool,
     refused: bool,
-    scalar_reasoning_seen: bool,
+    reasoning_source: content::Reasoning,
     queue: VecDeque<Result<StreamChunk, ProviderError>>,
     terminal: bool,
     done_emitted: bool,
@@ -1737,7 +1742,7 @@ impl<B: AsRef<[u8]>> ResponseState<B> {
             conflicting_finish: false,
             late_content: false,
             refused: false,
-            scalar_reasoning_seen: false,
+            reasoning_source: content::Reasoning::default(),
             queue: VecDeque::new(),
             terminal: false,
             done_emitted: false,
@@ -1982,6 +1987,10 @@ impl<B: AsRef<[u8]>> ResponseState<B> {
                 self.observe_chat_usage(value);
                 self.private_errors = self.private_chat_error(value);
             }
+            if let Some(message) = response_error::quota_message(value) {
+                self.fail_stream(message.into());
+                return;
+            }
         } else if self.chat_billing.is_some() {
             // Malformed billing envelopes can still contain private details.
             self.private_errors = true;
@@ -2093,6 +2102,10 @@ impl<B: AsRef<[u8]>> ResponseState<B> {
         };
         self.observe_chat_usage(value);
         if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
+            if let Some(message) = response_error::quota_message(value) {
+                self.fail_stream(message.into());
+                return;
+            }
             if self.private_chat_error(value) {
                 self.fail_stream("Chat provider returned an error event".into());
                 return;
@@ -2265,7 +2278,7 @@ impl<B: AsRef<[u8]>> ResponseState<B> {
         let alias = content::reasoning_alias(
             delta,
             &fragments,
-            &mut self.scalar_reasoning_seen,
+            &mut self.reasoning_source,
             self.native_chat == Some(PrivateHistory::DeepSeek),
         );
         if matches!(self.capture, Some(ChatCapture::DeepSeek(_)))

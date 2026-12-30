@@ -187,6 +187,7 @@ pub(super) struct Capture {
     transcript: Transcript,
     details: Vec<Value>,
     visible_bytes: usize,
+    detail_bytes: usize,
     files: Option<Box<files::Capture>>,
     has_answer: bool,
 }
@@ -197,6 +198,7 @@ impl Capture {
             transcript: Transcript::new(scope.binding?)?,
             details: Vec::new(),
             visible_bytes: 0,
+            detail_bytes: 0,
             files: scope.files.and_then(|files| files.capture()),
             has_answer: false,
         })
@@ -226,7 +228,15 @@ impl Capture {
     /// Store only byte ranges into displayed reasoning, and never expose
     /// opaque data, signatures, IDs or the native descriptors as deltas.
     pub(super) fn details(&mut self, details: &Value, visible: &str) -> Option<()> {
-        let mut offset = self.visible_bytes;
+        // If the UI already received this block as scalar deltas, attach
+        // the later descriptor to exactly those bytes. A mismatch disables
+        // replay as usual. No text or signature is re-emitted to the user.
+        let late = visible.is_empty();
+        let mut offset = if late {
+            self.detail_bytes
+        } else {
+            self.visible_bytes
+        };
         let mut rest = visible;
         for source in details.as_array()? {
             let field = text_field(source);
@@ -253,8 +263,13 @@ impl Capture {
             let mut detail = source.clone();
             if let Some(field) = field {
                 if let Some(text) = source.get(field).and_then(Value::as_str) {
-                    rest = rest.strip_prefix(text)?;
+                    if late && !text.is_empty() {
+                        self.transcript.reasoning_at(offset)?.strip_prefix(text)?;
+                    } else {
+                        rest = rest.strip_prefix(text)?;
+                    }
                     let end = offset.checked_add(text.len())?;
+                    self.detail_bytes = end;
                     detail[field] = json!([offset, end]);
                     offset = end;
                 }

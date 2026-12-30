@@ -47,6 +47,949 @@ async fn recover_shortcut(host: &mut Host) {
     physical_key(host, KeyCode::Char('s'), KeyModifiers::NONE).await;
 }
 
+const THINKING_PROMPT: &str = "reconsider this unsent answer";
+
+async fn interrupt_real_stream(
+    mini: Option<usize>,
+    case: &str,
+) -> (MockAnthropic, TuiFixture, Host, Vec<Message>) {
+    let answered = case == "answered";
+    let (release, pause) = tokio::sync::oneshot::channel();
+    let start = text_sse("not reached");
+    let mut prefix = start
+        .split_once("event: content_block_start")
+        .unwrap()
+        .0
+        .to_owned();
+    prefix += &sse(
+        "content_block_start",
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+    );
+    prefix += &sse(
+        "content_block_delta",
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"PRIVATE_REASONING"}}),
+    );
+    prefix += &sse(
+        "content_block_stop",
+        json!({"type":"content_block_stop","index":0}),
+    );
+    if answered {
+        prefix += &sse(
+            "content_block_start",
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"visible reply"}}),
+        );
+        prefix += &sse(
+            "content_block_stop",
+            json!({"type":"content_block_stop","index":1}),
+        );
+    }
+    let offset = prefix.len();
+    prefix += &start[start.find("event: message_delta").unwrap()..];
+    let mock =
+        MockAnthropic::scripted_stream(vec![prefix], None, false, Some((offset, pause))).await;
+    let fixture = TuiFixture::new(&mock.base_url);
+    let mut options = fixture.options();
+    options.mini_replay = mini;
+    let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+    let mut host = Host::new(runtime, options).unwrap();
+    let id = host.session_id;
+    host.rename_session(id, "Interrupted".to_owned());
+    host_type(&mut host, THINKING_PROMPT).await;
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let event = host.events.recv().await.unwrap();
+            let ready = if answered {
+                matches!(event, AgentEvent::TextDelta { .. })
+            } else {
+                matches!(event, AgentEvent::ReasoningDelta { .. })
+            };
+            host.handle_agent_event(event);
+            if ready {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    match case {
+        "owner before cancel" => host.checkout_owner = Arc::new(()),
+        "queue before cancel" => host.state.followups.pause(),
+        _ => {}
+    }
+    if mini.is_some() {
+        physical_key(&mut host, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+    } else {
+        physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+    }
+    match case {
+        "owner before settlement" => host.checkout_owner = Arc::new(()),
+        "queue before settlement" => host.state.followups.pause(),
+        _ => {}
+    }
+    let result = next_turn(&mut host).await;
+    let _ = release.send(());
+    assert_eq!(result.reason, TurnStopReason::Cancelled);
+    let saved = host.runtime.repository.load_messages(id).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(result.final_message_id, Some(saved[1].id));
+    assert!(
+        matches!(&saved[1].parts[0],MessagePart::Reasoning{text,..} if text=="PRIVATE_REASONING")
+    );
+    assert_eq!(
+        result.final_text.as_deref(),
+        answered.then_some("visible reply")
+    );
+    (mock, fixture, host, saved)
+}
+
+#[tokio::test]
+async fn interrupted_reasoning_only_stream_offers_a_reviewed_fork_without_changing_the_original() {
+    for mini in [None, Some(20)] {
+        let (provider, _fixture, mut host, saved) = interrupt_real_stream(mini, "unchanged").await;
+        let source = host.session_id;
+        let stopped = display(&mut host, 110, 28);
+        assert!(
+            stopped.contains("Ctrl+X S"),
+            "missing recovery after a persisted reasoning-only message"
+        );
+        recover_shortcut(&mut host).await;
+        let Overlay::Fork(menu) = &host.state.overlay else {
+            panic!("expected a review")
+        };
+        assert_eq!(menu.rows.len(), 1);
+        assert_eq!(menu.preview.as_ref().unwrap().before, Some(saved[0].id));
+        assert!(menu.interruption.is_none() && menu.undo.is_none());
+        physical_key(&mut host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.session_id, source);
+        let frame = display(&mut host, 110, 28);
+        assert!(frame.contains("Ctrl+Y fork"));
+        physical_key(&mut host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+        assert_ne!(host.session_id, source);
+        assert_eq!(host.state.composer.text(), THINKING_PROMPT);
+        assert_eq!(
+            host.runtime.repository.load_messages(source).unwrap(),
+            saved
+        );
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host.active_job.is_none());
+        assert_eq!(provider.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_reasoning_rejects_an_answer_or_a_changed_or_dismissed_review() {
+    for (i, case) in [
+        "answered",
+        "owner before cancel",
+        "queue before cancel",
+        "owner before settlement",
+        "queue before settlement",
+        "prefix in review",
+        "edited",
+        "new owner",
+        "new epoch",
+        "new turn",
+        "stale tail",
+        "changed assistant",
+        "changed owner in review",
+        "edited in review",
+        "new row in review",
+        "changed receipt in review",
+        "queue in review",
+        "permission in review",
+        "alternate actor",
+        "dismiss in review",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (provider, _fixture, mut host, saved) =
+            interrupt_real_stream((i % 2 == 0).then_some(20), case).await;
+        let session = host.session_id;
+        let menu = case.ends_with("in review");
+        if menu {
+            recover_shortcut(&mut host).await;
+            let page = display(&mut host, 112, 28);
+            assert!(page.contains("Ctrl+Y fork"));
+            assert!(!page.contains("Ctrl+U review undo"));
+            recovery_key(&mut host, 'u').await;
+            assert!(matches!(&host.state.overlay,Overlay::Fork(menu) if menu.undo.is_none()));
+            display(&mut host, 112, 28);
+        }
+        match case {
+            "answered"
+            | "owner before cancel"
+            | "queue before cancel"
+            | "owner before settlement"
+            | "queue before settlement" => assert!(host.interrupted_prompt.is_none(), "{case}"),
+            "prefix in review" => host.state.rewind_window.include(&saved[..1]),
+            "edited" | "edited in review" => host.state.composer.set_text("edited afterwards"),
+            "new owner" | "changed owner in review" => host.checkout_owner = Arc::new(()),
+            "new epoch" => host.state.transcript_epoch += 1,
+            "new turn" => {
+                host_type(&mut host, "new turn").await;
+                physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+                assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+            }
+            "stale tail" | "new row in review" => {
+                host.runtime
+                    .repository
+                    .append_message(&Message::text(
+                        session,
+                        Role::User,
+                        "additional prompt",
+                        opencode_core::now_millis(),
+                    ))
+                    .unwrap();
+            }
+            "changed assistant" | "changed receipt in review" => {
+                let mut changed = saved[1].clone();
+                changed.parts = vec![MessagePart::text("later answer")];
+                host.runtime.repository.upsert_message(&changed).unwrap();
+            }
+            "queue in review" => host.state.followups.pause(),
+            "alternate actor" => host.state.active_agent = Some("different owner".into()),
+            "permission in review" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: session,
+                action: PermissionAction::Read,
+                target: "note.txt".into(),
+                description: None,
+            }),
+            "dismiss in review" => physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await,
+            _ => unreachable!(),
+        }
+        let original = host.runtime.repository.load_messages(session).unwrap();
+        let draft = host.state.composer.text();
+        if menu {
+            recovery_key(&mut host, 'y').await;
+        } else {
+            recover_shortcut(&mut host).await;
+            assert!(!matches!(host.state.overlay, Overlay::Fork(_)), "{case}");
+        }
+        assert_eq!(host.session_id, session, "{case}");
+        assert_eq!(host.session_rows().unwrap().0.len(), 1, "{case}");
+        assert_eq!(host.state.composer.text(), draft, "{case}");
+        assert_eq!(
+            host.runtime.repository.load_messages(session).unwrap(),
+            original,
+            "{case}"
+        );
+        assert_eq!(
+            provider.turn_requests().len(),
+            1 + usize::from(case == "new turn"),
+            "{case}"
+        );
+        host.runtime.shutdown().await;
+        provider.shutdown();
+    }
+}
+
+struct PausedAfterCharge(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl opencode_core::Provider for PausedAfterCharge {
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+
+    async fn stream(
+        &self,
+        _: opencode_core::CompletionRequest,
+    ) -> Result<opencode_core::ProviderStream, opencode_core::ProviderError> {
+        use opencode_core::{StreamChunk, TokenUsage};
+        let prefix = futures::stream::iter([
+            Ok(StreamChunk::Usage(TokenUsage {
+                input_tokens: 53,
+                output_tokens: 2,
+                ..Default::default()
+            })),
+            Ok(StreamChunk::ProviderCharge { usd: 0.002 }),
+        ]);
+        let arrived = self.0.clone();
+        let pause = futures::stream::once(async move {
+            arrived.notify_one();
+            std::future::pending().await
+        });
+        Ok(Box::pin(futures::StreamExt::chain(prefix, pause)))
+    }
+}
+
+#[tokio::test]
+async fn interrupted_charge_only_matches_the_visible_prefix_and_keeps_billing_in_the_original() {
+    for (mini, dirty) in [
+        (None, false),
+        (Some(2), false),
+        (None, true),
+        (Some(2), true),
+    ] {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut options = fixture.options();
+        options.mini_replay = mini;
+        let mut runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        runtime.provider = Arc::new(PausedAfterCharge(arrived.clone()));
+        let mut host = Host::new(runtime, options).unwrap();
+        let source = host.session_id;
+        host.rename_session(source, "Interrupted charge".to_owned());
+        let prior = [
+            Message::text(source, Role::User, "HIDDEN_EARLIER", 10),
+            Message::text(source, Role::Assistant, "earlier reply", 11),
+            Message::text(source, Role::User, "visible", 12),
+            Message::text(source, Role::Assistant, "last answer", 13),
+        ];
+        let repo = host.runtime.repository.clone();
+        for row in &prior {
+            repo.append_message(row).unwrap();
+        }
+        let owner = repo.get_session(source).unwrap().unwrap();
+        host.state
+            .begin_session(&owner, &prior[if mini.is_some() { 2 } else { 0 }..]);
+        host_type(&mut host, THINKING_PROMPT).await;
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        tokio::time::timeout(Duration::from_secs(8), arrived.notified())
+            .await
+            .unwrap();
+        if dirty {
+            // A second client updates a displayed earlier row while this
+            // response is still open. The tail itself remains identical.
+            let mut changed = prior[3].clone();
+            changed.parts = vec![MessagePart::text("changed elsewhere")];
+            repo.upsert_message(&changed).unwrap();
+        }
+        physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+        let rows = repo.load_messages(source).unwrap();
+        assert_eq!(rows.len(), 6);
+        assert!(matches!(rows[5].parts.as_slice(), [MessagePart::StepMeta {
+            input_tokens:53,output_tokens:2,cost_usd,..}] if *cost_usd==0.002));
+        recover_shortcut(&mut host).await;
+        if dirty {
+            assert!(!matches!(host.state.overlay, Overlay::Fork(_)));
+            assert_eq!(host.session_id, source);
+            assert!(host.state.composer.is_empty());
+        } else {
+            let page = display(&mut host, 110, 28);
+            assert!(page.contains("Ctrl+Y fork"));
+            assert!(!page.contains("Ctrl+U review undo"));
+            assert!(!page.contains("HIDDEN_EARLIER"));
+            recovery_key(&mut host, 'y').await;
+            assert_ne!(host.session_id, source);
+            assert_eq!(host.state.composer.text(), THINKING_PROMPT);
+            let copied = repo.load_messages(host.session_id).unwrap();
+            assert_eq!(copied.len(), prior.len());
+            for (copy, original) in copied.iter().zip(&prior) {
+                assert_eq!(copy.parts, original.parts);
+                assert_ne!(copy.id, original.id);
+            }
+        }
+        assert_eq!(repo.load_messages(source).unwrap(), rows);
+        assert!(host.active_job.is_none() && endpoint.turn_requests().is_empty());
+        host.runtime.shutdown().await;
+        endpoint.shutdown();
+    }
+}
+
+const MEDIA_PROMPT: &str = "compare these Ω details";
+const INTERRUPTED_PDF: &[u8] = b"%PDF-1.7\nsaved PDF contents\n%%EOF";
+const INTERRUPTED_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\nsaved image contents";
+
+async fn interrupt_with_files(
+    mini: Option<usize>,
+    text: &str,
+    case: &str,
+) -> (MockAnthropic, TuiFixture, Host, Vec<Message>) {
+    let (arrived, started) = tokio::sync::oneshot::channel();
+    let (release, hold) = tokio::sync::oneshot::channel();
+    let mock = MockAnthropic::start_with_gate(Vec::new(), Some((arrived, hold))).await;
+    let fixture = TuiFixture::new(&mock.base_url);
+    let mut options = fixture.options();
+    options.mini_replay = mini;
+    let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+    let mut host = Host::new(runtime, options).unwrap();
+    let id = host.session_id;
+    host.rename_session(id, "Private files".into());
+    host.state.view.fold_prompts = case == "folded";
+    let inline = case == "inline";
+    if inline {
+        host.state.view.image_previews = false;
+    }
+    let image = if case == "clipped" {
+        "long-private-image-label-that-cannot-possibly-fit-inside-one-narrow-terminal-file-column.png"
+    } else {
+        "diagram.png"
+    };
+    for (name, data) in [(image, INTERRUPTED_IMAGE), ("review.pdf", INTERRUPTED_PDF)] {
+        let path = fixture.workspace.join(name);
+        std::fs::write(&path, data).unwrap();
+        let previous = host.state.pending_files.batch_id();
+        host.state.pending_files.append(&path).unwrap();
+        if inline {
+            host.state.staged_append(id, previous, false);
+        }
+    }
+    if !text.is_empty() {
+        host.state.composer.set_text(text);
+    }
+    let frame = display(&mut host, 116, 28);
+    if text.is_empty() && case != "unpainted" {
+        host.paint_paste_labels(ratatui::layout::Size::new(116, 28));
+        if inline {
+            assert!(frame.contains("[Image 1]") && frame.contains("[PDF 2]"));
+        } else if case == "clipped" {
+            assert!(!frame.contains(image));
+        } else {
+            assert!(frame.contains(image) && frame.contains("review.pdf"));
+        }
+        match case {
+            "stale editor" => host.state.composer.set_text(""),
+            "stale batch" => {
+                let _ = host.state.pending_files.take();
+                for name in [image, "review.pdf"] {
+                    host.state
+                        .pending_files
+                        .append(&fixture.workspace.join(name))
+                        .unwrap();
+                }
+            }
+            "stale checkout" => host.checkout_owner = Arc::new(()),
+            "resize before enter" => {
+                host.handle_terminal_event(Event::Resize(95, 22)).await;
+            }
+            _ => {}
+        }
+    }
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    tokio::time::timeout(Duration::from_secs(9), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = host.runtime.repository.load_messages(id).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].parts.len(), 2 + usize::from(!text.is_empty()));
+    // Neither an inaccessible file nor a replacement with the same label
+    // may affect the bytes restored from the original row.
+    std::fs::remove_file(fixture.workspace.join(image)).unwrap();
+    std::fs::write(fixture.workspace.join("review.pdf"), b"unrelated").unwrap();
+    match case {
+        "pre checkout" => host.checkout_owner = Arc::new(()),
+        "provisional tool" => host.handle_agent_event(AgentEvent::ToolInputProgress {
+            session_id: id,
+            message_id: Uuid::new_v4(),
+            pending_calls: 1,
+            argument_bytes: 3,
+        }),
+        "reasoning" => host.handle_agent_event(AgentEvent::ReasoningDelta {
+            session_id: id,
+            message_id: Uuid::new_v4(),
+            delta: "private".to_owned(),
+        }),
+        _ => {}
+    }
+    if mini.is_some() {
+        recovery_key(&mut host, 'c').await;
+    } else {
+        physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+    }
+    if case == "post checkout" {
+        host.checkout_owner = Arc::new(());
+    }
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+    let _ = release.send(());
+    assert_eq!(host.runtime.repository.load_messages(id).unwrap(), saved);
+    assert!(host.state.composer.is_empty() && !host.state.has_files());
+    (mock, fixture, host, saved)
+}
+
+#[tokio::test]
+async fn interrupted_media_forks_only_the_reviewed_sqlite_bytes_never_the_source_files() {
+    for mini in [None, Some(20)] {
+        let (mock, _fixture, mut host, saved) =
+            interrupt_with_files(mini, MEDIA_PROMPT, "unchanged").await;
+        let source = host.session_id;
+        assert!(display(&mut host, 112, 28).contains("Ctrl+X S"));
+        recover_shortcut(&mut host).await;
+        recovery_key(&mut host, 'y').await;
+        assert_eq!(host.session_id, source);
+        let frame = display(&mut host, 112, 28);
+        for label in [
+            MEDIA_PROMPT,
+            "Image · diagram.png",
+            "PDF · review.pdf",
+            "Ctrl+Y fork",
+        ] {
+            assert!(frame.contains(label), "{label}");
+        }
+        for hidden in [
+            "Ctrl+U",
+            "R reuse",
+            "iVBOR",
+            "JVBER",
+            "saved image contents",
+            "saved PDF contents",
+        ] {
+            assert!(!frame.contains(hidden));
+        }
+        recovery_key(&mut host, 'u').await;
+        physical_key(&mut host, KeyCode::Char('r'), KeyModifiers::NONE).await;
+        recovery_key(&mut host, 'd').await;
+        assert!(!host.state.has_files() && host.state.composer.is_empty());
+        assert!(
+            matches!(&host.state.overlay,Overlay::Fork(menu) if menu.recovery_ready() && menu.undo.is_none())
+        );
+        recovery_key(&mut host, 'y').await;
+        assert_ne!(host.session_id, source);
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(host.state.composer.text(), MEDIA_PROMPT);
+        assert!(!host.state.composer.plain_queue_input());
+        assert_eq!(
+            host.state.file_labels().collect::<Vec<_>>(),
+            [("image", "diagram.png"), ("PDF", "review.pdf")]
+        );
+        let mut files = host.state.pending_files.iter();
+        assert!(
+            matches!(files.next(),Some(opencode_core::agent::UserAttachment::Image(file)) if file.data==opencode_core::encode_base64(INTERRUPTED_IMAGE))
+        );
+        assert!(
+            matches!(files.next(),Some(opencode_core::agent::UserAttachment::Document(file)) if file.data==opencode_core::encode_base64(INTERRUPTED_PDF))
+        );
+        assert_eq!(
+            host.runtime.repository.load_messages(source).unwrap(),
+            saved
+        );
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+        assert!(host.active_job.is_none() && host.turn_redo.is_none());
+        assert_eq!(mock.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        mock.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_media_stays_closed_for_hidden_replaced_or_sensitive_inputs() {
+    for (i, case) in [
+        "pre checkout",
+        "post checkout",
+        "mention",
+        "skill",
+        "command",
+        "shell",
+        "folded",
+        "private prompt",
+        "private filename",
+        "reasoning",
+        "provisional tool",
+        "stale transcript",
+        "new assistant",
+        "changed model",
+        "permissions",
+        "changed bytes",
+        "invalid bytes",
+        "wrong role",
+        "wrong timestamp",
+        "typed caption",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = match case {
+            "mention" => "ask @assistant about the files",
+            "skill" => "run $review on these files",
+            "command" => "line one\n  /run not a command",
+            "shell" => "line one\n\t!not a shell",
+            "folded" => "a\nb\nc\nd\ne\nf\ng\nh\ni",
+            _ => MEDIA_PROMPT,
+        };
+        let (mock, f, mut host, saved) =
+            interrupt_with_files((i % 2 == 0).then_some(20), text, case).await;
+        let id = host.session_id;
+        let repo = host.runtime.repository.clone();
+        match case {
+            "private prompt" | "private filename" => f
+                .paths
+                .auth_store()
+                .save_api_key(
+                    "anthropic",
+                    if case == "private prompt" {
+                        "these"
+                    } else {
+                        "diagram.png"
+                    },
+                )
+                .unwrap(),
+            "permissions" => f.write_global_config("[permissions]\nread=\"deny\"\n"),
+            "stale transcript" => host.state.transcript_epoch += 1,
+            "changed model" => host.state.model_id = "another model".into(),
+            "typed caption" => {
+                let caption=host.state.transcript.iter_mut().find(|entry|matches!(entry, TranscriptEntry::User{text}if text.contains("diagram.png"))).unwrap();
+                *caption = TranscriptEntry::User {
+                    text: "[image: other.png]".into(),
+                };
+            }
+            "changed bytes" | "invalid bytes" | "wrong role" | "wrong timestamp" => {
+                let mut row = saved[0].clone();
+                if case == "wrong role" {
+                    row.role = Role::Assistant;
+                } else if case == "wrong timestamp" {
+                    row.created_at += 1;
+                } else if let MessagePart::Image { data, .. } = &mut row.parts[1] {
+                    *data = if case == "changed bytes" {
+                        opencode_core::encode_base64(b"\x89PNG\r\n\x1a\nnew")
+                    } else {
+                        "invalid".into()
+                    };
+                }
+                repo.upsert_message(&row).unwrap();
+            }
+            "new assistant" => {
+                repo.append_message(&Message::text(
+                    id,
+                    Role::Assistant,
+                    "another window",
+                    opencode_core::now_millis(),
+                ))
+                .unwrap();
+            }
+            _ => {}
+        }
+        let rows = repo.load_messages(id).unwrap();
+        recover_shortcut(&mut host).await;
+        assert!(!matches!(&host.state.overlay, Overlay::Fork(_)), "{case}");
+        assert!(host.state.composer.is_empty() && !host.state.has_files());
+        assert_eq!(host.session_id, id);
+        assert_eq!(repo.load_messages(id).unwrap(), rows);
+        assert_eq!(mock.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        mock.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_media_requires_each_review_page_and_a_physical_confirmation_after_resize() {
+    for mini in [None, Some(20)] {
+        let text = format!("{}last original line", "review this detail\n".repeat(26));
+        let (mock, _f, mut host, saved) = interrupt_with_files(mini, &text, "long").await;
+        let id = host.session_id;
+        recover_shortcut(&mut host).await;
+        assert!(!display(&mut host, 34, 7).contains("Ctrl+Y fork"));
+        let first = display(&mut host, 74, 18);
+        assert!(first.contains("diagram.png") && first.contains("review.pdf"));
+        assert!(!first.contains("Ctrl+Y fork"));
+        physical_key(&mut host, KeyCode::End, KeyModifiers::NONE).await;
+        let last = display(&mut host, 74, 18);
+        assert!(last.contains("Skipped rows") && last.contains("last original line"));
+        recovery_key(&mut host, 'y').await;
+        assert_eq!(host.session_id, id);
+        for pass in 0..2 {
+            physical_key(&mut host, KeyCode::Home, KeyModifiers::NONE).await;
+            let mut complete = false;
+            for _ in 0..12 {
+                let frame = display(&mut host, 74, 18);
+                if frame.contains("Ctrl+Y fork") {
+                    complete = true;
+                    break;
+                }
+                physical_key(&mut host, KeyCode::PageDown, KeyModifiers::NONE).await;
+            }
+            assert!(complete);
+            let repeat = KeyEvent::new_with_kind(
+                KeyCode::Char('y'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Repeat,
+            );
+            host.handle_terminal_event(Event::Key(repeat)).await;
+            assert_eq!(host.session_id, id);
+            assert!(host.state.composer.is_empty() && !host.state.has_files());
+            if pass == 0 {
+                host.handle_terminal_event(Event::Resize(74, 18)).await;
+                recovery_key(&mut host, 'y').await;
+                assert_eq!(host.session_id, id);
+                assert!(!display(&mut host, 74, 18).contains("Ctrl+Y fork"));
+            } else {
+                recovery_key(&mut host, 'y').await;
+            }
+        }
+        assert_ne!(host.session_id, id);
+        assert!(host.state.overlay.is_none() && host.state.has_files());
+        assert_eq!(host.state.composer.text(), text);
+        assert_eq!(host.runtime.repository.load_messages(id).unwrap(), saved);
+        assert_eq!(mock.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        mock.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_media_confirm_rechecks_live_owner_files_approval_and_edited_draft() {
+    for (i, case) in [
+        "cancel",
+        "forged",
+        "paste",
+        "labels",
+        "grant",
+        "credentials",
+        "edited",
+        "changed model",
+        "policy",
+        "checkout",
+        "replaced",
+        "staged and removed",
+        "hidden",
+        "queue",
+        "actor",
+        "new session",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mock, f, mut host, saved) =
+            interrupt_with_files((i % 2 == 0).then_some(20), MEDIA_PROMPT, "unchanged").await;
+        let source = host.session_id;
+        let repo = host.runtime.repository.clone();
+        recover_shortcut(&mut host).await;
+        assert!(display(&mut host, 112, 28).contains("Ctrl+Y fork"));
+        match case {
+            "cancel" => physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await,
+            "forged" => {
+                let action = crate::tui::fork_picker::Action::Confirm(Uuid::new_v4());
+                let Overlay::Fork(menu) = &mut host.state.overlay else {
+                    panic!("missing fork")
+                };
+                menu.armed = Some(action);
+                host.execute_effect(Effect::ForkPicker {
+                    session: source,
+                    action,
+                })
+                .await;
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("no dispatch".into()))
+                    .await;
+            }
+            "labels" => {
+                let Overlay::Fork(menu) = &mut host.state.overlay else {
+                    panic!("missing fork")
+                };
+                menu.preview.as_mut().unwrap().files.swap(0, 1);
+            }
+            "grant" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: source,
+                action: PermissionAction::Read,
+                target: "note.txt".to_owned(),
+                description: None,
+            }),
+            "credentials" => f
+                .paths
+                .auth_store()
+                .save_api_key("anthropic", "review.pdf")
+                .unwrap(),
+            "edited" => host.state.composer.set_text("keep this draft"),
+            "changed model" => host.state.catalog_models.clear(),
+            "policy" => f.write_global_config("[permissions]\nread=\"deny\"\n"),
+            "checkout" => host.checkout_owner = Arc::new(()),
+            "replaced" => {
+                let mut replacement = saved[0].clone();
+                if let MessagePart::Image { data, .. } = &mut replacement.parts[1] {
+                    *data = opencode_core::encode_base64(b"\x89PNG\r\n\x1a\nother contents");
+                }
+                repo.save_message(&replacement).unwrap();
+                repo.save_message(&saved[0]).unwrap();
+            }
+            "staged and removed" => {
+                host.state.pending_files =
+                    crate::cli::attachments::PendingFiles::from_stored_media(
+                        saved[0].parts[1..].to_vec(),
+                    )
+                    .unwrap();
+                assert!(host.state.pending_files.remove(0));
+                assert!(host.state.pending_files.remove(0));
+            }
+            "hidden" => host.state.mini_replay = Some(1),
+            "queue" => host.state.followups.pause(),
+            "actor" => host.active_agent = Some("other".into()),
+            "new session" => host.state.session_id = Some(Uuid::new_v4()),
+            _ => unreachable!(),
+        }
+        let draft = host.state.composer.text();
+        recovery_key(&mut host, 'y').await;
+        assert_eq!(host.session_id, source, "{case}");
+        assert_eq!(host.session_rows().unwrap().0.len(), 1, "{case}");
+        assert_eq!(host.state.composer.text(), draft, "{case}");
+        assert_eq!(repo.load_messages(source).unwrap(), saved, "{case}");
+        assert!(
+            !host.state.has_files() && host.active_job.is_none(),
+            "{case}"
+        );
+        assert_eq!(mock.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        mock.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_files_only_require_a_whole_painted_tray_or_inline_labels_and_never_invent_text(
+) {
+    for (mini, case) in [
+        (None, "tray"),
+        (Some(20), "tray"),
+        (None, "inline"),
+        (Some(20), "inline"),
+    ] {
+        let (mock, _f, mut host, saved) = interrupt_with_files(mini, "", case).await;
+        let source = host.session_id;
+        let repo = host.runtime.repository.clone();
+        assert!(matches!(
+            saved[0].parts.as_slice(),
+            [MessagePart::Image { .. }, MessagePart::Document { .. }]
+        ));
+        assert!(
+            display(&mut host, 108, 28).contains("Ctrl+X S"),
+            "{case} {mini:?}"
+        );
+        recover_shortcut(&mut host).await;
+        recovery_key(&mut host, 'y').await;
+        assert_eq!(host.session_id, source);
+        let page = display(&mut host, 108, 28);
+        for shown in [
+            "Attachments only",
+            "Image · diagram.png",
+            "PDF · review.pdf",
+            "Ctrl+Y fork",
+        ] {
+            assert!(page.contains(shown), "{shown}");
+        }
+        for hidden in [
+            "R reuse",
+            "Ctrl+U",
+            "iVBOR",
+            "JVBER",
+            "saved PDF contents",
+            "saved image contents",
+        ] {
+            assert!(!page.contains(hidden));
+        }
+        recovery_key(&mut host, 'y').await;
+        let fork = host.session_id;
+        assert_ne!(fork, source);
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host.state.composer.is_empty() && host.active_job.is_none());
+        assert_eq!(
+            host.state.file_labels().collect::<Vec<_>>(),
+            [("image", "diagram.png"), ("PDF", "review.pdf")]
+        );
+        assert!(repo.load_messages(fork).unwrap().is_empty());
+        assert_eq!(repo.load_messages(source).unwrap(), saved);
+        assert_eq!(mock.turn_requests().len(), 1);
+        let restored = display(&mut host, 108, 28);
+        assert!(restored.contains("diagram.png") && restored.contains("review.pdf"));
+        // Only a new, deliberate Enter on the restored draft can send.
+        if case == "tray" {
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert!(host.state.busy);
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+            assert_eq!(repo.load_messages(fork).unwrap()[0].parts, saved[0].parts);
+            assert_eq!(repo.load_messages(source).unwrap(), saved);
+            assert_eq!(mock.turn_requests().len(), 2);
+        }
+        host.runtime.shutdown().await;
+        mock.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_files_only_reject_missing_stale_private_and_changed_receipts() {
+    for (i, case) in [
+        "unpainted",
+        "clipped",
+        "stale checkout",
+        "stale batch",
+        "stale editor",
+        "resize before enter",
+        "pre checkout",
+        "post checkout",
+        "provisional tool",
+        "reasoning",
+        "missing chip",
+        "changed selection",
+        "private",
+        "unexpected body",
+        "changed policy",
+        "replaced input",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mock, f, mut host, saved) =
+            interrupt_with_files((i % 2 == 0).then_some(20), "", case).await;
+        let source = host.session_id;
+        let repo = host.runtime.repository.clone();
+        let review = matches!(
+            case,
+            "changed policy" | "changed selection" | "replaced input"
+        );
+        if review {
+            recover_shortcut(&mut host).await;
+            assert!(display(&mut host, 116, 28).contains("Ctrl+Y fork"));
+        }
+        match case {
+            "missing chip" => {
+                let chip=host.state.transcript.iter_mut().find(|entry|matches!(entry,TranscriptEntry::User{text} if text.contains("diagram.png"))).unwrap();
+                *chip = TranscriptEntry::User {
+                    text: "[image: unrelated.png]".into(),
+                };
+            }
+            "changed selection" => host.checkout_owner = Arc::new(()),
+            "private" => f
+                .paths
+                .auth_store()
+                .save_api_key("anthropic", "diagram.png")
+                .unwrap(),
+            "unexpected body" => {
+                let mut changed = saved[0].clone();
+                changed.parts.insert(0, MessagePart::text("unexpected"));
+                repo.save_message(&changed).unwrap();
+            }
+            "changed policy" => f.write_global_config("[permissions]\nread=\"deny\"\n"),
+            "replaced input" => {
+                let mut changed = saved[0].clone();
+                changed.parts.swap(0, 1);
+                repo.save_message(&changed).unwrap();
+            }
+            _ => assert!(host.interrupted_prompt.is_none(), "{case}"),
+        }
+        let rows = repo.load_messages(source).unwrap();
+        if review {
+            recovery_key(&mut host, 'y').await;
+        } else {
+            recover_shortcut(&mut host).await;
+            assert!(!matches!(host.state.overlay, Overlay::Fork(_)), "{case}");
+        }
+        assert!(host.state.composer.is_empty() && !host.state.has_files());
+        assert_eq!(host.session_id, source, "{case}");
+        assert_eq!(host.session_rows().unwrap().0.len(), 1);
+        assert_eq!(repo.load_messages(source).unwrap(), rows);
+        assert_eq!(mock.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        mock.shutdown();
+    }
+}
+
 #[tokio::test]
 async fn interrupted_prompt_after_save_needs_a_fresh_review_and_forks_before_the_original() {
     for mini in [None, Some(20)] {
@@ -5117,7 +6060,7 @@ async fn recovery_key(host: &mut Host, ch: char) {
     physical_key(host, KeyCode::Char(ch), KeyModifiers::CONTROL).await;
 }
 
-async fn saved_interrupt(
+async fn settled_interrupt(
     prompt: &str,
     mini: Option<usize>,
     prior: bool,
@@ -5169,6 +6112,15 @@ async fn saved_interrupt(
     let stored = host.runtime.repository.load_messages(id).unwrap();
     assert_eq!(stored.len(), if prior { 5 } else { 1 });
     assert!(display(&mut host, 100, 30).contains("Ctrl+X S"));
+    (provider, f, host, stored)
+}
+
+async fn saved_interrupt(
+    prompt: &str,
+    mini: Option<usize>,
+    prior: bool,
+) -> (MockAnthropic, TuiFixture, Host, Vec<Message>) {
+    let (provider, f, mut host, stored) = settled_interrupt(prompt, mini, prior).await;
     recover_shortcut(&mut host).await;
     // The first Ctrl+U cannot queue a review before its button appears.
     recovery_key(&mut host, 'u').await;
@@ -5179,6 +6131,591 @@ async fn saved_interrupt(
     );
     recovery_key(&mut host, 'u').await;
     (provider, f, host, stored)
+}
+
+fn show_interrupted_undo(host: &mut Host) -> bool {
+    host.refresh_interruption_notice();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 28)).unwrap();
+    let drawn = terminal
+        .draw(|frame| render::draw_interactive(frame, &mut host.state))
+        .unwrap();
+    host.paint_interruption_frame(drawn.buffer);
+    host.undo_frame.is_some()
+}
+
+fn undo_profile(host: &mut Host) {
+    host.state.keymap = serde_json::from_str(
+        r#"{"keybinds":{"session.undo":["<leader>u","f5"],"session.redo":"f6"}}"#,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interruption_keys_follow_the_current_profile_and_keep_fork_available() {
+    for mini in [None, Some(3)] {
+        for (profile, marker) in [
+            (r#"{"keybinds":{"leader":"f11"}}"#, "F11 S to review"),
+            (
+                r#"{"keybinds":{"leader":false,"session.undo":"f5"}}"#,
+                "F5 to review",
+            ),
+            (r#"{"keybinds":{"leader":false}}"#, "Use /fork to review"),
+            (
+                r#"{"keybinds":{"leader":"f11","session.undo":"f5"}}"#,
+                "F11 S or F5 to review",
+            ),
+        ] {
+            let (provider, _f, mut host, stored) =
+                settled_interrupt("latest visible input", mini, true).await;
+            let id = host.session_id;
+            host.state.keymap = serde_json::from_str(profile).unwrap();
+            assert_eq!(show_interrupted_undo(&mut host), marker.contains("F5"));
+            let frame = display(&mut host, 110, 30);
+            assert!(frame.contains(marker), "{marker}");
+            assert!(!frame.contains("Ctrl+X S to review") && !frame.contains("Unbound"));
+            if marker.contains("F5") {
+                // A stale frame showing the prior binding is insufficient.
+                let mut stale =
+                    ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 110, 28));
+                stale.set_string(1, 1, "Ctrl+X S to review", ratatui::style::Style::default());
+                host.paint_interruption_frame(&stale);
+                physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+                assert!(host.state.overlay.is_none());
+                assert!(show_interrupted_undo(&mut host));
+                physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+            } else if marker.contains("/fork") {
+                host_type(&mut host, "/fork").await;
+                physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+                assert!(
+                    matches!(&host.state.overlay,Overlay::Fork(menu) if menu.preview.is_none() && menu.rows.len()>1)
+                );
+            } else {
+                physical_key(&mut host, KeyCode::F(11), KeyModifiers::NONE).await;
+                physical_key(&mut host, KeyCode::Char('s'), KeyModifiers::NONE).await;
+            }
+            if !marker.contains("/fork") {
+                recovery_key(&mut host, 'y').await;
+                let page = display(&mut host, 110, 28);
+                assert!(
+                    page.contains("Ctrl+Y fork") && page.contains("latest visible input"),
+                    "{marker}"
+                );
+            }
+            assert_eq!(host.session_id, id);
+            assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+            assert_eq!(provider.turn_requests().len(), 1);
+            host.runtime.shutdown().await;
+            provider.shutdown();
+        }
+    }
+}
+
+#[tokio::test]
+async fn interruption_keys_do_not_edit_unrelated_notices_or_authorize_an_old_profile() {
+    let (provider, _f, mut host, stored) = settled_interrupt("current text", Some(12), false).await;
+    let id = host.session_id;
+    let old = host.state.transcript.len();
+    undo_profile(&mut host);
+    assert!(show_interrupted_undo(&mut host));
+    assert!(display(&mut host, 110, 28).contains("Ctrl+X S or Ctrl+X U to review"));
+    host.state.keymap =
+        serde_json::from_str(r#"{"keybinds":{"leader":false,"session.undo":"f5"}}"#).unwrap();
+    physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+    assert!(host.state.overlay.is_none());
+    assert!(show_interrupted_undo(&mut host));
+    assert_eq!(host.state.transcript.len(), old);
+    let item=host.state.transcript.iter_mut().find(|entry|{
+        matches!(entry,TranscriptEntry::Notice{text,..} if text.starts_with("F5 to review"))
+    }).unwrap();
+    *item = TranscriptEntry::Notice {
+        kind: NoticeKind::Info,
+        text: "An unrelated message".into(),
+    };
+    undo_profile(&mut host);
+    assert!(!show_interrupted_undo(&mut host));
+    let frame = display(&mut host, 110, 28);
+    assert!(frame.contains("An unrelated message") && !frame.contains("Ctrl+X S to review"));
+    physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+    assert_eq!(provider.turn_requests().len(), 1);
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn interruption_keys_never_offer_saved_undo_or_fork_for_an_unsaved_prompt() {
+    for (profile, label, code) in [
+        (
+            r#"{"keybinds":{"leader":false,"session.undo":"f5"}}"#,
+            "Press Up to recall",
+            KeyCode::Up,
+        ),
+        (
+            r#"{"keybinds":{"leader":false,"prompt.history.previous":"f6"}}"#,
+            "Press F6 to recall",
+            KeyCode::F(6),
+        ),
+        (
+            r#"{"keybinds":{"leader":"f11","session.undo":"f5"}}"#,
+            "F11 S to recover",
+            KeyCode::F(11),
+        ),
+    ] {
+        let mock = MockAnthropic::start().await;
+        let f = TuiFixture::new(&mock.base_url);
+        let mut host = test_host(&f).await;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        let id = host.session_id;
+        let text = "recover only the unsaved line";
+        host_type(&mut host, text).await;
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+        let screen = display(&mut host, 110, 28);
+        assert!(screen.contains(label), "{label}");
+        assert!(
+            !screen.contains("F5 to review")
+                && !screen.contains("Use /fork")
+                && !screen.contains("Ctrl+X S to recover")
+        );
+        physical_key(&mut host, code, KeyModifiers::NONE).await;
+        if code == KeyCode::F(11) {
+            physical_key(&mut host, KeyCode::Char('s'), KeyModifiers::NONE).await;
+        }
+        assert_eq!(host.state.composer.text(), text);
+        assert!(
+            host.active_job.is_none()
+                && host
+                    .runtime
+                    .repository
+                    .load_messages(id)
+                    .unwrap()
+                    .is_empty()
+        );
+        assert!(mock.turn_requests().is_empty());
+        host.runtime.shutdown().await;
+        mock.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn session_undo_targets_only_the_painted_interrupted_prompt_before_earlier_turns() {
+    let prompt = "last interrupted Ω request";
+    for mini in [None, Some(2)] {
+        let (provider, fixture, mut host, stored) = settled_interrupt(prompt, mini, true).await;
+        let source = host.session_id;
+        let repo = host.runtime.repository.clone();
+        undo_profile(&mut host);
+        // A mapped key that was already buffered at settlement has no
+        // authority over either this interruption or an older prompt.
+        physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+        assert!(host.state.overlay.is_none());
+        assert!(show_interrupted_undo(&mut host));
+        if mini.is_some() {
+            physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+        } else {
+            recovery_key(&mut host, 'x').await;
+            assert!(show_interrupted_undo(&mut host));
+            physical_key(&mut host, KeyCode::Char('u'), KeyModifiers::NONE).await;
+        }
+        let Overlay::Fork(menu) = &host.state.overlay else {
+            panic!("expected a review for the interrupted prompt")
+        };
+        assert_eq!(menu.rows.len(), 1);
+        assert!(menu.interruption.is_some() && menu.undo.is_none());
+        assert_eq!(menu.preview.as_ref().unwrap().before, Some(stored[4].id));
+        recovery_key(&mut host, 'u').await;
+        recovery_key(&mut host, 'y').await;
+        assert_eq!(host.session_id, source);
+        assert_eq!(repo.load_messages(source).unwrap(), stored);
+        let page = display(&mut host, 110, 28);
+        assert!(
+            page.contains(prompt)
+                && page.contains("Ctrl+U review undo")
+                && page.contains("Ctrl+Y fork")
+        );
+        assert!(!page.contains("Tab Preview"));
+        if mini.is_some() {
+            physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+            assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+            assert!(!show_interrupted_undo(&mut host));
+            physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+            assert!(display(&mut host, 110, 28).contains("Tab Preview"));
+            assert_eq!(host.session_id, source);
+        } else {
+            recovery_key(&mut host, 'y').await;
+            assert_ne!(host.session_id, source);
+            assert_eq!(host.state.composer.text(), prompt);
+            assert_eq!(repo.load_messages(host.session_id).unwrap().len(), 4);
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        }
+        assert_eq!(fixture.read_workspace_file("kept.txt"), "prior edit");
+        assert_eq!(repo.load_messages(source).unwrap(), stored);
+        assert!(host.active_job.is_none());
+        assert_eq!(provider.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn session_undo_interruption_requires_the_same_live_key_owner_and_visible_notice() {
+    for (i, case) in [
+        "checkout",
+        "policy",
+        "newer row",
+        "resize",
+        "late leader",
+        "focus",
+        "stale queue",
+        "keys",
+        "remap",
+        "covered",
+        "hidden",
+        "pasted",
+        "synthetic",
+        "repeat",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (provider, f, mut host, _) =
+            settled_interrupt("latest request", (i % 2 == 1).then_some(3), true).await;
+        let id = host.session_id;
+        let repo = host.runtime.repository.clone();
+        undo_profile(&mut host);
+        assert!(show_interrupted_undo(&mut host), "{case}");
+        let mut key = KeyEvent::from(KeyCode::F(5));
+        match case {
+            "checkout" => host.checkout_owner = Arc::new(()),
+            "policy" => f.write_global_config("[permissions]\nread=\"deny\"\n"),
+            "newer row" => {
+                repo.append_message(&Message::text(
+                    id,
+                    Role::User,
+                    "another client",
+                    opencode_core::now_millis(),
+                ))
+                .unwrap();
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(102, 25)).await;
+            }
+            "late leader" => {
+                host.undo_frame = None;
+                recovery_key(&mut host, 'x').await;
+                assert!(!show_interrupted_undo(&mut host));
+                key = KeyEvent::from(KeyCode::Char('u'));
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                host.handle_terminal_event(Event::FocusGained).await;
+            }
+            "stale queue" => host.state.followups.pause(),
+            "keys" => host.state.keymap = serde_json::from_str(r#"{"session.undo":"f5"}"#).unwrap(),
+            "remap" => {
+                recovery_key(&mut host, 'x').await;
+                host.state.keymap = Default::default();
+                key = KeyEvent::from(KeyCode::Char('u'));
+            }
+            "covered" => {
+                let blank =
+                    ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 110, 28));
+                host.paint_interruption_frame(&blank);
+                assert!(host.undo_frame.is_none());
+            }
+            "hidden" => {
+                host.state.follow_latest = false;
+                assert!(!show_interrupted_undo(&mut host));
+            }
+            "pasted" => {
+                host.handle_terminal_event(Event::Paste("\x18u".into()))
+                    .await;
+                key.kind = KeyEventKind::Release;
+            }
+            "synthetic" => {
+                host.execute_effect(Effect::ReviewInterruption(id)).await;
+                key.kind = KeyEventKind::Release;
+            }
+            "repeat" => key.kind = KeyEventKind::Repeat,
+            _ => unreachable!(),
+        }
+        let current = repo.load_messages(id).unwrap();
+        host.handle_terminal_event(Event::Key(key)).await;
+        assert!(
+            !matches!(
+                host.state.overlay,
+                Overlay::Fork(_) | Overlay::Navigation { .. }
+            ),
+            "{case}"
+        );
+        assert_eq!(host.session_id, id);
+        assert_eq!(repo.load_messages(id).unwrap(), current);
+        assert_eq!(provider.turn_requests().len(), 1);
+        assert!(host.active_job.is_none());
+        host.runtime.shutdown().await;
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn direct_interrupted_review_binds_the_cancel_transition_and_preserves_a_current_primary() {
+    for (i, case) in [
+        "checkout before cancel",
+        "queue before cancel",
+        "editor before cancel",
+        "checkout before settlement",
+        "queue before settlement",
+        "editor before settlement",
+        "checkout before preview",
+        "queue before preview",
+        "editor before preview",
+        "changed primary",
+        "same primary",
+        "same primary",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (arrived, started) = tokio::sync::oneshot::channel();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let provider = MockAnthropic::start_with_gate(Vec::new(), Some((arrived, hold))).await;
+        let f = TuiFixture::new(&provider.base_url);
+        let custom = case.ends_with("primary");
+        if custom {
+            f.write_project_agent("coach","---\ndescription: Project guide\nmode: primary\nmodel: test-cheap\ntools: read, glob\n---\nUse workspace references.");
+        }
+        let mut options = f.options();
+        options.mini_replay = (i % 2 == 1).then_some(12);
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let mut host = Host::new(runtime, options).unwrap();
+        let id = host.session_id;
+        let repo = host.runtime.repository.clone();
+        host.rename_session(id, "Latest prompt".into());
+        if custom {
+            host.switch_agent(Some("coach".into()));
+            assert_eq!(host.active_agent.as_deref(), Some("coach"));
+        }
+        let text = "Prompt on this checkout";
+        host.state.composer.set_text(text);
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        tokio::time::timeout(Duration::from_secs(10), started)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = repo.load_messages(id).unwrap();
+        assert_eq!(stored.len(), 1);
+        match case {
+            "checkout before cancel" => host.checkout_owner = Arc::new(()),
+            "queue before cancel" => host.state.followups.pause(),
+            "editor before cancel" => host.state.composer.set_text(""),
+            _ => {}
+        }
+        if i % 2 == 0 {
+            physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+        } else {
+            recovery_key(&mut host, 'c').await;
+        }
+        match case {
+            "checkout before settlement" => host.checkout_owner = Arc::new(()),
+            "queue before settlement" => host.state.followups.pause(),
+            "editor before settlement" => host.state.composer.set_text(""),
+            _ => {}
+        }
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+        let _ = release.send(());
+        match case {
+            "checkout before preview" => host.checkout_owner = Arc::new(()),
+            "queue before preview" => host.state.followups.pause(),
+            "editor before preview" => host.state.composer.set_text(""),
+            "changed primary" => host.switch_agent(None),
+            "same primary" => {
+                assert!(display(&mut host, 110, 28).contains("Ctrl+X S"));
+                undo_profile(&mut host);
+                show_interrupted_undo(&mut host);
+                physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+                assert!(host.state.overlay.is_none());
+            }
+            _ => assert!(host.interrupted_prompt.is_none(), "{case}"),
+        }
+        recover_shortcut(&mut host).await;
+        if case == "same primary" {
+            recovery_key(&mut host, 'y').await;
+            assert_eq!(host.session_id, id);
+            let screen = display(&mut host, 110, 28);
+            assert!(screen.contains(text) && screen.contains("Ctrl+Y fork"));
+            recovery_key(&mut host, 'y').await;
+            assert_ne!(host.session_id, id);
+            assert_eq!(host.active_agent.as_deref(), Some("coach"));
+            assert_eq!(host.state.composer.text(), text);
+            assert!(repo.load_messages(host.session_id).unwrap().is_empty());
+        } else {
+            assert!(
+                host.state.overlay.is_none() && host.state.composer.is_empty(),
+                "{case}"
+            );
+            assert_eq!(host.session_id, id);
+        }
+        assert_eq!(repo.load_messages(id).unwrap(), stored);
+        assert!(host.active_job.is_none());
+        assert_eq!(provider.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn direct_interrupted_review_rejects_a_replaced_checkout_before_restoring_unsaved_text() {
+    let mock = MockAnthropic::start().await;
+    let f = TuiFixture::new(&mock.base_url);
+    let mut host = test_host(&f).await;
+    let id = host.session_id;
+    host.state.composer.set_text("unsaved draft");
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+    assert!(display(&mut host, 110, 28).contains("recover the unsent prompt"));
+    host.checkout_owner = Arc::new(());
+    recover_shortcut(&mut host).await;
+    assert_eq!(host.session_id, id);
+    assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(id)
+        .unwrap()
+        .is_empty());
+    assert!(mock.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    mock.shutdown();
+}
+
+#[tokio::test]
+async fn direct_interrupted_review_cannot_cross_checkout_draft_or_queue_changes() {
+    let mut changed = Vec::new();
+    for (i, (action, case)) in [
+        ('y', "checkout"),
+        ('d', "checkout"),
+        ('y', "draft"),
+        ('d', "draft"),
+        ('y', "queue"),
+        ('d', "queue"),
+        ('y', "policy"),
+        ('d', "policy"),
+        ('y', "actor"),
+        ('d', "actor"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mini = (i % 2 == 1).then_some(3);
+        let (provider, f, mut host, stored) =
+            settled_interrupt("edit only this last prompt", mini, true).await;
+        let id = host.session_id;
+        let repo = host.runtime.repository.clone();
+        let snapshots = repo.list_snapshots(id).unwrap();
+        recover_shortcut(&mut host).await;
+        let page = display(&mut host, 110, 28);
+        assert!(page.contains("Ctrl+U review undo") && page.contains("Ctrl+Y fork"));
+        if action == 'd' {
+            recovery_key(&mut host, 'u').await;
+            assert!(display(&mut host, 110, 28).contains("Ctrl+D move to draft"));
+        }
+        match case {
+            "checkout" => host.checkout_owner = Arc::new(()),
+            "draft" => {
+                let original = host.state.composer.projection_revision();
+                host.state.composer.set_text("");
+                assert!(!original.ptr_eq(&host.state.composer.projection_revision()));
+            }
+            "queue" => host.state.followups.pause(),
+            "policy" => f.write_global_config("[permissions]\nread=\"deny\"\n"),
+            "actor" => host.active_agent = Some("unrelated".into()),
+            _ => unreachable!(),
+        }
+        recovery_key(&mut host, action).await;
+        if host.session_id != id
+            || repo.load_messages(id).unwrap() != stored
+            || host.session_rows().unwrap().0.len() != 1
+            || !host.state.composer.is_empty()
+            || host.turn_redo.is_some()
+        {
+            changed.push((case, action));
+        }
+        assert_eq!(repo.list_snapshots(id).unwrap(), snapshots);
+        assert_eq!(f.read_workspace_file("kept.txt"), "prior edit");
+        assert!(host.active_job.is_none() && !host.state.has_files());
+        assert_eq!(provider.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        provider.shutdown();
+    }
+    assert!(
+        changed.is_empty(),
+        "stale decisions changed these conversations {changed:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_undo_rechecks_the_source_after_review_before_a_fork_or_move() {
+    for (mini, action, case) in [
+        (None, 'y', "checkout"),
+        (Some(4), 'd', "checkout"),
+        (None, 'd', "queue"),
+        (Some(3), 'y', "policy"),
+    ] {
+        let (provider, fixture, mut host, stored) =
+            settled_interrupt("most recent prompt", mini, true).await;
+        let id = host.session_id;
+        undo_profile(&mut host);
+        assert!(show_interrupted_undo(&mut host));
+        physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+        assert!(display(&mut host, 110, 28).contains("Ctrl+U review undo"));
+        if action == 'd' {
+            recovery_key(&mut host, 'u').await;
+            assert!(display(&mut host, 110, 28).contains("Ctrl+D move to draft"));
+        }
+        match case {
+            "checkout" => host.checkout_owner = Arc::new(()),
+            "queue" => host.state.followups.pause(),
+            "policy" => fixture.write_global_config("[permissions]\nread=\"deny\"\n"),
+            _ => unreachable!(),
+        }
+        recovery_key(&mut host, action).await;
+        assert_eq!(host.session_id, id);
+        assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+        assert_eq!(fixture.read_workspace_file("kept.txt"), "prior edit");
+        assert!(host.state.composer.is_empty() && host.turn_redo.is_none());
+        assert_eq!(provider.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn session_undo_preserves_fork_only_review_for_interrupted_thinking_and_attachments() {
+    for (mini, media) in [(Some(20), true), (None, false)] {
+        let (provider, _f, mut host, stored) = if media {
+            interrupt_with_files(mini, "", "tray").await
+        } else {
+            interrupt_real_stream(mini, "unchanged").await
+        };
+        let id = host.session_id;
+        undo_profile(&mut host);
+        assert!(show_interrupted_undo(&mut host));
+        physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await;
+        let page = display(&mut host, 110, 28);
+        assert!(page.contains("Ctrl+Y fork") && !page.contains("Ctrl+U review undo"));
+        assert!(!page.contains("PRIVATE_REASONING") && !page.contains("iVBOR"));
+        recovery_key(&mut host, 'u').await;
+        recovery_key(&mut host, 'd').await;
+        assert_eq!(host.session_id, id);
+        assert!(host.state.composer.is_empty() && !host.state.has_files());
+        assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+        assert_eq!(provider.turn_requests().len(), 1);
+        host.runtime.shutdown().await;
+        provider.shutdown();
+    }
 }
 
 #[tokio::test]

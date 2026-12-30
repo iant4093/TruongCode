@@ -1242,6 +1242,86 @@ async fn retry_after_429_then_success_uses_two_attempts() {
     assert_eq!(requests[1].header("x-api-key"), Some(API_KEY));
 }
 
+fn limit_error(code: &str) -> Value {
+    json!({
+        "type":"error",
+        "error":{
+            "type":"rate_limit_error",
+            "message":"PRIVATE reached a limit",
+            "details":{"error_code":code},
+        }
+    })
+}
+
+#[tokio::test]
+async fn anthropic_spending_limits_refuse_replay_even_with_a_zero_retry_hint() {
+    for code in [
+        "contract_spend_limit_reached",
+        "enforced_spend_limit_reached",
+    ] {
+        let turn = CassetteTurn {
+            status: 429,
+            headers: HashMap::from([("retry-after-ms".into(), "0".into())]),
+            sse_frames: vec![limit_error(code).to_string()],
+        };
+        let mut requests = private_attachment_requests();
+        requests.push(request("claude", vec![user_message(1, "test")], 256));
+        let count = requests.len();
+        let server = MockServer::start(vec![turn; count]).await;
+        let provider = provider_for(&server, API_KEY);
+        for req in requests {
+            let error = open_error(&provider, req).await;
+            assert!(!error.is_retryable());
+            assert!(
+                error.to_string().contains("spending limit reached"),
+                "{error:?}"
+            );
+            assert!(!error.to_string().contains("PRIVATE"));
+        }
+        assert_eq!(server.request_count(), count);
+    }
+
+    let mut turns = load_cassette("retry_429_then_ok.jsonl");
+    turns[0].sse_frames = vec![limit_error("ramp_limit_exceeded").to_string()];
+    let server = MockServer::start(turns).await;
+    let provider = provider_for(&server, API_KEY);
+    let stream = provider
+        .stream(request("claude", vec![user_message(1, "test")], 256))
+        .await
+        .unwrap();
+    assert!(matches!(
+        collect_ok(stream).await.last(),
+        Some(StreamChunk::Done { .. })
+    ));
+    assert_eq!(server.request_count(), 2);
+}
+
+#[tokio::test]
+async fn anthropic_spending_stream_error_preserves_usage_without_echoing_details() {
+    let mut event = limit_error("enforced_spend_limit_reached");
+    event["usage"] = json!({"input_tokens":9, "output_tokens":5});
+    let turn = CassetteTurn {
+        status: 200,
+        headers: HashMap::new(),
+        sse_frames: vec![format!("event: error\ndata: {event}\n\n")],
+    };
+    let mut requests = private_attachment_requests();
+    requests.push(request("claude", vec![user_message(1, "test")], 256));
+    let count = requests.len();
+    let server = MockServer::start(vec![turn; count]).await;
+    let provider = provider_for(&server, API_KEY);
+    for req in requests {
+        let items = collect(provider.stream(req).await.unwrap()).await;
+        assert!(
+            matches!(items.as_slice(),[Ok(StreamChunk::Usage(u)),Err(ProviderError::Stream{message})]
+            if u.input_tokens==9 && u.output_tokens==5 && message.contains("spending limit reached")),
+            "{items:?}"
+        );
+        assert!(!format!("{items:?}").contains("PRIVATE"));
+    }
+    assert_eq!(server.request_count(), count);
+}
+
 #[tokio::test]
 async fn rate_limited_requests_stop_after_three_retries() {
     let server = MockServer::start(load_cassette("retry_429_exhausted.jsonl")).await;

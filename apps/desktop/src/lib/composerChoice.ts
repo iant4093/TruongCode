@@ -13,6 +13,8 @@ function name(item: PopupItem): string {
     case 'agent': return item.agent.name;
     case 'session': return item.session.id;
     case 'attachment': return item.choice.attachment.id;
+    case 'project':
+    case 'model': return item.id;
     case 'file':
     case 'directory': return item.path;
   }
@@ -67,6 +69,9 @@ function sameTarget(current: PopupItem, prior: PopupItem): boolean {
       // Staged objects belong to this draft. Never serialize their payloads.
       return prior.kind === 'attachment' && current.choice.attachment === prior.choice.attachment &&
         current.choice.label === prior.choice.label;
+    case 'project':
+    case 'model':
+      return prior.kind === current.kind && current.text === prior.text;
     case 'file':
     case 'directory':
       return true;

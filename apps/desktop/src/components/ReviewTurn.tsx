@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight, Maximize2, Minimize2 } from 'lucide-react';
-import type { EffectiveKeymap } from '../lib/keymap';
+import { reviewExpansionShortcut, type EffectiveKeymap } from '../lib/keymap';
+import { shortcutTitle } from '../lib/view';
 import { canStepReview, reviewFileKeys, stepReviewFile, stepReviewHunk } from '../lib/reviewKeys';
 import { hunkPages, type HunkStep } from '../lib/reviewHunks';
 import { ReviewHunkButtons } from './ReviewHunks';
@@ -191,6 +192,7 @@ export function ReviewTurn({ children, review, workspace, expanded, expand, clos
       panel.current?.querySelector<HTMLElement>('[data-review-source="turn"]')?.focus({ preventScroll: true });
     }
   }, []);
+  const widthKey = reviewExpansionShortcut(keymap);
   const title = expanded ? 'Restore review' : 'Expand review';
   return (
     <section ref={panel} className="dock-panel review-panel review-turn" id="dock-panel-review"
@@ -215,7 +217,8 @@ export function ReviewTurn({ children, review, workspace, expanded, expand, clos
         {children}
         <ReviewFindButton find={find} />
         <button type="button" className="icon-button review-action review-expand-action"
-          aria-label={title} title={title} aria-pressed={expanded} onClick={() => expand(!expanded)}>
+          aria-label={title} title={shortcutTitle(title, widthKey?.hint ?? '')} aria-keyshortcuts={widthKey?.aria}
+          aria-pressed={expanded} onClick={() => expand(!expanded)}>
           {expanded ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
         </button>
       </div>

@@ -6,6 +6,7 @@
 // `Composer.tsx` (popup rendering) and `App.tsx` (command execution).
 
 import type { AttachmentChoice } from './attachmentMentions';
+import type { CatalogMention } from './catalogMentions';
 import type {
   AgentOption,
   ComposerCommand,
@@ -71,6 +72,8 @@ export const MENTION_GROUP_LABELS = {
   agent: 'Agents',
   session: 'Sessions',
   file: 'Files',
+  project: 'Projects',
+  model: 'Models',
 } as const;
 
 /** Placeholder for the workbench composer, matching opencode's prompt. */
@@ -379,13 +382,14 @@ export function filterSkills<T extends MentionSkill>(
   return ranked.slice(0, limit).map((entry) => entry.skill);
 }
 
-/** One selectable `@` popup row: a skill, a custom primary agent, a session or a workspace file. */
+/** Actionable rows precede informational text in the `@` menu. */
 export type MentionItem =
   | { kind: 'attachment'; choice: AttachmentChoice }
   | { kind: 'skill'; skill: MentionSkill }
   | { kind: 'agent'; agent: AgentOption }
   | { kind: 'session'; session: HomeSession }
-  | { kind: 'file'; path: string };
+  | { kind: 'file'; path: string }
+  | CatalogMention;
 
 /**
  * One rendered `@` popup section. `start` is the flat keyboard-index of the
@@ -496,9 +500,8 @@ export function buildMentionItems(
 }
 
 /**
- * Split a flat [`buildMentionItems`] list into contiguous `Skills` / `Agents` /
- * `Sessions` / `Files` sections (empty groups are omitted) with the flat index
- * where each starts.
+ * Split actions followed by informational text into the visible sections
+ * with their flat keyboard indices. Empty groups are omitted.
  */
 export function groupMentionItems(items: readonly MentionItem[]): MentionGroup[] {
   const groups: MentionGroup[] = [];
@@ -528,6 +531,14 @@ export function groupMentionItems(items: readonly MentionItem[]): MentionGroup[]
   const files = items.filter((item): item is Extract<MentionItem, { kind: 'file' }> => item.kind === 'file');
   if (files.length > 0) {
     groups.push({ kind: 'file', label: MENTION_GROUP_LABELS.file, start, items: files });
+    start += files.length;
+  }
+  for (const kind of ['project', 'model'] as const) {
+    const rows = items.filter(item => item.kind === kind);
+    if (rows.length > 0) {
+      groups.push({ kind, label: MENTION_GROUP_LABELS[kind], start, items: rows });
+      start += rows.length;
+    }
   }
   return groups;
 }
@@ -580,16 +591,17 @@ export function stepMentionIndex(active: number, delta: number, count: number): 
  * that the runtime system-prompt guidance tells the model to load with the
  * `skill` tool. Session mentions pass `session:<uuid>`, inserting
  * `@session:<uuid> ` (plain prompt text; the runtime never expands the other
- * session's transcript).
+ * session's transcript). Catalog rows insert their reviewed text verbatim
+ * without the trigger, so it cannot become a workspace mention.
  */
 export function applyMention(
   draft: string,
   mention: Pick<MentionSpan, 'start' | 'end'>,
-  path: string,
+  target: string | CatalogMention,
 ): { value: string; caret: number } {
   const start = Math.max(0, Math.min(draft.length, mention.start));
   const end = Math.max(start, Math.min(draft.length, mention.end));
-  const insertion = `@${path} `;
+  const insertion = typeof target === 'string' ? `@${target} ` : target.text + ' ';
   return {
     value: `${draft.slice(0, start)}${insertion}${draft.slice(end)}`,
     caret: start + insertion.length,

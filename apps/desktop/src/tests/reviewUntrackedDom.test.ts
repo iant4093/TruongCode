@@ -87,6 +87,22 @@ afterEach(() => {
   expect(props.onQuote).not.toHaveBeenCalled();
 });
 
+it('shares the Review width shortcut and responsive control in an untracked folder', async () => {
+  props.keymap = effectiveKeymap({ expandReview: ['F8'] }, false);
+  await choose();
+  await key(input(), 'Enter');
+  const width = container.querySelector<HTMLButtonElement>('.review-untracked .review-expand-action')!;
+  expect(width.title).toBe('Expand Review (F8)');
+  expect(width.getAttribute('aria-keyshortcuts')).toBe('F8');
+  await click(width);
+  expect(width.title).toBe('Collapse Review (F8)');
+  await render({ keymap: effectiveKeymap({ expandReview: [] }, false) });
+  expect(width.isConnected).toBe(true);
+  expect(width.getAttribute('aria-keyshortcuts')).toBeNull();
+  expect(width.title).toBe('');
+  expect(reads()).toHaveLength(1);
+});
+
 it('uses only explicit selection, reviews visible file contents and returns to the broad source deliberately', async () => {
   await choose();
   const count = global().length;

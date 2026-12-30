@@ -51,15 +51,20 @@ impl PartialEq for ReuseOrigin {
 impl Eq for ReuseOrigin {}
 
 impl Preview {
+    fn safe_interrupted_media(&self, protected: &ProtectedValues) -> bool {
+        let redactor = protected.output_redactor();
+        self.reusable_media()
+            && std::iter::once(self.text.as_ref())
+                .chain(self.files.iter().map(String::as_str))
+                .all(|value| {
+                    !protected.contains_diff_value(value) && redactor.redact(value) == value
+                })
+    }
+
     fn reusable_media(&self) -> bool {
         self.before.is_some()
             && !self.files.is_empty()
-            && crate::tui::find::timeline::reusable_prompt_text(&self.text)
-            && !self.text.contains(['@', '$', '\u{fffd}', '\u{00ad}'])
-            && !self
-                .text
-                .lines()
-                .any(|line| line.trim_start().starts_with(['/', '!']))
+            && crate::tui::fork_picker::plain_media_text(&self.text)
     }
 }
 
@@ -388,15 +393,42 @@ impl Host {
         &self,
         prompt: &Source,
     ) -> Result<Box<Picker>, &'static str> {
+        self.checked_prompt_fork(prompt, 0, |_| true)
+    }
+
+    pub(super) fn checked_prompt_fork(
+        &self,
+        prompt: &Source,
+        file_count: usize,
+        current: impl FnOnce(&[Message]) -> bool,
+    ) -> Result<Box<Picker>, &'static str> {
         let id = prompt.message.ok_or(STALE)?;
         let source = self.fork_source(self.session_id)?;
         let protected = self.fork_protected()?;
         let (review, messages) = self.reviewed_messages(&source)?;
+        if !current(&messages) {
+            return Err(STALE);
+        }
         let mut selected = messages.iter().filter(|m| m.id == id);
         let row = selected.next().ok_or(STALE)?;
+        let parts = match row.parts.as_slice() {
+            [MessagePart::Text { text }, files @ ..]
+                if text == prompt.text.as_str() && !text.is_empty() =>
+            {
+                files
+            }
+            files if file_count > 0 && prompt.text.is_empty() => files,
+            _ => return Err(STALE),
+        };
         if selected.next().is_some()
             || row.session_id != source.id
-            || !matches!(row.parts.as_slice(),[MessagePart::Text{text}] if text==prompt.text.as_str())
+            || parts.len() != file_count
+            || !parts.iter().all(|part| match part {
+                MessagePart::Image { name, .. } | MessagePart::Document { name, .. } => {
+                    &safe_name(name.as_deref()) == name
+                }
+                _ => false,
+            })
         {
             return Err(STALE);
         }
@@ -413,12 +445,20 @@ impl Host {
         let row = menu
             .rows
             .iter()
-            .find(|r| r.before == Some(id) && r.available && r.files == 0)
+            .find(|r| r.before == Some(id) && r.available && r.files == file_count)
             .ok_or(STALE)?
             .clone();
-        let (preview, _) = stage(messages, &row, &protected)?;
-        if preview.text.as_ref() != prompt.text.as_str() || !preview.files.is_empty() {
+        let (preview, files) = stage(messages, &row, &protected)?;
+        if preview.text.as_ref() != prompt.text.as_str() || preview.files.len() != file_count {
             return Err(STALE);
+        }
+        if file_count > 0 {
+            validate_model_attachments(&self.runner.config().model, files.iter())
+                .map_err(|_| INVALID)?;
+            if !preview.safe_interrupted_media(&protected) {
+                return Err(INVALID);
+            }
+            menu.review_media(&preview);
         }
         menu.rows = vec![row].into();
         menu.matches = vec![0];
@@ -457,10 +497,33 @@ impl Host {
             return Err(STALE);
         }
         let (preview, files) = stage(messages, row, &protected)?;
+        if menu.recovering_media() && !preview.safe_interrupted_media(&protected) {
+            return Err(INVALID);
+        }
         validate_model_attachments(&self.runner.config().model, files.iter()).map_err(|_| {
             "This model cannot accept the saved files. Choose a compatible model first."
         })?;
         Ok((preview, files))
+    }
+
+    pub(super) async fn confirm_interrupted_media(&mut self) {
+        let Overlay::Fork(menu) = &self.state.overlay else {
+            return;
+        };
+        if !menu.recovery_ready() || self.state.directory_blurred || self.state.picker_barrier {
+            return;
+        }
+        let mut menu = menu.clone();
+        self.state.suppress_repeat = true;
+        let result = self
+            .apply_fork_picker(&mut menu, Action::Confirm(Uuid::new_v4()))
+            .await;
+        self.interrupted_prompt = None;
+        if !matches!(result, Ok(true)) {
+            self.state.close_overlay();
+            self.state.push_notice(NoticeKind::Warning, STALE);
+        }
+        self.state.picker_barrier = true;
     }
 
     pub(super) async fn fork_picker_action(&mut self, session: Uuid, action: Action) {
@@ -473,7 +536,7 @@ impl Host {
         let Overlay::Fork(menu) = &mut self.state.overlay else {
             return;
         };
-        if menu.session != session || menu.armed.take() != Some(action) {
+        if menu.recovering_media() || menu.session != session || menu.armed.take() != Some(action) {
             return;
         }
         let mut menu = menu.clone();
@@ -505,7 +568,7 @@ impl Host {
             Action::Preview(_) if menu.preview.is_none() => {
                 menu.reset(None);
                 if preview.reusable_media() && self.reuse_current(menu) {
-                    menu.offer_reuse(&preview);
+                    menu.review_media(&preview);
                 }
                 menu.preview = Some(preview);
                 return Ok(false);
@@ -515,6 +578,9 @@ impl Host {
                     && !menu.confirming_reuse()
                     && menu.preview.as_ref() == Some(&preview) => {}
             _ => return Err(STALE),
+        }
+        if menu.command.as_deref() == Some("") && !self.interruption_fork_current(menu, &files) {
+            return Err(STALE);
         }
         self.check_fork_route(&source)?;
         let (fork, copied) = self
@@ -531,7 +597,11 @@ impl Host {
             return Ok(true);
         }
         if preview.before.is_some() {
-            if menu.command.as_deref() == Some("") {
+            if menu.recovering_media() && preview.text.is_empty() {
+                // Empty prompts have no text footer. The existing picker
+                // barrier waits for a fresh draft frame instead.
+                self.state.composer.set_external_prompt("");
+            } else if menu.command.as_deref() == Some("") {
                 self.unsent_rewind_prompt(&preview.text);
             } else {
                 self.state.composer.set_text(&preview.text);
@@ -540,7 +610,11 @@ impl Host {
             self.state.note_staged_files();
             self.state.push_notice(
                 NoticeKind::Success,
-                "Fork opened. Edit the restored prompt before sending.",
+                if menu.recovering_media() && preview.text.is_empty() {
+                    "Fork opened. Review the restored files before sending."
+                } else {
+                    "Fork opened. Edit the restored prompt before sending."
+                },
             );
         } else {
             self.state.push_notice(

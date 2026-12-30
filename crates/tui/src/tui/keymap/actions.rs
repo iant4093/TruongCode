@@ -9,6 +9,17 @@ use crate::tui::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
+impl super::Keymap {
+    pub(in crate::tui) fn has_turn_undo(&self) -> bool {
+        self.get(Action::UndoTurn)
+            .is_some_and(|binding| !binding.keys.is_empty())
+    }
+
+    pub(in crate::tui) fn undo_binding(&self, key: KeyEvent, leader: bool) -> bool {
+        self.bound(Stroke::pressed(key, leader)) == Some(Action::UndoTurn)
+    }
+}
+
 impl AppState {
     pub(in crate::tui) fn completion_skill_hint(&self) -> Option<String> {
         if !self.skills_from_completion() {

@@ -1165,6 +1165,19 @@ describe('ReviewPanel — last turn', () => {
   });
   afterEach(() => { vi.unstubAllGlobals(); });
 
+  it('updates the Last turn width shortcut and removes stale hints after unbinding', async () => {
+    const button = () => last()!.querySelector<HTMLButtonElement>('.review-expand-action')!;
+    expect(button().getAttribute('aria-keyshortcuts')).toBeNull();
+    await rerender({ keymap: effectiveKeymap({ expandReview: ['F8', 'F9'] }, true) });
+    expect(button().title).toBe('Expand review (F8)');
+    expect(button().getAttribute('aria-keyshortcuts')).toBe('F8 F9');
+    act(() => button().click());
+    expect(button().title).toBe('Restore review (F8)');
+    await rerender({ keymap: effectiveKeymap({ expandReview: [] }, true) });
+    expect(button().title).toBe('Restore review');
+    expect(button().getAttribute('aria-keyshortcuts')).toBeNull();
+  });
+
   const findInput = () => container.querySelector<HTMLInputElement>('.review-turn .review-find-bar .find-input');
   const savedBody = () => container.querySelector<HTMLElement>('.review-turn-body')!;
   function key(target: HTMLElement, key: string, modifiers?: KeyboardEventInit) {

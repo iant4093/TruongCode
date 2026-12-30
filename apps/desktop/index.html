@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-awaiting-history>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -7,12 +7,16 @@
     <meta name="theme-color" content="#202020" />
     <title>TruongCode</title>
     <style>
-      /* Paint the Codex Dark canvas before the first stylesheet chunk lands. */
+      /* The native backdrop owns the window until its history is known. */
       html,
       body {
         margin: 0;
-        background: #202020;
-        color: #ededed;
+        background: var(--surface-main, #202020);
+        color: var(--text-primary, #ededed);
+      }
+      html[data-awaiting-history],
+      html[data-awaiting-history] body {
+        background: transparent;
       }
     </style>
   </head>

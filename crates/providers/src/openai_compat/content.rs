@@ -76,29 +76,40 @@ pub(super) fn fragments(parts: &[Value]) -> Vec<Fragment<'_>> {
         .collect()
 }
 
+/// A gateway can first stream visible reasoning as scalars and later
+/// repeat it in a signed block. A stream that started with structured
+/// chunks instead may keep interleaving those with scalar fallbacks.
+#[derive(Default)]
+pub(super) struct Reasoning {
+    scalar_seen: bool,
+    details_first: bool,
+}
+
 /// Ordered content wins over a flat alias. Direct DeepSeek needs the original
 /// scalar for replay, even if a summary also appears in reasoning_details.
-/// Other gateways keep their existing structured preference.
 pub(super) fn reasoning_alias(
     delta: &Map<String, Value>,
     fragments: &[Fragment<'_>],
-    seen: &mut bool,
+    source: &mut Reasoning,
     prefer_reasoning_content: bool,
 ) -> Option<String> {
     if fragments.iter().any(Fragment::is_reasoning) {
-        *seen = true;
+        source.scalar_seen = true;
         return None;
     }
     if prefer_reasoning_content {
         if let Some(native) = delta.get("reasoning_content").and_then(text) {
-            *seen = true;
+            source.scalar_seen = true;
             return Some(native.to_owned());
         }
     }
     let scalar = ["reasoning_content", "reasoning", "reasoning_text"]
         .iter()
         .find_map(|key| text(delta.get(*key)?));
-    *seen |= scalar.is_some();
+    if source.scalar_seen && !source.details_first {
+        return scalar.map(str::to_owned);
+    }
+    source.scalar_seen |= scalar.is_some();
     let details = delta
         .get("reasoning_details")
         .and_then(Value::as_array)
@@ -108,7 +119,7 @@ pub(super) fn reasoning_alias(
             let key = match part.get("type")?.as_str()? {
                 "reasoning.text" => "text",
                 "reasoning.summary" => "summary",
-                "summary" if !*seen => "summary",
+                "summary" if !source.scalar_seen => "summary",
                 _ => return None,
             };
             text(&part[key])
@@ -117,6 +128,7 @@ pub(super) fn reasoning_alias(
     if details.is_empty() {
         scalar.map(str::to_owned)
     } else {
+        source.details_first = true;
         Some(details)
     }
 }

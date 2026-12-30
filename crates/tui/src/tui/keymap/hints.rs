@@ -119,7 +119,7 @@ impl Keymap {
 
 impl AppState {
     /// Short UI labels have room for one complete, currently usable chord.
-    fn first_live_key(&self, keys: impl IntoIterator<Item = Stroke>) -> Option<String> {
+    pub(super) fn first_live_key(&self, keys: impl IntoIterator<Item = Stroke>) -> Option<String> {
         let prefix = self.leader_label();
         let prefix = prefix.split(" / ").next()?;
         let prefix = prefix.strip_suffix("/F11").unwrap_or(prefix);

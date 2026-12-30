@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { isTauri } from './lib/tauri';
+import { paintStartupTheme } from './lib/theme';
 import { bindHistoryStorage } from './lib/historyNamespace';
 import { observeMousePosition } from './lib/mousePosition';
 import './styles/theme.css';
@@ -26,6 +27,7 @@ async function mount() {
   // contract.ts transitively imports state modules. This one startup call
   // must finish first, even when opening a detached view.
   await bindHistoryStorage(() => native ? invoke('history_namespace') : Promise.resolve(null));
+  document.documentElement.removeAttribute('data-awaiting-history');
   if (chat || label === 'main') observeMousePosition();
   if (chat) {
     const { ChatWindow } = await import('./components/ChatWindow');
@@ -37,16 +39,23 @@ async function mount() {
     root.render(<React.StrictMode><SettingsWindow /></React.StrictMode>);
     return;
   }
-  // Apply the persisted width before the first React paint.
-  const [{ loadSidebarWidth }, { App }] = await Promise.all([import('./lib/sidebarLayout'), import('./App')]);
+  // The workbench may take several frames to load. A detached window must
+  // never read the workbench's saved preferences to choose its canvas.
+  const stopStartupTheme = paintStartupTheme(document.documentElement);
+  const [{ loadSidebarWidth }, { App }] = await Promise.all([
+    import('./lib/sidebarLayout'), import('./App'),
+  ]).finally(stopStartupTheme);
   document.documentElement.style.setProperty(
     '--sidebar-width', loadSidebarWidth(undefined, window.innerWidth) + 'px',
   );
   root.render(<React.StrictMode><App /></React.StrictMode>);
 }
 
-void mount().catch(() => root.render(
-  <div className="content-viewport" role="alert">
-    Could not start this window. <button type="button" className="button" onClick={() => window.location.reload()}>Try again</button>
-  </div>,
-));
+void mount().catch(() => {
+  document.documentElement.removeAttribute('data-awaiting-history');
+  root.render(
+    <div className="content-viewport" role="alert">
+      Could not start this window. <button type="button" className="button" onClick={() => window.location.reload()}>Try again</button>
+    </div>,
+  );
+});

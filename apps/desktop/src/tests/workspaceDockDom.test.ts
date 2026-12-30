@@ -18,8 +18,11 @@ import { FILE_TABS_KEY, loadFileTabs } from '../lib/fileTabs';
 import { App } from '../App';
 import { getContextMenuRequest } from '../components/ContextMenu';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { PROJECT_NAMES_KEY } from '../lib/projectNames';
 import { paletteSettings } from '../lib/settingsSearch';
-import { CHILD_SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
+import {
+  CHILD_SESSION_ID, SESSION_ID_2, assistantMessage, session, snapshot, toolCallPart, toolMessage, toolResultPart, userMessage,
+} from './fixtures';
 import { BrowserPanel } from '../components/BrowserHost';
 import { FilesPanel } from '../components/FilesPanel';
 import { Inspector } from '../components/Inspector';
@@ -40,7 +43,7 @@ import {
   type WorkspaceDockState,
   type WorkspaceDockTab,
 } from '../lib/workspaceDock';
-import type { PendingQuestion, SessionReview } from '../contract';
+import type { PendingQuestion, ProjectDto, SessionReview } from '../contract';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -57,9 +60,10 @@ vi.mock('@tauri-apps/api/event', () => ({
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
-  return { ...actual, reviewChanges: vi.fn(), listWorkspaceTree: vi.fn() };
+  return { ...actual, reviewChanges: vi.fn(), listWorkspaceTree: vi.fn(),
+    pickWorkspaceFile: vi.fn(), workspaceRelativePath: vi.fn() };
 });
-import { listWorkspaceTree, reviewChanges } from '../contract';
+import { listWorkspaceTree, pickWorkspaceFile, reviewChanges, workspaceRelativePath } from '../contract';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -362,13 +366,14 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
   });
 
   async function mount(enabled: boolean, initial: string | null = SESSION_ID, createdWorkspace = workspace,
-    keymapOverrides?: Record<string, string[]>) {
+    keymapOverrides?: Record<string, string[]>, projects: ProjectDto[] = [], messages?: ReturnType<typeof snapshot>['messages']) {
     localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ rememberChatPanels: enabled, keymapOverrides }));
     function display(id: string | null) {
       const active = [...roots, child].find((row) => row.id === id) ?? null;
       return snapshot({
         session: active, sessions: [...roots, child], workspace_path: workspace,
-        messages: active ? [userMessage('request', 'Inspect this file', 1, active.id)] : [],
+        messages: active?.id === SESSION_ID && messages ? messages
+          : active ? [userMessage('request', 'Inspect this file', 1, active.id)] : [],
       });
     }
     let shown = display(initial);
@@ -380,10 +385,10 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
           shown = display(args.sessionId);
           return shown;
         case 'send_prompt': return { session_id: fresh, created_workspace: createdWorkspace };
-        case 'get_home_overview': return { workspace_path: workspace, projects: [], sessions: [] };
+        case 'get_home_overview': return { workspace_path: workspace, projects, sessions: [] };
         case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+        case 'list_projects': return projects;
         case 'list_empty_sessions':
-        case 'list_projects':
         case 'pending_questions':
         case 'pending_secret_requests': return [];
         default: throw new Error('Unexpected request ' + name);
@@ -409,6 +414,38 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text);
     field.dispatchEvent(new Event('input', { bubbles: true }));
   });
+
+  it.each(['accept', 'alias', 'removed', 'replaced', 'collision'])(
+    'checks the project switcher listing and local name before completing a project reference (%s)', async reason => {
+      const path = '/secret-location/hidden-basename';
+      const projects = [workspace, path].map((path, index) => ({
+        path, name: index ? 'Original label' : 'This project', session_count: 2, updated_at: 1,
+      }));
+      const names = (alias: string) => localStorage.setItem(PROJECT_NAMES_KEY,
+        JSON.stringify([[path, alias], ['/absent', 'Atlas missing']]));
+      names('Atlas client');
+      await mount(false, SESSION_ID, workspace, undefined, projects);
+      const input = element('.composer-input') as HTMLTextAreaElement;
+      await typeDraft(input, 'Compare @atlas');
+      await settle();
+      const row = element('.composer-popup [data-mention-kind="project"]');
+      expect(row.getAttribute('aria-label')).toBe('Project “Atlas client”');
+      expect(element('.composer-popup').innerHTML).not.toMatch(/secret-location|hidden-basename|Original label|Atlas missing/);
+      if (reason === 'removed') projects.pop();
+      if (reason === 'replaced') projects[1] = { ...projects[1]!, path: '/different', name: 'Atlas client' };
+      if (reason === 'collision') projects.push({ ...projects[1]!, path: '/different', name: 'ATLAS CLIENT' });
+      if (reason === 'alias') {
+        names('Atlas renamed');
+        act(() => { window.dispatchEvent(new StorageEvent('storage', { key: PROJECT_NAMES_KEY })); });
+        expect(input.hasAttribute('aria-activedescendant')).toBe(false);
+      }
+      const before = native.invoke.mock.calls.length;
+      press(input, 'Enter');
+      expect(input.value).toBe(reason === 'accept' ? 'Compare Project “Atlas client” ' : 'Compare @atlas');
+      expect(native.invoke.mock.calls.slice(before)).toEqual([]);
+      expect(document.activeElement).toBe(input);
+      expect(vi.mocked(listWorkspaceTree)).not.toHaveBeenCalled();
+    });
 
   async function previewTree(width = MIN_TREE_PREVIEW_WIDTH, holdFirst = false) {
     const resize = responsiveDock();
@@ -905,6 +942,314 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     expect(field.closest('[inert]')).toBeNull();
   });
 
+  async function switchToReview(target: HTMLElement) {
+    await act(async () => {
+      target.focus();
+      target.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'R', code: 'KeyR', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(state()[1]).toBe('review');
+  }
+
+  it.each(['tab', 'row'])('moves focus from the old Files %s to the newly selected Review tab', async origin => {
+    const resize = responsiveDock();
+    if (origin === 'row') await resize(940);
+    await mount(false);
+    await activate('[aria-label="Open Files tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    const target = origin === 'tab' ? tabButton('files') : element('[data-tree-path="README.md"]');
+    await switchToReview(target);
+    expect(document.activeElement === tabButton('review')).toBe(true);
+    expect(document.activeElement?.closest('[inert], [hidden]')).toBeNull();
+    press(document.activeElement!, 'ArrowLeft');
+    await settle();
+    expect(state()[1]).toBe('files');
+    expect(document.activeElement).toBe(tabButton('files'));
+    press(document.activeElement!, 'ArrowRight');
+    await settle();
+    expect(state()[1]).toBe('review');
+    expect(document.activeElement).toBe(tabButton('review'));
+  });
+
+  it('retains focus for a rebound Review function key from the Files filter', async () => {
+    await mount(false, SESSION_ID, workspace, { toggleReview: ['F8'] });
+    await activate('[aria-label="Open Files tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    const filter = element('input[aria-label="Filter workspace files"]');
+    filter.focus();
+    press(filter, 'F8');
+    await settle();
+    expect(state()[1]).toBe('review');
+    expect(document.activeElement).toBe(tabButton('review'));
+  });
+
+  it('keeps focus in the visible editor and lower split across unrelated panel commands', async () => {
+    await splitFiles();
+    const draft = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(draft, 'Keep editing');
+    await switchToReview(draft);
+    expect(document.activeElement).toBe(draft);
+    expect(draft.value).toBe('Keep editing');
+    await activate('#dock-tab-files');
+    const grip = element('.dock-split-grip');
+    await switchToReview(grip);
+    expect(document.activeElement).toBe(grip);
+    expect(panel('inspector').hidden).toBe(false);
+  });
+
+  it('keeps the selected tab focused when a Review note prevents a Files switch', async () => {
+    await mount(false);
+    await activate('[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Leave this open');
+    tabButton('review').focus();
+    press(tabButton('review'), 'ArrowLeft');
+    await settle();
+    expect(state()[1]).toBe('review');
+    expect(document.activeElement === tabButton('review')).toBe(true);
+    expect(note.value).toBe('Leave this open');
+    expect(listWorkspaceTree).not.toHaveBeenCalled();
+  });
+
+  async function promptShortcut(options: KeyboardEventInit = {}) {
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'X', code: 'KeyX', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true, ...options,
+      }));
+    });
+  }
+
+  async function promptCommand(label: string) {
+    await shortcut('k', 'KeyK');
+    await activate('[role="option"][aria-label="' + label + '"]');
+  }
+
+  it.each(['narrow', 'expanded'])('reveals each requested prompt mode behind the %s dock', async mode => {
+    const resize = responsiveDock();
+    if (mode === 'narrow') await resize(940);
+    await mount(false);
+    await typeDraft(element('.composer-input') as HTMLTextAreaElement, 'Chat draft');
+    const cover = async () => {
+      await activate(mode === 'narrow' ? '[aria-label="Open Files tab"]' : '[aria-label="Open Review tab"]');
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await flushTimer();
+      if (mode === 'expanded') await activate('[data-testid="review-expand-action"]');
+      expect(element('.composer-input').closest('[inert]')).toBeTruthy();
+    };
+    await cover();
+    await promptShortcut({ repeat: true });
+    await promptShortcut({ isComposing: true });
+    expect(element('.shell-composer')).toBeNull();
+    expect(state()[0]).toBe('open');
+    if (mode === 'narrow') await promptShortcut();
+    else await promptCommand('Enter shell mode');
+    const shell = element('[aria-label="Local shell command"]') as HTMLTextAreaElement;
+    expect(state()[0]).toBe('closed');
+    expect(document.activeElement).toBe(shell);
+    expect(shell.closest('[inert]')).toBeNull();
+    await typeDraft(shell, 'unfinished local command');
+    await cover();
+    if (mode === 'narrow') await promptCommand('Return to chat');
+    else await promptShortcut();
+    const draft = element('.composer-input') as HTMLTextAreaElement;
+    expect(state()[0]).toBe('closed');
+    expect(document.activeElement).toBe(draft);
+    expect(draft.value).toBe('Chat draft');
+    expect(draft.closest('[inert]')).toBeNull();
+    expect(JSON.stringify(localStorage)).not.toContain('unfinished local command');
+    expect(native.invoke.mock.calls.some(([name]) => ['send_prompt', 'run_session_shell'].includes(name))).toBe(false);
+  });
+
+  it('protects the pending Review comment and the covered draft from prompt mode changes', async () => {
+    const resize = responsiveDock();
+    await resize(940);
+    await mount(false);
+    const draft = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(draft, 'My draft');
+    await activate('.dock-trigger[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Keep this note');
+    await promptShortcut();
+    expect(element('.composer-input')).toBe(draft);
+    await promptCommand('Toggle prompt mode');
+    await act(async () => { await new Promise<void>(done => requestAnimationFrame(() => done())); });
+    expect(document.activeElement).toBe(note);
+    expect(note.value).toBe('Keep this note');
+    expect(draft.value).toBe('My draft');
+    expect(element('.composer-input')).toBe(draft);
+    expect(element('.shell-composer')).toBeNull();
+    expect(state()[0]).toBe('open');
+    expect(native.invoke.mock.calls.some(([name]) => ['send_prompt', 'run_session_shell'].includes(name))).toBe(false);
+  });
+
+  async function coveredPicker(expanded = false, edit = false) {
+    const resize = responsiveDock();
+    if (!expanded) await resize(940);
+    await mount(false);
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, 'Keep this draft');
+    field.setSelectionRange(5, 9, expanded ? 'forward' : 'backward');
+    await activate(expanded ? '[aria-label="Open Review tab"]' : '[aria-label="Open Files tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    if (expanded) await activate('[data-testid="review-expand-action"]');
+    expect(field.closest('[inert]')).toBeTruthy();
+    if (edit) {
+      await activate('[data-review-comment-button]');
+      await typeDraft(element('[data-review-comment-input]') as HTMLTextAreaElement, 'Pending');
+    }
+    vi.mocked(pickWorkspaceFile).mockReset().mockResolvedValue('/work/demo/src/main.ts');
+    vi.mocked(workspaceRelativePath).mockReset().mockResolvedValue('src/main.ts');
+    return field;
+  }
+
+  it.each(['narrow', 'expanded'])('inserts a picked path visibly beside the %s selection in one undo', async mode => {
+    const expanded = mode === 'expanded';
+    const field = await coveredPicker(expanded);
+    if (expanded) await promptCommand('Attach file…');
+    else await shortcut('u', 'KeyU');
+    expect(pickWorkspaceFile).toHaveBeenCalledOnce();
+    expect(workspaceRelativePath).toHaveBeenCalledWith('/work/demo/src/main.ts');
+    expect(state()[0]).toBe('closed');
+    expect(field.closest('[inert]')).toBeNull();
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe(expanded ? 'Keep this @src/main.ts  draft' : 'Keep @src/main.ts this draft');
+    // jsdom has no native edit history. Supply the WebView's undo events
+    // and verify that the original selection is recovered by the editor.
+    const previous = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    const undo = vi.fn(() => {
+      const event = { inputType: 'historyUndo', bubbles: true, cancelable: true };
+      field.dispatchEvent(new InputEvent('beforeinput', event));
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Keep this draft');
+      field.dispatchEvent(new InputEvent('input', event));
+      return true;
+    });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: undo });
+    try {
+      press(field, 'z', { code: 'KeyZ', ctrlKey: true });
+      expect(undo).toHaveBeenCalledExactlyOnceWith('undo');
+    } finally {
+      if (previous) Object.defineProperty(document, 'execCommand', previous);
+      else Reflect.deleteProperty(document, 'execCommand');
+    }
+    expect(field.value).toBe('Keep this draft');
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([5, 9, expanded ? 'forward' : 'backward']);
+    expect(native.invoke.mock.calls.some(([name]) => ['send_prompt', 'read_workspace_file'].includes(name))).toBe(false);
+  });
+
+  it('keeps picker undo local after searching the palette', async () => {
+    const field = await coveredPicker();
+    const previous = Object.getOwnPropertyDescriptor(document, 'queryCommandEnabled');
+    const mixed = vi.fn(() => true);
+    Object.defineProperty(document, 'queryCommandEnabled', { configurable: true, value: mixed });
+    try {
+      await promptCommand('Attach file…');
+      expect(mixed).toHaveBeenCalledWith('undo');
+      expect(field.value).toBe('Keep @src/main.ts this draft');
+      press(field, 'z', { code: 'KeyZ', ctrlKey: true });
+      expect(field.value).toBe('Keep this draft');
+      expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([5, 9, 'backward']);
+      press(field, 'y', { code: 'KeyY', ctrlKey: true });
+      expect(field.value).toBe('Keep @src/main.ts this draft');
+    } finally {
+      if (previous) Object.defineProperty(document, 'queryCommandEnabled', previous);
+      else Reflect.deleteProperty(document, 'queryCommandEnabled');
+    }
+  });
+
+  it('retires an open picker before resolving a path for another chat', async () => {
+    const field = await coveredPicker();
+    let finish!: (path: string) => void;
+    vi.mocked(pickWorkspaceFile).mockReturnValueOnce(new Promise<string>(done => { finish = done; }));
+    await shortcut('u', 'KeyU');
+    expect(pickWorkspaceFile).toHaveBeenCalledOnce();
+    await choose(SESSION_ID_2);
+    expect(activeChat()).toBe(SESSION_ID_2);
+    const next = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(next, 'New chat');
+    await act(async () => finish('/work/demo/old.ts'));
+    expect(workspaceRelativePath).not.toHaveBeenCalled();
+    expect(field.value).toBe('Keep this draft');
+    expect(next.value).toBe('New chat');
+    expect(document.activeElement).toBe(next);
+  });
+
+  it('does not turn a private prompt into a file mention', async () => {
+    await mount(false);
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, '/goal stay private');
+    await shortcut('u', 'KeyU');
+    expect(pickWorkspaceFile).not.toHaveBeenCalled();
+    expect(field.value).toBe('/goal stay private');
+    expect(JSON.stringify(localStorage)).not.toContain('stay private');
+  });
+
+  it('leaves the covering Files tab and selection intact on picker cancellation and rejection', async () => {
+    const field = await coveredPicker();
+    vi.mocked(pickWorkspaceFile).mockResolvedValueOnce(null);
+    await shortcut('u', 'KeyU');
+    expect(workspaceRelativePath).not.toHaveBeenCalled();
+    vi.mocked(workspaceRelativePath).mockRejectedValueOnce(new Error('local reason'));
+    await shortcut('u', 'KeyU');
+    expect(workspaceRelativePath).toHaveBeenCalledOnce();
+    expect(state()[0]).toBe('open');
+    expect(document.activeElement).toBe(tabButton('files'));
+    expect(field.value).toBe('Keep this draft');
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([5, 9, 'backward']);
+  });
+
+  it.each(['selection', 'draft', 'palette', 'dock'])('discards the picker result after a %s change', async change => {
+    const field = await coveredPicker();
+    let resolve!: (path: string) => void;
+    vi.mocked(workspaceRelativePath).mockReturnValueOnce(new Promise<string>(done => { resolve = done; }));
+    await shortcut('u', 'KeyU');
+    expect(workspaceRelativePath).toHaveBeenCalledOnce();
+    if (change === 'selection') field.setSelectionRange(0, 1);
+    if (change === 'draft') {
+      await typeDraft(field, 'another draft');
+      await typeDraft(field, 'Keep this draft');
+      field.setSelectionRange(5, 9, 'backward');
+      tabButton('files').focus();
+    }
+    if (change === 'palette') {
+      await shortcut('k', 'KeyK');
+      press(element('.palette-search-input'), 'Escape');
+      await flushTimer();
+      expect(element('.palette-panel')).toBeNull();
+    }
+    if (change === 'dock') {
+      click(tabButton('review'));
+      click(tabButton('files'));
+    }
+    await act(async () => resolve('stale.ts'));
+    expect(field.value).toBe('Keep this draft');
+    expect(state()[0]).toBe('open');
+    expect(field.closest('[inert]')).toBeTruthy();
+    expect(document.activeElement).not.toBe(field);
+  });
+
+  it('leaves a pending Review note in charge without opening the native picker', async () => {
+    const field = await coveredPicker(true, true);
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await shortcut('u', 'KeyU');
+    expect(pickWorkspaceFile).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(note);
+    expect(note.value).toBe('Pending');
+    expect(field.value).toBe('Keep this draft');
+  });
+
   it('reveals the exact path insertion without editing a covered field or replacing selected text', async () => {
     const resize = responsiveDock();
     await resize(940);
@@ -1015,6 +1360,214 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
 
   const headerAction = (id: string) =>
     document.querySelector<HTMLButtonElement>('#workspace-header-menu [data-menu-item="' + id + '"]');
+
+  const reviewWidthChoice = (expanded: boolean) =>
+    '[role="option"][aria-label="' + (expanded ? 'Restore' : 'Expand') + ' Review"]';
+  const widthFrame = () => act(async () => {
+    await new Promise<void>(done => requestAnimationFrame(() => done()));
+  });
+
+  it('expands the active Review from commands and restores its child without losing a pending note', async () => {
+    await mount(false);
+    await activate('[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    const button = element('[data-testid="review-expand-action"]');
+    expect(button.getAttribute('aria-keyshortcuts')).toBeNull();
+    expect(button.title).toBe('Expand Review to the full workspace width');
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Keep this review note');
+    note.setSelectionRange(5, 9, 'backward');
+    const reads = vi.mocked(reviewChanges).mock.calls.length;
+    for (const expanded of [false, true]) {
+      await shortcut('k', 'KeyK');
+      expect(element(reviewWidthChoice(expanded)).getAttribute('aria-disabled')).not.toBe('true');
+      expect(element(reviewWidthChoice(!expanded))).toBeNull();
+      await activate(reviewWidthChoice(expanded));
+      await widthFrame();
+      expect(state()).toEqual(['open', 'review', String(!expanded)]);
+      expect(document.activeElement === note).toBe(true);
+      expect(note.value).toBe('Keep this review note');
+      expect([note.selectionStart, note.selectionEnd, note.selectionDirection]).toEqual([5, 9, 'backward']);
+      expect(element('[data-testid="review-expand-action"]')).toBe(button);
+    }
+    expect(vi.mocked(reviewChanges).mock.calls).toHaveLength(reads);
+    expect(native.invoke.mock.calls.some(([name]) => ['load_session', 'send_prompt'].includes(name))).toBe(false);
+  });
+
+  it('advertises and runs a rebound Review width key without taking the editor, menu or palette keys', async () => {
+    await mount(false, SESSION_ID, workspace, { expandReview: ['F8', 'F9'] });
+    const draft = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(draft, 'Pending chat');
+    press(draft, 'F8');
+    expect(state()[0]).toBe('closed');
+    await activate('[aria-label="Open Files tab"]');
+    await flushTimer();
+    press(tabButton('files'), 'F8');
+    expect(state()).toEqual(['open', 'files', 'false']);
+    await shortcut('k', 'KeyK');
+    expect(element(reviewWidthChoice(false))).toBeNull();
+    press(element('.palette-search-input'), 'Escape');
+    await widthFrame();
+    await switchToReview(tabButton('files'));
+    const button = element('[data-testid="review-expand-action"]');
+    expect(button.getAttribute('aria-keyshortcuts')).toBe('F8 F9');
+    expect(button.title).toBe('Expand Review to the full workspace width (F8)');
+    tabButton('review').focus();
+    press(button, 'F8');
+    expect(state()[2]).toBe('false');
+    button.focus();
+    const altGraph = new KeyboardEvent('keydown', { key: 'F8', bubbles: true, cancelable: true });
+    vi.spyOn(altGraph, 'getModifierState').mockImplementation(modifier => modifier === 'AltGraph');
+    act(() => { button.dispatchEvent(altGraph); });
+    const menu = document.createElement('div');
+    menu.role = 'menu';
+    container.append(menu);
+    try {
+      press(button, 'F8');
+      expect(state()[2]).toBe('false');
+    } finally {
+      menu.remove();
+    }
+    for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) press(button, 'F8', init);
+    expect(state()[2]).toBe('false');
+    await shortcut('k', 'KeyK');
+    expect(element(reviewWidthChoice(false)).textContent).toContain('F8');
+    press(element('.palette-search-input'), 'F8');
+    expect(state()[2]).toBe('false');
+    press(element('.palette-search-input'), 'Escape');
+    await widthFrame();
+    button.focus();
+    press(button, 'F8');
+    expect(state()).toEqual(['open', 'review', 'true']);
+    expect(button.title).toBe('Restore the dock (F8)');
+    expect(document.activeElement).toBe(button);
+    press(button, 'F9');
+    expect(state()).toEqual(['open', 'review', 'false']);
+    expect(document.activeElement).toBe(button);
+    await typeDraft(draft, 'Pending chat');
+    await promptCommand('Expand Review');
+    await widthFrame();
+    expect(document.activeElement).toBe(tabButton('review'));
+    expect(draft.value).toBe('Pending chat');
+    press(tabButton('review'), 'Escape');
+    expect(state()).toEqual(['open', 'review', 'false']);
+  });
+
+  it('keeps Escape local to the palette and comment editor before restoring Review from the tab strip', async () => {
+    await mount(false, SESSION_ID, workspace, { expandReview: ['F8'] });
+    await activate('[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Editing');
+    press(note, 'F8');
+    expect(document.activeElement).toBe(note);
+    expect(state()[2]).toBe('true');
+    await shortcut('k', 'KeyK');
+    press(element('.palette-search-input'), 'Escape');
+    await widthFrame();
+    expect(document.activeElement).toBe(note);
+    expect(note.value).toBe('Editing');
+    expect(state()[2]).toBe('true');
+    press(note, 'Escape');
+    expect(element('[data-review-comment-input]')).toBeNull();
+    expect(state()).toEqual(['open', 'review', 'true']);
+    const tab = tabButton('review');
+    tab.focus();
+    press(tab, 'Escape', { repeat: true });
+    expect(state()[2]).toBe('true');
+    press(tab, 'Escape');
+    expect(state()).toEqual(['open', 'review', 'false']);
+    press(tab, 'Escape');
+    expect(state()).toEqual(['closed', 'review', 'false']);
+  });
+
+  it('keeps the chosen Last turn file, hunk and marks in the inert Review behind the command palette', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const message_id = 'bbbb0000-1111-4111-8111-111111111111';
+    const result_id = 'cccc0000-1111-4111-8111-111111111111';
+    const call_id = 'operation';
+    const name = 'apply_patch';
+    const diff = ['one.txt', 'two.txt'].map(path =>
+      '--- a/' + path + '\n+++ b/' + path + '\n@@ -1 +1 @@\n-old\n+new\n@@ -9 +9 @@\n-a\n+b\n').join('');
+    await mount(false, SESSION_ID, workspace, undefined, [], [
+      userMessage('aaaa0000-1111-4111-8111-111111111111', 'Update', 1, SESSION_ID),
+      assistantMessage(message_id, [toolCallPart(call_id, name, {})], 2, SESSION_ID),
+      { ...toolMessage(result_id, [toolResultPart(call_id, name, 'Done')], 3, SESSION_ID),
+        tool_changes: [{ name, call_id, message_id, result_id, diff }] },
+    ]);
+    await activate('[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-review-source="turn"]');
+    const select = (label: string) => {
+      const choice = element('[aria-label="Last turn ' + label + '"]') as HTMLSelectElement;
+      act(() => {
+        choice.selectedIndex = 1;
+        choice.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      return choice;
+    };
+    const file = select('file');
+    const hunk = select('hunk page');
+    const mark = element('[aria-label="Mark file reviewed"]') as HTMLInputElement;
+    click(mark);
+    hunk.focus();
+    const reads = vi.mocked(reviewChanges).mock.calls.length;
+    for (const expanded of [false, true]) {
+      await shortcut('k', 'KeyK');
+      expect(hunk.closest('[inert]')).not.toBeNull();
+      expect(hunk.isConnected).toBe(true);
+      await activate(reviewWidthChoice(expanded));
+      await widthFrame();
+      expect(state()).toEqual(['open', 'review', String(!expanded)]);
+      expect(document.activeElement === hunk).toBe(true);
+      expect([file.selectedIndex, hunk.selectedIndex, mark.checked]).toEqual([1, 1, true]);
+    }
+    expect(vi.mocked(reviewChanges).mock.calls).toHaveLength(reads);
+    await choose(SESSION_ID_2);
+    expect(hunk.isConnected).toBe(false);
+    expect(element('.review-turn-body')).toBeNull();
+  });
+
+  it('omits Review width actions in compact layouts and rechecks a resize before selection', async () => {
+    const resize = responsiveDock();
+    await resize(1101);
+    await mount(false, SESSION_ID, workspace, { expandReview: ['F8'] });
+    await activate('[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await shortcut('k', 'KeyK');
+    const choice = element(reviewWidthChoice(false));
+    expect(choice).not.toBeNull();
+    window.innerWidth = 1100;
+    click(choice);
+    expect(state()).toEqual(['open', 'review', 'false']);
+    await resize(1100);
+    expect(element(reviewWidthChoice(false))).toBeNull();
+    press(element('.palette-search-input'), 'Escape');
+    await widthFrame();
+    const tab = tabButton('review');
+    tab.focus();
+    press(tab, 'F8');
+    expect(state()[2]).toBe('false');
+    await resize(1450);
+    press(tab, 'F8');
+    expect(state()[2]).toBe('true');
+    await resize(940);
+    press(tab, 'F8');
+    expect(state()[2]).toBe('true');
+    await shortcut('k', 'KeyK');
+    expect(element(reviewWidthChoice(true))).toBeNull();
+    press(element('.palette-search-input'), 'Escape');
+    await widthFrame();
+    await resize(1450);
+    await promptCommand('Restore Review');
+    expect(state()).toEqual(['open', 'review', 'false']);
+  });
 
   const dockChoice = '[role="option"][aria-label="Toggle workspace dock"]';
   it('restores the selected workspace panel from commands and an optional key, isolated from modal input', async () => {

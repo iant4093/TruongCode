@@ -534,6 +534,114 @@ impl EditorField {
     }
 }
 
+// The cancelled turn retains its own durable receipt. Remember only
+// the current keyboard owner and the rendered recovery notice here.
+struct UndoFrame {
+    owner: Box<EditorField>,
+    screen: ratatui::layout::Size,
+    entries: usize,
+    leader: Option<Instant>,
+    keys: super::keymap::Keymap,
+    cue: String,
+}
+
+impl UndoFrame {
+    fn current(&self, host: &Host) -> bool {
+        self.owner.current(host, false)
+            && self.entries == host.state.transcript.len()
+            && host.interruption_cue().as_deref() == Some(self.cue.as_str())
+            && self.leader == host.state.leader_at
+            && self.keys == host.state.keymap
+            && host.state.follow_latest
+            && host.state.scroll_back == 0
+    }
+}
+
+impl Host {
+    fn check_undo_frame(&mut self, event: &Event) -> bool {
+        use crossterm::event::{KeyEventKind, MouseEventKind};
+        let Some(frame) = self.undo_frame.as_deref() else {
+            return false;
+        };
+        match event {
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => return false,
+            Event::Key(key) if key.kind == KeyEventKind::Release => return false,
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                let leader = self.state.leader_pending();
+                let undo = self.state.keymap.undo_binding(*key, leader);
+                // An old undo chord must not become a different command,
+                // such as workspace undo, if the profile changed mid-key.
+                if leader
+                    && frame.leader == self.state.leader_at
+                    && frame.keys != self.state.keymap
+                    && (undo || frame.keys.undo_binding(*key, true))
+                {
+                    self.state.take_leader(*key, Instant::now());
+                    self.state.suppress_repeat = true;
+                    self.undo_frame = None;
+                    return true;
+                }
+                if undo || self.state.keymap.is_leader(self.state.view, *key) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        self.undo_frame = None;
+        false
+    }
+
+    fn paint_interruption_frame(&mut self, buffer: &ratatui::buffer::Buffer) {
+        let previous = self.undo_frame.take();
+        let state = &self.state;
+        if !self.has_saved_interruption()
+            || !state.keymap.has_turn_undo()
+            || !state.follow_latest
+            || state.scroll_back != 0
+            || state.viewport_rows == 0
+            || !state.turn_shortcut_ready()
+        {
+            return;
+        }
+        let screen = buffer.area.as_size();
+        // Match the actual cue, not a prompt string, a stale scrollback
+        // position or a command rendered in another layer.
+        let Some(cue) = self.interruption_cue() else {
+            return;
+        };
+        let width = usize::from(screen.width);
+        if width < cue.len()
+            || screen.height < 8
+            || !buffer.content().chunks_exact(width).rev().any(|row| {
+                row.windows(cue.len()).any(|cells| {
+                    cells
+                        .iter()
+                        .zip(cue.as_bytes())
+                        .all(|(cell, ch)| cell.symbol().as_bytes() == [*ch])
+                })
+            })
+        {
+            return;
+        }
+        if state.leader_pending() {
+            // A chord has to start on an already-painted receipt.
+            self.undo_frame =
+                previous.filter(|frame| frame.screen == screen && frame.current(self));
+        } else if state.chat_frame_ready() {
+            self.undo_frame = EditorField::capture(self, false).map(|owner| {
+                Box::new(UndoFrame {
+                    owner,
+                    screen,
+                    entries: state.transcript.len(),
+                    leader: None,
+                    keys: state.keymap.clone(),
+                    cue,
+                })
+            });
+        }
+    }
+}
+
 // Match a gesture to the exact waiting list and foreground job that were
 // painted. No draft or prompt text is retained by a pointer.
 struct QueuePointer {
@@ -854,6 +962,7 @@ pub(crate) struct Host {
     editor_prefix: Option<Box<EditorField>>,
     editor_owner: Option<Box<EditorField>>,
     copy_frame: Option<Box<clipboard_host::CopyFrame>>,
+    undo_frame: Option<Box<UndoFrame>>,
     copy_prefix: Option<Box<clipboard_host::CopyPrefix>>,
     copy_review: Option<Box<clipboard_host::CopyPrefix>>,
     /// T90: background-shell completion listener task; aborted when the host
@@ -1240,6 +1349,7 @@ impl Host {
             editor_prefix: None,
             editor_owner: None,
             copy_frame: None,
+            undo_frame: None,
             copy_prefix: None,
             copy_review: None,
             shell_listener,
@@ -1968,6 +2078,7 @@ impl Host {
                 colors.apply(self.state.colors, self.state.frame_colors());
                 self.prepare_file_search(true);
                 self.refresh_worker_launches();
+                self.refresh_interruption_notice();
                 self.expire_compact_preview();
                 if !title_failed
                     && window_title
@@ -2005,6 +2116,7 @@ impl Host {
                 let mut startup_ready = false;
                 if native {
                     self.copy_frame = None;
+                    self.undo_frame = None;
                     self.state.debug.mark_local_bar(false);
                     self.state.failure = None;
                     self.state.tabs.spinner.due = None;
@@ -2075,6 +2187,7 @@ impl Host {
                     self.paint_background_hint(completed.area.as_size());
                     self.paint_queue_labels(completed.area.as_size());
                     self.paint_copy_frame(completed.area.as_size());
+                    self.paint_interruption_frame(completed.buffer);
                     self.paint_paste_labels(completed.area.as_size());
                     self.paint_completions(completed.area.as_size());
                     if !self.options.mini_scrollback && !self.quitting {
@@ -2304,8 +2417,12 @@ impl Host {
                             if let Overlay::Export(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
                             }
-                            if self.copy_frame.is_some() || self.copy_prefix.is_some() {
-                                self.check_copy_screen(terminal.size()?);
+                            if self.copy_frame.is_some() || self.copy_prefix.is_some() || self.undo_frame.is_some() {
+                                let screen=terminal.size()?;
+                                self.check_copy_screen(screen);
+                                if self.undo_frame.as_ref().is_some_and(|frame|frame.screen!=screen){
+                                    self.undo_frame=None;
+                                }
                             }
                             if let Overlay::ChatCopy(menu) = &mut self.state.overlay {
                                 if menu.screen != Some(terminal.size()?) {
@@ -3256,6 +3373,9 @@ impl Host {
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         self.state.discard_archive_review();
+        if self.check_undo_frame(&event) {
+            return true;
+        }
         if self
             .exit_checkout
             .as_ref()
@@ -4260,6 +4380,23 @@ impl Host {
                 {
                     return true;
                 }
+                // A media take-back restores private stored bytes. Only a
+                // physical key on its own fully painted review may do it.
+                if self.state.prompt_available()
+                    && matches!(&self.state.overlay,Overlay::Fork(menu) if menu.recovering_media())
+                    && key.modifiers == crossterm::event::KeyModifiers::CONTROL
+                    && matches!(key.code, crossterm::event::KeyCode::Char('y' | 'Y'))
+                {
+                    if local
+                        && !selected
+                        && !clipboard
+                        && permission_press.is_none()
+                        && key.kind == crossterm::event::KeyEventKind::Press
+                    {
+                        Box::pin(self.confirm_interrupted_media()).await;
+                    }
+                    return true;
+                }
                 let direct_key = local
                     && !clipboard
                     && !selected
@@ -4268,12 +4405,16 @@ impl Host {
                     && self.state.prompt_available();
                 // Routing consumes a leader. Check the actual physical
                 // stroke first, without translating a shortcut to Enter.
-                let redo_binding = direct_key
-                    && self.state.keymap.redo_binding(
-                        key,
-                        self.state.leader_pending()
-                            && (key.modifiers - crossterm::event::KeyModifiers::SHIFT).is_empty(),
-                    );
+                let leader_key = self.state.leader_pending()
+                    && (key.modifiers - crossterm::event::KeyModifiers::SHIFT).is_empty();
+                let redo_binding = direct_key && self.state.keymap.redo_binding(key, leader_key);
+                let undo_binding = direct_key && self.state.keymap.undo_binding(key, leader_key);
+                let undo_painted = undo_binding
+                    && permission_press.is_none()
+                    && self
+                        .undo_frame
+                        .take()
+                        .is_some_and(|frame| frame.current(self));
                 // The completion owns literal /fork input until this
                 // Enter. A synthetic effect or pasted command has no chain.
                 let typed_fork = local
@@ -4295,7 +4436,12 @@ impl Host {
                     && self.active_job.is_none()
                     && !self.state.busy
                     && self.state.composer.plain_queue_input()
-                    && !self.state.has_files();
+                    && !self.state.pending_files.has_recordings();
+                let files_only = plain_send
+                    && self.state.composer.is_empty()
+                    && attachment
+                        .as_deref()
+                        .is_some_and(|frame| self.all_files_painted(frame));
                 let last_queue = queue.as_ref().or(keyboard_queue.as_ref());
                 // A stale cue for steering a running turn must not submit
                 // a new turn if that job settled before the next repaint.
@@ -4438,6 +4584,9 @@ impl Host {
                 {
                     self.editor_prefix = EditorField::capture(self, false);
                     self.copy_prefix = self.capture_copy_prefix();
+                    if let Some(frame) = &mut self.undo_frame {
+                        frame.leader = self.state.leader_at;
+                    }
                 }
                 self.remember_command(key, stroke);
                 self.state.remember_busy_line(
@@ -4533,11 +4682,13 @@ impl Host {
                             let before = self.runtime.repository.saved_search_revision().ok();
                             self.execute_reviewed_effect(effect, submission.take())
                                 .await;
-                            self.track_interruption(before);
+                            self.track_interruption(before, files_only);
                         }
                         Effect::CancelTurn if direct_key && self.state.cancelling => {
-                            self.request_interruption();
-                            self.cancel_turn();
+                            self.cancel_with_interruption_review();
+                        }
+                        Effect::ReviewInterruption(session) if undo_binding => {
+                            self.review_interrupted_undo(session, undo_painted);
                         }
                         Effect::ReviewInterruption(session) if direct_key => {
                             self.review_interruption(session);
@@ -6540,6 +6691,12 @@ impl Host {
     }
 
     fn primary_route_current(&self) -> bool {
+        self.primary_route_with_token(false)
+    }
+
+    // Only an interrupted turn's final receipt is checked before its
+    // spent runner is replaced. Every ordinary action needs a live token.
+    fn primary_route_with_token(&self, cancelled: bool) -> bool {
         let Some(chat) = self.prompt_owner(self.session_id) else {
             return false;
         };
@@ -6566,7 +6723,7 @@ impl Host {
                 .iter()
                 .any(|candidate| candidate == model)
             && std::sync::Arc::ptr_eq(provider, &config.provider)
-            && !self.runner.is_cancelled()
+            && self.runner.is_cancelled() == cancelled
             && !self.mcp_runner_stale()
     }
 
@@ -9506,6 +9663,21 @@ mod tests {
             )>,
             script_titles: bool,
         ) -> Self {
+            Self::scripted_stream(responses, gate, script_titles, None).await
+        }
+
+        /// Deliver a valid SSE prefix before waiting for the test's signal.
+        /// This exercises cancellation after the runner consumed real events.
+        async fn scripted_stream(
+            responses: Vec<String>,
+            gate: Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+            script_titles: bool,
+            pause: Option<(usize, tokio::sync::oneshot::Receiver<()>)>,
+        ) -> Self {
+            let pause = Arc::new(Mutex::new(pause));
             let gate = Arc::new(Mutex::new(gate));
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -9523,6 +9695,7 @@ mod tests {
                     let recorded = Arc::clone(&recorded);
                     let scripted = Arc::clone(&scripted);
                     let gate = Arc::clone(&gate);
+                    let pause = Arc::clone(&pause);
                     tokio::spawn(async move {
                         let mut buffer: Vec<u8> = Vec::new();
                         let mut scratch = [0u8; 4096];
@@ -9593,7 +9766,23 @@ mod tests {
                             payload.len()
                         );
                         let _ = stream.write_all(head.as_bytes()).await;
-                        let _ = stream.write_all(payload.as_bytes()).await;
+                        let split = if is_title {
+                            None
+                        } else {
+                            pause
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take()
+                        };
+                        let mut payload = payload.as_bytes();
+                        if let Some((offset, release)) = split {
+                            let (start, rest) = payload.split_at(offset);
+                            let _ = stream.write_all(start).await;
+                            let _ = stream.flush().await;
+                            let _ = release.await;
+                            payload = rest;
+                        }
+                        let _ = stream.write_all(payload).await;
                         let _ = stream.flush().await;
                         let _ = stream.shutdown().await;
                     });

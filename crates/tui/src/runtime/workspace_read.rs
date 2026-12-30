@@ -14,12 +14,17 @@ use uuid::Uuid;
 pub(super) struct WorkspaceRead {
     repository: SqliteRepository,
     secrets: Arc<dyn EnvSecretProvider>,
+    pages: opencode_tools::edit::ReadPages,
     skills: Option<Arc<crate::skills::LiveSkillTool>>,
     // Same-step reads finish before their combined result is persisted.
     claims: Mutex<VecDeque<(Uuid, Uuid, String)>>,
 }
 
 impl WorkspaceRead {
+    pub(super) fn with_read_pages(mut self, pages: opencode_tools::edit::ReadPages) -> Self {
+        self.pages = pages;
+        self
+    }
     pub(super) fn with_skills(mut self, skills: Arc<crate::skills::LiveSkillTool>) -> Self {
         self.skills = Some(skills);
         self
@@ -28,6 +33,7 @@ impl WorkspaceRead {
         Self {
             repository,
             secrets,
+            pages: Default::default(),
             claims: Mutex::default(),
             skills: None,
         }
@@ -96,7 +102,9 @@ impl Tool for WorkspaceRead {
                 "Use before_session only with history://search.".into(),
             ));
         }
-        let mut output = ReadTool::execute_for_agent(args, ctx, self.secrets.as_ref()).await?;
+        let mut output =
+            ReadTool::execute_tracking_pages(args, ctx, self.secrets.as_ref(), Some(&self.pages))
+                .await?;
         let mut prior: Option<HashSet<String>> = None;
         instructions::attach_from_workspace(ctx, &mut output, |tag| {
             let seen = prior.get_or_insert_with(|| {

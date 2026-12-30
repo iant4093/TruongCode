@@ -191,6 +191,11 @@ import {
   type MentionItem,
 } from '../lib/composer';
 import { reviewedChoiceIndex, type PopupItem } from '../lib/composerChoice';
+import {
+  catalogMatches, currentCatalogModel, currentCatalogProject, modelCatalog, projectCatalog,
+  type CatalogMention, type ProjectMentions,
+} from '../lib/catalogMentions';
+import { windowVisible } from '../lib/visibility';
 import { composerFileQuery, composerOpenFiles, composerSample, useComposerFiles } from '../lib/composerFiles';
 import { useMcpSkillMentions } from '../lib/mcpSkillMentions';
 import type { FileTabs } from '../lib/fileTabs';
@@ -362,9 +367,15 @@ function observeStaged(list: HTMLDivElement | null) {
 }
 
 type ReferenceCommand = ((anchor: HTMLElement | null) => boolean) | null;
+const NO_HIDDEN_MODELS: readonly string[] = [];
+
+function isCatalog(item?: PopupItem): item is CatalogMention {
+  return item?.kind === 'project' || item?.kind === 'model';
+}
 
 interface PopupChoice {
   owner: object;
+  catalogOwner?: object;
   historySignal: number;
   value: string;
   kind: 'slash' | 'mention' | 'directory';
@@ -449,6 +460,7 @@ function QuotePreview({ quote, checks, onKeep, disabled, controlKey }: {
 
 function ComposerImpl({
   attachFileRef,
+  onBeginPathRead,
   attachReferenceRef,
   fileMentionRef,
   quickMentionField,
@@ -479,6 +491,7 @@ function ComposerImpl({
   skills,
   sessions,
   sessionMentionCurrent,
+  projectMentions,
   mode,
   agents = [],
   agent = 'build',
@@ -553,7 +566,7 @@ function ComposerImpl({
   onCancel,
   showProjectRow = false,
   spellcheck = true,
-  hiddenModelIds = [],
+  hiddenModelIds = NO_HIDDEN_MODELS,
   attachments,
   onAttachmentsChange,
   onBeginAttachmentRead,
@@ -577,6 +590,7 @@ function ComposerImpl({
   value: string;
   sessionId?: string | null;
   attachFileRef?: Ref<() => Promise<void>>;
+  onBeginPathRead?: () => (AttachmentRead & { reveal(): boolean }) | null;
   attachReferenceRef?: Ref<ReferenceCommand>;
   fileMentionRef?: Ref<(path: string) => FileMentionTarget | null>;
   quickMentionField?: Ref<() => HTMLTextAreaElement | null>;
@@ -688,6 +702,7 @@ function ComposerImpl({
    */
   sessions: readonly HomeSession[] | (() => readonly HomeSession[]);
   sessionMentionCurrent?: (row: HomeSession) => boolean;
+  projectMentions?: ProjectMentions;
   /**
    * T65: available custom primary agents. The implicit Build choice remains
    * reachable when the saved custom agent disappeared.
@@ -753,7 +768,7 @@ function ComposerImpl({
   showProjectRow?: boolean;
   /** Composer textarea spellcheck (Preferences → Spellcheck, default ON). */
   spellcheck?: boolean;
-  /** Model ids hidden in Settings → Models; filtered from the dropdown only. */
+  /** Model ids hidden in Settings → Models, including the informational list. */
   hiddenModelIds?: readonly string[];
   /** Staged media and text context stay in memory for this chat only. */
   attachments: readonly PendingAttachment[];
@@ -941,6 +956,7 @@ function ComposerImpl({
   const [dismissed, setDismissed] = useState(false);
   const [popupChoice, setPopupChoice] = useState<PopupChoice | null>(null);
   const popupPointer = useRef<{ x: number; y: number } | null>(null);
+  const catalogPress = useRef<{ owner: object; row: Element; id: string; text: string } | null>(null);
   // Height budget for the popup: at most 440px, but never taller than the space
   // above the composer in the current viewport (e.g. 940×640 empty state), so
   // a 13-row slash list scrolls inside the popup instead of clipping off-screen.
@@ -1234,6 +1250,24 @@ function ComposerImpl({
     return rows.filter(row => row.parent_id === null && isMentionableSessionId(row.id));
   }, [mentioning, sessions, exactSession, sessionId, retired]);
 
+  // Catalog suggestions are local text edits in an ordinary chat draft.
+  // They cannot complete paths, file ranges, attachment marks or commands.
+  const catalogOpen = mentioning && !!currentPrompt && !exactSession && hash < 0 &&
+    !agentPending && !modePending && !modelBusy && !modelPickerOpen && !cancelling &&
+    !projectMenuOpen && !worktreeMenuOpen && !permissionOpen && !sessionFindOpen &&
+    !workspaceReview && !referenceRead && !dragActive && !/^\s*[\/!]/.test(value) &&
+    (trigger.end === value.length || /\s/.test(value[trigger.end])) &&
+    !attachments.some(file => file.mentions?.some(mark => mark.start === trigger.start));
+  const catalogOwner = useMemo(() => ({}),
+    [pasteReceipt, selectionRevision, modelId, mode, agent, busy, catalogOpen]);
+  useLayoutEffect(() => () => { catalogPress.current = null; }, [catalogOwner, trigger]);
+  const catalog = useMemo(() => catalogOpen ? modelCatalog(visibleModels) : null, [catalogOpen, visibleModels]);
+  const projects = useMemo(() => catalogOpen && projectMentions ? projectCatalog(projectMentions.rows) : [],
+    [catalogOpen, projectMentions]);
+  const catalogRows = useMemo(() => catalog && trigger
+    ? [...catalogMatches(projects, trigger.query), ...catalogMatches(catalog, trigger.query)] : [],
+    [projects, catalog, trigger]);
+
   const items = useMemo<PopupItem[]>(() => {
     if (trigger === null) return [];
     if (trigger.kind === 'directory') {
@@ -1262,16 +1296,13 @@ function ComposerImpl({
       mentionAgents,
       fileSearch.query ?? trigger.query,
       openPaths,
-    )];
-  }, [trigger, commands, mentionFiles, fileSearch.query, openPaths, directories, choices, mentionSkills, mentionAgents, mentionSessions, exactSession]);
+    ), ...catalogRows];
+  }, [trigger, commands, mentionFiles, fileSearch.query, openPaths, directories, choices, mentionSkills, mentionAgents, mentionSessions, exactSession, catalogRows]);
 
-  // Sections are rendered whenever the popup can offer skills, agents or
-  // sessions, so the `@` popup reads "Skills" / "Agents" / "Sessions" /
-  // "Files"; a workspace with none keeps the original flat file list (and
-  // "Workspace files" label).
+  // A file-only popup keeps its original flat list and label.
   const showMentionSections =
     trigger?.kind === 'mention' &&
-    (choices.length > 0 || mentionSkills.length > 0 || mentionAgents.length > 0 || mentionSessions.length > 0);
+    (choices.length > 0 || mentionSkills.length > 0 || mentionAgents.length > 0 || mentionSessions.length > 0 || catalogRows.length > 0);
   const mentionGroups = useMemo<MentionGroup[]>(() => {
     if (trigger?.kind !== 'mention' || !showMentionSections) return [];
     return groupMentionItems(items.filter((item): item is MentionItem =>
@@ -1282,7 +1313,8 @@ function ComposerImpl({
   // Resolve an explicit choice against this render's rows before a fast
   // Enter can use them. Untouched queries still start on the first result.
   const active = popupChoice && trigger
-    ? popupChoice.item ? reviewedChoiceIndex(items, popupChoice.item) : -1
+    ? popupChoice.item && (!popupChoice.catalogOwner || popupChoice.catalogOwner === catalogOwner)
+      ? reviewedChoiceIndex(items, popupChoice.item) : -1
     : 0;
   const changedChoice = active === -1;
   const scrolled = changedChoice && !!popupChoice?.scrolled;
@@ -1326,14 +1358,17 @@ function ComposerImpl({
   useLayoutEffect(() => {
     const row = items[0];
     if (!popupChoice && row?.kind === 'skill' && row.skill.scope === 'mcp') highlight(0);
+    // Bind displayed names too, without cancelling late actionable rows.
+    if (!popupChoice && isCatalog(row)) highlight(0, false);
     if (changedChoice) mcpSkills.cancel();
   }, [popupChoice, items, changedChoice]);
-  function highlight(index: number) {
+  function highlight(index: number, gesture = true) {
     const item = items[index];
     if (!trigger || !item || (popupChoice && active === index)) return;
-    mcpSkills.cancel();
+    if (gesture) mcpSkills.cancel();
     setPopupChoice({
       owner: pasteOwner, historySignal, value, item,
+      catalogOwner: isCatalog(item) ? catalogOwner : undefined,
       kind: trigger.kind, start: trigger.start, end: trigger.end,
     });
   }
@@ -1733,8 +1768,18 @@ function ComposerImpl({
     // Skill rows insert the OpenCode-style `@<skill-id>` mention token; session
     // rows insert `@session:<uuid>` (T44, plain prompt text); file rows keep
     // inserting `@<path>` exactly as before.
+    if (isCatalog(item)) {
+      const row = popupRef.current?.querySelector('[data-choice-index="' + index + '"]');
+      const text = row?.querySelector('[data-catalog-text]');
+      if (!catalogOpen || !currentPrompt?.() || !windowVisible() || field !== document.activeElement ||
+          document.querySelector('[aria-modal="true"], [role="menu"], dialog[open]') ||
+          !optionInView(row) || text?.textContent !== item.text || text.scrollWidth > text.clientWidth + 1) return;
+      if (item.kind === 'project') {
+        if (!currentCatalogProject(item, projectMentions?.current())) return;
+      } else if (hiddenModelIds.includes(item.id) || !currentCatalogModel(item, models)) return;
+    }
     const token =
-      item.kind === 'skill'
+      isCatalog(item) ? item : item.kind === 'skill'
         ? item.skill.id
         : item.kind === 'session'
           ? (sessionMentionTarget(item.session.id) ?? item.session.id)
@@ -2016,26 +2061,54 @@ function ComposerImpl({
   }
 
   async function attachFile() {
-    if (plusBusy !== null || attachmentBusy || locked) return;
+    const field = textareaRef.current;
+    if (reader.current || plusBusy || attachmentBusy || locked || composing || editingComment || local ||
+        dragActive || preview || dictation.status || historyCursor !== null || isPrivateCommand(value) ||
+        isPrivatePrefix(value) || !editablePrompt(field) || !field.isConnected || field.value !== value ||
+        !availableBehindDock(field) || field.dataset.composing) return;
     setPlusOpen(false);
-    if (!isTauri()) {
-      // Plain browser preview: no native picker; open the @ context menu instead.
-      const { start, end, base } = caretSpan();
-      applyInsert(start, end, `${spaceBefore(base, start)}@`, base);
-      return;
-    }
-    const read = startRead();
+    const { selectionStart, selectionEnd, selectionDirection } = field;
+    const at = selectionDirection === 'backward' ? selectionStart : selectionEnd;
+    const origin = document.activeElement;
+    const read: (AttachmentRead & { reveal?(): boolean }) | null = onBeginPathRead ? onBeginPathRead() : startRead();
     if (!read) return;
-    setPlusBusy('attach');
+    reader.current = read;
+    const current = () => {
+      const active = document.activeElement;
+      return stillReading(read) && textareaRef.current === field && editablePrompt(field) &&
+        field.isConnected && availableBehindDock(field) && !field.dataset.composing && field.value === value &&
+        field.selectionStart === selectionStart && field.selectionEnd === selectionEnd &&
+        field.selectionDirection === selectionDirection && attachmentsRef.current === attachments &&
+        (active === origin || active === field || active === document.body || active === document.documentElement);
+    };
+    const reveal = () => current() && (!read.reveal || read.reveal()) && current() && !field.closest('[inert]');
     try {
+      if (!isTauri()) {
+        // Plain browser preview opens the @ context menu instead.
+        if (reveal()) applyInsert(at, at, `${spaceBefore(value, at)}@`);
+        return;
+      }
+      setPlusBusy('attach');
       const picked = await pickWorkspaceFile();
-      if (picked === null || picked.trim().length === 0 || !stillReading(read)) return;
+      if (!picked?.trim() || !current()) return;
       const relative = await workspaceRelativePath(picked);
-      if (!stillReading(read)) return;
-      const { start, end, base } = caretSpan();
-      applyInsert(start, end, `${spaceBefore(base, start)}@${relative} `, base);
-    } catch (reason) {
-      if (stillReading(read)) onAttachError(`Could not attach the file: ${describeError(reason)}`);
+      if (!current()) return;
+      const edit = fileMentionEdit(value, at, relative, attachments);
+      if (!edit) {
+        onAttachError('Could not insert this path at the cursor.');
+        return;
+      }
+      if (!reveal()) return;
+      // A palette search may own the document's native undo stack. Keep
+      // this insertion and its original selection together in the editor.
+      field.focus({ preventScroll: true });
+      if (!current() || document.activeElement !== field || field.closest('[inert]')) return;
+      if (mixedEditHistory(field)) {
+        pathEnter.current = true;
+        commitCard(field, edit, 'fallback', { start: selectionStart, end: selectionEnd });
+      } else applyMediaEdit(field, edit, 'path');
+    } catch {
+      if (current()) onAttachError('Could not attach the file. Choose a file in this workspace.');
     } finally {
       finishRead(read);
     }
@@ -2304,7 +2377,8 @@ function ComposerImpl({
 
   // Keep a reviewed mention and its new card together. WebKit can group
   // a native insertion with the keystrokes that preceded the review.
-  function commitCard(field: HTMLTextAreaElement, edit: MediaEdit, kind: 'paste' | 'review', range: MediaEdit['replace']) {
+  function commitCard(field: HTMLTextAreaElement, edit: MediaEdit, kind: 'paste' | 'review' | 'fallback',
+    range: MediaEdit['replace']) {
     const before = { ...range, direction: field.selectionDirection };
     const selection = { ...edit.selection, direction: field.selectionDirection };
     if (historyCursor === null) {
@@ -2841,6 +2915,11 @@ function ComposerImpl({
     // steer or history recall. Require a new choice, an edit or Escape.
     const guarded = changedChoice || unresolvedMention || editingSelection;
     const accepts = submitting || (event.key === 'Tab' && !event.shiftKey);
+    if (isCatalog(choice) && accepts && (event.altKey || event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (selectedDirectory || (guarded && (accepts || (step && (!items.length || event.repeat))))) {
       event.preventDefault();
       event.stopPropagation();
@@ -3179,6 +3258,37 @@ function ComposerImpl({
         </div>
       );
     }
+    if (isCatalog(item)) {
+      const Glyph = item.kind === 'project' ? Folder : Cpu;
+      const hint = item.kind === 'project'
+        ? 'Insert the project name as plain text. No path is shared or opened.'
+        : 'Insert as plain text. The active model stays the same.';
+      return (
+        <div key={item.kind + ':' + index + ':' + item.text} {...option} data-mention-kind={item.kind}
+          className={`composer-popup-row${selected ? ' is-active' : ''}`}
+          aria-label={item.text} aria-description={hint} title={hint}
+          onPointerDown={event => {
+            catalogPress.current = null;
+            if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+                !optionInView(event.currentTarget)) return;
+            catalogPress.current = { owner: catalogOwner, row: event.currentTarget, id: item.id, text: item.text };
+            option.onPointerDown(event);
+          }}
+          onPointerCancel={() => { catalogPress.current = null; }}
+          onClick={event => {
+            const press = catalogPress.current;
+            catalogPress.current = null;
+            if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+                (event.detail && (press?.owner !== catalogOwner || press.row !== event.currentTarget ||
+                  press.id !== item.id || press.text !== item.text))) return;
+            option.onClick(event);
+          }}>
+          <Glyph size={13} className="composer-popup-icon" aria-hidden="true" />
+          <bdi data-catalog-text style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{item.text}</bdi>
+          <span className="composer-popup-hint">Text only</span>
+        </div>
+      );
+    }
     const Icon = item.kind === 'directory' ? Folder : FileText;
     const open = item.kind === 'file' && openPaths.includes(item.path);
     return (
@@ -3245,6 +3355,7 @@ function ComposerImpl({
             completingDirectory ? 'Workspace directories' : trigger?.kind === 'slash'
               ? 'Slash commands'
               : exactSession ? 'Mention session'
+              : catalogRows.length ? 'Mention context or insert a name as plain text'
               : choices.length > 0 ? 'Mention attachments and workspace context'
               : showMentionSections
                 ? mentionAgents.length > 0

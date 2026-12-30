@@ -26,7 +26,9 @@
 //! The BLAKE3 hash recorded by `read`/`write` is verified before
 //! matching and refreshed after the write.
 
+mod hints;
 mod lines;
+pub use hints::ReadPages;
 mod matching;
 
 use crate::file_io;
@@ -78,12 +80,20 @@ struct EditArgs {
 #[derive(Debug, Clone, Default)]
 pub struct EditTool {
     formatters: crate::formatter::Formatters,
+    pages: Option<ReadPages>,
 }
 
 impl EditTool {
     /// Create the `edit` tool.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Let failed edits identify lines on a page previously returned by the
+    /// matching workspace reader. This does not grant read or edit permission.
+    pub fn with_read_pages(mut self, pages: ReadPages) -> Self {
+        self.pages = Some(pages);
+        self
     }
 
     /// Install trusted formatter commands for this runtime.
@@ -187,6 +197,12 @@ impl Tool for EditTool {
             .await?
             .ok_or_else(|| ToolError::NotFound(display.clone()))?;
         let record = ctx.file_tracker.get(&resolved);
+        let mut hints = self
+            .pages
+            .as_ref()
+            .zip(record.as_ref())
+            .and_then(|(pages, record)| pages.for_edit(ctx, &guarded, &record.hash))
+            .unwrap_or_default();
         // A long match or a repeated-line fallback must not occupy the
         // async executor. This worker never opens a file or takes a snapshot.
         let worker = ctx.cancel.child_token();
@@ -214,7 +230,9 @@ impl Tool for EditTool {
                     replace_all,
                     &display,
                     &worker,
-                )?;
+                    &mut hints,
+                )
+                .map_err(|error| hints.explain(error, &worker))?;
                 if next == source || source.strip_prefix('\u{feff}') == Some(next.as_str()) {
                     return Err(ToolError::InvalidInput(format!(
                         "No changes to apply: the edit leaves {display} unchanged"

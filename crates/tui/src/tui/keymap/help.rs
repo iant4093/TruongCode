@@ -494,6 +494,30 @@ impl AppState {
         }
     }
 
+    // The built-in chord works for either receipt. An opt-in session
+    // undo binding reviews only a saved prompt without a custom agent.
+    pub(in crate::tui) fn interruption_keys(
+        &self,
+        saved: bool,
+    ) -> (Option<String>, Option<String>) {
+        let undo = if saved
+            && self.active_agent.is_none()
+            && self.turn_redo.is_none()
+            && self.goal_run.is_none()
+            && self.tabs.running.is_empty()
+            && self.queued().is_none()
+        {
+            self.first_live_key(self.keymap.active(Action::UndoTurn))
+        } else {
+            None
+        };
+        (self.fixed_leader_hint("s"), undo)
+    }
+
+    pub(in crate::tui) fn previous_prompt_key(&self) -> Option<String> {
+        self.first_live_key(self.keymap.active(Action::HistoryPrevious))
+    }
+
     pub(in crate::tui) fn leader_label(&self) -> String {
         self.keymap.prefix(self.view)
     }

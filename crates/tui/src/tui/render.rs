@@ -4214,6 +4214,7 @@ fn render_composer(
         }
     }
     let inline = state.inline_attachments(usize::from(inner.width));
+    let mut painted_files = 0;
     if state.has_files() && !inline && inner.height > 1 {
         let files: Vec<_> = state.file_labels().collect();
         let width = usize::from(inner.width);
@@ -4253,19 +4254,27 @@ fn render_composer(
                 inner.y += PREVIEW_HEIGHT;
             }
             let mut line = String::new();
+            let mut complete = focused && state.composer.is_empty();
             for (column, (_, name)) in items.iter().enumerate() {
                 let index = row * columns + column + 1;
-                let item =
-                    truncate_display(&format!("{index} {name}"), cell_width.saturating_sub(1));
+                let label = format!("{index} {name}");
+                let item = truncate_display(&label, cell_width.saturating_sub(1));
+                complete &= item == label;
                 let padding = cell_width.saturating_sub(Span::raw(&item).width());
                 line.push_str(&item);
                 line.push_str(&" ".repeat(padding));
             }
             let area = Rect::new(inner.x, inner.y, inner.width, 1);
             frame.render_widget(
-                Paragraph::new(Span::styled(line, Style::new().fg(theme.accent_soft))),
+                Paragraph::new(Span::styled(
+                    line.as_str(),
+                    Style::new().fg(theme.accent_soft),
+                )),
                 area,
             );
+            if complete && painted_text(frame, area, area.x, &line) {
+                painted_files += items.len();
+            }
             inner.height -= 1;
             inner.y += 1;
         }
@@ -4340,6 +4349,10 @@ fn render_composer(
     );
     if focused {
         frame.set_cursor_position(inner.as_position());
+    }
+    if painted_files > 0 && painted_files == state.pending_files.iter().len() {
+        let tray = super::app::attachment_pointer::Attachments::file_tray(state, inner)?;
+        return ComposerTargets::painted(state, inner, false, None, None, Some(tray));
     }
     None
 }

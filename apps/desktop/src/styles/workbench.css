@@ -11578,6 +11578,14 @@ label.gateway-setting:focus-within {
 /* The shared theme compensates for a padded header. This row is full width. */
 .windows-captions-layer .caption-buttons {
   margin: 0;
+  align-self: stretch;
+}
+
+/* Fill the draggable row in the workbench, Settings and detached chats.
+   Keep the shared button width and the compact workbench height. */
+.windows-captions-layer .caption-button {
+  height: auto;
+  min-height: 32px;
 }
 
 html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(:hover) {

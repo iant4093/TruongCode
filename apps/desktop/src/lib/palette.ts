@@ -49,6 +49,7 @@ export type PaletteCommandId =
   | 'open-file'
   | 'toggle-files'
   | 'toggle-dock'
+  | 'expand-review'
   | 'worker-sessions'
   | 'worker-parent'
   | 'worker-root'
@@ -215,6 +216,7 @@ export interface PaletteCommandInput {
   canCycleAgent?: boolean;
   canToggleSidebar?: boolean;
   dockBlocked?: string;
+  reviewExpansion?: { expanded: boolean; shortcut?: string };
   canAttachFile?: boolean;
   reference?: { blocked?: string; shortcut?: string };
   canBackgroundShells?: boolean;
@@ -811,6 +813,12 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   add('move-session', 'Move session…', 'Choose a different project or worktree', ['session.move'], undefined, primaryOnly ?? locked ?? busyReason);
   add('toggle-dock', 'Toggle workspace dock', 'Hide the side panel or restore the last open panel',
     ['side', 'side.toggle'], hints.dock, input.dockBlocked ?? locked);
+  if (input.reviewExpansion) {
+    const { expanded, shortcut } = input.reviewExpansion;
+    add('expand-review', expanded ? 'Restore Review' : 'Expand Review',
+      expanded ? 'Return Review to the workspace dock' : 'Use the full workspace width for the diff',
+      ['panel.focus', 'width', 'resize', 'changes'], shortcut, locked);
+  }
   add('toggle-sidebar', 'Toggle sidebar', 'Show or hide side tabs', ['sidebar.toggle'], hints.toggleSidebar,
     input.canToggleSidebar === false ? 'Requires Side tabs' : undefined);
   add('previous-tab', 'Previous tab', 'Switch to the previous open tab', ['tab.prev'], hints.prevTab, tabBlocked);

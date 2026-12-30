@@ -1,7 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, FolderSearch, Maximize2, Minimize2 } from 'lucide-react';
 import { reviewUntrackedFolder, type SessionReview } from '../contract';
-import type { EffectiveKeymap } from '../lib/keymap';
+import { reviewExpansionShortcut, type EffectiveKeymap } from '../lib/keymap';
+import { shortcutTitle } from '../lib/view';
 import { reviewFileKeys, stepReviewFile, stepReviewHunk } from '../lib/reviewKeys';
 import type { HunkStep } from '../lib/reviewHunks';
 import { ReviewHunks } from './ReviewHunks';
@@ -231,6 +232,8 @@ export function ReviewUntrackedFolder({
     if (canCycle) stepReviewFile(event, pane.current, keymap,
       forward => browse((index + total + (forward ? 1 : -1)) % total));
   }
+  const widthKey = reviewExpansionShortcut(keymap);
+  const widthLabel = expanded ? 'Collapse Review' : 'Expand Review';
   return (
     <section className={'dock-panel review-panel review-untracked' + (expanded ? ' is-expanded' : '')}
       id="dock-panel-review" role="tabpanel" aria-labelledby="dock-tab-review" tabIndex={-1}
@@ -246,7 +249,8 @@ export function ReviewUntrackedFolder({
             Refresh
           </button>
         </>}
-        <button type="button" className="icon-button review-action" aria-label={expanded ? 'Collapse Review' : 'Expand Review'}
+        <button type="button" className="icon-button review-action review-expand-action" aria-label={widthLabel}
+          aria-keyshortcuts={widthKey?.aria} title={widthKey && shortcutTitle(widthLabel, widthKey.hint)}
           onClick={() => onExpandedChange(!expanded)}>{expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}</button>
       </div>
       {owned && <div className="untracked-scope">Untracked only · <bdi className="mono">{request.folder}</bdi></div>}

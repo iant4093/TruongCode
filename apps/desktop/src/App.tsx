@@ -1118,6 +1118,7 @@ import {
   matchesClosedSearch,
   navigationAlias,
   resolveKeymapAction,
+  reviewExpansionShortcut,
   type KeymapActionId,
 } from './lib/keymap';
 import { useShortcutSequence } from './components/ShortcutSequence';
@@ -3567,7 +3568,8 @@ export function App() {
     // during one render invalidates an old row menu or pointer gesture.
     if (previous.preferences.activeTabId !== next.preferences.activeTabId ||
         previous.workspaceDock !== next.workspaceDock || previous.attachmentRead !== next.attachmentRead ||
-        previous.paletteOpen !== next.paletteOpen || previous.fileViewerOpen !== next.fileViewerOpen) {
+        previous.paletteOpen !== next.paletteOpen || previous.fileViewerOpen !== next.fileViewerOpen ||
+        (next.attachmentRead && !workbenchInputAvailable(next))) {
       fileMentionEpoch.current++;
     }
     if (!next.quickOpenOpen) quickMention.current = null;
@@ -18481,10 +18483,33 @@ export function App() {
     update((s) => ({ ...s, shellMode: false, focusSignal: s.focusSignal + 1 }));
   }
 
+  // Global mode commands can originate in a panel covering the editor.
+  // Check the requested mode before moving the panel or unmounting a shell.
+  function requestPromptMode(shell: boolean) {
+    const cur = ref.current;
+    if (shell === cur.shellMode || !workbenchInputAvailable(cur) || cur.attachmentRead ||
+        !windowVisible() || getContextMenuRequest() ||
+        document.querySelector('[aria-modal="true"]:not(.palette-panel), dialog[open], [role="menu"]')) return false;
+    if (shell) {
+      const blocked = shellModeBlocked(cur);
+      if (blocked) {
+        pushToast('info', blocked);
+        return false;
+      }
+      if (selectionTransition(cur)) return false;
+    }
+    if (!revealWorkbench()) return false;
+    if (shell) return enterShell();
+    exitShell();
+    return true;
+  }
+
   function attachFileBlocked(cur: AppState) {
-    return navigationLocked(cur) || cur.view !== 'workbench' || cur.shellMode ||
-      workerParentId(cur.board) !== null || cur.questions.pending.length > 0 ||
-      cur.secretRequests.pending.length > 0;
+    return navigationLocked(cur) || selectionTransition(cur) || cur.historyCursor !== null ||
+      (cur.board.activeSession?.id ?? null) !== cur.board.activeSessionId || cur.board.cancelling ||
+      !!cur.attachmentRead || editingQuoteComment(cur.quotes) || isPrivateCommand(cur.draft) ||
+      isPrivatePrefix(cur.draft) || workerParentId(cur.board) !== null ||
+      cur.questions.pending.length > 0 || cur.secretRequests.pending.length > 0;
   }
 
   function referenceBlocked(cur: AppState): string | undefined {
@@ -18553,6 +18578,45 @@ export function App() {
       case 'resume-previous-chat':
         resumePreviousChat(true);
         return;
+      case 'attach-file': {
+        if (!cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
+            !sameFileOwner(state, cur) || state.workspaceDock !== cur.workspaceDock ||
+            cur.composerRevision !== state.composerRevision || attachFileBlocked(cur)) return;
+        const anchor = paletteReturnFocusRef.current;
+        flushSync(() => closePalette(false));
+        if (dockCoversWorkbench(cur.workspaceDock) && reviewCommentBlocksFiles()) restoreShellFocus(anchor);
+        else if (sameFileOwner(cur, ref.current)) void attachFileRef.current?.();
+        return;
+      }
+      case 'prompt-mode-toggle':
+      case 'prompt-mode-normal':
+      case 'prompt-mode-shell': {
+        if (!cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
+            !sameFileOwner(state, cur) || state.workspaceDock !== cur.workspaceDock ||
+            cur.composerRevision !== state.composerRevision || cur.shellMode !== state.shellMode) return;
+        const anchor = paletteReturnFocusRef.current;
+        closePalette(false);
+        const shell = id === 'prompt-mode-toggle' ? !cur.shellMode : id === 'prompt-mode-shell';
+        if (!requestPromptMode(shell)) restoreShellFocus(anchor);
+        return;
+      }
+      case 'expand-review': {
+        if (!cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
+            !sameFileOwner(state, cur) || cur.workspaceDock !== state.workspaceDock ||
+            !canResizeReview(cur) || !windowVisible() || getContextMenuRequest()) return;
+        const anchor = paletteReturnFocusRef.current;
+        closePalette(false);
+        setReviewExpanded(!cur.workspaceDock.expanded);
+        const dock = ref.current.workspaceDock;
+        deferShellFocus(anchor, () => {
+          if (!sameFileOwner(cur, ref.current) || ref.current.workspaceDock !== dock) return;
+          // Expanding can cover the composer or close a lower split.
+          const target = anchor?.isConnected && !anchor.closest('[hidden], [inert]')
+            ? anchor : document.getElementById('dock-tab-review');
+          target?.focus({ preventScroll: true });
+        });
+        return;
+      }
       case 'toggle-dock': {
         if (!cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
             !sameFileOwner(state, cur) || cur.workspaceDock !== state.workspaceDock || dockToggleBlocked(cur)) return;
@@ -18910,9 +18974,6 @@ export function App() {
       case 'reverse-cycle-agent':
         cycleAgent(id === 'reverse-cycle-agent');
         break;
-      case 'attach-file':
-        if (!attachFileBlocked(cur)) void attachFileRef.current?.();
-        return;
       case 'stop-prompt':
         void handleCancel();
         break;
@@ -18987,12 +19048,6 @@ export function App() {
       case 'fast-mode':
       case 'cycle-speed':
         toggleFast();
-        return;
-      case 'prompt-mode-toggle':
-      case 'prompt-mode-normal':
-      case 'prompt-mode-shell':
-        if (id === 'prompt-mode-normal' || (id === 'prompt-mode-toggle' && cur.shellMode)) exitShell();
-        else enterShell();
         return;
       case 'focus-composer':
         if (!focusComposer()) restoreShellFocus(paletteAnchor);
@@ -20258,6 +20313,13 @@ export function App() {
     });
   }
 
+  function canResizeReview(cur: AppState) {
+    // A compact dock covers the workspace at both expansion settings.
+    return dockTabOpen(cur.workspaceDock, 'review') &&
+      !dockCoversWorkbench({ ...cur.workspaceDock, expanded: false }) &&
+      workbenchInputAvailable(cur, cur.paletteOpen) && !cur.worktreeMenuAnchor;
+  }
+
   /** T72: Expand / Restore (Review). App owns the state so the dock root widens. */
   const setReviewExpanded = useCallback((next: boolean) => {
     update((s) => {
@@ -20458,6 +20520,37 @@ export function App() {
       },
     };
   }, [state.composerOwner, update]);
+
+  // A picker may outlive a panel, tab or even a round trip to the same
+  // draft. Keep the panel in place until the host confirms a usable path.
+  const beginPathRead = useCallback(() => {
+    const cur = ref.current;
+    const available = (s: AppState) => workbenchInputAvailable(s) && !selectionTransition(s) &&
+      !s.setupFromComposer && !s.secretReview && !s.board.cancelling && !getContextMenuRequest() && windowVisible() &&
+      !document.querySelector('[aria-modal="true"], dialog[open]');
+    if (attachFileBlocked(cur) || !available(cur) ||
+        (dockCoversWorkbench(cur.workspaceDock) && reviewCommentBlocksFiles())) return null;
+    const read = beginAttachmentRead();
+    if (!read) return null;
+    const { composerRevision, selectionRevision } = ref.current;
+    let epoch = fileMentionEpoch.current;
+    const current = () => {
+      const s = ref.current;
+      return read.current() && available(s) && s.composerRevision === composerRevision &&
+        s.selectionRevision === selectionRevision && fileMentionEpoch.current === epoch;
+    };
+    return {
+      current, release: read.release,
+      reveal() {
+        if (!current()) return false;
+        if (dockCoversWorkbench(ref.current.workspaceDock)) {
+          if (!flushSync(revealWorkbench)) return false;
+          epoch++;
+        }
+        return current() && !dockCoversWorkbench(ref.current.workspaceDock);
+      },
+    };
+  }, [beginAttachmentRead]);
 
   // Capture the exact selected request and composer at menu open. Re-check
   // both on selection and after the native read, including edit → erase and
@@ -22380,6 +22473,16 @@ export function App() {
       return;
     }
 
+    if (action === 'expandReview') {
+      const target = event.target;
+      if (busyGuard || modalOpen || !canResizeReview(cur) || !windowVisible() || getContextMenuRequest() ||
+          (target instanceof HTMLElement && (target !== document.activeElement || target.closest('[hidden], [inert]'))) ||
+          document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [role="menu"], [aria-modal="true"], dialog[open]')) return;
+      event.preventDefault();
+      if (!event.repeat) setReviewExpanded(!cur.workspaceDock.expanded);
+      return;
+    }
+
     if (action === 'toggleDock') {
       event.preventDefault();
       if (event.repeat || busyGuard || dockToggleBlocked(cur) || cur.sessionMenu || cur.projectMenuAnchor ||
@@ -22548,8 +22651,7 @@ export function App() {
         if (busyGuard || cur.view !== 'workbench') return;
         event.preventDefault();
         if (event.repeat) return;
-        if (cur.shellMode) exitShell();
-        else if (!enterShell()) pushToast('info', shellModeBlocked(cur) ?? 'Shell unavailable');
+        requestPromptMode(!cur.shellMode);
         return;
       }
       case 'focusComposer': {
@@ -24340,6 +24442,28 @@ export function App() {
   );
   const paletteProjects = useMemo(() => namedProjects(sidebarProjects, state.projectNames),
     [sidebarProjects, state.projectNames]);
+  // Reuse the names in Quick Open. The completion does not switch projects
+  // or request data, and an old listing cannot authorize a new selection.
+  const projectMentions = useMemo(() => {
+    const workspace = board.workspacePath;
+    const listed = state.projects;
+    const overview = state.overview?.projects;
+    const names = state.projectNames;
+    if (!workspace || !listed.some(row => row.path === workspace) ||
+        (state.overview && state.overview.workspace_path !== workspace)) return;
+    return {
+      rows: paletteProjects,
+      current() {
+        const s = ref.current;
+        const source = projectListing.current;
+        if (s.board.workspacePath !== workspace || s.projects !== listed || s.overview?.projects !== overview ||
+            s.projectNames !== names || source?.workspace !== workspace || source.projects !== listed ||
+            s.pendingSessionId || s.workspaceBusy || s.navigating) return;
+        return namedProjects(collectSidebarProjects(listed, overview, workspace), names);
+      },
+    };
+  }, [board.workspacePath, state.projects, state.overview?.workspace_path, state.overview?.projects,
+    state.projectNames, paletteProjects]);
   const sessionScope = effectiveSidebarScope(state.sessionScopeMode, sidebarProjects.length);
   // T66: Inbox inputs shared with the sidebar, palette and unseen shortcuts.
   // Waiting signals are memoized by their source arrays so the memoized
@@ -25405,6 +25529,9 @@ export function App() {
     closedSearchShortcut: IS_MAC_PLATFORM ? undefined : 'Ctrl+H',
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
     dockBlocked: dockToggleBlocked(state),
+    reviewExpansion: canResizeReview(state) ? {
+      expanded: state.workspaceDock.expanded, shortcut: reviewExpansionShortcut(currentKeymap)?.hint,
+    } : undefined,
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0 &&
       agentAvailable(board.agent, board.agents),
     canAttachFile: !attachFileBlocked(state),
@@ -27588,6 +27715,7 @@ export function App() {
               />
             ) : <Composer
               attachFileRef={attachFileRef}
+              onBeginPathRead={beginPathRead}
               attachReferenceRef={attachReferenceRef}
               fileMentionRef={fileMentionRef}
               quickMentionField={quickMentionField}
@@ -27693,6 +27821,7 @@ export function App() {
               skills={composerSkills}
               sessions={sessionLinkIndex.suggestions}
               sessionMentionCurrent={sessionMentionCurrent}
+              projectMentions={primaryAvailable ? projectMentions : undefined}
               onCommand={onComposerCommandStable}
               onMenuOpen={handleComposerMenuOpen}
               onSend={onSendStable}
@@ -28047,8 +28176,9 @@ export function App() {
           commentProject={reviewProject}
           lastTurns={reviewProject && primaryTranscript && fileNavigation.currentTurn &&
             transcriptDetail.timelineEdits !== 'hidden' && !state.reviewFile && !board.busy && !board.cancelling &&
-            !state.pendingDelete && !selectionTransition(state) && workbenchInputAvailable(state)
-              ? board.turns : undefined}
+            !state.pendingDelete && !selectionTransition(state) &&
+            // The inert Last turn reader owns the selected file, hunk and review marks.
+            workbenchInputAvailable(paletteScope ?? state) ? board.turns : undefined}
           imageCurrent={reviewProject && !board.busy && !board.cancelling && !state.reviewFile &&
             !state.pendingDelete && workbenchInputAvailable(state) ? () => {
               const cur = ref.current;

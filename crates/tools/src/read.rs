@@ -238,7 +238,7 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        self.execute_checked(args, ctx, None).await
+        self.execute_checked(args, ctx, None, None).await
     }
 }
 
@@ -246,9 +246,20 @@ impl ReadTool {
     /// Workspace agents can request a character window on one text line.
     /// Slice only the redacted stream, never a prefix of the original bytes.
     pub async fn execute_for_agent(
+        args: Value,
+        ctx: &ToolContext,
+        secrets: &dyn crate::env_secrets::EnvSecretProvider,
+    ) -> Result<ToolOutput, ToolError> {
+        Self::execute_tracking_pages(args, ctx, secrets, None).await
+    }
+
+    /// Remember only the range of complete text lines delivered to this
+    /// session, so a subsequent failed edit can point back to that page.
+    pub async fn execute_tracking_pages(
         mut args: Value,
         ctx: &ToolContext,
         secrets: &dyn crate::env_secrets::EnvSecretProvider,
+        pages: Option<&crate::edit::ReadPages>,
     ) -> Result<ToolOutput, ToolError> {
         let column = if let Some(value) = args
             .as_object_mut()
@@ -269,7 +280,9 @@ impl ReadTool {
         } else {
             None
         };
-        Self::for_agent().execute_checked(args, ctx, column).await
+        Self::for_agent()
+            .execute_checked(args, ctx, column, pages)
+            .await
     }
 
     async fn execute_checked(
@@ -277,6 +290,7 @@ impl ReadTool {
         args: Value,
         ctx: &ToolContext,
         column: Option<(usize, &dyn crate::env_secrets::EnvSecretProvider)>,
+        read_pages: Option<&crate::edit::ReadPages>,
     ) -> Result<ToolOutput, ToolError> {
         if args.get("native_pdf") == Some(&Value::Bool(true))
             && (!self.agent_pages || !opencode_core::document::native_pdf_read(&args))
@@ -505,6 +519,9 @@ impl ReadTool {
         source.verify(ctx, &guarded, input).await?;
         ctx.file_tracker.record(&resolved, &hash);
         publish_diagnostics(ctx, &resolved).await;
+        if let Some(pages) = read_pages.filter(|_| ordinary && !ctx.cancel.is_cancelled()) {
+            pages.record(ctx, guarded, hash, &output);
+        }
         Ok(output)
     }
 }

@@ -348,7 +348,14 @@ impl Decoder {
             }
         }
         if !value["error"].is_null() || !value["response"]["error"].is_null() {
-            return Err("Responses request failed.".into());
+            let envelope = if value["error"].is_null() {
+                &value["response"]
+            } else {
+                value
+            };
+            return Err(crate::response_error::quota_message(envelope)
+                .unwrap_or("Responses request failed.")
+                .into());
         }
         let Some(kind) = fields.get("type") else {
             return Ok(());

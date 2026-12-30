@@ -236,6 +236,25 @@ impl Transcript {
         })
     }
 
+    /// Late OpenRouter descriptors may identify an exact span of scalar
+    /// text that is already in the public transcript. Never manufacture text
+    /// or bridge a non-reasoning block when resolving a descriptor.
+    pub(super) fn reasoning_at(&self, mut offset: usize) -> Option<&str> {
+        for part in &self.visible {
+            if let MessagePart::Reasoning {
+                text,
+                signature: None,
+            } = part
+            {
+                if offset < text.len() {
+                    return text.get(offset..);
+                }
+                offset = offset.checked_sub(text.len())?;
+            }
+        }
+        None
+    }
+
     pub(super) fn observe(&mut self, chunk: &StreamChunk) -> Option<()> {
         match chunk {
             StreamChunk::ProviderReplay(origin) => {
@@ -1709,6 +1728,45 @@ mod tests {
         };
         assert!(!record.data.to_string().contains("Café"));
         assert!(!record.data.to_string().contains("Answer."));
+    }
+
+    #[test]
+    fn openrouter_late_signatures_bind_only_to_already_visible_scalar_ranges() {
+        let mut frames = vec![
+            json!({"reasoning":"Caf"}),
+            json!({"reasoning":"é 🥭"}),
+            json!({"reasoning_details":[{"type":"reasoning.text","index":0,"text":"Café "}]}),
+            json!({"reasoning_details":[{"type":"reasoning.text","index":0,"text":"🥭","signature":"PRIVATE-proof"}]}),
+        ];
+        let req = router_history(frames.clone());
+        let provider = client("openrouter", ROUTER, KEY);
+        let (_, protocol, body) = provider.prepare(&req, false).unwrap();
+        assert!(matches!(
+            protocol.private_history(&body),
+            Some(PrivateHistory::OpenRouter)
+        ));
+        let assistant = &body["messages"][2];
+        assert_eq!(assistant["reasoning"], "Café 🥭");
+        assert_eq!(
+            assistant["reasoning_details"],
+            json!([
+                {"type":"reasoning.text","text":"Café 🥭","signature":"PRIVATE-proof","index":0}
+            ])
+        );
+        let Some(MessagePart::ProviderReplay(record)) = req.messages[1].parts.last() else {
+            panic!()
+        };
+        assert!(!record.data.to_string().contains("Café"));
+        let (_, _, foreign) = client("test", ROUTER, KEY).prepare(&req, false).unwrap();
+        assert!(!foreign.to_string().contains("Café") && !foreign.to_string().contains("PRIVATE"));
+
+        // An unmatched suffix is neither visible fallback text nor a receipt.
+        frames[3]["reasoning_details"][0]["text"] = json!("PRIVATE-suffix");
+        let req = router_history(frames);
+        let (_, protocol, body) = provider.prepare(&req, false).unwrap();
+        assert!(protocol.private_history(&body).is_none());
+        assert_eq!(body["messages"][2]["content"], "Answer.");
+        assert!(!body.to_string().contains("PRIVATE"));
     }
 
     #[test]

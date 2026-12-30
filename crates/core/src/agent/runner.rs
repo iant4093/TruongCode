@@ -3480,7 +3480,7 @@ impl AgentRunner {
             parts,
             created_at: now_millis(),
         };
-        self.config.store.save_message(&assistant)?;
+        self.save_turn_message(&assistant)?;
         if !calls.is_empty() {
             let result_parts: Vec<MessagePart> = calls
                 .iter()

@@ -110,6 +110,14 @@ pub(super) fn editable_text(text: &str) -> bool {
         && !opencode_core::agent::contains_background_result(text)
 }
 
+pub(super) fn plain_media_text(text: &str) -> bool {
+    super::find::timeline::reusable_prompt_text(text)
+        && !text.contains(['@', '$', '\u{fffd}', '\u{00ad}'])
+        && !text
+            .lines()
+            .any(|line| line.trim_start().starts_with(['/', '!']))
+}
+
 pub(super) fn prompt_text(
     message: &Message,
     protected: &ProtectedValues,
@@ -267,7 +275,11 @@ impl Picker {
         self.visible
             && self.warning.is_none()
             && self.preview.is_none()
-            && self.mini == state.mini_replay
+            && self.owner_current(state)
+    }
+
+    pub(super) fn owner_current(&self, state: &AppState) -> bool {
+        self.mini == state.mini_replay
             && self.workspace == state.workspace_root
             && self.epoch == state.transcript_epoch
             && self.entries == state.transcript.len()
@@ -298,7 +310,9 @@ impl Picker {
             .and_then(|&index| self.rows.get(index))
     }
 
-    pub(super) fn offer_reuse(&mut self, preview: &Preview) {
+    // Shared page proof for both in-place reuse and interrupted forks.
+    // Only the former is allowed to carry a reuse origin.
+    pub(super) fn review_media(&mut self, preview: &Preview) {
         self.reuse = Some(Reuse {
             shown: preview.clone(),
             page: Page::default(),
@@ -310,13 +324,27 @@ impl Picker {
         self.reuse.as_ref().is_some_and(|offer| offer.confirming)
     }
 
+    pub(super) fn recovering_media(&self) -> bool {
+        self.command.as_deref() == Some("") && matches!(self.rows.as_ref(),[row] if row.files>0)
+    }
+
+    pub(super) fn recovery_ready(&self) -> bool {
+        self.recovering_media()
+            && self.origin.is_none()
+            && !self.confirming_reuse()
+            && self.media_reviewed()
+    }
+
     pub(super) fn reuse_ready(&self) -> bool {
+        self.origin.is_some() && !self.recovering_media() && self.media_reviewed()
+    }
+
+    fn media_reviewed(&self) -> bool {
         self.visible
             && self.armed.is_none()
             && self.interruption.is_none()
             && self.undo.is_none()
             && self.warning.is_none()
-            && self.origin.is_some()
             && self.reuse.as_ref().is_some_and(|offer| {
                 offer.page.complete()
                     && offer.page.top == self.offset
@@ -377,6 +405,15 @@ impl Picker {
     }
 
     pub(super) fn edit(&mut self, paste: Option<&str>) {
+        if self.recovering_media() {
+            self.visible = false;
+            self.armed = None;
+            self.offset = 0;
+            if let Some(review) = &mut self.reuse {
+                review.page = Page::default();
+            }
+            return;
+        }
         if self.preview.is_some() {
             self.reset(Some("Paste ignored. Review the prompt again."));
             return;
@@ -469,7 +506,10 @@ impl AppState {
         let plain = key.modifiers.is_empty();
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         let press = key.kind == KeyEventKind::Press;
-        if plain && key.code == KeyCode::Esc || ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))
+        if plain
+            && (key.code == KeyCode::Esc
+                || key.code == KeyCode::Backspace && menu.recovering_media())
+            || ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
             self.close_overlay();
             self.refresh_completion_overlay();
@@ -537,17 +577,20 @@ impl AppState {
                 self.suppress_repeat = true;
                 return Vec::new();
             }
-            let effect =
-                if menu.preview.is_some() && ctrl && matches!(key.code, KeyCode::Char('y' | 'Y')) {
-                    menu.request(Action::Confirm(Uuid::new_v4()))
-                } else if menu.preview.is_none() && plain && key.code == KeyCode::Enter {
-                    let Some(effect) = menu.request_preview() else {
-                        return Vec::new();
-                    };
-                    effect
-                } else {
+            let effect = if menu.preview.is_some()
+                && !menu.recovering_media()
+                && ctrl
+                && matches!(key.code, KeyCode::Char('y' | 'Y'))
+            {
+                menu.request(Action::Confirm(Uuid::new_v4()))
+            } else if menu.preview.is_none() && plain && key.code == KeyCode::Enter {
+                let Some(effect) = menu.request_preview() else {
                     return Vec::new();
                 };
+                effect
+            } else {
+                return Vec::new();
+            };
             self.suppress_repeat = true;
             return vec![effect];
         }

@@ -104,6 +104,45 @@ pub(crate) fn with_media_count(diagnostic: &str, raw: &str) -> String {
     )
 }
 
+/// A rate-limit envelope can actually describe an exhausted spending budget.
+/// Trust only machine codes on the error itself. Never scan an echoed prompt,
+/// include server text in the diagnostic, or authorize a retry from these fields.
+pub(crate) fn quota_message(value: &Value) -> Option<&'static str> {
+    let error = value.get("error").unwrap_or(value);
+    [
+        &error["details"]["error_code"],
+        &error["code"],
+        &error["type"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find_map(|code| {
+        if ["contract_spend_limit_reached", "enforced_spend_limit_reached"]
+            .iter()
+            .any(|limit| code.eq_ignore_ascii_case(limit))
+        {
+            return Some("Provider spending limit reached. Check the organization's spending limits before retrying.");
+        }
+        [
+            "insufficient_quota",
+            "usage_not_included",
+            "billing_error",
+            "billing_hard_limit_reached",
+            "GoUsageLimitError",
+            "BudgetLimitError",
+            "FreeLimitGoActiveError",
+            "CreditLimitExceeded",
+        ]
+        .iter()
+        .any(|limit| code.eq_ignore_ascii_case(limit))
+        .then_some("Provider quota exhausted. Check your plan, credits and billing settings before retrying.")
+    })
+}
+
+pub(crate) fn quota_from_body(body: &str) -> Option<&'static str> {
+    quota_message(&serde_json::from_str::<Value>(body).ok()?)
+}
+
 /// Non-retryable input issues worth explaining without quoting the server.
 pub(crate) fn rejection(status: u16, body: &str) -> Option<&'static str> {
     if status == 402 {
@@ -164,6 +203,47 @@ pub(crate) fn rejection(status: u16, body: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_requires_an_error_code_and_never_matches_an_echo_or_ramp_limit() {
+        use serde_json::json;
+        for code in [
+            "Insufficient_Quota",
+            "usage_not_included",
+            "billing_error",
+            "billing_hard_limit_reached",
+            "GoUsageLimitError",
+            "BudgetLimitError",
+            "FreeLimitGoActiveError",
+            "CreditLimitExceeded",
+        ] {
+            for error in [json!({"type":code}), json!({"code":code})] {
+                assert!(quota_message(&error).is_some_and(|msg| msg.contains("quota exhausted")));
+                assert_eq!(
+                    quota_message(&json!({"error":error})),
+                    quota_message(&error)
+                );
+            }
+        }
+        let code = "enforced_spend_limit_reached";
+        for other in [
+            json!({"message":code,"code":"rate_limit_exceeded"}),
+            json!({"details":{"error_code":"ramp_limit_exceeded"}}),
+            json!({"details":{"message":code}}),
+            json!({"details":[{"error_code":code}]}),
+            json!({"input":{"error":{"code":code}}}),
+            json!({"code":"almost_insufficient_quota"}),
+            json!({"error":{"code":"throttled"},"code":code}),
+            json!({"type":"FreeUsageLimitError"}),
+            json!(code),
+        ] {
+            assert_eq!(quota_message(&other), None, "{other}");
+        }
+        assert_eq!(
+            quota_from_body(r#"{"error":{"code":"insufficient_quota"}"#),
+            None
+        );
+    }
 
     #[test]
     fn possible_pdf_billing_is_scoped_to_actual_providers_and_documents() {

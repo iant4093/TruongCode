@@ -164,25 +164,54 @@ impl Attachments {
         cells
             .iter()
             .any(|cell| cell.file.is_some())
-            .then_some(Self {
-                revision: state.composer.projection_revision(),
-                batch: state.pending_files.batch_id(),
-                caret,
-                right: state.composer.attachment_right(),
-                selected: state.selected_attachment(),
-                area,
-                mini: state.mini_replay,
-                quiet: state.mini_quiet,
-                view: state.view,
-                cells,
-                press: None,
-                dragged: false,
-                clicked: None,
-                awaiting_paint: false,
-            })
+            .then(|| Self::for_draft(state, area, caret, cells))
     }
 
-    fn current(&self, state: &AppState) -> bool {
+    // A fully painted row of numbered filenames can prove the original
+    // submission too. An empty cell map creates no mouse or erase target.
+    pub(in crate::tui) fn file_tray(state: &AppState, area: Rect) -> Option<Self> {
+        if !active(state)
+            || !state.composer.is_empty()
+            || !state.tab_idle()
+            || state.composer_width != usize::from(area.width)
+            || !state.has_files()
+            || state.pending_files.has_recordings()
+        {
+            return None;
+        }
+        Some(Self::for_draft(
+            state,
+            area,
+            state.composer.wheel_caret()?,
+            Vec::new(),
+        ))
+    }
+
+    fn for_draft(
+        state: &AppState,
+        area: Rect,
+        caret: (usize, bool, Option<usize>),
+        cells: Vec<Cell>,
+    ) -> Self {
+        Self {
+            revision: state.composer.projection_revision(),
+            batch: state.pending_files.batch_id(),
+            caret,
+            right: state.composer.attachment_right(),
+            selected: state.selected_attachment(),
+            area,
+            mini: state.mini_replay,
+            quiet: state.mini_quiet,
+            view: state.view,
+            cells,
+            press: None,
+            dragged: false,
+            clicked: None,
+            awaiting_paint: false,
+        }
+    }
+
+    fn same_draft(&self, state: &AppState) -> bool {
         active(state)
             && state.view == self.view
             && state.mini_replay == self.mini
@@ -193,6 +222,11 @@ impl Attachments {
             && state.composer.attachment_right() == self.right
             && state.selected_attachment() == self.selected
             && self.revision.ptr_eq(&state.composer.projection_revision())
+    }
+
+    fn current(&self, state: &AppState) -> bool {
+        !self.cells.is_empty()
+            && self.same_draft(state)
             && state.inline_attachments(state.composer_width)
     }
 
@@ -205,6 +239,27 @@ impl Attachments {
 }
 
 impl Host {
+    pub(super) fn all_files_painted(&self, frame: &Receipt) -> bool {
+        let labels = &frame.labels;
+        let count = self.state.pending_files.iter().len();
+        if count == 0
+            || labels.batch.is_nil()
+            || labels.awaiting_paint
+            || labels.press.is_some()
+            || labels.dragged
+            || labels.selected.is_some()
+            || !frame.current(self)
+            || !labels.same_draft(&self.state)
+        {
+            return false;
+        }
+        if !self.state.inline_attachments(self.state.composer_width) {
+            return labels.cells.is_empty();
+        }
+        labels.cells.len() == count
+            && (0..count).all(|idx| labels.cells.iter().any(|cell| cell.file == Some(idx)))
+    }
+
     /// A stale Delete aimed at a label must not fall through into the
     /// underlying text when a pending batch or owner was just replaced.
     pub(super) fn stale_attachment_erase(

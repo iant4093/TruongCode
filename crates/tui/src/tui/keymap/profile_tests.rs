@@ -341,6 +341,57 @@ fn profile_supports_names_alternates_disabling_and_legacy_identifiers() {
 }
 
 #[test]
+fn interruption_keys_skip_disabled_shadowed_and_unreachable_bindings() {
+    for (raw, leader, undo) in [
+        (r#"{"keybinds":{}}"#, Some("Ctrl+X S"), None),
+        (r#"{"keybinds":{"leader":"f11"}}"#, Some("F11 S"), None),
+        (r#"{"keybinds":{"leader":false}}"#, None, None),
+        (
+            r#"{"keybinds":{"leader":false,"session.undo":"f5"}}"#,
+            None,
+            Some("F5"),
+        ),
+        (
+            r#"{"keybinds":{"leader":"f11","session.undo":"<leader>u"}}"#,
+            Some("F11 S"),
+            Some("F11 U"),
+        ),
+        (
+            r#"{"keybinds":{"session.undo":"f5","input.undo":"f5"}}"#,
+            Some("Ctrl+X S"),
+            None,
+        ),
+        (
+            r#"{"keybinds":{"session.undo":"<leader>s"}}"#,
+            None,
+            Some("Ctrl+X S"),
+        ),
+        (
+            r#"{"keybinds":{"session.undo":false}}"#,
+            Some("Ctrl+X S"),
+            None,
+        ),
+    ] {
+        let mut state = crate::tui::state::AppState::new(".");
+        state.session_id = Some(uuid::Uuid::new_v4());
+        state.keymap = serde_json::from_str(raw).unwrap();
+        let (direct, saved) = state.interruption_keys(true);
+        assert_eq!(
+            (direct.as_deref(), saved.as_deref()),
+            (leader, undo),
+            "{raw}"
+        );
+        assert_eq!(
+            state.interruption_keys(false),
+            (direct.clone(), None),
+            "{raw}"
+        );
+        state.active_agent = Some("custom".into());
+        assert_eq!(state.interruption_keys(true), (direct, None), "{raw}");
+    }
+}
+
+#[test]
 fn session_turn_profile_overrides_prompt_chords_without_stealing_editor_or_queue_actions() {
     let profile = r#"{"keybinds":{
         "session.undo":["<leader>u","f5"],

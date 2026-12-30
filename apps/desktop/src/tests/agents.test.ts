@@ -170,9 +170,12 @@ describe('agent cycle keymap actions (T65)', () => {
         ? [[group.id, row.action.id]] : []));
     expect(sessionFind).toEqual([['general', 'findNext'], ['general', 'findPrevious']]);
     const dock = groups.flatMap(group => group.rows.flatMap(row =>
-      row.kind === 'action' && row.action.id === 'toggleDock'
+      row.kind === 'action' && (row.action.id === 'toggleDock' || row.action.id === 'expandReview')
         ? [[group.id, row.action.id, row.action.defaults]] : []));
-    expect(dock).toEqual([['general', 'toggleDock', { mac: [], other: [] }]]);
+    expect(dock).toEqual([
+      ['general', 'toggleDock', { mac: [], other: [] }],
+      ['general', 'expandReview', { mac: [], other: [] }],
+    ]);
     expect(shortcutRowCounts(groups)).toEqual({ editable: 66 + sessionFind.length + dock.length, fixed: 12 });
     const models = groups.find((group) => group.id === 'models');
     const actions = (models?.rows ?? [])

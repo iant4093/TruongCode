@@ -18,7 +18,7 @@ use opencode_storage::{
     history::{RewindReview, RewindWindow},
     snapshots::RewindPreview,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use uuid::Uuid;
 
 const TOO_LARGE: &str = "This selection is too large for Undo. Choose fewer turns and try again.";
@@ -361,17 +361,20 @@ struct SavedRows {
     steps: u32,
     last: Option<Uuid>,
     reply_time: Option<i64>,
+    unanswered: bool,
 }
 
 // A queue drain, paid request or media turn can remain in the retained
 // transcript without becoming reusable plain input. Match each actual
 // payload as well as each drawn row. No bytes, filenames or text survive
 // in these receipts, and no file is read again.
+#[derive(PartialEq, Eq)]
 struct RetainedPrompt {
     text: Option<blake3::Hash>,
     files: Vec<RetainedFile>,
 }
 
+#[derive(PartialEq, Eq)]
 struct RetainedFile {
     caption: blake3::Hash,
     payload: blake3::Hash,
@@ -386,8 +389,15 @@ fn payload(kind: &str, mime: &str, name: Option<&str>, data: &str) -> Option<bla
 
 impl RetainedPrompt {
     fn submitted(prompt: &str, files: &[UserAttachment]) -> Option<Self> {
+        Self::from_files(prompt, files.iter())
+    }
+
+    fn from_files<'a>(
+        prompt: &str,
+        files: impl ExactSizeIterator<Item = &'a UserAttachment>,
+    ) -> Option<Self> {
         let text = (!prompt.is_empty()).then(|| blake3::hash(prompt.as_bytes()));
-        if text.is_none() && files.is_empty() {
+        if text.is_none() && files.len() == 0 {
             return None;
         }
         let mut markers = Vec::with_capacity(files.len());
@@ -486,10 +496,28 @@ pub(super) struct InterruptedPrompt {
     job: u64,
     epoch: u64,
     index: usize,
-    stamp: RewindWindow,
+    // None is an attachment-only send with a complete chip receipt.
+    // A rendered file caption never substitutes for typed user text.
+    stamp: Option<RewindWindow>,
     saved: RewindWindow,
     revision: (i64, u64),
     phase: Interruption,
+    // Only our own still-current hint may change after a remap.
+    notice: Option<(usize, blake3::Hash)>,
+    // A durable partial is never an undo ticket. Pin the original route
+    // and clean editor without retaining the private reasoning itself.
+    assistant: Option<Uuid>,
+    media: Option<RetainedPrompt>,
+    prefix: RewindWindow,
+    checkout: Weak<()>,
+    editor: Weak<()>,
+    queue: Uuid,
+    file_batch: Uuid,
+    mode: opencode_core::AgentMode,
+    model: String,
+    // Plain prompts may belong to a custom primary. A later agent with
+    // the same model cannot claim that turn.
+    agent: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -497,7 +525,7 @@ enum Interruption {
     Sent,
     Requested,
     Ready(Option<Uuid>),
-    Reviewing { ticket: Uuid, message: Uuid },
+    Reviewing { ticket: Option<Uuid>, message: Uuid },
 }
 
 fn prompt_stamp(session: Uuid, text: &str, id: Uuid, created_at: i64) -> RewindWindow {
@@ -512,30 +540,97 @@ fn prompt_stamp(session: Uuid, text: &str, id: Uuid, created_at: i64) -> RewindW
     stamp
 }
 
+impl InterruptedPrompt {
+    fn fork_only(&self) -> bool {
+        self.assistant.is_some() || self.media.is_some()
+    }
+
+    // This compares the exact loaded prefix, even in a bounded Mini
+    // replay. Never re-read the disk file or retain a second payload.
+    fn matches_window(&self, messages: &[Message], id: Uuid) -> bool {
+        if !self.fork_only() {
+            return messages.last().is_some_and(|row| row.id == id);
+        }
+        let Some(start) = messages.len().checked_sub(self.saved.message_count()) else {
+            return false;
+        };
+        let Some((prefix, suffix)) =
+            messages[start..].split_at_checked(self.prefix.message_count())
+        else {
+            return false;
+        };
+        let valid = match suffix {
+            [prompt, reply] => {
+                self.assistant == Some(reply.id) && reply.role == Role::Assistant && prompt.id == id
+            }
+            [prompt] => {
+                prompt.id == id && self.media.as_ref().is_some_and(|proof| proof.saved(prompt))
+            }
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+        let mut retained = RewindWindow::default();
+        retained.include(prefix);
+        if retained != self.prefix {
+            return false;
+        }
+        retained.include(suffix);
+        retained == self.saved
+    }
+}
+
 impl Host {
-    pub(super) fn track_interruption(&mut self, before: Option<(i64, u64)>) {
+    pub(super) fn track_interruption(&mut self, before: Option<(i64, u64)>, files_only: bool) {
         let (Some(live), Some(revision)) = (&self.live_prompt, before) else {
             return;
         };
         let Some(TranscriptEntry::User { text }) = self.state.transcript.get(live.index) else {
             return;
         };
-        if !live.editable
-            || self.active_job != Some(live.job)
+        if self.active_job != Some(live.job)
             || self.state.prompt_folded(live.index)
-            || !reusable_prompt_text(text)
+            || self.active_agent != self.state.active_agent
         {
             return;
         }
+        let stamp = if files_only {
+            if live.editable || !self.state.media_history.is_caption(live.index, text) {
+                return;
+            }
+            None
+        } else {
+            if (!live.editable
+                && (!self.state.partial_prompts.contains(&live.index)
+                    || text.trim().is_empty()
+                    || !fork_picker::plain_media_text(text)))
+                || !reusable_prompt_text(text)
+            {
+                return;
+            }
+            Some(prompt_stamp(live.session, text, Uuid::nil(), 0))
+        };
         self.interrupted_prompt = Some(Box::new(InterruptedPrompt {
             session: live.session,
             job: live.job,
             epoch: live.epoch,
             index: live.index,
-            stamp: prompt_stamp(live.session, text, Uuid::nil(), 0),
+            stamp,
             saved: RewindWindow::default(),
             revision,
             phase: Interruption::Sent,
+            notice: None,
+            assistant: None,
+            media: None,
+            prefix: live.prefix.clone(),
+            checkout: Arc::downgrade(&self.checkout_owner),
+            editor: self.state.composer.projection_revision(),
+            queue: self.state.followups.revision(),
+            file_batch: self.state.pending_files.batch_id(),
+            mode: self.state.mode,
+            model: self.state.model_id.clone(),
+            agent: self.active_agent.clone(),
         }));
     }
 
@@ -556,50 +651,115 @@ impl Host {
             && !self.quitting
     }
 
-    pub(super) fn request_interruption(&mut self) {
-        if !self.interruption_clear()
-            || !self.state.overlay.is_none()
-            || self
-                .turn_runner
-                .as_ref()
-                .is_none_or(|runner| runner.is_cancelled())
-        {
-            self.interrupted_prompt = None;
-            return;
+    pub(super) fn cancel_with_interruption_review(&mut self) {
+        let receipt = self.interrupted_prompt.take().filter(|pending| {
+            self.interruption_clear()
+                && self.state.overlay.is_none()
+                && self
+                    .turn_runner
+                    .as_ref()
+                    .is_some_and(|runner| !runner.is_cancelled())
+                && matches!(pending.phase, Interruption::Sent)
+                && self.active_job == Some(pending.job)
+                && pending.queue == self.state.followups.revision()
+                && pending
+                    .checkout
+                    .ptr_eq(&Arc::downgrade(&self.checkout_owner))
+        });
+        // Cancellation itself rotates the checkout and pauses the queue.
+        // Pin that exact transition in this keypress, before any new input.
+        self.cancel_turn();
+        if let Some(mut pending) = receipt {
+            pending.phase = Interruption::Requested;
+            pending.checkout = Arc::downgrade(&self.checkout_owner);
+            pending.queue = self.state.followups.revision();
+            self.interrupted_prompt = Some(pending);
         }
-        if let Some(pending) = &mut self.interrupted_prompt {
-            if matches!(pending.phase, Interruption::Sent) && self.active_job == Some(pending.job) {
-                pending.phase = Interruption::Requested;
-            }
-        }
+    }
+
+    // Both recovery shortcuts enter the same review. Check the original
+    // route at settlement, when opening it, and again before any commit.
+    fn interrupted_route(&self, pending: &InterruptedPrompt) -> bool {
+        pending.prefix == self.state.rewind_window
+            && self.active_agent == pending.agent
+            && (!pending.fork_only() || pending.agent.is_none())
+            && pending.mode == self.state.mode
+            && pending.model == self.state.model_id
+            && pending.queue == self.state.followups.revision()
+            && pending
+                .checkout
+                .ptr_eq(&Arc::downgrade(&self.checkout_owner))
+            && pending
+                .editor
+                .ptr_eq(&self.state.composer.projection_revision())
+            && self.state.composer.is_empty()
+            && !self.state.has_files()
+            && pending.file_batch == self.state.pending_files.batch_id()
+            && crate::runtime::aside::settings_current(&self.runtime.loaded)
+            && self.primary_route_with_token(matches!(pending.phase, Interruption::Requested))
+            && self.directory_owner()
+            && self.directory_policy_current()
+            && self
+                .runtime
+                .snapshot_manager
+                .history_matches(&self.runtime.repository)
     }
 
     fn interrupted_text(&self, pending: &InterruptedPrompt) -> Option<&str> {
         if self.job_seq != pending.job
             || self.session_id != pending.session
             || self.state.transcript_epoch != pending.epoch
-            || !self.state.overlay.is_none()
+            || !(self.state.overlay.is_none()
+                || matches!(
+                    (&self.state.overlay, pending.phase),
+                    (Overlay::Fork(_), Interruption::Reviewing { .. })
+                ))
             || !self.interruption_idle()
+            || !self.interrupted_route(pending)
             || self.state.prompt_folded(pending.index)
             || self.state.partial_prompts.contains(&pending.index)
+                != pending
+                    .media
+                    .as_ref()
+                    .is_some_and(|proof| proof.text.is_some())
             || self.state.prompt_rows.contains_key(&pending.index)
         {
             return None;
         }
-        let (TranscriptEntry::User { text }, rest) =
-            self.state.transcript.get(pending.index..)?.split_first()?
-        else {
-            return None;
+        let tail = self.state.transcript.get(pending.index..)?;
+        let (text, rest) = match (&pending.stamp, tail) {
+            (Some(stamp), [TranscriptEntry::User { text }, rest @ ..])
+                if &prompt_stamp(pending.session, text, Uuid::nil(), 0) == stamp =>
+            {
+                (text.as_str(), rest)
+            }
+            (None, _)
+                if pending
+                    .media
+                    .as_ref()
+                    .is_some_and(|proof| proof.text.is_none()) =>
+            {
+                ("", tail)
+            }
+            _ => return None,
+        };
+        let rest = if let Some(proof) = &pending.media {
+            if !proof.visible(&self.state, pending.index)
+                || !fork_picker::plain_media_text(text)
+                || (1..proof.count()).any(|offset| self.state.prompt_folded(pending.index + offset))
+            {
+                return None;
+            }
+            rest.get(proof.files.len()..)?
+        } else {
+            rest
         };
         if !rest.iter().all(|entry| {
             matches!(
                 entry,
-                TranscriptEntry::Reasoning { .. }
-                    | TranscriptEntry::Notice { .. }
-                    | TranscriptEntry::TurnSummary(_)
-            )
+                TranscriptEntry::Notice { .. } | TranscriptEntry::TurnSummary(_)
+            ) || pending.media.is_none() && matches!(entry, TranscriptEntry::Reasoning { .. })
         }) || !fork_picker::editable_text(text)
-            || prompt_stamp(pending.session, text, Uuid::nil(), 0) != pending.stamp
         {
             return None;
         }
@@ -610,13 +770,14 @@ impl Host {
         let Some(mut pending) = self.interrupted_prompt.take() else {
             return;
         };
+        let Some(outcome) = outcome else { return };
         if !matches!(pending.phase, Interruption::Requested)
-            || !outcome.is_some_and(|result| {
-                result.session_id == pending.session
-                    && result.reason == TurnStopReason::Cancelled
-                    && result.final_message_id.is_none()
-                    && result.final_text.as_deref().is_none_or(str::is_empty)
-            })
+            || outcome.session_id != pending.session
+            || outcome.reason != TurnStopReason::Cancelled
+            || outcome
+                .final_text
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
             || self.lagged_turn == Some((pending.session, job, pending.epoch))
         {
             return;
@@ -639,6 +800,36 @@ impl Host {
         else {
             return;
         };
+        // Only a direct regular-price submission can enter this path.
+        // An interrupted media send requires its one exact durable user
+        // row. Never reconstruct absent bytes or cross an assistant row.
+        if !live.editable {
+            let Some(proof) = saved.retained else { return };
+            if proof.text.is_some() != pending.stamp.is_some()
+                || proof.files.is_empty()
+                || saved.first.is_none()
+                || outcome.steps > 1
+                || outcome.final_message_id.is_some()
+                || outcome.final_text.is_some()
+            {
+                return;
+            }
+            pending.media = Some(proof);
+        }
+        if let Some(id) = outcome.final_message_id {
+            if id.is_nil()
+                || outcome.steps != 1
+                || outcome.final_text.is_some()
+                || saved.last != Some(id)
+                || saved.steps != 1
+                || !saved.unanswered
+            {
+                return;
+            }
+            pending.assistant = Some(id);
+        } else if saved.last.is_some() || saved.steps != 0 {
+            return;
+        }
         let Some(text) = self.interrupted_text(&pending) else {
             return;
         };
@@ -646,11 +837,21 @@ impl Host {
             return;
         };
         let message = match saved.first {
-            None if saved.window == live.prefix && revision == pending.revision => None,
+            None if pending.assistant.is_none()
+                && saved.window == live.prefix
+                && revision == pending.revision =>
+            {
+                None
+            }
             Some((id, time, first))
                 if !id.is_nil()
-                    && saved.window.message_count() == live.prefix.message_count() + 1
-                    && first == prompt_stamp(pending.session, text, id, time) =>
+                    && pending.assistant != Some(id)
+                    && saved.window.message_count()
+                        == live.prefix.message_count()
+                            + 1
+                            + usize::from(pending.assistant.is_some())
+                    && (pending.media.is_some()
+                        || first == prompt_stamp(pending.session, text, id, time)) =>
             {
                 Some(id)
             }
@@ -659,15 +860,139 @@ impl Host {
         pending.phase = Interruption::Ready(message);
         pending.saved = saved.window;
         pending.revision = revision;
+        let (text, _) = self.interruption_hint(&pending);
+        pending.notice = Some((self.state.transcript.len(), blake3::hash(text.as_bytes())));
         self.interrupted_prompt = Some(pending);
-        self.state.push_notice(
-            NoticeKind::Info,
-            if message.is_some() {
-                "Ctrl+X S to review the interrupted prompt. Fork or move it to your draft."
-            } else {
-                "Ctrl+X S to recover the unsent prompt."
-            },
-        );
+        self.state.push_notice(NoticeKind::Info, text);
+    }
+
+    fn interruption_hint(&self, pending: &InterruptedPrompt) -> (String, Option<String>) {
+        let saved = matches!(pending.phase, Interruption::Ready(Some(_)));
+        let (leader, undo) = self
+            .state
+            .interruption_keys(saved && pending.agent.is_none());
+        let mapped = undo.is_some();
+        let keys = match (leader, undo) {
+            (Some(leader), Some(key)) => format!("{leader} or {key}"),
+            (Some(key), None) | (None, Some(key)) => key,
+            (None, None) if saved => {
+                return ("Use /fork to review the interrupted prompt.".into(), None)
+            }
+            (None, None) => {
+                // Do not claim a saved /fork row or a configured undo key
+                // for input that never reached storage.
+                if let Some(key) = self.state.previous_prompt_key().filter(|_| {
+                    self.state.composer.history().last().is_some_and(|text| {
+                        pending.stamp.as_ref()
+                            == Some(&prompt_stamp(pending.session, text, Uuid::nil(), 0))
+                    })
+                }) {
+                    return (
+                        format!("Press {key} to recall the unsent prompt from history."),
+                        None,
+                    );
+                }
+                return ("Check prompt history for the unsent prompt.".into(), None);
+            }
+        };
+        if !saved {
+            return (format!("{keys} to recover the unsent prompt."), None);
+        }
+        let cue = format!("{keys} to review");
+        let rest = if pending.fork_only() {
+            "a fork before the interrupted prompt."
+        } else {
+            "the interrupted prompt. Fork or move it to your draft."
+        };
+        (format!("{cue} {rest}"), mapped.then_some(cue))
+    }
+
+    pub(super) fn has_saved_interruption(&self) -> bool {
+        self.interrupted_prompt.as_deref().is_some_and(|pending| {
+            pending.session == self.session_id
+                && matches!(pending.phase, Interruption::Ready(Some(_)))
+        })
+    }
+
+    fn latest_interruption_notice(&self) -> Option<(&InterruptedPrompt, usize, &str)> {
+        let pending = self.interrupted_prompt.as_deref()?;
+        if !matches!(pending.phase, Interruption::Ready(_))
+            || self.session_id != pending.session
+            || self.state.session_id != Some(pending.session)
+            || self.state.transcript_epoch != pending.epoch
+            || self.job_seq != pending.job
+            || !pending
+                .checkout
+                .ptr_eq(&Arc::downgrade(&self.checkout_owner))
+        {
+            return None;
+        }
+        let (index, stamp) = pending.notice?;
+        // Only Mini's ephemeral counters may follow the notice.
+        let [TranscriptEntry::Notice {
+            kind: NoticeKind::Info,
+            text,
+        }, tail @ ..] = self.state.transcript.get(index..)?
+        else {
+            return None;
+        };
+        if !(tail.is_empty()
+            || self.state.mini_replay.is_some()
+                && matches!(tail, [TranscriptEntry::TurnSummary(_)]))
+            || blake3::hash(text.as_bytes()) != stamp
+        {
+            return None;
+        }
+        Some((pending, index, text))
+    }
+
+    pub(super) fn refresh_interruption_notice(&mut self) {
+        if !self.state.chat_frame_ready() || !self.state.turn_shortcut_ready() {
+            return;
+        }
+        let Some((pending, index, prior)) = self.latest_interruption_notice() else {
+            return;
+        };
+        let (new, _) = self.interruption_hint(pending);
+        if new == prior {
+            return;
+        }
+        if let (Some(pending), Some(TranscriptEntry::Notice { text, .. })) = (
+            self.interrupted_prompt.as_deref_mut(),
+            self.state.transcript.get_mut(index),
+        ) {
+            pending.notice = Some((index, blake3::hash(new.as_bytes())));
+            *text = new;
+        }
+    }
+
+    pub(super) fn interruption_cue(&self) -> Option<String> {
+        let (pending, _, shown) = self.latest_interruption_notice()?;
+        let (current, cue) = self.interruption_hint(pending);
+        if shown == current {
+            cue
+        } else {
+            None
+        }
+    }
+
+    // The opt-in session.undo shortcut may open a review, never restore
+    // an unsaved draft or dismiss a queued prompt. A stale key aimed at
+    // this receipt cannot select an older turn instead.
+    pub(super) fn review_interrupted_undo(&mut self, session: Uuid, painted: bool) {
+        if self.session_id != session
+            || !self.state.turn_shortcut_ready()
+            || self.state.queued().is_some()
+        {
+            return;
+        }
+        if !self.has_saved_interruption() {
+            self.state.open_navigation(true, "");
+            return;
+        }
+        if painted && self.state.chat_frame_ready() && self.active_agent.is_none() {
+            self.review_interruption(session);
+        }
     }
 
     pub(super) fn review_interruption(&mut self, session: Uuid) {
@@ -686,14 +1011,45 @@ impl Host {
                 "The interrupted prompt is no longer available. Nothing changed.",
             );
         } else if let (Some(message), Overlay::Fork(menu)) = (message, &mut self.state.overlay) {
-            if self.turn_redo.is_none() {
-                let ticket = Uuid::new_v4();
-                let mut pending = pending;
-                pending.phase = Interruption::Reviewing { ticket, message };
-                self.interrupted_prompt = Some(pending);
-                menu.interruption = Some(ticket);
-            }
+            let ticket = (!pending.fork_only() && self.turn_redo.is_none()).then(Uuid::new_v4);
+            let mut pending = pending;
+            pending.phase = Interruption::Reviewing { ticket, message };
+            self.interrupted_prompt = Some(pending);
+            menu.interruption = ticket;
         }
+    }
+
+    // Only the empty-command fork can have come from recovery. In addition
+    // to the picker's atomic history check, the live turn must still match.
+    pub(super) fn interruption_fork_current(
+        &self,
+        menu: &fork_picker::Picker,
+        files: &crate::cli::attachments::PendingFiles,
+    ) -> bool {
+        let Some(pending) = self.interrupted_prompt.as_deref() else {
+            return false;
+        };
+        let Interruption::Reviewing { message, .. } = pending.phase else {
+            return false;
+        };
+        menu.session == pending.session
+            && menu.rows.len() == 1
+            && self.interrupted_text(pending).is_some_and(|text| {
+                menu.preview.as_ref().is_some_and(|preview| {
+                    preview.before == Some(message)
+                        && preview.text.as_ref() == text
+                        && match &pending.media {
+                            None => preview.files.is_empty() && files.iter().len() == 0,
+                            Some(proof) => {
+                                menu.owner_current(&self.state)
+                                    && menu.recovery_ready()
+                                    && RetainedPrompt::from_files(text, files.iter()).as_ref()
+                                        == Some(proof)
+                            }
+                        }
+                })
+            })
+            && self.runtime.repository.saved_search_revision().ok() == Some(pending.revision)
     }
 
     // This is intentionally a physical key path, never an Effect. A fork
@@ -764,10 +1120,15 @@ impl Host {
         menu: &fork_picker::Picker,
         pending: &InterruptedPrompt,
     ) -> Result<(), &'static str> {
-        let Interruption::Reviewing { ticket, message } = pending.phase else {
+        let Interruption::Reviewing {
+            ticket: Some(ticket),
+            message,
+        } = pending.phase
+        else {
             return Err(STALE);
         };
-        if menu.interruption != Some(ticket)
+        if pending.fork_only()
+            || menu.interruption != Some(ticket)
             || menu.session != pending.session
             || menu.command.as_deref() != Some("")
             || menu.rows.len() != 1
@@ -829,15 +1190,12 @@ impl Host {
             return None;
         }
         if let Some(id) = message {
-            let latest = self
-                .runtime
-                .repository
-                .load_replay_messages(pending.session, 1)
+            let files = pending.media.as_ref().map_or(0, |proof| proof.files.len());
+            let mut menu = self
+                .checked_prompt_fork(&source, files, |messages| {
+                    pending.matches_window(messages, id)
+                })
                 .ok()?;
-            if latest.last()?.id != id {
-                return None;
-            }
-            let mut menu = self.timeline_fork_picker(&source).ok()?;
             if !current() {
                 return None;
             }
@@ -868,8 +1226,30 @@ impl Host {
     }
 }
 
+// Only native private thinking and a single optional, final charge qualify.
+// Text (even empty), provider continuations, tools and media are ineligible.
+fn unanswered_parts(parts: &[MessagePart], model: &str) -> bool {
+    let Some((last, rest)) = parts.split_last() else {
+        return false;
+    };
+    let reasoning = if let MessagePart::StepMeta {
+        model_id, cost_usd, ..
+    } = last
+    {
+        if model_id != model || !cost_usd.is_finite() || *cost_usd < 0.0 {
+            return false;
+        }
+        rest
+    } else {
+        parts
+    };
+    reasoning
+        .iter()
+        .all(|part| matches!(part,MessagePart::Reasoning{text,..} if !text.trim().is_empty()))
+}
+
 impl SavedRows {
-    fn observe(&mut self, message: &Message) {
+    fn observe(&mut self, message: &Message, model: &str) {
         if self.first.is_none() {
             let mut row = RewindWindow::default();
             if let Some(proof) = &self.retained {
@@ -886,6 +1266,7 @@ impl SavedRows {
         if message.role == Role::Assistant {
             self.steps = self.steps.saturating_add(1);
             self.last = Some(message.id);
+            self.unanswered = self.steps == 1 && unanswered_parts(&message.parts, model);
             self.reply_time = matches!(message.parts.as_slice(), [
                 MessagePart::Text{text}, MessagePart::StepMeta{..}
             ] if crate::tui::tabs::reply_targets(text, false).is_some())
@@ -934,6 +1315,7 @@ impl Host {
             steps: 0,
             last: None,
             reply_time: None,
+            unanswered: false,
         }));
         self.live_prompt = Some(LivePrompt {
             editable,
@@ -944,9 +1326,10 @@ impl Host {
             prefix,
             progress: progress.clone(),
         });
+        let model = self.runner.config().model.id.clone();
         Some(move |message: &Message| {
             if let Ok(mut rows) = progress.lock() {
-                rows.observe(message);
+                rows.observe(message, &model);
             }
         })
     }
@@ -991,8 +1374,7 @@ impl Host {
         {
             return;
         }
-        // Interrupted output, even a billing-only assistant row, may have
-        // been persisted separately from the observation above.
+        // A concurrent writer could already have appended another row.
         let Ok(rows) = self
             .runtime
             .repository
@@ -1090,6 +1472,38 @@ impl Host {
 mod retained_tests {
     use super::*;
     use opencode_core::agent::DocumentAttachment;
+
+    #[test]
+    fn interrupted_suffix_must_be_reasoning_or_one_final_matching_charge() {
+        let thought = || MessagePart::reasoning("private", Some("signature".to_owned()));
+        let charged = |model: &str, cost| MessagePart::step_meta(model, 2, 1, 0, 0, cost);
+        let charge = || charged("model", 0.002);
+        assert!(unanswered_parts(&[thought(), thought(), charge()], "model"));
+        assert!(unanswered_parts(&[charge()], "model"));
+        assert!(unanswered_parts(&[thought()], "model"));
+        for parts in [
+            vec![],
+            vec![charge(), charge()],
+            vec![charge(), thought()],
+            vec![charged("other", 0.0)],
+            vec![charged("model", -0.01)],
+            vec![charged("model", f64::NAN)],
+            vec![MessagePart::reasoning("", Some("opaque".into()))],
+            vec![thought(), MessagePart::text(""), charge()],
+            vec![thought(), MessagePart::text("reply")],
+            vec![
+                thought(),
+                MessagePart::tool_call("id", "read", serde_json::json!({})),
+            ],
+            vec![MessagePart::image("image/png", "eA==", None)],
+            vec![
+                MessagePart::document("application/pdf", "eA==", None),
+                charge(),
+            ],
+        ] {
+            assert!(!unanswered_parts(&parts, "model"));
+        }
+    }
 
     #[test]
     fn identical_attachment_labels_do_not_substitute_for_saved_bytes_or_part_order() {

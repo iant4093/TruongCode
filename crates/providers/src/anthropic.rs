@@ -258,6 +258,11 @@ impl AnthropicProvider {
                     let retry_after = response_retry_after(response.headers());
                     let veto = retry_veto(response.headers());
                     let excerpt = self.timeouts.read_error(read_error_excerpt(response)).await;
+                    if status == 429 {
+                        if let Some(message) = response_error::quota_from_body(&excerpt) {
+                            return Err(ProviderError::Other(format!("HTTP 429: {message}")));
+                        }
+                    }
                     if status == 400
                         && !veto
                         && retries_used < self.retry.max_retries
@@ -1610,9 +1615,9 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
             state.finished = true;
         }
         "error" => {
-            let (message, usage) = if state.private {
-                // Extension errors can have arbitrary payloads. Decode only
-                // the receipt and never echo their data in diagnostics.
+            let quota = response_error::quota_from_body(data);
+            let (message, usage) = if state.private || quota.is_some() {
+                // Preserve the receipt without echoing arbitrary error fields.
                 #[derive(Deserialize)]
                 struct Receipt {
                     usage: Option<WireUsage>,
@@ -1621,7 +1626,9 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
                     return;
                 };
                 (
-                    "Anthropic returned a stream error.".to_owned(),
+                    quota
+                        .unwrap_or("Anthropic returned a stream error.")
+                        .to_owned(),
                     receipt.usage,
                 )
             } else {

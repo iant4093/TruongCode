@@ -1,6 +1,6 @@
 //! Match in the same LF view the reader shows, but replace on the original
 //! bytes. The source cursor and the match cursor each advance only forward.
-use super::{file_io, lines, BLOCK_ANCHOR_MIN_SIMILARITY};
+use super::{file_io, hints::Hints, lines, BLOCK_ANCHOR_MIN_SIMILARITY};
 use opencode_core::tool::ToolError;
 use similar::TextDiff;
 use std::borrow::Cow;
@@ -52,6 +52,7 @@ struct Edits<'a> {
     exact_offsets: bool,
     folded_offsets: bool,
     view_offset: usize,
+    hints: &'a mut Hints,
 }
 
 impl Edits<'_> {
@@ -96,9 +97,18 @@ impl Edits<'_> {
         Ok(self.position)
     }
 
-    fn found(&mut self, start: usize, end: usize, folded: bool) -> Result<(), ToolError> {
+    fn found(
+        &mut self,
+        view: &str,
+        start: usize,
+        end: usize,
+        folded: bool,
+    ) -> Result<(), ToolError> {
         self.check()?;
         self.count += 1;
+        if !self.replace_all {
+            self.hints.found(view, start, end);
+        }
         if self.count > 1 && !self.replace_all {
             return Ok(());
         }
@@ -150,12 +160,12 @@ impl Edits<'_> {
                     cursor = start + 1;
                 } else {
                     cursor = start + needle.len();
-                    self.found(start, cursor, folded)?;
+                    self.found(view, start, cursor, folded)?;
                 }
             }
         } else {
             for (start, _) in view.match_indices(needle) {
-                self.found(start, start + needle.len(), folded)?;
+                self.found(view, start, start + needle.len(), folded)?;
             }
         }
         Ok(())
@@ -208,7 +218,7 @@ fn trimmed(view: &str, needle: &str, edits: &mut Edits<'_>) -> Result<(), ToolEr
         if matched == expected.len() {
             if !newline || line.ends_with('\n') {
                 let stop = end - usize::from(!newline && line.ends_with('\n'));
-                edits.found(starts[0], stop, true)?;
+                edits.found(view, starts[0], stop, true)?;
             }
             matched = 0;
         }
@@ -270,7 +280,7 @@ fn anchored(view: &str, needle: &str, edits: &mut Edits<'_>) -> Result<(), ToolE
             .checked_sub(needle.len().saturating_mul(candidate.len()))
             .ok_or_else(smaller_context)?;
         if TextDiff::from_chars(needle, candidate).ratio() >= BLOCK_ANCHOR_MIN_SIMILARITY {
-            edits.found(start, end, false)?;
+            edits.found(view, start, end, false)?;
             next = end;
         }
     }
@@ -284,6 +294,7 @@ pub(super) fn replace_in_source(
     replace_all: bool,
     display: &str,
     cancel: &CancellationToken,
+    hints: &mut Hints,
 ) -> Result<(String, usize), ToolError> {
     if cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
@@ -312,6 +323,7 @@ pub(super) fn replace_in_source(
         cursor: 0,
         position: 0,
         view_offset: 0,
+        hints,
     };
     edits.substrings(&view, &needle, false)?;
     if !endings_only && edits.count == 0 {
@@ -331,8 +343,8 @@ pub(super) fn replace_in_source(
     }
     edits.check()?;
     if edits.count == 0 {
-        // Only refer to the supplied replacement. Never quote nearby source
-        // text or reveal a match location on a failed edit.
+        // Never quote nearby source. Only the workspace reader's confirmed
+        // page can contribute line numbers to a failed edit.
         let hint = if replacement.trim().chars().nth(19).is_some()
             && normalized(&view).contains(normalized(&replacement).as_ref())
         {
@@ -340,6 +352,9 @@ pub(super) fn replace_in_source(
         } else {
             ""
         };
+        if hint.is_empty() && !endings_only {
+            edits.hints.miss(&view, &needle, cancel);
+        }
         let requirement = if endings_only {
             "line-ending conversions require an exact byte match"
         } else {
@@ -351,6 +366,7 @@ pub(super) fn replace_in_source(
     }
 
     if edits.count > 1 && !replace_all {
+        edits.hints.ambiguous();
         return Err(ToolError::InvalidInput(format!(
             "Found {} matches for old_string in {display}; add more surrounding context to make \
              old_string unique, or set replace_all to true to replace every occurrence",
@@ -368,7 +384,15 @@ mod tests {
     use super::*;
 
     fn replace(source: &str, old: &str, new: &str) -> Result<(String, usize), ToolError> {
-        replace_in_source(source, old, new, true, "fixture", &CancellationToken::new())
+        replace_in_source(
+            source,
+            old,
+            new,
+            true,
+            "fixture",
+            &CancellationToken::new(),
+            &mut Hints::default(),
+        )
     }
 
     #[test]
@@ -421,7 +445,15 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
         assert!(matches!(
-            replace_in_source("note", "n", "x", true, "file", &token),
+            replace_in_source(
+                "note",
+                "n",
+                "x",
+                true,
+                "file",
+                &token,
+                &mut Hints::default()
+            ),
             Err(ToolError::Cancelled)
         ));
     }

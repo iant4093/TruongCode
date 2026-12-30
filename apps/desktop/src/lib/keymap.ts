@@ -87,6 +87,7 @@ export type KeymapActionId =
   | 'toggleFiles'
   | 'toggleDock'
   | 'toggleReview'
+  | 'expandReview'
   | 'toggleBrowser'
   | 'toggleHome'
   | 'openSettings'
@@ -259,6 +260,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
       mac: ['Mod+Alt+B', 'Mod+Shift+R'],
       other: ['Mod+Shift+R'],
     },
+  },
+  {
+    id: 'expandReview',
+    group: 'general',
+    label: 'Expand or restore Review',
+    description: 'Switch between docked and full-width Review when the panel is open',
+    defaults: { mac: [], other: [] },
   },
   {
     id: 'toggleBrowser',
@@ -1001,7 +1009,7 @@ function formatPhysical(physical: PhysicalChord, isMac: boolean): string {
 export const MAX_SEQUENCE_STROKES = 4;
 const NAVIGATION_ACTIONS = new Set<KeymapActionId>([
   'commandPalette', 'searchCommands', 'searchSessions', 'openProject', 'selectProject',
-  'toggleHome', 'toggleSidebar', 'openSettings', 'quickOpen', 'toggleFiles', 'toggleDock', 'toggleReview',
+  'toggleHome', 'toggleSidebar', 'openSettings', 'quickOpen', 'toggleFiles', 'toggleDock', 'toggleReview', 'expandReview',
   'findInSession', 'jumpMessage', 'previousMessage', 'nextMessage', 'focusComposer', 'pickModel',
   'goBack', 'goForward', 'nextTab', 'prevTab', 'previousSession', 'nextSession', 'previousUnseen', 'nextUnseen',
   'workerSessions', 'parentSession',
@@ -1117,6 +1125,14 @@ export function ariaKeyshortcuts(
     if (token !== null && !tokens.includes(token)) tokens.push(token);
   }
   return tokens.length === 0 ? undefined : tokens.join(' ');
+}
+
+/** The three Review toolbars and the palette share the same effective binding. */
+export function reviewExpansionShortcut(keymap?: EffectiveKeymap) {
+  const chords = keymap?.bindings.expandReview;
+  return keymap && chords?.length
+    ? { hint: formatChord(chords[0], keymap.isMac), aria: ariaKeyshortcuts(chords, keymap.isMac) }
+    : undefined;
 }
 
 /**

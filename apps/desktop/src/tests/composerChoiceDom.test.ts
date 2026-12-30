@@ -7,7 +7,7 @@ import { Composer } from '../components/Composer';
 import type { ComposerCommand } from '../contract';
 import { buildDesktopCommands } from '../lib/composer';
 import { effectiveKeymap } from '../lib/keymap';
-import { session, SESSION_ID, SESSION_ID_2 } from './fixtures';
+import { model, session, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 type Props = ComponentProps<typeof Composer>;
@@ -484,6 +484,203 @@ it('keeps an active-chat or ambiguous worker token literal and protects a pendin
   expect(host.querySelector('[role=option]')).toBeNull();
   expect(key('Enter', { ctrlKey: true })).toBe(true);
   unchanged();
+});
+
+describe('model names in ordinary chat prompts', () => {
+  const release = { name: 'Atlas', released: '2025-04-02' };
+  const first = model({ provider: 'local', id: 'atlas-v1', release });
+  const second = model({ provider: 'gateway', id: 'vendor/atlas-v2', release });
+  const options: Partial<Props> = {
+    localContextEnabled: true, ownsDictation: () => true, value: 'Compare @atlas',
+    models: [first, second], hiddenModelIds: [], files: [],
+  };
+  const row = (host: HTMLElement, i = 0) => host.querySelectorAll<HTMLElement>('[data-mention-kind="model"]')[i]!;
+  const point = (target: Element, type: string, extras: MouseEventInit = {}) => act(() => {
+    target.dispatchEvent(new MouseEvent(type, { button: 0, detail: type === 'click' ? 1 : 0, bubbles: true, ...extras }));
+  });
+
+  it.each(['Enter', 'Tab', 'click', 'assistive'])('uses only the reviewed descriptor on %s, even during a busy turn', action => {
+    const picker = vi.fn();
+    const { host, selected, key, onChange, unchanged, input, onSend, onQueue, onSteer, onCommand, onAgent } =
+      mount({ ...options, busy: true, onOpenModelPicker: picker });
+    const secondRow = row(host, 1);
+    expect(secondRow.closest('[role="group"]')?.getAttribute('aria-label')).toBe('Models');
+    expect(secondRow.getAttribute('aria-description')).toContain('plain text');
+    const text = 'Model Atlas (gateway · vendor/atlas-v2)';
+    expect(secondRow.querySelector('[data-catalog-text]')?.textContent).toBe(text);
+    expect(key('Enter', { isComposing: true })).toBe(false);
+    for (const mods of [{ altKey: true }, { repeat: true }, { ctrlKey: true }, { metaKey: true }]) {
+      expect(key('Enter', mods)).toBe(true);
+    }
+    unchanged();
+    if (action === 'click') {
+      point(secondRow, 'pointerdown');
+      point(secondRow, 'click');
+    } else if (action === 'assistive') act(() => secondRow.click());
+    else {
+      key('ArrowDown');
+      expect(selected()).toBe(secondRow);
+      expect(input.getAttribute('aria-activedescendant')).toBe(secondRow.id);
+      expect(key(action)).toBe(true);
+    }
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('Compare ' + text + ' ');
+    for (const fn of [picker, onSend, onQueue, onSteer, onCommand, onAgent]) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it('keeps actionable matches first and a later reviewed model selected after ranking changes', () => {
+    const { key, selected, refresh, host, onChange } = mount({ ...options, files: ['atlas.txt'] });
+    expect(selected()?.dataset.mentionKind).toBe('file');
+    expect(row(host).dataset.choiceIndex).toBe('1');
+    key('ArrowUp');
+    expect(selected()).toBe(row(host, 1));
+    refresh({ models: [second, first], files: ['atlas.txt', 'atlas-v2.rs'] });
+    expect(selected()).toBe(row(host));
+    expect(selected()?.dataset.choiceIndex).toBe('2');
+    key('Tab');
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('Compare Model Atlas (gateway · vendor/atlas-v2) ');
+  });
+
+  it.each(['hidden', 'removed', 'label', 'route', 'agent', 'model', 'busy'])(
+    'retires a displayed default on a changed %s without falling through to a send or replacement', reason => {
+      const { input, key, refresh, selected, unchanged, onChange } = mount(options);
+      expect(selected()?.dataset.mentionKind).toBe('model');
+      if (reason === 'hidden') refresh({ hiddenModelIds: [first.id] });
+      if (reason === 'removed') refresh({ models: [], files: ['atlas.rs'] });
+      if (reason === 'label') refresh({ models: [{ ...first, release: { ...release, name: 'Atlas Lite' } }] });
+      if (reason === 'route') refresh({ models: [{ ...first, provider: 'new' }] });
+      if (reason === 'agent') refresh({ agent: 'reviewer' });
+      if (reason === 'model') refresh({ modelId: second.id });
+      if (reason === 'busy') refresh({ busy: true });
+      expect(selected()).toBeNull();
+      expect(input.getAttribute('aria-activedescendant')).toBeNull();
+      refresh(options);
+      expect(selected()).toBeNull();
+      for (const action of ['Tab', 'Enter']) expect(key(action)).toBe(true);
+      unchanged();
+      key('ArrowDown');
+      key('Enter');
+      expect(onChange).toHaveBeenCalledExactlyOnceWith('Compare Model Atlas (local · atlas-v1) ');
+    });
+
+  it.each(['owner', 'cancelled', 'history', 'hidden', 'modified', 'focus', 'text', 'range', 'metadata', 'review'])(
+    'rejects stale model pointer activation after %s', reason => {
+      let live = true;
+      const copy = { ...first, release: { ...release } };
+      const { host, input, refresh, unchanged } = mount({ ...options, models: [copy], ownsDictation: () => live });
+      const target = row(host);
+      point(target, 'pointerdown', { ctrlKey: reason === 'modified' });
+      if (reason === 'owner') refresh({ fileMentionOwner: 'generation-b' });
+      if (reason === 'history') refresh({ historySignal: 1 });
+      if (reason === 'cancelled') point(target, 'pointercancel');
+      if (reason === 'hidden') target.hidden = true;
+      if (reason === 'focus') input.blur();
+      if (reason === 'text') target.querySelector('[data-catalog-text]')!.textContent = 'Wrong route';
+      if (reason === 'range') input.setSelectionRange(0, 1);
+      if (reason === 'metadata') copy.release.name = 'Atlas Extra';
+      if (reason === 'review') live = false;
+      point(target, 'click');
+      unchanged();
+    });
+
+  it('does not reinterpret builtins, paths, ranges or existing protected tokens', () => {
+    const { host, refresh, focusEnd, unchanged } = mount(options);
+    for (const value of ['/agent @atlas', '! @atlas', '@atlas#1', '@../atlas', '@/atlas', '@session:' + SESSION_ID_2]) {
+      refresh({ value });
+      focusEnd();
+      expect(row(host), value).toBeUndefined();
+    }
+    refresh({ ...options, hiddenModelIds: [first.id, second.id] });
+    focusEnd();
+    expect(row(host)).toBeUndefined();
+    unchanged();
+  });
+});
+
+describe('project names in an ordinary chat', () => {
+  const first = { path: '/local/private/opaque-alpha', name: 'Atlas client' };
+  const second = { path: 'C:/releases/not-shown', name: 'Atlas server' };
+  const rows = [first, second];
+  const projectMentions = { rows, current: () => rows };
+  const options: Partial<Props> = {
+    localContextEnabled: true, ownsDictation: () => true, value: 'Compare @atlas',
+    models: [model({ id: 'atlas', provider: 'local' })], projectMentions, files: [],
+  };
+  const point = (target: Element, type: string) => act(() => {
+    target.dispatchEvent(new MouseEvent(type, { button: 0, detail: type === 'click' ? 1 : 0, bubbles: true }));
+  });
+
+  it.each(['Enter', 'Tab', 'pointer', 'assistive'])('inserts only the displayed name with %s', action => {
+    const open = vi.fn();
+    const { host, key, input, selected, onChange, unchanged, onQueue, onSteer, onSend, onAgent, onCommand } =
+      mount({ ...options, onOpenProjectMenu: open, files: ['atlas.ts'], busy: true });
+    const menu = host.querySelector('.composer-popup')!;
+    expect(menu.innerHTML).not.toMatch(/opaque-alpha|not-shown|private|releases/);
+    expect([...menu.querySelectorAll('[role="group"]')].map(e => e.getAttribute('aria-label')))
+      .toEqual(['Files', 'Projects', 'Models']);
+    expect(selected()?.dataset.mentionKind).toBe('file');
+    key('ArrowDown');
+    const choice = selected()!;
+    expect(choice.dataset.mentionKind).toBe('project');
+    expect(choice.getAttribute('aria-label')).toBe('Project “Atlas client”');
+    expect(choice.getAttribute('aria-description')).toContain('plain text');
+    expect(input.getAttribute('aria-activedescendant')).toBe(choice.id);
+    expect(key('Enter', { isComposing: true })).toBe(false);
+    for (const mods of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { repeat: true }]) {
+      expect(key('Enter', mods)).toBe(true);
+    }
+    unchanged();
+    if (action === 'pointer') {
+      point(choice, 'pointerdown');
+      point(choice, 'click');
+    } else if (action === 'assistive') act(() => choice.click());
+    else key(action);
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('Compare Project “Atlas client” ');
+    for (const fn of [open, onQueue, onSteer, onSend, onAgent, onCommand]) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it('follows the same displayed project across refreshes without taking a new default', () => {
+    const { selected, key, refresh, onChange } = mount(options);
+    expect(selected()?.getAttribute('aria-label')).toBe('Project “Atlas client”');
+    const updated = [second, { ...first }];
+    refresh({ files: ['atlas.md'], projectMentions: { rows: updated, current: () => updated } });
+    expect(selected()?.dataset.choiceIndex).toBe('2');
+    key('Enter');
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('Compare Project “Atlas client” ');
+  });
+
+  it.each(['removed', 'new owner', 'renamed', 'duplicate', 'unavailable'])(
+    'drops implicit acceptance and the pending press after the reviewed project is %s', change => {
+      const { selected, key, refresh, unchanged, host } = mount(options);
+      const choice = selected()!;
+      point(choice, 'pointerdown');
+      const fresh = change === 'removed' ? [second]
+        : change === 'new owner' ? [{ ...first, path: '/other' }, second]
+        : change === 'renamed' ? [{ ...first, name: 'Atlas application' }, second]
+        : [first, { ...second, name: 'ATLAS CLIENT' }];
+      refresh({ projectMentions: change === 'unavailable' ? undefined : { rows: fresh, current: () => fresh } });
+      expect(selected()).toBeNull();
+      point(host.querySelector('[role="option"]')!, 'click');
+      key('Enter');
+      refresh({ projectMentions });
+      key('Tab');
+      unchanged();
+    });
+
+  it.each(['removed', 'new owner', 'duplicate', 'not current', 'text', 'cancelled'])(
+    'validates current rows and reviewed text again at pointer release after %s', change => {
+      let live: typeof rows | undefined = rows;
+      const { selected, unchanged } = mount({ ...options, projectMentions: { rows, current: () => live } });
+      const choice = selected()!;
+      point(choice, 'pointerdown');
+      if (change === 'removed') live = [second];
+      if (change === 'new owner') live = [{ ...first, path: '/other' }, second];
+      if (change === 'duplicate') live = [first, { ...second, name: first.name }];
+      if (change === 'not current') live = undefined;
+      if (change === 'text') choice.querySelector('[data-catalog-text]')!.textContent = 'Other project';
+      if (change === 'cancelled') point(choice, 'pointercancel');
+      point(choice, 'click');
+      unchanged();
+    });
 });
 
 describe('verified MCP skill mentions', () => {

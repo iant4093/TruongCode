@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { App } from '../App';
 import { createTranscriptScanner } from '../lib/findDom';
+import { SOURCE_RUN_SIZE, sourceRuns } from '../lib/sourceRanges';
 import { resolveQuoteSelection } from '../lib/messageQuotesDom';
 import * as workspaceWatch from '../lib/workspaceWatch';
 import { ToolTimeline } from '../components/ToolTimeline';
@@ -171,10 +172,13 @@ async function changeSource(path: string, workspace = '/work/demo') {
   } }));
 }
 
-async function withSourceSearch(assertions: () => Promise<void>) {
+async function withSourceSearch(assertions: () => Promise<void>, measure?: (range: Range) => void) {
   const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect');
   Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
-    configurable: true, value: () => new DOMRect(0, 0, 10, 10),
+    configurable: true, value(this: Range) {
+      measure?.(this);
+      return new DOMRect(0, 0, 10, 10);
+    },
   });
   try { await assertions(); } finally {
     if (original) Object.defineProperty(Range.prototype, 'getBoundingClientRect', original);
@@ -1857,9 +1861,25 @@ it('seeks a local inline Markdown heading without reading the document again', a
   expect(bridge.external).not.toHaveBeenCalled();
 });
 
-it.each([':2:3', '#L2C3'])('highlights the whole grapheme at a reply point %s only in the original source', async suffix => {
+it.each([
+  [':2:3', 'x', '🦊', 3, 2],
+  ['#L2C3', 'x', '🦊', 3, 2],
+  ['#L2C2', 'x', '🦊', 2, 2],
+  [':2:2', '\t', '𐐨', 2, 2],
+  ['#L2C3', 'a ', '👩🏽‍💻', 3, 3],
+  [':2:8', 'a ', '👩🏽‍💻', 8, 8],
+  ['#L2C9', 'a ', '👩🏽‍💻', 9, 8],
+  [':2:5', '🇨🇦', '🇺🇸', 5, 5],
+  ['#L2C3', 'a', 'e\u0301', 3, 2],
+] as const)('highlights the whole grapheme at %s in "%s%s" only in the original source', async (suffix, before, glyph, column, offset) => {
   const path = 'src/name.rs';
-  const first = { ...source(path), content: 'first\r\nx🦊z\r\nlast' };
+  const line = before + glyph + 'z';
+  const first = { ...source(path), content: 'first\r\n' + line + '\r\nlast' };
+  // Catch lookups on the leading surrogate even on engines that would
+  // correctly resolve it. WebKit can include the character to its left.
+  const parts: Intl.Segments = Object.getPrototypeOf(new Intl.Segmenter().segment(''));
+  const lookup = vi.spyOn(parts, 'containing');
+  onTestFinished(() => { lookup.mockRestore(); });
   const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect');
   const measured: string[] = [];
   Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
@@ -1872,14 +1892,17 @@ it.each([':2:3', '#L2C3'])('highlights the whole grapheme at a reply point %s on
   try {
     bridge.read.mockResolvedValueOnce(first);
     await mount('[Source](file:///D:/Work/src/name.rs' + suffix + ')', false, 'd:\\Work');
-    expect(container.querySelector(link)?.getAttribute('title')).toBe('Open src/name.rs at line 2, column 3');
+    expect(container.querySelector(link)?.getAttribute('title')).toBe('Open src/name.rs at line 2, column ' + column);
     expect(bridge.read).not.toHaveBeenCalled();
     await activate(link);
     expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
     expect(document.activeElement).toBe(container.querySelector('[data-line="2"] button'));
-    expect(container.querySelector('.file-viewer-code')?.getAttribute('aria-description')).toBe('Line 2, column 3 highlighted');
+    expect(container.querySelector('.file-viewer-code')?.getAttribute('aria-description')).toBe('Line 2, column ' + column + ' highlighted');
     expect(container.querySelector('[data-file-match]')).not.toBeNull();
-    expect(measured).toContain('🦊');
+    expect(container.querySelector('[data-line="2"] .file-viewer-text')?.textContent).toBe(line);
+    expect(lookup).toHaveBeenCalledWith(offset);
+    expect(measured).toContain(glyph);
+    expect(measured).not.toContain(before + glyph);
     expect(container.querySelector('[data-selected].file-viewer-line, .composer-quote')).toBeNull();
     bridge.read.mockResolvedValueOnce({ ...first, content: 'first\r\nx🪐z\r\nlast' });
     await activate('[data-refresh-file]');
@@ -1891,6 +1914,62 @@ it.each([':2:3', '#L2C3'])('highlights the whole grapheme at a reply point %s on
     if (original) Object.defineProperty(Range.prototype, 'getBoundingClientRect', original);
     else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
   }
+});
+
+it.each(['🦊', '👩🏽‍💻', '🇺🇸', 'e\u0301'])('keeps %s intact at each possible long source run boundary', glyph => {
+  for (let offset = 0; offset < glyph.length; offset++) {
+    const prefix = ' '.repeat(SOURCE_RUN_SIZE - offset);
+    expect(sourceRuns(prefix + glyph + '\tz')).toEqual([prefix, glyph + '\tz']);
+  }
+});
+
+it('preserves an oversized single grapheme as its own source run', () => {
+  const glyph = 'a' + '\u0301'.repeat(SOURCE_RUN_SIZE * 2);
+  expect(sourceRuns('before' + glyph + ' after')).toEqual(['before', glyph, ' after']);
+});
+
+it('measures a late source column and a Find range across runs in one original line', async () => {
+  const measured: string[] = [];
+  const path = 'src/long.rs';
+  const left = 'w'.repeat(SOURCE_RUN_SIZE - 4) + 'stop';
+  const prefix = left + 'here\t' + ' '.repeat(96000 - left.length - 5);
+  const line = prefix + '🦊z';
+  const content = 'start\r\n' + line + '\r\nlast';
+  bridge.read.mockResolvedValueOnce({ ...source(path), content, size: new TextEncoder().encode(content).length });
+  await withSourceSearch(async () => {
+    await mount('[Tail](src/long.rs#L2C96001)');
+    await activate(link);
+    const rows = container.querySelectorAll('.file-viewer-line .file-viewer-text');
+    expect(Array.from(rows, row => row.textContent)).toEqual(['start', line, 'last']);
+    expect(rows[0].childElementCount).toBe(0);
+    const chunks = [...rows[1].children];
+    expect(chunks).toHaveLength(Math.ceil(line.length / SOURCE_RUN_SIZE));
+    expect(chunks.every(part => part.textContent!.length <= SOURCE_RUN_SIZE)).toBe(true);
+    expect(measured).toContain('🦊');
+    expect(linkedLabel()).toBe('Line 2, column 96001 highlighted');
+    await activate('.file-find-toggle');
+    await localInput(sourceQuery()!, 'stophere');
+    expect(sourceOrdinal()).toBe('1 of 1');
+    expect(measured).toContain('stophere');
+    await activate('.file-wrap-toggle');
+    expect(container.querySelector('[data-line="2"] .file-viewer-text')).toBe(rows[1]);
+    expect(rows[1].firstElementChild).toBe(chunks[0]);
+    expect(rows[1].textContent).toBe(line);
+    expect(container.querySelector('.file-viewer-line[data-selected], .composer-quote')).toBeNull();
+    await localKey(sourceQuery()!, 'Escape');
+    const selection = document.getSelection()!;
+    await act(async () => {
+      selection.setBaseAndExtent(chunks[1].firstChild!, 4, chunks[0].firstChild!, left.length - 4);
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    await activate('.file-wrap-toggle');
+    expect(selection.toString()).toBe('stophere');
+    expect(selection.anchorNode).toBe(chunks[1].firstChild);
+    expect(selection.focusNode).toBe(chunks[0].firstChild);
+    expect(container.querySelector('.file-viewer-line[data-selected]')?.getAttribute('data-line')).toBe('2');
+    expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+  }, range => { measured.push(range.toString()); });
 });
 
 it('routes a relative Markdown source point but never targets a clipped line or column', async () => {

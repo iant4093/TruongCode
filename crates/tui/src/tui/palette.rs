@@ -1709,6 +1709,13 @@ impl AppState {
         } else if let Action::RedoTurn(Some(id)) = row.action {
             return vec![Effect::ReviewTurnRedo(id)];
         } else if row.action == Action::UndoTurn {
+            // Only the live host knows whether this cancellation left a
+            // reviewable saved prompt. Other callers still open Timeline.
+            if self.last_stop == Some(opencode_core::TurnStopReason::Cancelled) {
+                if let Some(id) = self.session_id {
+                    return vec![Effect::ReviewInterruption(id)];
+                }
+            }
             self.open_navigation(true, "");
         }
         Vec::new()

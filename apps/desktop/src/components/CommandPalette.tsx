@@ -195,6 +195,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'open-file': FileText,
   'toggle-files': FolderTree,
   'toggle-dock': PanelRight,
+  'expand-review': ArrowLeftRight,
   'worker-sessions': GitBranch,
   'worker-parent': ArrowUp,
   'worker-root': Home,

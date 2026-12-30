@@ -971,6 +971,7 @@ pub struct Runtime {
     /// [`RedactingTool`] with the same provider so tool results are scrubbed
     /// before they reach the model.
     env_secret_provider: Option<Arc<dyn EnvSecretProvider>>,
+    read_pages: opencode_tools::edit::ReadPages,
 }
 
 /// One stream of decisions belongs to one interactive runner and its children.
@@ -1101,6 +1102,7 @@ impl Runtime {
             terminal_session_tool: None,
             tool_output_dir: self.tool_output_dir.clone(),
             env_secret_provider: self.env_secret_provider.clone(),
+            read_pages: self.read_pages.clone(),
         })
     }
 
@@ -1316,8 +1318,10 @@ impl Runtime {
                 })
                 .collect(),
         );
+        let read_pages = opencode_tools::edit::ReadPages::default();
         let mut reader =
-            workspace_read::WorkspaceRead::new(repository.clone(), env_secret_provider.clone());
+            workspace_read::WorkspaceRead::new(repository.clone(), env_secret_provider.clone())
+                .with_read_pages(read_pages.clone());
         if skills.has_remote() && skills.available(permission_requester.as_ref()) {
             reader = reader.with_skills(Arc::clone(&skills));
         }
@@ -1325,7 +1329,11 @@ impl Runtime {
             Arc::new(reader),
             cd::tool(repository.clone()),
             Arc::new(WriteTool::new().with_formatters(formatters.clone())),
-            Arc::new(EditTool::new().with_formatters(formatters.clone())),
+            Arc::new(
+                EditTool::new()
+                    .with_read_pages(read_pages.clone())
+                    .with_formatters(formatters.clone()),
+            ),
             Arc::new(ApplyPatchTool::new().with_formatters(formatters)),
             Arc::new(GlobTool::for_agent()),
             Arc::new(GrepTool::new()),
@@ -1456,6 +1464,7 @@ impl Runtime {
             terminal_session_tool: None,
             tool_output_dir,
             env_secret_provider: Some(env_secret_provider),
+            read_pages,
         })
     }
 
@@ -1672,6 +1681,7 @@ impl Runtime {
                             self.repository.clone(),
                             Arc::clone(secrets),
                         )
+                        .with_read_pages(self.read_pages.clone())
                         .with_skills(Arc::clone(&skills)),
                     );
                 }

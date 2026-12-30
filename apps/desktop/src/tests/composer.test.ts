@@ -826,6 +826,8 @@ describe('session mention helpers (T44)', () => {
       agent: 'Agents',
       session: 'Sessions',
       file: 'Files',
+      project: 'Projects',
+      model: 'Models',
     });
 
     // No skills: Sessions first, then Files, both starting at their flat index.

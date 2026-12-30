@@ -1,9 +1,11 @@
-import { PureComponent, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from 'react';
+import { memo, PureComponent, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from 'react';
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
 import type { FileFindPosition, FileHit } from '../lib/fileSearch';
 import type { LinkedLines, SourceFind } from '../lib/fileFindMemory';
 import type { FindOverlayRect } from '../lib/findDom';
+import { clusterAt, graphemes } from '../lib/grapheme';
+import { SOURCE_RUN_SIZE, sourceRuns } from '../lib/sourceRanges';
 import { reviewLanguageForPath, tokenizeLines } from '../lib/reviewHighlight';
 import { HighlightedLine, useCodeHighlight } from './CodeTokens';
 import { beginSyntaxPointer, useSyntaxPaint } from '../lib/syntaxPointer';
@@ -191,8 +193,7 @@ const MAX_REFERENCE_LINES = 2_000;
 function columnPosition(text: string, line: number, column: number): FileFindPosition | undefined {
   if (column < 1 || column > text.length || !Number.isSafeInteger(column)) return;
   const offset = column - 1;
-  const segment = typeof Intl.Segmenter === 'function'
-    ? new Intl.Segmenter().segment(text).containing(offset) : undefined;
+  const segment = clusterAt(graphemes?.segment(text), text, offset);
   if (!segment && /[^\x00-\x7f]/u.test(text)) return;
   const start = segment?.index ?? offset;
   const hit = { line, start, end: start + (segment?.segment.length ?? 1) };
@@ -201,6 +202,12 @@ function columnPosition(text: string, line: number, column: number): FileFindPos
     firstOnOrAfter: (row) => row <= line ? 0 : 1,
   } };
 }
+
+// Only long plain lines take this path. Inline spans preserve text, tabs
+// and native selection across each boundary, including in wrapped mode.
+const LongSourceLine = memo(function LongSourceLine({ line }: { line: string }) {
+  return sourceRuns(line).map((run, i) => <span key={i}>{run}</span>);
+});
 
 /** Resolve a source offset through Shiki's text nodes. A match may begin in a
  * keyword and end in another token. Never split nodes or touch the selection. */
@@ -627,7 +634,8 @@ export function FileSource({
             <span className="file-viewer-ln" aria-hidden="true">{number}</span>
           )}
           <code className="file-viewer-text">
-            {tokens?.[index]?.length ? <HighlightedLine segments={tokens[index]} /> : line}
+            {tokens?.[index]?.length ? <HighlightedLine segments={tokens[index]} /> :
+              line.length > SOURCE_RUN_SIZE ? <LongSourceLine line={line} /> : line}
           </code>
         </div>
       );
