@@ -177,6 +177,51 @@ async fn reviewed_side_question_sends_text_once_without_tools_history_or_hidden_
 }
 
 #[tokio::test]
+async fn closing_a_side_question_protects_the_main_draft_until_a_visible_frame() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        for dismiss in [
+            KeyEvent::from(KeyCode::Esc),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let f = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&f).await;
+            host.state.mini_replay = mini.then_some(3);
+            host.state.composer.set_text("parked prompt");
+            host.state.composer.move_left();
+            let cursor = host.state.composer.cursor();
+            assert!(host.state.request_aside(false).is_empty());
+            assert!(draw(&mut host).contains("Side question"));
+            host.handle_terminal_event(Event::Key(dismiss)).await;
+            assert!(host.state.overlay.is_none() && !host.state.quit_armed);
+            assert!(host.state.picker_barrier && host.awaiting_confirmation_frame());
+            for buffered in [
+                KeyEvent::from(KeyCode::Enter),
+                KeyEvent::from(KeyCode::F(8)),
+                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ] {
+                host.handle_terminal_event(Event::Key(buffered)).await;
+            }
+            super::fork_picker::draw(&mut host, 18, 6);
+            assert!(host.state.picker_barrier);
+            assert_eq!(host.state.composer.cursor(), cursor);
+            assert_eq!(host.state.composer.text(), "parked prompt");
+            assert_eq!(sent(&host), 0);
+            assert!(host.active_job.is_none() && host.state.queued().is_none());
+            assert!(draw(&mut host).contains("parked prompt"));
+            assert!(!host.state.picker_barrier);
+            assert_eq!(
+                host.state
+                    .handle_key(KeyEvent::from(KeyCode::Enter), Instant::now()),
+                vec![Effect::SendPrompt("parked prompt".into())]
+            );
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn palette_side_question_keeps_the_draft_and_attachments_and_can_omit_the_chat() {
     let provider = MockAnthropic::start_scripted(vec![text_sse("答")]).await;
     let f = TuiFixture::new(&provider.base_url);

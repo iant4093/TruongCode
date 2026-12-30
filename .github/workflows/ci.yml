@@ -144,11 +144,12 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
-        if: matrix.os != 'windows-11-arm'
-      # Several concurrent Git reviews can exhaust their real ten-second
-      # deadlines on ARM Windows. Limit parallel tests on that runner only.
+        if: runner.os != 'Windows'
+      # Managed worktree tests start several Git processes per review.
+      # Bound contention on both Windows runners without extending any
+      # approval or Git timeout.
       - run: cargo test --workspace --locked --no-fail-fast
-        if: matrix.os == 'windows-11-arm'
+        if: runner.os == 'Windows'
         env:
           RUST_TEST_THREADS: '2'
       - run: cargo doc --workspace --no-deps --locked

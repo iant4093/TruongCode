@@ -3386,9 +3386,13 @@ impl Host {
             None
         };
         let highlighted = self.state.has_drag_highlight();
+        let side_question = matches!(self.state.overlay, Overlay::Aside(_));
         let dirty = self
             .handle_chat_event(event, windows, editor_prefix, copy_prefix, model_press)
             .await;
+        // Escape or Ctrl+C can share a terminal read with Enter. Require
+        // the parked draft to repaint before a submit can target it.
+        self.state.picker_barrier |= side_question && !self.state.overlay.is_modal();
         if self.state.exit_input.is_some() || matches!(self.state.overlay, Overlay::ConfirmExit) {
             self.exit_checkout
                 .get_or_insert_with(|| Arc::downgrade(&self.checkout_owner));

@@ -9308,6 +9308,81 @@ async fn terminal_queue_steer_keeps_review_private_and_dispatches_once_on_the_cu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_side_dismissal_rejects_queued_enter_before_a_deliberate_main_send() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cassette = root.join("aside.jsonl");
+        let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        let side = turn.replace("All done", "PRIVATE_SIDE_REPLY");
+        let main = turn.replace("All done", "INTENTIONAL_MAIN_REPLY");
+        fs::write(&cassette, format!("{side}\n{main}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let (mut cmd, id) =
+            Pty::session_fixture(root, server.base_url(), &[mode], None, None, None, None);
+        cmd.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"PARKED_MAIN");
+        screen.wait(&mut term, &["PARKED_MAIN"]);
+        for (answer, keys) in [
+            (false, b"\x03\r".as_slice()),
+            (false, b"\x1b[27u\r".as_slice()),
+            (true, b"\x1b[27u\r".as_slice()),
+        ] {
+            term.send(b"\x10ask a side question");
+            screen.wait(&mut term, &["Commands", "Ask a side question"]);
+            term.send(b"\r");
+            screen.wait(&mut term, &["Side question", "Enter Review"]);
+            if answer {
+                term.send(b"PRIVATE_SIDE_ASK");
+                screen.wait(&mut term, &["PRIVATE_SIDE_ASK"]);
+                term.send(b"\r");
+                screen.wait(&mut term, &["Review side question", "Ctrl+Y Send once"]);
+                term.send(b"\x19");
+                screen.wait(&mut term, &["PRIVATE_SIDE_REPLY", "F Follow up"]);
+            }
+            term.send(keys);
+            screen.check(
+                &mut term,
+                &["PARKED_MAIN", "RECENT_REPLY"],
+                &["Enter Review", "PRIVATE_SIDE_REPLY"],
+            );
+            // Force another complete frame. Seeing the prompt in history
+            // must not be mistaken for preserving the editable draft.
+            term.send(b"x");
+            screen.wait(&mut term, &["PARKED_MAINx"]);
+            term.send(b"\x7f");
+            screen.check(&mut term, &["PARKED_MAIN"], &["PARKED_MAINx"]);
+            assert_eq!(db.load_messages(id).unwrap(), before);
+            assert_eq!(server.request_count(), usize::from(answer));
+        }
+        term.send(b"\r");
+        // The first delta can arrive while Ctrl+C still cancels the turn.
+        screen.wait(&mut term, &["INTENTIONAL_MAIN_REPLY", "● ready"]);
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].body.contains("PRIVATE_SIDE_ASK"));
+        assert!(!requests[0].body.contains("PARKED_MAIN"));
+        assert!(requests[1].body.contains("PARKED_MAIN"));
+        assert!(!requests[1].body.contains("PRIVATE_SIDE_"));
+        assert_eq!(db.load_messages(id).unwrap().len(), before.len() + 2);
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PARKED_MAIN") && !public.contains("PRIVATE_SIDE_"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_typeahead_cannot_authorize_a_side_question_or_goal() {
     for mini in [true, false] {
         for goal in [true, false] {

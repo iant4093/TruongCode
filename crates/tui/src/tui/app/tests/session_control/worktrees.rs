@@ -41,6 +41,34 @@ async fn preview(host: &mut Host) -> String {
     screen
 }
 
+// A rejected preflight never publishes a permission. Diagnose that at the
+// actual event instead of idling until an unrelated file-review timeout.
+// No prompt text, file name or provider output belongs in the diagnostic.
+async fn removal_approval(host: &mut Host, case: &str) {
+    request(host).await;
+    request(host).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.state.pending_permission.is_none() {
+            let event = host.events.recv().await.unwrap();
+            match &event {
+                AgentEvent::ToolCallCompleted { session_id, name, is_error, cancelled, .. }
+                    if *session_id == host.session_id && name == "session_control" =>
+                    panic!("{case}: removal completed before review (error={is_error}, cancelled={cancelled})"),
+                AgentEvent::TurnFinished {session_id,reason,..} if *session_id == host.session_id =>
+                    panic!("{case}: turn ended before removal review ({reason:?})"),
+                _ => host.handle_agent_event(event),
+            }
+        }
+    }).await.unwrap_or_else(|_| panic!("{case}: no removal approval or terminal event in five seconds"));
+    let prompt = host.state.pending_permission.as_ref().unwrap();
+    assert_eq!(prompt.request.session_id, host.session_id, "{case}");
+    assert_eq!(
+        prompt.request.target, "session://worktree_remove/scratch-branch",
+        "{case}"
+    );
+    assert!(prompt.answered.is_none(), "{case}");
+}
+
 async fn finish(host: &mut Host) -> (bool, String) {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -442,9 +470,7 @@ async fn terminal_managed_removal_needs_a_painted_approval_and_keeps_branch_comm
     let session = h.session_id;
     let head = git(&f, &["rev-parse", "HEAD"]);
     submit_draft(&mut h, "remove scratch-branch").await;
-    request(&mut h).await;
-    request(&mut h).await;
-    super::super::excerpt::approval(&mut h).await;
+    removal_approval(&mut h, "keep branch").await;
     host_key_plain(&mut h, KeyCode::Char('y')).await;
     assert!(h
         .state
@@ -555,7 +581,9 @@ async fn terminal_managed_removal_rechecks_presence_revision_and_policy_after_ap
     ] {
         let (f, provider, mut h, dest) = removal_setup(removal(), "").await;
         submit_draft(&mut h, "remove this unused checkout").await;
-        let screen = preview(&mut h).await;
+        removal_approval(&mut h, change).await;
+        let screen = paint(&mut h, 156, 48);
+        assert!(h.state.permission_view.unwrap().review_complete, "{screen}");
         assert!(screen.contains("This cannot be undone"));
         match change {
             "file" => std::fs::write(dest.join("do-not-delete"), "keep").unwrap(),
