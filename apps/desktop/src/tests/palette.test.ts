@@ -102,6 +102,16 @@ it('keeps OpenCode export distinct from the existing JSON actions and scoped to 
   ]);
 });
 
+it('offers a searchable resume command only for a verified blank launch', () => {
+  const commands = (hasSession: boolean, canResumePreviousChat?: boolean) =>
+    paletteCommands(commandInput({ hasSession, canResumePreviousChat }));
+  expect(filterPaletteCommands(commands(false, true), 'resume previous chat')).toMatchObject([
+    { id: 'resume-previous-chat', label: 'Resume previous chat' },
+  ]);
+  expect(filterPaletteCommands(commands(false), 'resume previous chat')).toEqual([]);
+  expect(filterPaletteCommands(commands(true, true), 'resume previous chat')).toEqual([]);
+});
+
 it('offers local queue search during a run and never reuses it for another chat', () => {
   const options = (input: Partial<PaletteCommandInput>) =>
     filterPaletteCommands(paletteCommands(commandInput(input)), 'Search queued prompts');

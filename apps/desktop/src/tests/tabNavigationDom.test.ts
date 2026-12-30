@@ -6,6 +6,7 @@ import { App } from '../App';
 import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
+import { loadWorkspaceDrafts, patchDraft, replaceWorkspaceDrafts } from '../lib/workspaceDrafts';
 import { TAB_SECTIONS_KEY } from '../lib/tabSections';
 import { MESSAGE_ID, NOW, session, snapshot, userMessage } from './fixtures';
 
@@ -107,6 +108,204 @@ async function finish(expected: typeof alpha, result?: Reply | 'fail') {
     complete(result === 'fail' ? Promise.reject(new Error('Cannot load chat')) : result ?? display(expected));
   });
 }
+
+describe('resume the previous primary chat', () => {
+  const previousKey = 'truongcode.previous-tab.v1';
+  const duplicate = 'tab:' + alpha.id + '~2';
+  const resume = () => Array.from(container.querySelectorAll('button'))
+    .find(button => button.textContent === 'Resume previous chat');
+
+  // Mount twice, retaining only real persisted state between documents.
+  async function saveView(layout = 'side') {
+    const digests = vi.spyOn(crypto.subtle, 'digest');
+    let observed = 0;
+    async function launch() {
+      await act(async () => root.render(createElement(App)));
+      while (observed < digests.mock.results.length) {
+        const pending = digests.mock.results.slice(observed);
+        observed += pending.length;
+        await act(async () => { await Promise.all(pending.map(result => result.value)); });
+      }
+    }
+    const openTabs = [alpha, beta, alpha].map((s, i) => ({
+      id: i === 2 ? duplicate : 'tab:' + s.id, sessionId: s.id,
+    }));
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs, activeTabId: duplicate, interfaceLayout: layout,
+    }));
+    saveDrafts({ [draftStorageKey(alpha.id)]: 'Retained Alpha draft' });
+    await launch();
+    expect(loadPreferences().activeTabId).toBe(duplicate);
+    expect(resume()).toBeUndefined();
+    const receipt = localStorage.getItem(previousKey);
+    expect(JSON.parse(receipt!)).toMatchObject({ id: duplicate, sessionId: alpha.id, createdAt: alpha.created_at });
+    expect(receipt).not.toMatch(/Alpha|Retained|demo|Request/);
+    const initial = host.invoke.getMockImplementation()!;
+    return async (overrides: Partial<Reply> = {}, waiting?: Promise<unknown[]>) => {
+      act(() => root.unmount());
+      root = createRoot(container);
+      host.invoke.mockImplementation(async (name: string, args?: unknown) => {
+        if (name === 'bootstrap') return snapshot({ session: null, sessions, ...overrides });
+        if (waiting && name === 'pending_questions') return waiting;
+        return initial(name, args);
+      });
+      await launch();
+    };
+  }
+
+  it.each(['top', 'side', 'inbox'])('resumes the exact duplicate once in %s after a deliberate click', async layout => {
+    const restart = await saveView(layout);
+    await restart();
+    expect(composer().value).toBe('');
+    expect(loadPreferences().activeTabId).toBeNull();
+    expect(loads()).toEqual([]);
+    await act(async () => resume()!.click());
+    expect(resume()).toBeUndefined();
+    await finish(alpha);
+    expect(loads()).toEqual([alpha.id]);
+    expect(loadPreferences().activeTabId).toBe(duplicate);
+    expect(composer().value).toBe('Retained Alpha draft');
+  });
+
+  it('waits for startup requests and abandons the offer if the blank editor was touched', async () => {
+    const restart = await saveView();
+    let resolve!: (value: unknown[]) => void;
+    await restart({}, new Promise(accept => { resolve = accept; }));
+    expect(resume()).toBeUndefined();
+    await act(async () => resolve([]));
+    expect(resume()).toBeDefined();
+    for (const text of ['A new thought', '']) {
+      await act(async () => {
+        const field = composer();
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text);
+        field.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      });
+      expect(resume()).toBeUndefined();
+    }
+    expect(loads()).toEqual([]);
+  });
+
+  it('keeps an unanswered request ahead of startup navigation', async () => {
+    const restart = await saveView();
+    await restart({}, Promise.resolve([{
+      id: gamma.id, session_id: beta.id, call_id: 'ask', created_at: NOW,
+      questions: [{ question: 'Which folder?', options: [{ label: 'Docs' }], multiple: false, custom: true }],
+    }]));
+    expect(container.textContent).toContain('Which folder?');
+    expect(resume()).toBeUndefined();
+    expect(loads()).toEqual([]);
+  });
+
+  it('leaves older saved tabs without a verified receipt available for manual navigation', async () => {
+    const restart = await saveView();
+    localStorage.removeItem(previousKey);
+    await restart();
+    expect(resume()).toBeUndefined();
+    expect(loads()).toEqual([]);
+    await digit(3);
+    await finish(alpha);
+    expect(loadPreferences().activeTabId).toBe(duplicate);
+    expect(composer().value).toBe('Retained Alpha draft');
+  });
+
+  it('does not offer an untouched blank startup twice', async () => {
+    const restart = await saveView();
+    await restart();
+    expect(resume()).toBeDefined();
+    await restart();
+    expect(resume()).toBeUndefined();
+    expect(loads()).toEqual([]);
+  });
+
+  it.each(['missing', 'recreated', 'worker', 'wrong project', 'hidden', 'archived', 'busy', 'draft', 'reused tab'])(
+    'ignores an unavailable startup view (%s)', async reason => {
+      const restart = await saveView();
+      const overrides: Partial<Reply> = {};
+      if (reason === 'missing') overrides.sessions = [beta];
+      if (reason === 'recreated') overrides.sessions = [{ ...alpha, created_at: alpha.created_at + 1 }];
+      if (reason === 'worker') overrides.sessions = [{ ...alpha, parent_id: beta.id }, beta];
+      if (reason === 'wrong project') overrides.workspace_path = '/work/separate';
+      if (reason === 'hidden' || reason === 'archived') {
+        localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ [reason]: [alpha.id] }));
+      }
+      if (reason === 'busy') Object.assign(overrides, { busy: true, running_session_id: alpha.id });
+      if (reason === 'draft') {
+        const book = loadWorkspaceDrafts();
+        const path = '/work/demo';
+        expect(replaceWorkspaceDrafts(book, patchDraft(book, path, { text: 'Unsent draft' }), path)).toBe(true);
+      }
+      if (reason === 'reused tab') {
+        const prefs = loadPreferences();
+        const openTabs = prefs.openTabs.map(row => row.id === duplicate ? { ...row, lastUsedAt: 14 } : row);
+        localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ ...prefs, openTabs }));
+      }
+      await restart(overrides);
+      expect(resume()).toBeUndefined();
+      if (reason === 'draft') expect(composer().value).toBe('Unsent draft');
+      expect(loads()).toEqual([]);
+    },
+  );
+
+  it('rechecks visibility at activation even before a storage event arrives', async () => {
+    const restart = await saveView();
+    await restart();
+    const button = resume()!;
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [alpha.id] }));
+    await act(async () => button.click());
+    expect(resume()).toBeUndefined();
+    expect(loads()).toEqual([]);
+  });
+
+  it.each(['hidden', 'generation', 'external'])('refuses a stale pending resume after a %s change', async reason => {
+    const restart = await saveView();
+    await restart();
+    await act(async () => resume()!.click());
+    expect(loads()).toEqual([alpha.id]);
+    if (reason === 'hidden') {
+      localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [alpha.id] }));
+    }
+    if (reason === 'external') {
+      const prefs = loadPreferences();
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ ...prefs, activeTabId: 'tab:' + beta.id }));
+    }
+    await finish(alpha, reason === 'generation' ? display({ ...alpha, created_at: alpha.created_at + 1 }) : undefined);
+    expect(composer().value).toBe('');
+    expect(resume()).toBeUndefined();
+    expect(loadPreferences().activeTabId).toBe(reason === 'external' ? 'tab:' + beta.id : null);
+    expect(loads()).toEqual([alpha.id]);
+  });
+
+  it('keeps a failed resume on the blank composer without retrying or discarding the saved draft', async () => {
+    const restart = await saveView();
+    await restart();
+    await act(async () => resume()!.click());
+    await finish(alpha, 'fail');
+    expect(composer().value).toBe('');
+    expect(loadPreferences().activeTabId).toBeNull();
+    expect(loadDrafts()[draftStorageKey(alpha.id)]).toBe('Retained Alpha draft');
+    expect(resume()).toBeUndefined();
+    expect(loads()).toEqual([alpha.id]);
+  });
+
+  it('expires a replaced offer and never overwrites a later selection on unmount', async () => {
+    const restart = await saveView();
+    await restart();
+    expect(resume()).toBeDefined();
+    const prefs = loadPreferences();
+    const newer = { id: 'tab:' + beta.id, sessionId: beta.id, lastUsedAt: NOW + 9 };
+    const openTabs = prefs.openTabs.map(tab => tab.id === newer.id ? newer : tab);
+    const receipt = JSON.stringify({ ...JSON.parse(localStorage.getItem(previousKey)!), ...newer, createdAt: beta.created_at });
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ ...prefs, openTabs, activeTabId: newer.id }));
+    localStorage.setItem(previousKey, receipt);
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: previousKey, newValue: receipt })); });
+    expect(resume()).toBeUndefined();
+    act(() => root.unmount());
+    root = createRoot(container);
+    expect(localStorage.getItem(previousKey)).toBe(receipt);
+    expect(loadPreferences().activeTabId).toBe(newer.id);
+    expect(loads()).toEqual([]);
+  });
+});
 
 describe('keyboard tab loads', () => {
   it.each([false, true])('resolves each repeat, mixed direction and digit against the intended view (top=%s)', async (top) => {

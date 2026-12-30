@@ -1,3 +1,4 @@
+import { clusterAt, graphemes } from './grapheme';
 import { compileLiteralSearch } from './textSearch';
 
 // T17 in-session find helpers (pure): match indexing, wrap-around navigation
@@ -56,16 +57,13 @@ export function splitFindSegments(text: string, ranges: readonly FindRange[]): F
   return segments;
 }
 
-const graphemes = typeof Intl.Segmenter === 'function'
-  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
-
 /** Bound the surrounding context and the match itself. Keep graphemes whole,
  * including a pathological sequence that is larger than the entire excerpt. */
 export function findSnippet(text: string, start: number, end: number, alignMatch?: 'ascii' | 'grapheme') {
   const parts = alignMatch === 'ascii' ? undefined : graphemes?.segment(text);
   function boundary(at: number, right: boolean) {
     if (at <= 0 || at >= text.length) return Math.max(0, Math.min(at, text.length));
-    const part = parts?.containing(at);
+    const part = clusterAt(parts, text, at);
     if (part) {
       return part.index === at || !right ? part.index : part.index + part.segment.length;
     }

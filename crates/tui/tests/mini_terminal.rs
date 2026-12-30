@@ -9588,6 +9588,123 @@ async fn terminal_saved_mentions_reopen_with_exact_references_only_after_review(
     }
 }
 
+fn draft_position(screen: &WorkbenchScreen, target: &str) -> (usize, usize) {
+    screen
+        .parser
+        .screen()
+        .rows(0, 120)
+        .enumerate()
+        .find_map(|(y, line)| Some((line.split_once(target)?.0.chars().count() + 1, y + 1)))
+        .unwrap_or_else(|| panic!("missing {target} in {}", screen.parser.screen().contents()))
+}
+
+fn click_draft(term: &mut Pty, screen: &WorkbenchScreen, target: &str, suffix: &str) {
+    let (x, y) = draft_position(screen, target);
+    term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m{suffix}").as_bytes());
+}
+
+#[test]
+fn terminal_stash_pointer_uses_painted_filtered_and_scrolled_rows_without_submitting() {
+    for layout in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, id) = Pty::session_fixture(
+            root,
+            "http://127.0.0.1:1",
+            &[layout],
+            None,
+            None,
+            None,
+            None,
+        );
+        cmd.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        let mut text = String::new();
+        for index in (0..=18).rev() {
+            text.push_str(&format!("POINTER_DRAFT_{index:02}\x1b[20~"));
+        }
+        text.push_str("\x1b[21~");
+        term.send(text.as_bytes());
+        screen.wait(&mut term, &["Memory", "POINTER_DRAFT_00", "/ Find"]);
+        term.send(b"\x1b[F");
+        screen.wait(&mut term, &["Memory", "POINTER_DRAFT_18", "/ Find"]);
+        term.send(b"/draft_1");
+        screen.wait(
+            &mut term,
+            &["Memory · Find", "POINTER_DRAFT_11", "POINTER_DRAFT_14"],
+        );
+        click_draft(&mut term, &screen, "POINTER_DRAFT_14", "\r");
+        screen.wait(&mut term, &["Memory · Find", "› POINTER_DRAFT_14"]);
+        term.send(b"\x13");
+        screen.wait(&mut term, &["Save memory draft 15?", "Y Save copy"]);
+        term.send(b"y");
+        screen.wait(
+            &mut term,
+            &["Saved drafts", "POINTER_DRAFT_14", "F5 Refresh"],
+        );
+        term.send(b"\t");
+        screen.wait(&mut term, &["Memory", "POINTER_DRAFT_11"]);
+        term.send(b"/draft_1");
+        screen.wait(&mut term, &["Memory · Find", "POINTER_DRAFT_11"]);
+        click_draft(&mut term, &screen, "POINTER_DRAFT_11", "");
+        screen.wait(&mut term, &["› POINTER_DRAFT_11"]);
+        term.send(b"\x13");
+        screen.wait(&mut term, &["Save memory draft 12?", "Y Save copy"]);
+        term.send(b"y");
+        screen.wait(
+            &mut term,
+            &[
+                "Saved drafts",
+                "POINTER_DRAFT_14",
+                "POINTER_DRAFT_11",
+                "F5 Refresh",
+            ],
+        );
+        term.send(b"/draft");
+        screen.wait(&mut term, &["Saved drafts · Find", "POINTER_DRAFT_11"]);
+        click_draft(&mut term, &screen, "POINTER_DRAFT_14", "");
+        screen.wait(&mut term, &["Saved drafts · Find", "› POINTER_DRAFT_14"]);
+        click_draft(&mut term, &screen, "POINTER_DRAFT_14", "\r");
+        screen.check(
+            &mut term,
+            &["RECENT_REPLY", "POINTER_DRAFT_14"],
+            &["Saved drafts", "POINTER_DRAFT_11"],
+        );
+        // Confirm a memory selection as well. A wheel notch skips the
+        // nonmatching row, and Enter bundled with either click cannot send.
+        term.send(b"\x1b[20~PAIR_LEFT\x1b[20~SKIP_ME\x1b[20~PAIR_RIGHT\x1b[20~\x1b[21~");
+        screen.wait(&mut term, &["Memory", "PAIR_LEFT", "PAIR_RIGHT", "/ Find"]);
+        term.send(b"/pair");
+        screen.check(
+            &mut term,
+            &["Memory · Find", "› PAIR_RIGHT", "PAIR_LEFT"],
+            &["SKIP_ME"],
+        );
+        let (x, y) = draft_position(&screen, "PAIR_LEFT");
+        term.send(format!("\x1b[<65;{x};{y}M").as_bytes());
+        screen.wait(&mut term, &["› PAIR_LEFT"]);
+        click_draft(&mut term, &screen, "PAIR_RIGHT", "\r");
+        screen.wait(&mut term, &["Memory · Find", "› PAIR_RIGHT"]);
+        click_draft(&mut term, &screen, "PAIR_RIGHT", "\r");
+        screen.check(
+            &mut term,
+            &["RECENT_REPLY", "PAIR_RIGHT"],
+            &["Memory · Find", "PAIR_LEFT"],
+        );
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("POINTER_DRAFT_") && !public.contains("Y Save copy"));
+        assert!(!public.contains("PAIR_RIGHT") && !public.contains("PAIR_LEFT"));
+        assert_eq!(db.load_messages(id).unwrap(), before);
+    }
+}
+
 #[test]
 fn terminal_stash_filter_backspace_removes_a_whole_grapheme_in_both_lists() {
     for mode in ["tui", "mini"] {

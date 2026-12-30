@@ -453,6 +453,7 @@ pub(in crate::tui) mod attachment_pointer;
 mod attachment_review;
 mod background_pointer;
 pub(in crate::tui) mod composer_pointer;
+pub(in crate::tui) mod draft_pointer;
 pub(in crate::tui) mod model_pointer;
 pub(in crate::tui) mod palette_pointer;
 pub(in crate::tui) mod paste_pointer;
@@ -1620,8 +1621,10 @@ impl Host {
             && self.state.prompt_available()
             && (matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release
                 && matches!(key.code, KeyCode::Enter | KeyCode::Tab))
-                || (matches!(self.state.overlay, Overlay::Model { .. })
-                    && matches!(event,Event::Mouse(mouse) if mouse.kind==crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left))))
+                || (matches!(
+                    self.state.overlay,
+                    Overlay::Model { .. } | Overlay::Stash { .. } | Overlay::SavedDrafts(_)
+                ) && matches!(event,Event::Mouse(mouse) if mouse.kind==crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left))))
     }
 
     // A resize may arrive after an unrelated redraw has already exposed
@@ -3283,7 +3286,32 @@ impl Host {
                 review.invalidate();
             }
         }
-        if self.state.fork_input_blocked(&event)
+        // Feed a selection into the exact same host checks as Enter. Doing
+        // this in the reducer would miss pending clicks and paint barriers.
+        let event = if let Event::Key(key) = event {
+            let blocked = self.quitting
+                || self.terminal_action.is_some()
+                || self.state.session_id != Some(self.session_id)
+                || self.state.workspace_root != self.runtime.workspace_root
+                || self.active_clipboard.is_some()
+                || self.state.selection.active();
+            let validated = self.state.picker_submit_key(key, blocked);
+            if key.kind != crossterm::event::KeyEventKind::Release {
+                self.state.painted_session_choice = None;
+            }
+            let Some(key) = validated else {
+                return true;
+            };
+            Event::Key(key)
+        } else {
+            if !matches!(&event,Event::Mouse(m) if m.kind==crossterm::event::MouseEventKind::Moved)
+            {
+                self.state.painted_session_choice = None;
+            }
+            event
+        };
+        if self.draft_input_blocked(&event)
+            || self.state.fork_input_blocked(&event)
             || self.agent_input_blocked(&event)
             || self.palette_input_blocked(&event)
         {
@@ -4626,6 +4654,18 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
+                if matches!(
+                    self.state.overlay,
+                    Overlay::Stash { .. } | Overlay::SavedDrafts(_)
+                ) && self.state.prompt_available()
+                {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    for effect in self.draft_mouse(mouse, blocked || selected) {
+                        self.execute_effect(effect).await;
+                    }
+                    return true;
+                }
                 if matches!(self.state.overlay, Overlay::Queue(_))
                     && self.state.pending_permission.is_none()
                 {

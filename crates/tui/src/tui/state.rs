@@ -3171,6 +3171,7 @@ pub struct AppState {
     pub(super) picker_barrier: bool,
     // Allow further navigation while the tab button barrier protects a page jump.
     pub(super) paging_chats: bool,
+    pub(super) painted_session_choice: Option<Uuid>,
     // A queued submit must not race an asynchronous paste or its rejection.
     pub(super) clipboard_barrier: bool,
     // A lost focus report invalidates directory review until focus returns.
@@ -3536,6 +3537,7 @@ impl AppState {
             history_barrier: false,
             picker_barrier: false,
             paging_chats: false,
+            painted_session_choice: None,
             clipboard_barrier: false,
             directory_blurred: false,
             exit_input: None,

@@ -1,11 +1,11 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef } from 'react';
 import { Search, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
 import type { EffectiveKeymap } from '../lib/keymap';
 import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
 import { pickerAliases, pickerFieldStep } from '../lib/pickerNavigation';
-import { promptHits } from '../lib/promptHistory';
 import { queueChoices, type QueueSource, type SelectQueued } from '../lib/queueSearch';
+import { usePromptResults } from './PromptHistory';
 
 export function QueuePicker({ source, keymap, onPick, onDismiss }: {
   source: QueueSource;
@@ -17,11 +17,9 @@ export function QueuePicker({ source, keymap, onPick, onDismiss }: {
   const field = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const composing = useRef(false);
-  const [query, setQuery] = useState('');
-  const [index, select] = useState(0);
   const choices = useMemo(() => queueChoices(source), [source]);
   const entries = useMemo(() => choices.map(row => row.text), [choices]);
-  const hits = useMemo(() => promptHits(entries, query), [entries, query]);
+  const { query, hits, index, select, refine } = usePromptResults(entries);
   const pressed = useRef<(typeof hits)[number] | null>(null);
   const active = hits[index] && choices[hits[index].index];
   const excluded = source.items.length - choices.length;
@@ -106,8 +104,7 @@ export function QueuePicker({ source, keymap, onPick, onDismiss }: {
             onBlur={() => { composing.current = false; }}
             value={query} onChange={event => {
               pressed.current = null;
-              setQuery(event.currentTarget.value);
-              select(0);
+              refine(event.currentTarget.value, visible);
             }} />
           <button type="button" className="palette-clear" aria-label="Close queue search" onClick={onDismiss}>
             <X size={15} aria-hidden="true" />

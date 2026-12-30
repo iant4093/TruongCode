@@ -69,6 +69,24 @@ export function snapshotFile(file: WorkspaceFileContent, kind: FilePreviewKind):
   });
 }
 
+export interface SnapshotSelection {
+  snapshot: FileSnapshot;
+  first: number;
+  last: number;
+}
+
+/** A highlight may follow a selection into the viewer only after the normal
+ * foreground read confirms the exact complete source and revision. */
+export function matchesSnapshotSelection(
+  workspace: string, file: WorkspaceFileContent, { snapshot, first, last }: SnapshotSelection,
+): boolean {
+  const original = snapshot.file;
+  return file.path === original.path && file.mtime_ms === original.mtime_ms &&
+    file.size === original.size && file.content === original.content &&
+    Number.isSafeInteger(first) && Number.isSafeInteger(last) && first > 0 && last >= first &&
+    last <= snapshotLineCount(original.content) && !!sourceFromRead(workspace, original.path, file);
+}
+
 /** Transfer a visual location only. Never use rendered text as file contents,
  * even if a selected row, a Find match or the viewport was manipulated. */
 export function snapshotLine(panel: HTMLElement): number | null {

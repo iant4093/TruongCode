@@ -6,6 +6,7 @@ pub(in crate::tui) mod filter;
 pub(in crate::tui) mod saved;
 use super::{AppState, NoticeKind, Overlay, UserShell};
 use crate::cli::attachments::PendingFiles;
+use crate::tui::app::draft_pointer::{Frame, Pointer};
 use opencode_core::agent::UserAttachment;
 use ratatui::layout::Size;
 use std::{
@@ -50,6 +51,7 @@ pub(super) struct Stash {
     blurred: bool,
     screen: Option<Size>,
     painted: Option<MemoryRow>,
+    pointer: Pointer,
 }
 
 #[derive(PartialEq, Eq)]
@@ -176,10 +178,72 @@ impl AppState {
             )
     }
 
-    pub(in crate::tui) fn paint_drafts(&mut self, screen: Size, visible: bool) {
+    pub(in crate::tui) fn draft_pointer(&mut self) -> &mut Pointer {
+        &mut self.stash.pointer
+    }
+
+    pub(in crate::tui) fn draft_point(
+        &self,
+        index: usize,
+        line: &str,
+    ) -> Option<(uuid::Uuid, bool)> {
+        let (id, text) = match &self.overlay {
+            Overlay::Stash {
+                deleting: false, ..
+            } => {
+                self.stash.filter.rank(index)?;
+                let row = self.stash.entries.get(index)?;
+                (row.id, &row.text)
+            }
+            Overlay::SavedDrafts(panel) if panel.mode == saved::Mode::List => {
+                panel.filter.rank(index)?;
+                let row = panel.rows.get(index)?;
+                (row.id, &row.text)
+            }
+            _ => return None,
+        };
+        let complete = !text.is_empty()
+            && text.trim() == text
+            && !text.chars().any(char::is_control)
+            && line.ends_with(text);
+        Some((id, complete))
+    }
+
+    pub(in crate::tui) fn draft_frame_ready(&self, screen: Size) -> bool {
+        self.stash.screen == Some(screen)
+            && match &self.overlay {
+                Overlay::Stash {
+                    deleting: false, ..
+                } => self.stash.painted.is_some() && self.stash.painted == self.memory_row(),
+                Overlay::SavedDrafts(panel) => {
+                    panel.mode == saved::Mode::List
+                        && panel.pending.is_none()
+                        && panel.armed(self.transcript_epoch)
+                }
+                _ => false,
+            }
+    }
+
+    pub(in crate::tui) fn pointer_restorable(&self, index: usize) -> bool {
+        self.stash
+            .entries
+            .get(index)
+            .is_some_and(|draft| !draft.marks.has_paste() && !draft.marks.native_command)
+            && self
+                .memory_candidate(index)
+                .is_some_and(|entry| !entry.marked())
+    }
+
+    pub(in crate::tui) fn paint_drafts(
+        &mut self,
+        screen: Size,
+        visible: bool,
+        frame: Option<Box<Frame>>,
+    ) {
         self.stash.painted = None;
         self.stash.screen = None;
         if self.draft_picker_blurred() || !self.stash_available() {
+            self.stash.pointer = Default::default();
             return;
         }
         if visible {
@@ -188,6 +252,8 @@ impl AppState {
         } else if matches!(&self.overlay, Overlay::SavedDrafts(panel) if panel.visible) {
             self.stash.screen = Some(screen);
         }
+        let frame = frame.filter(|_| self.draft_frame_ready(screen));
+        self.stash.pointer.paint(frame);
     }
 
     pub(in crate::tui) fn check_draft_screen(&mut self, screen: Size) {
@@ -197,6 +263,7 @@ impl AppState {
     }
 
     pub(in crate::tui) fn interrupt_drafts(&mut self, focused: Option<bool>) {
+        self.stash.pointer = Default::default();
         if let Some(focused) = focused {
             self.stash.blurred = !focused;
         }
@@ -373,6 +440,7 @@ impl AppState {
         self.stash.painted = None;
         self.stash.screen = None;
         self.stash.blurred = false;
+        self.stash.pointer = Default::default();
         self.painted_delete = None;
         self.overlay = Overlay::Stash {
             selected: 0,

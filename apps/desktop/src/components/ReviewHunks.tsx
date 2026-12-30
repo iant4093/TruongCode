@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { hunkViewport, visibleHunk, type HunkStep } from '../lib/reviewHunks';
+import { hunkViewport, visibleHunk, type HunkChoice, type HunkStep } from '../lib/reviewHunks';
 import { canStepReview } from '../lib/reviewKeys';
 
 type Position = { index: number; count: number };
@@ -40,11 +40,12 @@ export function ReviewHunkButtons({ index, count, step, partial }: Position & {
 
 /** Use only the current file's rendered headers, never patch-like text in
  * comments, raw fallback output or a previous disclosure. */
-export function ReviewHunks({ file, diff, pane, step, disabled, partial }: {
+export function ReviewHunks({ file, diff, pane, step, disabled, partial, onChoose }: {
   file: object;
   diff: string;
   pane: RefObject<HTMLElement | null>;
   step: RefObject<HunkStep | null>;
+  onChoose?: (choice?: HunkChoice) => void;
   disabled: boolean;
   partial: boolean;
 }) {
@@ -65,6 +66,7 @@ export function ReviewHunks({ file, diff, pane, step, disabled, partial }: {
     }
 
     let index = -1;
+    let chosen = false;
     let landed: { frame: HTMLElement; top: number } | undefined;
     function select(next: number) {
       if (next === index) return;
@@ -80,7 +82,12 @@ export function ReviewHunks({ file, diff, pane, step, disabled, partial }: {
       // the explicit selection until the user actually scrolls vertically.
       if (landed?.frame === area.frame && Math.abs(landed.top - area.frame.scrollTop) < 1) return;
       landed = undefined;
-      select(visibleHunk(heads, area.top));
+      const visible = visibleHunk(heads, area.top);
+      if (chosen && visible !== index) {
+        chosen = false;
+        onChoose?.();
+      }
+      select(visible);
     };
     const move: HunkStep = forward => {
       if (blocked.current || step.current !== move || pane.current !== body || !canStepReview(body)) return false;
@@ -91,6 +98,10 @@ export function ReviewHunks({ file, diff, pane, step, disabled, partial }: {
       area.frame.scrollTop += (heads[next].getBoundingClientRect().top - area.top) / area.scale;
       landed = { frame: area.frame, top: area.frame.scrollTop };
       select(next);
+      // Only a deliberate step can retarget Open. Scrolling, automatic
+      // focus and Find may move the counter without choosing a source line.
+      chosen = true;
+      onChoose?.({ index: next, count: heads.length, header: heads[next].textContent ?? '' });
       return true;
     };
     follow();
@@ -104,7 +115,7 @@ export function ReviewHunks({ file, diff, pane, step, disabled, partial }: {
       body.removeEventListener('scroll', follow);
       panel?.removeEventListener('scroll', follow);
     };
-  }, [file, diff, pane, step]);
+  }, [file, diff, pane, step, onChoose]);
 
   return <span ref={slot} className="review-hunk-slot">
     <ReviewHunkButtons {...position} partial={partial} step={disabled ? null : forward => step.current?.(forward) ?? false} />

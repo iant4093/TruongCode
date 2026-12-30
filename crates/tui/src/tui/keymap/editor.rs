@@ -266,8 +266,14 @@ impl Editor {
                         "Only while browsing the list. Scrolling inside details or output stays the same."
                     };
                     lines.push(format!("{panel} only. {note}"));
+                } else if action == super::Action::PickerSubmit {
+                    lines.push("Choose a visible row in Models, Agents, Sessions, Tabs or Projects. Forms and reviews still use Enter.".to_owned());
                 } else if action.scope() == super::Scope::Picker {
-                    lines.push("Moves the highlight in Models, Agents, Sessions, Tabs and Projects. Enter confirms the visible row.".to_owned());
+                    let choose = next
+                        .modal_hint(super::Action::PickerSubmit)
+                        .map(|key| format!(" {key} confirms the visible row."))
+                        .unwrap_or_default();
+                    lines.push(format!("Moves the highlight in Models, Agents, Sessions, Tabs and Projects.{choose}"));
                     if action == super::Action::PickerNext && next.agent_ctrl_n_moves() {
                         lines.push("Ctrl+N moves down in Agents instead of starting a chat. It still creates worktrees and the first session.".to_owned());
                     }

@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { CircleX, GitFork, Paperclip, Search, X } from 'lucide-react';
+import { mousePosition } from '../lib/mousePosition';
 import { focusFilterField } from '../lib/filterField';
 import type { EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
@@ -108,6 +109,8 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
   useEffect(() => { if (!reviewing) input.current?.focus(); }, [reviewing]);
 
   const list = useRef<HTMLDivElement>(null);
+  const pointer = useRef<{ x: number; y: number; overOnly?: boolean } | null>(mousePosition());
+  const pointed = useRef<HTMLElement | null>(null);
 
   function restoreView(saved: SavedView) {
     restore.current = saved;
@@ -155,6 +158,8 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
   useLayoutEffect(() => {
     const el = list.current;
     const prior = previous.current;
+    const hovered = pointed.current;
+    pointed.current = null;
     const active = current?.turnId;
     previous.current = windowed && !reviewing ? { matches, query, active } : null;
     if (reviewing || !el) return;
@@ -174,7 +179,9 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
         if (next !== -1) el.scrollTop += (next + offset - top) * PROMPT_HEIGHT;
       }
     } else if (index >= 0) {
-      document.getElementById(`${id}-${index}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      // Even a fully visible row can scroll the list by its scroll margin.
+      const row = document.getElementById(`${id}-${index}`);
+      if (row !== hovered) row?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     }
     measure();
   }, [windowed, reviewing, matches, query, offset, current?.turnId, id, index, measure]);
@@ -190,6 +197,46 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
   function visibleChoice() {
     const row = list.current?.querySelector('[aria-selected="true"]');
     return index >= 0 && row?.id === `${id}-${index}` && optionInView(row, true);
+  }
+
+  // Scrolling or filtering can move rows under a stationary mouse. Wheel
+  // coordinates are integer pixels even when pointer coordinates are not.
+  function trackPointer({ clientX, clientY }: { clientX: number; clientY: number }, overOnly = false) {
+    const x = Math.floor(clientX), y = Math.floor(clientY);
+    const last = pointer.current;
+    if (last && !last.overOnly && last.x === x && last.y === y) return false;
+    pointer.current = { x, y, overOnly };
+    return true;
+  }
+
+  // Opening under the mouse produces pointerover alone. Once a key or
+  // scroll intervenes, WebKit may send pointermove at that parked position.
+  function settlePointer() {
+    if (pointer.current) pointer.current.overOnly = false;
+  }
+
+  function trackPress(event: PointerEvent) {
+    if (event.isPrimary && event.pointerType === 'mouse') trackPointer(event);
+  }
+
+  function hover(event: PointerEvent<HTMLDivElement>) {
+    if (event.pointerType !== 'mouse' || !event.isPrimary ||
+        event.defaultPrevented || event.buttons || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+        !trackPointer(event) || reviewing || composing.current || !document.hasFocus() ||
+        document.activeElement !== input.current) return;
+    const option = event.target instanceof Element ? event.target.closest<HTMLElement>('[role="option"]') : null;
+    const next = Number(option?.dataset.choiceIndex);
+    if (!option || next === index || option.closest('[role="listbox"]') !== list.current ||
+        option.id !== `${id}-${next}` || !optionInView(option)) return;
+    if (document.elementFromPoint && !option.contains(document.elementFromPoint(event.clientX, event.clientY))) return;
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed &&
+        (list.current?.contains(selection.anchorNode) || list.current?.contains(selection.focusNode))) return;
+    const row = matches[next - offset]?.row;
+    if (!row && !(full && next === 0)) return;
+    if (row && matches.some((match, i) => i !== next - offset && match.row.turnId === row.turnId)) return;
+    pointed.current = option;
+    setSelected((attachments ? row : row?.turnId) ?? null);
   }
 
   function navigate(direction: 1 | -1, page = false) {
@@ -253,13 +300,23 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
   });
 
   return (
-    <div className="palette-backdrop" onMouseDown={(e) => {
-      if (e.target === e.currentTarget) onDismiss();
-    }}>
+    <div className="palette-backdrop" onPointerMove={hover} onWheelCapture={trackPointer}
+      onPointerOver={event => {
+        if (!pointer.current && event.isPrimary && event.pointerType === 'mouse') trackPointer(event, true);
+      }}
+      onPointerDownCapture={trackPress} onPointerUpCapture={trackPress}
+      onMouseDown={e => {
+        if (e.target !== e.currentTarget || e.button !== 0 || e.defaultPrevented || reviewing ||
+            document.hidden || e.currentTarget.closest('[hidden],[inert],[aria-hidden="true"]')) return;
+        // The owner restores focus on dismissal. A later native blur would undo it.
+        e.preventDefault();
+        onDismiss();
+      }}>
       <div className="palette-panel message-nav" role="dialog" aria-modal="true"
         aria-label={fork ? 'Fork before prompt' : 'Jump to message'}
         aria-describedby={fork || loaded ? id + '-guide' : undefined}
         onKeyDown={(e) => {
+          settlePointer();
           if (reviewing || composing.current) {
             e.stopPropagation();
             return;
@@ -338,6 +395,7 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
         </div>}
         <div className="palette-list" id={id} role="listbox" aria-label={fork ? 'Fork options' : attachments ? 'Prompts with attachments' : 'User messages'}
           ref={list} onScroll={() => {
+            settlePointer();
             if (!reviewing && count && index >= 0 && !visibleChoice()) setSelected(SCROLLED_AWAY);
             measure();
           }}>

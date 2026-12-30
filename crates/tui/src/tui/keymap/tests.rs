@@ -3162,3 +3162,42 @@ fn worktree_bindings_preserve_contextual_defaults_and_never_translate_a_confirma
         assert_eq!(disabled.worktree_key(key), None);
     }
 }
+
+#[test]
+fn picker_submit_normalizes_only_fresh_keys_over_the_current_tabs_and_keeps_prompt_enter() {
+    let mut s = state(r#"{"dialog.select.submit":"f7,ctrl+enter","dialog.select.next":"alt+j"}"#);
+    let f7 = KeyEvent::new(KeyCode::F(7), NONE);
+    let ctrl = KeyEvent::new(KeyCode::Enter, CTRL);
+    let enter = KeyEvent::new(KeyCode::Enter, NONE);
+    assert_eq!(s.picker_submit_key(f7, false), Some(f7));
+    assert_eq!(s.picker_submit_key(enter, false), Some(enter));
+    picker_tabs(&mut s);
+    assert_eq!(s.picker_submit_hint().as_deref(), Some("F7"));
+    assert_eq!(s.picker_submit_key(enter, false), None);
+    assert_eq!(s.picker_submit_key(f7, true), None);
+    assert_eq!(s.picker_submit_key(f7, false), Some(enter));
+    assert_eq!(s.picker_submit_key(ctrl, false), Some(enter));
+    let repeat = KeyEvent {
+        kind: KeyEventKind::Repeat,
+        ..f7
+    };
+    assert_eq!(s.picker_submit_key(repeat, false), None);
+    let release = KeyEvent {
+        kind: KeyEventKind::Release,
+        ..f7
+    };
+    assert_eq!(s.picker_submit_key(release, false), Some(release));
+    s.directory_blurred = true;
+    assert_eq!(s.picker_submit_key(f7, false), None);
+    s.directory_blurred = false;
+    assert_eq!(s.picker_navigation(enter), Some(enter));
+    press(&mut s, KeyCode::Char('j'), Mods::ALT);
+    assert_eq!(selected_tab(&s), 1);
+    assert_eq!(s.picker_submit_key(f7, false), None);
+    assert!(s.paging_chats);
+    s.keymap = serde_json::from_str(r#"{"dialog.select.submit":"none"}"#).unwrap();
+    assert_eq!(s.picker_submit_hint(), None);
+    assert_eq!(s.picker_submit_key(enter, false), None);
+    s.close_overlay();
+    assert_eq!(s.picker_submit_key(enter, false), Some(enter));
+}

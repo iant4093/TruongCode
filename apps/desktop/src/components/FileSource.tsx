@@ -12,6 +12,7 @@ import { currentSourceComment, type SourceComment, type SourceCommentActions } f
 import { SourceComments, useSourceFingerprint } from './SourceComments';
 import type { OutlineJump } from './FileOutline';
 import { getContextMenuRequest } from './ContextMenu';
+import { windowVisible } from '../lib/visibility';
 
 export interface FileContextActions {
   onAdd: (draft: QuoteDraft, note?: SourceComment) => void;
@@ -35,7 +36,19 @@ export interface FileSelectionCommand {
   add: () => void;
 }
 
-type SourceRange = { anchor: number; focus: number };
+type SourceRange = { anchor: number; focus: number; gutterFile?: WorkspaceFileContent };
+
+/** Preserve indentation and the original separators between lines. The
+ * separator after the final selected line belongs to the next row. */
+function sourceLines(content: string, first: number, last: number): string {
+  let start = 0;
+  for (let line = 1; line < first; line++) start = content.indexOf('\n', start) + 1;
+  let end = start;
+  for (let line = first; line < last; line++) end = content.indexOf('\n', end) + 1;
+  end = content.indexOf('\n', end);
+  if (end < 0) return content.slice(start);
+  return content.slice(start, content[end - 1] === '\r' ? end - 1 : end);
+}
 
 interface SourceRowsProps {
   root: RefObject<HTMLDivElement | null>;
@@ -327,14 +340,18 @@ function FileHighlights({ find, tokens, suspended, wrapLines }: {
 
 // Resolve line numbers from the ordered DOM range, never the clipboard text
 // (which can contain gutters and omit indentation or intervening blank lines).
-function selectedRange(root: HTMLElement): SourceRange | null {
+export function selectedSourceRange(root: HTMLElement): SourceRange | null {
   const selection = root.ownerDocument.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
   const range = selection.getRangeAt(0);
   function row(node: Node): number {
     const element = node instanceof Element ? node : node.parentElement;
     const code = element?.closest<HTMLElement>('.file-viewer-text');
-    return code && root.contains(code) ? Number(code.parentElement?.dataset.line) : 0;
+    const line = code?.parentElement;
+    if (!line || line.parentElement !== root || !line.classList.contains('file-viewer-line')) return 0;
+    const number = Number(line.dataset.line);
+    return Number.isSafeInteger(number) && number > 0 && number <= root.children.length &&
+      root.children.item(number - 1) === line ? number : 0;
   }
   const anchor = row(range.startContainer);
   const end = row(range.endContainer);
@@ -392,6 +409,7 @@ export function FileSource({
     [lines, language, paint],
   );
   const [selection, setSelection] = useState<SourceRange | null>(null);
+  const composing = useRef(false);
   const [editingComment, setEditingComment] = useState(false);
   // Permission dialogs and other temporary locks withdraw the actions.
   // Keep the editor and its label mounted, never the previous callbacks.
@@ -426,7 +444,7 @@ export function FileSource({
     let disposed = false;
     void tabReference.restore().then(saved => {
       if (disposed || !saved || !currentSource() || !root.current?.isConnected ||
-          root.current.closest('[inert],[hidden],[aria-hidden="true"]') || selectedRange(root.current)) return;
+          root.current.closest('[inert],[hidden],[aria-hidden="true"]') || selectedSourceRange(root.current)) return;
       setReturned({ owner: tab, lines: saved });
     });
     return () => { disposed = true; };
@@ -479,7 +497,7 @@ export function FileSource({
     if (symbolJump.clearSelection) {
       // Only a confirmed definition move consumes the lookup selection.
       // Never leave Add to chat armed on the previous symbol.
-      if (root.current && selectedRange(root.current)) document.getSelection()?.removeAllRanges();
+      if (root.current && selectedSourceRange(root.current)) document.getSelection()?.removeAllRanges();
       setSelection(null);
     }
     setFromOutline(true);
@@ -547,7 +565,7 @@ export function FileSource({
     if ((!interactive && !tabReference) || suspended) return;
     const change = () => {
       if (!root.current) return;
-      const next = selectedRange(root.current);
+      const next = selectedSourceRange(root.current);
       if (next) {
         // The viewer may have no composer (for example in shell mode).
         // A real text selection still replaces the link in that case.
@@ -558,7 +576,7 @@ export function FileSource({
           return;
         }
         setSelection((old) =>
-          old?.anchor === next.anchor && old.focus === next.focus ? old : next,
+          old?.anchor === next.anchor && old.focus === next.focus && !old.gutterFile ? old : next,
         );
         setCursor(next.focus);
       }
@@ -571,7 +589,7 @@ export function FileSource({
   // a line or selection changes, even if the toolbar callbacks are replaced.
   const rows = useMemo(() => {
     function select(line: number, extend: boolean) {
-      setSelection({ anchor: extend ? selection?.anchor ?? cursor : line, focus: line });
+      setSelection({ anchor: extend ? selection?.anchor ?? cursor : line, focus: line, gutterFile: file });
       setCursor(line);
     }
     return lines.map((line, index) => {
@@ -614,7 +632,37 @@ export function FileSource({
         </div>
       );
     });
-  }, [lines, tokens, interactive, cursor, selection, start, end, jump, fromOutline, referenceEnd, reference, markers]);
+  }, [file, lines, tokens, interactive, cursor, selection, start, end, jump, fromOutline, referenceEnd, reference, markers]);
+
+  // A gutter selection is logical, so the browser has no text to copy.
+  // Listen for Copy itself (including Edit → Copy), never intercept keys.
+  useLayoutEffect(() => {
+    if (!interactive || suspended || editingComment || selection?.gutterFile !== file ||
+        start < 1 || end > complete || cursor < start || cursor > end) return;
+    const copy = (event: ClipboardEvent) => {
+      const code = root.current;
+      const button = document.activeElement;
+      if (!event.isTrusted || event.defaultPrevented || !event.cancelable || !event.clipboardData ||
+          composing.current || !windowVisible() || !currentSource?.() || getContextMenuRequest() ||
+          commentsReady?.() === false || context?.comments?.project?.current() === false ||
+          !code?.isConnected || !(button instanceof HTMLButtonElement) || !code.contains(button) ||
+          !button.matches('.file-viewer-ln[aria-pressed="true"]') || button.parentElement?.dataset.line !== String(cursor) ||
+          button.closest('[hidden], [inert], [aria-hidden="true"]') || document.getSelection()?.isCollapsed === false ||
+          (event.target !== button && event.target !== document.body && event.target !== document) ||
+          Array.from(document.querySelectorAll('[aria-modal="true"], dialog[open]')).some(dialog => !dialog.contains(button))) return;
+      const frame = code.closest('.file-viewer-code-wrap')?.getBoundingClientRect();
+      const rect = button.getBoundingClientRect();
+      if (!frame || !rect.width || !rect.height || rect.bottom <= frame.top || rect.top >= frame.bottom ||
+          rect.right <= frame.left || rect.left >= frame.right) return;
+      const value = sourceLines(file.content, start, end);
+      if (!value) return;
+      event.clipboardData.setData('text/plain', value);
+      event.preventDefault();
+    };
+    document.addEventListener('copy', copy);
+    return () => document.removeEventListener('copy', copy);
+  }, [interactive, suspended, editingComment, selection, file, start, end, complete, cursor,
+    currentSource, commentsReady, context]);
 
   function add() {
     if (!canAdd || !context) return;
@@ -643,7 +691,7 @@ export function FileSource({
         const native = document.getSelection();
         let restoreSelection: (() => void) | undefined;
         if (native && !native.isCollapsed) {
-          const range = selectedRange(code);
+          const range = selectedSourceRange(code);
           if (range?.anchor !== start || range.focus !== end) return;
           // Focusing the filter clears the browser highlight. Retain only
           // endpoints in this source, including backwards selections. A
@@ -690,6 +738,9 @@ export function FileSource({
         <div ref={root} className={wrapLines ? 'file-viewer-code is-wrapped' : 'file-viewer-code'}
           role="region" aria-label={'Contents of ' + file.path} aria-description={reference}
           data-source-column={column}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={() => { composing.current = false; }}
+          onBlur={() => { composing.current = false; }}
           onPointerDownCapture={event => {
             if (source && event.target instanceof Element && event.target.closest('.file-viewer-text')) {
               beginSyntaxPointer(event);

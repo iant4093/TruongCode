@@ -3869,3 +3869,60 @@ async fn local_session_list_opens_on_the_first_result_even_from_an_older_chat() 
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn picker_submit_checks_painted_workspace_and_local_session_before_switching() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        let original = host.session_id;
+        host.state.keymap = serde_json::from_str(r#"{"dialog.select.submit":"f7"}"#).unwrap();
+        host.state.composer.set_text("keep me");
+        let first = saved(
+            &host,
+            &host.runtime.workspace_root,
+            "First choice",
+            "test-model",
+        );
+        let second = saved(
+            &host,
+            &host.runtime.workspace_root,
+            "Second choice",
+            "test-model",
+        );
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        host.open_sessions();
+        host_type(&mut host, "First choice").await;
+        assert_eq!(host.state.selected_session_record(), Some(&first));
+        host.handle_terminal_event(key(KeyCode::F(7))).await;
+        assert_eq!(host.session_id, original);
+        let visible = frame(&mut host, 110, 26);
+        assert!(
+            visible.contains("First choice") && visible.contains("F7"),
+            "{visible}"
+        );
+        host.handle_terminal_event(key(KeyCode::Enter)).await;
+        assert_eq!(host.session_id, original);
+        assert!(matches!(host.state.overlay, Overlay::Sessions { .. }));
+        frame(&mut host, 110, 26);
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        host_type(&mut host, "Second choice").await;
+        assert_eq!(host.state.selected_session_record(), Some(&second));
+        host.handle_terminal_event(key(KeyCode::F(7))).await;
+        assert_eq!(host.session_id, original);
+        assert_eq!(host.state.composer.text(), "keep me");
+        frame(&mut host, 110, 26);
+        host.handle_terminal_event(key(KeyCode::F(7))).await;
+        assert_eq!(host.session_id, second.id);
+        frame(&mut host, 110, 26);
+        open(&mut host, &first.id.to_string()).await;
+        host.handle_terminal_event(key(KeyCode::F(7))).await;
+        assert_eq!(host.session_id, second.id);
+        frame(&mut host, 110, 26);
+        assert_eq!(menu(&host).visible_chat, Some(first.id));
+        host.handle_terminal_event(key(KeyCode::F(7))).await;
+        assert_eq!(host.session_id, first.id);
+        assert!(host.active_job.is_none());
+    }
+}

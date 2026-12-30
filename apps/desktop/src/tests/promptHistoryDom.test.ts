@@ -3,11 +3,13 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { PromptHistory } from '../components/PromptHistory';
 import { ShellComposer } from '../components/ShellComposer';
 import type { AgentEvent } from '../contract';
 import { MAX_DRAFT_LENGTH, PROMPT_HISTORY_STORAGE_KEY, loadPromptHistory } from '../lib/drafts';
 import { enqueuePrompt, saveQueueStore } from '../lib/followups';
 import { setFieldValue } from '../lib/fieldEdit';
+import { observeMousePosition } from '../lib/mousePosition';
 import { effectiveKeymap } from '../lib/keymap';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { draftAt, loadWorkspaceDrafts } from '../lib/workspaceDrafts';
@@ -105,6 +107,92 @@ function historyViewport(count = 2) {
 }
 
 describe('Shift+Up sent-prompt browser', () => {
+  it('keeps the chosen source slot across narrower and wider filters even when labels repeat', async () => {
+    const duplicate = 'Build release 東京';
+    await mount(['Fix columns', duplicate, 'Fix a typo', duplicate]);
+    open();
+    type(filter(), 'i');
+    for (let i = 0; i < 3; i++) key(filter(), 'ArrowDown');
+    const last = rows()[3]!;
+    expect(last.getAttribute('aria-selected')).toBe('true');
+    type(filter(), 'build');
+    expect(rows().map(el => el.textContent)).toEqual([duplicate, duplicate]);
+    expect(rows()[1]).toBe(last);
+    expect(filter().getAttribute('aria-activedescendant')).toBe(last.id);
+    type(filter(), 'I');
+    expect(rows()[3]).toBe(last);
+    expect(filter().getAttribute('aria-activedescendant')).toBe(last.id);
+    expect(editor().value).toBe('');
+    expect(saved()).toBeUndefined();
+    expect(key(filter(), 'Enter')).toBe(true);
+    expect(editor().value).toBe(duplicate);
+    noSend();
+  });
+
+  it('forgets choices when they disappear or the query clears and keeps default matches fresh', async () => {
+    await mount();
+    open();
+    type(filter(), 'release');
+    key(filter(), 'ArrowDown');
+    expect(editor().placeholder).toBe(recent[2]);
+    type(filter(), 'checks');
+    expect(editor().placeholder).toBe(recent[1]);
+    type(filter(), 'release');
+    expect(editor().placeholder).toBe(recent[1]);
+    type(filter(), 'e');
+    expect(editor().placeholder).toBe(recent[0]);
+    key(filter(), 'ArrowDown');
+    type(filter(), '');
+    expect(editor().placeholder).toBe(recent[0]);
+    key(filter(), 'Escape');
+    expect(saved()).toBeUndefined();
+    noSend();
+  });
+
+  it('does not hand a filtered selection to a replacement history with the same rows', async () => {
+    const onClose = vi.fn();
+    const show = (entries: string[]) => act(() => root.render(createElement(PromptHistory, {
+      entries, editor: { current: null }, keymap: effectiveKeymap({}, false), onClose,
+    })));
+    show(recent);
+    type(filter(), 're');
+    key(filter(), 'ArrowDown');
+    type(filter(), 'release');
+    expect(rows()[1]!.getAttribute('aria-selected')).toBe('true');
+    show([...recent].reverse());
+    expect(filter().hasAttribute('aria-activedescendant')).toBe(false);
+    expect(key(filter(), 'Enter')).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    key(filter(), 'ArrowDown');
+    key(filter(), 'Enter');
+    expect(onClose).toHaveBeenCalledExactlyOnceWith(recent[2], true);
+  });
+
+  it('retains a live shell choice while composing a filter without running the command', async () => {
+    host.invoke.mockResolvedValue({ success: true, output: 'synthetic' });
+    await act(async () => root.render(createElement(ShellComposer, {
+      sessionId: SESSION_ID, workspace, focusSignal: 0, locked: false,
+      keymap: effectiveKeymap({}, false), onExit: vi.fn(),
+    })));
+    for (const command of ['ls docs', 'ls src']) {
+      type(editor(), command);
+      await act(async () => { key(editor(), 'Enter'); });
+    }
+    expect(key(editor(), 'ArrowUp', { shiftKey: true })).toBe(true);
+    const search = document.querySelector<HTMLInputElement>('.prompt-history input')!;
+    type(search, 'l');
+    key(search, 'ArrowDown');
+    act(() => { search.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    type(search, 'ls');
+    key(search, 'Enter');
+    expect(editor().value).toBe('');
+    act(() => { search.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    key(search, 'Tab');
+    expect(editor().value).toBe('ls docs');
+    expect(host.invoke).toHaveBeenCalledTimes(2);
+    expect(loadPromptHistory()).toEqual([]);
+  });
+
   it('withholds old wrappers and commands from search and arrow recall without changing saved rows', async () => {
     const old = ['Quoted context:\n> previously sent\n\nA question', '!tool', '/local:inspect raw',
       'See @f.txt [local context 1 of 1, file]', 'Keep this question', 'API_KEY=value'];
@@ -161,6 +249,46 @@ describe('Shift+Up sent-prompt browser', () => {
     expect(key(filter(), 'Enter')).toBe(true);
     expect(editor().value).toBe(recent[index]);
     noSend();
+  });
+
+  it.each([false, true])('ignores WebKit replay at the pre-open coordinates during recall (shell: %s)', shell => {
+    const stop = observeMousePosition();
+    const move = (to: Element, x: number, options: PointerEventInit = {}) => act(() => {
+      to.dispatchEvent(new PointerEvent('pointermove', {
+        bubbles: true, isPrimary: true, pointerType: 'mouse', clientX: x, clientY: 115, ...options,
+      }));
+    });
+    const close = vi.fn();
+    const entries = shell ? ['ls one', 'ls two', 'ls three'] : recent;
+    try {
+      move(document.body, 32);
+      act(() => root.render(createElement(PromptHistory, {
+        shell, entries, editor: { current: null }, keymap: effectiveKeymap({}, false), onClose: close,
+      })));
+      const field = document.querySelector<HTMLInputElement>('.prompt-history input')!;
+      key(field, 'ArrowDown');
+      const list = historyViewport();
+      act(() => { list.dispatchEvent(new Event('scroll')); });
+      const target = rows()[2]!;
+      for (const init of [{ pointerType: 'touch' }, { isPrimary: false }, { ctrlKey: true }, { buttons: 1 }]) {
+        move(target, 5, init);
+      }
+      move(target, 32);
+      expect(field.getAttribute('aria-activedescendant')).toBe(rows()[1]!.id);
+      act(() => { list.dispatchEvent(new WheelEvent('wheel', { bubbles: true, clientX: 40, clientY: 115 })); });
+      move(target, 40.8);
+      expect(field.getAttribute('aria-activedescendant')).toBe(rows()[1]!.id);
+      move(target, 41);
+      expect(field.getAttribute('aria-activedescendant')).toBe(target.id);
+      move(rows()[0]!, 42);
+      expect(field.getAttribute('aria-activedescendant')).toBe(target.id);
+      expect(close).not.toHaveBeenCalled();
+      key(field, 'Enter');
+      expect(close).toHaveBeenCalledExactlyOnceWith(entries[2], true);
+      noSend();
+    } finally {
+      stop();
+    }
   });
 
   it('accepts a deliberate visible click after scrolling, but leaves composition alone', async () => {
@@ -591,4 +719,26 @@ describe('plain Up and Down sent-prompt recall', () => {
       ['send_prompt_to_session', { sessionId: SESSION_ID_2, prompt: 'Background follow-up', queueTarget: target }],
     ]);
   });
+});
+
+it('refines by a visible multilingual phrase and recalls only the chosen original prompt', async () => {
+  const phrase = 'İstanbul\n\n  Cafe\u0301';
+  const chosen = 'Second ' + phrase + ' 👩🏽‍💻';
+  const entries = ['First İstanbul café', chosen, 'Quoted context:\n> ' + phrase + '\n\nprivate'];
+  await mount(entries);
+  open();
+  type(filter(), 'i\u0307stan');
+  expect(rows()).toHaveLength(2);
+  key(filter(), 'ArrowDown');
+  const id = rows()[1]!.id;
+  type(filter(), 'i\u0307stanbul café');
+  expect(filter().getAttribute('aria-activedescendant')).toBe(id);
+  expect(rows()[1]!.querySelector('mark')?.textContent).toBe(phrase);
+  expect(editor().placeholder).toBe(chosen);
+  expect(saved()).toBeUndefined();
+  expect(key(filter(), 'Tab')).toBe(true);
+  expect(editor().value).toBe(chosen);
+  expect(saved()).toBe(chosen);
+  expect(loadPromptHistory()).toEqual(entries);
+  noSend();
 });

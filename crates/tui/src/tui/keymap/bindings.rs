@@ -415,6 +415,19 @@ impl Stroke {
                     _ => false,
                 };
         }
+        if action == Action::PickerSubmit {
+            // Keep editor text, pin/rename/archive, refresh, cycling, global
+            // controls and list navigation independent of row selection.
+            return !self.leader
+                && match self.code {
+                    KeyCode::F(6 | 7 | 10) => self.mods.is_empty(),
+                    KeyCode::Enter => matches!(
+                        self.mods,
+                        Mods::NONE | Mods::SHIFT | Mods::ALT | Mods::CONTROL
+                    ),
+                    _ => false,
+                };
+        }
         if action.scope() == super::Scope::Picker {
             // No text, confirmation, cancellation, modifier chords used by
             // IMEs, pin toggles, or model and session operations.

@@ -1,6 +1,7 @@
 // T17 in-session find helpers: indexing, wrap navigation, status labels and
 // plain/segment splitting. DOM overlay scanning is exercised by Playwright QA.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { clusterAt, graphemes } from '../lib/grapheme';
 import {
   findMatches,
   findSnippet,
@@ -38,6 +39,27 @@ describe('T17 find helpers', () => {
     expect(matched('Duong')).toEqual(['Đường']);
     expect(matched('👩‍💻')).toEqual(['👩‍💻']);
     expect(findMatches('ßß', 's')).toEqual([{ start: 0, end: 1 }, { start: 1, end: 2 }]);
+  });
+
+  it('uses the same safe lookup for both units of a surrogate pair at a grapheme boundary', () => {
+    const text = 'A🪴👨🏻‍💻Z';
+    const parts = graphemes!.segment(text);
+    const read = vi.spyOn(parts, 'containing');
+    for (const at of [1, 2]) expect(clusterAt(parts, text, at)?.segment).toBe('🪴');
+    for (const at of [3, 4, 5, 6, 8, 9]) expect(clusterAt(parts, text, at)?.segment).toBe('👨🏻‍💻');
+    for (const at of [-1, 1.5, NaN, text.length]) expect(clusterAt(parts, text, at)).toBeUndefined();
+    expect(clusterAt(undefined, text, 2)).toBeUndefined();
+    expect(read.mock.calls.map(([at]) => at)).toEqual([2, 2, 4, 4, 6, 6, 9, 9]);
+  });
+
+  it('preserves the last unit of a Find match just before an astral character', () => {
+    const text = 'Lead😀tail Lead🇨🇦';
+    const rows = findMatches(text, 'lead').map(hit => findSnippet(text, hit.start, hit.end));
+    expect(rows).toEqual([
+      { before: '', match: 'Lead', after: '😀tail Lead🇨🇦' },
+      { before: 'Lead😀tail ', match: 'Lead', after: '🇨🇦' },
+    ]);
+    expect(findSnippet('x🪴🚀', 1, 3)).toEqual({ before: 'x', match: '🪴', after: '🚀' });
   });
 
   it('truncates snippets without tearing emoji, accents or long combining sequences', () => {

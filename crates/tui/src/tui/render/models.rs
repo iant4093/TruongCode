@@ -640,13 +640,15 @@ pub(super) fn render_picker(
         if !group_fits(&group.label(), width) || area.height < 8 {
             ("Enlarge for provider".to_owned(), theme.warning)
         } else {
-            let full = "Enter Show older models";
+            let key = state
+                .picker_submit_hint()
+                .unwrap_or_else(|| "Click".to_owned());
+            let full = format!("{key} Show older models");
             let mut action = if full.len() <= width {
                 full
             } else {
-                "Enter Expand"
-            }
-            .to_owned();
+                format!("{key} Expand")
+            };
             let extra = " · or click again";
             if state.model_menu.pointer.can_click_again()
                 && action.len() + Span::raw(extra).width() <= width

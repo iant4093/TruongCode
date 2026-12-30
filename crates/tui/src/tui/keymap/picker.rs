@@ -1,11 +1,11 @@
-//! Picker shortcuts only move a list. They cannot send a prompt, accept
-//! an item, edit a filter, or route an event out of a modal.
+//! Picker movement is handled by the reducer. The host checks the submit
+//! shortcut separately, before it verifies the focused row and its owner.
 use super::{Action, Keymap, Scope, Stroke};
 use crate::tui::{
     sessions::SessionAction,
     state::{AppState, Overlay},
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mods};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers as Mods};
 
 impl Action {
     fn picker_motion(self) -> Option<KeyCode> {
@@ -22,6 +22,10 @@ impl Action {
 }
 
 impl Keymap {
+    pub(in crate::tui) fn custom_picker_submit(&self) -> bool {
+        self.get(Action::PickerSubmit).is_some()
+    }
+
     /// In Agents only an explicit preference replaces the existing
     /// new-chat shortcut. An empty profile keeps that action available.
     pub(in crate::tui) fn agent_ctrl_n_moves(&self) -> bool {
@@ -30,6 +34,11 @@ impl Keymap {
     }
 
     fn picker_event(&self, key: KeyEvent) -> Option<KeyEvent> {
+        // Already handled by the host. A displaced Enter must not swallow
+        // a normalized selection or a required physical confirmation.
+        if key.code == KeyCode::Enter {
+            return Some(key);
+        }
         let stroke = Stroke::pressed(key, false);
         let code = if let Some(action) = self.bound_in(stroke, Scope::Picker) {
             action.picker_motion()?
@@ -58,6 +67,92 @@ impl Keymap {
 }
 
 impl AppState {
+    // Only browsing a list. Review, rename, effort prompts and mentioned
+    // chat links each keep their own deliberate physical confirmation.
+    fn picker_submit_row(&self) -> bool {
+        match &self.overlay {
+            Overlay::Agent { .. } => true,
+            Overlay::Model { .. } => {
+                self.model_menu.effort.is_none()
+                    && self.model_menu.requested_effort().is_none()
+                    && !self.model_menu.pointer.reviewing()
+            }
+            Overlay::Tabs { .. } => self.tabs.rename.is_none() && self.tab_link.is_none(),
+            Overlay::Sessions {
+                action: SessionAction::Browse,
+                sessions,
+                ..
+            } => !sessions.is_empty() && self.saved_search.is_none(),
+            Overlay::Workspaces(menu) => {
+                menu.can_page() && menu.list != crate::tui::workspace::WorkspaceList::Move
+            }
+            _ => false,
+        }
+    }
+
+    pub(in crate::tui) fn picker_submit_hint(&self) -> Option<String> {
+        if self.picker_submit_row() {
+            self.keymap.modal_hint(Action::PickerSubmit)
+        } else {
+            Some("Enter".to_owned())
+        }
+    }
+
+    pub(in crate::tui) fn picker_submit_key(
+        &self,
+        key: KeyEvent,
+        blocked: bool,
+    ) -> Option<KeyEvent> {
+        let Some(binding) = self.keymap.get(Action::PickerSubmit) else {
+            return Some(key);
+        };
+        if key.kind == KeyEventKind::Release
+            || !self.prompt_available()
+            || !self.picker_submit_row()
+        {
+            return Some(key);
+        }
+        let stroke = Stroke::pressed(key, false);
+        let enter = key.code == KeyCode::Enter && key.modifiers.is_empty();
+        if !binding.keys.iter().any(|bound| bound.matches(stroke)) {
+            return (!enter).then_some(key);
+        }
+        if enter {
+            return Some(key);
+        }
+        let visible = match &self.overlay {
+            Overlay::Model { .. } => self.model_menu.visible,
+            Overlay::Sessions { .. } => self.painted_session_choice.is_some_and(|id| {
+                self.selected_session_record()
+                    .is_some_and(|row| row.id == id)
+            }),
+            Overlay::Tabs {
+                painted,
+                selected,
+                matches,
+                ..
+            } => painted.is_some() && painted.as_ref() == matches.get(*selected),
+            // Agent and project lists check the exact presented profile,
+            // chat or path again in the normal Enter handlers.
+            Overlay::Agent { .. } | Overlay::Workspaces(_) => true,
+            _ => false,
+        };
+        if !visible
+            || blocked
+            || self.leader_pending()
+            || self.directory_blurred
+            || self.draft_picker_blurred()
+            || key.kind != KeyEventKind::Press
+        {
+            return None;
+        }
+        Some(KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: Mods::NONE,
+            ..key
+        })
+    }
+
     pub(in crate::tui) fn picker_navigation(&self, key: KeyEvent) -> Option<KeyEvent> {
         if key.modifiers == Mods::CONTROL && matches!(key.code, KeyCode::Char('n' | 'N')) {
             // In Worktrees this is the sole route to the checkout form

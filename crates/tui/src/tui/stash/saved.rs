@@ -159,6 +159,17 @@ impl Panel {
         }
     }
 
+    pub(in crate::tui) fn choose(&mut self, epoch: u64) -> Vec<Effect> {
+        if self.mode != Mode::List || !self.armed(epoch) {
+            return Vec::new();
+        }
+        self.issue(if self.marked() {
+            Action::Preview
+        } else {
+            Action::Copy
+        })
+    }
+
     fn issue(&mut self, action: Action) -> Vec<Effect> {
         if self.pending.is_some() {
             return Vec::new();
@@ -341,11 +352,7 @@ impl AppState {
         } else if press && panel.armed(self.transcript_epoch) {
             self.suppress_repeat = true;
             if plain && key.code == KeyCode::Enter {
-                return panel.issue(if panel.marked() {
-                    Action::Preview
-                } else {
-                    Action::Copy
-                });
+                return panel.choose(self.transcript_epoch);
             }
             if plain && key.code == KeyCode::Delete
                 || ctrl && matches!(key.code, KeyCode::Char('d' | 'D'))

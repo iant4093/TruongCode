@@ -416,7 +416,10 @@ import {
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
 import { FileFindMemory, verifiedFindOwner } from './lib/fileFindMemory';
-import { canPreviewSource, sourceFromRead, type DockRead, type DockTreePosition, type FileSnapshot } from './lib/fileSnapshot';
+import {
+  canPreviewSource, matchesSnapshotSelection, sourceFromRead,
+  type DockRead, type DockTreePosition, type FileSnapshot, type SnapshotSelection,
+} from './lib/fileSnapshot';
 import { fileWrapPreference } from './lib/fileWrap';
 import type { TreePosition } from './lib/fileTree';
 import type { CommentProject } from './lib/commentFiles';
@@ -684,13 +687,14 @@ import {
   type NavigationHistory,
   type Place,
 } from './lib/navigationHistory';
+import { historyKey } from './lib/historyNamespace';
 import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/palette';
 import type { PaletteInventory } from './lib/paletteProject';
 import type { PaletteCheckouts } from './lib/paletteWorktrees';
 import { quickArchiveOwner, quickScopeRows } from './lib/quickSwitch';
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
-  CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
+  CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, canonicalTabId, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
   matchesRestoredSnapshot, missingClosedTabs, parseClosedOwners, resolveClosedLookup, restoredOwner, retainClosedLookup,
   historyExcluded, retainedClosedTabs, retryClosedLookup, saveClosedTabs, type ClosedLookup, type ClosedTab,
 } from './lib/closedTabHistory';
@@ -745,8 +749,11 @@ import {
   excludeSessionTabs,
   pruneTabs,
   reopenTab as reopenTabModel,
+  hasPreviousTab,
+  readPreviousTab,
   runningSessionIdsForTabs,
   syncTabsWithSession,
+  type PreviousTab,
   type AutoTabOptions,
   type OpenTab,
 } from './lib/tabs';
@@ -1290,6 +1297,7 @@ interface ComposerSecret {
 
 interface AppState {
   phase: Phase;
+  previousChat?: { saved: PreviousTab; workspace: string; checked: boolean };
   view: AppView;
   board: WorkbenchState;
   /** The host queue and the exact request presented by the current chat. */
@@ -2414,6 +2422,75 @@ function reconcileChatDock(previous: AppState, next: AppState): AppState {
   }
   const chatDocks = recordChatDock(memory, owner, next.workspaceDock);
   return chatDocks === next.chatDocks ? next : { ...next, chatDocks };
+}
+
+const PREVIOUS_TAB_KEY = historyKey('truongcode.previous-tab.v1');
+
+function savedPreviousTab(prefs: UiPreferences) {
+  try {
+    return readPreviousTab(localStorage.getItem(PREVIOUS_TAB_KEY), prefs.openTabs);
+  } catch {
+    return undefined;
+  }
+}
+
+// Observe confirmed views, never an optimistic tab during a load. There is
+// no write on unload: an older window must not replace a later selection.
+function rememberPreviousChat(s: AppState) {
+  const { board, preferences } = s;
+  const chat = board.activeSession;
+  if (!chat || chat.id !== board.activeSessionId || s.view !== 'workbench' ||
+      s.phase !== 'ready' || s.pendingSessionId || s.workspaceBusy || s.navigating ||
+      s.resyncing || s.setupReconfigure || !s.closedMetadataReady || historyExcluded(s, chat.id)) return;
+  const tab = preferences.openTabs.find(row => row.id === preferences.activeTabId && row.sessionId === chat.id);
+  const workspaceId = s.closedWorkspaceIds.get(board.workspacePath);
+  if (!workspaceId || !tab?.lastUsedAt || !canonicalTabId(tab.id, chat.id) ||
+      !board.sessions.some(row => row.id === chat.id) || !closedOwner(s, chat.id)) return;
+  const saved: PreviousTab = {
+    id: tab.id, sessionId: chat.id, lastUsedAt: tab.lastUsedAt, workspaceId, createdAt: chat.created_at,
+  };
+  const latest = currentPreferences();
+  if (latest?.activeTabId !== tab.id || !hasPreviousTab(latest.openTabs, saved)) return;
+  try {
+    const value = JSON.stringify(saved);
+    if (localStorage.getItem(PREVIOUS_TAB_KEY) !== value) localStorage.setItem(PREVIOUS_TAB_KEY, value);
+  } catch {
+    // Losing a convenience on the next launch must never block switching.
+  }
+}
+
+function startupChat(s: AppState, snapshot: WorkspaceSnapshot) {
+  if (snapshot.session !== null || s.phase !== 'loading' || !s.preferences.activeTabId) return;
+  const saved = savedPreviousTab(s.preferences);
+  const latest = currentPreferences();
+  if (!saved || saved.id !== s.preferences.activeTabId || latest?.activeTabId !== saved.id ||
+      !hasPreviousTab(latest.openTabs, saved) || !canonicalTabId(saved.id, saved.sessionId)) return;
+  return { saved, workspace: snapshot.workspace_path, checked: false };
+}
+
+function previousChatCurrent(s: AppState, offer: NonNullable<AppState['previousChat']>) {
+  const { saved, workspace } = offer;
+  const { board, preferences } = s;
+  if (board.activeSessionId !== null || board.activeSession || board.workspacePath !== workspace ||
+      board.busy || board.cancelling || board.turns.length || runningSessionIdsOf(board).length ||
+      selectionTransition(s) || s.questions.pending.length || s.secretRequests.pending.length ||
+      s.draft || s.quotes.length || s.pendingAttachments.length || s.attachmentRead ||
+      s.selection || s.switchingEffort || s.draftEffort || s.historyCursor !== null ||
+      (preferences.activeTabId !== null && preferences.activeTabId !== saved.id) ||
+      !hasPreviousTab(preferences.openTabs, saved) || historyExcluded(s, saved.sessionId) ||
+      (s.closedWorkspaceIds.has(workspace) && s.closedWorkspaceIds.get(workspace) !== saved.workspaceId)) return false;
+  const owner = closedOwner(s, saved.sessionId);
+  return owner?.workspace === workspace && owner.createdAt === saved.createdAt &&
+    board.sessions.filter(row => row.id === saved.sessionId).length === 1;
+}
+
+function samePreviousChatReceipt(saved: PreviousTab) {
+  const prefs = currentPreferences();
+  if (!prefs || prefs.activeTabId !== null) return false;
+  const current = savedPreviousTab(prefs);
+  return current?.id === saved.id && current.sessionId === saved.sessionId &&
+    current.lastUsedAt === saved.lastUsedAt && current.createdAt === saved.createdAt &&
+    current.workspaceId === saved.workspaceId;
 }
 
 function initialAppState(): AppState {
@@ -3857,6 +3934,14 @@ export function App() {
             next.preferences.openTabs.some(row => row.id === next.preferences.activeTabId && row.sessionId === chat)) return false;
         return !!text || (!changedOwner && next.preferences.activeTabId === tab && primaryComposerAvailable(next));
       });
+    }
+    // This is a one-launch offer. Once the user edits or leaves the blank
+    // composer, erasing the edit or navigating back must not recreate it.
+    if (next.previousChat && ((previous.previousChat && (
+        previous.composerRevision !== next.composerRevision ||
+        (previous.preferences.activeTabId === null && next.preferences.activeTabId !== null))) ||
+        draftAt(draftBookRef.current, next.board.workspacePath) || !previousChatCurrent(next, next.previousChat))) {
+      next = { ...next, previousChat: undefined };
     }
     ref.current = next;
     setState(next);
@@ -9377,6 +9462,7 @@ export function App() {
       if (next !== current) {
         update((s) => ({ ...s, questions: next, view: next.pending.length ? 'workbench' : s.view }));
       }
+      return true;
     } catch {
       // Live events still deliver. Only an authoritative result can remove a question.
     }
@@ -9546,6 +9632,7 @@ export function App() {
         : [...current.pending, ...open.filter((item) => !current.pending.includes(item))];
       const next = reconcileSecretRequests(current, list);
       if (next !== current) update((s) => ({ ...s, secretRequests: next }));
+      return true;
     } catch {
       // Live events still deliver. A failed read cannot dismiss an input.
     }
@@ -10462,8 +10549,10 @@ export function App() {
       if (!mounted()) return;
       lastResyncAtRef.current = Date.now();
       const restoredDraft = draftForSession(snapshot.session?.id ?? null);
+      const previousChat = startupChat(ref.current, snapshot);
       update((s) => ({
         ...s,
+        previousChat,
         board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
         draft: restoredDraft,
         historyCursor: null,
@@ -10480,9 +10569,14 @@ export function App() {
       void refreshHomeOverview('startup');
       // T43: a question may have been asked while the webview was reloading;
       // the turn is still blocked in Rust, so recover it from the host.
-      void refreshPendingQuestions();
+      const questions = refreshPendingQuestions();
       // T111: same for a masked secret request (and its queue).
-      void refreshPendingSecretRequests();
+      const secrets = refreshPendingSecretRequests();
+      if (previousChat) void Promise.all([questions, secrets]).then(([q, secret]) => {
+        if (mounted()) update(s => s.previousChat !== previousChat ? s : {
+          ...s, previousChat: q && secret ? { ...previousChat, checked: true } : undefined,
+        });
+      });
     } catch (reason) {
       if (!mounted()) return;
       update((s) => ({
@@ -11743,6 +11837,7 @@ export function App() {
       // Already on the single ephemeral draft: surface/focus it, keep its text.
       update((s) => ({
         ...s,
+        previousChat: undefined,
         view: 'workbench',
         inspectorOpen: false,
         focusSignal: s.focusSignal + 1,
@@ -11877,7 +11972,7 @@ export function App() {
     sessionId: string,
     options: {
       focusComposer?: boolean | (() => boolean); fork?: ForkScope; worker?: WorkerChoice;
-      localOnly?: boolean; localTab?: TabDestination;
+      localOnly?: boolean; localTab?: TabDestination; resume?: boolean;
     } = {},
   ) {
     const { fork, worker } = options;
@@ -11942,8 +12037,10 @@ export function App() {
         : await loadSession(sessionId);
       if (releaseStaleLink()) return;
       const destination = options.localTab;
-      if (destination && cur.preferences.interfaceLayout === 'inbox' &&
-          !sameDestination(destination, inboxRoute(ref.current)?.resolve(destination.id))) {
+      if (destination && (options.resume
+          ? !resumeStillSelected(cur, ref.current, destination)
+          : cur.preferences.interfaceLayout === 'inbox' &&
+            !sameDestination(destination, inboxRoute(ref.current)?.resolve(destination.id)))) {
         update(s => ({ ...s, pendingSessionId: null }));
         pushToast('info', 'This tab is no longer available.');
         return;
@@ -15923,7 +16020,9 @@ export function App() {
    *  allowed for any target — same runtime, another model, a new session or
    *  another workspace (cross-workspace tabs delegate to the cross-workspace
    *  opener); the running turn keeps running. */
-  async function activateTabRecord(tabId: string, localFocus?: () => boolean, destination?: TabDestination) {
+  async function activateTabRecord(
+    tabId: string, localFocus?: () => boolean, destination?: TabDestination, resume = false,
+  ) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || cur.retainedSubmission) return;
     const prefs = cur.preferences;
@@ -15981,7 +16080,11 @@ export function App() {
     // T73: touching the target tab makes it most-recently-used before the
     // session switch; the sync effect keeps it active once the board lands.
     const touched = activateTab(prefs.openTabs, prefs.activeTabId, tab.id);
-    updatePreferences({ openTabs: touched.tabs, activeTabId: touched.activeTabId });
+    const selected = updatePreferences({ openTabs: touched.tabs, activeTabId: touched.activeTabId }, resume);
+    if (resume && !selected) {
+      update(s => ({ ...s, previousChat: undefined }));
+      return;
+    }
     // T62: an All-projects open can leave a tab for another project's session.
     // `load_session` is workspace-scoped, so cross-project tabs route through
     // `open_session_anywhere` exactly like a sidebar row; tabs in the active
@@ -15990,7 +16093,7 @@ export function App() {
       cur.board.activeSessionId === tab.sessionId ||
       cur.board.sessions.some((entry) => entry.id === tab.sessionId);
     if (inBoard) await handleSelectSession(tab.sessionId, {
-      focusComposer: localFocus, localOnly: !!localFocus || !!localTab, localTab,
+      focusComposer: localFocus, localOnly: !!localFocus || !!localTab, localTab, resume,
     });
     else if (!localFocus) await handleOpenSession(tab.sessionId, { backgroundTab, inboxTab: destination });
     const after = ref.current;
@@ -17698,7 +17801,8 @@ export function App() {
 
   async function loadFileViewer(
     path: string, line?: number, changedTabs?: FileTabs,
-    { heading, endLine, column, preview, diagnosticWorkspace, search, comment }: {
+    { heading, endLine, column, preview, diagnosticWorkspace, search, comment, snapshotSelection }: {
+      snapshotSelection?: SnapshotSelection;
       search?: string;
       heading?: string; endLine?: number; column?: number; preview?: WorkspaceFileContent; diagnosticWorkspace?: string;
       comment?: StoredSourceComment;
@@ -17741,8 +17845,14 @@ export function App() {
       const file = await readViewerFile(path, cur.board.workspacePath, diagnosticWorkspace);
       if (!current()) return;
       if (changedRead.current === token) changedSources.current.add(file);
+      const live = ref.current;
+      const highlight = snapshotSelection && snapshotSelection.snapshot === cur.sourceSnapshot &&
+        changedRead.current !== token && cur.board.agent === live.board.agent && cur.board.mode === live.board.mode &&
+        snapshotAllowed(live) && !streamDocumentHidden() &&
+        matchesSnapshotSelection(live.board.workspacePath, file, snapshotSelection);
       update((s) => ({
         ...s,
+        ...(highlight && { fileViewerLine: snapshotSelection.first, fileViewerEndLine: snapshotSelection.last }),
         fileViewerHeading: jump && s.fileViewerHeading === jump ? { ...jump, file } : undefined,
         fileViewerLoading: false,
         fileViewerFile: file,
@@ -18364,9 +18474,51 @@ export function App() {
     openSettingsView(setting.tab, setting);
   }
 
+  function resumeAvailable(cur: AppState) {
+    const offer = cur.previousChat;
+    return !!offer?.checked && cur.closedMetadataReady && cur.preferences.activeTabId === null &&
+      cur.closedWorkspaceIds.get(offer.workspace) === offer.saved.workspaceId && primaryComposerAvailable(cur);
+  }
+
+  // The host query can outlive a hide, replacement, or another window's
+  // selection. Verify the optimistic tab and its current local owner again.
+  function resumeStillSelected(before: AppState, now: AppState, target: TabDestination) {
+    const selected = before.preferences.openTabs.find(row => row.id === target.id);
+    const latest = currentPreferences();
+    const tab = latest?.openTabs.find(row => row.id === target.id);
+    if (!selected || !tab || latest?.activeTabId !== target.id || now.preferences.activeTabId !== target.id ||
+        tab.sessionId !== target.sessionId || tab.lastUsedAt !== selected.lastUsedAt ||
+        now.board.activeSessionId !== null || now.view !== 'workbench' || now.workspaceBusy ||
+        now.questions.pending.length || now.secretRequests.pending.length || now.board.permissions.length ||
+        historyExcluded(now, target.sessionId)) return false;
+    return sameDestination(target, inboxNavigation(now, readSessionState(), previousHidden.current).resolve(target.id));
+  }
+
+  function resumePreviousChat(fromPalette = false) {
+    const cur = ref.current;
+    const offer = cur.previousChat;
+    if (!offer || offer !== state.previousChat || cur.paletteOpen !== fromPalette ||
+        state.paletteOpen !== fromPalette || cur.paletteMode !== state.paletteMode ||
+        !resumeAvailable(fromPalette ? { ...cur, paletteOpen: false } : cur) ||
+        !windowVisible() || !document.hasFocus()) return;
+    const { saved, workspace } = offer;
+    const destination = inboxNavigation(cur, readSessionState(), previousHidden.current).resolve(saved.id);
+    if (!previousChatCurrent(cur, offer) || !destination ||
+        !sameDestination({ ...saved, workspace }, destination) ||
+        !samePreviousChatReceipt(saved) || draftAt(loadWorkspaceDrafts(), workspace)) {
+      update(s => ({ ...s, previousChat: undefined }));
+      return;
+    }
+    if (fromPalette) closePalette(false);
+    void activateTabRecord(saved.id, undefined, destination, true);
+  }
+
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     switch (id) {
+      case 'resume-previous-chat':
+        resumePreviousChat(true);
+        return;
       case 'toggle-dock': {
         if (!cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
             !sameFileOwner(state, cur) || cur.workspaceDock !== state.workspaceDock || dockToggleBlocked(cur)) return;
@@ -23066,6 +23218,14 @@ export function App() {
 
   useEffect(() => {
     const sync = (event: StorageEvent) => {
+      const cur = ref.current;
+      const offer = cur.previousChat;
+      if (offer && (event.key === null || event.key === PREVIOUS_TAB_KEY ||
+          (event.key === PREFS_STORAGE_KEY && !samePreviousChatReceipt(offer.saved)) ||
+          (event.key === WORKSPACE_DRAFTS_KEY && draftAt(loadWorkspaceDrafts(), offer.workspace)) ||
+          (event.key === SESSION_STATE_STORAGE_KEY && historyExcluded(cur, offer.saved.sessionId, readSessionState())))) {
+        update(s => ({ ...s, previousChat: undefined }));
+      }
       if (event.key !== null && event.key !== PREFS_STORAGE_KEY) return;
       const before = ref.current.preferences;
       const latest = currentPreferences();
@@ -23153,6 +23313,13 @@ export function App() {
     tabPinnedKey,
     tabRunningKey,
   ]);
+
+  useEffect(() => {
+    rememberPreviousChat(ref.current);
+  }, [state.phase, state.view, state.board.activeSessionId, state.board.activeSession?.created_at,
+    state.board.workspacePath, state.preferences.activeTabId, state.preferences.openTabs, state.setupReconfigure,
+    state.pendingSessionId, state.navigating, state.workspaceBusy, state.resyncing,
+    state.closedWorkspaceIds, state.closedMetadataReady]);
 
   // Observe the confirmed view after tabs synchronize. Optimistic tab
   // touches, in-flight loads and display refreshes do not create visits.
@@ -23459,14 +23626,14 @@ export function App() {
   function activeSnapshot() {
     return !!state.sourceSnapshot && activeFileDock() && !dockCoversWorkbench(ref.current.workspaceDock);
   }
-  function showSnapshotTarget(line?: number) {
+  function showSnapshotTarget(line?: number, snapshotSelection?: SnapshotSelection) {
     if (!dockSource(state) || !activeFileDock() || dockCoversWorkbench(ref.current.workspaceDock)) return;
     if (sourceBelowReview(ref.current.workspaceDock) && (line === undefined || reviewCommentBlocksFiles())) return;
     if (line !== undefined) {
       const path = state.sourceSnapshot?.file.path ?? state.sourceRead?.path;
-      if (!path) return;
+      if (!path || (snapshotSelection && snapshotSelection.snapshot !== state.sourceSnapshot)) return;
       fileViewerReturnFocusRef.current = filesButtonRef.current;
-      void loadFileViewer(path, line);
+      void loadFileViewer(path, line, undefined, { snapshotSelection });
       return;
     }
     // A deliberate return, unlike revocation, requests the project tree.
@@ -25103,6 +25270,7 @@ export function App() {
   const sectionRedo = paletteScope && sectionOffer(paletteScope, sectionProject, 'redo');
   const paletteTabs = state.paletteOpen ? inboxRoute(state) : undefined;
   const paletteCommandList = state.paletteOpen ? paletteCommands({
+    canResumePreviousChat: !!paletteScope && resumeAvailable(paletteScope),
     homeFolder: isTauri() ? {
       blocked: folderReviewBlocked(state),
       shortcut: projectHomeShortcutAvailable(currentKeymap)
@@ -27761,6 +27929,13 @@ export function App() {
               {emptyThread && <BrandWordmark />}
               {emptyThread && forkOrigin}
               {composerDock}
+              {emptyThread && resumeAvailable(state) && (
+                <div className="empty-notices">
+                  <button type="button" className="button button-quiet" onClick={() => resumePreviousChat()}>
+                    Resume previous chat
+                  </button>
+                </div>
+              )}
               {emptyThread && ledgerNotices !== null && (
                 <div className="view-content empty-notices">{ledgerNotices}</div>
               )}

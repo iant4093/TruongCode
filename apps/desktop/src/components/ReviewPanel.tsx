@@ -228,7 +228,7 @@ import { MAX_REVIEW_PATH_QUERY, reviewPaths } from '../lib/reviewPaths';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
 import { reviewFileKeys, stepReviewFile, stepReviewHunk } from '../lib/reviewKeys';
 import { useReviewActivation } from '../lib/reviewActivation';
-import type { HunkStep } from '../lib/reviewHunks';
+import type { HunkChoice, HunkStep } from '../lib/reviewHunks';
 import { ReviewHunks } from './ReviewHunks';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { hasCodeSelection, reviewSelectionAnchor, useReviewLayout } from '../lib/reviewLayoutView';
@@ -910,8 +910,6 @@ export function ReviewPanel({
   const groups = useMemo(() => byFolder ? [] : groupReviewFiles(paths.files), [byFolder, paths.files]);
   const inList = paths.index >= 0;
   const showFilter = !fileRequest && (flat.length > 1 || !!pathQuery);
-  const fileTarget = useMemo(() => !historical && selected && navigation && workspace === navigation.workspace
-    ? reviewFileTarget(selected, workspace) : null, [selected, workspace, navigation, historical]);
   const canOpenFile = open && phase === 'ready' && loadedFor.current?.view === view &&
     (!sessionId || review?.session_id === sessionId);
   // Review progress belongs to this displayed result, never a file name.
@@ -945,11 +943,23 @@ export function ReviewPanel({
     view,
   );
   const displayDiff = context.view?.diff ?? selected?.diff ?? '';
+  // A manual hunk choice belongs to exactly one displayed file. Expanded
+  // context can merge several hunks, so never map its index to the original.
+  const openHere = !historical && !!navigation && workspace === navigation.workspace;
+  const hunkOwner = useMemo(() => Symbol(), [view, review, selected, canOpenFile, fileRequest,
+    native, change, refreshKey, reloadKey, selectedCollapsed, context.view, displayDiff, openHere]);
+  const [chosen, setChosen] = useState<{ owner: symbol; hunk: HunkChoice }>();
+  const chooseHunk = useCallback((hunk?: HunkChoice) => {
+    setChosen(hunk && { owner: hunkOwner, hunk });
+  }, [hunkOwner]);
+  const currentHunk = chosen?.owner === hunkOwner && !context.view ? chosen.hunk : undefined;
+  const fileTarget = useMemo(() => openHere && selected
+    ? reviewFileTarget(selected, workspace, currentHunk) : null, [selected, workspace, openHere, currentHunk]);
   // A → B → A also retires an in-progress press, without replacing the
   // focused button when the user browses the file list.
-  const fileRevision = useMemo(() => Symbol(), [view, review, selected, canOpenFile, fileRequest,
-    native, change, refreshKey, reloadKey, selectedCollapsed, context.view, context.pending, markScope, checked]);
+  const fileRevision = useMemo(() => Symbol(), [hunkOwner, context.pending, markScope, checked]);
   const fileActivation = useReviewActivation(fileRevision);
+  const openActivation = useReviewActivation(useMemo(() => Symbol(), [fileRevision, currentHunk]));
   const imageReady = !!imageCurrent && native && canOpenFile && inList && !fileRequest && !patchBusy &&
     !pinnedComment && !selectionQuote && loadedFor.current?.refreshKey === refreshKey &&
     loadedFor.current?.reloadKey === reloadKey && commentProject?.workspace === workspace;
@@ -3448,6 +3458,7 @@ export function ReviewPanel({
                       </span>
                       {canOpenFile && selectedCollapsible && !selectedCollapsed && (
                         <ReviewHunks file={selected} diff={displayDiff} pane={diffRef} step={hunkStep}
+                          onChoose={fileTarget && !context.view ? chooseHunk : undefined}
                           partial={selected.truncated} disabled={!paneKeysEnabled || !inList || pinnedComment ||
                             savingComment || context.pending || !!selectionQuote} />
                       )}
@@ -3488,7 +3499,7 @@ export function ReviewPanel({
                         aria-label="File diff actions"
                       >
                         {canOpenFile && fileTarget && navigation && (
-                          <button {...fileActivation} type="button" className="icon-button review-diff-action review-open-file"
+                          <button {...openActivation} type="button" className="icon-button review-diff-action review-open-file"
                             data-review-source-path={fileTarget.path}
                             title={fileTargetLabel(fileTarget)} aria-label={fileTargetLabel(fileTarget)}
                             onClick={(event) => navigation.open(fileTarget, event.currentTarget)}>

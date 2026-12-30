@@ -145,6 +145,34 @@ export function normalizeActiveTabId(tabs: readonly OpenTab[], value: unknown): 
   return typeof value === 'string' && tabs.some((tab) => tab.id === value) ? value : null;
 }
 
+/** Proof of a confirmed primary view, stored separately from legacy open tabs.
+ * A session ID alone cannot identify a root across projects or recreations. */
+export interface PreviousTab extends Required<OpenTab> {
+  workspaceId: string;
+  createdAt: number;
+}
+
+export function hasPreviousTab(tabs: readonly OpenTab[], saved: PreviousTab): boolean {
+  const matches = tabs.filter(tab => tab.id === saved.id);
+  return matches.length === 1 && matches[0]!.sessionId === saved.sessionId &&
+    matches[0]!.lastUsedAt === saved.lastUsedAt;
+}
+
+export function readPreviousTab(raw: string | null, tabs: readonly OpenTab[]): PreviousTab | undefined {
+  if (!raw || raw.length > 1024) return;
+  try {
+    const { id, sessionId, lastUsedAt, workspaceId, createdAt } = JSON.parse(raw) as PreviousTab;
+    if (typeof id !== 'string' || typeof sessionId !== 'string' ||
+        typeof workspaceId !== 'string' || !/^[0-9a-f]{64}$/.test(workspaceId) ||
+        !Number.isSafeInteger(lastUsedAt) || lastUsedAt <= 0 ||
+        !Number.isSafeInteger(createdAt) || createdAt <= 0) return;
+    const tab = { id, sessionId, lastUsedAt, workspaceId, createdAt };
+    return hasPreviousTab(tabs, tab) ? tab : undefined;
+  } catch {
+    return;
+  }
+}
+
 /**
  * T73: the session ids whose turns are running, from the board's single
  * `runningSessionId` (T56/T64) and/or the T70 `runningSessionIds` list. When

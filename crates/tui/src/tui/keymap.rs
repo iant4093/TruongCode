@@ -188,6 +188,7 @@ actions! {
     PickerPageDown => ("dialog.select.page_down","Pickers · Next page","pagedown"),
     PickerHome => ("dialog.select.home","Pickers · First item","home"),
     PickerEnd => ("dialog.select.end","Pickers · Last item","end"),
+    PickerSubmit => ("dialog.select.submit","Pickers · Choose the visible item","none"),
     ModelFavorite => ("model.dialog.favorite","Models · Add or remove a favorite","ctrl+f"),
     ModelConnect => ("model.dialog.provider","Models · Connect the selected provider","ctrl+a"),
     SessionPin => ("session.pin.toggle","Sessions · Pin or unpin the selected chat","ctrl+f"),
@@ -374,7 +375,8 @@ impl Action {
             | Self::PickerPageUp
             | Self::PickerPageDown
             | Self::PickerHome
-            | Self::PickerEnd => Scope::Picker,
+            | Self::PickerEnd
+            | Self::PickerSubmit => Scope::Picker,
             Self::PermissionFullscreen => Scope::Permission,
             Self::AutocompletePrevious
             | Self::AutocompleteNext
@@ -402,6 +404,16 @@ impl Action {
                 (self.scope(), other.scope()),
                 (Scope::Pip, Scope::Prompt) | (Scope::Prompt, Scope::Pip)
             )
+            || self == Self::PickerSubmit
+                && matches!(
+                    other.scope(),
+                    Scope::Models | Scope::Sessions | Scope::Worktree
+                )
+            || other == Self::PickerSubmit
+                && matches!(
+                    self.scope(),
+                    Scope::Models | Scope::Sessions | Scope::Worktree
+                )
             || self == Self::BrowseKeys && other.scope() == Scope::KeyBrowser
             || other == Self::BrowseKeys && self.scope() == Scope::KeyBrowser
             || self == Self::Leader
@@ -495,7 +507,8 @@ impl Action {
             Self::AutocompleteSelect
             | Self::WorkerSelect
             | Self::JobSelect
-            | Self::TerminalSelect => Some(vec![Stroke::PLAIN_ENTER]),
+            | Self::TerminalSelect
+            | Self::PickerSubmit => Some(vec![Stroke::PLAIN_ENTER]),
             _ => self.parse(self.browser_keys().unwrap_or_else(|| self.defaults())),
         }
     }

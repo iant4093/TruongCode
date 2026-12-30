@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MessageNav } from '../components/MessageNav';
+import { mousePosition, observeMousePosition } from '../lib/mousePosition';
 import { setFieldValue } from '../lib/fieldEdit';
 import * as find from '../lib/find';
 import { type PromptRow } from '../lib/messageNav';
@@ -35,6 +36,11 @@ const query = (text: string) => act(() => setFieldValue(field(), text, text.leng
 const scroll = (to: number) => act(() => {
   list().scrollTop = to;
   list().dispatchEvent(new Event('scroll'));
+});
+const hover = (target: Element, clientX: number, extra: PointerEventInit = {}) => act(() => {
+  target.dispatchEvent(new PointerEvent('pointermove', {
+    bubbles: true, pointerType: 'mouse', isPrimary: true, clientX, clientY: 160, ...extra,
+  }));
 });
 
 function show(count: number, { readingKeys = false, fork = false, reviewing = false } = {}) {
@@ -435,4 +441,174 @@ it('rejects cancelled or stale presses, composition and a covered fork search', 
   expect(onPick).not.toHaveBeenCalled();
   expect(onDismiss).not.toHaveBeenCalled();
   expect(onFull).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('follows real mouse movement without scrolling or stealing the filter caret (reading keys: %s)', readingKeys => {
+  show(140, { readingKeys });
+  query('request');
+  field().setSelectionRange(1, 4, 'backward');
+  const target = options()[2];
+  const reveal = vi.fn();
+  target.scrollIntoView = reveal;
+  hover(target.querySelector('mark')!, 30);
+  expect(selected()).toBe(target);
+  expect(reveal).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(field());
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([1, 4, 'backward']);
+  key('ArrowDown');
+  hover(target, 30);
+  expect(selected()).toBe(options()[3]);
+  expect(onPick).not.toHaveBeenCalled();
+  hover(target, 31);
+  key('Enter');
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-138');
+});
+
+it('requires a new movement after wheel scrolling or replacing the pointed attachment', () => {
+  showFiles();
+  switchView(1);
+  const target = options()[2];
+  hover(target, 10);
+  expect(selected()).toBe(target);
+  const replacement = fileRows.map(row => ({ ...row, label: 'Updated file.pdf' }));
+  showFiles(replacement);
+  hover(target, 10);
+  expect(selected()).toBeNull();
+  act(() => { list().dispatchEvent(new WheelEvent('wheel', { bubbles: true, clientX: 26, clientY: 160 })); });
+  hover(target, 26.8);
+  key('Enter');
+  expect(onPick).not.toHaveBeenCalled();
+  hover(target, 27);
+  key('Enter');
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-508', replacement[507]);
+});
+
+it.each(['key', 'scroll', 'move'])('distinguishes a parked mouse at opening from a first move (%s)', first => {
+  show(60);
+  const target = options()[2];
+  act(() => {
+    target.dispatchEvent(new PointerEvent('pointerover', {
+      bubbles: true, pointerType: 'mouse', isPrimary: true, clientX: 18, clientY: 160,
+    }));
+  });
+  if (first === 'key') key('PageDown');
+  if (first === 'scroll') scroll(200);
+  const beforeMove = selected();
+  hover(options()[4], 74, { buttons: 1 });
+  hover(options()[4], 75, { ctrlKey: true });
+  hover(target, 18);
+  expect(selected()).toBe(first === 'move' ? target : beforeMove);
+  hover(target, 19);
+  expect(selected()).toBe(target);
+  expect(onPick).not.toHaveBeenCalled();
+});
+
+it('keeps composition, drags, clipped or hidden rows and non-primary pointers out of Fork', () => {
+  show(150, { fork: true });
+  const [full, target] = options();
+  let x = 5;
+  for (const init of [{ buttons: 1 }, { pointerType: 'touch' }, { isPrimary: false }, { shiftKey: true }]) {
+    hover(target, x++, init);
+    expect(selected()).toBe(full);
+  }
+  act(() => { field().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  hover(target, 11);
+  act(() => { field().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  hover(target, 11);
+  vi.spyOn(list(), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 150, 400, height));
+  vi.spyOn(target, 'getBoundingClientRect').mockReturnValueOnce(new DOMRect(0, 145, 400, PROMPT_HEIGHT))
+    .mockReturnValue(new DOMRect(0, 151, 400, PROMPT_HEIGHT));
+  hover(target, 12);
+  list().hidden = true;
+  hover(target, 13);
+  list().hidden = false;
+  show(150, { fork: true, reviewing: true });
+  hover(target, 14);
+  expect(selected()).toBe(full);
+  show(150, { fork: true });
+  hover(target, 15);
+  expect(selected()).toBe(target);
+  vi.spyOn(full, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 151, 400, PROMPT_HEIGHT));
+  hover(full, 16);
+  expect(selected()).toBe(full);
+  hover(target, 17);
+  expect(onPick).not.toHaveBeenCalled();
+  expect(onFull).not.toHaveBeenCalled();
+  key('Enter');
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-150');
+});
+
+it('refuses an ambiguous prompt even when the second copy is outside the virtual window', () => {
+  const rows = source.slice(0, 150);
+  rows[0] = { ...rows[148] };
+  act(() => root.render(createElement(MessageNav, { rows, onPick, onDismiss })));
+  hover(options()[1], 36);
+  expect(selected()).toBe(options()[0]);
+  expect(onPick).not.toHaveBeenCalled();
+});
+
+it('cancels the native blur only for a direct primary press on the available backdrop', () => {
+  show(30, { fork: true });
+  const backdrop = container.querySelector('.palette-backdrop')!;
+  const down = (target = backdrop, button = 0) => {
+    const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button });
+    act(() => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect(down(field())).toBe(false);
+  expect(down(backdrop, 2)).toBe(false);
+  backdrop.setAttribute('inert', '');
+  expect(down()).toBe(false);
+  backdrop.removeAttribute('inert');
+  show(30, { fork: true, reviewing: true });
+  expect(down()).toBe(false);
+  expect(onDismiss).not.toHaveBeenCalled();
+  show(30, { fork: true });
+  expect(down()).toBe(true);
+  expect(onDismiss).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])('keeps keyboard selection when WebKit reports the first move after scrolling (fork: %s)', fork => {
+  const stop = observeMousePosition();
+  try {
+    hover(document.body, 32);
+    hover(document.body, 52, { pointerType: 'touch' });
+    hover(document.body, 54, { isPrimary: false });
+    show(60, { fork });
+    key('ArrowDown');
+    key('PageDown');
+    const row = selected();
+    const target = options()[3];
+    expect(row).not.toBeNull();
+    expect(row).not.toBe(target);
+    act(() => {
+      target.dispatchEvent(new PointerEvent('pointerover', {
+        bubbles: true, pointerType: 'mouse', isPrimary: true, clientX: 32, clientY: 160,
+      }));
+    });
+    hover(target, 32);
+    expect(selected()).toBe(row);
+    hover(target, 33);
+    expect(selected()).toBe(target);
+    expect(onPick).not.toHaveBeenCalled();
+  } finally {
+    stop();
+  }
+  hover(document.body, 4);
+  expect(mousePosition()).toBeNull();
+});
+
+it('allows a genuine first move immediately after opening under the keyboard', () => {
+  const stop = observeMousePosition();
+  try {
+    act(() => { document.body.dispatchEvent(new WheelEvent('wheel', { bubbles: true, clientX: 42, clientY: 160 })); });
+    show(60);
+    const target = options()[3];
+    hover(target, 43);
+    expect(selected()).toBe(target);
+    key('Enter');
+    expect(onPick).toHaveBeenCalledExactlyOnceWith('row-57');
+  } finally {
+    stop();
+  }
 });

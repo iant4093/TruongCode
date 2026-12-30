@@ -21,6 +21,7 @@ import {
   normalizeOpenTabs,
   openSessionTab,
   pruneTabs,
+  readPreviousTab,
   reopenTab,
   runningSessionIdsForTabs,
   syncTabsWithSession,
@@ -31,6 +32,27 @@ import {
 const t = (sessionId: string, id = `tab:${sessionId}`, lastUsedAt?: number) =>
   lastUsedAt === undefined ? { id, sessionId } : { id, sessionId, lastUsedAt };
 const sessions = (tabs: readonly { sessionId: string }[]) => tabs.map((tab) => tab.sessionId);
+
+describe('previous primary tab', () => {
+  const tab = t('s', 'tab:s~2', 25);
+  const saved = { ...tab, workspaceId: 'a'.repeat(64), createdAt: 11 };
+  const raw = JSON.stringify(saved);
+
+  it('requires the exact duplicate and its original recency', () => {
+    expect(readPreviousTab(raw, [t('s'), tab])).toEqual(saved);
+    for (const tabs of [[t('s')], [tab, tab], [t('s', tab.id)], [t('s', tab.id, 26)], [t('other', tab.id, 25)]]) {
+      expect(readPreviousTab(raw, tabs)).toBeUndefined();
+    }
+  });
+
+  it('ignores broken, unbounded, unowned and legacy history', () => {
+    for (const text of [null, '{', 'null', JSON.stringify(tab), ' '.repeat(1024) + raw,
+      JSON.stringify({ ...saved, createdAt: 0 }), JSON.stringify({ ...saved, workspaceId: '/work' }),
+      JSON.stringify({ ...saved, lastUsedAt: '25' })]) {
+      expect(readPreviousTab(text, [tab])).toBeUndefined();
+    }
+  });
+});
 
 describe('T73 tab policy constants', () => {
   it('uses a small auto-managed soft cap, a hard protected-overflow ceiling and a closed stack', () => {

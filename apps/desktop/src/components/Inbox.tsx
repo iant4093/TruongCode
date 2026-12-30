@@ -63,6 +63,10 @@ export interface InboxListProps {
   onToggleGroup: (id: InboxGroupKey) => void;
 }
 
+function sessionOwner({ workspacePath, session }: InboxSessionRow) {
+  return JSON.stringify([workspacePath, session.id, session.created_at, session.parent_id]);
+}
+
 function waitingLabel(kind: InboxSessionRow['waiting']): string {
   if (kind === 'approval') return 'Approval';
   if (kind === 'question') return 'Question';
@@ -126,6 +130,34 @@ export function InboxList({
     ? [...model.recent.slice(0, INBOX_RECENT_LIMIT - 1), recentPeek]
     : model.recent.slice(0, INBOX_RECENT_LIMIT);
   const recentHidden = model.recent.length - recentRows.length;
+  // Space activates on keyup. A refreshed overview must not redirect focus
+  // to a replacement chat that appeared while the key was held.
+  function recentTarget(button: HTMLButtonElement) {
+    // A peek replaces the last preview row, exposing it on expansion.
+    const index = INBOX_RECENT_LIMIT - (recentPeek ? 1 : 0);
+    const firstHidden = model.recent[index];
+    const owner = !recentExpanded && firstHidden ? sessionOwner(firstHidden) : null;
+    return { button, workspace: model.workspacePath, index, owner };
+  }
+  const recentPress = useRef<ReturnType<typeof recentTarget> | null>(null);
+  const revealRecent = useRef<ReturnType<typeof recentTarget> | null>(null);
+  useLayoutEffect(() => {
+    const request = revealRecent.current;
+    revealRecent.current = null;
+    if (!request || request.workspace !== model.workspacePath) return;
+    const { button, index, owner } = request;
+    if (document.activeElement !== button || !button.isConnected ||
+        button.closest('[inert], [hidden], [aria-hidden="true"]')) return;
+    if (recentExpanded && owner && !disabled && sessionMenuId === null) {
+      const row = button.parentElement?.querySelectorAll<HTMLButtonElement>('.inbox-row')[index];
+      if (row && !row.disabled && row.parentElement?.dataset.sessionOwner === owner) {
+        row.focus({ preventScroll: true });
+        row.scrollIntoView?.({ block: 'nearest' });
+        return;
+      }
+    }
+    button.scrollIntoView?.({ block: 'nearest' });
+  }, [recentExpanded, disabled, model.workspacePath, sessionMenuId]);
   const stoppingIdSet = new Set(stoppingSessionIds);
   // Collapsed Archived peeks the open archived thread (OpenCode #67280), so
   // opening an archived row never makes it vanish from the list.
@@ -138,7 +170,7 @@ export function InboxList({
 
   function renderSessionRow(row: InboxSessionRow, section: 'needs' | 'working' | 'pinned' | 'recent' | 'archived') {
     const session = row.session;
-    const owner = JSON.stringify([row.workspacePath, session.id, session.created_at, session.parent_id]);
+    const owner = sessionOwner(row);
     const active = view === 'workbench' && session.id === activeSessionId;
     const loading = session.id === pendingSessionId;
     const menuOpen = sessionMenuId === session.id;
@@ -204,6 +236,7 @@ export function InboxList({
             () => onDismissRow({ id: session.id, workspace: row.workspacePath, createdAt: session.created_at }))}
           onClick={() => onSelectSession(session.id)}
           onKeyDown={(event) => {
+            if (section === 'recent' && event.key === 'Enter' && event.repeat) event.preventDefault();
             if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
               event.preventDefault();
               event.stopPropagation();
@@ -650,7 +683,23 @@ export function InboxList({
                           ? 'Show fewer recent sessions'
                           : `Show all ${model.recent.length} recent sessions`
                       }
-                      onClick={() => setRecentExpanded((value) => !value)}
+                      onBlur={() => { recentPress.current = null; }}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return;
+                        if (event.repeat || event.nativeEvent.isComposing) {
+                          event.preventDefault();
+                          return;
+                        }
+                        recentPress.current = recentTarget(event.currentTarget);
+                      }}
+                      onClick={(event) => {
+                        const button = event.currentTarget;
+                        if (event.detail === 0 && document.activeElement === button) {
+                          revealRecent.current = recentPress.current ?? recentTarget(button);
+                        }
+                        recentPress.current = null;
+                        setRecentExpanded((value) => !value);
+                      }}
                     >
                       <ChevronDown
                         size={12}

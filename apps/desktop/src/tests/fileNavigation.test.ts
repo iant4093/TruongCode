@@ -139,6 +139,34 @@ describe('file actions from native output', () => {
       expect(toolFileTarget({ ...read, ...change }, workspace)).toBeNull();
     }
   });
+  it.each([
+    ['@@ -37,2 +40,2 @@', ' unchanged\n-old\n+new\n', 41],
+    ['@@ -37,3 +40,2 @@', ' before\n-old\n after\n', 41],
+    ['@@ -37,2 +40 @@', ' before\n-old\n', 40],
+    ['@@ -37 +40,0 @@', '-old\n', 40],
+    ['@@ -37 +40 @@', ' unchanged\n', 10],
+    ['@@ -37,2 +40,2 @@', '-old\n+incomplete\n', 10],
+    ['@@ -37 +4294967296 @@', '-old\n+unsafe\n', 10],
+  ] as const)('maps only complete manually chosen changes to a surviving line (%s)', (header, body, line) => {
+    const entry: ReviewFile = { path: 'src/new.rs', status: 'renamed', additions: 2, deletions: 2,
+      diff: diff + header + '\n' + body, binary: false, truncated: false };
+    expect(reviewFileTarget(entry, workspace, { index: 1, count: 2, header })).toEqual(file(entry.path, line));
+  });
+
+  it('rejects stale hunk headers and indices, ambiguous patches, deleted paths and unsafe targets', () => {
+    const header = '@@ -37 +40 @@';
+    const entry: ReviewFile = { path: 'src/new.rs', status: 'renamed', additions: 2, deletions: 2,
+      diff: diff + header + '\n-old\n+new\n', binary: false, truncated: false };
+    const choice = { index: 1, count: 2, header };
+    for (const change of [{ header: '@@ -2 +2 @@' }, { index: -1 }, { index: 1.5 }, { count: 3 }]) {
+      expect(reviewFileTarget(entry, workspace, { ...choice, ...change })).toEqual(file(entry.path, 10));
+    }
+    expect(reviewFileTarget({ ...entry, diff: entry.diff + diff }, workspace, choice)).toEqual(file(entry.path, 10));
+    expect(reviewFileTarget({ ...entry, path: 'src/other.rs' }, workspace, choice)).toEqual(file('src/other.rs', 10));
+    expect(reviewFileTarget({ ...entry, status: 'deleted' }, workspace, choice)).toBeNull();
+    expect(reviewFileTarget({ ...entry, path: '../escape' }, workspace, choice)).toBeNull();
+  });
+
   it('opens only live workspace review paths and uses the new line number', () => {
     const entry: ReviewFile = { path: 'src/new.rs', status: 'renamed', additions: 1, deletions: 1,
       diff, binary: false, truncated: false };

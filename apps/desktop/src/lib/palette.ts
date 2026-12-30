@@ -41,6 +41,7 @@ export const PALETTE_PROJECT_LIMIT = 5;
 
 export type PaletteCommandId =
   | 'new-session'
+  | 'resume-previous-chat'
   | 'home'
   | 'search-sessions'
   | 'find-in-session'
@@ -175,6 +176,7 @@ export interface PaletteCommandInput {
   hints: ShortcutHints;
   /** True when the workspace has an active session to act on. */
   hasSession: boolean;
+  canResumePreviousChat?: boolean;
   canNavigateMessages?: boolean;
   promptNavigation?: { blocked?: string; previous: boolean; next: boolean; latest: boolean; moved?: boolean };
   canGoBack?: boolean;
@@ -280,6 +282,12 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       keywords: ['new', 'create', 'thread', 'start'],
       shortcut: hints.newSession,
     },
+    ...(input.canResumePreviousChat && !input.hasSession ? [{
+      id: 'resume-previous-chat' as const,
+      label: 'Resume previous chat',
+      description: 'Return to the last active tab in this workspace',
+      keywords: ['restore', 'reopen', 'continue', 'session', 'last tab'],
+    }] : []),
     {
       id: 'home',
       label: 'Home',

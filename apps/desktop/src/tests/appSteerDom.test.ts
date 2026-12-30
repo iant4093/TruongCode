@@ -323,6 +323,49 @@ it('opens the queue from Commands during live output, restores focus and drops a
   expect(sends()).toEqual([]);
 });
 
+it('keeps the exact queued duplicate through refinement, excluding hidden rows and leaving the draft alone', async () => {
+  await mount();
+  await take('Queued one');
+  await take('Queued review 東京');
+  await take('token=example');
+  await take('Queued review 東京');
+  const before = queued();
+  await edit('Pending draft');
+  await searchQueue('Queued');
+  await pickerKey('ArrowDown');
+  await pickerKey('ArrowDown');
+  const selected = get('.queue-picker [aria-selected=true]');
+  expect(selected.textContent).toContain('#4');
+  await act(async () => { setFieldValue(picker()!, 'Queued review', 13); });
+  expect(get('.queue-picker [aria-selected=true]')).toBe(selected);
+  expect(selected.id).toBe(picker()!.getAttribute('aria-activedescendant'));
+  expect(get('.queue-picker').textContent).not.toContain('token=example');
+  await pickerKey('Enter', { shiftKey: true });
+  expect(get('.followup-queue-edit-input').closest('[data-queue-item]')?.getAttribute('data-queue-item'))
+    .toBe(before[3]!.id);
+  expect(confirm()).toBeNull();
+  expect(field().value).toBe('Pending draft');
+  expect(queued()).toEqual(before);
+  expect(sends()).toEqual([]);
+});
+
+it('refines a queued review without activating a replacement after storage reorder', async () => {
+  await mount();
+  await take('Review item one');
+  await take('Review item two');
+  await searchQueue('review');
+  await pickerKey('ArrowDown');
+  await act(async () => { setFieldValue(picker()!, 'Review item', 11); });
+  expect(get('.queue-picker [aria-selected=true]').textContent).toContain('two');
+  const updated = queued().reverse();
+  expect(saveQueueStore({ ...loadQueueStore(), [queueStorageKey(SESSION_ID)]: updated })).toBe(true);
+  await pickerKey('Enter');
+  expect(queued()).toEqual(updated);
+  expect(confirm()).toBeNull();
+  expect(get('.followup-queue-edit-input')).toBeNull();
+  expect(sends()).toEqual([]);
+});
+
 it('rejects hidden activation and a changed stored row before steering', async () => {
   await mount();
   await take('First');
@@ -2717,4 +2760,27 @@ it('drops window-local receipts on unmount without writing history or replaying'
   await act(async () => resolve(true));
   expect({ ...localStorage }).toEqual(prior);
   expect(sends()).toHaveLength(1);
+});
+
+it('refines a multilingual queue phrase without changing either the row or the active draft', async () => {
+  await mount();
+  const phrase = 'İstanbul\n\tCafe\u0301';
+  await take('First İstanbul café');
+  await take('token=sample ' + phrase);
+  await take('Second ' + phrase);
+  const before = queued();
+  await edit('Working 🪴');
+  await searchQueue('i\u0307stan');
+  await pickerKey('ArrowDown');
+  const query = 'i\u0307stanbul café';
+  await act(async () => { setFieldValue(picker()!, query, query.length); });
+  const match = get('.queue-picker [aria-selected=true]');
+  expect(match.textContent).toContain('#3');
+  expect(match.querySelector('mark')?.textContent).toBe(phrase);
+  expect(get('.queue-picker').textContent).not.toContain('token=sample');
+  await pickerKey('Enter', { shiftKey: true });
+  expect((get('.followup-queue-edit-input') as HTMLTextAreaElement).value).toBe('Second ' + phrase);
+  expect(queued()).toEqual(before);
+  expect(field().value).toBe('Working 🪴');
+  expect(sends()).toEqual([]);
 });

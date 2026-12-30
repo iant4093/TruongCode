@@ -1,10 +1,10 @@
 import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { FolderTree, Hash, Maximize2, WrapText, X } from 'lucide-react';
-import { requestedSnapshotLine, snapshotLine, snapshotLineCount, type FileSnapshot } from '../lib/fileSnapshot';
+import { requestedSnapshotLine, snapshotLine, snapshotLineCount, type FileSnapshot, type SnapshotSelection } from '../lib/fileSnapshot';
 import { matchesFixedFindNext, matchesFixedFindPrevious, type EffectiveKeymap } from '../lib/keymap';
 import { windowVisible } from '../lib/visibility';
 import { getContextMenuRequest } from './ContextMenu';
-import { FileSource, keepSourceSelection } from './FileSource';
+import { FileSource, keepSourceSelection, selectedSourceRange } from './FileSource';
 import { fileWrapLabel } from '../lib/fileWrap';
 import { DockFileTabs, type DockFiles } from './DockFileTabs';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
@@ -27,7 +27,7 @@ export interface SnapshotProps {
   findRef: RefObject<SnapshotFindHandle | null>;
   active: () => boolean;
   showTree: () => void;
-  reopen: (line: number) => void;
+  reopen: (line: number, selection?: SnapshotSelection) => void;
 }
 
 /** Inert text only. A wide Files dock can retain its own tree. The live
@@ -35,6 +35,7 @@ export interface SnapshotProps {
 export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showTree, reopen, belowReview,
   wrapLines: wrap, onWrapLinesChange }: SnapshotProps) {
   const panel = useRef<HTMLElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
   const [line, setLine] = useState<string | null>(null);
   const [jump, setJump] = useState<OutlineJump>();
   const number = useRef<HTMLInputElement>(null);
@@ -90,6 +91,24 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
       const key = event.nativeEvent;
       if (event.defaultPrevented || composing.current || key.isComposing || key.keyCode === 229 ||
           event.getModifierState('AltGraph') || event.target !== document.activeElement || !current()) return;
+      // WebKit can erase the selection before the previous button receives
+      // focus. Preserve just this direct Shift+Tab from the source to Open.
+      if (key.key === 'Tab' && key.shiftKey && !key.altKey && !key.ctrlKey && !key.metaKey &&
+          !editing && !find.open && opener.current && event.target instanceof HTMLElement &&
+          event.target.classList.contains('file-viewer-code') && selectedSourceRange(event.target)) {
+        const selection = event.target.ownerDocument.getSelection();
+        if (selection?.anchorNode && selection.focusNode) {
+          const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+          event.preventDefault();
+          event.stopPropagation();
+          opener.current.focus();
+          if (selection.isCollapsed && event.target.contains(anchorNode) && event.target.contains(focusNode)) {
+            try { selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset); }
+            catch { /* A repaint may have replaced the selected text. Keep the normal viewport fallback. */ }
+          }
+          return;
+        }
+      }
       // Native animated paging can keep moving for several frames after
       // Find or a line jump takes over, scrolling the new match offscreen.
       if ((key.key === 'PageDown' || key.key === 'PageUp') &&
@@ -138,11 +157,16 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
         onClick={() => { if (current()) onWrapLinesChange(!wrap); }}>
         <WrapText size={15} aria-hidden="true" />
       </button>
-      <button type="button" className="icon-button" aria-label="Open current file" title="Open current file in the viewer"
+      <button type="button" className="icon-button" ref={opener} aria-label="Open current file" title="Open current file in the viewer"
+        onMouseDown={keepSourceSelection}
         onClick={() => {
           if (!current() || !panel.current) return;
           const line = snapshotLine(panel.current);
-          if (line !== null) reopen(line);
+          if (line === null) return;
+          const root = panel.current.querySelector<HTMLElement>('.file-viewer-code');
+          const selected = root && selectedSourceRange(root);
+          if (selected) reopen(line, { snapshot, first: selected.anchor, last: selected.focus });
+          else reopen(line);
         }}><Maximize2 size={14} aria-hidden="true" /></button>
     </header>
     <FileFindBar find={find} />

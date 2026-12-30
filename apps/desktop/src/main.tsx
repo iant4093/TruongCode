@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { isTauri } from './lib/tauri';
 import { bindHistoryStorage } from './lib/historyNamespace';
+import { observeMousePosition } from './lib/mousePosition';
 import './styles/theme.css';
 import './styles/workbench.css';
 // Keep terminal styles bundled with the shell so a retried local import
@@ -25,6 +26,7 @@ async function mount() {
   // contract.ts transitively imports state modules. This one startup call
   // must finish first, even when opening a detached view.
   await bindHistoryStorage(() => native ? invoke('history_namespace') : Promise.resolve(null));
+  if (chat || label === 'main') observeMousePosition();
   if (chat) {
     const { ChatWindow } = await import('./components/ChatWindow');
     root.render(<React.StrictMode><ChatWindow /></React.StrictMode>);

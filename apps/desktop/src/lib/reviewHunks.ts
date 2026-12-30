@@ -1,4 +1,5 @@
 export type HunkStep = (forward: boolean) => boolean;
+export type HunkChoice = { index: number; count: number; header: string };
 
 // Short windows scroll the entire panel. Otherwise all navigation, including
 // in a split dock, must stay inside the diff. Only the vertical axis moves.

@@ -5,6 +5,7 @@ use super::{
     Line, Paragraph, Rect, Style, Theme,
 };
 use crate::tui::{
+    app::draft_pointer::Frame as DraftFrame,
     markdown::{wrap_line, WrapMode},
     sessions::format_session_age,
     state::{
@@ -28,6 +29,7 @@ fn filtered_rows(
     selected: usize,
     theme: &Theme,
     keys: &str,
+    indices: &mut Vec<usize>,
     mut sample: impl FnMut(usize, usize) -> Option<String>,
 ) -> Option<Vec<Line<'static>>> {
     let width = preview_width(area);
@@ -42,6 +44,7 @@ fn filtered_rows(
     } else {
         let first = visible_window(filter.rank(selected)?, rows.len(), height - 2);
         for &i in rows.iter().skip(first).take(height - 2) {
+            indices.push(i);
             let (marker, style) = if i == selected {
                 ("›", Style::new().fg(theme.accent).bg(theme.selection_bg))
             } else {
@@ -84,7 +87,9 @@ pub(super) fn draw_memory_search(
     state: &AppState,
     selected: usize,
     theme: &Theme,
+    list: &mut Option<Box<DraftFrame>>,
 ) -> bool {
+    let mut indices = Vec::new();
     let filter = state.memory_filter();
     let deleting = state.reviewing_delete();
     let lines = filtered_rows(
@@ -97,6 +102,7 @@ pub(super) fn draw_memory_search(
         } else {
             "Esc Clear · Enter Restore · Ctrl+S Save · Tab Saved"
         },
+        &mut indices,
         |i, width| state.memory_sample(i, width),
     );
     let visible =
@@ -128,6 +134,9 @@ pub(super) fn draw_memory_search(
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
+    if visible && !deleting {
+        *list = DraftFrame::capture(state, frame.area().as_size(), inner, &indices, &lines);
+    }
     frame.render_widget(Paragraph::new(lines), inner);
     visible
 }
@@ -142,7 +151,12 @@ fn sample(row: &Entry, width: usize) -> String {
     truncate_display(before, width)
 }
 
-fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> {
+fn body(
+    area: Rect,
+    panel: &Panel,
+    theme: &Theme,
+    indices: &mut Vec<usize>,
+) -> Option<Vec<Line<'static>>> {
     let width = usize::from(area.width.saturating_sub(4)).min(90);
     let marked = panel.marked() && matches!(panel.mode, Mode::Save | Mode::Restore);
     let max_height = usize::from(area.height.saturating_sub(4));
@@ -168,6 +182,7 @@ fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> 
                 } else {
                     "Esc Clear · Enter Copy · Tab Memory · F5 Refresh"
                 },
+                indices,
                 |i, width| Some(preview(&panel.rows.get(i)?.text, width)),
             );
         }
@@ -175,6 +190,7 @@ fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> 
         let start = visible_window(panel.selected, panel.rows.len(), page);
         let now = opencode_core::now_millis();
         for (i, row) in panel.rows.iter().enumerate().skip(start).take(page) {
+            indices.push(i);
             let (marker, style) = if i == panel.selected {
                 ("›", accent.bg(theme.selection_bg))
             } else {
@@ -271,11 +287,19 @@ fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> 
 }
 
 pub(super) fn fits(area: Rect, panel: &Panel) -> bool {
-    body(area, panel, &Theme::default()).is_some()
+    body(area, panel, &Theme::default(), &mut Vec::new()).is_some()
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, panel: &Panel, theme: &Theme) {
-    let rows = body(area, panel, theme).unwrap_or_else(|| {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    panel: &Panel,
+    theme: &Theme,
+) -> Option<Box<DraftFrame>> {
+    let mut indices = Vec::new();
+    let rows = body(area, panel, theme, &mut indices).unwrap_or_else(|| {
+        indices.clear();
         vec![
             Line::styled("Enlarge to review", Style::new().fg(theme.warning)),
             Line::raw("Esc Back"),
@@ -309,5 +333,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, panel: &Panel, theme: &Theme) 
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
+    let list = DraftFrame::capture(state, frame.area().as_size(), inner, &indices, &rows);
     frame.render_widget(Paragraph::new(rows), inner);
+    list
 }

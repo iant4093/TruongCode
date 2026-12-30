@@ -547,6 +547,63 @@ describe('ReviewPanel diff navigation', () => {
   const separated = () => reviewFile(LONG_PATH, 'modified', MODIFIED_DIFF +
     '@@ -41 +41 @@\n-previous\n+middle\n@@ -95 +95 @@\n-then\n+now\n', 3, 3);
 
+  it('retargets Open after an explicit hunk step, guarding an earlier press even on a round trip', async () => {
+    const open = vi.fn();
+    vi.mocked(reviewChanges).mockResolvedValue(gitReview({ source: 'session', files: [separated(), FILES[1]] }));
+    await renderPanel({ workspacePath: '/work', navigation: { workspace: '/work', open } });
+    const button = container.querySelector<HTMLButtonElement>('.review-open-file')!;
+    expect(button.title).toBe('Open ' + LONG_PATH + ' at line 2');
+    const nextHunk = action('Next hunk');
+    act(() => { button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); });
+    act(() => nextHunk.click());
+    expect(button.title).toBe('Open ' + LONG_PATH + ' at line 41');
+    expect(button.getAttribute('aria-label')).toBe(button.title);
+    act(() => action('Previous hunk').click());
+    expect(button.title).toBe('Open ' + LONG_PATH + ' at line 2');
+    act(() => button.click());
+    expect(open).not.toHaveBeenCalled();
+    pane().focus();
+    expect(arrow('{', pane(), { shiftKey: true })).toBe(true);
+    expect(button.title).toBe('Open ' + LONG_PATH + ' at line 95');
+    act(() => button.click());
+    expect(open).toHaveBeenCalledExactlyOnceWith({ kind: 'file', path: LONG_PATH, line: 95 }, button);
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
+
+  it('forgets a manually chosen hunk on scroll away, file switch and refresh', async () => {
+    const open = vi.fn();
+    const files = [separated(), FILES[1]];
+    vi.mocked(reviewChanges).mockResolvedValue(gitReview({ source: 'session', files }));
+    await renderPanel({ workspacePath: '/work', navigation: { workspace: '/work', open } });
+    const title = () => container.querySelector<HTMLButtonElement>('.review-open-file')?.title;
+    const first = 'Open ' + LONG_PATH + ' at line 2';
+    function choose() {
+      act(() => action('Next hunk').click());
+      expect(title()).toBe('Open ' + LONG_PATH + ' at line 41');
+    }
+    const body = pane();
+    body.style.overflowY = 'auto';
+    body.getBoundingClientRect = () => new DOMRect(0, 0, 520, 100);
+    body.querySelectorAll<HTMLElement>('.diff-hunk-head').forEach((header, i) => {
+      header.getBoundingClientRect = () => new DOMRect(0, 140 * i - body.scrollTop, 520, 20);
+    });
+    choose();
+    expect(body.scrollTop).toBe(140);
+    body.scrollTop = 0;
+    act(() => { body.dispatchEvent(new Event('scroll')); });
+    expect(title()).toBe(first);
+    choose();
+    act(() => next().click());
+    expect(current()).toBe(FILES[1].path);
+    act(() => previous().click());
+    expect(title()).toBe(first);
+    choose();
+    await rerender({ refreshKey: 1 });
+    expect(title()).toBe(first);
+    expect(reviewChanges).toHaveBeenCalledTimes(2);
+    expect(open).not.toHaveBeenCalled();
+  });
+
   it('steps between displayed hunks at fractional zoom while preserving horizontal scroll, focus and reviewed marks', async () => {
     vi.mocked(reviewChanges).mockResolvedValue(gitReview({ source: 'session', files: [separated(), FILES[1]] }));
     await renderPanel({ workspacePath: '/work' });

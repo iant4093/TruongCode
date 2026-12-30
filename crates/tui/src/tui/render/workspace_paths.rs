@@ -186,7 +186,11 @@ pub(super) fn draw(
     } else if menu.list == WorkspaceList::Projects {
         "→ project worktrees · Ctrl+F searches chats across projects · /open <folder> opens another project"
     } else if menu.projects.is_some() {
-        "← or Esc returns to projects · Enter opens the selected checkout"
+        worktree_hint = state
+            .picker_submit_hint()
+            .map(|key| format!("← or Esc returns to projects · {key} opens the selected checkout"))
+            .unwrap_or_else(|| "← or Esc returns to projects".to_owned());
+        &worktree_hint
     } else if menu.list == WorkspaceList::Worktrees {
         use crate::tui::keymap::Action;
         let mut keys = Vec::new();

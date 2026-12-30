@@ -472,6 +472,7 @@ fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
                 | Action::WorkerSelect
                 | Action::JobSelect
                 | Action::TerminalSelect
+                | Action::PickerSubmit
         );
         assert_eq!(enter.accepted_by(*action), scoped);
         assert_eq!(action.parse("enter").is_some(), scoped);
@@ -1358,4 +1359,67 @@ fn terminal_menu_keys_are_distinct_from_shell_jobs_and_reject_fixed_actions() {
         Action::TerminalSelect.parse("return").unwrap(),
         [Stroke::PLAIN_ENTER]
     );
+}
+
+#[test]
+fn picker_submit_profile_roundtrips_and_keeps_list_operations_distinct() {
+    let key = Action::PickerSubmit;
+    for (raw, label) in [
+        (r#"{"dialog.select.submit":"return"}"#, Some("Enter")),
+        (
+            r#"{"dialog.select.submit":"ctrl+enter,f6"}"#,
+            Some("Ctrl+Enter"),
+        ),
+        (
+            r#"{"keybinds":{"dialog.select.submit":["f6","return"],"settings.open":"f6"}}"#,
+            Some("F6"),
+        ),
+        (r#"{"keybinds":{"dialog.select.submit":false}}"#, None),
+    ] {
+        let map: Keymap = serde_json::from_str(raw).unwrap();
+        assert_eq!(map.modal_hint(key).as_deref(), label);
+        assert!(key.scope() == Scope::Picker);
+        assert_eq!(map.bound(Stroke::PLAIN_ENTER), None);
+        assert!(!map.replaced(Stroke::PLAIN_ENTER));
+        assert!(!map.busy_enter_steers() && !map.queued_enter_steers());
+        let next = map.revised(key, Some(&map.active(key))).unwrap();
+        assert_eq!(map.active(key), next.active(key));
+        assert_eq!(next.modal_hint(key), map.modal_hint(key));
+    }
+    for other in [
+        "session.pin.toggle",
+        "model.dialog.favorite",
+        "model.dialog.provider",
+        "dialog.move_session.new",
+        "dialog.move_session.delete",
+    ] {
+        for raw in [
+            format!(r#"{{"dialog.select.submit":"f6","{other}":"f6"}}"#),
+            format!(r#"{{"{other}":"f6","dialog.select.submit":"f6"}}"#),
+        ] {
+            assert!(serde_json::from_str::<Keymap>(&raw).is_err(), "{raw}");
+        }
+    }
+    for value in [
+        "escape",
+        "tab",
+        "space",
+        "j",
+        "ctrl+n",
+        "ctrl+p",
+        "ctrl+alt+enter",
+        "f2",
+        "f3",
+        "f5",
+        "f8",
+        "f9",
+        "f12",
+        "up",
+        "down",
+        "delete",
+        "<leader>x",
+    ] {
+        let raw = format!(r#"{{"dialog.select.submit":"{value}"}}"#);
+        assert!(serde_json::from_str::<Keymap>(&raw).is_err(), "{raw}");
+    }
 }

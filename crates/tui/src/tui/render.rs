@@ -149,6 +149,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    state.painted_session_choice = None;
     state.exit_frame = None;
     if let Overlay::Fast(review) = &mut state.overlay {
         review.invalidate();
@@ -921,7 +922,11 @@ fn draw_chat(
     if modals.delete_visible {
         state.mark_delete_frame();
     }
-    state.paint_drafts(frame.area().as_size(), modals.memory_visible);
+    state.paint_drafts(
+        frame.area().as_size(),
+        modals.memory_visible,
+        modals.draft_list,
+    );
     if let Overlay::Palette(menu) = &mut state.overlay {
         if let Some(review) = &mut menu.review {
             review.screen = modals.compact_visible.then_some(frame.area().as_size());
@@ -947,6 +952,7 @@ fn draw_chat(
             panel.painted = modals.saved_ready;
         }
     }
+    state.painted_session_choice = modals.local_session;
     if let Some(view) = &mut state.local_scope {
         view.painted = modals.local_session;
     }
@@ -1140,6 +1146,7 @@ struct ModalLayout {
     secret_visible: bool,
     delete_visible: bool,
     memory_visible: bool,
+    draft_list: Option<Box<super::app::draft_pointer::Frame>>,
     agent_page: Option<Box<super::app::agent_pointer::Frame>>,
     painted_skill: Option<Box<super::app::skill_pointer::Frame>>,
     local_session: Option<uuid::Uuid>,
@@ -1203,6 +1210,7 @@ fn draw_frame(
                 secret_visible: false,
                 delete_visible: false,
                 memory_visible: false,
+                draft_list: None,
                 agent_page: None,
                 painted_skill: None,
                 local_session: None,
@@ -4753,10 +4761,10 @@ fn footer_with_hint(
                 if state.model_menu.requested_effort().is_none()
                     && !state.model_menu.pointer.reviewing()
                 {
-                    add_key_hint(&mut spans, "Enter", "switch", theme);
+                    add_picker_submit(&mut spans, state, "switch", theme);
                 }
             } else if state.selected_group().is_some() {
-                add_key_hint(&mut spans, "Enter", "expand", theme);
+                add_picker_submit(&mut spans, state, "expand", theme);
             }
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
@@ -4791,7 +4799,7 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Esc", "close", theme);
             }
             SessionAction::Browse => {
-                add_key_hint(&mut spans, "Enter", "open", theme);
+                add_picker_submit(&mut spans, state, "open", theme);
                 let primary = state
                     .selected_session_record()
                     .filter(|row| row.parent_id.is_none());
@@ -4833,7 +4841,7 @@ fn footer_with_hint(
         },
         Overlay::Agent { .. } => {
             add_key_hint(&mut spans, "↑ ↓", "choose agent", theme);
-            add_key_hint(&mut spans, "Enter", "switch", theme);
+            add_picker_submit(&mut spans, state, "switch", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
             add_key_hint(&mut spans, "type", "filter", theme);
             add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
@@ -5147,10 +5155,10 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
                 add_key_hint(&mut spans, "Esc", "cancel", theme);
             } else if *closed {
-                add_key_hint(&mut spans, "Enter", "reopen", theme);
+                add_picker_submit(&mut spans, state, "reopen", theme);
                 add_key_hint(&mut spans, "Ctrl+L", "open tabs", theme);
             } else {
-                add_key_hint(&mut spans, "Enter", "switch", theme);
+                add_picker_submit(&mut spans, state, "switch", theme);
                 if state.tabs.action_frame.is_some() {
                     add_key_hint(&mut spans, "F2", "rename", theme);
                     add_key_hint(&mut spans, "Ctrl+Y", "copy ID", theme);
@@ -5282,7 +5290,7 @@ fn footer_with_hint(
                 }
             }
             if menu.visible_chat.is_some() {
-                add_key_hint(&mut spans, "Enter", "open chat", theme);
+                add_picker_submit(&mut spans, state, "open chat", theme);
             }
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "Tab", "projects", theme);
@@ -5295,7 +5303,7 @@ fn footer_with_hint(
         Overlay::Workspaces(menu) if menu.projects.is_some() => {
             add_key_hint(&mut spans, "← / Esc", "projects", theme);
             if menu.visible_folder.is_some() {
-                add_key_hint(&mut spans, "Enter", "open", theme);
+                add_picker_submit(&mut spans, state, "open", theme);
             }
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "F5", "refresh", theme);
@@ -5314,7 +5322,7 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "→", "project worktrees", theme);
             }
             if menu.visible_folder.is_some() {
-                add_key_hint(&mut spans, "Enter", "open", theme);
+                add_picker_submit(&mut spans, state, "open", theme);
             }
             if menu.current_worktrees() && state.can_create_checkout() {
                 if let Some(key) = hint(Action::WorktreeNew, "Ctrl+A") {
@@ -5630,6 +5638,12 @@ fn add_completion_hint(
             add_key_hint(spans, "Enter", "confirm fill", theme);
         }
         Some(keys) => add_key_hint(spans, &keys, label, theme),
+    }
+}
+
+fn add_picker_submit(spans: &mut Vec<Span<'static>>, state: &AppState, label: &str, theme: &Theme) {
+    if let Some(key) = state.picker_submit_hint() {
+        add_key_hint(spans, &key, label, theme);
     }
 }
 
@@ -6509,6 +6523,7 @@ fn render_modal_overlays(
     let mut saved_ready = false;
     let mut delete_visible = false;
     let mut memory_visible = false;
+    let mut draft_list = None;
     let mut palette = palette::Paint::default();
     let mut exit_visible = false;
     let mut fast_visible = false;
@@ -6601,10 +6616,18 @@ fn render_modal_overlays(
                 && (!panel.filter.active() || !state.draft_picker_blurred())
                 && state.session_id == Some(panel.session) =>
         {
-            stash::draw(frame, area, panel, theme);
+            draft_list = stash::draw(frame, area, state, panel, theme);
         }
         Overlay::Stash { selected, deleting } if state.stash_available() => {
-            let visible = render_stash(frame, area, state, *selected, *deleting, theme);
+            let visible = render_stash(
+                frame,
+                area,
+                state,
+                *selected,
+                *deleting,
+                theme,
+                &mut draft_list,
+            );
             delete_visible = *deleting && visible;
             memory_visible = visible;
         }
@@ -6678,6 +6701,7 @@ fn render_modal_overlays(
         secret_visible,
         delete_visible,
         memory_visible,
+        draft_list,
         agent_page,
         painted_skill,
         local_session,
@@ -7255,7 +7279,9 @@ fn render_session_picker(
         for position in window..(window + visible_rows).min(matches.len()) {
             if let Some(session) = matches.get(position).and_then(|&index| sessions.get(index)) {
                 if position == selected
-                    && ((state.paging_chats && state.local_scope.is_none())
+                    && (((state.paging_chats
+                        || inner_width >= 36 && state.keymap.custom_picker_submit())
+                        && state.local_scope.is_none())
                         || (inner_width >= 36 && reviewed.is_some_and(|row| row.id == session.id)))
                 {
                     shown = Some(session.id);
@@ -7451,9 +7477,12 @@ fn render_agent_picker(
     let prefix = if inline { prefix } else { "◆ ".to_owned() };
     let field_width = inner_width.saturating_sub(Span::raw(&prefix).width());
     let field = if menu.invalid || menu.query.is_empty() {
-        let compact = "▌Search agents · ↑↓ Enter Esc";
-        if !inline && Span::raw(compact).width() <= field_width {
-            compact.to_owned()
+        let compact = state
+            .picker_submit_hint()
+            .map(|key| format!("▌Search agents · ↑↓ {key} Esc"))
+            .unwrap_or_else(|| "▌Search agents · ↑↓ Esc".to_owned());
+        if !inline && Span::raw(&compact).width() <= field_width {
+            compact
         } else {
             "▌Search agents".to_owned()
         }
@@ -7568,7 +7597,11 @@ fn render_agent_picker(
                     .armed(frame.area().as_size(), state.mini_replay, selected)
             {
                 lines[0] = Line::styled(
-                    "Enter or click again to switch",
+                    state
+                        .picker_submit_hint()
+                        .map(|key| format!("{key} or click again to switch"))
+                        .filter(|label| Span::raw(label).width() <= inner_width)
+                        .unwrap_or_else(|| "Click again to switch".to_owned()),
                     Style::new().fg(theme.accent_soft),
                 );
             }
@@ -7644,12 +7677,13 @@ fn render_stash(
     selected: usize,
     deleting: bool,
     theme: &Theme,
+    list: &mut Option<Box<super::app::draft_pointer::Frame>>,
 ) -> bool {
     if state.memory_filter().active() {
         if state.draft_picker_blurred() {
             return false;
         }
-        return stash::draw_memory_search(frame, area, state, selected, theme);
+        return stash::draw_memory_search(frame, area, state, selected, theme, list);
     }
     let count = state.stash_len();
     let rect = centered_rect(
@@ -7695,8 +7729,10 @@ fn render_stash(
     let now = opencode_core::now_millis();
     let mut lines = Vec::new();
     let mut visible = false;
+    let mut indices = Vec::new();
     for index in start..count.min(start + height) {
         if let Some(preview) = state.stash_preview(index, now) {
+            indices.push(index);
             visible |= index == selected;
             let (marker, style) = if index == selected {
                 (
@@ -7736,6 +7772,15 @@ fn render_stash(
             truncate_display(hints, usize::from(inner.width)),
             theme.muted_style(),
         ));
+    }
+    if visible && !deleting {
+        *list = super::app::draft_pointer::Frame::capture(
+            state,
+            frame.area().as_size(),
+            inner,
+            &indices,
+            &lines,
+        );
     }
     frame.render_widget(Paragraph::new(lines), inner);
     visible && !state.draft_picker_blurred()
@@ -9013,6 +9058,7 @@ fn render_tab_picker(
             lines[0].spans.push(span);
         }
     }
+    let pick_hint;
     let hint = if let Some(rename) = &state.tabs.rename {
         if rename
             .suggestion
@@ -9028,7 +9074,10 @@ fn render_tab_picker(
                 .unwrap_or("Enter saves · Ctrl+U clears · Esc cancels")
         }
     } else if closed {
-        "Enter reopens · Ctrl+L open tabs"
+        pick_hint = state
+            .picker_submit_hint()
+            .map(|key| format!("{key} reopens · Ctrl+L open tabs"));
+        pick_hint.as_deref().unwrap_or("Ctrl+L open tabs")
     } else if state
         .tab_link
         .as_ref()
@@ -9042,7 +9091,14 @@ fn render_tab_picker(
     } else if state.tab_mention.is_some() && state.tabs.recently_closed().is_some() {
         "Tab inserts @session:ID · Shift+←/→ move · Ctrl+L closed tabs · Ctrl+R reopen last"
     } else if state.tab_mention.is_some() {
-        "Tab inserts @session:ID · Enter switches · Shift+←/→ moves · Ctrl+L closed tabs"
+        pick_hint = state.picker_submit_hint().map(|key| {
+            format!(
+                "Tab inserts @session:ID · {key} switches · Shift+←/→ moves · Ctrl+L closed tabs"
+            )
+        });
+        pick_hint
+            .as_deref()
+            .unwrap_or("Tab inserts @session:ID · Shift+←/→ moves · Ctrl+L closed tabs")
     } else if state.tabs.recently_closed().is_some() {
         "Shift+←/→ move · Ctrl+L closed tabs · Ctrl+R reopen last"
     } else {

@@ -188,6 +188,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'manage-mcp': Plug,
   'manage-providers': KeyRound,
   'new-session': Plus,
+  'resume-previous-chat': RotateCcw,
   home: Home,
   'search-sessions': Search,
   'find-in-session': Search,

@@ -15387,7 +15387,7 @@ html[data-resolved-scheme='light'] .md-code-plain { background: #1b1a18; color: 
 html[data-resolved-scheme='light'] .workspace-path-box { background: #f4f1eb; border-color: #dcd7ce; color: #4d4a43; }
 html[data-resolved-scheme='light'] .palette-row { color: #504d46; }
 html[data-resolved-scheme='light'] .palette-row.is-active { background: rgba(0, 0, 0, 0.065); color: #1f1e1b; }
-html[data-resolved-scheme='light'] .palette-row:hover:not(.is-disabled) { background: rgba(0, 0, 0, 0.045); }
+html[data-resolved-scheme='light'] .palette-row:hover:not(.is-disabled, .message-nav *) { background: rgba(0, 0, 0, 0.045); }
 html[data-resolved-scheme='light'] .palette-row.is-disabled { opacity: 0.5; }
 html[data-resolved-scheme='light'] .palette-kbd,
 html[data-resolved-scheme='light'] .palette-row-shortcut { color: #6b675e; }
@@ -36954,10 +36954,9 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   max-width: 100%;
 }
 
-.message-nav .palette-row:hover {
-  color: var(--text-primary);
-  background: var(--surface-input);
-}
+/* The active descendant follows deliberate pointer movement and keyboard
+   navigation. A stationary mouse should never highlight a second row. */
+.message-nav .palette-row { cursor: pointer; }
 
 .turn[aria-current='true'] > .turn-request-row .turn-bubble {
   outline: 2px solid var(--text-muted);

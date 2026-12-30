@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement, useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { App } from '../App';
 import { createTranscriptScanner } from '../lib/findDom';
 import { resolveQuoteSelection } from '../lib/messageQuotesDom';
@@ -782,6 +782,85 @@ it('keeps a read-only source snapshot beside the draft and only reads the curren
   expect(container.querySelector('.file-keep-source')).toBeNull();
   expect(bridge.invoke.mock.calls.some(([name]) => name === 'list_workspace_tree')).toBe(false);
 });
+
+const openSnapshot = '.source-snapshot [aria-label="Open current file"]';
+
+function selectSnapshot(backwards = false, endOffset = 2) {
+  const code = container.querySelector<HTMLElement>(dockedSource + ' .file-viewer-code')!;
+  code.focus();
+  const endpoint = (line: number) => document.createTreeWalker(
+    code.querySelector('[data-line="' + line + '"] .file-viewer-text')!, NodeFilter.SHOW_TEXT,
+  ).nextNode()!;
+  const first = endpoint(1);
+  const last = endpoint(3);
+  const selection = document.getSelection()!;
+  if (backwards) selection.setBaseAndExtent(last, endOffset, first, 1);
+  else selection.setBaseAndExtent(first, 1, last, endOffset);
+  return { code, first, last, selection };
+}
+
+it.each(['pointer', 'keyboard'])('opens a selected snapshot range passively after an exact reread via %s', async route => {
+  await displaySnapshot();
+  const { code, first, last, selection } = selectSnapshot(route === 'keyboard');
+  if (route === 'keyboard') {
+    const opener = container.querySelector<HTMLButtonElement>(openSnapshot)!;
+    // WebKit can collapse a selection before the toolbar receives focus.
+    opener.addEventListener('focus', () => selection.removeAllRanges(), { once: true });
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+    await act(async () => { code.dispatchEvent(tab); });
+    expect(tab.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(opener);
+    expect(selection.anchorNode).toBe(last);
+    expect(selection.focusNode).toBe(first);
+  } else {
+    expect((await activate(openSnapshot, 'mousedown')).defaultPrevented).toBe(true);
+  }
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  await activate(openSnapshot);
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+  expect(linkedRows()).toEqual(['1', '2', '3']);
+  expect(linkedLabel()).toContain('Lines 1–3 highlighted');
+  expect(document.activeElement).toBe(container.querySelector('[aria-label="Select line 1"]'));
+  expect(container.querySelector('.file-viewer-line[data-selected], .composer-quote, [data-source-editor]')).toBeNull();
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar > button')?.disabled).toBe(true);
+});
+
+it('ends the selected snapshot before a final line touched only at its start', async () => {
+  await displaySnapshot();
+  selectSnapshot(true, 0);
+  await activate(openSnapshot);
+  expect(linkedRows()).toEqual(['1', '2']);
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+});
+
+it.each(['bytes', 'revision', 'unverified', 'truncated', 'watch', 'outside', 'ambiguous'])(
+  'drops a snapshot selection on %s without retrying or attaching stale lines', async reason => {
+    await displaySnapshot();
+    const { first, last, selection } = selectSnapshot();
+    if (reason === 'outside') {
+      selection.setBaseAndExtent(first, 1, container.querySelector('.source-snapshot-title')!, 0);
+    } else if (reason === 'ambiguous') {
+      last.parentElement!.closest<HTMLElement>('[data-line]')!.dataset.line = '2';
+    }
+    let finish!: (file: WorkspaceFileContent) => void;
+    bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>(resolve => { finish = resolve; }));
+    await activate(openSnapshot);
+    if (reason === 'watch') await changeSource(snapPath);
+    const file = source(snapPath);
+    await act(async () => finish({
+      ...file,
+      content: reason === 'bytes' ? 'one\nsix\nthree\n' : file.content,
+      copy_ticket: reason === 'unverified' ? undefined : snapshotTicket,
+      truncated: reason === 'truncated',
+      mtime_ms: reason === 'revision' ? 13 : file.mtime_ms,
+    }));
+    expect(container.querySelector('.file-viewer-panel .file-viewer-code')).toBeTruthy();
+    expect(linkedRows()).toEqual([]);
+    expect(container.querySelector('.file-viewer-line[data-selected], .composer-quote, [data-source-editor]')).toBeNull();
+    expect(bridge.read).toHaveBeenCalledTimes(2);
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'list_workspace_tree' || name === 'send_prompt')).toBe(false);
+  },
+);
 
 it.each(['watch', 'permission', 'hidden', 'tab'])(
   'revokes an approved source snapshot on %s without falling back to a file listing', async reason => {
@@ -2127,6 +2206,100 @@ async function linkedSourceTabs() {
   expect(document.activeElement).toBe(container.querySelector('[data-line="2"] button'));
 }
 
+// JSDOM cannot originate a native Copy command. Call the currently mounted
+// document listeners with a private event double and an in-memory data sink.
+function sourceCopyFixture() {
+  const add = vi.spyOn(document, 'addEventListener');
+  const remove = vi.spyOn(document, 'removeEventListener');
+  onTestFinished(() => { add.mockRestore(); remove.mockRestore(); });
+  return (overrides: Partial<ClipboardEvent> = {}) => {
+    const setData = vi.fn();
+    const preventDefault = vi.fn();
+    const event = {
+      target: document.activeElement, isTrusted: true, cancelable: true, defaultPrevented: false,
+      clipboardData: { setData }, preventDefault, ...overrides,
+    } as ClipboardEvent;
+    const detached = new Set(remove.mock.calls.filter(([name]) => name === 'copy').map(([, fn]) => fn));
+    for (const [name, listener] of add.mock.calls) {
+      if (name === 'copy' && typeof listener === 'function' && !detached.has(listener)) listener.call(document, event);
+    }
+    expect(preventDefault).toHaveBeenCalledTimes(setData.mock.calls.length);
+    return setData.mock.calls;
+  };
+}
+
+async function sourceCopyRows(content = 'one\ntwo\nthree\n', truncated = false) {
+  const copy = sourceCopyFixture();
+  bridge.read.mockResolvedValueOnce({ ...source(snapPath), content, truncated, size: new TextEncoder().encode(content).length });
+  await mount('[Lines](src/lines.rs#L1-L2)');
+  await activate(link);
+  const frame = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+  frame.getBoundingClientRect = () => new DOMRect(0, 0, 420, 200);
+  const rows = Array.from(frame.querySelectorAll<HTMLButtonElement>('button.file-viewer-ln'));
+  rows.forEach((button, i) => { button.getBoundingClientRect = () => new DOMRect(5, i * 20, 28, 18); });
+  return { rows, copy };
+}
+
+it('copies only a manual gutter selection in source order with the exact spaces, Unicode and separators', async () => {
+  const selected = '  first 🦀\r\n\tsecond\n\r\nlast  ';
+  const { rows, copy } = await sourceCopyRows('outside\n' + selected + '\r\noutside');
+  expect(linkedRows()).toEqual(['1', '2']);
+  expect(copy()).toEqual([]);
+  rows[4].focus();
+  await activate('[aria-label="Select line 5"]');
+  expect(copy()).toEqual([['text/plain', 'last  ']]);
+  for (let i = 4; i >= 2; i--) await localKey(rows[i], 'ArrowUp', { shiftKey: true });
+  expect(document.activeElement).toBe(rows[1]);
+  expect(copy()).toEqual([['text/plain', selected]]);
+  expect(copy({ target: document.body })).toEqual([['text/plain', selected]]);
+  expect(copy({ isTrusted: false })).toEqual([]);
+  expect(copy({ defaultPrevented: true })).toEqual([]);
+  expect(copy({ cancelable: false })).toEqual([]);
+  expect(copy({ clipboardData: null })).toEqual([]);
+  expect(copy({ target: rows[4] })).toEqual([]);
+  expect(bridge.read).toHaveBeenCalledOnce();
+  expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+});
+
+it('keeps a complete logical line copy independent of the chat cap and excludes the partial tail', async () => {
+  const large = 'value'.repeat(2600);
+  const { rows, copy } = await sourceCopyRows(large + '\nvisible\npartial', true);
+  rows[0].focus();
+  await activate('[aria-label="Select line 1"]');
+  await localKey(rows[0], 'ArrowDown', { shiftKey: true });
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar > button')?.disabled).toBe(true);
+  expect(copy()).toEqual([['text/plain', large + '\nvisible']]);
+  await localKey(rows[1], 'ArrowDown', { shiftKey: true });
+  expect(copy()).toEqual([]);
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+it.each(['characters', 'IME', 'dialog', 'hidden', 'offscreen', 'focus', 'unselected', 'watch'])(
+  'leaves Copy alone on %s after a manual gutter range', async reason => {
+    const { rows, copy } = await sourceCopyRows();
+    rows[0].focus();
+    await localKey(rows[0], 'ArrowDown', { shiftKey: true });
+    expect(copy()).toEqual([['text/plain', 'one\ntwo']]);
+    if (reason === 'characters') {
+      const text = rows[0].nextElementSibling!;
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      document.getSelection()!.removeAllRanges();
+      document.getSelection()!.addRange(range);
+    } else if (reason === 'IME') {
+      rows[1].dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    } else if (reason === 'dialog') {
+      container.appendChild(document.createElement('dialog')).open = true;
+    } else if (reason === 'hidden') rows[1].hidden = true;
+    else if (reason === 'offscreen') rows[1].getBoundingClientRect = () => new DOMRect(0, 230, 30, 20);
+    else if (reason === 'focus') container.querySelector<HTMLElement>('.file-viewer-close')!.focus();
+    else if (reason === 'unselected') await localKey(rows[1], 'ArrowDown');
+    else await changeSource(snapPath);
+    expect(copy()).toEqual([]);
+    expect(bridge.read).toHaveBeenCalledOnce();
+  },
+);
+
 it('retains a linked source range passively alongside Find without arming Add to chat', async () => {
   await linkedSourceTabs();
   await activate('.file-find-toggle');
@@ -3118,6 +3291,31 @@ it('opens a completed tool call at its read offset without replacing the inspect
   expect(reads()).toEqual([['read_workspace_file', { path: 'src/sample.rs', expectedWorkspace: '/work/demo' }]]);
   expect(bridge.read).toHaveBeenCalledExactlyOnceWith('src/sample.rs');
   expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('three');
+});
+
+it('opens only the chosen live hunk on demand and leaves the rest of Review in place', async () => {
+  const path = review.files[0].path;
+  review.files[0].diff += '@@ -40,2 +40,2 @@\n unchanged\n-old\n+changed here\n';
+  review.files[0].additions++;
+  review.files[0].deletions++;
+  review.totals.additions++;
+  review.totals.deletions++;
+  const content = Array.from({ length: 41 }, (_, i) => i === 40 ? 'changed here' : 'line ' + (i + 1)).join('\n');
+  bridge.read.mockResolvedValueOnce({ ...source(path), content, size: content.length });
+  await mount('Done.');
+  await openReview();
+  const button = container.querySelector<HTMLButtonElement>('.review-open-file')!;
+  expect(button.title).toBe('Open ' + path + ' at line 2');
+  await activate('[aria-label="Next hunk"]');
+  expect(button.title).toBe('Open ' + path + ' at line 41');
+  expect(bridge.read).not.toHaveBeenCalled();
+  await activate('.review-open-file');
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+  expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('changed here');
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Select line 41');
+  expect(container.querySelector('.composer-quote')).toBeNull();
+  await activate('button[aria-label="Close file viewer"]');
+  expect(container.querySelector('.review-diff-path')?.textContent).toContain(path);
 });
 
 it('opens Review at the first changed line and leaves the selected patch available', async () => {

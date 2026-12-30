@@ -1695,3 +1695,288 @@ async fn saved_references_reject_removal_by_another_client_during_filtered_revie
     b.runtime.shutdown().await;
     provider.shutdown();
 }
+
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+fn draft_cell(host: &mut Host, label: &str) -> (u16, u16) {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(112, 27)).unwrap();
+    term.draw(|f| render::draw_interactive(f, &mut host.state))
+        .unwrap();
+    let b = term.backend().buffer();
+    for y in 0..27 {
+        let line = (0..112)
+            .map(|x| b.cell((x, y)).unwrap().symbol())
+            .collect::<String>();
+        if let Some((prefix, _)) = line.split_once(label) {
+            return (prefix.chars().count() as u16, y);
+        }
+    }
+    panic!("unable to find {label} in {}", draw(host));
+}
+
+async fn point_draft(host: &mut Host, (column, row): (u16, u16), kind: MouseEventKind) {
+    host.handle_terminal_event(Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .await;
+}
+
+async fn draft_click(host: &mut Host, point: (u16, u16)) {
+    point_draft(host, point, MouseEventKind::Down(MouseButton::Left)).await;
+    draw(host);
+    point_draft(host, point, MouseEventKind::Up(MouseButton::Left)).await;
+}
+
+fn memory_index(host: &Host) -> usize {
+    let Overlay::Stash {
+        selected,
+        deleting: false,
+    } = host.state.overlay
+    else {
+        panic!("expected memory list")
+    };
+    selected
+}
+
+#[tokio::test]
+async fn stash_pointer_moves_the_reviewed_row_only_after_a_fresh_click_or_key() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    for mini in [None, Some(4)] {
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini;
+        host.state.view.mouse_capture = true;
+        for value in ["Match older", "Skip me", "Match latest"] {
+            host.state.composer.set_text(value);
+            host.state.stash_draft();
+        }
+        host_key_plain(&mut host, KeyCode::F(10)).await;
+        type_filter(&mut host, "/match").await;
+        let older = draft_cell(&mut host, "Match older");
+        point_draft(&mut host, (0, 0), MouseEventKind::ScrollDown).await;
+        assert_eq!(memory_index(&host), 0);
+        draw(&mut host);
+        point_draft(&mut host, older, MouseEventKind::ScrollDown).await;
+        assert_eq!(memory_index(&host), 2);
+        draw(&mut host);
+        point_draft(&mut host, older, MouseEventKind::ScrollUp).await;
+        assert_eq!(memory_index(&host), 0);
+        draw(&mut host);
+        draft_click(&mut host, older).await;
+        assert_eq!(memory_index(&host), 2);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        assert!(draw(&mut host).contains("› Match older"));
+        draft_click(&mut host, older).await;
+        assert_eq!(host.state.composer.text(), "Match older");
+        assert_eq!(host.state.stash_len(), 2);
+        assert!(host.state.picker_barrier);
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert_eq!(host.state.composer.text(), "Match older");
+        draw(&mut host);
+        host.state.composer.clear();
+        host_key_plain(&mut host, KeyCode::F(10)).await;
+        let newest = draft_cell(&mut host, "Match latest");
+        draft_click(&mut host, newest).await;
+        assert_eq!(memory_index(&host), 0);
+        assert!(host.state.composer.is_empty());
+        draw(&mut host);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "Match latest");
+        assert_eq!(host.state.stash_len(), 1);
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn stash_pointer_cannot_click_a_write_delete_or_marked_restore_confirmation() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.view.mouse_capture = true;
+    let path = store_path(&host);
+    review_picked(&mut host).await;
+    let yes = draft_cell(&mut host, "Y Save copy");
+    draft_click(&mut host, yes).await;
+    draft_click(&mut host, yes).await;
+    assert!(!path.exists());
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    let before = std::fs::read(&path).unwrap();
+    let target = draft_cell(&mut host, "@general with");
+    draft_click(&mut host, target).await;
+    assert!(draw(&mut host).contains("Enter Review"));
+    draft_click(&mut host, target).await;
+    let yes = draft_cell(&mut host, "Y Copy to prompt");
+    draft_click(&mut host, yes).await;
+    draft_click(&mut host, yes).await;
+    assert!(host.state.composer.is_empty());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    let yes = draft_cell(&mut host, "Y Delete saved copy");
+    draft_click(&mut host, yes).await;
+    draft_click(&mut host, yes).await;
+    point_draft(&mut host, yes, MouseEventKind::ScrollDown).await;
+    assert!(draw(&mut host).contains("Delete saved draft?"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(host.state.composer.is_empty() && provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn stash_pointer_never_replaces_a_live_prompt_or_restores_clipped_commands_media_and_hidden_lines(
+) {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.view.mouse_capture = true;
+    f.write_workspace_file("sample.pdf", "%PDF-1.7\npayload\n%%EOF");
+    submit_draft(&mut host, "/attach sample.pdf").await;
+    memory(&mut host, "hidden media").await;
+    for i in 0..5 {
+        if i != 0 {
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            let value = match i {
+                1 => "hidden line\nanother line".to_owned(),
+                2 => "/rename hidden command".to_owned(),
+                3 => format!("hidden long {}", "x".repeat(190)),
+                _ => "hidden target".to_owned(),
+            };
+            memory(&mut host, &value).await;
+        }
+        if i == 4 {
+            host.state.composer.set_text("keep this prompt");
+        }
+        let target = draft_cell(&mut host, "hidden");
+        draft_click(&mut host, target).await;
+        assert_eq!(memory_index(&host), 0);
+        draw(&mut host);
+        draft_click(&mut host, target).await;
+        assert!(matches!(
+            host.state.overlay,
+            Overlay::Stash {
+                deleting: false,
+                ..
+            }
+        ));
+        assert_eq!(host.state.stash_len(), i + 1);
+        assert_eq!(
+            host.state.composer.text(),
+            if i == 4 { "keep this prompt" } else { "" }
+        );
+        assert!(!host.state.has_files());
+    }
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn stash_pointer_rejects_stale_held_interrupted_or_dragged_second_presses() {
+    use MouseEventKind::{Down, Drag, Up};
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    for mutation in 0..12 {
+        let mut host = test_host(&f).await;
+        host.state.view.mouse_capture = true;
+        memory(&mut host, "guarded pointer target").await;
+        let point = draft_cell(&mut host, "guarded pointer target");
+        draft_click(&mut host, point).await;
+        assert!(host.state.composer.is_empty());
+        draw(&mut host);
+        point_draft(&mut host, point, Down(MouseButton::Left)).await;
+        match mutation {
+            0 => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            1 => {
+                host.handle_terminal_event(Event::Resize(70, 21)).await;
+            }
+            2 => {
+                host.handle_terminal_event(Event::Paste("do not restore".into()))
+                    .await;
+            }
+            3 => {
+                host.state.session_id = Some(Uuid::new_v4());
+            }
+            4 => host.state.transcript_epoch += 1,
+            5 => host.state.view.mouse_capture = false,
+            6 => point_draft(&mut host, point, Drag(MouseButton::Left)).await,
+            7 => terminal_key(&mut host, KeyCode::Enter).await,
+            8 => host.active_job = Some(1),
+            9 => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            10 => host.state.mini_replay = Some(2),
+            _ => {
+                host.state.composer.set_text("edited while held");
+            }
+        }
+        point_draft(&mut host, point, Up(MouseButton::Left)).await;
+        assert_eq!(host.state.stash_len(), 1, "{mutation}");
+        assert_eq!(
+            host.state.composer.text(),
+            if mutation == 11 {
+                "edited while held"
+            } else {
+                ""
+            },
+            "{mutation}"
+        );
+        assert!(host.state.composer.history().is_empty());
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn stash_pointer_tracks_the_painted_page_and_drops_a_click_after_filter_edits() {
+    let provider = MockAnthropic::start().await;
+    for mini in [None, Some(3)] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini;
+        host.state.view.mouse_capture = true;
+        for index in (0..19).rev() {
+            save(&mut host, &format!("Row_{index:02}")).await;
+        }
+        host_key_plain(&mut host, KeyCode::F(10)).await;
+        terminal_key(&mut host, KeyCode::End).await;
+        assert_eq!(memory_index(&host), 18);
+        let row = draft_cell(&mut host, "Row_15");
+        draft_click(&mut host, row).await;
+        assert_eq!(memory_index(&host), 15);
+        let row = draft_cell(&mut host, "Row_15");
+        draft_click(&mut host, row).await;
+        assert_eq!(host.state.composer.text(), "Row_15");
+        assert_eq!(host.state.stash_len(), 18);
+        draw(&mut host);
+        host.state.composer.clear();
+        browse(&mut host).await;
+        terminal_key(&mut host, KeyCode::End).await;
+        let row = draft_cell(&mut host, "Row_16");
+        draft_click(&mut host, row).await;
+        assert!(matches!(&host.state.overlay,Overlay::SavedDrafts(panel) if panel.selected==16));
+        type_filter(&mut host, "/row_16").await;
+        let row = draft_cell(&mut host, "Row_16");
+        draft_click(&mut host, row).await;
+        assert!(host.state.composer.is_empty());
+        assert!(draw(&mut host).contains("Saved drafts · Find · 1 of 19"));
+        draft_click(&mut host, row).await;
+        assert_eq!(host.state.composer.text(), "Row_16");
+        assert_eq!(host.state.stash_len(), 18);
+        assert!(host.state.picker_barrier);
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

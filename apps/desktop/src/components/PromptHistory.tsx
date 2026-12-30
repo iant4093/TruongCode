@@ -1,11 +1,43 @@
-import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { History } from 'lucide-react';
+import { mousePosition } from '../lib/mousePosition';
 import { promptHits } from '../lib/promptHistory';
 import { optionInView } from '../lib/optionVisibility';
 import { pickerAliases, pickerFieldStep } from '../lib/pickerNavigation';
 import { matchesFixedStopTurn, type EffectiveKeymap } from '../lib/keymap';
+
+/** History and queue owners supply a stable snapshot for the life of a picker.
+ * Keep an explicit choice by its original slot, even for identical excerpts. */
+export function usePromptResults(entries: readonly string[]) {
+  const [view, setView] = useState(() => ({
+    entries, query: '', hits: promptHits(entries, ''), index: 0, chosen: false,
+  }));
+  const current = view.entries === entries;
+  useLayoutEffect(() => {
+    if (!current) {
+      setView({ entries, query: view.query, hits: promptHits(entries, view.query), index: -1, chosen: false });
+    }
+  }, [entries, current, view.query]);
+
+  const select = useCallback((index: number) => {
+    const chosen = index >= 0;
+    setView(old => old.index === index && old.chosen === chosen ? old : { ...old, index, chosen });
+  }, []);
+
+  function refine(query: string, visible: () => boolean) {
+    // Starting or clearing a search uses its first result. Forget a choice
+    // once filtered out so an unrelated later query cannot revive it.
+    const slot = current && view.chosen && view.query.trim() && query.trim() && visible()
+      ? view.hits[view.index]?.index : undefined;
+    const hits = promptHits(entries, query);
+    const match = slot === undefined ? -1 : hits.findIndex(hit => hit.index === slot);
+    setView({ entries, query, hits, index: Math.max(0, match), chosen: match >= 0 });
+  }
+
+  return { query: view.query, hits: current ? view.hits : [], index: current ? view.index : -1, select, refine };
+}
 
 export function PromptHistory({
   entries, editor, keymap, onPreview, onClose: finish, shell = false, sessionFindOpen = false,
@@ -24,7 +56,7 @@ export function PromptHistory({
   const searchLabel = shell ? 'Search recent shell commands' : 'Search sent prompts';
   const popup = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const pointer = useRef<{ x: number; y: number } | null>(null);
+  const pointer = useRef(mousePosition());
   const input = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   // Escape restores editor focus synchronously. Ignore that focusin before
@@ -36,9 +68,7 @@ export function PromptHistory({
     finish(text, focus);
   }, [finish]);
   const [position, setPosition] = useState<CSSProperties>({});
-  const [query, setQuery] = useState('');
-  const [active, setActive] = useState(0);
-  const hits = useMemo(() => promptHits(entries, query), [entries, query]);
+  const { query, hits, index: active, select: setActive, refine } = usePromptResults(entries);
   const selected = hits[active];
   const preview = selected ? entries[selected.index]! : '';
   const visible = useCallback(() => optionInView(
@@ -46,7 +76,7 @@ export function PromptHistory({
   ), []);
   const checkSelection = useCallback(() => {
     if (!visible()) setActive(-1);
-  }, [visible]);
+  }, [visible, setActive]);
 
   function step(delta: number) {
     if (active >= 0 && visible()) {
@@ -157,7 +187,7 @@ export function PromptHistory({
           spellCheck={false}
           maxLength={256}
           value={query}
-          onChange={(event) => { setQuery(event.currentTarget.value); setActive(0); }}
+          onChange={(event) => refine(event.currentTarget.value, visible)}
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
           onKeyDown={(event) => {
@@ -190,7 +220,7 @@ export function PromptHistory({
       </div>
       <div role="listbox" aria-label={shell ? 'Recent shell commands' : 'Sent prompts'} id={id} className="prompt-history-list"
         ref={list} onScroll={checkSelection}
-        onWheelCapture={event => { pointer.current = { x: event.clientX, y: event.clientY }; }}>
+        onWheelCapture={event => { pointer.current = { x: Math.floor(event.clientX), y: Math.floor(event.clientY) }; }}>
         {hits.map((item, at) => (
           <div
             key={item.index}
@@ -199,11 +229,17 @@ export function PromptHistory({
             className={'composer-popup-row' + (at === active ? ' is-active' : '')}
             aria-selected={at === active}
             onPointerMove={(event) => {
-              if (event.pointerType === 'touch' || composing.current) return;
-              // WebKit sends pointer moves as new rows scroll beneath the cursor.
-              const { clientX: x, clientY: y } = event;
+              if ((event.pointerType && (event.pointerType !== 'mouse' || !event.isPrimary)) ||
+                  composing.current || event.defaultPrevented || event.buttons || event.ctrlKey || event.altKey ||
+                  event.metaKey || event.shiftKey || document.activeElement !== input.current) return;
+              // WebKit can replay the position from before the picker opened
+              // as rows scroll beneath the keyboard selection.
+              const x = Math.floor(event.clientX), y = Math.floor(event.clientY);
               if (pointer.current?.x === x && pointer.current.y === y) return;
               pointer.current = { x, y };
+              const row = event.currentTarget;
+              if (!optionInView(row) || (document.elementFromPoint &&
+                  !row.contains(document.elementFromPoint(event.clientX, event.clientY)))) return;
               setActive(at);
             }}
             onMouseDown={(event) => event.preventDefault()}

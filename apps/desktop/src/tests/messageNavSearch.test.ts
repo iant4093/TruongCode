@@ -36,6 +36,19 @@ describe('Jump to message excerpts', () => {
     expect(search('🌐')[0]?.snippet.match).toBe('🌐');
   });
 
+  it('keeps both sides of a Jump or Fork highlight on the matching grapheme', () => {
+    for (const [label, query, before, match, after] of [
+      ['Lead😀tail', 'Lead', '', 'Lead', '😀tail'],
+      ['Lead😀tail', '😀', 'Lead', '😀', 'tail'],
+      ['Flags 🇨🇦🇺🇸', '🇺', 'Flags 🇨🇦', '🇺🇸', ''],
+      ['Look 👨🏻‍💻🚀', '👨', 'Look ', '👨🏻‍💻', '🚀'],
+      ['Look 👨🏻‍💻🚀', '💻', 'Look ', '👨🏻‍💻', '🚀'],
+      ['After e\u0301𐐨', 'é', 'After ', 'e\u0301', '𐐨'],
+    ]) {
+      expect(searchText(label)(query)[0]?.snippet).toEqual({ before, match, after });
+    }
+  });
+
   it('locates the first visible Unicode equivalent and preserves its original spelling', () => {
     const text = 'Quasar café Straße İstanbul e\u0301lan ﬃ 新年. Then Quasar cafe.';
     const search = searchText(text);

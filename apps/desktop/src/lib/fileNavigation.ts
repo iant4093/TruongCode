@@ -6,7 +6,8 @@ import type { TextBlock, ToolStepView, TurnRequest, TurnView } from './ledger';
 import type { PromptLink } from './promptLinks';
 import type { imageBudget } from './markdownImage';
 import type { ReplyMediaSlot } from './replyMedia';
-import { parseUnifiedDiff, type DiffFile } from './diff';
+import { parseUnifiedDiff, type DiffFile, type DiffHunk } from './diff';
+import type { HunkChoice } from './reviewHunks';
 import { validTabPath } from './fileTabs';
 import { visibleWorkspacePath } from './visiblePath';
 import { filePaths, matchesFileLabel } from './filePathCopy';
@@ -204,9 +205,40 @@ export function toolFileTarget(
   return endLine ? { ...target, endLine } : target;
 }
 
-export function reviewFileTarget(file: ReviewFile, workspace: string): FileTarget | null {
+// A rendered header only identifies a hunk. Derive the line exclusively
+// from the loaded patch, including when the UI shows a partial preview.
+function chosenHunkLine(hunk: DiffHunk) {
+  let oldRows = 0;
+  let newRows = 0;
+  let addition: number | undefined;
+  let before: number | undefined;
+  let after: number | undefined;
+  let removed = false;
+  for (const row of hunk.lines) {
+    if (row.oldLine !== null) oldRows++;
+    if (row.newLine !== null) newRows++;
+    if (row.kind === 'add') addition ??= positiveLine(row.newLine);
+    else if (row.kind === 'remove') removed = true;
+    else if (removed) after ??= positiveLine(row.newLine);
+    else before = positiveLine(row.newLine);
+  }
+  const valid = (start: number, count: number) => count === 0
+    ? start === 0 || positiveLine(start)
+    : positiveLine(start) && positiveLine(start + count - 1);
+  if (oldRows !== hunk.oldCount || newRows !== hunk.newCount ||
+      !valid(hunk.oldStart, oldRows) || !valid(hunk.newStart, newRows)) return;
+  // Removed lines have no destination. Prefer the first surviving line
+  // following the deletion, then the preceding line on the new side.
+  return addition ?? (removed ? after ?? before ?? positiveLine(hunk.newStart) : undefined);
+}
+
+export function reviewFileTarget(file: ReviewFile, workspace: string, choice?: HunkChoice): FileTarget | null {
   if (file.status === 'deleted') return null;
-  return fileTarget(file.path, workspace, changeLine(parseUnifiedDiff(file.diff)[0]));
+  const [parsed, extra] = parseUnifiedDiff(file.diff);
+  const hunk = choice && parsed && !extra && parsed.newPath === file.path && !file.binary &&
+    choice.count === parsed.hunks.length && Number.isSafeInteger(choice.index) ? parsed.hunks[choice.index] : undefined;
+  const line = hunk && hunk.header === choice?.header ? chosenHunkLine(hunk) : undefined;
+  return fileTarget(file.path, workspace, line ?? changeLine(parsed));
 }
 
 export function fileTargetLabel(target: FileTarget) {

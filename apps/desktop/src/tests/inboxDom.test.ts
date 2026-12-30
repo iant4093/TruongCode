@@ -325,6 +325,73 @@ describe('Sidebar — Inbox layout (T66)', () => {
     expect(groupCount('recent')).toBe('2');
   });
 
+  const recentOverflow = { ...overflow, drafts: {}, waitingSignals: [], unreadIds: [], runningSessionId: null };
+  const recentToggle = () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="inbox-show-more"]')!;
+
+  it.each([['d0', 'd8'], ['d10', 'd7']])(
+    'reveals the first new Recent row by keyboard with active %s and keeps collapse in view',
+    (activeSessionId, firstNew) => {
+      const props = render({ ...recentOverflow, activeSessionId });
+      const more = recentToggle();
+      more.scrollIntoView = vi.fn();
+      more.focus();
+      expect(inboxRow(firstNew)).toBeNull();
+      act(() => more.click());
+      const row = inboxRow(firstNew)!;
+      expect(document.activeElement).toBe(row);
+      expect(inboxRow(activeSessionId)?.getAttribute('aria-current')).toBe('true');
+      expect(rowIds('recent')).toEqual(draftIds);
+      const repeat = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, cancelable: true, bubbles: true });
+      row.dispatchEvent(repeat);
+      expect(repeat.defaultPrevented).toBe(true);
+      more.focus();
+      act(() => more.click());
+      expect(more.getAttribute('aria-expanded')).toBe('false');
+      expect(document.activeElement).toBe(more);
+      expect(more.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' });
+      expect(props.onSelectSession).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not redirect a held Space press to a replacement Recent session', () => {
+    const props = render(recentOverflow);
+    const more = recentToggle();
+    more.focus();
+    more.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    const refreshed = manyDrafts.map((row) => row.id === 'd8' ? { ...row, created_at: NOW } : row);
+    render({ ...props, sessions: refreshed, allSessions: refreshed });
+    act(() => more.click());
+    expect(inboxRow('d8')).not.toBeNull();
+    expect(document.activeElement).toBe(more);
+    expect(props.onSelectSession).not.toHaveBeenCalled();
+  });
+
+  it.each([{ locked: true }, { pendingSessionId: 'd5' }])(
+    'keeps focus on the toggle when the revealed Recent rows are disabled by %o',
+    (guard) => {
+      const props = render({ ...recentOverflow, ...guard });
+      const more = recentToggle();
+      more.focus();
+      act(() => more.click());
+      expect(inboxRow('d8')?.disabled).toBe(true);
+      expect(document.activeElement).toBe(more);
+      expect(props.onSelectSession).not.toHaveBeenCalled();
+    },
+  );
+
+  it('retains ordinary pointer behavior when expanding Recent', () => {
+    const props = render(recentOverflow);
+    const more = recentToggle();
+    more.focus();
+    more.scrollIntoView = vi.fn();
+    act(() => { more.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+    expect(rowIds('recent')).toEqual(draftIds);
+    expect(document.activeElement).toBe(more);
+    expect(more.scrollIntoView).not.toHaveBeenCalled();
+    expect(props.onSelectSession).not.toHaveBeenCalled();
+  });
+
   it('keeps an active older Recent row visible and avoids a stale selection after a project change', () => {
     const base = render({
       ...overflow, drafts: {}, waitingSignals: [], inboxNeedsAttentionOnly: true,
