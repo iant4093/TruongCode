@@ -20,12 +20,12 @@ TruongCode brings the [OpenCode](https://github.com/anomalyco/opencode) workflow
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/1-workbench.webp" alt="A release review beside the project file tree"><p align="center"><sub><b>Project workbench</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/2-file-tabs.webp" alt="Rust source in a chat with multiple files open"><p align="center"><sub><b>Source and file tabs</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/1-workbench.webp" alt="A new session beside the project file tree"><p align="center"><sub><b>Project workbench</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/2-file-tabs.webp" alt="A TypeScript file open in a tab, ready to select lines for the agent"><p align="center"><sub><b>Source and file tabs</b></sub></p></td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshots/3-review.webp" alt="A list of changed files and the selected diff"><p align="center"><sub><b>Change review</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/4-models.webp" alt="Model picker grouped by provider with context limits"><p align="center"><sub><b>Model selection</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/4-models.webp" alt="Model picker with reasoning levels, context limits and prices"><p align="center"><sub><b>Model selection</b></sub></p></td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshots/5-commands.webp" alt="Command palette for actions, files, sessions and settings"><p align="center"><sub><b>Command palette</b></sub></p></td>
