@@ -286,8 +286,14 @@ impl AppState {
         ) {
             return;
         }
+        let worker_focus =
+            self.prompt_available() && !self.directory_blurred && !self.terminals.focused();
         if let super::state::Overlay::Workers(menu) = &mut self.overlay {
-            menu.disarm();
+            if worker_focus && menu.filtering() && self.session_id == Some(menu.session) {
+                menu.edit_filter(Some(text));
+            } else {
+                menu.disarm();
+            }
             return;
         }
         if let super::state::Overlay::Jobs(menu) = &mut self.overlay {

@@ -2,7 +2,9 @@
 
 use clap::{Args, Subcommand, ValueEnum};
 use opencode_core::normalize_path;
-use opencode_storage::fork_origin::{read_session_lineage, ForkBoundary};
+use opencode_storage::fork_origin::{
+    read_named_session_lineage, read_session_lineage, ForkBoundary,
+};
 use opencode_storage::repository::{SessionRecord, SqliteRepository};
 use serde_json::json;
 use std::io::IsTerminal;
@@ -148,9 +150,9 @@ enum Operation {
     /// Updates the chat's activity time, so it can become the next chat
     /// selected by --continue. No API key is required.
     Rename {
-        /// Session ID from session list --full.
-        #[arg(value_name = "UUID")]
-        id: Uuid,
+        /// Top-level session UUID or exact local name in this workspace.
+        #[arg(value_name = "UUID|ses_NAME")]
+        id: super::LaunchSession,
         /// A different one-line title, up to 120 characters.
         #[arg(long, value_name = "TEXT")]
         title: String,
@@ -159,10 +161,16 @@ enum Operation {
         json: bool,
     },
     /// Show the direct fork source and copies in this workspace.
+    ///
+    /// Use the UUID or the exact local name from `session names`.
+    /// Both forms are read-only and work even after a title change.
+    #[command(
+        after_help = "Examples\n  opencode-rs session lineage <UUID> --json\n  opencode-rs session lineage ses_review"
+    )]
     Lineage {
-        /// UUID of a top-level conversation.
-        #[arg(value_name = "UUID")]
-        id: Uuid,
+        /// Top-level session UUID or exact local name in this workspace.
+        #[arg(value_name = "UUID|ses_NAME")]
+        id: super::LaunchSession,
         /// Output fork IDs, source boundaries and copied message counts as JSON.
         #[arg(long)]
         json: bool,
@@ -356,7 +364,11 @@ fn rename_unavailable() -> CliError {
     )
 }
 
-fn rename_command(id: Uuid, title: &str, json: bool) -> Result<i32, CliError> {
+fn rename_command(
+    selector: super::LaunchSession,
+    title: &str,
+    json: bool,
+) -> Result<i32, CliError> {
     use std::io::{self, Write};
 
     let title = create::title(title)?;
@@ -364,7 +376,22 @@ fn rename_command(id: Uuid, title: &str, json: bool) -> Result<i32, CliError> {
     let directory = WorkspaceDirectory::open(&root).map_err(|_| rename_unavailable())?;
     let paths = runtime::config_paths(&root).map_err(|_| rename_unavailable())?;
     let repo = existing_repository(&paths)?.ok_or_else(rename_unavailable)?;
-    let row = review_rename(&repo, &normalize_path(&root), id)?;
+    let workspace = normalize_path(&root);
+    let row = match &selector {
+        super::LaunchSession::Id(id) => review_rename(&repo, &workspace, *id)?,
+        super::LaunchSession::Named(name) => {
+            let named = repo
+                .named_session(name, &workspace)
+                .map_err(|_| rename_unavailable())?
+                .ok_or_else(rename_unavailable)?;
+            let reviewed = review_rename(&repo, &workspace, named.id)?;
+            if reviewed.created_at != named.created_at {
+                return Err(rename_unavailable());
+            }
+            reviewed
+        }
+    };
+    let id = row.id;
     if row.title == title {
         return Err(CliError::Message(
             "This chat already has that title. Choose a different --title.".into(),
@@ -373,7 +400,13 @@ fn rename_command(id: Uuid, title: &str, json: bool) -> Result<i32, CliError> {
     if !directory.is_current() {
         return Err(rename_unavailable());
     }
-    apply_rename(&repo, &row, &title)?;
+    if let Some(name) = selector.name() {
+        repo.rename_reviewed_named_session(name, &row, &title)
+            .map_err(|_| rename_unavailable())?
+            .ok_or_else(rename_unavailable)?;
+    } else {
+        apply_rename(&repo, &row, &title)?;
+    }
 
     // The change is already committed. Report delivery separately, and
     // never put either title or the workspace on the output streams.
@@ -427,12 +460,7 @@ fn apply_rename(
 
 fn archive_command(args: ArchiveArgs, archived: bool) -> Result<i32, CliError> {
     let workspace = runtime::current_workspace_root()?;
-    let missing = || match &args.id {
-        super::LaunchSession::Id(id) => unavailable(*id),
-        super::LaunchSession::Named(_) => CliError::Message(
-            "Choose a named top-level session in this workspace. That name is unavailable.".into(),
-        ),
-    };
+    let missing = || selector_unavailable(&args.id);
     let repo = existing_repository(&runtime::config_paths(&workspace)?)?.ok_or_else(missing)?;
     let key = normalize_path(&workspace);
     let id = match &args.id {
@@ -459,6 +487,15 @@ fn archive_command(args: ArchiveArgs, archived: bool) -> Result<i32, CliError> {
     write_mutation_receipt(std::io::stdout().lock(), receipt, failed)
 }
 
+fn selector_unavailable(selector: &super::LaunchSession) -> CliError {
+    match selector {
+        super::LaunchSession::Id(id) => unavailable(*id),
+        super::LaunchSession::Named(_) => CliError::Message(
+            "Choose a named top-level session in this workspace. That name is unavailable.".into(),
+        ),
+    }
+}
+
 fn unavailable(id: Uuid) -> CliError {
     CliError::Message(format!(
         "Choose a top-level session in this workspace. Session {id} is unavailable."
@@ -477,14 +514,19 @@ pub(super) fn set_archived(
     Ok(())
 }
 
-fn lineage_command(id: Uuid, json: bool) -> Result<i32, CliError> {
+fn lineage_command(selector: super::LaunchSession, json: bool) -> Result<i32, CliError> {
     use std::io::Write;
 
     let workspace = runtime::current_workspace_root()?;
     let path = runtime::database_path(&runtime::config_paths(&workspace)?);
-    let links = read_session_lineage(&path, id, &normalize_path(&workspace))
-        .map_err(|_| history_unavailable())?
-        .ok_or_else(|| unavailable(id))?;
+    let key = normalize_path(&workspace);
+    let links = match &selector {
+        super::LaunchSession::Id(id) => read_session_lineage(&path, *id, &key),
+        super::LaunchSession::Named(name) => read_named_session_lineage(&path, name, &key),
+    }
+    .map_err(|_| history_unavailable())?
+    .ok_or_else(|| selector_unavailable(&selector))?;
+    let id = links.session_id;
     if json {
         return super::print_json_listing(&links);
     }

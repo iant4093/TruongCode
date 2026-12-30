@@ -6,7 +6,7 @@ import { FileViewer } from '../components/FileViewer';
 import { getContextMenuRequest, hideContextMenu, openGenericContextMenu } from '../components/ContextMenu';
 import type { WorkspaceFileContent } from '../contract';
 import { MAX_FILE_CONTEXT_CHARS, MAX_QUOTE_DETAIL_CHARS, type QuoteDraft } from '../lib/messageQuotes';
-import { markdownQuoteDraft, selectedMarkdown } from '../lib/markdownQuote';
+import { markdownQuoteDraft, renderedCopy, selectedMarkdown } from '../lib/markdownQuote';
 import { effectiveKeymap, resolveKeymapAction } from '../lib/keymap';
 
 const clipboard = vi.hoisted(() => vi.fn(async (_text: string) => true));
@@ -177,6 +177,79 @@ it('adds Quote to the ordinary copy menu, revalidates its range and cleans up on
   expect(clipboard).not.toHaveBeenCalled();
 });
 
+it('copies visible code literally and omits folded details, controls and link destinations', () => {
+  const article = container.appendChild(document.createElement('div'));
+  article.innerHTML = '<p><a href="https://hidden.example">Read</a> this</p>' +
+    '<span class="md-code-head">Copy</span><button>Reveal</button><span aria-hidden="true">ignore</span>' +
+    '<details><summary>More</summary>hidden<span>folded</span></details><span style="opacity:0">secret</span>' +
+    '<pre><code>   leading  \n\n  end\t\n</code></pre>';
+  select(article);
+  expect(renderedCopy(article)).toBe('Read this\nMore\n   leading  \n\n  end\t\n');
+  select(article.querySelector('details span')!.firstChild!);
+  expect(renderedCopy(article)).toBeUndefined();
+  article.querySelector('details')!.open = true;
+  expect(renderedCopy(article)).toBe('folded');
+});
+
+it('keeps the quote limit separate from the complete 512 KiB rendered copy limit', () => {
+  const article = container.appendChild(document.createElement('div'));
+  const text = '🦊'.repeat(128 * 1024);
+  article.textContent = text;
+  select(article);
+  expect(selectedMarkdown(article)?.problem).toBe('Select up to 12,000 characters.');
+  expect(renderedCopy(article)).toBe(text);
+  article.append('x');
+  select(article);
+  expect(renderedCopy(article)).toBeUndefined();
+});
+
+it('scopes a passive preview menu to rendered text, without enabling Quote or touching a separate selection', async () => {
+  render(file, true);
+  const foreign = container.appendChild(document.createElement('p'));
+  foreign.textContent = 'Other pane';
+  select(foreign);
+  menu();
+  const request = getContextMenuRequest()!;
+  const items = request.sections.flatMap(section => section.items);
+  expect(items.map(item => item.id)).toEqual(['generic-copy', 'generic-select-all']);
+  expect(items[0].enabled).toBe(false);
+  hideContextMenu();
+  expect(request.textActions?.nativeCopy()).toBeUndefined();
+  expect(document.getSelection()?.toString()).toBe('Other pane');
+  await act(async () => items[1].onSelect());
+  expect(document.activeElement).toBe(preview());
+  expect(renderedCopy(preview())).toBe('Before bold words and visible after.\nNext\nLast paragraph.');
+  menu();
+  const selected = getContextMenuRequest()!;
+  hideContextMenu();
+  expect(selected.textActions!.nativeCopy()).toBe('Before bold words and visible after.\nNext\nLast paragraph.');
+  expect(clipboard).not.toHaveBeenCalled();
+  expect(onAdd).not.toHaveBeenCalled();
+});
+
+it('does not transfer copy or select-all intent to a new range or to a byte-identical reread', async () => {
+  render();
+  select(paragraph());
+  menu();
+  const request = getContextMenuRequest()!;
+  const copy = request.sections.flatMap(s => s.items).find(item => item.id === 'generic-copy')!;
+  hideContextMenu();
+  select(preview().querySelector('h2')!);
+  await act(async () => copy.onSelect());
+  expect(request.textActions!.nativeCopy()).toBeUndefined();
+  menu();
+  const opened = getContextMenuRequest()!;
+  render({ ...file });
+  expect(getContextMenuRequest()).toBeNull();
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  select(preview().querySelector('h2')!);
+  for (const item of opened.sections.flatMap(s => s.items)) await act(async () => item.onSelect());
+  expect(opened.textActions!.nativeCopy()).toBeUndefined();
+  expect(document.getSelection()?.toString()).toBe('Next');
+  expect(clipboard).not.toHaveBeenCalled();
+  expect(onAdd).not.toHaveBeenCalled();
+});
+
 it('supports the keyboard context trigger and discards a quote menu after changing to raw source', async () => {
   render();
   select(paragraph());
@@ -204,7 +277,8 @@ it('keeps explicit copy independent and never closes a newer unrelated menu', as
   expect(clipboard).not.toHaveBeenCalled();
   const copy = request.sections.flatMap((section) => section.items).find((row) => row.label === 'Copy')!;
   await act(async () => copy.onSelect());
-  expect(clipboard).toHaveBeenCalledExactlyOnceWith('Before bold words and visible after.');
+  expect(clipboard).toHaveBeenCalledExactlyOnceWith('Before bold words and visible after.',
+    expect.any(Function), preview(), { exact: true });
   menu();
   const mine = menuItem()!;
   const next = openGenericContextMenu({ x: 2, y: 3 }, document.body);

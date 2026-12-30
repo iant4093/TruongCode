@@ -91,11 +91,34 @@ it('renders the user mention and keeps saved contents out of buttons, links and 
   expect(open).toHaveBeenCalledTimes(1);
 });
 
+it('does not substitute a stored file or the full prompt for an empty or partial Copy selection', () => {
+  render();
+  const copy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
+  function capture() {
+    act(() => {
+      text().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const request = getContextMenuRequest()!;
+    hideContextMenu();
+    return request;
+  }
+  const empty = capture();
+  expect(empty.sections.flatMap(section => section.items.map(item => item.id))).not.toContain('copy-selection');
+  expect(empty.textActions!.nativeCopy()).toBeUndefined();
+  const node = document.createTreeWalker(text(), NodeFilter.SHOW_TEXT).nextNode()!;
+  document.getSelection()!.setBaseAndExtent(node, 0, node, 7);
+  expect(capture().textActions!.nativeCopy()).toBe('Discuss');
+  expect(el.textContent).not.toContain(body);
+  expect(preview()).toBeNull();
+  expect(copy).not.toHaveBeenCalled();
+});
+
 it('copies, selects and quotes the exact whole message on request, including attachment-only prompts', async () => {
   render();
   const copy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
   await menuAction('copy-message');
-  expect(copy).toHaveBeenCalledWith(original);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(original, expect.any(Function), el.querySelector('.turn'));
+  expect(copy.mock.calls[0][1]!()).toBe(false);
   await menuAction('quote-message');
   expect(quote).toHaveBeenCalledWith({ role: 'user', text: original, messageId, turnId: 'turn-' + messageId });
   await menuAction('select-all');

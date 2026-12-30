@@ -463,6 +463,47 @@ describe('sidebar pin gestures', () => {
     expect(forbidden()).toEqual([]);
   });
 
+  it('scrolls past the vertical edge only while held, preserving the pin order on an outside release', async () => {
+    await mount({ running: 1 });
+    const list = placePins();
+    const before = sidebarIds();
+    list.getBoundingClientRect = () => new DOMRect(10, 10, 180, 70);
+    Object.defineProperties(list, {
+      clientHeight: { value: 70 }, offsetHeight: { value: 70 }, scrollHeight: { value: 120 },
+    });
+    sidebarRows().forEach((row, i) => {
+      row.getBoundingClientRect = () => new DOMRect(14, 10 + i * 30 - list.scrollTop, 160, 28);
+    });
+    const frames = new Map<number, FrameRequestCallback>();
+    let next = 0;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+      frames.set(++next, callback);
+      return next;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { frames.delete(id); });
+    await pinPointer(recent(1), 'pointerdown', 52);
+    await pinPointer(list, 'pointermove', 90);
+    expect(list.dataset.pinDragging).toBe('none');
+    expect(list.querySelector('[data-pin-drop]')).toBeNull();
+    expect(frames.size).toBe(1);
+    const tick = [...frames.values()][0]!;
+    frames.clear();
+    act(() => tick(16));
+    expect(list.scrollTop).toBeGreaterThan(0);
+    expect(list.scrollLeft).toBe(0);
+    expect(frames.size).toBe(1);
+    const late = [...frames.values()][0]!;
+    const held = list.scrollTop;
+    await pinPointer(list, 'pointerup', 90);
+    act(() => late(32));
+    expect(frames.size).toBe(0);
+    expect(list.scrollTop).toBe(held);
+    expect(sidebarIds()).toEqual(before);
+    expect(storedOrder()).toBeUndefined();
+    expect(draft()).toBe('Keep my draft');
+    expect(forbidden()).toEqual([]);
+  });
+
   it('requires a deliberate drag, commits only on release, and consumes one pointer click without losing the draft', async () => {
     await mount({ running: 1 });
     const list = placePins();

@@ -187,6 +187,9 @@ fn lineage_appears_in_help_and_generated_shell_completions() {
     assert!(lab.output(&["session", "--help"]).contains("lineage"));
     let help = lab.output(&["session", "lineage", "--help"]);
     assert!(help.contains("<UUID>") && help.contains("--json"));
+    assert!(help.contains("<UUID|ses_NAME>") && help.contains("session names"));
+    assert!(help.contains("session lineage <UUID> --json"));
+    assert!(help.contains("session lineage ses_review"));
     for shell in ["bash", "zsh", "fish", "powershell", "sh"] {
         assert!(
             lab.output(&["--completions", shell])

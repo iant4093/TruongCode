@@ -1745,6 +1745,7 @@ const windowsCaption = isTauri() && !nativeMacTitlebar && isWindowsPlatform();
 
 const savedQuoteRecords = { saved: readSourceRecord, savedReview: readReviewQuoteRows };
 const NO_SESSION_IDS: string[] = [];
+const FOLLOW_MARGIN = 56;
 
 const TOAST_ICONS: Record<ToastKind, typeof Info> = {
   info: Info,
@@ -3399,6 +3400,10 @@ export function App() {
       const finding = next.findOpen && (!previous.findOpen || next.findQuery !== previous.findQuery ||
         next.findVisit !== previous.findVisit || next.findMessage !== previous.findMessage);
       if (finding || next.messageNavAnnouncement?.turnId) {
+        const scroller = scrollerRef.current;
+        interruptedFind.current = finding && next.findVisit !== previous.findVisit &&
+          scroller && transcriptPlaces.jumping(scroller)
+          ? { scroller, owner: previous.composerOwner, visit: next.findVisit } : null;
         transcriptPlaces.cancel();
       } else if (next.findOpen || next.pendingSessionId || next.workspaceBusy ||
           (next.navigating && !previous.navigating) || next.followLatest) {
@@ -4596,6 +4601,7 @@ export function App() {
   const wasEmptyThreadRef = useRef(false);
   const lastErrorNotifyAtRef = useRef(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const upwardWheel = useRef<{ scroller: HTMLElement; owner: number; top: number } | null>(null);
   const transcriptTurns = useRef<TranscriptTurns>(null);
   const refocusTranscript = useRef(false);
   const promptCursor = useRef<PromptCursor | null>(null);
@@ -4657,6 +4663,7 @@ export function App() {
   useLayoutEffect(() => () => { focusReturnTicket.current += 1; }, []);
   const findReturnFocusRef = useRef<HTMLElement | null>(null);
   const pendingFindPosition = useRef<FindPosition | null>(null);
+  const interruptedFind = useRef<{ scroller: HTMLElement; owner: number; visit: number } | null>(null);
   const findFocusEpoch = useRef(0);
   const readFindDestination = useRef<(() => ReturnType<typeof findDestination>) | null>(null);
   const findPreviews = useRef<{
@@ -21366,7 +21373,8 @@ export function App() {
     // Intermediate frames of a native jump still belong to live output.
     // Recheck the actual distance when motion ends or the reader takes over.
     if (transcriptPlaces.jumping(el)) return;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 56;
+    upwardWheel.current = null;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_MARGIN;
     if (!near && ref.current.preferences.rememberTranscriptPosition) transcriptPlaces.schedule(readingView);
     update((s) =>
       s.followLatest === near && s.showJump === !near
@@ -21375,7 +21383,18 @@ export function App() {
     );
   }, [update, readingView, transcriptPlaces]);
 
+  // A wheel can already have moved the viewport when a streamed update
+  // commits, one frame before WebKit dispatches scroll. Honor that movement
+  // while keeping the normal margin for small trackpad adjustments.
+  const pinFollowing = useCallback((scroller: HTMLElement) => {
+    const wheel = upwardWheel.current;
+    if (wheel?.scroller === scroller && wheel.owner === ref.current.composerOwner &&
+        wheel.top - scroller.scrollTop > FOLLOW_MARGIN) handleScroll();
+    if (ref.current.followLatest) scroller.scrollTop = scroller.scrollHeight;
+  }, [handleScroll]);
+
   function jumpToLatest() {
+    upwardWheel.current = null;
     const leaving = transcriptTurns.current;
     leaving?.finish();
     if (leaving !== transcriptTurns.current) return;
@@ -26033,8 +26052,15 @@ export function App() {
     centeredFind.current = { query: state.findQuery, index: state.findIndex, visit: state.findVisit, center, height };
     if (arriving?.visible) return;
     const reduce = reduceTranscriptMotion(state.preferences.reduceMotion);
-    centerFindHit(scroller, current, height, !!arriving || reduce, currentVisit);
+    // A stream commit or resize can run before the WebView dispatches
+    // scroll. Reconcile an immediate jump now so the reply cannot undo it.
+    const motion = interruptedFind.current;
+    interruptedFind.current = null;
+    const interrupted = motion?.scroller === scroller && motion.owner === state.composerOwner &&
+      motion.visit === state.findVisit;
+    if (centerFindHit(scroller, current, height, !!arriving || reduce, currentVisit, interrupted)) handleScroll();
   }, [
+    handleScroll,
     state.findOpen,
     state.findIndex,
     state.findVisit,
@@ -26217,9 +26243,9 @@ export function App() {
     };
   }, []);
 
-  // Follow a new session or an opted-in request. Transcript flushes keep
-  // the reader's current scroll position when following is paused.
-  useEffect(() => {
+  // Settling live output can briefly shrink the transcript. Pin the
+  // committed layout before WebKit reports that clamp as a reader scroll.
+  useLayoutEffect(() => {
     const current = ref.current;
     if (current.phase !== 'ready' || current.view !== 'workbench' || current.setupReconfigure ||
         current.composerOwner !== state.composerOwner || current.view !== state.view) return;
@@ -26240,16 +26266,21 @@ export function App() {
         s.followLatest && !s.showJump ? s : { ...s, followLatest: true, showJump: false },
       );
     }
-    if (follow) {
-      const scroller = scrollerRef.current;
-      queueMicrotask(() => {
-        if (scroller && scroller === scrollerRef.current && ref.current.composerOwner === current.composerOwner &&
-            ref.current.followLatest) {
-          scroller.scrollTop = scroller.scrollHeight;
-        }
-      });
-    }
-  }, [contentRevision, board.activeSessionId, state.composerOwner, state.view, state.phase, update]);
+    const scroller = scrollerRef.current;
+    if (!follow || !scroller) return;
+    const pin = () => {
+      const live = ref.current;
+      if (scroller === scrollerRef.current && live.composerOwner === current.composerOwner &&
+          live.board.activeSessionId === current.board.activeSessionId && live.phase === 'ready' &&
+          live.view === 'workbench' && !live.setupReconfigure && live.followLatest) {
+        pinFollowing(scroller);
+      }
+    };
+    pin();
+    // StreamingText can replace its preview with final Markdown in a
+    // nested layout commit. Cover that last reflow before native scroll.
+    if (!switched && !current.board.busy) queueMicrotask(pin);
+  }, [contentRevision, board.activeSessionId, state.composerOwner, state.view, state.phase, pinFollowing, update]);
 
   // Late layout changes (Shiki highlight swap, wrapped diff rows) must keep
   // the transcript pinned while follow mode is on.
@@ -26261,12 +26292,12 @@ export function App() {
       const scroller = scrollerRef.current;
       if (scroller && scrollContentRef.current === content && ref.current.followLatest &&
           !transcriptTurns.current?.takeAnchoredResize(scroller)) {
-        scroller.scrollTop = scroller.scrollHeight;
+        pinFollowing(scroller);
       }
     });
     observer.observe(content);
     return () => observer.disconnect();
-  }, [state.phase, state.view, state.composerOwner]);
+  }, [state.phase, state.view, state.composerOwner, pinFollowing]);
 
   // While a modal is open the app frame is inert, so the browser blurs the
   // previously focused control. A reader behind the approval remains modal
@@ -28063,6 +28094,20 @@ export function App() {
                   ref={scrollerRef}
                   className="workbench-scroll"
                   onScroll={handleScroll}
+                  onWheel={event => {
+                    if (event.deltaY >= 0 || event.ctrlKey || event.defaultPrevented || !ref.current.followLatest) return;
+                    const scroller = event.currentTarget;
+                    // A nested scroll port can consume this input itself.
+                    for (let node = event.target instanceof Element ? event.target : null;
+                         node && node !== scroller; node = node.parentElement) {
+                      if (node.scrollTop > 0 && /^(auto|scroll)$/.test(getComputedStyle(node).overflowY)) return;
+                    }
+                    const wheel = { scroller, owner: ref.current.composerOwner, top: scroller.scrollTop };
+                    upwardWheel.current = wheel;
+                    requestAnimationFrame(() => {
+                      if (upwardWheel.current === wheel) upwardWheel.current = null;
+                    });
+                  }}
                   onKeyDownCapture={event => {
                     if (['Home', 'End', 'PageUp', 'PageDown', 'Tab'].includes(event.key) ||
                         ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a')) transcriptTurns.current?.finish();

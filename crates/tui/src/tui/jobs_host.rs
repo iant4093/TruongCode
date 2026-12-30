@@ -209,6 +209,17 @@ impl ShellPolicy<'_> {
     }
 }
 
+// Elapsed time advances between frames. A different registration or a
+// changed process outcome, however, needs a new explicit list refresh.
+fn matches_pointed_row(row: &Row, entry: &ShellEntry) -> bool {
+    let live = snapshot(entry);
+    live.key == row.key
+        && live.status == row.status
+        && live.stopping == row.stopping
+        && live.exit_code == row.exit_code
+        && live.signal == row.signal
+}
+
 enum Change {
     Listed(Vec<Row>),
     Output(Row, Tail),
@@ -361,6 +372,22 @@ impl Host {
         })
     }
 
+    pub(super) fn current_job_row(&self, row: &Row) -> bool {
+        let Overlay::Jobs(menu) = &self.state.overlay else {
+            return false;
+        };
+        let op = Pending::new(Action::Output(row.key.clone()));
+        let Ok((ctx, _)) = self.jobs_context(menu.session, menu.turn, &op) else {
+            return false;
+        };
+        let Ok(policy) = self.current_shell_policy(&ctx) else {
+            return false;
+        };
+        policy.evaluate("bash_output list") != PermissionEffect::Deny
+            && policy.evaluate(&format!("bash_output {}", row.key.id)) != PermissionEffect::Deny
+            && lookup(&ctx, &row.key).is_ok_and(|entry| matches_pointed_row(row, &entry))
+    }
+
     fn fail_jobs(&mut self, id: Uuid, message: &'static str) {
         if let Overlay::Jobs(menu) = &mut self.state.overlay {
             if menu
@@ -425,7 +452,12 @@ impl Host {
                     return self.fail_jobs(id, STALE);
                 };
                 let stop = matches!(op.action, Action::Stop(_));
-                if stop && !snapshot(&entry).can_stop() {
+                if stop && !snapshot(&entry).can_stop()
+                    || op
+                        .pointed
+                        .as_ref()
+                        .is_some_and(|picked| !matches_pointed_row(&picked.row, &entry))
+                {
                     return self.fail_jobs(id, STALE);
                 }
                 add(format!(
@@ -516,10 +548,25 @@ impl Host {
                 let protected = reference_protection(&self.runtime, &self.secret_store)
                     .map_err(|_| "Cannot verify credentials. Output hidden.")?;
                 let entry = lookup(&ctx, key)?;
-                Ok(Change::Output(
-                    snapshot(&entry),
-                    output::read(&entry, &protected),
-                ))
+                if active
+                    .op
+                    .pointed
+                    .as_ref()
+                    .is_some_and(|picked| !matches_pointed_row(&picked.row, &entry))
+                {
+                    return Err(STALE);
+                }
+                let row = snapshot(&entry);
+                let tail = output::read(&entry, &protected);
+                if let Some(pointed) = &active.op.pointed {
+                    let current = lookup(&ctx, key)?;
+                    if !Arc::ptr_eq(&entry, &current)
+                        || !matches_pointed_row(&pointed.row, &current)
+                    {
+                        return Err(STALE);
+                    }
+                }
+                Ok(Change::Output(row, tail))
             }
             Action::Copy(key, page) => {
                 if key != &page.key || !page.snapshot.captured {
@@ -573,7 +620,12 @@ impl Host {
         if menu.session != active.ctx.session_id
             || menu.turn != active.turn
             || menu.pending.as_ref() != Some(&active.op)
-            || menu.copy_interrupted
+            || menu.review_interrupted
+            || active
+                .op
+                .pointed
+                .as_ref()
+                .is_some_and(|pick| !pick.current(&self.state, menu))
             || match &active.op.action {
                 Action::List => false,
                 Action::Output(key) | Action::Copy(key, _) | Action::Stop(key) => {
@@ -656,11 +708,7 @@ impl Host {
         {
             return Err(STALE);
         }
-        let op = Pending {
-            id: Uuid::new_v4(),
-            action: Action::Output(key.clone()),
-            checks: Vec::new(),
-        };
+        let op = Pending::new(Action::Output(key.clone()));
         let (ctx, created) = self.jobs_context(menu.session, menu.turn, &op)?;
         if created != source.created
             || !Weak::ptr_eq(
@@ -848,11 +896,7 @@ impl Host {
         }) {
             return ShellCounts::default();
         }
-        let list = Pending {
-            id: Uuid::new_v4(),
-            action: Action::List,
-            checks: Vec::new(),
-        };
+        let list = Pending::new(Action::List);
         let Ok((ctx, _)) = self.jobs_context(self.session_id, self.state.shell_turn, &list) else {
             return ShellCounts::default();
         };

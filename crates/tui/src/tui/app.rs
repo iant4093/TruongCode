@@ -103,6 +103,7 @@ mod fork_host;
 pub(super) use fork_host::ReuseOrigin;
 #[path = "git_diff_host.rs"]
 mod git_diff_host;
+pub(in crate::tui) mod job_pointer;
 #[path = "jobs_host.rs"]
 mod jobs_host;
 #[path = "live_tabs.rs"]
@@ -140,6 +141,7 @@ mod terminals;
 pub(in crate::tui) mod update;
 #[path = "user_shell.rs"]
 mod user_shell;
+pub(in crate::tui) mod worker_pointer;
 #[path = "workers_host.rs"]
 mod workers_host;
 #[path = "workspace_host.rs"]
@@ -2012,7 +2014,13 @@ impl Host {
             Overlay::ChatCopy(menu) => menu.screen.is_none() && !menu.interrupted,
             Overlay::DirectoryCopy(menu) => menu.screen.is_none(),
             Overlay::AttachmentReview(menu) => menu.screen.is_none(),
-            Overlay::Jobs(menu) => menu.output.is_some() && menu.screen.is_none(),
+            Overlay::Workers(menu) => {
+                menu.pointer.waiting
+                    || (menu.filter_text().is_some() && !menu.visible && menu.pending.is_none())
+            }
+            Overlay::Jobs(menu) => {
+                menu.pointer.waiting || menu.output.is_some() && menu.screen.is_none()
+            }
             Overlay::Credentials(form) => !form.visible,
             Overlay::Export(menu) => {
                 menu.screen.is_none()
@@ -3522,6 +3530,8 @@ impl Host {
         self.observe_shell_review();
         self.state.discard_archive_review();
         self.prompt_history_input(&event);
+        self.interrupt_job_pointer(&event);
+        self.interrupt_worker_pointer(&event);
         if self.check_undo_frame(&event) {
             return true;
         }
@@ -3950,6 +3960,9 @@ impl Host {
                 }
             }
             if let Overlay::Workers(menu) = &mut self.state.overlay {
+                if menu.filter_text().is_some() && !matches!(event, Event::Paste(_)) {
+                    menu.disarm();
+                }
                 menu.terminal_screen = None;
             }
             if let Some(menu) = &mut self.state.skill_menu {
@@ -5285,8 +5298,23 @@ impl Host {
                         || (selected && !self.state.selection.active())
                         || dismissed;
                 }
-                self.state.handle_mouse(mouse.kind);
-                self.start_preview();
+                if matches!(self.state.overlay, Overlay::Jobs(_) | Overlay::Workers(_))
+                    && self.state.prompt_available()
+                {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    let effects = if matches!(self.state.overlay, Overlay::Workers(_)) {
+                        self.worker_mouse(mouse, blocked || selected)
+                    } else {
+                        self.job_mouse(mouse, blocked || selected)
+                    };
+                    for effect in effects {
+                        self.execute_effect(effect).await;
+                    }
+                } else {
+                    self.state.handle_mouse(mouse.kind);
+                    self.start_preview();
+                }
             }
             Event::Resize(_, _) => {
                 self.state.summary_reflow_pending = true;

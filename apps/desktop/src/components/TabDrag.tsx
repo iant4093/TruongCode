@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import { movedTabIds, type PrepareTabMove, type TabDrop, type TabMove } from '../lib/tabDrag';
+import { dragEdge, dragScroll, movedTabIds, type PrepareTabMove, type TabDrop, type TabMove } from '../lib/tabDrag';
 
 export const TAB_MOVE_HINT = 'Drag ungrouped tabs within a workspace. Pins and sections stay fixed. Shift+F10 opens tab actions.';
 
@@ -18,7 +18,7 @@ const BLOCKED = '[role="menu"], [aria-modal="true"], .composer-popup';
 
 function locate(strip: HTMLElement, move: TabMove, x: number, y: number) {
   const bounds = strip.getBoundingClientRect();
-  if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
   // Work in viewport pixels so zoom and scrolling never change the hit test.
   // Include section headings in the bounds check, even if fully collapsed.
   const rows = Array.from(strip.children) as HTMLElement[];
@@ -27,15 +27,16 @@ function locate(strip: HTMLElement, move: TabMove, x: number, y: number) {
   const lane = rows.slice(start, start + move.lane.length);
   const first = lane[0]!.getBoundingClientRect();
   const last = lane[lane.length - 1]!.getBoundingClientRect();
+  const scroll = dragEdge(bounds, 'x', x, y, first.left, last.right);
+  if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) {
+    return { drop: null, scroll };
+  }
   if ((start > 0 && x < first.left) || (start + lane.length < rows.length && x > last.right)) return;
   const row = lane.find((item) => x <= item.getBoundingClientRect().right) ?? lane[lane.length - 1]!;
   const rect = row.getBoundingClientRect();
   const drop: TabDrop = {
     id: row.dataset.tabId!, side: x < (rect.left + rect.right) / 2 ? 'before' : 'after',
   };
-  const edge = Math.min(32, bounds.width / 4);
-  const scroll = first.left < bounds.left && x < bounds.left + edge ? -1 :
-    last.right > bounds.right && x > bounds.right - edge ? 1 : 0;
   return { drop: movedTabIds(move, drop) ? drop : null, scroll };
 }
 
@@ -74,7 +75,7 @@ export function useTabDrag(prepare: PrepareTabMove | undefined, disabled: boolea
     const listeners = new AbortController();
     const options = { capture: true, signal: listeners.signal };
     let started = false;
-    let frame = 0;
+    const scroll = dragScroll(strip, 'scrollLeft', paint);
     let x = clientX, y = clientY;
     let prior: TabDrop | null | undefined;
 
@@ -86,7 +87,7 @@ export function useTabDrag(prepare: PrepareTabMove | undefined, disabled: boolea
 
     function finish(cancelled: boolean, unmount = false) {
       listeners.abort();
-      if (frame) window.cancelAnimationFrame(frame);
+      scroll.stop();
       press.current = null;
       suppressClick.current = started || cancelled;
       if (strip.hasPointerCapture?.(pointerId)) strip.releasePointerCapture(pointerId);
@@ -97,7 +98,7 @@ export function useTabDrag(prepare: PrepareTabMove | undefined, disabled: boolea
       finish(true);
     }
 
-    function paint() {
+    function paint(time?: number) {
       if (!current()) return cancel();
       const hit = gesture && locate(strip, gesture.move, x, y);
       const drop = hit?.drop ?? null;
@@ -105,14 +106,7 @@ export function useTabDrag(prepare: PrepareTabMove | undefined, disabled: boolea
         prior = drop;
         setFeedback({ ids: gesture?.move.moving ?? [], drop });
       }
-      if (frame) window.cancelAnimationFrame(frame);
-      if (hit?.scroll) {
-        frame = window.requestAnimationFrame(() => {
-          const before = strip.scrollLeft;
-          strip.scrollLeft += hit.scroll * 9;
-          if (strip.scrollLeft !== before) paint();
-        });
-      }
+      scroll.update(hit?.scroll, time);
     }
 
     function handlePointer(e: PointerEvent) {

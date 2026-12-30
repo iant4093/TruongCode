@@ -1957,19 +1957,13 @@ impl AppState {
             return;
         }
         if let Overlay::Workers(menu) = &mut self.overlay {
-            match kind {
-                MouseEventKind::ScrollUp => menu.step(false, false),
-                MouseEventKind::ScrollDown => menu.step(true, false),
-                _ => menu.disarm(),
-            }
+            // Without the painted pane and coordinates a wheel cannot select a worker.
+            menu.disarm();
             return;
         }
         if let Overlay::Jobs(menu) = &mut self.overlay {
-            match kind {
-                MouseEventKind::ScrollUp => menu.step(false, false),
-                MouseEventKind::ScrollDown => menu.step(true, false),
-                _ => menu.disarm(),
-            }
+            // Only the host has coordinates for the painted shell dialog.
+            menu.disarm();
             return;
         }
         if matches!(
@@ -2768,6 +2762,9 @@ impl AppState {
         if matches!(self.overlay, Overlay::Diagnostics(_)) {
             self.handle_diagnostic_key(key);
             return Vec::new();
+        }
+        if matches!(&self.overlay, Overlay::Workers(menu) if menu.filtering()) {
+            return self.handle_workers_key(key);
         }
         if key.kind == KeyEventKind::Press
             && key.modifiers.is_empty()

@@ -7,6 +7,10 @@ import type { ChangeEvent } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ContextMenuHost, getContextMenuRequest, hideContextMenu, openEditContextMenu, openGenericContextMenu,
+} from '../components/ContextMenu';
+import {
+  bindFieldPaste,
   copyFieldSelection,
   cutFieldSelection,
   deleteFieldRange,
@@ -25,6 +29,52 @@ import {
 } from '../lib/fieldEdit';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+it('keeps keyboard focus through unrelated notification scroll but dismisses on actual movement and user exit', () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const pane = document.body.appendChild(document.createElement('div'));
+  const anchor = pane.appendChild(document.createElement('button'));
+  const notifications = document.body.appendChild(document.createElement('div'));
+  notifications.className = 'toast-stack';
+  notifications.setAttribute('aria-live', 'polite');
+  notifications.style.position = 'fixed';
+  const open = () => {
+    act(() => { openGenericContextMenu({ x: 12, y: 50 }, anchor); });
+    expect(document.activeElement?.closest('[role="menu"]')).not.toBeNull();
+    return getContextMenuRequest()!.id;
+  };
+  try {
+    act(() => root.render(createElement(ContextMenuHost)));
+    const id = open();
+    const item = document.activeElement;
+    act(() => { notifications.dispatchEvent(new Event('scroll')); });
+    expect(getContextMenuRequest()?.id).toBe(id);
+    expect(document.activeElement).toBe(item);
+    act(() => { notifications.dispatchEvent(new WheelEvent('wheel', { deltaY: 2 })); });
+    expect(getContextMenuRequest()).toBeNull();
+    for (const dismiss of [
+      () => pane.dispatchEvent(new Event('scroll')),
+      () => anchor.focus(),
+      () => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+      () => notifications.dispatchEvent(new Event('pointerdown', { bubbles: true })),
+      () => window.dispatchEvent(new Event('blur')),
+    ]) {
+      open();
+      act(() => { dismiss(); });
+      expect(getContextMenuRequest()).toBeNull();
+    }
+    notifications.append(pane);
+    open();
+    act(() => { notifications.dispatchEvent(new Event('scroll')); });
+    expect(getContextMenuRequest()).toBeNull();
+  } finally {
+    act(() => { hideContextMenu(); root.unmount(); });
+    notifications.remove();
+    host.remove();
+    pane.remove();
+  }
+});
 
 interface FieldHarness {
   el: HTMLTextAreaElement;
@@ -121,6 +171,117 @@ afterEach(() => {
     delete (document as { execCommand?: unknown }).execCommand;
   }
   vi.restoreAllMocks();
+});
+
+describe('selection while the edit menu has focus', () => {
+  let host: Root;
+  afterEach(() => {
+    act(() => { hideContextMenu(); host.unmount(); });
+  });
+
+  // jsdom does not create trusted WebView key or clipboard events. Drive
+  // the capture handlers on the currently mounted menu only.
+  function editMenu() {
+    const { el, state } = renderControlledField('one 🦊 two');
+    const events = vi.spyOn(document, 'addEventListener');
+    host = createRoot(document.body.appendChild(document.createElement('div')));
+    act(() => host.render(createElement(ContextMenuHost)));
+    function open() {
+      el.focus();
+      el.setSelectionRange(4, 6, 'backward');
+      act(() => openEditContextMenu(el, { x: 10, y: 20 }));
+      expect(document.activeElement?.closest('#edit-context-menu')).not.toBeNull();
+    }
+    async function fire(name: string, init: Partial<KeyboardEvent> = {}) {
+      const listener = events.mock.calls.filter(([type, , capture]) => name === type && capture === true).at(-1)?.[1];
+      if (typeof listener !== 'function') throw new Error('Missing menu handler for ' + name);
+      const setData = vi.fn();
+      const preventDefault = vi.fn();
+      const event = {
+        isTrusted: true, cancelable: true, clipboardData: { setData }, preventDefault,
+        target: name === 'selectstart' ? document.body : document.activeElement, stopPropagation: vi.fn(),
+        metaKey: false, ctrlKey: false, getModifierState: () => false, ...init,
+      } as Event;
+      await act(async () => { listener.call(document, event); });
+      return { preventDefault, setData };
+    }
+    return { el, state, open, fire };
+  }
+
+  it.each(['ctrlKey', 'metaKey'] as const)('keeps the menu through %s and runs only the chosen field action', async modifier => {
+    const clipboard = installClipboard('untouched');
+    const { el, state, open, fire } = editMenu();
+    const press = (key: string, extras = {}) => fire('keydown', { key, [modifier]: true, ...extras });
+    open();
+    const menu = getContextMenuRequest();
+    await press(modifier === 'ctrlKey' ? 'Control' : 'Meta');
+    await press('a', { isComposing: true });
+    await press('c', { keyCode: 229 });
+    await press('a', { isTrusted: false });
+    await press('a', { repeat: true });
+    expect(getContextMenuRequest()).toBe(menu);
+    expect([el.selectionStart, el.selectionEnd]).toEqual([4, 6]);
+    expect((await press('c')).preventDefault).toHaveBeenCalledOnce();
+    expect(clipboard.writeText).toHaveBeenCalledExactlyOnceWith('🦊');
+    expect(document.activeElement).toBe(el);
+    open();
+    expect((await press('a')).preventDefault).toHaveBeenCalledOnce();
+    expect([el.selectionStart, el.selectionEnd]).toEqual([0, el.value.length]);
+    expect(document.activeElement).toBe(el);
+    open();
+    expect((await press('f')).preventDefault).not.toHaveBeenCalled();
+    expect(getContextMenuRequest()).toBeNull();
+    expect(state.changes).toBe(0);
+    expect(clipboard.readText).not.toHaveBeenCalled();
+  });
+
+  it('uses native clipboard data and respects a changed owner or a focus redirection', async () => {
+    const clipboard = installClipboard('untouched');
+    const { el, state, open, fire } = editMenu();
+    el.readOnly = true;
+    let revision = 0;
+    const release = bindFieldPaste(el, { owner: {}, revision: () => revision });
+    open();
+    expect((await fire('copy')).setData).toHaveBeenCalledExactlyOnceWith('text/plain', '🦊');
+    open();
+    await fire('selectstart');
+    expect([el.selectionStart, el.selectionEnd]).toEqual([0, el.value.length]);
+    open();
+    revision++;
+    expect((await fire('copy')).setData).not.toHaveBeenCalled();
+    open();
+    revision++;
+    await fire('selectstart');
+    expect([el.selectionStart, el.selectionEnd]).toEqual([4, 6]);
+    open();
+    const other = document.body.appendChild(document.createElement('input'));
+    el.addEventListener('focus', () => other.focus(), { once: true });
+    await fire('selectstart');
+    expect(document.activeElement).toBe(other);
+    expect([el.selectionStart, el.selectionEnd]).toEqual([4, 6]);
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+    expect(state.changes).toBe(0);
+    release();
+  });
+
+  it('does not copy a covered field or restore an old range after a field revision', async () => {
+    const clipboard = installClipboard('untouched');
+    const { el, open, fire } = editMenu();
+    open();
+    el.setAttribute('aria-hidden', 'true');
+    await fire('keydown', { key: 'c', metaKey: true });
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+    el.removeAttribute('aria-hidden');
+    open();
+    act(() => nativeSet(el, 'changed editor', 2));
+    await fire('keydown', { key: 'Escape' });
+    expect(document.activeElement).not.toBe(el);
+    expect([el.selectionStart, el.selectionEnd]).toEqual([2, 2]);
+    open();
+    await fire('keydown', { key: 'Escape' });
+    expect(document.activeElement).toBe(el);
+    expect([el.selectionStart, el.selectionEnd, el.selectionDirection]).toEqual([4, 6, 'backward']);
+  });
 });
 
 describe('editable target detection + labels', () => {

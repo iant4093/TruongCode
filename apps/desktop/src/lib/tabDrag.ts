@@ -91,3 +91,60 @@ export function applyTabMove(tabs: OpenTab[], move: TabMove, drop: TabDrop): Ope
   result.splice(start, move.lane.length, ...order.map((id) => byId.get(id)!));
   return result;
 }
+
+/** Hit testing and speed are in viewport pixels. A pointer just past the edge
+ * may keep scrolling, but only the caller's in-bounds hit can accept a drop. */
+export function dragEdge(
+  bounds: DOMRectReadOnly, axis: 'x' | 'y', x: number, y: number, first: number, last: number,
+) {
+  const margin = 48;
+  if (x < bounds.left - margin || x > bounds.right + margin ||
+      y < bounds.top - margin || y > bounds.bottom + margin) return;
+  const start = axis === 'x' ? bounds.left : bounds.top;
+  const end = axis === 'x' ? bounds.right : bounds.bottom;
+  const point = axis === 'x' ? x : y;
+  const size = end - start;
+  if (!(size > 0)) return;
+  const band = Math.min(size / 2, 44, Math.max(24, size * 0.12));
+  const speed = (distance: number) => 540 * Math.min(1.5, 1 - distance / band);
+  if (point < start + band && first < start) return { rate: -speed(point - start), room: start - first };
+  if (point > end - band && last > end) return { rate: speed(end - point), room: last - end };
+}
+
+/** One animation frame per gesture, independent of pointer event frequency.
+ * Recheck the owner and lane in paint before every write, including a held
+ * pointer. Preserve fractions when the WebView rounds its scroll offset. */
+export function dragScroll(
+  node: HTMLElement, offset: 'scrollLeft' | 'scrollTop', paint: (time: number) => void,
+) {
+  let frame: number | undefined, last: number | undefined;
+  let carry = 0;
+  function stop() {
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    frame = last = undefined;
+    carry = 0;
+  }
+  function update(edge: ReturnType<typeof dragEdge>, now?: number) {
+    if (!edge) return stop();
+    if (now !== undefined) {
+      const seconds = last === undefined ? 1 / 120 : Math.min(50, Math.max(0, now - last)) / 1000;
+      last = now;
+      const zoom = node.currentCSSZoom || (node.offsetWidth && node.getBoundingClientRect().width / node.offsetWidth) || 1;
+      const distance = Math.sign(edge.rate) * Math.min(edge.room, Math.abs(edge.rate) * seconds);
+      const before = node[offset];
+      const wanted = before + distance / zoom + carry;
+      node[offset] = wanted;
+      carry = wanted - node[offset];
+      if (before === node[offset] && Math.abs(carry) >= 1) return stop();
+    }
+    if (frame === undefined) {
+      const id = window.requestAnimationFrame(time => {
+        if (frame !== id) return;
+        frame = undefined;
+        paint(time);
+      });
+      frame = id;
+    }
+  }
+  return { update, stop };
+}

@@ -686,10 +686,6 @@ export function FileViewer({
     currentSource, findSource,
   );
   const pages = useTablePages(tableView, tableColumns, find.tableMatch);
-  const cellMenu = useTableCellMenu({
-    viewport: tableViewport, view: tableFind, match: pages.active, offset: pages.page.offset, file,
-    source: currentFile ? paths : null, current: copyCurrent, selection: bodySelection,
-  });
   const readingMarkdown = mode === 'preview' && previewKind === 'markdown';
   const rememberReading = readingMarkdown && copyReady && visible && paths && !findCaptureOnly && findMemory?.owns(tabs.tabs);
   const readingRevision = useMemo(() => rememberReading && file ? markdownRevision(file) : undefined,
@@ -1078,6 +1074,15 @@ export function FileViewer({
   // global palette, session picker and workspace search out of this scope.
   const [command, setCommand] = useState<FileSelectionCommand | null>(null);
   const viewerInert = suspended || !!command;
+  // Changing reads or owners can leave the same DOM and text in place.
+  const previewOwner = useMemo(() => ({}), [file, path, positionMode, mediaRefreshKey, watchEvent?.seq,
+    previewReady, sourceReady, viewerInert, expectedWorkspace, tabs?.tabs.workspace, tabs?.tabs.root]);
+  const selectionReady = !viewerInert && (!tabs || sourceReady);
+  const cellMenu = useTableCellMenu({
+    viewport: tableViewport, view: tableFind, match: pages.active, offset: pages.page.offset, file,
+    indices: pages.indices, columns: tableColumns, selectionOwner: previewOwner,
+    source: currentFile && selectionReady ? paths : null, current: copyCurrent, selection: bodySelection,
+  });
   // Fullscreen is a document-level portal. Drop it in the same render
   // that yields the viewer to another dialog, then retire the request.
   const imageFullscreen = fullscreenRequested && !viewerInert;
@@ -1452,10 +1457,11 @@ export function FileViewer({
             folders={!!onShowInFiles}
             context={suspended ? undefined : fileContext}
             revision={JSON.stringify([path, watchEvent?.seq, mediaRefreshKey])}
+            selectionOwner={previewOwner}
             blocked={loaded.truncated ? 'Switch to Source to quote complete lines from a partial file.'
               : refreshing || checkingPreview ? 'Checking this file…'
               : freshness !== 'current' ? 'Refresh the file before quoting.' : undefined}
-            ready={() => currentMarkdown() !== null}
+            ready={() => selectionReady && currentMarkdown() !== null}
             onOpenImage={paths && !loaded.truncated ? imagePath => {
               if (copyCurrent() && currentMarkdown()) onOpenFile(imagePath);
             } : undefined}
@@ -1605,9 +1611,9 @@ export function FileViewer({
             </span>
           ))}
           <span className="file-preview-table-kind">
-            <span className="file-preview-table-copied" role="status" title={cellMenu.copied ? 'Cell copied' : undefined}>
+            <span className="file-preview-table-copied" role="status" title={cellMenu.copied?.label}>
               {cellMenu.copied && <><Check size={13} aria-hidden="true" />
-                <span className="sr-only" key={cellMenu.copied}>Cell copied.</span></>}
+                <span className="sr-only" key={cellMenu.copied.id}>{cellMenu.copied.label}.</span></>}
             </span>
             {table.delimiter === '\t' ? 'TSV' : 'CSV'}
           </span>
@@ -1677,7 +1683,7 @@ export function FileViewer({
             role="region"
             aria-label={`Table preview of ${loaded.path}`}
             aria-description={cellMenu.direct
-              ? 'Hover a cell to copy, or press Enter and move with the arrow keys. Right-click a cell or use Find in file for more actions.' : undefined}
+              ? 'Hover a cell to copy, or press Enter and move with the arrow keys. Right-click a cell or use Find in file for more actions. Select All includes the header and current page only.' : undefined}
             aria-keyshortcuts={cellMenu.direct ? 'Enter' : undefined}
             data-table-copy-ready={cellMenu.direct ? '' : undefined}
             tabIndex={0}
@@ -1731,7 +1737,8 @@ export function FileViewer({
 
   function renderHtmlPreview(loaded: WorkspaceFileContent) {
     if (reader) {
-      return <HtmlReader article={article} find={find.markdown} ready={() => currentReader() !== null} />;
+      return <HtmlReader article={article} find={find.markdown} selectionOwner={previewOwner}
+        ready={() => selectionReady && currentReader() !== null} />;
     }
     const model = htmlPreviewModel(loaded.content, loaded.truncated);
     return (

@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { dragEdge, dragScroll } from '../lib/tabDrag';
 import type { PinControls } from './PinFolders';
 import { samePinTarget, type PinGesture, type PinTarget } from '../lib/pinOrder';
 
@@ -9,8 +10,8 @@ type Press = { current: () => boolean; cancel: (unmount?: boolean) => void };
 
 function locate(list: HTMLElement, target: PinTarget, x: number, y: number) {
   const bounds = list.getBoundingClientRect();
-  if (!Number.isFinite(x) || !Number.isFinite(y) || x < bounds.left || x > bounds.right ||
-      y < bounds.top || y > bounds.bottom) return;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const inside = x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
   const buttons = new Map<string, HTMLElement>();
   for (const row of list.querySelectorAll<HTMLElement>('.session-row[data-pin-move]')) {
     if (row.dataset.projectPath !== target.workspace) continue;
@@ -21,11 +22,12 @@ function locate(list: HTMLElement, target: PinTarget, x: number, y: number) {
   const first = buttons.get(target.siblings[0]!.id)?.getBoundingClientRect();
   const last = buttons.get(target.siblings.at(-1)!.id)?.getBoundingClientRect();
   if (!first || !last) return;
-  const scroll = first.top < bounds.top && y < bounds.top + 22 ? -1 :
-    last.bottom > bounds.bottom && y > bounds.bottom - 22 ? 1 : 0;
+  const scroll = dragEdge(bounds, 'y', x, y, first.top, last.bottom);
+  if (!inside && !scroll) return;
   for (const [index, member] of target.siblings.entries()) {
     const row = buttons.get(member.id);
     if (!row || row.matches(':disabled,[aria-disabled=true]')) return;
+    if (!inside) continue;
     const rect = row.getBoundingClientRect();
     if (index === target.index || y < rect.top - 1 || y > rect.bottom + 1 ||
         x < rect.left || x > rect.right) continue;
@@ -100,14 +102,14 @@ export function usePinDrag(
     const listeners = new AbortController();
     const options = { capture: true, signal: listeners.signal };
     let lifted = false;
-    let frame = 0;
+    const scroll = dragScroll(list, 'scrollTop', paint);
     let x = clientX, y = clientY;
     let previous: string | undefined;
     if (!touch) event.preventDefault();
 
     function finish(cancelled: boolean, unmount = false) {
       listeners.abort();
-      if (frame) cancelAnimationFrame(frame);
+      scroll.stop();
       press.current = null;
       suppressClick.current = lifted || cancelled;
       if (list.hasPointerCapture?.(pointerId)) list.releasePointerCapture(pointerId);
@@ -116,7 +118,7 @@ export function usePinDrag(
 
     function cancel() { finish(true); }
 
-    function paint() {
+    function paint(time?: number) {
       if (!current()) return cancel();
       const hit = locate(list, target, x, y);
       const to = hit?.to ?? '';
@@ -125,12 +127,7 @@ export function usePinDrag(
         setFeedback({ source, to, edge: hit?.index === undefined ? undefined :
           hit.index < target.index ? 'above' : 'below' });
       }
-      if (frame) cancelAnimationFrame(frame);
-      if (hit?.scroll) frame = requestAnimationFrame(() => {
-        const before = list.scrollTop;
-        list.scrollTop += hit.scroll * 9;
-        if (list.scrollTop !== before) paint();
-      });
+      scroll.update(hit?.scroll, time);
     }
 
     function handle(e: PointerEvent) {

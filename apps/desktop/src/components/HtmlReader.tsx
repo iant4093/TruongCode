@@ -1,4 +1,5 @@
-import { memo } from 'react';
+import { memo, useRef } from 'react';
+import { usePreviewSelection } from '../lib/previewSelection';
 import type { HtmlArticle, HtmlBlock } from '../lib/htmlReader';
 import type { MarkdownFindPosition } from '../lib/markdownFindLayout';
 import { FileBlockText, MarkdownHighlights } from './MarkdownFilePreview';
@@ -52,11 +53,14 @@ const ArticleText = memo(function ArticleText({ blocks }: { blocks: HtmlBlock[] 
   return <div className="md-body">{children}</div>;
 });
 
-export function HtmlReader({ article, find, ready }: {
+export function HtmlReader({ article, find, selectionOwner, ready }: {
   article: HtmlArticle | null;
   find: MarkdownFindPosition | null;
+  selectionOwner: object;
   ready: () => boolean;
 }) {
+  const root = useRef<HTMLDivElement>(null);
+  const actions = usePreviewSelection(root, selectionOwner, ready);
   return <div className="file-preview file-preview-html-reader" data-preview-kind="html">
     {article?.blocks.length ? (
       <>
@@ -64,7 +68,8 @@ export function HtmlReader({ article, find, ready }: {
           Reader skips images, styles and page layout. It may show text hidden by CSS.
         </div>
         <div className="file-preview-scroll">
-          <div className="file-preview-markdown" data-html-reader role="region" aria-label="HTML reader" tabIndex={0}>
+          <div ref={root} className="file-preview-markdown" data-html-reader role="region" aria-label="HTML reader"
+            tabIndex={0} onContextMenu={actions.context}>
             <ArticleText blocks={article.blocks} />
             {find && <MarkdownHighlights find={find} ready={ready} />}
           </div>

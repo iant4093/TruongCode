@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { adjacentTabDrop, applyTabMove, planTabMove } from '../lib/tabDrag';
+import { describe, expect, it, vi } from 'vitest';
+import { adjacentTabDrop, applyTabMove, dragEdge, dragScroll, planTabMove } from '../lib/tabDrag';
 import { sectionOwners, type TabSection, type TabSelection } from '../lib/tabSections';
 
 const project = '/work/demo';
@@ -61,4 +61,60 @@ describe('tab movement', () => {
       expect(adjacentTabDrop(move, -1)).toBeNull();
       expect(ids(applyTabMove(tabs, move, adjacentTabDrop(move, 1)!))).toBe('bacdef');
     });
+});
+
+describe('edge scrolling for tabs and pins', () => {
+  const bounds = { left: 20, right: 220, top: 20, bottom: 120 } as DOMRectReadOnly;
+
+  it('varies speed with distance, stays near the list and respects both ends of the movable group', () => {
+    const horizontal = (x: number, y = 60) => dragEdge(bounds, 'x', x, y, -20, 250);
+    expect(horizontal(176)).toBeUndefined();
+    expect(horizontal(208)).toEqual({ rate: 270, room: 30 });
+    expect(horizontal(220)).toEqual({ rate: 540, room: 30 });
+    expect(horizontal(260)).toEqual({ rate: 810, room: 30 });
+    expect(horizontal(269)).toBeUndefined();
+    expect(horizontal(8)).toEqual({ rate: -810, room: 40 });
+    expect(horizontal(8, -29)).toBeUndefined();
+    expect(dragEdge(bounds, 'x', 8, 30, 20, 500)).toBeUndefined();
+    expect(dragEdge(bounds, 'y', 130, 12, -70, 110)?.rate).toBe(-720);
+    expect(dragEdge(bounds, 'y', 130, 122, -70, 110)).toBeUndefined();
+    expect(dragEdge(bounds, 'y', 269, 132, -70, 200)).toBeUndefined();
+  });
+
+  it.each([30, 60, 120, 144])('matches elapsed time at %i Hz despite rounded offsets and dense pointer events', hz => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let index = 0;
+    vi.stubGlobal('window', {
+      requestAnimationFrame(cb: FrameRequestCallback) { frames.set(++index, cb); return index; },
+      cancelAnimationFrame(id: number) { frames.delete(id); },
+    });
+    try {
+      let pixels = 0;
+      const node = {
+        currentCSSZoom: 1.2, get scrollLeft() { return pixels; },
+        set scrollLeft(value: number) { pixels = Math.round(value); },
+      } as HTMLElement;
+      const edge = { rate: 540, room: 500 };
+      const driver = dragScroll(node, 'scrollLeft', time => driver.update(edge, time));
+      function tick(time: number) {
+        expect(frames.size).toBe(1);
+        const next = [...frames.values()][0];
+        frames.clear();
+        next(time);
+      }
+      for (let i = 0; i <= hz / 2; i++) {
+        driver.update(edge);
+        driver.update(edge);
+        tick(i * 1000 / hz);
+      }
+      expect(pixels).toBe(Math.round(540 * (0.5 + 1 / 120) / 1.2));
+      const before = pixels;
+      tick(2_000);
+      expect(pixels - before).toBeLessThanOrEqual(Math.ceil(540 * 0.05 / 1.2));
+      driver.update(undefined);
+      expect(frames.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

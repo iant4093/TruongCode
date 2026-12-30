@@ -4,6 +4,7 @@ use super::{
     Span, Style, Theme,
 };
 use crate::tui::{
+    app::job_pointer,
     markdown::{wrap_ranges, WrapMode},
     state::jobs::{Menu, OutputLayout, Page, Tail},
 };
@@ -151,18 +152,20 @@ pub(super) fn prepare(area: Rect, screen: ratatui::layout::Size, menu: &mut Menu
 pub(super) fn draw(
     frame: &mut Frame,
     area: Rect,
+    state: &crate::tui::state::AppState,
     menu: &Menu,
     theme: &Theme,
     keys: &crate::tui::keymap::ActivityHints,
-) {
+) -> Option<Box<job_pointer::Frame>> {
     let Some(rect) = geometry(area) else {
         frame.render_widget(Clear, area);
         frame.render_widget(
             Paragraph::new("Enlarge to 52×11 to review jobs. Esc closes.").style(theme.base()),
             area,
         );
-        return;
+        return None;
     };
+    let mut pointer = job_pointer::Frame::new(state, menu, frame.area().as_size(), rect);
     frame.render_widget(Clear, rect);
     let block = modal_block(
         "Background jobs · current chat".to_owned(),
@@ -270,6 +273,14 @@ pub(super) fn draw(
                 row.outcome().unwrap_or_default(),
                 row.elapsed_ms / 1000
             );
+            let cells = Span::raw(&text).width();
+            if let Some(frame) = pointer
+                .as_deref_mut()
+                .filter(|_| cells <= width && keys.select.is_some())
+            {
+                let area = Rect::new(inner.x, inner.y + lines.len() as u16, cells as u16, 1);
+                frame.add(area, i, row);
+            }
             lines.push(Line::from(Span::styled(
                 truncate_display(&text, width),
                 style,
@@ -281,13 +292,25 @@ pub(super) fn draw(
         if let Some(notice) = menu.notice {
             lines.push(Line::styled(truncate_display(notice, width), danger));
         }
-        lines.push(Line::styled(
-            keys.select.as_ref().map_or_else(
-                || "F5  Refresh    Esc  Close".to_owned(),
-                |key| format!("{key}  Output    F5  Refresh    Esc  Close"),
-            ),
-            heading,
-        ));
+        let mut controls = keys.select.as_ref().map_or_else(
+            || "F5  Refresh    Esc  Close".to_owned(),
+            |key| format!("{key}  Output    F5  Refresh    Esc  Close"),
+        );
+        if pointer
+            .as_deref()
+            .is_some_and(|frame| menu.pointer.again(frame))
+        {
+            let hint = "   Click again";
+            if Span::raw(&controls).width() + hint.len() <= width {
+                controls.push_str(hint);
+            } else if let Some(key) = &keys.select {
+                let short = format!("Click again or {key}  Output  F5  Esc");
+                if Span::raw(&short).width() <= width {
+                    controls = short;
+                }
+            }
+        }
+        lines.push(Line::styled(controls, heading));
         if menu.row().is_some_and(|r| r.can_stop()) {
             if let Some(key) = &keys.stop {
                 lines.push(Line::styled(
@@ -298,4 +321,5 @@ pub(super) fn draw(
         }
     }
     frame.render_widget(Paragraph::new(lines).style(theme.base()), inner);
+    pointer
 }

@@ -2,6 +2,7 @@
 //! text snapshot needs a separate action from the details screen.
 //! Cancellation handles and session authority never enter the display.
 use super::{AppState, Effect, NoticeKind, Overlay};
+use crate::tui::app::worker_pointer::{Choice, Frame, Pointer};
 use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_core::AgentMode;
@@ -29,6 +30,81 @@ pub(in crate::tui) struct Row {
     pub(in crate::tui) cancel: bool,
     pub(in crate::tui) requested: bool,
     pub(in crate::tui) cost: Option<String>,
+}
+
+impl Row {
+    pub(in crate::tui) fn status(&self) -> &'static str {
+        if self.requested {
+            "requested"
+        } else if self.active {
+            "running"
+        } else if self.unknown {
+            "unknown"
+        } else {
+            "inactive"
+        }
+    }
+
+    // Only the displayed columns, plus complete IDs a user can copy
+    // from Selected or Details. Never search cost, title or assignment.
+    fn matches(&self, query: &str) -> bool {
+        fn id_matches(id: Uuid, term: &str) -> bool {
+            let mut buf = [0; 36];
+            let value = id.as_hyphenated().encode_lower(&mut buf);
+            value[..8].contains(term) || value == term
+        }
+        query.split_whitespace().all(|term| {
+            id_matches(self.id, term)
+                || self
+                    .parent
+                    .map_or_else(|| "here".contains(term), |id| id_matches(id, term))
+                || self.mode.as_str().contains(term)
+                || self.status().contains(term)
+        })
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Filter {
+    text: zeroize::Zeroizing<String>,
+    editing: bool,
+    invalid: bool,
+    readable: bool,
+    origin: Option<Uuid>,
+    revision: u64,
+}
+
+impl std::fmt::Debug for Filter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerFilter").finish_non_exhaustive()
+    }
+}
+
+impl Filter {
+    fn edit(&mut self, text: Option<&str>) {
+        use zeroize::Zeroize;
+        let Some(text) = text else {
+            self.invalid = false;
+            crate::tui::palette::erase_filter_grapheme(&mut self.text);
+            return;
+        };
+        // One complete field fits even at 64 columns. Reject the whole
+        // edit instead of leaving a match from a truncated or hidden query.
+        if self.invalid || text.len() > 256 || crate::questions::has_forbidden_control(text, false)
+        {
+            self.text.zeroize();
+            self.invalid = true;
+            return;
+        }
+        self.text.push_str(text);
+        if crate::tui::editor::sensitive_line(&self.text)
+            || self.text.chars().count() > 64
+            || ratatui::text::Span::raw(self.text.as_str()).width() > 44
+        {
+            self.text.zeroize();
+            self.invalid = true;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +146,9 @@ pub struct Menu {
     pub(in crate::tui) selected: usize,
     pub(in crate::tui) page: usize,
     pub(in crate::tui) pending: Option<(Uuid, Action)>,
+    filter: Filter,
+    pub(in crate::tui) pointer: Pointer,
+    pub(in crate::tui) pointed: Option<Box<Choice>>,
     pub(in crate::tui) confirm: Option<Uuid>,
     pub(in crate::tui) details: Option<Details>,
     pub(in crate::tui) visible: bool,
@@ -79,17 +158,132 @@ pub struct Menu {
 
 impl Menu {
     pub(in crate::tui) fn filtered(&self) -> impl Iterator<Item = &Row> {
-        self.rows.iter().filter(|row| row.active == self.active)
+        let query = zeroize::Zeroizing::new(self.filter.text.to_ascii_lowercase());
+        self.rows.iter().filter(move |row| {
+            row.active == self.active
+                && !self.filter.invalid
+                && (query.is_empty() || row.matches(&query))
+        })
+    }
+
+    pub(in crate::tui) fn filtering(&self) -> bool {
+        self.filter.editing
+    }
+
+    pub(in crate::tui) fn filter_revision(&self) -> u64 {
+        self.filter.revision
+    }
+
+    pub(in crate::tui) fn filter_text(&self) -> Option<&str> {
+        (self.filter.editing || !self.filter.text.is_empty()).then_some(self.filter.text.as_str())
+    }
+
+    pub(in crate::tui) fn invalid_filter(&self) -> bool {
+        self.filter.invalid
+    }
+
+    fn select_id(&mut self, id: Option<Uuid>) {
+        let selected = self.filtered().position(|r| Some(r.id) == id).unwrap_or(0);
+        self.selected = selected;
+    }
+
+    // Reconcile a displayed status change without transferring a details
+    // view or an armed action to the next worker matching the filter.
+    pub(in crate::tui) fn reconcile_filtered(&mut self, id: Uuid) -> bool {
+        if self.filter_text().is_none() || !self.rows.iter().any(|row| row.id == id) {
+            return true;
+        }
+        self.disarm();
+        self.select_id(Some(id));
+        let keep = self.row().is_some_and(|row| row.id == id);
+        if !keep {
+            self.details = None;
+        }
+        keep
+    }
+
+    pub(in crate::tui) fn filter_painted(&mut self) {
+        self.filter.readable = self.filter.editing && self.visible;
+    }
+
+    fn change_filter(&mut self) {
+        self.disarm();
+        // Additional typed characters can arrive in the same input batch.
+        // Applying the filter and choosing a worker still need a fresh frame.
+        self.filter.readable = self.filter.editing;
+        self.filter.revision = self.filter.revision.wrapping_add(1);
+        self.pointer.wait_for_filter();
+    }
+
+    fn start_filter(&mut self) {
+        self.filter.origin = self.row().map(|row| row.id);
+        self.filter.editing = true;
+        self.change_filter();
+    }
+
+    fn finish_filter(&mut self, clear: bool) {
+        let id = if clear && self.filter.editing {
+            self.filter.origin
+        } else {
+            self.row().map(|r| r.id)
+        };
+        if clear || self.filter.text.trim().is_empty() {
+            use zeroize::Zeroize;
+            self.filter.text.zeroize();
+            self.filter.invalid = false;
+        }
+        self.filter.editing = false;
+        self.filter.origin = None;
+        self.select_id(id);
+        self.change_filter();
+    }
+
+    pub(in crate::tui) fn edit_filter(&mut self, text: Option<&str>) {
+        if !self.filter.readable
+            || !self.filter.editing
+            || self.pending.is_some()
+            || self.confirm.is_some()
+            || self.details.is_some()
+        {
+            return;
+        }
+        self.filter.edit(text);
+        self.select_id(self.filter.origin);
+        self.change_filter();
+    }
+
+    fn filter_key(&mut self, key: KeyEvent, painted: bool) {
+        let plain = key.modifiers.is_empty();
+        match key.code {
+            KeyCode::Esc if plain => self.finish_filter(true),
+            _ if !self.filter.readable => {}
+            KeyCode::Enter if plain && painted && !self.filter.invalid => self.finish_filter(false),
+            KeyCode::Backspace if plain => self.edit_filter(None),
+            KeyCode::Char('u' | 'U') if key.modifiers == KeyModifiers::CONTROL => {
+                use zeroize::Zeroize;
+                self.filter.text.zeroize();
+                self.edit_filter(None);
+            }
+            KeyCode::Char(c) if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+                self.edit_filter(Some(c.encode_utf8(&mut [0; 4])));
+            }
+            _ => {}
+        }
     }
     pub(in crate::tui) fn row(&self) -> Option<&Row> {
         self.filtered().nth(self.selected)
     }
     pub(in crate::tui) fn disarm(&mut self) {
         self.confirm = None;
+        self.pointer = Pointer::default();
+        self.filter.readable = false;
         self.visible = false;
         self.terminal_screen = None;
     }
     pub(in crate::tui) fn check_terminal_screen(&mut self, size: ratatui::layout::Size) {
+        if self.pointer.resized(size) {
+            self.disarm();
+        }
         if self.terminal_screen != Some(size) {
             self.terminal_screen = None;
         }
@@ -105,11 +299,7 @@ impl Menu {
         }
         self.rows = rows;
         self.truncated = truncated;
-        let next = self
-            .filtered()
-            .position(|row| Some(row.id) == selected)
-            .unwrap_or(0);
-        self.selected = next;
+        self.select_id(selected);
         self.disarm();
         self.details = None;
         self.notice = None;
@@ -117,9 +307,11 @@ impl Menu {
     }
     pub(in crate::tui) fn invalidate(&mut self, message: &'static str) {
         self.disarm();
+        self.pointed = None;
         self.pending = None;
         self.details = None;
         self.rows.clear();
+        self.filter = Filter::default();
         self.selected = 0;
         self.truncated = false;
         self.notice = Some(message);
@@ -167,8 +359,14 @@ impl Menu {
     fn action(&mut self, action: Action) -> Vec<Effect> {
         self.disarm();
         let id = Uuid::new_v4();
+        self.pointed = None;
         self.pending = Some((id, action));
         vec![Effect::Workers(id)]
+    }
+    pub(in crate::tui) fn pointed_inspect(&mut self, choice: Choice) -> Vec<Effect> {
+        let request = self.action(Action::Inspect(choice.row.id));
+        self.pointed = Some(Box::new(choice));
+        request
     }
     pub(in crate::tui) fn step(&mut self, down: bool, page: bool) {
         self.disarm();
@@ -203,16 +401,19 @@ impl Menu {
 }
 
 impl AppState {
+    pub(in crate::tui) fn has_workers_command(&self) -> bool {
+        self.commands
+            .iter()
+            .any(|row| row.kind == SlashCommandKind::Builtin(BuiltinCommand::Workers))
+    }
+
     pub(in crate::tui) fn typed_workers(&mut self) -> Option<Vec<Effect>> {
         let text = self.composer.text();
         if !text
             .split_whitespace()
             .next()?
             .eq_ignore_ascii_case("/workers")
-            || !self
-                .commands
-                .iter()
-                .any(|row| row.kind == SlashCommandKind::Builtin(BuiltinCommand::Workers))
+            || !self.has_workers_command()
         {
             return None;
         }
@@ -265,6 +466,9 @@ impl AppState {
             selected: 0,
             page: 1,
             pending: None,
+            filter: Filter::default(),
+            pointer: Pointer::default(),
+            pointed: None,
             confirm: None,
             details: None,
             visible: false,
@@ -277,9 +481,28 @@ impl AppState {
     }
 
     pub(in crate::tui) fn handle_workers_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let painted = Frame::reviewed(self);
+        let focused =
+            self.prompt_available() && !self.directory_blurred && !self.terminals.focused();
         let Overlay::Workers(menu) = &mut self.overlay else {
             return Vec::new();
         };
+        // An active field owns physical keys. A mapped Select or Stop
+        // must never commit a query, open a chat or begin confirmation.
+        if menu.filtering()
+            && menu.confirm.is_none()
+            && menu.details.is_none()
+            && !(key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C')))
+        {
+            self.suppress_repeat = true;
+            if key.kind == KeyEventKind::Press
+                && (key.code == KeyCode::Esc || focused && self.session_id == Some(menu.session))
+            {
+                menu.filter_key(key, painted);
+            }
+            return Vec::new();
+        }
         // The confirmation has exactly one physical accept key. Never
         // transform it, or allow panel bindings to apply to a second view.
         let key = if menu.confirm.is_some() {
@@ -331,6 +554,10 @@ impl AppState {
                 menu.disarm();
                 return Vec::new();
             }
+            if !cancel && menu.filter_text().is_some() {
+                menu.finish_filter(true);
+                return Vec::new();
+            }
             self.close_overlay();
             self.refresh_completion_overlay();
             return Vec::new();
@@ -353,6 +580,17 @@ impl AppState {
         }
         if !press || !menu.visible {
             return Vec::new();
+        }
+        if menu.details.is_none() {
+            if plain && key.code == KeyCode::Char('/') {
+                if painted {
+                    menu.start_filter();
+                }
+                return Vec::new();
+            }
+            if menu.filter_text().is_some() && !painted {
+                return Vec::new();
+            }
         }
         if menu.details.is_none() && ctrl && matches!(key.code, KeyCode::Char('a' | 'A')) {
             menu.active = !menu.active;

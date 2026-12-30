@@ -683,3 +683,395 @@ async fn pending_shell_results_stay_hidden_on_denial_blur_or_owner_change() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+fn job_position(host: &mut Host, id: &str, width: u16, height: u16) -> (u16, u16) {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut host.state))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    for y in 0..height {
+        for x in 0..width - id.len() as u16 {
+            if id
+                .chars()
+                .enumerate()
+                .all(|(i, ch)| buffer[(x + i as u16, y)].symbol() == ch.to_string())
+            {
+                return (x, y);
+            }
+        }
+    }
+    panic!("missing job {id}")
+}
+
+async fn job_click(host: &mut Host, pos: (u16, u16)) {
+    point(host, Down(Left), pos).await;
+    point(host, Up(Left), pos).await;
+}
+
+#[tokio::test]
+async fn job_click_needs_a_second_painted_selection_after_scrolling_in_both_layouts() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(0);
+        let entries: Vec<_> = (0..6)
+            .map(|index| {
+                let entry = register(host.session_id, host.runtime.workspace_root.clone());
+                entry.append_output(format!("SAMPLE_{index}\n").as_bytes());
+                entry
+            })
+            .collect();
+        submit_draft(&mut host, "/jobs").await;
+        settle(&mut host).await;
+        host.state.composer.set_text("kept");
+        let first = panel(&host).row().unwrap().key.id.clone();
+        job_position(&mut host, &first, 60, 11);
+        point(&mut host, MouseEventKind::ScrollDown, (0, 0)).await;
+        assert_eq!(panel(&host).selected, 0);
+        let start = job_position(&mut host, &first, 60, 11);
+        point(&mut host, MouseEventKind::ScrollDown, start).await;
+        assert_eq!(panel(&host).selected, 1);
+        job_position(&mut host, &first, 60, 11);
+        key(&mut host, KeyCode::End).await;
+        assert_eq!(panel(&host).selected, 5);
+        let id = panel(&host).rows[3].key.id.clone();
+        let expected = entries.iter().position(|entry| entry.id() == id).unwrap();
+        let pos = job_position(&mut host, &id, 60, 11);
+        job_click(&mut host, pos).await;
+        assert_eq!(panel(&host).selected, 3);
+        assert!(host.drain_before_redraw());
+        job_click(&mut host, pos).await;
+        key(&mut host, KeyCode::Enter).await;
+        assert!(host.job_review.is_none() && panel(&host).output.is_none());
+        let target = job_position(&mut host, &id, 60, 11);
+        assert_ne!(pos, target);
+        job_click(&mut host, target).await;
+        assert!(host.job_review.is_none() && host.state.pending_permission.is_none());
+        let painted = fork_picker::draw(&mut host, 60, 11);
+        assert!(
+            painted.contains("Click again") && !painted.contains("SAMPLE_"),
+            "{painted}"
+        );
+        point(&mut host, Down(Left), target).await;
+        assert!(host.job_review.is_none());
+        assert_eq!(job_position(&mut host, &id, 60, 11), target);
+        point(&mut host, Up(Left), target).await;
+        assert!(host.job_review.is_some());
+        settle(&mut host).await;
+        let snapshot = screen(&mut host);
+        assert!(
+            snapshot.contains(&format!("SAMPLE_{expected}")) && snapshot.contains(&id),
+            "{snapshot}"
+        );
+        assert_eq!(snapshot.matches("SAMPLE_").count(), 1);
+        assert!(panel(&host).confirm.is_none() && host.job_follow_deadline().is_none());
+        key(&mut host, KeyCode::Esc).await;
+        key(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "kept");
+        for entry in entries {
+            assert!(entry.kill_reason().is_none() && !entry.notice_claimed());
+            finish(&entry);
+        }
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+// The regular consent helper deliberately shrinks the frame. A pointer
+// request is tied to its geometry, so approve or deny it on the same screen.
+async fn answer_pointed(host: &mut Host, target: &str, answer: char) {
+    excerpt::approval(host).await;
+    let request = &host.state.pending_permission.as_ref().unwrap().request;
+    assert_eq!(request.target, target);
+    assert_eq!(request.session_id, host.session_id);
+    assert!(panel(host).owns(request));
+    let id = request.id;
+    let review = screen(host);
+    assert!(
+        review.contains(target)
+            && review.contains("permission required")
+            && review.contains("allow once")
+            && !review.contains("allow always")
+            && !review.contains("enlarge to review"),
+        "{review}"
+    );
+    key(host, KeyCode::Char(answer)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host
+            .state
+            .pending_permission
+            .as_ref()
+            .is_some_and(|modal| modal.request.id == id)
+        {
+            let event = host.events.recv().await.unwrap();
+            host.handle_agent_event(event);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn job_click_requires_fresh_permission_after_one_shot_list_approval() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("auto_resume=false\n[permissions]\nshell=\"ask\"\n");
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    let target = format!("bash_output {}", entry.id());
+    submit_draft(&mut host, "/jobs").await;
+    consent(&mut host, "bash_output list", 'y').await;
+    consent(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    let pos = job_position(&mut host, entry.id(), 104, 26);
+    job_click(&mut host, pos).await;
+    assert!(host.job_review.is_none() && host.state.pending_permission.is_none());
+    assert!(screen(&mut host).contains("Click again"));
+    job_click(&mut host, pos).await;
+    answer_pointed(&mut host, &target, 'n').await;
+    settle(&mut host).await;
+    assert!(screen(&mut host).contains("Shell access was denied."));
+    assert!(panel(&host).rows.is_empty() && panel(&host).output.is_none());
+    key(&mut host, KeyCode::F(5)).await;
+    consent(&mut host, "bash_output list", 'y').await;
+    consent(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    assert_eq!(job_position(&mut host, entry.id(), 104, 26), pos);
+    job_click(&mut host, pos).await;
+    assert!(screen(&mut host).contains("Click again"));
+    job_click(&mut host, pos).await;
+    // Even a yes after a round-trip through a narrow frame is stale.
+    consent(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    assert!(screen(&mut host).contains("Job changed."));
+    assert!(panel(&host).rows.is_empty() && panel(&host).output.is_none());
+    key(&mut host, KeyCode::F(5)).await;
+    consent(&mut host, "bash_output list", 'y').await;
+    consent(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    assert_eq!(job_position(&mut host, entry.id(), 104, 26), pos);
+    job_click(&mut host, pos).await;
+    assert!(screen(&mut host).contains("Click again"));
+    job_click(&mut host, pos).await;
+    answer_pointed(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    assert!(panel(&host).output.is_some() && host.job_follow_deadline().is_none());
+    assert!(entry.kill_reason().is_none() && !entry.notice_claimed());
+    assert!(provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn stale_hidden_held_partial_or_dragged_job_rows_cannot_open_output() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "held",
+        "missing-down",
+        "drag",
+        "moved",
+        "resize",
+        "hidden",
+        "partial",
+        "blur",
+        "paste",
+        "identity",
+        "epoch",
+        "layout",
+        "denied",
+        "archive",
+        "claim",
+        "finished",
+        "mouse-off",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        let entry = register(host.session_id, host.runtime.workspace_root.clone());
+        submit_draft(&mut host, "/jobs").await;
+        settle(&mut host).await;
+        let pos = job_position(&mut host, entry.id(), 104, 26);
+        job_click(&mut host, pos).await;
+        assert!(screen(&mut host).contains("Click again"));
+        if case != "missing-down" {
+            point(&mut host, Down(Left), pos).await;
+        }
+        match case {
+            "held" => key(&mut host, KeyCode::Enter).await,
+            "missing-down" => {}
+            "drag" => point(&mut host, MouseEventKind::Drag(Left), pos).await,
+            "moved" => point(&mut host, MouseEventKind::Moved, pos).await,
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(100, 27)).await;
+            }
+            "hidden" => {
+                assert!(fork_picker::draw(&mut host, 38, 9).contains("Enlarge"));
+                screen(&mut host);
+            }
+            "partial" => {
+                let Overlay::Jobs(menu) = &mut host.state.overlay else {
+                    unreachable!()
+                };
+                menu.rows[0].elapsed_ms = i64::MAX;
+                let clipped = job_position(&mut host, entry.id(), 52, 11);
+                for _ in 0..2 {
+                    job_click(&mut host, clipped).await;
+                    assert!(!fork_picker::draw(&mut host, 52, 11).contains("Click again"));
+                }
+            }
+            "blur" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                host.handle_terminal_event(Event::FocusGained).await;
+                screen(&mut host);
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("ignored".into()))
+                    .await;
+            }
+            "identity" => {
+                let Overlay::Jobs(menu) = &mut host.state.overlay else {
+                    unreachable!()
+                };
+                menu.rows[0].key.notification = Uuid::new_v4();
+            }
+            "epoch" => host.state.transcript_epoch += 1,
+            "layout" => host.state.mini_replay = Some(0),
+            "denied" => narrow_jobs(&mut host, &fixture, &entry, "item"),
+            "archive" => narrow_jobs(&mut host, &fixture, &entry, "archive"),
+            "claim" => assert!(entry.claim_notice()),
+            "finished" => {
+                entry.finish(ShellCompletion {
+                    status: ShellStatus::Exited,
+                    exit_code: Some(42),
+                    signal: None,
+                    completed_at: opencode_core::now_millis(),
+                });
+            }
+            "mouse-off" => host.state.view.mouse_capture = false,
+            _ => unreachable!(),
+        }
+        point(&mut host, Up(Left), pos).await;
+        assert!(
+            host.job_review.is_none() && host.state.pending_permission.is_none(),
+            "{case}"
+        );
+        assert!(
+            panel(&host).output.is_none() && panel(&host).confirm.is_none(),
+            "{case}"
+        );
+        assert!(host.job_follow_deadline().is_none() && entry.kill_reason().is_none());
+        assert_eq!(entry.notice_claimed(), case == "claim");
+        finish(&entry);
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn job_click_authorization_cannot_read_a_changed_or_interrupted_snapshot() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "resize", "paste", "finished", "denied", "epoch", "layout", "redraw",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        let entry = register(host.session_id, host.runtime.workspace_root.clone());
+        entry.append_output(b"UNREVIEWED_LINE\n");
+        submit_draft(&mut host, "/jobs").await;
+        settle(&mut host).await;
+        let pos = job_position(&mut host, entry.id(), 104, 26);
+        job_click(&mut host, pos).await;
+        assert!(screen(&mut host).contains("Click again"));
+        job_click(&mut host, pos).await;
+        assert!(host.job_review.is_some());
+        let decision = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(decision, Background::Jobs { allowed: true, .. }));
+        match case {
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(98, 28)).await;
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("ignored".into()))
+                    .await;
+            }
+            "finished" => {
+                entry.finish(ShellCompletion {
+                    status: ShellStatus::Exited,
+                    exit_code: Some(37),
+                    signal: None,
+                    completed_at: opencode_core::now_millis(),
+                });
+            }
+            "denied" => narrow_jobs(&mut host, &fixture, &entry, "list"),
+            "epoch" => host.state.transcript_epoch += 1,
+            "layout" => host.state.mini_replay = Some(0),
+            "redraw" => {
+                fork_picker::draw(&mut host, 98, 28);
+            }
+            _ => unreachable!(),
+        }
+        host.handle_background(decision).await;
+        let screen = screen(&mut host);
+        assert!(
+            screen.contains("Job changed.") && !screen.contains("UNREVIEWED_LINE"),
+            "{case}: {screen}"
+        );
+        assert!(
+            panel(&host).output.is_none()
+                && !entry.notice_claimed()
+                && entry.kill_reason().is_none()
+        );
+        finish(&entry);
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn job_click_and_scroll_require_the_current_chat_pane_even_at_the_same_terminal_size() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    entry.append_output("bounded row\n".repeat(32).as_bytes());
+    submit_draft(&mut host, "/jobs").await;
+    settle(&mut host).await;
+    let full = job_position(&mut host, entry.id(), 112, 16);
+    job_click(&mut host, full).await;
+    assert!(fork_picker::draw(&mut host, 112, 16).contains("Click again"));
+    point(&mut host, Down(Left), full).await;
+    let (dock, _receiver) = crate::tui::terminal_pane::Panel::docked_fixture();
+    host.state.terminals = dock;
+    point(&mut host, Up(Left), full).await;
+    assert!(host.job_review.is_none() && panel(&host).output.is_none());
+    let docked = job_position(&mut host, entry.id(), 112, 16);
+    job_click(&mut host, docked).await;
+    assert!(fork_picker::draw(&mut host, 112, 16).contains("Click again"));
+    job_click(&mut host, docked).await;
+    settle(&mut host).await;
+    assert!(fork_picker::draw(&mut host, 112, 16).contains("bounded row"));
+    let offset = panel(&host).offset;
+    assert!(offset > 0);
+    point(&mut host, MouseEventKind::ScrollUp, (0, 0)).await;
+    assert_eq!(panel(&host).offset, offset);
+    fork_picker::draw(&mut host, 112, 16);
+    point(&mut host, MouseEventKind::ScrollUp, docked).await;
+    assert_eq!(panel(&host).offset, offset - 1);
+    assert!(host.job_follow_deadline().is_none() && host.job_review.is_none());
+    assert!(host.state.terminals.shutdown().await);
+    assert!(entry.kill_reason().is_none() && !entry.notice_claimed());
+    assert!(provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}

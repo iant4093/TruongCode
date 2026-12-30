@@ -2,6 +2,7 @@
 //! timings and an explicitly requested, filtered snapshot. It never holds
 //! command arguments, environment values, process handles or paths to logs.
 use super::{AppState, Effect, NoticeKind, Overlay};
+use crate::tui::app::job_pointer::{Choice, Pointer};
 use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_core::{background_shells::ShellStatus, PermissionAction, PermissionRequest};
@@ -70,6 +71,18 @@ pub(in crate::tui) struct Pending {
     pub(in crate::tui) id: Uuid,
     pub(in crate::tui) action: Action,
     pub(in crate::tui) checks: Vec<(Uuid, String)>,
+    pub(in crate::tui) pointed: Option<Box<Choice>>,
+}
+
+impl Pending {
+    pub(in crate::tui) fn new(action: Action) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            action,
+            checks: Vec::new(),
+            pointed: None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -127,7 +140,8 @@ pub struct Menu {
     pub(in crate::tui) output: Option<Tail>,
     pub(in crate::tui) layout: Option<Arc<OutputLayout>>,
     pub(in crate::tui) reviewed: Option<Page>,
-    pub(in crate::tui) copy_interrupted: bool,
+    pub(in crate::tui) pointer: Pointer,
+    pub(in crate::tui) review_interrupted: bool,
     pub(in crate::tui) screen: Option<Size>,
     pub(in crate::tui) focused: bool,
     pub(in crate::tui) follow: Option<Instant>,
@@ -158,7 +172,8 @@ impl Menu {
             output: None,
             layout: None,
             reviewed: None,
-            copy_interrupted: false,
+            pointer: Pointer::default(),
+            review_interrupted: false,
             screen: None,
             focused: true,
             follow: None,
@@ -184,6 +199,7 @@ impl Menu {
     }
 
     pub(in crate::tui) fn disarm(&mut self) {
+        self.pointer = Pointer::default();
         self.reviewed = None;
         self.confirm = None;
         self.screen = None;
@@ -191,7 +207,13 @@ impl Menu {
     }
 
     pub(in crate::tui) fn check_screen(&mut self, size: Size) {
-        if self.screen.is_some_and(|painted| painted != size) {
+        if self.screen.is_some_and(|painted| painted != size)
+            || self
+                .pending
+                .as_ref()
+                .and_then(|op| op.pointed.as_deref())
+                .is_some_and(|pick| pick.screen() != size)
+        {
             self.interrupt();
         }
     }
@@ -203,25 +225,36 @@ impl Menu {
         if self
             .pending
             .as_ref()
-            .is_some_and(|op| matches!(op.action, Action::Copy(..)))
+            .is_some_and(|op| op.pointed.is_some() || matches!(op.action, Action::Copy(..)))
         {
-            self.copy_interrupted = true;
+            self.review_interrupted = true;
         }
     }
 
     fn begin(&mut self, action: Action) -> Vec<Effect> {
         self.disarm();
-        self.copy_interrupted = false;
+        self.review_interrupted = false;
         self.notice = None;
         self.output = None;
         self.offset = 0;
-        let id = Uuid::new_v4();
-        self.pending = Some(Pending {
-            id,
-            action,
-            checks: Vec::new(),
-        });
+        let op = Pending::new(action);
+        let id = op.id;
+        self.pending = Some(op);
         vec![Effect::Jobs(id)]
+    }
+
+    pub(in crate::tui) fn request_output(&mut self, pointed: Option<Box<Choice>>) -> Vec<Effect> {
+        let Some(row) = self.row() else {
+            return Vec::new();
+        };
+        if pointed.as_ref().is_some_and(|target| &target.row != row) {
+            return Vec::new();
+        }
+        let effects = self.begin(Action::Output(row.key.clone()));
+        if let Some(op) = &mut self.pending {
+            op.pointed = pointed;
+        }
+        effects
     }
 
     pub(in crate::tui) fn step(&mut self, down: bool, page: bool) {
@@ -399,7 +432,7 @@ impl AppState {
             && (key.code == KeyCode::Enter && menu.output.is_none() || key.code == KeyCode::F(5))
         {
             self.suppress_repeat = true;
-            return menu.begin(Action::Output(row.key.clone()));
+            return menu.request_output(None);
         }
         if plain && key.code == KeyCode::Char('o') {
             if let Some(page) = menu.reviewed.as_ref().filter(|page| {

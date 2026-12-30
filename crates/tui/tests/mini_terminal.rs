@@ -4153,6 +4153,205 @@ async fn terminal_worker_activity_follows_the_running_child_after_launch_and_sto
 }
 
 #[test]
+fn terminal_worker_filter_only_uses_visible_metadata_and_requires_new_input_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut command, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let owner = db.get_session(id).unwrap().unwrap();
+        let parent = db
+            .create_session(
+                &NewSession::new(owner.workspace_path.clone(), "fixture")
+                    .with_parent_id(id)
+                    .with_title("FILTER_PRIVATE_PARENT"),
+            )
+            .unwrap()
+            .id;
+        let leaf = db
+            .create_session(
+                &NewSession::new(owner.workspace_path, "fixture")
+                    .with_parent_id(parent)
+                    .with_mode(opencode_core::AgentMode::Explore)
+                    .with_title("FILTER_PRIVATE_TITLE"),
+            )
+            .unwrap()
+            .id;
+        db.append_message(&Message::text(
+            leaf,
+            Role::Assistant,
+            "FILTER_PRIVATE_REPLY",
+            1000,
+        ))
+        .unwrap();
+        let before = db.load_messages(id).unwrap();
+        command.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        let selected = format!("Selected  {leaf}");
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/workers\r");
+        screen.wait(
+            &mut term,
+            &["Inactive (2)", "/  Filter", &format!("Selected  {parent}")],
+        );
+        term.send(b"/");
+        screen.check(
+            &mut term,
+            &["ID, parent, mode or status", "Enter  Apply filter"],
+            &["Open read-only", "Review stop", "F2 Terminals"],
+        );
+        term.send("\x1b[200~EXPLOREe\u{301}\x1b[201~".as_bytes());
+        screen.check(&mut term, &["No matching workers."], &["Selected  "]);
+        term.send(b"\x7f");
+        screen.check(
+            &mut term,
+            &["Inactive (1 of 2)", "Filter    EXPLORE", &selected],
+            &["No matching", "Open read-only"],
+        );
+        term.send(b"\r\r");
+        screen.check(
+            &mut term,
+            &[&selected, "/  Edit", "Tab  Details"],
+            &["Apply filter", "Worker details"],
+        );
+        term.send(b"\t");
+        screen.check(
+            &mut term,
+            &["Worker details", &leaf.to_string(), &parent.to_string()],
+            &["Worker transcript", "FILTER_PRIVATE"],
+        );
+        term.send(b"\x1b");
+        screen.wait(&mut term, &[&selected, "/  Edit"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &[&selected, "Inactive (2)", "/  Filter"],
+            &["EXPLORE"],
+        );
+        term.send(b"/");
+        screen.wait(&mut term, &["Enter  Apply filter"]);
+        term.send(b"\x1b[200~next\n/exit\x1b[201~");
+        screen.check(&mut term, &["Filter rejected"], &["Selected  ", "/exit"]);
+        term.send(b"\x1b");
+        screen.wait(&mut term, &[&selected, "/  Filter"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["RECENT_REPLY"],
+            &["Selected  ", "Worker details"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(db.load_messages(leaf).unwrap().len(), 1);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("FILTER_PRIVATE"));
+        let public = Pty::primary(&term.bytes);
+        for text in [
+            "Apply filter",
+            "Filter rejected",
+            "EXPLORE",
+            &leaf.to_string(),
+        ] {
+            assert!(!public.contains(text), "{text}");
+        }
+    }
+}
+
+#[test]
+fn terminal_worker_pointer_requires_the_selected_uuid_and_inspects_only_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut command, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let owner = db.get_session(id).unwrap().unwrap();
+        let child = |parent| {
+            db.create_session(
+                &NewSession::new(owner.workspace_path.clone(), "fixture")
+                    .with_parent_id(parent)
+                    .with_title("PRIVATE_WORKER_TITLE"),
+            )
+            .unwrap()
+            .id
+        };
+        let parent = child(id);
+        let leaf = child(parent);
+        db.append_message(&Message::text(
+            leaf,
+            Role::Assistant,
+            "PRIVATE_WORKER_TEXT",
+            1000,
+        ))
+        .unwrap();
+        let before = db.load_messages(id).unwrap();
+        command.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/workers\r");
+        let selected = format!("Selected  {leaf}");
+        let prefix = &leaf.to_string()[..8];
+        screen.check(
+            &mut term,
+            &[
+                "Workers · current chat",
+                &format!("Selected  {parent}"),
+                prefix,
+            ],
+            &["Click again", &selected],
+        );
+        let contents = screen.parser.screen().contents();
+        let (x, y) = contents
+            .lines()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let (before, _) = line.split_once(&format!("{prefix}  "))?;
+                Some((ratatui::text::Span::raw(before).width() + 1, y + 1))
+            })
+            .unwrap();
+        let click = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
+        term.send(click.as_bytes());
+        screen.check(
+            &mut term,
+            &[&selected, "Click again for details"],
+            &["Worker details", "Worker transcript", "Stop this"],
+        );
+        term.send(click.as_bytes());
+        screen.check(
+            &mut term,
+            &[
+                "Worker details",
+                &leaf.to_string(),
+                &parent.to_string(),
+                &id.to_string(),
+                "Tab/Esc  Back",
+            ],
+            &["Worker transcript", "Stop this", "PRIVATE_WORKER"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &[&selected], &["Click again", "Worker details"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["RECENT_REPLY"], &[&selected, "Worker details"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(db.load_messages(leaf).unwrap().len(), 1);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_WORKER"));
+        let public = Pty::primary(&term.bytes);
+        assert!(
+            !public.contains("Worker details")
+                && !public.contains(&leaf.to_string())
+                && !public.contains("Click again")
+        );
+    }
+}
+
+#[test]
 fn worker_details_keep_exact_ancestry_and_history_private_in_both_layouts() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

@@ -101,6 +101,32 @@ impl SqliteRepository {
         self.create_configured_session(new, agent, None, Some((&new.model_id, effort)), Some(name))
     }
 
+    /// Rename the reviewed conversation only if its name still points
+    /// to that same active root. Renaming never changes the launch name.
+    pub fn rename_reviewed_named_session(
+        &self,
+        name: &SessionName,
+        expected: &SessionRecord,
+        title: &str,
+    ) -> Result<Option<SessionRecord>, StorageError> {
+        if expected.workspace_path.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row = match name.lookup(&tx, &expected.workspace_path) {
+            Ok(Some(row)) => row,
+            Ok(None) | Err(StorageError::SessionNameUnavailable) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !Self::matches_title_review(&row, expected) {
+            return Ok(None);
+        }
+        let changed = Self::apply_title(&tx, row, title)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Delete an explicitly confirmed local root. Claim lookup and the
     /// descendant scope check share the same reserved writer. Return the
     /// permanent ID for receipts, even though the name is now available.
@@ -147,6 +173,20 @@ impl SessionName {
         db: &Connection,
         workspace: &str,
     ) -> Result<Option<SessionRecord>, StorageError> {
+        let Some(uuid) = self.claimed_id(db)? else {
+            return Ok(None);
+        };
+        let session = select_session(db, uuid)?
+            .filter(|row| {
+                row.id == uuid && row.workspace_path == workspace && row.parent_id.is_none()
+            })
+            .ok_or(StorageError::SessionNameUnavailable)?;
+        Ok(Some(session))
+    }
+
+    // This selects only a pointer. The caller must verify the workspace and
+    // root in the same snapshot before returning any row, including the ID.
+    pub(crate) fn claimed_id(&self, db: &Connection) -> Result<Option<Uuid>, StorageError> {
         if db.is_readonly(rusqlite::MAIN_DB)? && !db.table_exists(None, "session_names")? {
             return Ok(None);
         }
@@ -162,14 +202,10 @@ impl SessionName {
         };
         let uuid = parse_uuid("session_names.session_id", &id)
             .map_err(|_| StorageError::SessionNameUnavailable)?;
-        let session = select_session(db, uuid)?
-            .filter(|row| {
-                row.id.to_string() == id
-                    && row.workspace_path == workspace
-                    && row.parent_id.is_none()
-            })
-            .ok_or(StorageError::SessionNameUnavailable)?;
-        Ok(Some(session))
+        if uuid.to_string() != id {
+            return Err(StorageError::SessionNameUnavailable);
+        }
+        Ok(Some(uuid))
     }
 }
 
@@ -319,6 +355,50 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert!(list(0, 100).unwrap().is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn named_rename_is_bound_to_the_same_claim_and_review_at_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let other = SqliteRepository::open(&path).unwrap();
+        let name = "ses_focus".parse().unwrap();
+        let spec = NewSession::new("/work", "local").with_title("original");
+        let row = db.create_named_session(&spec, None, &name).unwrap();
+        let second = other.create_session(&spec).unwrap();
+        let bind = |id: Uuid| {
+            other
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE session_names SET session_id=?1 WHERE name='ses_focus'",
+                    [id.to_string()],
+                )
+                .unwrap()
+        };
+        let attempt = || {
+            db.rename_reviewed_named_session(&name, &row, "edited")
+                .unwrap()
+        };
+        assert_eq!(bind(second.id), 1);
+        assert!(attempt().is_none());
+        assert_eq!(db.get_session(second.id).unwrap(), Some(second));
+        assert_eq!(db.get_session(row.id).unwrap().as_ref(), Some(&row));
+        assert_eq!(bind(row.id), 1);
+        other.set_session_archived(row.id, true).unwrap();
+        assert!(attempt().is_none());
+        other.set_session_archived(row.id, false).unwrap();
+        let changed = other.update_session_title(row.id, "elsewhere").unwrap();
+        assert!(attempt().is_none());
+        assert_eq!(db.get_session(row.id).unwrap().as_ref(), Some(&changed));
+        let edited = db
+            .rename_reviewed_named_session(&name, &changed, "edited")
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.id, row.id);
+        assert!(edited.updated_at > changed.updated_at);
+        assert_eq!(other.named_session(&name, "/work").unwrap(), Some(edited));
     }
 
     #[test]

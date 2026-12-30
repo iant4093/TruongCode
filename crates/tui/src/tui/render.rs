@@ -156,6 +156,14 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     }
     state.retire_changed_queue();
     let start = Instant::now();
+    let previous_workers = match &mut state.overlay {
+        Overlay::Workers(menu) => menu.pointer.frame.take(),
+        _ => None,
+    };
+    let previous_jobs = match &mut state.overlay {
+        Overlay::Jobs(menu) => menu.pointer.frame.take(),
+        _ => None,
+    };
     let previous_palette = state.palette_pointer.frame.take();
     let previous_agent = state
         .agent_menu
@@ -166,6 +174,12 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         menu.pointer.finish_frame(previous_agent);
     }
     state.palette_pointer.finish_frame(previous_palette);
+    if let Overlay::Jobs(menu) = &mut state.overlay {
+        menu.pointer.finish_frame(previous_jobs);
+    }
+    if let Overlay::Workers(menu) = &mut state.overlay {
+        menu.pointer.finish_frame(previous_workers);
+    }
     // Apply monochrome to every cell. Color modes leave the embedded
     // terminal's palette and ANSI attributes up to the running program.
     let mono = state.monochrome();
@@ -888,6 +902,12 @@ fn draw_chat(
     if let Overlay::Queue(menu) = &mut state.overlay {
         menu.pointer = modals.queue_list;
     }
+    if let Overlay::Jobs(menu) = &mut state.overlay {
+        menu.pointer.frame = modals.job_list;
+    }
+    if let Overlay::Workers(menu) = &mut state.overlay {
+        menu.pointer.frame = modals.worker_list;
+    }
     if let Overlay::Fork(menu) = &mut state.overlay {
         menu.pointer.bind(modals.fork_list);
     }
@@ -1172,6 +1192,8 @@ struct ModalLayout {
     queue_labels: super::queue::Labels,
     queue_list: Option<Box<super::queue::pointer::Frame>>,
     fork_list: Option<Box<super::fork_picker::pointer::Paint>>,
+    job_list: Option<Box<super::app::job_pointer::Frame>>,
+    worker_list: Option<Box<super::app::worker_pointer::Frame>>,
     composer_area: Rect,
     composer_targets: Option<Box<ComposerTargets>>,
     status: StatusTargets,
@@ -1235,6 +1257,8 @@ fn draw_frame(
                 queue_labels: Default::default(),
                 queue_list: None,
                 fork_list: None,
+                job_list: None,
+                worker_list: None,
                 composer_area: Rect::default(),
                 composer_targets: None,
                 status: StatusTargets::default(),
@@ -5052,7 +5076,12 @@ fn footer_with_hint(
         Overlay::Diff(_) => add_key_hint(&mut spans, "Esc", "close review", theme),
         Overlay::Workers(menu) => {
             let keys = super::keymap::Activity::Workers.hints(&state.keymap);
-            if menu.confirm.is_some() {
+            if menu.filtering() {
+                if !menu.invalid_filter() {
+                    add_key_hint(&mut spans, "Enter", "apply filter", theme);
+                }
+                add_key_hint(&mut spans, "Ctrl+U", "reset", theme);
+            } else if menu.confirm.is_some() {
                 add_key_hint(&mut spans, "Ctrl+Y", "request stop", theme);
             } else if menu
                 .details
@@ -5077,7 +5106,8 @@ fn footer_with_hint(
                 if state.activity_switch_available() {
                     add_key_hint(&mut spans, "← →", "jobs", theme);
                 }
-                add_key_hint(&mut spans, "Ctrl+A", "filter", theme);
+                add_key_hint(&mut spans, "/", "filter", theme);
+                add_key_hint(&mut spans, "Ctrl+A", "status", theme);
                 add_key_hint(&mut spans, "F5", "refresh", theme);
                 if menu.row().is_some_and(|row| row.cancel) {
                     if let Some(key) = &keys.stop {
@@ -5085,7 +5115,14 @@ fn footer_with_hint(
                     }
                 }
             }
-            add_key_hint(&mut spans, "Esc", "back", theme);
+            let clear =
+                menu.filter_text().is_some() && menu.details.is_none() && menu.confirm.is_none();
+            add_key_hint(
+                &mut spans,
+                "Esc",
+                if clear { "clear filter" } else { "back" },
+                theme,
+            );
         }
         Overlay::Jobs(menu) => {
             let keys = super::keymap::Activity::Jobs.hints(&state.keymap);
@@ -6568,6 +6605,8 @@ fn render_modal_overlays(
     let mut navigation = None;
     let mut agent_page = None;
     let mut fork_list = None;
+    let mut job_list = None;
+    let mut worker_list = None;
     let mut painted_skill = None;
     let mut queue_list = None;
     let mut media = None;
@@ -6624,20 +6663,26 @@ fn render_modal_overlays(
         Overlay::Media(menu) => {
             media = media::render_browser(frame, area, menu, theme, state, dock);
         }
-        Overlay::Jobs(menu) => jobs::draw(
-            frame,
-            area,
-            menu,
-            theme,
-            &super::keymap::Activity::Jobs.hints(&state.keymap),
-        ),
-        Overlay::Workers(menu) => workers::draw(
-            frame,
-            area,
-            menu,
-            theme,
-            &super::keymap::Activity::Workers.hints(&state.keymap),
-        ),
+        Overlay::Jobs(menu) => {
+            job_list = jobs::draw(
+                frame,
+                area,
+                state,
+                menu,
+                theme,
+                &super::keymap::Activity::Jobs.hints(&state.keymap),
+            );
+        }
+        Overlay::Workers(menu) => {
+            worker_list = workers::draw(
+                frame,
+                area,
+                state,
+                menu,
+                theme,
+                &super::keymap::Activity::Workers.hints(&state.keymap),
+            );
+        }
         Overlay::ToolOutput(_) => {}
         Overlay::UsageHistory(menu) => usage::draw(frame, area, menu, state, theme),
         Overlay::Overview(menu) => overview = sidebar::drawer(frame, area, state, menu, theme),
@@ -6770,6 +6815,8 @@ fn render_modal_overlays(
         queue_labels: Default::default(),
         queue_list,
         fork_list,
+        job_list,
+        worker_list,
         composer_area: Rect::default(),
         composer_targets: None,
         status: StatusTargets::default(),

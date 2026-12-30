@@ -498,3 +498,91 @@ async fn shell_completion_does_not_submit_behind_exit_or_on_staying_in_either_la
         server.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_job_pointer_highlights_before_requesting_one_private_snapshot_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = root.join("project");
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), project.clone());
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.global_config,
+            "auto_resume=false\n[permissions]\nshell=\"allow\"\n",
+        )
+        .unwrap();
+        let command = "cat sample; n=0; while [ ! -e finish ] && [ $n -lt 300 ]; do \
+            sleep 0.05; n=$((n+1)); done; cat finish";
+        let cassette = root.join("pointer.jsonl");
+        fs::write(
+            &cassette,
+            approval_cassette("bash", serde_json::json!({"command":command})),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = Pty::launch_mode(root, server.base_url(), &[mode], None, None);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        fs::write(project.join("sample"), "PRIVATE_CLICK_ROW\n").unwrap();
+        term.send(b"review this command\r");
+        screen.wait(&mut term, &["bash · running", "Ctrl+B", "output <1 KiB"]);
+        term.send(b"\x02");
+        screen.wait(&mut term, &["All done", "1 shell", "● ready"]);
+        term.send(b"/jobs\r");
+        screen.check(
+            &mut term,
+            &["Shell ID", "› sh_", "running"],
+            &["PRIVATE_CLICK_ROW", "Click again", "output snapshot"],
+        );
+        let contents = screen.parser.screen().contents();
+        let (x, y) = contents
+            .lines()
+            .enumerate()
+            .find_map(|(i, line)| {
+                let (prefix, _) = line.split_once("› sh_")?;
+                Some((ratatui::text::Span::raw(prefix).width() + 3, i + 1))
+            })
+            .unwrap();
+        let click = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
+        term.send(click.as_bytes());
+        screen.check(
+            &mut term,
+            &["› sh_", "Click again"],
+            &["PRIVATE_CLICK_ROW", "output snapshot", "Stop this shell"],
+        );
+        term.send(click.as_bytes());
+        screen.check(
+            &mut term,
+            &["PRIVATE_CLICK_ROW", "output snapshot"],
+            &["Following output", "Stop this shell"],
+        );
+        fs::write(project.join("finish"), "FINAL_CLICK_ROW\n").unwrap();
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Shell ID", "› sh_"],
+            &["PRIVATE_CLICK_ROW", "FINAL_CLICK_ROW", "Click again"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["● ready", "1 shell result"],
+            &["Shell ID", "FINAL_CLICK_ROW"],
+        );
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "PRIVATE_CLICK_ROW",
+            "FINAL_CLICK_ROW",
+            "Shell ID",
+            "Click again",
+            "output snapshot",
+        ] {
+            assert!(!public.contains(hidden));
+        }
+        server.shutdown().await;
+    }
+}

@@ -1,7 +1,9 @@
 //! Independent forks and worker sessions have different ownership rules.
 use opencode_core::{now_millis, Message, MessagePart, Role};
 use opencode_storage::{
-    fork_origin::{read_session_lineage, ForkBoundary, ForkCopy, ForkOrigin},
+    fork_origin::{
+        read_named_session_lineage, read_session_lineage, ForkBoundary, ForkCopy, ForkOrigin,
+    },
     repository::{NewSession, SessionRecord, SqliteRepository, StorageError},
 };
 use rusqlite::{Connection, OpenFlags};
@@ -302,4 +304,56 @@ fn a_failure_writing_either_the_link_or_the_copy_rolls_back_both() {
             .unwrap();
         assert_eq!(count, 0);
     }
+}
+
+#[test]
+fn named_lineage_uses_one_local_snapshot_and_never_reads_transcript_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lineage.db");
+    let name = "ses_root".parse().unwrap();
+    let lookup = |workspace: &str| read_named_session_lineage(&path, &name, workspace).unwrap();
+    assert!(lookup(HERE).is_none() && !path.exists());
+    let db = SqliteRepository::open(&path).unwrap();
+    let src = db
+        .create_named_session(&NewSession::new(HERE, "model"), None, &name)
+        .unwrap();
+    db.append_message(&Message::text(src.id, Role::User, "private", now_millis()))
+        .unwrap();
+    let source = db.get_session(src.id).unwrap().unwrap();
+    let child = db
+        .create_session(&NewSession::new(HERE, "model").with_parent_id(src.id))
+        .unwrap();
+    let fork = db
+        .fork_session_copy(&source, "private title", None, false)
+        .unwrap()
+        .session;
+    db.set_session_archived(src.id, true).unwrap();
+    let raw = Connection::open(&path).unwrap();
+    raw.execute("UPDATE message_parts SET payload_json='invalid JSON'", [])
+        .unwrap();
+    let result = lookup(HERE).unwrap();
+    assert_eq!(result.session_id, src.id);
+    assert_eq!(result.forks.len(), 1);
+    assert_eq!(result.forks[0].session_id, fork.id);
+    assert!(lookup(OTHER).is_none());
+    assert_eq!(
+        result,
+        read_session_lineage(&path, src.id, HERE).unwrap().unwrap()
+    );
+    raw.execute(
+        "UPDATE session_names SET session_id=?1",
+        [child.id.to_string()],
+    )
+    .unwrap();
+    assert!(lookup(HERE).is_none());
+    raw.execute_batch("PRAGMA foreign_keys=OFF; UPDATE session_names SET session_id='invalid';")
+        .unwrap();
+    assert!(lookup(HERE).is_none());
+    raw.execute_batch("DROP TABLE session_names").unwrap();
+    assert!(lookup(HERE).is_none());
+    assert!(!raw.table_exists(None, "session_names").unwrap());
+    assert_eq!(
+        result,
+        read_session_lineage(&path, src.id, HERE).unwrap().unwrap()
+    );
 }

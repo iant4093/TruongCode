@@ -83,7 +83,10 @@ import {
   type SiblingSource,
 } from '../lib/sessionMentions';
 import { emitToast } from '../lib/toastBus';
-import { showContextMenu, toContextSections, type ContextMenuIcon } from './ContextMenu';
+import {
+  captureMenuSelection, getContextMenuRequest, hideContextMenu, showContextMenu, toContextSections, type ContextMenuIcon,
+} from './ContextMenu';
+import { watchVisibility, windowVisible } from '../lib/visibility';
 import { activatedSessionChip, bindSessionChip, sessionChipGestures, sessionChipToken } from '../lib/sessionChip';
 import { MarkdownView } from './MarkdownView';
 import { StreamingText } from './StreamingText';
@@ -823,9 +826,25 @@ function TurnCardImpl({
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const copyTimer = useRef<number | null>(null);
   const galleryOwner = JSON.stringify([navigation?.workspace, navigation?.sessionId, turn.id, turn.request?.id]);
+  const messageMenu = useRef<{ id: number; owner: string; source: TurnRequest | TurnView } | null>(null);
+
+  function retireMessageMenu() {
+    const previous = messageMenu.current;
+    messageMenu.current = null;
+    if (previous && getContextMenuRequest()?.id === previous.id) hideContextMenu();
+  }
+
+  // A streaming response can advance without replacing the prompt above
+  // it. Retire only the menu belonging to the replaced row or conversation.
+  useLayoutEffect(() => {
+    const previous = messageMenu.current;
+    if (previous && (previous.owner !== galleryOwner ||
+        (previous.source !== turn.request && previous.source !== turn))) retireMessageMenu();
+  }, [turn, galleryOwner]);
 
   useEffect(
     () => () => {
+      retireMessageMenu();
       if (copyTimer.current !== null) {
         window.clearTimeout(copyTimer.current);
       }
@@ -888,10 +907,14 @@ function TurnCardImpl({
       return;
     }
     const isRequest = Boolean(target.closest('.turn-request-row'));
+    const card = event.currentTarget;
+    const region = target.closest<HTMLElement>(isRequest ? '.turn-bubble' : '.turn-feed');
+    const visible = region?.textContent;
+    const selection = captureMenuSelection(region);
     const messageText = isRequest ? (turn.request?.text ?? '') : turnCopyText(turn);
-    const selectionText = window.getSelection()?.toString() ?? '';
+    const selectionText = selection?.text ?? '';
     const codeText = findCodeBlockText(target);
-    const hasContent = (event.currentTarget.textContent ?? '').trim().length > 0;
+    const hasContent = !!visible?.trim();
     // T36: the history anchor is the selected message itself. The backend
     // resolves either the user request or an assistant row to the same turn
     // boundary (the whole turn), so Fork from here / Rewind to here… agree no
@@ -938,22 +961,58 @@ function TurnCardImpl({
     if (specs.length === 0) return;
     event.preventDefault();
     event.stopPropagation();
-    const copyWithToast = async (text: string, success: string, failure: string) => {
-      const ok = await copyToClipboard(text);
-      emitToast(ok ? 'success' : 'error', ok ? success : failure);
+    const doc = card.ownerDocument;
+    const originalFocus = doc.activeElement;
+    let menuRoot: HTMLElement | null = null;
+    const current = () => messageMenu.current?.id === id && card.isConnected && card.contains(target) &&
+      windowVisible() && !getContextMenuRequest() && !target.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      target.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false &&
+      (!region || (region.contains(target) && region.textContent === visible));
+    const dispatch = () => current() && (menuRoot ? menuRoot.contains(doc.activeElement) && doc.hasFocus()
+      : doc.activeElement === originalFocus);
+    const selected = () => dispatch() && selection?.current() ? selection.text : undefined;
+    const copyWithToast = async (text: string, success: string, failure: string, passage = false) => {
+      if (!dispatch() || (passage && !selection?.current())) return;
+      // A denied clipboard write can reach the WebView fallback after a
+      // different editor has taken focus and then returned it to BODY.
+      const pending = new AbortController();
+      const cancel = () => pending.abort();
+      const options = { capture: true, signal: pending.signal };
+      let moved: EventTarget | null = null;
+      doc.addEventListener('focusin', event => { moved ??= event.target; }, options);
+      doc.addEventListener('keydown', cancel, options);
+      doc.addEventListener('pointerdown', cancel, options);
+      window.addEventListener('blur', cancel, { signal: pending.signal });
+      pending.signal.addEventListener('abort', watchVisibility(cancel), { once: true });
+      const permitted = (fallback?: HTMLTextAreaElement) => {
+        if (pending.signal.aborted || !current() || (moved && moved !== fallback)) return false;
+        if (fallback) {
+          // The copy helper owns just this temporary selection.
+          moved = null;
+          return doc.activeElement === fallback;
+        }
+        return doc.activeElement === doc.body || !!menuRoot?.contains(doc.activeElement) ||
+          (!menuRoot && doc.activeElement === originalFocus);
+      };
+      const valid = (fallback?: HTMLTextAreaElement) =>
+        permitted(fallback) && (!!fallback || !passage || !!selection?.current());
+      try {
+        const ok = await copyToClipboard(text, valid, card);
+        if (!permitted()) return;
+        emitToast(ok ? 'success' : 'error', ok ? success : failure);
+        if (!passage && menuRoot) composerFallback()?.focus({ preventScroll: true });
+      } finally {
+        cancel();
+      }
     };
     const sections = toContextSections(specs, MESSAGE_MENU_ICONS, {
       'copy-message': {
-        restoreFocusOnSelect: true,
         onSelect: () => copyWithToast(messageText, 'Message copied.', 'Could not copy the message.'),
       },
       'copy-selection': {
-        restoreFocusOnSelect: true,
-        onSelect: () =>
-          copyWithToast(selectionText, 'Selection copied.', 'Could not copy the selection.'),
+        onSelect: () => copyWithToast(selectionText, 'Selection copied.', 'Could not copy the selection.', true),
       },
       'copy-code': {
-        restoreFocusOnSelect: true,
         onSelect: () => copyWithToast(codeText, 'Code copied.', 'Could not copy the code.'),
       },
       'quote-message': {
@@ -970,12 +1029,12 @@ function TurnCardImpl({
       },
       'select-all': {
         onSelect: () => {
-          const bubble = target.closest('.turn-bubble');
-          if (isRequest && bubble?.isConnected && (history || bubble.querySelector('.turn-fold-toggle')) && selectPrompt.current) {
+          if (!region || !dispatch()) return;
+          if (isRequest && (history || region.querySelector('.turn-fold-toggle')) && selectPrompt.current) {
             selectPrompt.current();
             return;
           }
-          const scope = (isRequest ? bubble : target.closest('.turn-feed')) ?? event.currentTarget;
+          const scope = isRequest ? region.querySelector('.turn-bubble-text') ?? region : region;
           selectElementText(scope, isRequest ? 'text' : 'contents');
         },
       },
@@ -997,7 +1056,7 @@ function TurnCardImpl({
         },
       },
     });
-    showContextMenu({
+    const id = showContextMenu({
       x: Math.round(event.clientX),
       y: Math.round(event.clientY),
       label: isRequest ? 'User message actions' : 'Assistant message actions',
@@ -1005,10 +1064,17 @@ function TurnCardImpl({
       testId: 'context-menu-message',
       width: 244,
       estimatedHeight: estimateContextMenuHeight(specs),
-      anchor: event.currentTarget,
+      anchor: card,
+      textActions: { selectAll: 'select-all', copy: 'copy-selection', nativeCopy: selected },
+      focusItem(item, options) {
+        menuRoot = item.closest('[data-context-menu]');
+        if (selection) selection.focusItem(item, options);
+        else item.focus(options);
+      },
       fallbackFocus: composerFallback(),
       sections,
     });
+    messageMenu.current = { id, owner: galleryOwner, source: isRequest && turn.request ? turn.request : turn };
   }
 
   const copyLabel =

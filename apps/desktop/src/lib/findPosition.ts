@@ -1,27 +1,59 @@
 import { findHitPosition } from './findAnchor';
 import { findScale, type FindOverlayRect, type FindPoint } from './findDom';
 
+// An interrupted smooth jump to the end can leave one positive compositor
+// delta in the first scroll event, even after an instant scroll in Chromium.
+// Only that event may consume it. The frame callback only retires the guard.
+function guardInterruptedJump(scroller: HTMLElement, sameView: () => boolean) {
+  const doc = scroller.ownerDocument;
+  if (doc.hidden || doc.getSelection()?.isCollapsed === false) return;
+  const top = scroller.scrollTop;
+  const focus = doc.activeElement;
+  const controller = new AbortController();
+  const retire = () => controller.abort();
+  const options = { signal: controller.signal, capture: true, passive: true };
+  for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'selectionchange', 'visibilitychange']) {
+    doc.addEventListener(name, retire, options);
+  }
+  window.addEventListener('blur', retire, options);
+  scroller.addEventListener('scroll', event => {
+    if (event.target !== scroller) return;
+    retire();
+    if (scroller.scrollTop > top && sameView() && doc.activeElement === focus &&
+        doc.getSelection()?.isCollapsed !== false) scroller.scrollTop = top;
+  }, options);
+  requestAnimationFrame(retire);
+}
+
 /** WebKit can drop a smooth scroll as a preview closes or the panel resizes.
  * Reveal clipped hits immediately. Only animate centering a visible hit.
+ * A confirmed immediate destination can retire a pending end pin even
+ * when Find interrupted the trip before its first frame.
  * Do not schedule a retry that could outlive the query or move a reader. */
 export function centerFindHit(
   scroller: HTMLElement, hit: Pick<FindOverlayRect, 'top' | 'height'>, height: number,
-  immediate: boolean, current: () => boolean,
+  immediate: boolean, current: () => boolean, interruptedLatest = false,
 ) {
-  if (!scroller.isConnected || !current() || height <= 0 || scroller.clientHeight !== height) return;
+  if (!scroller.isConnected || !current() || height <= 0 || scroller.clientHeight !== height) return false;
   const from = scroller.scrollTop;
   const size = scroller.scrollHeight;
   const target = Math.min(Math.max(0, size - height), Math.max(0, hit.top + hit.height / 2 - height / 2));
   const visible = hit.top >= from && hit.top + hit.height <= from + height;
-  const animate = !immediate && visible;
+  const aligned = Math.abs(target - from) < 1;
+  const animate = !immediate && visible && !(interruptedLatest && aligned);
   try {
     scroller.scrollTo({ top: target, behavior: animate ? 'smooth' : 'instant' });
-    if (animate || Math.abs(target - from) < 1) return;
+    if (animate || (aligned && !interruptedLatest)) return false;
   } catch {
     // A missing or unsupported scrollTo can still use the property.
   }
-  if (scroller.isConnected && current() && scroller.clientHeight === height &&
-      scroller.scrollHeight === size && scroller.scrollTop === from) scroller.scrollTop = target;
+  const sameView = () => scroller.isConnected && current() &&
+    scroller.clientHeight === height && scroller.scrollHeight === size;
+  if (!aligned && scroller.scrollTop === from && sameView()) scroller.scrollTop = target;
+  const reached = sameView() && (scroller.scrollTop !== from || interruptedLatest) &&
+    Math.abs(scroller.scrollTop - target) < 1;
+  if (reached && interruptedLatest) guardInterruptedJump(scroller, sameView);
+  return reached;
 }
 
 /** A short-lived layout measurement. Hold the exact displayed nodes across

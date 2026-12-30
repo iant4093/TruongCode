@@ -37,7 +37,6 @@ import {
   Redo2,
 } from 'lucide-react';
 import {
-  clampTextRange,
   editMenuSections,
   estimateContextMenuHeight,
   genericMenuSections,
@@ -74,6 +73,7 @@ import { keyboardMessageMenuTrigger } from '../lib/messageQuotesDom';
 import { guardStopKey } from '../lib/sessionStop';
 import { openExternalUrl } from '../lib/tauri';
 import { emitToast } from '../lib/toastBus';
+import { windowVisible } from '../lib/visibility';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -130,6 +130,16 @@ export interface ContextMenuRequest {
   fallbackFocus?: HTMLElement | null;
   /** Read-only previews can preserve a selection during synchronous menu focus. */
   focusItem?: (item: HTMLElement, options?: FocusOptions) => void;
+  /** Only a menu with an explicit text owner may take over Select All and
+   * Copy while one of its items has focus. Native Copy needs text now, so
+   * the owner rechecks its selection synchronously after dismissal. */
+  textActions?: {
+    selectAll: string;
+    copy: string;
+    nativeCopy: () => string | undefined;
+  };
+  /** A pending formula decision must not fall through to page selection. */
+  suppressTextActions?: boolean;
   /** A Find jump can queue its scroll event until after a cell menu opens. */
   sameTablePosition?: (scroller: HTMLElement, anchor: HTMLElement) => boolean;
   /** Custom focus restore (editable fields restore their selection range). */
@@ -282,6 +292,15 @@ export function dismissOnMenuScroll(event: Event, menu: HTMLElement | null, anch
   const target = event.target;
   if (!(target instanceof Element)) return true;
   if (menu?.contains(target)) return false;
+  // In a compact window the notification stack can scroll as earlier
+  // toasts expire. Its fixed overlay cannot move a separate menu or its
+  // anchor. A wheel outside the menu still belongs to the user.
+  if (event.type === 'scroll' && target.matches('.toast-stack[aria-live="polite"]') &&
+      target.isConnected && menu?.isConnected && anchor?.isConnected && menu.contains(document.activeElement) &&
+      !target.contains(menu) && !target.contains(anchor) && !anchor.contains(target) &&
+      !anchor.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      anchor.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false &&
+      getComputedStyle(target).position === 'fixed') return false;
   // Chromium scrolls a long single-line input back to its start when the
   // edit menu takes focus. The field itself has not moved on screen.
   if (event.type === 'scroll' && target === anchor && anchor instanceof HTMLInputElement &&
@@ -293,6 +312,55 @@ export function dismissOnMenuScroll(event: Event, menu: HTMLElement | null, anch
 function focusItem(request: ContextMenuRequest, item: HTMLElement, options?: FocusOptions) {
   if (request.focusItem) request.focusItem(item, options);
   else item.focus(options);
+}
+
+/** A rendered selection belongs to one region. Moving focus to a menu
+ * item may collapse it in WebKit. Restore only during that focus call,
+ * never if the reader changed it or its endpoints have been replaced. */
+export function captureMenuSelection(region: HTMLElement | null, preview?: {
+  read: () => string | undefined;
+  current: () => boolean;
+}) {
+  if (!region?.isConnected) return;
+  const doc = region.ownerDocument;
+  const range = doc.getSelection();
+  if (!range || range.isCollapsed || range.rangeCount !== 1 || isTextField(doc.activeElement)) return;
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = range;
+  if (!anchorNode || !focusNode) return;
+  const inside = (node: Node) => {
+    const el = node instanceof Element ? node : node.parentElement;
+    return !!el && region.contains(node) &&
+      !el.closest('input, textarea, select, [contenteditable="true"], [hidden], [inert], [aria-hidden="true"]');
+  };
+  if (!inside(anchorNode) || !inside(focusNode)) return;
+  const read = () => preview ? preview.read() : range.toString();
+  const text = read();
+  if (!text) return;
+  const current = () => region.isConnected && range.anchorNode === anchorNode && range.anchorOffset === anchorOffset &&
+    range.focusNode === focusNode && range.focusOffset === focusOffset && inside(anchorNode) && inside(focusNode) &&
+    !isTextField(doc.activeElement) && read() === text;
+  return {
+    text, current,
+    focusItem(item: HTMLElement, options?: FocusOptions) {
+      const opening = getContextMenuRequest();
+      const keep = current() && (!preview || preview.current());
+      // A preview can rerender links, code and Find decorations during
+      // focus. Never transfer an old range to the replacement content.
+      const changes = keep && preview ? new MutationObserver(() => {}) : null;
+      changes?.observe(region, { subtree: true, attributes: true, childList: true, characterData: true });
+      item.focus(options);
+      const changed = changes?.takeRecords().length;
+      changes?.disconnect();
+      // A WebView can leave a zero-width caret at the newly focused
+      // element instead of removing all ranges.
+      const focusCaret = range.isCollapsed && range.anchorNode === item && range.anchorOffset === 0;
+      if (changed || (preview && ((range.rangeCount && !focusCaret) ||
+          opening !== getContextMenuRequest() || !preview.current()))) return;
+      if (!keep || !range.isCollapsed || doc.activeElement !== item || !inside(anchorNode) || !inside(focusNode)) return;
+      try { range.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset); }
+      catch { /* The owner changed while focusing the menu. */ }
+    },
+  };
 }
 
 /** The visual menu: portal, pointer placement, roving focus + dismissals. */
@@ -422,7 +490,50 @@ export function ContextMenu({
     const onFocusIn = (event: FocusEvent) => {
       if (!isInside(event.target)) dismiss(false);
     };
+    const ownsText = request.textActions || request.suppressTextActions;
+    const textMenu = () => ownsText && getContextMenuRequest() === request &&
+      menuRef.current?.contains(document.activeElement);
+    const runTextAction = (command: 'selectAll' | 'copy', clipboard?: ClipboardEvent) => {
+      const actions = request.textActions;
+      if (!actions || !textMenu()) return;
+      const item = request.sections.flatMap(section => section.items).find(row => row.id === actions[command]);
+      if (!item || item.enabled === false) return;
+      if (!clipboard) {
+        void activate(item);
+        return;
+      }
+      dismiss(false);
+      const text = actions.nativeCopy();
+      if (text) clipboard.clipboardData?.setData('text/plain', text);
+    };
+    const onSelectStart = (event: Event) => {
+      if (event.target !== document.body || !event.isTrusted || event.defaultPrevented ||
+          !event.cancelable || !textMenu()) return;
+      event.preventDefault();
+      runTextAction('selectAll');
+    };
+    const onCopy = (event: ClipboardEvent) => {
+      if (!event.isTrusted || event.defaultPrevented || !event.cancelable || !textMenu()) return;
+      event.preventDefault();
+      runTextAction('copy', event);
+    };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (textMenu() && event.target === document.activeElement) {
+        if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+        if (!event.shiftKey && !event.altKey && !event.getModifierState('AltGraph') &&
+            event.metaKey !== event.ctrlKey) {
+          // The bare modifier precedes the letter. Dismissing here gives
+          // BODY focus and the WebView selects everything on the page.
+          if (event.key === 'Meta' || event.key === 'Control') return;
+          const key = event.key.toLowerCase();
+          if (key === 'a' || key === 'c') {
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.isTrusted && !event.repeat) runTextAction(key === 'a' ? 'selectAll' : 'copy');
+            return;
+          }
+        }
+      }
       if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault();
         event.stopPropagation();
@@ -453,6 +564,10 @@ export function ContextMenu({
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('focusin', onFocusIn, true);
     document.addEventListener('keydown', onKeyDown, true);
+    if (ownsText) {
+      document.addEventListener('selectstart', onSelectStart, true);
+      document.addEventListener('copy', onCopy, true);
+    }
     window.addEventListener('resize', onResize);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('wheel', onScroll, { capture: true, passive: true });
@@ -461,12 +576,16 @@ export function ContextMenu({
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('focusin', onFocusIn, true);
       document.removeEventListener('keydown', onKeyDown, true);
+      if (ownsText) {
+        document.removeEventListener('selectstart', onSelectStart, true);
+        document.removeEventListener('copy', onCopy, true);
+      }
       window.removeEventListener('resize', onResize);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('wheel', onScroll, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [dismiss, request.id, request.anchor, request.applicationMenu, request.sameTablePosition]);
+  }, [dismiss, request]);
 
   async function activate(item: ContextMenuItem) {
     if (item.enabled === false) return;
@@ -490,7 +609,8 @@ export function ContextMenu({
   }
 
   function handleMenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (event.defaultPrevented) return;
+    if (event.defaultPrevented || ((request.textActions || request.suppressTextActions) &&
+        (event.nativeEvent.isComposing || event.keyCode === 229))) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -670,10 +790,42 @@ function buildEditRequest(
     cleanup();
   }
 
+  function currentField() {
+    if (changes.takeRecords().length) retire();
+    return !retired && requestId === nextRequestId && windowVisible() &&
+      !field.closest('[aria-hidden="true"]') && selected() &&
+      field.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false;
+  }
+
+  function restoreFocus() {
+    if (!currentField()) return;
+    field.focus({ preventScroll: true });
+    if (document.activeElement !== field || !currentField()) return;
+    try {
+      field.setSelectionRange(range.start, range.end, range.direction);
+    } catch {
+      // Some input types do not expose a selection.
+    }
+  }
+
+  function selectField(copy: boolean) {
+    if (started || (copy && masked) || !document.activeElement?.closest('#edit-context-menu')) return;
+    if (!currentField()) return;
+    started = true;
+    try {
+      field.focus({ preventScroll: true });
+      // A focus handler can replace the owner or redirect to another editor.
+      if (document.activeElement !== field || !currentField()) return;
+      if (copy) return readFieldSelection(field).text;
+      selectAllField(field);
+    } finally {
+      cleanup();
+    }
+  }
+
   function replay(redo: boolean) {
     if (started || !history?.[redo ? 'redo' : 'undo'] || !document.activeElement?.closest('#edit-context-menu')) return;
-    const current = () => !retired && requestId === nextRequestId && !changes.takeRecords().length &&
-      selected() && !field.readOnly && !document.hidden && !field.closest('[aria-hidden="true"]');
+    const current = () => !field.readOnly && currentField();
     if (!current()) return;
     started = true;
     try {
@@ -690,9 +842,8 @@ function buildEditRequest(
     const menu = document.activeElement?.closest('#edit-context-menu');
     if (!menu || started || (action !== 'paste' && masked)) return;
     const current = (fallback?: HTMLTextAreaElement) => {
-      if (changes.takeRecords().length) retire();
       const active = document.activeElement;
-      return !retired && requestId === nextRequestId && selected() && (action === 'copy' || !field.readOnly) &&
+      return currentField() && (action === 'copy' || !field.readOnly) &&
         (active === document.body || active === field || active === fallback || menu.contains(active));
     };
     if (!current()) return;
@@ -726,7 +877,7 @@ function buildEditRequest(
     } finally {
       cleanup();
     }
-    focusFieldRangeSafe(field, range);
+    restoreFocus();
   }
 
   const sections = toContextSections(
@@ -749,7 +900,7 @@ function buildEditRequest(
       'select-all': {
         restoreFocusOnSelect: false,
         onSelect: () => {
-          selectAllField(field);
+          selectField(false);
         },
       },
     },
@@ -761,11 +912,12 @@ function buildEditRequest(
     label: `${fieldLabel(field)} actions`,
     menuId: 'edit-context-menu',
     testId: 'context-menu-edit',
+    textActions: { selectAll: 'select-all', copy: 'copy', nativeCopy: () => selectField(true) },
     width: plainPaste ? 284 : 228,
     estimatedHeight: masked ? 88 : history ? 255 : plainPaste ? 180 : 150,
     anchor: field,
     fallbackFocus,
-    restoreFocus: () => focusFieldRangeSafe(field, range),
+    restoreFocus,
     sections: masked ? sections.map((section) => ({
       ...section,
       items: section.items.filter((item) => item.id !== 'cut' && item.id !== 'copy'),
@@ -782,21 +934,7 @@ function buildEditRequest(
     // Activation dismisses the menu synchronously, then starts the action.
     queueMicrotask(() => { if (!started) retire(); });
   });
-  return {
-    requestId,
-    restoreFocus: () => focusFieldRangeSafe(field, range),
-  };
-}
-
-function focusFieldRangeSafe(field: EditableField, range: MenuSelection): void {
-  if (!field.isConnected) return;
-  field.focus({ preventScroll: true });
-  const safe = clampTextRange(field.value, range.start, range.end);
-  try {
-    field.setSelectionRange(safe.start, safe.end, range.direction);
-  } catch {
-    // ignore
-  }
+  return { requestId, restoreFocus };
 }
 
 /** Open the edit menu for a field (exported for tests / direct calls). */
@@ -879,15 +1017,27 @@ function openLinkContextMenu(
 export function openGenericContextMenu(
   point: ContextMenuPoint, target: Element, selectionAction?: ContextMenuItem,
   focusItem?: ContextMenuRequest['focusItem'], sameTablePosition?: ContextMenuRequest['sameTablePosition'],
+  scope?: {
+    text: string;
+    copy: ContextMenuItem['onSelect'];
+    nativeCopy: () => string | undefined;
+    selectAll: () => void;
+  },
 ): number {
   // Some WebViews expose a focused input's selection even when the user
   // opens the page menu elsewhere. Recheck its type again on activation.
   const focus = document.activeElement;
   const visible = () => !isMaskedField(focus) && !isMaskedField(target);
-  const selectionText = visible() ? window.getSelection()?.toString() ?? '' : '';
+  const selected = !scope && visible() ? window.getSelection() : null;
+  // An unrelated page menu must not copy a lingering grid selection
+  // outside the grid's own cell checks and formula confirmation.
+  const inGrid = (node: Node | null) => (node instanceof Element ? node : node?.parentElement)
+    ?.closest('.file-preview-table-scroll');
+  const selectionText = scope ? scope.text : selected &&
+    !inGrid(selected.anchorNode) && !inGrid(selected.focusNode) ? selected.toString() : '';
   const specs = genericMenuSections({ selectionText });
   const sections = toContextSections(specs, GENERIC_ICONS, {
-    'generic-copy': {
+    'generic-copy': scope ? { onSelect: scope.copy } : {
       restoreFocusOnSelect: true,
       onSelect: async () => {
         if (!selectionText || !visible()) return;
@@ -896,19 +1046,16 @@ export function openGenericContextMenu(
         emitToast(ok ? 'success' : 'error', ok ? 'Copied.' : 'Could not copy the selection.');
       },
     },
-    'generic-select-all': {
-      onSelect: () => {
-        selectPageText();
-      },
-    },
+    'generic-select-all': { onSelect: scope?.selectAll ?? (() => { selectPageText(); }) },
   });
   const anchor = target instanceof HTMLElement ? target : null;
   return showContextMenu({
     x: point.x,
     y: point.y,
-    label: 'Page actions',
+    label: scope ? 'Preview actions' : 'Page actions',
     menuId: 'page-context-menu',
     focusItem, sameTablePosition,
+    textActions: scope ? { selectAll: 'generic-select-all', copy: 'generic-copy', nativeCopy: scope.nativeCopy } : undefined,
     testId: 'context-menu-page',
     width: selectionAction ? 250 : 190,
     estimatedHeight: selectionAction ? 132 : 88,

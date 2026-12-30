@@ -64,3 +64,72 @@ it.each(['changed target', 'manual scroll', 'resized', 'reflowed', 'disconnected
     expect(scroller.scrollTop).toBe(reason === 'manual scroll' ? 1000 : 5278);
   },
 );
+
+it('confirms only an immediate move to the requested match while the visit still owns the viewport', () => {
+  const scroller = panel();
+  let current = true;
+  const move = () => centerFindHit(scroller, { top: 155, height: 20 }, 100, false, () => current);
+  scroller.scrollTo = () => { scroller.scrollTop = 720; };
+  expect(move()).toBe(false);
+  expect(scroller.scrollTop).toBe(720);
+  scroller.scrollTo = () => { scroller.scrollTop = 115; current = false; };
+  expect(move()).toBe(false);
+  current = true;
+  scroller.scrollTo = () => {};
+  expect(move()).toBe(false);
+  scroller.scrollTop = 620;
+  expect(move()).toBe(true);
+  expect(scroller.scrollTop).toBe(115);
+  expect(centerFindHit(scroller, { top: 168, height: 20 }, 100, false, () => true)).toBe(false);
+  expect(scroller.scrollTop).toBe(115);
+});
+
+it('discards only the first positive compositor delta from an interrupted trip to latest', () => {
+  const scroller = panel();
+  scroller.scrollTo = () => { scroller.scrollTop = 115; };
+  expect(centerFindHit(scroller, { top: 155, height: 20 }, 100, false, () => true, true)).toBe(true);
+  expect(scroller.scrollTop).toBe(115);
+  scroller.scrollTop += 1416;
+  scroller.dispatchEvent(new Event('scroll'));
+  expect(scroller.scrollTop).toBe(115);
+  scroller.scrollTop = 655;
+  scroller.dispatchEvent(new Event('scroll'));
+  expect(scroller.scrollTop).toBe(655);
+});
+
+it.each([
+  'wheel', 'pointerdown', 'touchstart', 'keydown', 'selectionchange', 'blur',
+  'visibilitychange', 'focus', 'expired', 'backward', 'owner', 'layout', 'detached',
+])('yields interrupted Find to %s before the next scroll', reason => {
+  const scroller = panel();
+  let current = true;
+  const frame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1);
+  scroller.scrollTo = () => { scroller.scrollTop = 115; };
+  expect(centerFindHit(scroller, { top: 155, height: 20 }, 100, false, () => current, true)).toBe(true);
+  expect(scroller.scrollTop).toBe(115);
+  switch (reason) {
+    case 'expired': frame.mock.calls[0]![0](16); break;
+    case 'focus': scroller.tabIndex = 0; scroller.focus(); break;
+    case 'owner': current = false; break;
+    case 'layout': Object.defineProperty(scroller, 'scrollHeight', { value: 5000 }); break;
+    case 'detached': scroller.remove(); break;
+    case 'blur': window.dispatchEvent(new Event(reason)); break;
+    case 'backward': break;
+    default: document.dispatchEvent(new Event(reason));
+  }
+  const moved = reason === 'backward' ? 90 : 900;
+  scroller.scrollTop = moved;
+  scroller.dispatchEvent(new Event('scroll'));
+  expect(scroller.scrollTop).toBe(moved);
+});
+
+it('keeps the current match if Find overtakes latest before its very first frame', () => {
+  const scroller = panel();
+  scroller.scrollTop = 0;
+  const scroll = scroller.scrollTo = vi.fn();
+  expect(centerFindHit(scroller, { top: 8, height: 20 }, 100, false, () => true, true)).toBe(true);
+  expect(scroll).toHaveBeenCalledExactlyOnceWith({ top: 0, behavior: 'instant' });
+  scroller.scrollTop = 34;
+  scroller.dispatchEvent(new Event('scroll'));
+  expect(scroller.scrollTop).toBe(0);
+});

@@ -3,7 +3,7 @@
 #[path = "workers_host/history.rs"]
 mod history;
 
-use super::{load_replay, Host, Overlay};
+use super::{load_replay, worker_pointer::Choice, Host, Overlay};
 use crate::tui::state::workers::{Action, Row, STALE};
 use opencode_core::AgentMode;
 use opencode_storage::repository::{WorkerInventory, WorkerRecord};
@@ -148,6 +148,17 @@ impl Host {
         }));
     }
 
+    fn worker_owner_current(&self, review: &Active) -> bool {
+        matches!(&self.state.overlay, Overlay::Workers(menu)
+            if menu.ticket == review.ticket && menu.session == review.parent)
+            && review.parent == self.session_id
+            && review.workspace == self.runtime.workspace_root
+            && review.job == self.active_job
+            && review.mode == self.state.mode
+            && review.agent == self.active_agent
+            && matches!(self.runtime.repository.get_session_agent(review.parent), Ok(agent) if agent == review.agent)
+    }
+
     fn worker_review_current(
         &self,
         review: &Active,
@@ -155,15 +166,37 @@ impl Host {
         snapshot: &WorkerInventory,
     ) -> bool {
         matches!(&self.state.overlay, Overlay::Workers(menu)
-            if menu.ticket == review.ticket && menu.session == review.parent
-                && menu.row().is_some_and(|row| row.id == target))
-            && review.parent == self.session_id
-            && review.workspace == self.runtime.workspace_root
-            && review.job == self.active_job
-            && review.mode == self.state.mode
-            && review.agent == self.active_agent
+            if menu.row().is_some_and(|row| row.id == target))
             && review.snapshot.same_worker(snapshot, review.parent, target)
-            && matches!(self.runtime.repository.get_session_agent(review.parent), Ok(agent) if agent == review.agent)
+            && self.worker_owner_current(review)
+    }
+
+    // A coordinate refers to a particular inventory. Unlike an explicit
+    // refresh, never follow a sibling insertion or a filter transition.
+    fn same_worker_row(&self, review: &Active, snapshot: &WorkerInventory, row: &Row) -> bool {
+        review.snapshot == *snapshot
+            && review.observed_children == self.turn_children.len()
+            && snapshot
+                .rows
+                .iter()
+                .find(|r| r.id == row.id)
+                .is_some_and(|record| {
+                    row.parent == (record.parent_id != review.parent).then_some(record.parent_id)
+                        && row.mode == record.mode
+                        && row.created_at == record.created_at
+                        && row.cost == record.recorded_usd.map(cost)
+                        && (row.active, row.unknown) == self.worker_activity(record)
+                        && row.cancel == review.cancel.contains_key(&row.id)
+                })
+    }
+
+    pub(super) fn can_pick_worker(&self, row: &Row) -> bool {
+        self.worker_review.as_ref().is_some_and(|review| {
+            self.worker_owner_current(review)
+                && self
+                    .worker_snapshot(review.parent)
+                    .is_ok_and(|snapshot| self.same_worker_row(review, &snapshot, row))
+        })
     }
 
     fn request_worker_stop(
@@ -196,6 +229,7 @@ impl Host {
         }
         row.cancel = false;
         row.requested = true;
+        menu.reconcile_filtered(target);
         menu.notice = Some("Stop requested. F5 checks the status.");
         Ok(())
     }
@@ -268,15 +302,16 @@ impl Host {
         let Overlay::Workers(menu) = &mut self.state.overlay else {
             return Err(STALE);
         };
-        if let Some(id) = inspect {
-            menu.inspect(id, offset)?;
-        }
         if let Some(id) = requested {
             if let Some(row) = menu.rows.iter_mut().find(|row| row.id == id) {
                 row.requested = row.active;
                 row.cancel = false;
+                menu.reconcile_filtered(id);
                 menu.notice = Some("Stop requested. F5 checks the status.");
             }
+        }
+        if let Some(id) = inspect.filter(|id| menu.reconcile_filtered(*id)) {
+            menu.inspect(id, offset)?;
         }
         Ok(())
     }
@@ -285,8 +320,20 @@ impl Host {
         &mut self,
         parent: Uuid,
         action: Action,
+        pointed: Option<&Choice>,
     ) -> Result<(), &'static str> {
         let snapshot = self.worker_snapshot(parent)?;
+        if let Some(pick) = pointed {
+            if action != Action::Inspect(pick.row.id)
+                || !pick.current(&self.state)
+                || !self
+                    .worker_review
+                    .as_ref()
+                    .is_some_and(|review| self.same_worker_row(review, &snapshot, &pick.row))
+            {
+                return Err(STALE);
+            }
+        }
         let target = match action {
             Action::List => {
                 self.install_workers(snapshot);
@@ -326,7 +373,11 @@ impl Host {
         let parent = menu.session;
         let prefer_busy = std::mem::take(&mut menu.prefer_busy);
         menu.pending = None;
-        if let Err(message) = self.run_worker_action(parent, action).await {
+        let pointed = menu.pointed.take();
+        if let Err(message) = self
+            .run_worker_action(parent, action, pointed.as_deref())
+            .await
+        {
             self.worker_review = None;
             if let Overlay::Workers(menu) = &mut self.state.overlay {
                 menu.invalidate(message);

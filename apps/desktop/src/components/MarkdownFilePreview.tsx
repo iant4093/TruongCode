@@ -4,7 +4,8 @@ import type { WorkspaceFileContent } from '../contract';
 import {
   markdownQuoteDraft, sameMarkdownSelection, selectedMarkdown, type MarkdownSelection,
 } from '../lib/markdownQuote';
-import { getContextMenuRequest, hideContextMenu, openGenericContextMenu } from './ContextMenu';
+import { getContextMenuRequest } from './ContextMenu';
+import { usePreviewSelection } from '../lib/previewSelection';
 import type { FileContextActions } from './FileSource';
 import { MarkdownView } from './MarkdownView';
 import { markdownRects, type MarkdownFindPosition } from '../lib/markdownFindLayout';
@@ -62,7 +63,7 @@ function FileProperties({ entries }: { entries: MarkdownProperty[] }) {
   </div>;
 }
 
-export function MarkdownFilePreview({ file, text, mermaid, workspace, folders, context, revision, blocked, ready, find, onClick, onOpenImage }: {
+export function MarkdownFilePreview({ file, text, mermaid, workspace, folders, context, revision, selectionOwner, blocked, ready, find, onClick, onOpenImage }: {
   file: WorkspaceFileContent;
   text: string;
   mermaid: boolean;
@@ -70,6 +71,7 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, folders, c
   folders?: boolean;
   context?: FileContextActions;
   revision: string;
+  selectionOwner?: object;
   blocked?: string;
   ready: () => boolean;
   onOpenImage?: (path: string) => void;
@@ -84,9 +86,9 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, folders, c
   const previewCode = useMemo(() => !blocked && !file.truncated && workspace
     ? (text: string) => !folders && text.endsWith('/') ? null : markdownCodeHref(text, file.path, workspace) : undefined,
   [blocked, file.path, file.truncated, workspace, folders]);
-  const menu = useRef<number | null>(null);
   const active = !!context && !blocked;
-  const owner = useMemo(() => ({ file, revision, active }), [file, revision, active]);
+  const owner = useMemo(() => ({ file, revision, active, selectionOwner }), [file, revision, active, selectionOwner]);
+  const actions = usePreviewSelection(root, owner, ready);
   const live = useRef<typeof owner | null>(null);
   const latest = useRef({ context, ready, onOpenImage });
   latest.current = { context, ready, onOpenImage };
@@ -127,40 +129,12 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, folders, c
     latest.current.context?.onAdd(markdownQuoteDraft(file.path, current));
   }
 
-  function showMenu(point: { x: number; y: number }, target: Element, captured: MarkdownSelection) {
-    menu.current = openGenericContextMenu(point, root.current ?? target, {
-      id: 'markdown-quote',
-      label: 'Quote selection',
-      icon: Quote,
+  function quoteItem(captured: MarkdownSelection) {
+    return {
+      id: 'markdown-quote', label: 'Quote selection', icon: Quote,
       shortcut: latest.current.context?.shortcut,
       onSelect: () => quote(captured),
-    }, function focusPreviewItem(item, options) {
-      // WebKit clears a read-only selection synchronously on focus. Only
-      // carry this exact live range through that one focus call. The action
-      // still revalidates the selection (including after keyboard movement).
-      const region = root.current;
-      const selection = region?.ownerDocument.getSelection();
-      const opening = getContextMenuRequest();
-      // ready() intentionally excludes any open menu. This guard is only
-      // for preserving the range. quote() checks ready() after dismissal.
-      if (!region || !selection || !active || live.current !== owner ||
-          opening?.focusItem !== focusPreviewItem || !sameMarkdownSelection(selectedMarkdown(region), captured)) {
-        item.focus(options);
-        return;
-      }
-      const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
-      const changes = new MutationObserver(() => {});
-      changes.observe(region, { subtree: true, attributes: true, childList: true, characterData: true });
-      item.focus(options);
-      const changed = changes.takeRecords().length > 0;
-      changes.disconnect();
-      if (!changed && !selection.rangeCount && item === region.ownerDocument.activeElement &&
-          opening === getContextMenuRequest() && region === root.current && region.isConnected &&
-          live.current === owner && !region.closest('[hidden], [inert]') && anchorNode && focusNode &&
-          region.contains(anchorNode) && region.contains(focusNode)) {
-        selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
-      }
-    });
+    };
   }
 
   useLayoutEffect(() => {
@@ -188,7 +162,7 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, folders, c
       event.stopPropagation();
       if (menuKey) {
         const bounds = doc.getSelection()?.getRangeAt(0).getBoundingClientRect?.() ?? element.getBoundingClientRect();
-        showMenu({ x: bounds.left, y: bounds.bottom }, element, selected);
+        actions.open({ x: bounds.left, y: bounds.bottom }, quoteItem(selected));
       } else quote(selected);
     };
     doc.addEventListener('selectionchange', update);
@@ -197,23 +171,14 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, folders, c
       live.current = null;
       doc.removeEventListener('selectionchange', update);
       window.removeEventListener('keydown', keydown, true);
-      if (getContextMenuRequest()?.id === menu.current) hideContextMenu();
-      menu.current = null;
-      // Identical Markdown can reuse text nodes after a refresh. Only clear
-      // a selection wholly inside this retired preview, never another pane.
-      const previous = doc.getSelection();
-      if (previous && !previous.isCollapsed && element.contains(previous.anchorNode) &&
-          element.contains(previous.focusNode)) previous.removeAllRanges();
     };
   }, [owner]);
 
   const menuAtPointer = (event: MouseEvent<HTMLDivElement>) => {
-    if (!(event.target instanceof Element) || event.target.closest('a:not([data-inline-file]),button,input')) return;
     const selected = read();
-    if (!selected || selected.problem) return;
-    event.preventDefault();
-    event.stopPropagation();
-    showMenu({ x: event.clientX, y: event.clientY }, event.target, selected);
+    const offer = selected && !selected.problem && event.target instanceof Element &&
+      !event.target.closest('a:not([data-inline-file]),button,input');
+    actions.context(event, offer ? quoteItem(selected) : undefined);
   };
   const markdown = <MarkdownView key={file.path} text={body} mermaid={mermaid} math={!blocked && !file.truncated}
     completeTables={!blocked && !file.truncated}

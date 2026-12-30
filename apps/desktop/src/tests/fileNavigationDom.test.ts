@@ -2705,6 +2705,27 @@ it('binds exact whole-copy permission to the original snapshot even when the byt
   expect(bridge.read).not.toHaveBeenCalled();
 });
 
+it('uses native Edit Copy inside the source menu and rejects its callback after an identical refresh', async () => {
+  const key = sourceKeyFixture();
+  const content = 'first\r\n\r\nlast 🦊\r\n';
+  const { rows, copy } = await sourceCopyRows(content);
+  const code = rows[0].closest<HTMLElement>('.file-viewer-code')!;
+  rows[0].focus();
+  await key(code, 'a', { ctrlKey: true });
+  await key(code, 'F10', { shiftKey: true });
+  const actions = getContextMenuRequest()!.textActions!;
+  expect(actions).toMatchObject({ copy: 'source-copy', selectAll: 'source-select-all' });
+  await act(async () => { expect(copy()).toEqual([['text/plain', content]]); });
+  expect(getContextMenuRequest()).toBeNull();
+  expect(document.activeElement).toBe(rows[0]);
+  await key(code, 'F10', { shiftKey: true });
+  const stale = getContextMenuRequest()!.textActions!;
+  bridge.read.mockResolvedValueOnce({ ...source(snapPath), content, size: new TextEncoder().encode(content).length });
+  await activate('[data-refresh-file]');
+  expect(stale.nativeCopy()).toBeUndefined();
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+});
+
 it('refuses stale source menu actions and hidden or untrusted selection triggers', async () => {
   const key = sourceKeyFixture();
   const { rows, copy } = await sourceCopyRows();

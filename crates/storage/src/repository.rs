@@ -1082,14 +1082,19 @@ impl SqliteRepository {
         title: &str,
     ) -> Result<Option<SessionRecord>, StorageError> {
         self.update_title_if(expected.id, title, |row| {
-            row.parent_id.is_none()
-                && expected.parent_id.is_none()
-                && row.created_at == expected.created_at
-                && row.workspace_path == expected.workspace_path
-                && row.mode == expected.mode
-                && row.model_id == expected.model_id
-                && row.title == expected.title
+            Self::matches_title_review(row, expected)
         })
+    }
+
+    fn matches_title_review(row: &SessionRecord, expected: &SessionRecord) -> bool {
+        row.id == expected.id
+            && row.parent_id.is_none()
+            && expected.parent_id.is_none()
+            && row.created_at == expected.created_at
+            && row.workspace_path == expected.workspace_path
+            && row.mode == expected.mode
+            && row.model_id == expected.model_id
+            && row.title == expected.title
     }
 
     /// Rename the exact row that was opened for editing in a workspace list.

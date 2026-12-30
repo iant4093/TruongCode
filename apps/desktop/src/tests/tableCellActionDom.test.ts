@@ -169,6 +169,23 @@ it('uses one keyboard stop, scrolls within the table and returns focus without c
   expect(query('[data-table-copy-active]')).toBeNull();
 });
 
+it('opens the keyboard cell menu for the actual current coordinate and keeps Select All on this page', async () => {
+  await viewer();
+  area().focus();
+  await key(area(), 'Enter');
+  await key(action(), 'ArrowRight');
+  await key(action(), 'F10', { shiftKey: true });
+  expect(query('[data-menu-item="copy-table-cell"]').textContent).toBe('Copy cell text…');
+  expect(getContextMenuRequest()?.anchor).toBe(action());
+  await act(async () => query('[data-menu-item="generic-select-all"]').click());
+  expect(document.activeElement).toBe(area());
+  expect(area().hasAttribute('data-grid-selected')).toBe(true);
+  expect(document.getSelection()?.anchorNode).toBe(area());
+  expect(document.getSelection()?.focusNode).toBe(area());
+  expect(writeText).not.toHaveBeenCalled();
+  expect(exec).not.toHaveBeenCalled();
+});
+
 it('confirms a literal formula before writing and invalidates confirmation when the owner changes', async () => {
   await viewer();
   await hover(cell(2));

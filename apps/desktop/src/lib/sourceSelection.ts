@@ -170,16 +170,22 @@ export function useSourceSelection(options: SelectionOptions) {
       const focus = () => { if (active()) focusItem(anchor, { preventScroll: true }); };
       const dispatch = () => document.activeElement?.closest('[data-context-menu]')?.id === 'source-selection-menu' &&
         active() && displayedSource(code, lines);
+      const current = (area?: HTMLTextAreaElement) => active() && document.activeElement === (area ?? anchor) &&
+        displayedSource(code, lines) && (!!area || !!sameSelection());
+      const prepareCopy = () => {
+        if (!value || !dispatch() || !sameSelection()) return;
+        focus();
+        return current() ? value : undefined;
+      };
       const id = menu = showContextMenu({
         ...point, anchor, label: 'Source actions', menuId: 'source-selection-menu', testId: 'source-selection',
+        textActions: { selectAll: 'source-select-all', copy: 'source-copy', nativeCopy: prepareCopy },
         width: 190, estimatedHeight: 88, restoreFocus: focus, focusItem,
         sections: [{ id: 'source', items: [
           { id: 'source-copy', label: 'Copy', icon: Copy, enabled: !!value, onSelect: async () => {
-            if (!value || !dispatch() || !sameSelection()) return;
-            focus();
-            const current = (area?: HTMLTextAreaElement) => active() && document.activeElement === (area ?? anchor) &&
-              displayedSource(code, lines) && (!!area || !!sameSelection());
-            const ok = await copyToClipboard(value, current, anchor, { exact: true });
+            const text = prepareCopy();
+            if (!text) return;
+            const ok = await copyToClipboard(text, current, anchor, { exact: true });
             if (!ok && current()) emitToast('error', 'Could not copy the selected text.');
           } },
           { id: 'source-select-all', label: 'Select all', icon: TextSelect, enabled: !!content,

@@ -3,9 +3,11 @@ import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FileViewer } from '../components/FileViewer';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import type { FileTabControls } from '../components/FileTabsBar';
 import type { WorkspaceFileContent } from '../contract';
 import { completeFileText } from '../lib/filePathCopy';
+import { renderedCopy } from '../lib/markdownQuote';
 import type { FilePosition } from '../lib/fileTabs';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -73,6 +75,52 @@ function type(value: string) {
     input().dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
+
+function readerMenu() {
+  act(() => { article().querySelector('p')!.dispatchEvent(new MouseEvent('contextmenu', {
+    bubbles: true, cancelable: true, clientX: 2, clientY: 4,
+  })); });
+  return getContextMenuRequest()!;
+}
+
+it('selects only displayed Reader text and leaves Find and the sandboxed preview independent', async () => {
+  render({ position });
+  const first = readerMenu();
+  expect(first.anchor).toBe(article());
+  const items = first.sections.flatMap(s => s.items);
+  expect(items.map(item => item.id)).toEqual(['generic-copy', 'generic-select-all']);
+  expect(items[0].enabled).toBe(false);
+  hideContextMenu();
+  await act(async () => items[1].onSelect());
+  const visible = 'Review\nBuild tools & run\nBuild tools\nJob\tBuild tools';
+  expect(renderedCopy(article())).toBe(visible);
+  const second = readerMenu();
+  hideContextMenu();
+  expect(second.textActions!.nativeCopy()).toBe(visible);
+  expect(find()).toBe(true);
+  type('Build');
+  expect(document.activeElement).toBe(input());
+  expect(key('a', { ctrlKey: true })).toBe(false);
+  expect(document.activeElement).toBe(input());
+  choose('preview');
+  expect(get('[data-html-preview]').getAttribute('sandbox')).toBe('');
+  expect(external).not.toHaveBeenCalled();
+});
+
+it('retires the original Reader menu and selection even on byte-identical owner changes', async () => {
+  render({ position });
+  document.getSelection()!.selectAllChildren(article().querySelector('p')!);
+  const previous = readerMenu();
+  expect(previous.sections.flatMap(s => s.items)[0].enabled).toBe(true);
+  render({ position, tabs: { ...tabs, tabs: { ...tabs.tabs, root: 'replacement' } } });
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  expect(getContextMenuRequest()).toBeNull();
+  document.getSelection()!.selectAllChildren(article().querySelector('p')!);
+  expect(previous.textActions!.nativeCopy()).toBeUndefined();
+  for (const item of previous.sections.flatMap(s => s.items)) await act(async () => item.onSelect());
+  expect(document.getSelection()?.toString()).toBe('Build tools & run');
+  expect(external).not.toHaveBeenCalled();
+});
 
 it('keeps the opaque HTML Preview intact and switches explicitly between decoded Find and original Source', () => {
   render();

@@ -16,6 +16,19 @@ vi.mock('shiki/engine/javascript', async (original) => {
 
 const source = 'const review = (items: string[]) => items.join(", ");';
 
+// TextMate samples Date.now between tokens. A 500 ms scheduler pause
+// merges the rest of a line into one unfinished token. Hold time still
+// only while comparing these short, synchronous examples. Module loading,
+// regex selection and the production highlighter keep their real clocks.
+function compareCompleteTokens(compare: () => void) {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  try {
+    compare();
+  } finally {
+    clock.mockRestore();
+  }
+}
+
 it('colors the entire first TypeScript line without WebKit Unicode-set compilation', async () => {
   expect(await ensureHighlighter('unbundled')).toBe(false);
   expect(highlightCode(source, 'unbundled')).toBeNull();
@@ -31,13 +44,17 @@ it('colors the entire first TypeScript line without WebKit Unicode-set compilati
   for (const pattern of ['(?i:[[:alpha:]])X', '[[:alpha:]&&[^A]]']) {
     expect(compile(pattern).toString()).toBe(defaultJavaScriptRegexConstructor(pattern).toString());
   }
-  const cold = highlightCode(source, 'ts');
-  expect(cold).toContain('>join</span>');
-  expect(cold).toBe(highlightCode(source, 'typescript'));
-  const tokens = highlightTokens(source, 'ts')?.[0];
-  expect(tokens?.map(t => t.content).join('')).toBe(source);
-  expect(tokens?.at(-2)?.content).toBe('", "');
-  expect(tokens?.at(-2)?.color).not.toBe(tokens?.at(-3)?.color);
+  compareCompleteTokens(() => {
+    const cold = highlightCode(source, 'ts');
+    expect(cold).toContain('>join</span>');
+    expect(cold).toBe(highlightCode(source, 'typescript'));
+    const tokens = highlightTokens(source, 'ts')?.[0];
+    expect(tokens?.map(t => t.content).join('')).toBe(source);
+    expect(tokens?.at(-2)?.content).toBe('", "');
+    expect(tokens?.at(-2)?.color).not.toBe(tokens?.at(-3)?.color);
+    expect(tokens?.at(-1)?.content).toBe(');');
+    expect(cold).toContain('>);</span>');
+  });
 });
 
 it('matches stock grammar colors, boundaries and styles for Unicode and embedded languages', async () => {
@@ -60,12 +77,7 @@ it('matches stock grammar colors, boundaries and styles for Unicode and embedded
   });
   try {
     expect(await ensureHighlighter()).toBe(true);
-    // TextMate samples Date.now between tokens. If a runner pauses for
-    // 500 ms, it colors the remaining line as one unfinished token. Give
-    // both engines a fixed clock during this synchronous grammar comparison
-    // only. The separate cold TypeScript check uses the real line budget.
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
-    try {
+    compareCompleteTokens(() => {
       for (const lang of Object.keys(examples) as (keyof typeof examples)[]) {
         const text = examples[lang];
         for (const theme of SHIKI_THEMES) {
@@ -83,9 +95,7 @@ it('matches stock grammar colors, boundaries and styles for Unicode and embedded
           }
         }
       }
-    } finally {
-      clock.mockRestore();
-    }
+    });
   } finally {
     stock.dispose();
   }

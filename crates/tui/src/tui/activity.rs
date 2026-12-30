@@ -176,6 +176,7 @@ impl AppState {
             Overlay::Workers(menu) => {
                 self.session_id == Some(menu.session)
                     && menu.visible
+                    && !menu.filtering()
                     && menu.confirm.is_none()
                     && menu.pending.is_none()
                     && menu.details.is_none()

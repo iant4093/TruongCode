@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::repository::{parse_uuid, SqliteRepository, StorageError};
+use crate::repository::{parse_uuid, SessionName, SqliteRepository, StorageError};
 
 /// Boundary in the original transcript when the copy was made. Rewinding
 /// either conversation later does not change this historical marker.
@@ -250,7 +250,7 @@ impl SqliteRepository {
         workspace: &str,
     ) -> Result<Option<SessionLineage>, StorageError> {
         let mut db = self.lock()?;
-        lineage(&mut db, id, workspace)
+        lineage(&mut db, workspace, |_| Ok(Some(id)))
     }
 }
 
@@ -261,12 +261,38 @@ pub fn read_session_lineage(
     id: Uuid,
     workspace: &str,
 ) -> Result<Option<SessionLineage>, StorageError> {
+    read_lineage(path, workspace, |_| Ok(Some(id)))
+}
+
+/// Inspect an exact local name and its fork relationships in a single
+/// read transaction, without opening the transcript or creating history.
+pub fn read_named_session_lineage(
+    path: &Path,
+    name: &SessionName,
+    workspace: &str,
+) -> Result<Option<SessionLineage>, StorageError> {
+    read_lineage(path, workspace, |db| {
+        if !db.table_exists(None, "session_names")? {
+            return Ok(None);
+        }
+        match name.claimed_id(db) {
+            Err(StorageError::SessionNameUnavailable) => Ok(None),
+            other => other,
+        }
+    })
+}
+
+fn read_lineage(
+    path: &Path,
+    workspace: &str,
+    resolve: impl FnOnce(&Connection) -> Result<Option<Uuid>, StorageError>,
+) -> Result<Option<SessionLineage>, StorageError> {
     let Some((snapshot, mut db)) = crate::stats::snapshot::Snapshot::open(path)? else {
         return Ok(None);
     };
     snapshot.verify(&db)?;
     let result = if db.table_exists(None, "sessions")? {
-        lineage(&mut db, id, workspace)?
+        lineage(&mut db, workspace, resolve)?
     } else {
         None
     };
@@ -276,13 +302,16 @@ pub fn read_session_lineage(
 
 fn lineage(
     db: &mut Connection,
-    id: Uuid,
     workspace: &str,
+    resolve: impl FnOnce(&Connection) -> Result<Option<Uuid>, StorageError>,
 ) -> Result<Option<SessionLineage>, StorageError> {
     if workspace.trim().is_empty() {
         return Err(StorageError::InvalidWorkspacePath);
     }
     let tx = db.transaction()?;
+    let Some(id) = resolve(&tx)? else {
+        return Ok(None);
+    };
     let local: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND workspace_path=?2 AND parent_id IS NULL)",
         params![id.to_string(), workspace], |row| row.get(0))?;

@@ -4,22 +4,20 @@ use super::{
     centered_rect, modal_block, truncate_display, Clear, Frame, Line, Modifier, Paragraph, Rect,
     Style, Theme,
 };
-use crate::tui::state::workers::{Details, Menu, Row};
+use crate::tui::{
+    app::worker_pointer,
+    state::{
+        workers::{Details, Menu, Row},
+        AppState,
+    },
+};
 
 mod history;
 
 const DETAIL_FIXED_LINES: u16 = 8;
 
 fn status(row: &Row) -> &'static str {
-    if row.requested {
-        "requested"
-    } else if row.active {
-        "running"
-    } else if row.unknown {
-        "unknown"
-    } else {
-        "inactive"
-    }
+    row.status()
 }
 
 fn detail_lines(
@@ -127,26 +125,34 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
             .offset
             .min(details.parents.len().saturating_sub(menu.page));
     } else {
-        menu.page = usize::from(rect.height.saturating_sub(8)).max(1);
+        menu.page = list_page(rect, menu);
     }
     menu.visible = menu.pending.is_none();
+    menu.filter_painted();
+}
+
+fn list_page(rect: Rect, menu: &Menu) -> usize {
+    let extra = u16::from(menu.filter_text().is_some());
+    usize::from(rect.height.saturating_sub(8 + extra)).max(1)
 }
 
 pub(super) fn draw(
     frame: &mut Frame,
     area: Rect,
+    state: &AppState,
     menu: &Menu,
     theme: &Theme,
     keys: &crate::tui::keymap::ActivityHints,
-) {
+) -> Option<Box<worker_pointer::Frame>> {
     let Some(rect) = rect(area) else {
         frame.render_widget(Clear, area);
         frame.render_widget(
             Paragraph::new("Enlarge to 64×14 to review workers. Esc closes.").style(theme.base()),
             area,
         );
-        return;
+        return None;
     };
+    let mut pointer = worker_pointer::Frame::new(state, menu, frame.area().as_size(), rect);
     frame.render_widget(Clear, rect);
     let heading =
         if menu.details.as_ref().is_some_and(|d| d.history.is_some()) && menu.confirm.is_none() {
@@ -204,18 +210,34 @@ pub(super) fn draw(
             menu.rows.len() - running
         };
         let count_other = menu.rows.len() - count;
-        lines.push(Line::styled(
-            format!(
-                "{label} ({count})    Ctrl+A  Show {other} ({count_other}){}",
-                if menu.truncated { " · limited" } else { "" }
-            ),
-            title,
-        ));
+        let limit = if menu.truncated { " · limited" } else { "" };
+        let filter = menu.filter_text();
+        let counts = if filter.is_some() {
+            format!("{} of {count}", menu.filtered().count())
+        } else {
+            count.to_string()
+        };
+        let heading = if menu.filtering() {
+            format!("{label} ({counts}){limit}")
+        } else {
+            format!("{label} ({counts})    Ctrl+A  Show {other} ({count_other}){limit}")
+        };
+        lines.push(Line::styled(heading, title));
+        if let Some(text) = filter {
+            lines.push(if menu.invalid_filter() {
+                Line::styled("Filter rejected · Backspace to reset", warn)
+            } else if text.is_empty() {
+                Line::styled("Filter    ▏ID, parent, mode or status", theme.muted_style())
+            } else {
+                let caret = if menu.filtering() { "▏" } else { "" };
+                Line::styled(format!("Filter    {text}{caret}"), title)
+            });
+        }
         lines.push(Line::styled(
             "  Worker    Parent    Mode      Status       Recorded",
             theme.muted_style(),
         ));
-        let page = usize::from(inner.height.saturating_sub(6)).max(1);
+        let page = list_page(rect, menu);
         let start = menu.selected.saturating_sub(page - 1);
         for (i, row) in menu.filtered().enumerate().skip(start).take(page) {
             let (mark, style) = if i == menu.selected {
@@ -239,11 +261,27 @@ pub(super) fn draw(
                 row.mode.as_str(),
                 row.cost.as_deref().unwrap_or("—")
             );
+            let cells = super::Span::raw(&line).width();
+            if let Some(targets) = pointer.as_deref_mut().filter(|_| cells <= width) {
+                targets.add(
+                    Rect::new(inner.x, inner.y + lines.len() as u16, cells as u16, 1),
+                    i,
+                    row,
+                );
+            }
             lines.push(Line::styled(truncate_display(&line, width), style));
         }
         if let Some(row) = menu.row() {
-            lines.push(Line::from(format!("Selected  {}", row.id)));
-            let mut hint = if row.cancel || row.active || row.unknown {
+            let identity = Line::from(format!("Selected  {}", row.id));
+            if identity.width() <= width && lines.len() < usize::from(inner.height) {
+                if let Some(targets) = pointer.as_deref_mut() {
+                    targets.selected_id = Some(row.id);
+                }
+            }
+            lines.push(identity);
+            let mut hint = if menu.filtering() {
+                "Type an ID, parent, mode or status".to_string()
+            } else if row.cancel || row.active || row.unknown {
                 keys.select.as_ref().map_or_else(
                     || "Tab  Details".into(),
                     |key| format!("{key}/Tab  Details"),
@@ -254,13 +292,15 @@ pub(super) fn draw(
                     |key| format!("Tab  Details    {key}  Open read-only when idle"),
                 )
             };
-            if row.cancel {
+            if row.cancel && !menu.filtering() {
                 if let Some(stop) = &keys.stop {
                     hint.push_str(&format!("    {stop}  Review stop"));
                 }
             }
             lines.push(Line::styled(hint, title));
-        } else if menu.notice.is_none() {
+        } else if filter.is_some() && !menu.invalid_filter() {
+            lines.push(Line::from("No matching workers."));
+        } else if menu.notice.is_none() && !menu.invalid_filter() {
             lines.push(Line::from(format!(
                 "No {} workers in this chat.",
                 label.to_lowercase()
@@ -269,10 +309,34 @@ pub(super) fn draw(
         if let Some(notice) = menu.notice {
             lines.push(Line::styled(truncate_display(notice, width), warn));
         }
-        lines.push(Line::styled(
-            format!("{}  Select    F5  Refresh    Esc  Close", keys.movement),
-            theme.muted_style(),
-        ));
+        let footer = if menu.filtering() {
+            if menu.invalid_filter() {
+                "Ctrl+U  Reset    Esc  Clear filter".to_string()
+            } else {
+                "Enter  Apply filter    Ctrl+U  Reset    Esc  Clear".to_string()
+            }
+        } else if pointer
+            .as_deref()
+            .is_some_and(|frame| menu.pointer.again(frame))
+        {
+            if filter.is_some() {
+                "Click again for details    /  Edit    Esc  Clear".to_string()
+            } else {
+                "Click again for details    F5  Refresh    Esc  Close".to_string()
+            }
+        } else if filter.is_some() {
+            format!(
+                "{}  Select   /  Edit   F5  Refresh   Esc  Clear",
+                keys.movement
+            )
+        } else {
+            format!(
+                "{}  Select   /  Filter   F5  Refresh   Esc  Close",
+                keys.movement
+            )
+        };
+        lines.push(Line::styled(footer, theme.muted_style()));
     }
     frame.render_widget(Paragraph::new(lines).style(theme.base()), inner);
+    pointer
 }

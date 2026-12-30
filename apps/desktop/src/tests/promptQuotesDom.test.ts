@@ -2,12 +2,12 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
+import { ContextMenuHost, getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { TurnCard } from '../components/TurnCard';
 import * as clipboard from '../lib/clipboard';
 import { buildTurnsFromMessages } from '../lib/ledger';
 import { composePromptWithQuotes, type MessageQuote } from '../lib/messageQuotes';
-import { MESSAGE_ID, SESSION_ID_2, userMessage } from './fixtures';
+import { MESSAGE_ID, SESSION_ID_2, assistantMessage, textPart, userMessage } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const lines = Array.from({ length: 20 }, (_, i) => 'Evidence line ' + i).join('\n');
@@ -41,11 +41,94 @@ afterEach(() => {
 
 function show(text = raw, revealPrompts = false, foldUserMessages = true) {
   const turn = buildTurnsFromMessages([userMessage(MESSAGE_ID, text)])[0]!;
+  renderTurn(turn, revealPrompts, foldUserMessages);
+}
+function renderTurn(turn: ReturnType<typeof buildTurnsFromMessages>[number], revealPrompts = false, foldUserMessages = true) {
   act(() => root.render(createElement(TurnCard, {
     turn, selectedCallId: null, onSelectTool: noop, onForkHere: noop, onRewindHere: noop, onQuote: quote,
     sessionLinks: new Map(), onOpenSessionLink: open, foldUserMessages, revealPrompts, promptFolds: folds,
   })));
 }
+
+function requestFor(target: Element) {
+  act(() => { target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+  const menu = getContextMenuRequest()!;
+  expect(menu.textActions).toMatchObject({ selectAll: 'select-all', copy: 'copy-selection' });
+  return menu;
+}
+
+it('keeps a reversed selection inside one message and never substitutes a matching occurrence', async () => {
+  show('same same', false, false);
+  const copy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
+  const node = document.createTreeWalker(bubble(), NodeFilter.SHOW_TEXT).nextNode()!;
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(node, 4, node, 0);
+  const first = requestFor(bubble());
+  hideContextMenu();
+  expect(first.textActions!.nativeCopy()).toBe('same');
+  const stale = requestFor(bubble());
+  const original = stale.sections.flatMap(section => section.items).find(item => item.id === 'copy-selection')!;
+  selection.setBaseAndExtent(node, 9, node, 5);
+  hideContextMenu();
+  expect(stale.textActions!.nativeCopy()).toBeUndefined();
+  await original.onSelect();
+  expect(copy).not.toHaveBeenCalled();
+  const outside = document.createElement('p');
+  outside.textContent = 'same';
+  el.appendChild(outside);
+  selection.selectAllChildren(outside);
+  const foreign = requestFor(bubble());
+  expect(foreign.sections.flatMap(section => section.items.map(item => item.id))).not.toContain('copy-selection');
+  expect(foreign.textActions!.nativeCopy()).toBeUndefined();
+  expect(copy).not.toHaveBeenCalled();
+});
+
+it('retires a menu on identical history replacement or focus loss, even with the same DOM node', async () => {
+  show(words);
+  const host = createRoot(el.appendChild(document.createElement('div')));
+  const copy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
+  try {
+    act(() => host.render(createElement(ContextMenuHost)));
+    for (const replace of [true, false]) {
+      const body = bubble();
+      const captured = requestFor(body);
+      expect(document.activeElement?.closest('#message-context-menu')).not.toBeNull();
+      const commands = captured.sections.flatMap(section => section.items);
+      if (replace) show(words);
+      else act(() => hideContextMenu());
+      expect(bubble()).toBe(body);
+      expect(getContextMenuRequest()).toBeNull();
+      await commands.find(item => item.id === 'select-all')!.onSelect();
+      await commands.find(item => item.id === 'copy-message')!.onSelect();
+      expect(document.getSelection()?.isCollapsed).toBe(true);
+      expect(copy).not.toHaveBeenCalled();
+    }
+  } finally {
+    act(() => host.unmount());
+  }
+});
+
+it('keeps the unchanged prompt available while the reply advances and retires the previous reply', async () => {
+  const turn = (text: string) => buildTurnsFromMessages([
+    userMessage(MESSAGE_ID, words), assistantMessage(SESSION_ID_2, [textPart(text)]),
+  ])[0]!;
+  const before = turn('Old answer');
+  const next = { ...turn('New answer'), request: before.request };
+  renderTurn(before);
+  const prompt = requestFor(bubble());
+  renderTurn(next);
+  expect(getContextMenuRequest()).toBe(prompt);
+  hideContextMenu();
+  await prompt.sections.flatMap(s => s.items).find(item => item.id === 'select-all')!.onSelect();
+  expect(document.getSelection()?.toString()).toBe(words);
+  const answer = requestFor(el.querySelector('.turn-feed')!);
+  expect(answer.sections.flatMap(s => s.items.map(item => item.id))).not.toContain('copy-selection');
+  renderTurn(before);
+  expect(getContextMenuRequest()).toBeNull();
+  await answer.sections.flatMap(s => s.items).find(item => item.id === 'select-all')!.onSelect();
+  expect(document.getSelection()?.toString()).toBe(words);
+});
+
 async function menu(id: string) {
   await act(async () => {
     bubble().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
@@ -55,6 +138,21 @@ async function menu(id: string) {
     await action!.onSelect();
   });
 }
+
+it('retires a pending fallback when an editor takes focus even if it returns to the page', async () => {
+  show(words);
+  const editor = el.appendChild(document.createElement('input'));
+  const copy = vi.spyOn(clipboard, 'copyToClipboard').mockImplementation(async (_text, valid) => {
+    expect(valid?.()).toBe(true);
+    editor.focus();
+    editor.blur();
+    expect(document.activeElement).toBe(document.body);
+    expect(valid?.()).toBe(false);
+    return false;
+  });
+  await menu('copy-message');
+  expect(copy).toHaveBeenCalledExactlyOnceWith(words, expect.any(Function), el.querySelector('.turn'));
+});
 
 it('folds the quoted span alone and keeps every plain word in the original order', () => {
   show();
@@ -107,7 +205,8 @@ it('retains exact raw copy and Select all, and applies ordinary quote normalizat
   show();
   const copy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
   await menu('copy-message');
-  expect(copy).toHaveBeenCalledWith(raw);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(raw, expect.any(Function), el.querySelector('.turn'));
+  expect(copy.mock.calls[0][1]!()).toBe(false);
   await menu('quote-message');
   expect(quote).toHaveBeenCalledWith({
     messageId: MESSAGE_ID, turnId: 'turn-' + MESSAGE_ID, role: 'user',

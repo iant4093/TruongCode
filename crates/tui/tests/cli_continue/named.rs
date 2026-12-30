@@ -451,3 +451,104 @@ async fn archive_and_restore_by_name_only_use_the_current_local_claim() {
         );
     }
 }
+
+#[tokio::test]
+async fn rename_by_name_changes_only_the_active_root_title_not_its_launch_selector() {
+    let env = TestEnv::new();
+    let key = normalize_path(&env.workspace);
+    let label = "ses_PRIVATE";
+    let name = label.parse().unwrap();
+    let args = [
+        "session",
+        "rename",
+        label,
+        "--title",
+        "new PRIVATE title",
+        "--json",
+    ];
+    let missing = env.run_cli(&args, None, None).await;
+    assert_exit(&missing, 1, "unknown name");
+    assert!(!env.db_path().exists());
+    let db = env.repository();
+    let other = db
+        .create_session(&NewSession::new(&key, TEST_MODEL).with_title(label))
+        .unwrap();
+    let initial = db
+        .create_named_session(
+            &NewSession::new(&key, TEST_MODEL).with_title("PRIVATE ORIGINAL"),
+            None,
+            &name,
+        )
+        .unwrap();
+    let wrong = env
+        .run_cli_in(&env.other_workspace, &args, None, None)
+        .await;
+    db.set_session_archived(initial.id, true).unwrap();
+    let archived = env.run_cli(&args, None, None).await;
+    for out in [&wrong, &archived] {
+        assert_exit(out, 1, "refused");
+        assert!(out.stdout.is_empty());
+        let message = stderr_of(out);
+        assert_eq!(message, stderr_of(&missing));
+        assert!(!message.contains("PRIVATE") && !message.contains(&initial.id.to_string()));
+    }
+    assert_eq!(db.get_session(initial.id).unwrap().as_ref(), Some(&initial));
+    db.set_session_archived(initial.id, false).unwrap();
+    let result = env.run_cli(&args, None, None).await;
+    assert_exit(&result, 0, "named rename");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+        serde_json::json!({"session_id":initial.id,"renamed":true})
+    );
+    let updated = db.named_session(&name, &key).unwrap().unwrap();
+    assert_eq!(updated.id, initial.id);
+    assert_eq!(updated.title, "new PRIVATE title");
+    assert!(updated.updated_at > initial.updated_at);
+    let same = env.run_cli(&args, None, None).await;
+    assert_exit(&same, 1, "same title");
+    assert!(stderr_of(&same).contains("already has that title"));
+    assert_eq!(db.get_session(other.id).unwrap(), Some(other));
+    assert_eq!(db.list_sessions().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn lineage_by_name_matches_uuid_output_for_a_local_root_and_never_creates_history() {
+    let env = TestEnv::new();
+    let label = "ses_PRIVATE";
+    let flags = ["session", "lineage", label, "--json"];
+    let absent = env.run_cli(&flags, None, None).await;
+    assert_exit(&absent, 1, "absent");
+    assert!(!env.db_path().exists());
+    let db = env.repository();
+    let key = normalize_path(&env.workspace);
+    let row = db
+        .create_named_session(
+            &NewSession::new(&key, TEST_MODEL).with_title("PRIVATE"),
+            None,
+            &label.parse().unwrap(),
+        )
+        .unwrap();
+    let copy = db
+        .fork_session_copy(&row, "PRIVATE COPY", None, false)
+        .unwrap()
+        .session;
+    let foreign = env
+        .run_cli_in(&env.other_workspace, &flags, None, None)
+        .await;
+    assert_exit(&foreign, 1, "other workspace");
+    assert_eq!(foreign.stderr, absent.stderr);
+    assert!(foreign.stdout.is_empty() && !stderr_of(&foreign).contains("PRIVATE"));
+    for format in [&[][..], &["--json"]] {
+        let name_args = [&["session", "lineage", label][..], format].concat();
+        let id = row.id.to_string();
+        let uuid_args = [&["session", "lineage", &id][..], format].concat();
+        let named = env.run_cli(&name_args, None, None).await;
+        let direct = env.run_cli(&uuid_args, None, None).await;
+        assert_exit(&named, 0, "current name");
+        assert_exit(&direct, 0, "current UUID");
+        assert_eq!(named.stdout, direct.stdout);
+        assert!(named.stderr.is_empty());
+        let body = stdout_of(&named);
+        assert!(body.contains(&copy.id.to_string()) && !body.contains("PRIVATE"));
+    }
+}

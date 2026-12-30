@@ -86,6 +86,178 @@ afterEach(() => {
   expect(unexpected).not.toHaveBeenCalled();
 });
 
+async function selectGrid() {
+  await menu(cell());
+  await click(item('generic-select-all'));
+  expect(document.activeElement).toBe(table());
+  expect(table().hasAttribute('data-grid-selected')).toBe(true);
+}
+
+it('copies the mounted headers and rows in filter and sort order including ragged blanks', async () => {
+  await viewer(csv('Name,Tier,Score\nAda,Alpha,20\nRey,Blue,5\nZoe,Alpha,11\nMeg,Alpha'));
+  await click(element('[data-table-sort="0"]'));
+  await fill('[data-table-filter]', 'Alpha');
+  await selectGrid();
+  await key(table(), 'F10', { shiftKey: true });
+  expect(item('generic-copy').hasAttribute('disabled')).toBe(false);
+  await click(item('generic-copy'));
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('Name\tTier\tScore\nAda\tAlpha\t20\nMeg\tAlpha\t\nZoe\tAlpha\t11');
+  expect(element('.file-preview-table-copied').textContent).toBe('Selection copied.');
+  expect(notify).not.toHaveBeenCalled();
+  expect(execCommand).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(table());
+  const filter = element('[data-table-filter]') as HTMLInputElement;
+  expect(filter.value).toBe('Alpha');
+  filter.focus();
+  const field = new KeyboardEvent('keydown', { key: 'a', metaKey: true, bubbles: true, cancelable: true });
+  filter.dispatchEvent(field);
+  expect(field.defaultPrevented).toBe(false);
+  expect(document.activeElement).toBe(filter);
+});
+
+it('retains a reversed partial grid range, including intervening cells, and declines a new occurrence', async () => {
+  await viewer();
+  await selectGrid();
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(cell(2, 2).firstChild!, 2, cell().firstChild!, 1);
+  document.dispatchEvent(new Event('selectionchange'));
+  expect(table().hasAttribute('data-grid-selected')).toBe(false);
+  await menu(cell());
+  await click(item('generic-copy'));
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('da\tAlpha\t20\nRey\tBl');
+  expect(selection.anchorNode).toBe(cell(2, 2).firstChild);
+  expect([selection.anchorOffset, selection.focusOffset]).toEqual([2, 1]);
+  selection.selectAllChildren(cell(1, 2));
+  await menu(cell(1, 2));
+  selection.selectAllChildren(cell(3, 2));
+  await click(item('generic-copy'));
+  expect(writeText).toHaveBeenCalledTimes(1);
+  expect(execCommand).not.toHaveBeenCalled();
+});
+
+it.each(['whole', 'substring', 'multiline'])('requires explicit approval for a %s formula selection', async mode => {
+  const risky = mode === 'substring' ? 'Inert=2' : mode === 'multiline' ? 'line\n  ＋2' : ' =2';
+  await viewer(csv('Name,Value\nA,"' + risky + '"'));
+  const selection = document.getSelection()!;
+  if (mode === 'substring') selection.setBaseAndExtent(cell(1, 2).firstChild!, 5, cell(1, 2).firstChild!, 7);
+  else await selectGrid();
+  await menu(cell());
+  await click(item('generic-copy'));
+  expect(document.activeElement).toBe(item('cancel'));
+  expect(element('#table-selection-confirm').textContent).not.toContain(risky);
+  expect(getContextMenuRequest()?.suppressTextActions).toBe(true);
+  await key(item('cancel'), 'a', { metaKey: true });
+  await key(item('cancel'), 'c', { ctrlKey: true });
+  expect(document.activeElement).toBe(item('cancel'));
+  await click(item('cancel'));
+  expect(writeText).not.toHaveBeenCalled();
+  await menu(cell());
+  await click(item('generic-copy'));
+  const pending = getContextMenuRequest()!.sections[0].items[1];
+  await click(item('confirm-copy-selection'));
+  await act(async () => pending.onSelect());
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(mode === 'substring' ? '=2' : 'Name\tValue\nA\t' + risky);
+  expect(element('.file-preview-table-copied').textContent).toBe('Selection copied.');
+  expect(notify).not.toHaveBeenCalled();
+  expect(execCommand).not.toHaveBeenCalled();
+});
+
+it.each(['filter', 'sort', 'owner', 'replacement', 'selection', 'reread', 'closed'])(
+  'rejects a pending grid confirmation after %s', async reason => {
+    const file = csv('Name,Value\nA,=2\nB,1');
+    await viewer(file);
+    await selectGrid();
+    await menu(cell());
+    await click(item('generic-copy'));
+    const confirm = item('confirm-copy-selection');
+    expect(confirm).not.toBeNull();
+    const pending = getContextMenuRequest()!.sections[0].items[1];
+    if (reason === 'filter') await fill('[data-table-filter]', 'B');
+    if (reason === 'sort') await click(element('[data-table-sort="0"]'));
+    if (reason === 'owner') current = false;
+    if (reason === 'replacement') cell().replaceWith(cell().cloneNode(true));
+    if (reason === 'selection') document.getSelection()!.selectAllChildren(cell());
+    if (reason === 'reread') await viewer({ ...file });
+    if (reason === 'closed') await key(item('cancel'), 'Escape');
+    await click(confirm);
+    await act(async () => pending.onSelect());
+    expect(writeText).not.toHaveBeenCalled();
+    expect(execCommand).not.toHaveBeenCalled();
+  },
+);
+
+it('rejects a stale or oversized cell without silently dropping that part of the grid', async () => {
+  const file = csv('Name,Value\nA,' + '🦊'.repeat(8193));
+  await viewer(file);
+  await selectGrid();
+  await menu(cell());
+  expect(item('generic-copy').hasAttribute('disabled')).toBe(true);
+  await key(item(), 'Escape');
+  await viewer();
+  await selectGrid();
+  cell(2, 3).textContent = 'different';
+  await menu(cell());
+  expect(item('generic-copy').hasAttribute('disabled')).toBe(true);
+  expect(writeText).not.toHaveBeenCalled();
+  expect(execCommand).not.toHaveBeenCalled();
+});
+
+it('keeps a stale table selection out of the generic menu on an unrelated button', async () => {
+  await viewer(csv('Title\n=2'));
+  await selectGrid();
+  const other = element('[data-refresh-file]');
+  other.focus();
+  // A WebView may leave the grid range in place on focus transfer.
+  document.getSelection()!.selectAllChildren(table());
+  await menu(other);
+  expect(item('generic-copy').hasAttribute('disabled')).toBe(true);
+  expect(writeText).not.toHaveBeenCalled();
+  expect(execCommand).not.toHaveBeenCalled();
+});
+
+it('defers native menu confirmation only while the same selection and owner stay current', async () => {
+  await viewer(csv('Title\n=2'));
+  for (const transfer of [false, true]) {
+    await selectGrid();
+    await menu(cell());
+    const request = getContextMenuRequest()!;
+    await act(async () => {
+      hideContextMenu();
+      expect(request.textActions!.nativeCopy()).toBeUndefined();
+      expect(getContextMenuRequest()).toBeNull();
+      if (transfer) current = false;
+      await Promise.resolve();
+    });
+    if (transfer) expect(getContextMenuRequest()).toBeNull();
+    else {
+      expect(document.activeElement).toBe(item('cancel'));
+      await click(item('cancel'));
+    }
+  }
+  expect(writeText).not.toHaveBeenCalled();
+  expect(execCommand).not.toHaveBeenCalled();
+});
+
+it.each(['switch', 'cell', 'fallback focus'])('guards delayed grid fallback after %s', async change => {
+  let reject!: () => void;
+  writeText.mockReturnValue(new Promise((_resolve, no) => { reject = () => no(new Error('private')); }));
+  await viewer();
+  await selectGrid();
+  await menu(cell());
+  await click(item('generic-copy'));
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('Name\tTier\tScore\nAda\tAlpha\t20\nRey\tBlue\t5\nZoe\tAlpha\t11');
+  const replace = () => cell().replaceWith(cell().cloneNode(true));
+  if (change === 'switch') await viewer(source, { root: 'different' });
+  if (change === 'cell') replace();
+  if (change === 'fallback focus') document.addEventListener('focusin', replace, { once: true });
+  try {
+    await act(async () => reject());
+    expect(execCommand).not.toHaveBeenCalled();
+  } finally {
+    document.removeEventListener('focusin', replace);
+  }
+});
+
 it('copies a visible cell exactly once and retains selection, sorting, filtering and focus', async () => {
   await viewer();
   expect(element('td button, td [tabindex]')).toBeNull();

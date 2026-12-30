@@ -539,3 +539,104 @@ describe('TopTabsBar — shared auto-managed marks + policy note (T73)', () => {
     expect(container.querySelector('.top-tabs-menu')).toBeNull();
   });
 });
+
+describe.each(['side', 'top'])('%s drag scrolling', (layout) => {
+  function start() {
+    const tabs = TABS.map(tab => ({ ...tab, pinned: false }));
+    const commit = vi.fn();
+    let current = true;
+    const options = {
+      tabs,
+      onPrepareTabMove: () => ({
+        move: { lane: tabs.map(tab => tab.id), moving: ['tab:a'] },
+        current: () => current,
+        commit,
+      }),
+    };
+    if (layout === 'side') renderStrip(options);
+    else act(() => root.render(createElement(TopTabsBar, topProps(options))));
+    const strip = container.querySelector<HTMLElement>('[role="tablist"]')!;
+    const rows = Array.from(strip.querySelectorAll<HTMLElement>('[role="tab"]'));
+    strip.getBoundingClientRect = () => new DOMRect(20, 10, 200, 28);
+    rows.forEach((row, i) => {
+      row.getBoundingClientRect = () => new DOMRect(20 + i * 100 - strip.scrollLeft, 10, 100, 28);
+    });
+    Object.defineProperties(strip, {
+      clientWidth: { value: 200 }, offsetWidth: { value: 200 }, scrollWidth: { value: 400 },
+    });
+    const frames = new Map<number, FrameRequestCallback>();
+    let seq = 0;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+      frames.set(++seq, callback);
+      return seq;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { frames.delete(id); });
+    function pointer(type: string, x: number, y = 20) {
+      const node = type === 'pointerdown' ? rows[0] : window;
+      act(() => {
+        node.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, isPrimary: true,
+          pointerId: 1, pointerType: 'mouse', buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y }));
+      });
+    }
+    pointer('pointerdown', 76);
+    return {
+      pointer, strip, commit, frames, expire() { current = false; },
+      tick(time: number) {
+        expect(frames.size).toBe(1);
+        const callback = [...frames.values()][0];
+        frames.clear();
+        act(() => callback(time));
+      },
+    };
+  }
+
+  it('scrolls just beyond the clip without offering a drop and stops at the outer boundary', () => {
+    const { pointer, strip, commit, frames, tick } = start();
+    pointer('pointermove', 79);
+    expect(frames.size).toBe(0);
+    pointer('pointermove', 228);
+    expect(strip.dataset.tabDragging).toBe('none');
+    expect(strip.querySelector('[data-tab-drop]')).toBeNull();
+    tick(0);
+    tick(16);
+    expect(strip.scrollLeft).toBeGreaterThan(0);
+    pointer('pointermove', 228, 95);
+    expect(frames.size).toBe(0);
+    pointer('pointermove', 280);
+    expect(frames.size).toBe(0);
+    pointer('pointermove', 228, 50);
+    tick(40);
+    pointer('pointerup', 228);
+    expect(frames.size).toBe(0);
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('uses the new on-screen neighbor when the pointer returns before release', () => {
+    const { pointer, strip, commit, tick } = start();
+    pointer('pointermove', 232);
+    for (let i = 0; i < 8; i++) tick(20 * i);
+    expect(strip.scrollLeft).toBeGreaterThan(100);
+    pointer('pointermove', 140);
+    const row = strip.querySelector<HTMLElement>('[data-tab-drop]')!;
+    expect(row.dataset.tabId).toBe('tab:c');
+    expect(commit).not.toHaveBeenCalled();
+    pointer('pointerup', 140);
+    expect(commit).toHaveBeenCalledExactlyOnceWith({ id: 'tab:c', side: 'before' });
+  });
+
+  it.each(['escape', 'blur', 'owner', 'unmount', 'release'])('ignores a late frame after %s', reason => {
+    const { strip, frames, pointer, commit, expire } = start();
+    pointer('pointermove', 218);
+    expect(frames.size).toBe(1);
+    const late = [...frames.values()][0];
+    if (reason === 'escape') act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+    if (reason === 'blur') act(() => { window.dispatchEvent(new Event('blur')); });
+    if (reason === 'unmount') act(() => root.render(null));
+    if (reason === 'release') pointer('pointerup', 228);
+    if (reason === 'owner') { expire(); frames.clear(); }
+    act(() => late(32));
+    expect(strip.scrollLeft).toBe(0);
+    expect(frames.size).toBe(0);
+    expect(commit).not.toHaveBeenCalled();
+  });
+});

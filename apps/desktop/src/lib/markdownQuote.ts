@@ -24,6 +24,18 @@ export interface MarkdownSelection {
  * hidden controls and merges adjacent blocks. Cloning a range also copies
  * attributes (including link destinations) and may reload resources. */
 export function selectedMarkdown(root: HTMLElement): MarkdownSelection | null {
+  return renderedPassage(root, false);
+}
+
+/** Copy preserves code indentation, blank lines and literal whitespace.
+ * It never expands folded sections or borrows the underlying file bytes. */
+export function renderedCopy(root: HTMLElement) {
+  return renderedPassage(root, true)?.text;
+}
+
+const MAX_COPY = 512 * 1024;
+
+function renderedPassage(root: HTMLElement, literal: boolean): MarkdownSelection | null {
   if (!root.isConnected || root.closest(MARKDOWN_IGNORED)) return null;
   const doc = root.ownerDocument;
   const selection = doc.getSelection();
@@ -38,7 +50,9 @@ export function selectedMarkdown(root: HTMLElement): MarkdownSelection | null {
     const known = cache.get(element);
     if (known !== undefined) return known;
     const style = doc.defaultView?.getComputedStyle(element);
-    const result = element.matches(MARKDOWN_IGNORED) || style?.display === 'none' || style?.visibility === 'hidden' ||
+    const result = element.matches(MARKDOWN_IGNORED) ||
+      (literal && element.matches('details:not([open]) > :not(summary)')) ||
+      style?.display === 'none' || style?.visibility === 'hidden' ||
       style?.visibility === 'collapse' || style?.opacity === '0' || style?.contentVisibility === 'hidden';
     cache.set(element, result);
     return result;
@@ -65,7 +79,7 @@ export function selectedMarkdown(root: HTMLElement): MarkdownSelection | null {
       if (!range.intersectsNode(node)) return NodeFilter.FILTER_REJECT;
       if (!(node instanceof Element)) return NodeFilter.FILTER_ACCEPT;
       // Bound style and layout probes for a pathological nested document.
-      if (cache.size >= 8192) {
+      if (cache.size >= (literal ? 32768 : 8192)) {
         exhausted = true;
         return NodeFilter.FILTER_REJECT;
       }
@@ -79,7 +93,8 @@ export function selectedMarkdown(root: HTMLElement): MarkdownSelection | null {
   while (node) {
     if (node instanceof Element) raw += '\n';
     else {
-      const text = (node.nodeValue ?? '').slice(node === start ? from : 0, node === end ? to : undefined);
+      const text = literal && node.parentElement?.matches('details:not([open])') ? ''
+        : (node.nodeValue ?? '').slice(node === start ? from : 0, node === end ? to : undefined);
       const parent = node.parentElement?.closest(MARKDOWN_BLOCK) ?? null;
       if (text && (parent || text.trim())) {
         if (parent !== block && raw && !raw.endsWith('\n')) {
@@ -93,10 +108,14 @@ export function selectedMarkdown(root: HTMLElement): MarkdownSelection | null {
     }
     // Leave room for surrogate pairs. No unbounded buffer for a select-all
     // on a large file. Never turn an oversized selection into a partial quote.
-    if (raw.length > 2 * MAX_FILE_CONTEXT_CHARS) return { ...bounds, text: '', problem: TOO_LONG };
+    if (raw.length > (literal ? MAX_COPY : 2 * MAX_FILE_CONTEXT_CHARS)) return { ...bounds, text: '', problem: TOO_LONG };
     node = walker.nextNode();
   }
   if (exhausted) return { ...bounds, text: '', problem: 'Select a smaller part of this preview.' };
+  if (literal) {
+    if (!raw || /[\0\p{Cs}]/u.test(raw) || new TextEncoder().encode(raw).length > MAX_COPY) return null;
+    return { ...bounds, text: raw };
+  }
   const text = normalizeQuotePassage(raw);
   if (!text.trim()) return null;
   if (Array.from(text).length > MAX_FILE_CONTEXT_CHARS) return { ...bounds, text: '', problem: TOO_LONG };

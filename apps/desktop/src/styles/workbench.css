@@ -19465,6 +19465,13 @@ html[data-resolved-scheme='light'] .file-preview-table-sort:hover {
   overflow-wrap: anywhere;
 }
 
+/* The repeated header belongs to an explicit whole-grid copy. Keep
+   normal sort buttons non-selectable during ordinary pointer gestures. */
+.file-preview-table-scroll[data-grid-selected] .file-preview-table-sort-label {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 .file-preview-table-sort-icon {
   flex: none;
   display: inline-flex;
