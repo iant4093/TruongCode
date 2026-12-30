@@ -532,7 +532,7 @@ import { Sidebar } from './components/Sidebar';
 import { SidebarRail } from './components/SidebarRail';
 import { useSidebarPeek } from './lib/sidebarPeek';
 import { TopTabsBar } from './components/TopTabsBar';
-import { TurnCard, type SessionChipMenu } from './components/TurnCard';
+import { TurnCard, TranscriptTurns, type SessionChipMenu } from './components/TurnCard';
 import { SessionChipPreview } from './components/SessionChipPreview';
 import { timelineFamily, TimelineDisclosures } from './lib/timelineDisclosure';
 import { DETAIL_KEYS, timelineDetail } from './lib/timelineDetail';
@@ -726,7 +726,7 @@ import {
 } from './lib/secretPromptReview';
 import { AttachmentFindKeymap } from './components/AttachmentFind';
 import { stepFindIndex } from './lib/find';
-import { createTranscriptScanner, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
+import { createTranscriptSearch, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
 import { captureFindPosition, centerFindHit, findDestination, restoreFindPosition, type FindPosition } from './lib/findPosition';
 import { TranscriptPlaces } from './lib/transcriptPlace';
 import { PromptFolds } from './lib/promptFold';
@@ -11481,8 +11481,8 @@ export function App() {
           setRecentModels(recordRecentModel({ id: board.modelId, provider }));
         }
         dismissModelNotice();
-        const label = selected ? modelName(selected, 'route') : modelDisplayName(board.modelId);
-        pushToast('success', preset?.slot ? `Preset ${preset.slot} · ${presetLabel(preset)}`
+        const label = selected ? modelName(selected, 'route') : board.modelId;
+        pushToast('success', preset?.slot ? `Preset ${preset.slot} · ${presetLabel(preset, board.models)}`
           : preset ? `Model switched to ${label} · ${preset.effort ?? 'default'}.`
           : `Model switched to ${label}.`, { modelSwitch: true });
       }
@@ -24747,7 +24747,7 @@ export function App() {
   };
   const presetChoices = state.preferences.modelPresets.map((preset) => ({
     preset,
-    label: presetLabel(preset),
+    label: presetLabel(preset, board.models),
     shortcut: presetShortcut(preset.slot),
     disabledReason: presetDisabledReason(state, preset),
   }));
@@ -25132,19 +25132,20 @@ export function App() {
   // mutations are coalesced once per frame, including streamed Markdown and
   // details toggled without a transcript event. The overlay is a sibling of
   // content, so painting highlights cannot request another scan.
-  const findScan = useMemo(
-    () => state.findOpen && state.findQuery.trim() ? createTranscriptScanner(state.findQuery) : null,
-    [state.findOpen, state.findQuery, state.composerOwner],
+  const searching = state.findOpen && !!state.findQuery.trim();
+  const findSearch = useMemo(
+    () => searching ? createTranscriptSearch() : null,
+    [searching, state.composerOwner, state.preferences.activeTabId, state.transcriptFrame],
   );
   // A result can be hundreds of screens away. Land on its first
   // highlight directly, then keep normal Find navigation and motion.
   const searchArrival = useRef<{ rects: FindOverlayRect[]; visible: boolean } | null>(null);
-  const navigateFind = useRef<(() => void) | null>(null);
+  const syncFind = useRef<((query: string) => void) | null>(null);
   const hasTranscript = turns.length > 0 || workerParent !== null;
   useLayoutEffect(() => {
     const content = scrollContentRef.current;
     const scroller = scrollerRef.current;
-    if (!findScan || !content || !scroller) {
+    if (!findSearch || !content || !scroller) {
       findCursor.current = null;
       searchArrival.current = null;
       if (state.findOpen && state.findTotal) {
@@ -25152,16 +25153,23 @@ export function App() {
       }
       return;
     }
+    // Keep the observers for this open search. Re-observing the same
+    // viewport per keystroke delivers an extra initial resize notification.
+    let current = { query: state.findQuery, scan: findSearch(state.findQuery) };
+    let active = true;
     let measured = -1;
     let frame = 0;
     const refresh = (navigate = false) => {
       const cur = ref.current;
-      if (cur.composerOwner !== state.composerOwner || !cur.findOpen ||
-          cur.findQuery !== state.findQuery || content !== scrollContentRef.current ||
+      const { query, scan: findScan } = current;
+      if (!active || cur.composerOwner !== state.composerOwner || !cur.findOpen ||
+          cur.preferences.activeTabId !== state.preferences.activeTabId || cur.transcriptFrame !== state.transcriptFrame ||
+          cur.findQuery !== query || content !== scrollContentRef.current || scroller !== scrollerRef.current ||
           (navigate && measured === cur.findIndex)) return;
       // A stream edit can land in the same task as Next, before the
       // observer callback. Drain those records before trusting the index.
-      const reuse = navigate && !frame && !mutations.takeRecords().length;
+      const changed = mutations.takeRecords().length > 0;
+      const reuse = navigate && !frame && !changed;
       if (frame) {
         cancelAnimationFrame(frame);
         frame = 0;
@@ -25181,7 +25189,8 @@ export function App() {
         // An event can arrive in the same task as a stream mutation.
         // Always schedule the replacement scan if we drain its records.
         if (mutations.takeRecords().length) schedule();
-        return !frame && now.findOpen && now.findQuery === state.findQuery && now.findIndex === measured &&
+        return active && !frame && now.findOpen && now.findQuery === query && now.findIndex === measured &&
+          now.transcriptFrame === state.transcriptFrame &&
           now.composerOwner === state.composerOwner && now.preferences.activeTabId === state.preferences.activeTabId &&
           now.findRects === scan.rects && content === scrollContentRef.current && scroller === scrollerRef.current;
       };
@@ -25208,7 +25217,7 @@ export function App() {
       }));
     };
     const schedule = () => {
-      if (frame) return;
+      if (!active || frame) return;
       frame = requestAnimationFrame(() => { frame = 0; refresh(); });
     };
     const mutations = new MutationObserver(schedule);
@@ -25222,10 +25231,15 @@ export function App() {
     resize?.observe(content);
     window.addEventListener('resize', schedule);
     content.addEventListener('scroll', schedule, true);
-    navigateFind.current = () => refresh(true);
+    syncFind.current = query => {
+      const navigate = query === current.query;
+      if (!navigate) current = { query, scan: findSearch(query) };
+      refresh(navigate);
+    };
     refresh();
     return () => {
-      navigateFind.current = null;
+      active = false;
+      syncFind.current = null;
       readFindDestination.current = null;
       findPreviews.current = null;
       mutations.disconnect();
@@ -25234,9 +25248,9 @@ export function App() {
       window.removeEventListener('resize', schedule);
       cancelAnimationFrame(frame);
     };
-  }, [findScan, hasTranscript, state.preferences.findPreviews, state.preferences.zoom,
+  }, [findSearch, hasTranscript, state.preferences.findPreviews, state.preferences.zoom,
     state.workspaceDock, state.preferences.activeTabId, update]);
-  useLayoutEffect(() => { navigateFind.current?.(); }, [state.findIndex]);
+  useLayoutEffect(() => { syncFind.current?.(state.findQuery); }, [state.findQuery, state.findIndex]);
 
   // Bring the active match into view (centered in the transcript scroller).
   const centeredFind = useRef<{
@@ -27248,7 +27262,7 @@ export function App() {
                   aria-keyshortcuts={transcriptShortcuts(currentKeymap)}
                 >
                   <div className="view-content transcript-content" ref={scrollContentRef}>
-                    <div className="turns">
+                    <TranscriptTurns finding={state.findOpen}>
                       {turns.map((turn, index) => (
                         <TurnCard
                           loadedPosition={loadedLabel('Turn', index + 1, turns.length)}
@@ -27276,13 +27290,12 @@ export function App() {
                           detail={transcriptDetail}
                           showSources={state.preferences.showSources}
                           turnTokens={state.preferences.turnTokens}
-                          revealPrompts={state.findOpen}
                           onPromptResize={handleScroll}
                           onQuote={handleAddQuote}
                           sendingImage={state.sendingTurnId === turn.id}
                         />
                       ))}
-                    </div>
+                    </TranscriptTurns>
                     {ledgerNotices}
                   </div>
                   {state.findOpen && state.findRects.length > 0 && (
@@ -28549,7 +28562,7 @@ export function App() {
           staged={state.pendingAttachments.length && !media.command ? staged : undefined}
           presets={workerParent === null ? {
             choices: presetChoices,
-            currentLabel: currentProfile ? presetLabel(currentProfile) : 'Choose an available model first.',
+            currentLabel: currentProfile ? presetLabel(currentProfile, board.models) : 'Choose an available model first.',
             canSave: currentProfile !== null && !navigationLocked(state),
             shortcut: presetShortcut,
             save: saveModelPreset,

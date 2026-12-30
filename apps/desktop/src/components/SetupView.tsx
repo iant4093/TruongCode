@@ -73,6 +73,7 @@ import {
   connectHeading,
   filterModels,
   formatContextWindow,
+  freeSetupModel,
   initialModelFor,
   initialProviderId,
   connectSubtitleFor,
@@ -216,7 +217,7 @@ function ProviderRow({
       onClick={onChoose}
       aria-label={`${title}${recommended ? ' — recommended' : ''}${
         keyDetected ? ' — key detected' : ''
-      }. ${environmentOnly(provider) ? 'Environment only' : provider.description}.${hint ? ' Matches ' + hint + '.' : ''} Continue`}
+      }. ${providerBlurb(provider, 'description')}.${hint ? ' Matches ' + hint + '.' : ''} Continue`}
       data-provider={provider.id}
     >
       <ProviderMark providerId={provider.id} custom={provider.custom} />
@@ -301,7 +302,7 @@ function ModelOption({
       <span className="onboarding-model-badges">
         {model.supports_tools === false && <span className="badge provider-badge">Chat only</span>}
         {recommended && <span className="badge provider-badge">Recommended</span>}
-        {model.free && (
+        {freeSetupModel(model) && (
           <span className="badge onboarding-free-badge" data-free="true">
             Free
           </span>

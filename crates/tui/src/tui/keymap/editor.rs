@@ -174,6 +174,8 @@ impl Editor {
                         super::Scope::Queue
                             | super::Scope::Autocomplete
                             | super::Scope::Picker
+                            | super::Scope::Workers
+                            | super::Scope::Jobs
                             | super::Scope::Permission
                             | super::Scope::Sessions
                             | super::Scope::Models
@@ -232,6 +234,18 @@ impl Editor {
                     lines.push("Only in permission prompts. Changing the view leaves the request unanswered.".to_owned());
                 } else if action.scope() == super::Scope::Pip {
                     lines.push("Only while a video is in picture-in-picture. The usual chat shortcut still works outside the player.".to_owned());
+                } else if matches!(action.scope(), super::Scope::Workers | super::Scope::Jobs) {
+                    let panel = if action.scope() == super::Scope::Workers {
+                        "Workers"
+                    } else {
+                        "Jobs"
+                    };
+                    let note = if matches!(action, Action::WorkerStop | Action::JobStop) {
+                        "Opens a stop review. A separate Ctrl+Y is required to request a stop."
+                    } else {
+                        "Only while browsing the list. Scrolling inside details or output stays the same."
+                    };
+                    lines.push(format!("{panel} only. {note}"));
                 } else if action.scope() == super::Scope::Picker {
                     lines.push("Moves the highlight in Models, Agents, Sessions, Tabs and Projects. Enter confirms the visible row.".to_owned());
                     if action == super::Action::PickerNext && next.agent_ctrl_n_moves() {

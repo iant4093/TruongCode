@@ -897,7 +897,7 @@ impl AppState {
             }
             query.push_str(text);
         } else {
-            query.pop();
+            super::palette::erase_filter_grapheme(query);
         }
         match &mut self.overlay {
             Overlay::Navigation {

@@ -1,10 +1,11 @@
 // Measure the rendered transcript without changing its nodes or selection.
 // Unchanged text nodes reuse their original offsets as replies stream in.
-// Only the active query owns this cache. Closing Find releases all of it.
+// Query-specific offsets are separate from the open search's text index.
 import { findSnippet } from './find';
+import { markdownWhitespace } from './markdownFind';
 import { findAnchor, findHitPosition, type FindAnchor } from './findAnchor';
 import { sessionChipText } from './sessionChip';
-import { compileLiteralSearch } from './textSearch';
+import { indexLiteralText, prepareLiteralQuery } from './textSearch';
 
 export interface FindOverlayRect {
   left: number;
@@ -18,6 +19,7 @@ export interface FindOverlayRect {
 export interface FindPreview {
   index: number;
   source: 'Prompt' | 'Reply' | 'Tool' | 'Message';
+  prompt?: string;
   before: string;
   match: string;
   after: string;
@@ -225,16 +227,71 @@ function blockAt(blocks: Matches[], index: number) {
   return blocks[low]!;
 }
 
-function previewPage({ blocks, total }: Index, first: number) {
+// Only use a plain prompt beside the saved reply it introduced. Never
+// search back through other turns or extract text from a tool or control.
+function precedingPrompt(root: HTMLElement, hit: Text): string | undefined {
+  const reply = hit.parentElement?.closest<HTMLElement>('.turn-feed > .md-body');
+  const feed = reply?.parentElement;
+  const response = feed?.parentElement;
+  const turn = response?.parentElement;
+  if (!reply?.dataset.findMessageId || !feed?.matches('[data-quote-role="assistant"]') ||
+      feed.dataset.quoteMessageId !== reply.dataset.findMessageId || !response?.matches('.turn-response') ||
+      !turn?.matches('.turns > article.turn[data-prompt-turn]:not(.is-streaming)') ||
+      turn.parentElement?.parentElement !== root || !turn.isConnected) return;
+  const row = response.previousElementSibling;
+  const bubble = row?.firstElementChild as HTMLElement | null;
+  const prompt = bubble?.firstElementChild as HTMLElement | null;
+  if (!row?.matches('.turn-request-row') || !bubble?.matches('.turn-bubble[data-quote-role="user"]') ||
+      !bubble.dataset.quoteMessageId || turn.dataset.turnId !== 'turn-' + bubble.dataset.quoteMessageId ||
+      bubble.childElementCount !== 1 || !prompt?.matches('.turn-bubble-text:not(.is-folded, .has-quoted-preview)') ||
+      prompt.dataset.findMessageId !== bubble.dataset.quoteMessageId) return;
+
+  // Foldable prompts have one measuring div. A single, short line also
+  // excludes raw attachment blocks, quoted context, links and hidden chips.
+  const body = prompt.firstChild instanceof HTMLDivElement ? prompt.firstChild : prompt;
+  const text = body.firstChild;
+  if (prompt.childNodes.length !== 1 || body.childNodes.length !== 1 || !(text instanceof Text) ||
+      text.length > 512 || /[\r\n\u2028\u2029]/u.test(text.data) ||
+      body.closest('[hidden], [inert], [aria-hidden="true"], [data-quote-ignore], .sr-only, details:not([open])') ||
+      !displayed(body)) return;
+  // Find temporarily opens folded text. Don't show a normally folded
+  // prompt that wrapped past the reader's twelve-line limit.
+  if (body !== prompt) {
+    const line = Number.parseFloat(getComputedStyle(body).lineHeight);
+    if (line > 0 && body.offsetHeight > 12 * line + 1) return;
+  }
+  const value = text.data.trim().replace(/\s+/gu, ' ');
+  const label = findSnippet(value, 0, value.length).match;
+  return !label || label === '…' ? undefined : label;
+}
+
+function previewPage({ root, blocks, total }: Index, first: number) {
   if (!Number.isSafeInteger(first) || first < 0 || first >= total) return [];
   const rows: FindPreview[] = [];
+  const replies = new Map<string, { row: FindPreview; node: Text }[]>();
   for (let index = first; index < Math.min(total, first + FIND_PREVIEW_LIMIT); index++) {
     const { pieces, offsets, text, first: base, chip } = blockAt(blocks, index);
     if (chip && sessionChipText(chip) !== pieces[0]!.node) return [];
     const offset = (index - base) * 2;
     const start = offsets[offset]!;
-    const source = sourceFor(pieceAt(pieces, start).node);
-    rows.push({ index, source, ...findSnippet(text, start, offsets[offset + 1]!) });
+    const node = pieceAt(pieces, start).node;
+    const source = sourceFor(node);
+    const row: FindPreview = { index, source, ...findSnippet(text, start, offsets[offset + 1]!) };
+    rows.push(row);
+    if (source === 'Reply') {
+      const key = JSON.stringify([row.before, row.match, row.after]);
+      const group = replies.get(key) ?? [];
+      group.push({ row, node });
+      replies.set(key, group);
+    }
+  }
+  // Stay within the displayed page. A unique excerpt or a repeated
+  // prompt already reads as clearly without another label.
+  for (const group of replies.values()) {
+    if (group.length < 2) continue;
+    const labels = group.map(({ node }) => precedingPrompt(root, node));
+    if (new Set(labels.filter(Boolean)).size < 2) continue;
+    group.forEach(({ row }, i) => { if (labels[i]) row.prompt = labels[i]; });
   }
   return rows;
 }
@@ -267,30 +324,86 @@ export function findScale(scroller: HTMLElement, bounds: DOMRect) {
   return Number.isFinite(scale) && scale > 0.1 ? scale : 1;
 }
 
+interface PreparedRun {
+  rendered: string;
+  index: ReturnType<typeof indexLiteralText>;
+}
+
+interface SearchScope {
+  current?: { root: HTMLElement; accents: boolean; runs: WeakMap<Text, PreparedRun> };
+}
+
+const MAX_PREPARED_RUNS = 4096;
+const MAX_PREPARED_BYTES = 8 * 1024 * 1024;
+
+/** One open search. Each query still visits live, visible nodes and owns
+ * its own offsets. Only the normalized spelling of unchanged runs survives. */
+export function createTranscriptSearch() {
+  const scope: SearchScope = {};
+  return (query: string) => transcriptScanner(query, scope);
+}
+
 export function createTranscriptScanner(query: string) {
+  return transcriptScanner(query);
+}
+
+function transcriptScanner(query: string, scope?: SearchScope) {
   const needle = query.trim();
-  const find = compileLiteralSearch(needle);
-  const cache = new WeakMap<Text, { text: string; offsets: number[] }>();
+  const { accents, needle: folded, find } = prepareLiteralQuery(needle);
+  const phrase = /[\t\n\r\f ]/.test(needle);
+  const cache = new WeakMap<Text, { text: string; rendered: string; offsets: number[] }>();
   let index: Index | undefined;
   let scanId = 0;
   let revealed: { port: HTMLElement; ordinal: number } | undefined;
 
   function collect(root: HTMLElement): Index {
     const blocks: Matches[] = [];
+    const prior = scope?.current;
+    const previous = prior?.root === root && prior.accents === accents ? prior.runs : undefined;
+    const next = scope ? new WeakMap<Text, PreparedRun>() : undefined;
+    let remaining = MAX_PREPARED_RUNS;
+    let bytes = MAX_PREPARED_BYTES;
     let total = 0;
     walkRuns(root, (pieces, text, chip) => {
       const first = pieces[0]!.node;
+      // Keep the original run for DOM ranges and preview offsets. A soft
+      // line break can display as a space without changing the source node.
+      const collapsed = phrase && !chip ? markdownWhitespace(text, pieces, true) : undefined;
+      const rendered = collapsed?.text ?? text;
       let cached = cache.get(first);
-      if (!cached || cached.text !== text) {
+      let prepared = chip ? undefined : previous?.get(first);
+      if (prepared?.rendered !== rendered) prepared = undefined;
+      if (!cached || cached.text !== text || cached.rendered !== rendered) {
         const offsets: number[] = [];
-        find(text, (start, end) => offsets.push(start, end));
-        cached = { text, offsets };
+        const add = (start: number, end: number) => {
+          offsets.push(collapsed?.source(start) ?? start, collapsed?.source(end) ?? end);
+        };
+        // ASCII already has a fast direct search. Don't retain chip labels
+        // or text outside this search's budget just to avoid lowercasing.
+        if (!prepared && next && !chip && remaining > 0 && rendered.length * 4 <= bytes &&
+            /[^\x00-\x7f]/.test(rendered)) {
+          prepared = { rendered, index: indexLiteralText(rendered, accents) };
+        }
+        if (prepared) prepared.index.scanFolded(folded, add);
+        else find(rendered, add);
+        cached = { text, rendered, offsets };
         cache.set(first, cached);
+      }
+      if (next && prepared && remaining > 0) {
+        const cost = rendered.length * 2 + prepared.index.bytes;
+        if (cost <= bytes) {
+          bytes -= cost;
+          remaining--;
+          next.set(first, prepared);
+        }
       }
       if (!cached.offsets.length || (chip && !visibleTitle(first))) return;
       blocks.push({ pieces, text, offsets: cached.offsets, first: total, chip });
       total += cached.offsets.length / 2;
     });
+    // Rebuild the weak table on every visit. Removed or hidden nodes no
+    // longer contribute, even if another part of the UI keeps them mounted.
+    if (scope && next) scope.current = { root, accents, runs: next };
     return { root, blocks, total };
   }
 
@@ -305,7 +418,10 @@ export function createTranscriptScanner(query: string) {
   ): TranscriptFindScan => {
     const currentScan = ++scanId;
     const results: TranscriptFindScan = { total: 0, rects: [], previews: [] };
-    if (!needle) return results;
+    if (!needle) {
+      if (scope) scope.current = undefined;
+      return results;
+    }
     if (mode !== 'navigate' || index?.root !== content) index = collect(content);
     const { blocks, total } = index;
     results.total = total;

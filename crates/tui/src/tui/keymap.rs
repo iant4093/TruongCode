@@ -2,6 +2,8 @@
 //! chooses existing actions by name, never bytes to replay into another
 //! mode. Invalid replacements do not displace a working keymap.
 mod actions;
+mod activity;
+pub(super) use activity::{Activity, ActivityHints};
 mod bindings;
 pub(super) mod browser;
 mod diff;
@@ -192,6 +194,14 @@ actions! {
     Connect => ("provider.connect","Connect a provider","none"),
     Diagnostics => ("diagnostics.list","Browse diagnostics","<leader>l"),
     Jobs => ("jobs.list","Inspect background shells","none"),
+    WorkerUp => ("composer.subagent.up","Workers · Previous worker","up"),
+    WorkerDown => ("composer.subagent.down","Workers · Next worker","down"),
+    WorkerSelect => ("composer.subagent.select","Workers · Inspect or open","none"),
+    WorkerStop => ("composer.subagent.interrupt","Workers · Review stop","ctrl+d"),
+    JobUp => ("composer.shell.up","Jobs · Previous shell","up"),
+    JobDown => ("composer.shell.down","Jobs · Next shell","down"),
+    JobSelect => ("composer.shell.select","Jobs · View shell output","none"),
+    JobStop => ("composer.shell.kill","Jobs · Review stop","ctrl+d"),
     Terminal => ("terminal.toggle","Toggle the terminal","<leader>;"),
     SelectTerminal => ("terminal.select","Select terminal","none"),
     HideTerminal => ("terminal.close","Hide terminal","none"),
@@ -270,6 +280,8 @@ enum Scope {
     Models,
     Sessions,
     Picker,
+    Workers,
+    Jobs,
     Autocomplete,
     KeyBrowser,
     Pip,
@@ -318,6 +330,10 @@ impl Action {
         match self {
             Self::PipToggle | Self::PipExpand | Self::PipClose => Scope::Pip,
             Self::QueueUndo | Self::QueueDelete => Scope::Queue,
+            Self::WorkerUp | Self::WorkerDown | Self::WorkerSelect | Self::WorkerStop => {
+                Scope::Workers
+            }
+            Self::JobUp | Self::JobDown | Self::JobSelect | Self::JobStop => Scope::Jobs,
             Self::BusySteer => Scope::Busy,
             Self::QueuedSteer => Scope::EmptyBusy,
             Self::FindNext | Self::FindPrevious => Scope::Find,
@@ -358,8 +374,16 @@ impl Action {
             )
             || self == Self::BrowseKeys && other.scope() == Scope::KeyBrowser
             || other == Self::BrowseKeys && self.scope() == Scope::KeyBrowser
-            || self == Self::Leader && matches!(other.scope(), Scope::Queue | Scope::Autocomplete)
-            || other == Self::Leader && matches!(self.scope(), Scope::Queue | Scope::Autocomplete)
+            || self == Self::Leader
+                && matches!(
+                    other.scope(),
+                    Scope::Queue | Scope::Autocomplete | Scope::Workers | Scope::Jobs
+                )
+            || other == Self::Leader
+                && matches!(
+                    self.scope(),
+                    Scope::Queue | Scope::Autocomplete | Scope::Workers | Scope::Jobs
+                )
     }
 
     fn from_id(name: &str) -> Option<Self> {
@@ -419,7 +443,9 @@ impl Action {
             // intentionally rejected by the generic shortcut parser.
             Self::PickerPrevious => self.parse("up,ctrl+p"),
             Self::AutocompleteHide => Some(vec![Stroke::ESCAPE]),
-            Self::AutocompleteSelect => Some(vec![Stroke::PLAIN_ENTER]),
+            Self::AutocompleteSelect | Self::WorkerSelect | Self::JobSelect => {
+                Some(vec![Stroke::PLAIN_ENTER])
+            }
             _ => self.parse(self.browser_keys().unwrap_or_else(|| self.defaults())),
         }
     }
@@ -435,7 +461,10 @@ impl Action {
         }
         let mut keys: Vec<Stroke> = Vec::new();
         for key in raw.split(',') {
-            let key = if matches!(self.scope(), Scope::Autocomplete | Scope::Picker) {
+            let key = if matches!(
+                self.scope(),
+                Scope::Autocomplete | Scope::Picker | Scope::Workers | Scope::Jobs
+            ) {
                 Stroke::popup_key(key)?
             } else if self.scope() == Scope::KeyBrowser {
                 Stroke::browser_key(key)?

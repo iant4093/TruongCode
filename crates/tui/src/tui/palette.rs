@@ -873,6 +873,17 @@ pub(super) fn shortcut(key: KeyEvent) -> bool {
         || (matches!(key.code, KeyCode::Char('k' | 'K')) && key.modifiers == KeyModifiers::SUPER)
 }
 
+/// One Backspace in a single-line filter removes one displayed grapheme.
+/// Work on the original UTF-8 buffer without copying private query text.
+pub(super) fn erase_filter_grapheme(query: &mut String) {
+    let end = Span::raw(query.as_str())
+        .styled_graphemes(Style::new())
+        .last()
+        .and_then(|cluster| query.strip_suffix(cluster.symbol))
+        .map_or(0, str::len);
+    query.truncate(end);
+}
+
 pub(super) fn unsafe_character(c: char) -> bool {
     c.is_control()
         || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')

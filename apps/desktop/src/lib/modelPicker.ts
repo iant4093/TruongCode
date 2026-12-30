@@ -14,7 +14,7 @@
 import type { ModelDto } from '../contract';
 import type { RecentModel } from './modelRecents';
 import { firstModelChoices, matchModels } from './modelSearch';
-import { modelRelease } from './modelLabel';
+import { isFreeModel, modelName, modelRelease } from './modelLabel';
 import { modelLimits, validCapacity } from './modelLimits';
 import { mediaSearchTerms } from './inputMedia';
 import { formatContextWindow, modelDisplayName } from './format';
@@ -78,20 +78,7 @@ export interface ModelPickerInput {
   query: string;
 }
 
-/**
- * Zero-cost OpenRouter routes get the Free badge. OpenCode's zero-cost catalog
- * entries are NOT free here — they work only inside OpenCode and require an
- * OpenCode API key/plan in TruongCode.
- */
-export function isFreeModel(
-  model: Pick<ModelDto, 'input_cost_per_mtok' | 'output_cost_per_mtok'> & {
-    provider?: string;
-    pricing_unknown?: boolean;
-  },
-): boolean {
-  return (model.pricing_unknown === undefined || model.pricing_unknown === false) && model.provider !== 'opencode' &&
-    model.input_cost_per_mtok === 0 && model.output_cost_per_mtok === 0;
-}
+export { isFreeModel };
 
 export type ModelCost = 'free' | 'priced' | 'unknown';
 
@@ -171,7 +158,7 @@ export function buildModelPicker(
       ...(release && { release }),
       ...(model.input_media && { input_media: model.input_media }),
       ...(model.supports_tools === false && { chatOnly: true }),
-      name: release?.name ?? modelDisplayName(model.id),
+      name: modelName(model),
       provider: model.provider,
       contextLabel: validCapacity(model.context_window) ? formatContextWindow(model.context_window) : '',
       contextWindow: model.context_window,

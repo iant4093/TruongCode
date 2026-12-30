@@ -2963,3 +2963,130 @@ fn folder_and_usage_bindings_preserve_pending_files_and_reject_missing_owners() 
         assert!(t.overlay.is_none(), "{guard}");
     }
 }
+
+#[test]
+fn activity_profiles_route_the_same_strokes_only_in_the_focused_panel() {
+    use Activity::*;
+    use KeyCode::*;
+    let s = state(
+        r#"{"keybinds":{
+        "composer.subagent.up":"alt+k","composer.subagent.down":"alt+j",
+        "composer.subagent.select":"f6","composer.subagent.interrupt":"f7",
+        "composer.shell.up":"down","composer.shell.down":"up",
+        "composer.shell.select":"f7","composer.shell.kill":"f6"
+    }}"#,
+    );
+    let m = &s.keymap;
+    let plain = |code| KeyEvent::new(code, NONE);
+    let stop = KeyEvent::new(Char('d'), CTRL);
+    for (activity, up, down, open, review, hint) in [
+        (
+            Workers,
+            KeyEvent::new(Char('k'), Mods::ALT),
+            KeyEvent::new(Char('j'), Mods::ALT),
+            F(6),
+            F(7),
+            "Alt+K/Alt+J",
+        ),
+        (Jobs, plain(Down), plain(Up), F(7), F(6), "Down/Up"),
+    ] {
+        assert_eq!(activity.event(m, up, true), Some(plain(Up)));
+        assert_eq!(activity.event(m, down, true), Some(plain(Down)));
+        assert_eq!(activity.event(m, plain(open), true), Some(plain(Enter)));
+        assert_eq!(activity.event(m, plain(review), true), Some(stop));
+        assert_eq!(activity.event(m, plain(review), false), Some(stop));
+        // Native scroll keys in details and output keep their direction.
+        for code in [Up, Down, Enter, open] {
+            assert_eq!(activity.event(m, plain(code), false), Some(plain(code)));
+        }
+        assert_eq!(activity.event(m, plain(Enter), true), None);
+        assert_eq!(activity.event(m, stop, true), None);
+        assert_eq!(activity.event(m, stop, false), None);
+        assert_eq!(activity.hints(m).movement, hint);
+        let repeat = KeyEvent::new_with_kind(review, NONE, KeyEventKind::Repeat);
+        assert_eq!(
+            activity.event(m, repeat, true).unwrap().kind,
+            KeyEventKind::Repeat
+        );
+    }
+    assert_eq!(Workers.event(m, plain(Down), true), None);
+    assert_eq!(Workers.hints(m).stop.as_deref(), Some("F7"));
+    assert_eq!(Jobs.hints(m).select.as_deref(), Some("F7"));
+    assert_eq!(m.bound(Stroke::pressed(plain(F(6)), false)), None);
+    assert_eq!(m.bound(Stroke::pressed(plain(F(7)), false)), None);
+    let reviewed = m.revised(Action::WorkerSelect, None).unwrap();
+    assert_eq!(Workers.hints(&reviewed).select.as_deref(), Some("Enter"));
+    assert_eq!(Jobs.hints(&reviewed).stop.as_deref(), Some("F6"));
+}
+
+#[test]
+fn activity_binding_validation_protects_review_paging_and_cross_panel_controls() {
+    for action in [
+        Action::WorkerUp,
+        Action::WorkerDown,
+        Action::WorkerSelect,
+        Action::WorkerStop,
+        Action::JobUp,
+        Action::JobDown,
+        Action::JobSelect,
+        Action::JobStop,
+    ] {
+        for invalid in [
+            "ctrl+y",
+            "ctrl+c",
+            "ctrl+p",
+            "escape",
+            "<leader>j",
+            "tab",
+            "left",
+            "right",
+            "f5",
+            "pageup",
+            "o",
+            "ctrl+a",
+            "t",
+            "ctrl+alt+k",
+            "shift+enter",
+        ] {
+            assert!(
+                action.parse(invalid).is_none(),
+                "{action:?} unexpectedly accepted {invalid}"
+            );
+        }
+        for valid in ["f2", "f3", "f4", "f6", "f7", "f10"] {
+            assert!(action.parse(valid).is_some(), "{action:?} rejected {valid}");
+        }
+        assert_eq!(
+            action.parse("ctrl+d").is_some(),
+            matches!(action, Action::WorkerStop | Action::JobStop)
+        );
+        assert_eq!(
+            action.parse("enter").is_some(),
+            matches!(action, Action::WorkerSelect | Action::JobSelect)
+        );
+    }
+    for prefix in ["composer.subagent", "composer.shell"] {
+        let raw = format!(r#"{{"{prefix}.up":"f4","{prefix}.select":"f4"}}"#);
+        assert!(serde_json::from_str::<Keymap>(&raw).is_err());
+    }
+    let m = state(
+        r#"{"keybinds":{"composer.subagent.up":false,"composer.subagent.down":false,
+       "composer.subagent.select":false,"composer.subagent.interrupt":false}}"#,
+    )
+    .keymap;
+    let w = Activity::Workers;
+    let h = w.hints(&m);
+    assert_eq!(h.movement, "PgUp/PgDn");
+    assert!(h.select.is_none() && h.stop.is_none());
+    let jobs = Activity::Jobs.hints(&m);
+    assert_eq!(jobs.select.as_deref(), Some("Enter"));
+    assert_eq!(jobs.stop.as_deref(), Some("Ctrl+D"));
+    assert_eq!(jobs.movement, "↑↓");
+    for code in [KeyCode::Up, KeyCode::Down, KeyCode::Enter] {
+        assert_eq!(w.event(&m, KeyEvent::new(code, NONE), true), None);
+    }
+    assert_eq!(
+        w.event(&m, KeyEvent::new(KeyCode::Char('d'), CTRL), true),
+        None
+    );
+}

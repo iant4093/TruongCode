@@ -160,7 +160,8 @@ impl AppState {
             | DiffMark | DiffWrap | DiffHelp | QueueUndo | QueueDelete | BusySteer
             | QueuedSteer | FindNext | FindPrevious | PermissionFullscreen | SessionPin
             | PickerPrevious | PickerNext | PickerPageUp | PickerPageDown | PickerHome
-            | PickerEnd | ModelFavorite | AutocompletePrevious | AutocompleteNext
+            | WorkerUp | WorkerDown | WorkerSelect | WorkerStop | JobUp | JobDown | JobSelect
+            | JobStop | PickerEnd | ModelFavorite | AutocompletePrevious | AutocompleteNext
             | AutocompleteHide | AutocompleteSelect | AutocompleteComplete | PipToggle
             | PipExpand | PipClose | KeysLayout | KeysPending | KeysPrevious | KeysNext
             | KeysUp | KeysDown | KeysPageUp | KeysPageDown | KeysHome | KeysEnd => {}

@@ -12,7 +12,7 @@ interface Part {
 
 interface Block {
   parts: Part[];
-  offsets?: number[];
+  source?: (position: number) => number;
 }
 
 export interface MarkdownIndex {
@@ -22,29 +22,61 @@ export interface MarkdownIndex {
   range: (hit: FileHit) => Range | null;
 }
 
-// Keep UTF-16 offsets for collapsed HTML whitespace. Code fences preserve
-// their original spaces, tabs and line breaks.
-function collapse(text: string, block: Block) {
-  if (!/[\t\n\r\f]|^ | $|  /.test(text)) return text;
-  const offsets: number[] = [];
+// Map HTML whitespace in prose across emphasis and other inline boundaries.
+// Keep preformatted text literal, including inline code and formulas. Store
+// only changes in UTF-16 offsets instead of one entry per source character.
+export function markdownWhitespace(
+  raw: string, parts: readonly { node: Text }[], transcript = false,
+) {
+  if (!/[\t\n\r\f]|^ | $|  /.test(raw)) return;
+  const first = parts[0]?.node.parentElement;
+  if (first?.closest('pre') || (transcript && !first?.closest('.md-body'))) return;
+  const shifts: number[] = [];
   let visible = '';
+  let cursor = 0;
   let space = -1;
-  for (let i = 0; i < text.length; i++) {
-    if (/[\t\n\r\f ]/.test(text[i])) {
-      if (space < 0) space = i;
-      continue;
-    }
-    if (space >= 0 && visible) {
-      offsets.push(space);
-      visible += ' ';
+  const flush = (end: number) => {
+    if (space < 0) return;
+    const replacement = space && end < raw.length ? ' ' : '';
+    if (end !== space + 1 || raw[space] !== replacement) {
+      visible += raw.slice(cursor, space) + replacement;
+      cursor = end;
+      // At a trimmed end, the final offset precedes the trailing spaces.
+      if (end < raw.length && end - visible.length !== (shifts.at(-1) ?? 0)) {
+        shifts.push(visible.length, end - visible.length);
+      }
     }
     space = -1;
-    offsets.push(i);
-    visible += text[i];
+  };
+  let offset = 0;
+  for (const { node } of parts) {
+    const end = offset + node.length;
+    if (node.parentElement?.closest('code, .md-formula')) {
+      flush(offset);
+      offset = end;
+      continue;
+    }
+    for (; offset < end; offset++) {
+      if (/[\t\n\r\f ]/.test(raw[offset])) {
+        if (space < 0) space = offset;
+      } else if (space >= 0) flush(offset);
+    }
   }
-  offsets.push(space < 0 ? text.length : space);
-  block.offsets = offsets;
-  return visible;
+  flush(raw.length);
+  if (!cursor) return;
+  return {
+    text: visible + raw.slice(cursor),
+    source(position: number) {
+      let lo = 0;
+      let hi = shifts.length / 2;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (shifts[mid * 2] <= position) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo ? position + shifts[lo * 2 - 1] : position;
+    },
+  };
 }
 
 function partAt(parts: Part[], offset: number) {
@@ -72,12 +104,12 @@ export function indexMarkdown(root: HTMLElement, previous?: MarkdownIndex): Mark
   let partial = false;
   const flush = () => {
     if (!parts.length) return;
-    const block = { parts };
     const raw = parts.map((part) => part.data).join('');
-    const text = parent?.tagName === 'PRE' ? raw : collapse(raw, block);
+    const collapsed = markdownWhitespace(raw, parts);
+    const text = collapsed?.text ?? raw;
     if (text) {
       lines.push(text);
-      blocks.push(block);
+      blocks.push({ parts, source: collapsed?.source });
     }
     parts = [];
     size = 0;
@@ -128,8 +160,8 @@ export function indexMarkdown(root: HTMLElement, previous?: MarkdownIndex): Mark
       if (!block || !root.isConnected || hit.start < 0 || hit.end <= hit.start || hit.end > lines[hit.line - 1].length) {
         return null;
       }
-      const start = block.offsets?.[hit.start] ?? hit.start;
-      const end = block.offsets?.[hit.end] ?? hit.end;
+      const start = block.source?.(hit.start) ?? hit.start;
+      const end = block.source?.(hit.end) ?? hit.end;
       const from = partAt(block.parts, start);
       const to = partAt(block.parts, end - 1);
       if (!from || !to || !root.contains(from.node) || !root.contains(to.node) ||

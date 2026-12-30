@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { TurnCard } from '../components/TurnCard';
+import { TranscriptTurns, TurnCard } from '../components/TurnCard';
 import { createTurn, type TurnView } from '../lib/ledger';
 import type { DisclosureControls } from '../lib/timelineDisclosure';
 import { COMPACT, DETAIL_PRESETS, type TimelineDetail } from '../lib/timelineDetail';
@@ -41,6 +41,31 @@ const render = (detail: TimelineDetail, revealPrompts = false, disclosures?: Dis
 });
 const get = (selector: string) => container.querySelector<HTMLElement>(selector)!;
 const click = (selector: string) => act(() => get(selector).click());
+
+it.each(['hidden', 'grouped'] as const)('subscribes %s progress to Find without materializing unrelated content', timelineCommentary => {
+  const detail = { ...DETAIL_PRESETS[4].values, timelineCommentary };
+  const saved = createElement(TurnCard, {
+    turn, detail, onSelectTool: vi.fn(), onForkHere: vi.fn(), onRewindHere: vi.fn(),
+    sessionLinks: new Map(), onQuote: vi.fn(), onOpenSessionLink: vi.fn(),
+  });
+  const show = (finding: boolean) => act(() => {
+    root.render(createElement(TranscriptTurns, { finding, children: saved }));
+  });
+  show(false);
+  const final = get('[data-find-message-id="n"]');
+  expect(final.textContent).toContain('Final answer');
+  expect(get('[data-find-message-id="m"]')).toBeNull();
+  show(true);
+  expect(get('[data-find-message-id="m"]').textContent).toContain('Progress text');
+  expect(get('.turn-progress-message')).toBeNull();
+  expect(get('.reasoning, .tool-timeline')).toBeNull();
+  expect(container.textContent).not.toContain('NEVER_SHOWN');
+  expect(get('[data-find-message-id="n"]')).toBe(final);
+  show(false);
+  expect(get('[data-find-message-id="m"]')).toBeNull();
+  expect(!!get('.turn-progress-message')).toBe(timelineCommentary === 'grouped');
+  expect(get('[data-find-message-id="n"]')).toBe(final);
+});
 
 it('keeps explicit disclosures during stream updates without revealing hidden task rows', () => {
   const all = DETAIL_PRESETS[0].values;

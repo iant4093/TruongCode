@@ -383,6 +383,149 @@ async fn restore_is_absent_for_unverified_or_active_text_and_cannot_replace_an_e
 }
 
 #[tokio::test]
+async fn message_actions_wheel_preserves_the_last_read_page_and_needs_a_fresh_choice() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, row) =
+            source(&provider, "ORIGINAL\nline two\nline three\nlast line").await;
+        host.state.mini_replay = mini.then_some(12);
+        host.state.view.mouse_capture = true;
+        host.state.composer.set_text("intact draft");
+        seek(&mut host, "original");
+        preview(&mut host).await;
+        assert!(draw(&mut host, 44, 8).contains("PgDn to review more"));
+        physical(&mut host, KeyCode::PageDown).await;
+        let last = draw(&mut host, 44, 8);
+        assert!(
+            last.contains("Rows 3–4 of 4") && last.contains("/ Actions"),
+            "{last}"
+        );
+        let read = host.state.visible_timeline_review().unwrap().page.clone();
+        physical(&mut host, KeyCode::Char('/')).await;
+        assert!(draw(&mut host, 44, 8).contains("› Jump to prompt"));
+        physical(&mut host, KeyCode::Down).await;
+        assert!(draw(&mut host, 44, 8).contains("› Review prompt for copying"));
+        for (kind, expected) in [
+            (MouseEventKind::ScrollUp, "› Jump to prompt"),
+            (MouseEventKind::ScrollDown, "› Review prompt for copying"),
+        ] {
+            host.handle_terminal_event(Event::Mouse(MouseEvent {
+                kind,
+                column: 12,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .await;
+            let review = host.state.visible_timeline_review().unwrap();
+            assert!(
+                review.page == read && review.page.complete(),
+                "wheel moved the hidden prompt"
+            );
+            assert!(!review.visible && host.awaiting_confirmation_frame());
+            physical(&mut host, KeyCode::Enter).await;
+            assert_eq!(gesture(&mut host, confirm()).await, None);
+            assert!(host.state.pending_jump.is_none());
+            let screen = draw(&mut host, 44, 8);
+            assert!(
+                screen.contains(expected)
+                    && !screen.contains("Enlarge")
+                    && !screen.contains("last line"),
+                "{screen}"
+            );
+        }
+        physical(&mut host, KeyCode::Esc).await;
+        assert_eq!(draw(&mut host, 44, 8), last);
+        assert_eq!(host.state.composer.text(), "intact draft");
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap(),
+            vec![row]
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn message_actions_revert_search_only_finds_reversible_choices_and_keeps_review_guards() {
+    use crate::tui::find::timeline::actions::{Action, Route};
+    fn choice(host: &Host) -> Action {
+        let mut snapshot = host.state.visible_timeline_review().unwrap().clone();
+        match snapshot.filter_key(KeyEvent::from(KeyCode::Enter), None) {
+            Route::Choose(action) => action,
+            _ => panic!("expected a painted choice"),
+        }
+    }
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, row) = source(&provider, "ORIGINAL prompt").await;
+        host.state.mini_replay = mini.then_some(12);
+        actions(&mut host).await;
+        filter(&mut host, "ReVeRt").await;
+        let active = draw(&mut host, 44, 8);
+        assert!(
+            active.contains("› Review turn undo")
+                && active.contains("Undo messages (keep files)")
+                && !active.contains("permanent rewind"),
+            "{active}"
+        );
+        assert!(matches!(choice(&host), Action::Undo));
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::End,
+                KeyModifiers::NONE,
+                kind,
+            )))
+            .await;
+            assert!(matches!(choice(&host), Action::Undo));
+        }
+        physical(&mut host, KeyCode::End).await;
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(draw(&mut host, 44, 8).contains("› Undo messages (keep files)"));
+        assert!(matches!(choice(&host), Action::KeepFiles));
+        physical(&mut host, KeyCode::Home).await;
+        assert!(draw(&mut host, 44, 8).contains("› Review turn undo"));
+        assert!(matches!(choice(&host), Action::Undo));
+        filter(&mut host, " (keep files)").await;
+        let matched = draw(&mut host, 44, 8);
+        assert!(
+            matched.contains("› Undo messages (keep files)")
+                && !matched.contains("Review turn undo")
+                && !matched.contains("permanent rewind")
+        );
+        assert!(matches!(choice(&host), Action::KeepFiles));
+        filter(&mut host, "x").await;
+        assert!(draw(&mut host, 44, 8).contains("No matching actions"));
+        physical(&mut host, KeyCode::Backspace).await;
+        assert!(draw(&mut host, 44, 8).contains("› Undo messages (keep files)"));
+        if mini {
+            host.handle_terminal_event(Event::FocusLost).await;
+        } else {
+            host.runtime.repository.save_message(&row).unwrap();
+        }
+        physical(&mut host, KeyCode::Enter).await;
+        assert!(host
+            .state
+            .visible_timeline_review()
+            .is_none_or(|review| review.rewind.is_none()));
+        assert_eq!(gesture(&mut host, confirm()).await, None);
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap(),
+            vec![row]
+        );
+        assert!(host.state.composer.is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn action_query_matches_complete_labels_and_never_a_truncated_prefix() {
     let provider = MockAnthropic::start().await;
     for mini in [false, true] {

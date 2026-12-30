@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { preparePromptSearch, promptRows, samePrompts } from '../lib/messageNav';
 
 function searchText(...texts: string[]) {
@@ -34,6 +34,42 @@ describe('Jump to message excerpts', () => {
     expect(search('👩')[0]?.snippet.match).toBe(family);
     expect(search('e')[0]?.snippet.match).toBe('e\u0301');
     expect(search('🌐')[0]?.snippet.match).toBe('🌐');
+  });
+
+  it('locates the first visible Unicode equivalent and preserves its original spelling', () => {
+    const text = 'Quasar café Straße İstanbul e\u0301lan ﬃ 新年. Then Quasar cafe.';
+    const search = searchText(text);
+    for (const [query, match] of [
+      ['quasar cafe', 'Quasar café'], ['quasar café', 'Quasar café'], ['strasse', 'Straße'],
+      ['istanbul', 'İstanbul'], ['élan', 'e\u0301lan'], ['elan', 'e\u0301lan'], ['ffi', 'ﬃ'], ['新年', '新年'],
+    ]) {
+      const result = search(query);
+      expect(result).toHaveLength(1);
+      expect(result[0]!.snippet.match).toBe(match);
+    }
+  });
+
+  it('reindexes only when the accent policy changes and keeps prompt numbers literal', () => {
+    const search = searchText('café Đường', 'cafe', 'check: #1');
+    const segments = vi.spyOn(Intl.Segmenter.prototype, 'segment');
+    try {
+      expect(search('')).toHaveLength(3);
+      expect(segments).not.toHaveBeenCalled();
+      expect(search('caf')).toHaveLength(2);
+      const loaded = segments.mock.calls.length;
+      expect(loaded).toBeGreaterThan(0);
+      expect(search('cafe').map(hit => hit.row.number)).toEqual([2, 1]);
+      expect(search('duong')).toHaveLength(1);
+      expect(segments).toHaveBeenCalledTimes(loaded);
+      expect(search('café').map(hit => hit.row.number)).toEqual([1]);
+      expect(segments.mock.calls.length).toBeGreaterThan(loaded);
+      expect(search('cafe')).toHaveLength(2);
+      expect(search('#1').map(hit => hit.numbered)).toEqual([false, true]);
+      expect(search('＃１').map(hit => hit.numbered)).toEqual([false]);
+      expect(search('.*')).toEqual([]);
+    } finally {
+      segments.mockRestore();
+    }
   });
 
   it('bounds huge context, queries and indivisible glyphs without cutting a surrogate pair', () => {

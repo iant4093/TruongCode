@@ -1,5 +1,5 @@
 import type { ModelDto, ReasoningEffort, ReasoningVariant, ReasoningVariantId } from '../contract';
-import { modelDisplayName } from './format';
+import { modelName } from './modelLabel';
 
 export const MODEL_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
 export type ModelSlot = typeof MODEL_SLOTS[number];
@@ -82,8 +82,12 @@ export function changePreset(
   return rest.sort((a, b) => a.slot - b.slot);
 }
 
-export function presetLabel(preset: Omit<ModelPreset, 'slot'>): string {
-  return modelDisplayName(preset.modelId) + ' · ' + (preset.effort ?? 'default');
+export function presetLabel(preset: Omit<ModelPreset, 'slot'>, catalog: readonly ModelDto[]): string {
+  // A saved ID may now belong to a different provider. Keep the original ID
+  // visible without borrowing the new route's title or price.
+  const row = catalog.find((model) => model.id === preset.modelId);
+  const title = row?.provider === preset.provider ? modelName(row, 'route') : preset.modelId;
+  return title + ' · ' + (preset.effort ?? 'default');
 }
 
 export function incompatiblePreset(

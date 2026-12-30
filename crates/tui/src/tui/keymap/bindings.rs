@@ -325,6 +325,26 @@ impl Stroke {
                 && self.mods.is_empty()
                 && matches!(self.code, KeyCode::Char('a'..='z'));
         }
+        if matches!(action.scope(), super::Scope::Workers | super::Scope::Jobs) {
+            // Keep paging, history, details, output copying, refresh, switching
+            // lists and physical confirmation independent of user mappings.
+            return !self.leader
+                && match (self.code, self.mods) {
+                    (KeyCode::Up | KeyCode::Down, Mods::NONE)
+                    | (KeyCode::Char('j' | 'k'), Mods::ALT) => matches!(
+                        action,
+                        Action::WorkerUp | Action::WorkerDown | Action::JobUp | Action::JobDown
+                    ),
+                    (KeyCode::Enter, Mods::NONE) => {
+                        matches!(action, Action::WorkerSelect | Action::JobSelect)
+                    }
+                    (KeyCode::Char('d'), Mods::CONTROL) => {
+                        matches!(action, Action::WorkerStop | Action::JobStop)
+                    }
+                    (KeyCode::F(2..=4 | 6..=7 | 10), Mods::NONE) => true,
+                    _ => false,
+                };
+        }
         if action.scope() == super::Scope::Picker {
             // No text, confirmation, cancellation, modifier chords used by
             // IMEs, pin toggles, or model and session operations.

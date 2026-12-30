@@ -36,6 +36,52 @@ async fn focus(host: &mut Host, row: &SessionRecord) {
 }
 
 #[tokio::test]
+async fn session_filter_grapheme_suffix_and_deletion_preserve_the_live_owner() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.view.mouse_capture = true;
+        let original = host.session_id;
+        let row = saved_session(&host, "Grapheme target", None);
+        host.state.composer.set_text("keep this draft");
+        host.open_sessions();
+        let visible = fork_picker::draw(&mut host, 110, 23);
+        assert!(visible.contains("Grapheme target"));
+        for (cluster, trailing, wanted) in [
+            ("e\u{301}", 12, "…tttttttttttt▏"),
+            ("👩‍💻", 10, "…👩‍💻"),
+            ("🇻🇳", 10, "…🇻🇳"),
+        ] {
+            // This width leaves twelve cells after the leading ellipsis.
+            let value = format!("{}{cluster}{}", "z".repeat(53), "t".repeat(trailing));
+            host.state.paste_session_filter(&value);
+            let view = fork_picker::draw(&mut host, 34, 22);
+            assert!(view.contains(wanted), "{wanted} in {view}");
+            assert!(!view.contains("…\u{301}") && !view.contains("…\u{200d}"));
+            assert!(host.state.tabs.picker.is_none());
+            host.state.clear_session_filter();
+        }
+        host.state.handle_paste("Grapheme👩‍💻e\u{301}");
+        for expected in ["Grapheme👩‍💻", "Grapheme"] {
+            host_key_plain(&mut host, KeyCode::Backspace).await;
+            assert!(matches!(&host.state.overlay,Overlay::Sessions{query,..} if query==expected));
+            assert!(host.state.tabs.picker.is_none());
+        }
+        assert_eq!(host.state.selected_session_record(), Some(&row));
+        let oversized = "👩‍💻".repeat(28);
+        host.state.handle_paste(&oversized);
+        assert!(host.state.session_filter_rejected());
+        let visible = fork_picker::draw(&mut host, 110, 23);
+        assert!(!visible.contains(&oversized));
+        assert!(host.state.tabs.picker.is_none());
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, original);
+        assert_eq!(host.state.composer.text(), "keep this draft");
+    }
+}
+
+#[tokio::test]
 async fn picker_archive_cannot_cross_into_a_new_rename_editor_or_consume_its_title() {
     use crate::tui::sessions::SessionAction;
     let provider = MockAnthropic::start().await;

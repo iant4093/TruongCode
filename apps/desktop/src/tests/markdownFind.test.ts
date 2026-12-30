@@ -36,6 +36,19 @@ it('retains exact offsets through collapsed whitespace, graphemes and case expan
   expect(index.range(hit)).toBeNull();
 });
 
+it('preserves literal inline code between two collapsed runs and maps every boundary', () => {
+  const p = document.createElement('p');
+  p.append('\t  A ', node('em', '\n  '), node('code', ' x  y '), '\tB   C  \n');
+  root.append(p);
+  const index = indexMarkdown(root);
+  expect(index.lines).toEqual(['A  x  y  B C']);
+  const raw = ['A', ' \n  ', ' ', 'x', ' ', ' ', 'y', ' ', '\t', 'B', '   ', 'C'];
+  for (let i = 0; i < raw.length; i++) {
+    const hit = { ...searchFile(index.lines, 'x').at(0)!, start: i, end: i + 1 };
+    expect(index.range(hit)?.toString()).toBe(raw[i]);
+  }
+});
+
 it('preserves code, excludes hidden labels and keeps explicit line breaks and cells separate', () => {
   const paragraph = node('p', 'left');
   paragraph.append(document.createElement('br'), 'right');

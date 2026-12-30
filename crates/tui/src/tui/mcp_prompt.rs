@@ -271,7 +271,7 @@ impl Panel {
                     list.query.push_str(text);
                 }
             } else {
-                super::mcp::erase_filter_grapheme(&mut list.query);
+                super::palette::erase_filter_grapheme(&mut list.query);
             }
             list.filter();
         }

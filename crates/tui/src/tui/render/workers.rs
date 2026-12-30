@@ -28,17 +28,21 @@ fn detail_lines(
     row: &Row,
     title: Style,
     theme: &Theme,
+    keys: &crate::tui::keymap::ActivityHints,
 ) -> Vec<Line<'static>> {
     let start = details.offset;
     let end = start.saturating_add(menu.page).min(details.parents.len());
     let stop = if row.cancel {
-        "Ctrl+D  Review stop for this background worker"
+        keys.stop.as_ref().map_or_else(
+            || "Stop shortcut disabled.".to_string(),
+            |key| format!("{key}  Review stop for this background worker"),
+        )
     } else if let Some(notice) = menu.notice {
-        notice
+        notice.to_owned()
     } else if row.unknown {
-        "Nested activity unavailable. Stop unavailable."
+        "Nested activity unavailable. Stop unavailable.".to_owned()
     } else {
-        "Stop unavailable for this worker."
+        "Stop unavailable for this worker.".to_owned()
     };
     let mut lines = vec![
         Line::styled(format!("Worker    {}", row.id), title),
@@ -128,7 +132,13 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
     menu.visible = menu.pending.is_none();
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &Menu,
+    theme: &Theme,
+    keys: &crate::tui::keymap::ActivityHints,
+) {
     let Some(rect) = rect(area) else {
         frame.render_widget(Clear, area);
         frame.render_widget(
@@ -172,7 +182,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             lines = if let Some(view) = &details.history {
                 history::lines(view, row, menu.page, width, theme)
             } else {
-                detail_lines(menu, details, row, title, theme)
+                detail_lines(menu, details, row, title, theme, keys)
             };
         }
     } else {
@@ -233,13 +243,22 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         }
         if let Some(row) = menu.row() {
             lines.push(Line::from(format!("Selected  {}", row.id)));
-            let hint = if row.cancel {
-                "Enter/Tab  Details    Ctrl+D  Review stop"
-            } else if row.active || row.unknown {
-                "Enter/Tab  Details"
+            let mut hint = if row.cancel || row.active || row.unknown {
+                keys.select.as_ref().map_or_else(
+                    || "Tab  Details".into(),
+                    |key| format!("{key}/Tab  Details"),
+                )
             } else {
-                "Tab  Details    Enter  Open read-only when idle"
+                keys.select.as_ref().map_or_else(
+                    || "Tab  Details".into(),
+                    |key| format!("Tab  Details    {key}  Open read-only when idle"),
+                )
             };
+            if row.cancel {
+                if let Some(stop) = &keys.stop {
+                    hint.push_str(&format!("    {stop}  Review stop"));
+                }
+            }
             lines.push(Line::styled(hint, title));
         } else if menu.notice.is_none() {
             lines.push(Line::from(format!(
@@ -251,7 +270,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             lines.push(Line::styled(truncate_display(notice, width), warn));
         }
         lines.push(Line::styled(
-            "↑↓  Select    F5  Refresh    Esc  Close",
+            format!("{}  Select    F5  Refresh    Esc  Close", keys.movement),
             theme.muted_style(),
         ));
     }

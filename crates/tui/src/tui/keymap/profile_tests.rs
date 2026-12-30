@@ -454,7 +454,12 @@ fn busy_steer_enter_never_grants_an_ordinary_enter_binding() {
     for action in Action::ALL {
         let scoped = matches!(
             action,
-            Action::BusySteer | Action::QueuedSteer | Action::FindNext | Action::AutocompleteSelect
+            Action::BusySteer
+                | Action::QueuedSteer
+                | Action::FindNext
+                | Action::AutocompleteSelect
+                | Action::WorkerSelect
+                | Action::JobSelect
         );
         assert_eq!(enter.accepted_by(*action), scoped);
         assert_eq!(action.parse("enter").is_some(), scoped);

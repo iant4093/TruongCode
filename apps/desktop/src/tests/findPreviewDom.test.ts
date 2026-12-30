@@ -217,3 +217,30 @@ it('omits jump fields for a single page but keeps wheel navigation and explicit 
   expect(browse).not.toHaveBeenCalled();
   expect(other).not.toHaveBeenCalled();
 });
+
+it('keeps prompt labels as isolated text inside options and drops stale context before picking', () => {
+  const { owner, render, pick, query } = setup(2);
+  const show = owner.map((row): FindPreview => ({
+    ...row, source: 'Reply', prompt: row.index ? 'تحقق' : '<button>Prompt</button>',
+  }));
+  render(show);
+  press(query, 'ArrowDown');
+  const option = field('[aria-posinset="1"]');
+  expect(option.querySelector('bdi')?.textContent).toBe('<button>Prompt</button>');
+  expect(option.querySelector('button')).toBeNull();
+  expect(option.querySelector('mark')?.textContent).toBe('query');
+  expect(option.getAttribute('tabindex')).toBe('-1');
+  expect(document.activeElement).toBe(query);
+  act(() => { option.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); });
+  render();
+  expect(host.querySelector('.find-preview-prompt')).toBeNull();
+  act(() => { option.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+  expect(pick).not.toHaveBeenCalled();
+  press(query, 'Escape');
+  render(show);
+  press(query, 'ArrowDown');
+  const index = selected() - 1;
+  press(query, 'Enter');
+  expect(pick).toHaveBeenCalledExactlyOnceWith(show[index]);
+  expect(document.activeElement).toBe(query);
+});

@@ -6122,7 +6122,7 @@ impl AppState {
         if all {
             query.clear();
         } else {
-            query.pop();
+            super::palette::erase_filter_grapheme(query);
         }
         *selected = 0;
         *matches = pins.matches(sessions, archived, query);

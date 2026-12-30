@@ -74,6 +74,8 @@ mod launch_chat;
 #[path = "mini_terminal/launch_session.rs"]
 mod launch_session;
 
+#[path = "mini_terminal/activity_keys.rs"]
+mod activity_keys;
 #[path = "mini_terminal/failures.rs"]
 mod failures;
 #[path = "mini_terminal/leader_editor.rs"]
@@ -3063,6 +3065,124 @@ fn terminal_timeline_and_find_pages_keep_queued_acceptances_and_private_rows_off
             "26/26",
         ] {
             assert!(!public.contains(private), "leaked {private}");
+        }
+    }
+}
+
+#[test]
+fn timeline_action_wheel_and_revert_filter_leave_the_completed_prompt_in_place() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--replay-limit", "4"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let prompt = (1..=32)
+            .map(|n| format!("PRIVATE_PAGE_{n:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        db.append_message(&Message::text(
+            row.id,
+            Role::User,
+            prompt,
+            row.created_at + 10,
+        ))
+        .unwrap();
+        db.append_message(&Message::text(
+            row.id,
+            Role::Assistant,
+            "WHEEL_READY",
+            row.created_at + 11,
+        ))
+        .unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("WHEEL_READY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"/timeline PRIVATE_PAGE_01\r");
+        screen.wait(&mut term, &["Timeline", "Tab Preview"]);
+        term.send(b"\t");
+        screen.wait(&mut term, &["Rows 1–24 of 32", "PgDn to review more"]);
+        term.send(b"\x1b[6~");
+        screen.wait(
+            &mut term,
+            &["Rows 9–32 of 32", "PRIVATE_PAGE_32", "/ Actions"],
+        );
+        term.send(b"/");
+        screen.wait(
+            &mut term,
+            &["Search actions", "› Jump to prompt", "Home / End"],
+        );
+        // A wheel followed by an already buffered Enter only moves the highlight.
+        term.send(b"\x1b[<65;16;3M\r");
+        screen.check(
+            &mut term,
+            &["Search actions", "› Review prompt for copying"],
+            &["PRIVATE_PAGE_32", "Ctrl+Y Copy"],
+        );
+        term.send(b"\x1b[<64;16;2M");
+        screen.wait(&mut term, &["Search actions", "› Jump to prompt"]);
+        term.send(b"revert");
+        screen.check(
+            &mut term,
+            &["› Review turn undo", "Undo messages (keep files)"],
+            &["permanent rewind"],
+        );
+        term.send(b"\x1b[F\r");
+        screen.wait(
+            &mut term,
+            &["› Undo messages (keep files)", "Search actions"],
+        );
+        term.send(b"\x1b[H");
+        screen.wait(&mut term, &["› Review turn undo"]);
+        term.send(b" (keep files)");
+        screen.check(
+            &mut term,
+            &["revert (keep files)", "› Undo messages (keep files)"],
+            &["permanent rewind", "Review turn undo"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Rows 9–32 of 32", "PRIVATE_PAGE_32", "/ Actions"],
+            &["Search actions", "Enlarge"],
+        );
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["Tab Preview"]);
+        term.send(b"\x1b");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.shutdown();
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "revert (keep files)",
+            "Search actions",
+            "Rows 9–32",
+            "Ctrl+Y Copy",
+        ] {
+            assert!(!public.contains(private), "{private}");
         }
     }
 }
@@ -10701,6 +10821,14 @@ fn terminal_tab_filter_clears_and_repairs_in_open_and_closed_tabs_without_switch
                 term.send(b"\x0c");
             }
             screen.wait(&mut term, &[heading, "Type to filter"]);
+            term.send("\x1b[200~👩‍💻e\u{301}\x1b[201~".as_bytes());
+            screen.wait(&mut term, &[heading, "No matching tabs"]);
+            term.send(b"\x7f\x7f");
+            screen.check(
+                &mut term,
+                &[heading, "Type to filter"],
+                &["No matching tabs"],
+            );
             term.send(b"zzzZZZ");
             screen.wait(&mut term, &[heading, "No matching tabs", "Ctrl+U"]);
             term.send(b"\x15");
@@ -10964,6 +11092,14 @@ fn terminal_session_filter_reset_waits_for_paint_and_retains_scope_and_draft() {
         for scoped in [false, true] {
             term.send(b"\x1b[200~rEset_\x1b[201~");
             screen.wait(&mut term, &["rEset_", "Ctrl+U", "RESET_CHAT"]);
+            term.send("\x1b[200~👩‍💻e\u{301}\x1b[201~".as_bytes());
+            screen.wait(&mut term, &["No sessions match"]);
+            term.send(b"\x7f\x7f");
+            screen.check(
+                &mut term,
+                &["rEset_▏", "RESET_CHAT"],
+                &["No sessions match"],
+            );
             if scoped {
                 term.send(b"\x01");
                 screen.wait(
@@ -15084,10 +15220,17 @@ fn terminal_session_literal_paste_needs_the_full_identity_and_fresh_enter_in_bot
         term.wait("Commands");
         term.wait("\x1b[?25l");
         term.send(format!("\x1b[200~{marker}\x1b[201~").as_bytes());
-        // Even the prefix shares cells with the placeholder. Verify the
-        // complete pasted identity on the incremental screen, then require
-        // the same identity and action after a full redraw.
-        WorkbenchScreen::new().wait(&mut term, &[&marker, "Find session by ID"]);
+        term.wait("\x1b[?25l");
+        // The heading shares cells with its placeholder. Read the painted
+        // identity and action, then verify them again on a full resize.
+        WorkbenchScreen::new().wait(
+            &mut term,
+            &[
+                &format!("{marker}▌"),
+                "Find session by ID",
+                "Find this exact session ID in the current workspace.",
+            ],
+        );
         term.resize(34, 112);
         term.wait(&marker);
         term.wait("Find session by ID");

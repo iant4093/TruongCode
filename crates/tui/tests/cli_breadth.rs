@@ -691,6 +691,71 @@ fn help_and_parse_cover_every_new_subcommand() {
 // 2. `models --json`
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn models_on_a_proxy_show_only_prices_declared_for_that_proxy() {
+    let env = CliEnv::new();
+    env.set_global_config("default_model = 'gpt-5.4-mini'\n");
+    std::fs::write(
+        env.global_config_path().with_file_name("models.toml"),
+        r#"
+[[providers]]
+id = "openai"
+kind = "openai_compat"
+base_url = "https://example.invalid/v1"
+api_key_env = "TEST_API_KEY"
+
+[[models]]
+id = "gpt-4.1"
+provider = "openai"
+context_window = 64000
+max_output = 4096
+input_cost_per_mtok = 0
+output_cost_per_mtok = 3
+"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let mut command = env.command(args);
+        command.env_remove("OPENCODE_RS_MODELS");
+        command
+    };
+    let json = run(&["models", "--provider", "openai", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_success(&json, "models --json");
+    let payload: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let rows = payload["models"].as_array().unwrap();
+    let row = |id: &str| rows.iter().find(|m| m["id"] == id).unwrap();
+    let inherited = row("gpt-5.4-mini");
+    assert_eq!(inherited["is_default"], true);
+    assert_eq!(inherited["pricing_unknown"], true);
+    assert_eq!(inherited["input_cost_per_mtok"], 0.0);
+    assert_eq!(inherited["output_cost_per_mtok"], 0.0);
+    let declared = row("gpt-4.1");
+    assert!(declared.get("pricing_unknown").is_none());
+    assert_eq!(declared["input_cost_per_mtok"], 0.0);
+    assert_eq!(declared["output_cost_per_mtok"], 3.0);
+
+    let table = run(&["models", "--provider", "openai"])
+        .output()
+        .await
+        .unwrap();
+    assert_success(&table, "models");
+    let text = stdout_of(&table);
+    let rates = |id: &str| {
+        text.lines()
+            .find(|line| line.split_whitespace().any(|word| word == id))
+            .unwrap()
+            .split_whitespace()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rates("gpt-5.4-mini"), ["unknown", "unknown"]);
+    assert_eq!(rates("gpt-4.1"), ["3.00", "0.00"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn models_distinguishes_chat_only_routes_and_unspecified_gateway_prices() {
     let env = CliEnv::new();

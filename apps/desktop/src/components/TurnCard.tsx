@@ -16,7 +16,7 @@
 // is never run through Markdown at all — or a truncated final answer stays
 // plain/code. User text, reasoning, compaction summaries and tool output keep
 // their existing rendering (no diagrams).
-import { memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createContext, memo, use, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, Ref } from 'react';
 import {
   Check,
@@ -212,6 +212,15 @@ function focusPromptToggle(bubble: Element | null) {
   }
 }
 
+// Let only content with an alternate Find presentation subscribe.
+// Stable message IDs on ordinary text keep target lookup independent of
+// the search UI, so opening it needn't rerender each saved reply.
+const Finding = createContext(false);
+
+export function TranscriptTurns({ finding, children }: { finding: boolean; children: ReactNode }) {
+  return <Finding value={finding}><div className="turns">{children}</div></Finding>;
+}
+
 /**
  * User prompts remain literal text. A web link has no href, alternate
  * label or browser navigation. Copy/export read the raw request.
@@ -357,7 +366,7 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
   const [wrapped, setWrapped] = useState(false);
   const quotes = useMemo(() => promptQuotePreview(text), [text]);
   const long = useMemo(() => oversizedPrompt(text) || text.trimEnd().split(/\r\n?|\n/, 13).length > 12, [text]);
-  const foldable = !reveal && (!!quotes || long || wrapped);
+  const foldable = !reveal && (!!quotes || long || wrapped) && !use(Finding);
   const folded = foldable && !expanded;
 
   // Only replay a verified manual expansion. Never change the layout
@@ -437,7 +446,7 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
 
   return (
     <>
-      <div id={id} data-find-message-id={reveal ? request?.id ?? undefined : undefined}
+      <div id={id} data-find-message-id={request?.id ?? undefined}
         className={`turn-bubble-text${folded ? ' is-folded' : ''}${folded && quotes ? ' has-quoted-preview' : ''}`}
         onFocusCapture={event => {
           if (folded && !(event.target instanceof Element && event.target.matches('.turn-prompt-link'))) change(true);
@@ -475,6 +484,18 @@ export interface SessionChipMenu {
   current: () => boolean;
 }
 
+// Only distinct assistant messages can be collapsed as progress.
+// Multiple parts of a single message remain visible together.
+function hasMultipleReplies(turn: TurnView) {
+  let first: string | undefined;
+  for (const block of turn.blocks) {
+    if (block.kind !== 'text' || !block.messageId) continue;
+    if (first && first !== block.messageId) return true;
+    first = block.messageId;
+  }
+  return false;
+}
+
 function TurnCardImpl({
   turn,
   appViews,
@@ -498,7 +519,7 @@ function TurnCardImpl({
   detail = COMPACT,
   showSources = false,
   turnTokens = 'off',
-  revealPrompts = false,
+  revealPrompts: forceReveal = false,
   onPromptResize,
   onQuote,
   sendingImage = false,
@@ -547,6 +568,11 @@ function TurnCardImpl({
 }) {
   const feed = useMemo(() => turnFeed(turn), [turn]);
   const [reveal, setReveal] = useState(false);
+  const history = turn.request && historyContext(turn.request);
+  const progress = turn.status === 'completed' && detail.timelineCommentary !== 'separate' &&
+    turn.blocks.length > 1 && hasMultipleReplies(turn);
+  const changesForFind = progress || !!history || (!!turn.request && oversizedPrompt(turn.request.text));
+  const revealPrompts = forceReveal || (changesForFind && use(Finding));
   const activity = useMemo(() => presentTimeline(
     turn, feed, detail, selectedTool ?? selectedCallId, appViews, reveal, revealPrompts || navigationTarget, activeLaunches,
   ), [turn, feed, detail, selectedTool, selectedCallId, appViews, reveal, revealPrompts, navigationTarget, activeLaunches]);
@@ -573,7 +599,6 @@ function TurnCardImpl({
     turn.tools.length === 0 &&
     turn.notices.length === 0;
   const attachments = turn.request?.attachments ?? turn.request?.images ?? [];
-  const history = turn.request && historyContext(turn.request);
   const hasFiles = attachments.some((file) => 'kind' in file);
   const sendingImages = sendingImage && attachments.length > 0;
   // Only the trailing text block of a still-streaming turn is in progress;
@@ -852,7 +877,7 @@ function TurnCardImpl({
       {prompt}
     </FoldablePrompt>
   ) : (
-    <div className="turn-bubble-text" data-find-message-id={revealPrompts ? turn.request?.id : undefined}>
+    <div className="turn-bubble-text" data-find-message-id={turn.request?.id}>
       {prompt(visibleText)}
     </div>
   ));
@@ -1032,7 +1057,7 @@ function TurnCardImpl({
                       completeTables={turn.status === 'completed'}
                       math={turn.status === 'completed'}
                       run={liveRun(item.block)}
-                      findMessageId={revealPrompts ? item.block.messageId : undefined}
+                      findMessageId={item.block.messageId}
                       text={item.block.text}
                       sessionLinks={sessionLinks}
                       navigation={navigation}

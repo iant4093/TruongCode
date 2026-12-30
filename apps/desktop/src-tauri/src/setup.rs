@@ -423,6 +423,35 @@ pub fn free_model_label(model_id: &str) -> Option<&'static str> {
     }
 }
 
+fn setup_model_label(model: &ModelSpec, bundled: &ModelCatalog, free: bool) -> String {
+    // A gateway can expose the bundled ID directly or as a qualified alias.
+    // Only remove suffixes that we added in the friendly-name table.
+    let label = free_model_label(&model.id).or_else(|| {
+        let remote = model.id.strip_prefix(&model.provider)?.strip_prefix('/')?;
+        free_model_label(remote)
+    });
+    let Some(neutral) = label.and_then(|name| {
+        name.strip_suffix(" Free")
+            .or_else(|| name.strip_suffix(" (free)"))
+    }) else {
+        return model_label(&model.id);
+    };
+    if let Some(release) = &model.release {
+        if bundled
+            .model(&model.id)
+            .and_then(|row| row.release.as_ref())
+            != Some(release)
+        {
+            return release.name.clone();
+        }
+    }
+    if free {
+        model_label(&model.id)
+    } else {
+        neutral.to_owned()
+    }
+}
+
 fn capitalize(token: &str) -> String {
     let mut characters = token.chars();
     match characters.next() {
@@ -554,7 +583,7 @@ where
             keyed_provider = Some(provider.id.clone());
         }
         let custom = bundled.provider(&provider.id).is_none();
-        let presentation = if custom {
+        let mut presentation = if custom {
             ProviderPresentation {
                 label: provider.id.clone(),
                 description: "Custom OpenAI-compatible endpoint from your user model catalog."
@@ -569,24 +598,32 @@ where
             .remove(provider.id.as_str())
             .unwrap_or_default()
             .into_iter()
-            .map(|model| SetupModel {
-                id: model.id.clone(),
-                label: model_label(&model.id),
-                retired_replacement: model.retired_replacement.clone(),
-                input_media: model.input_media.clone(),
-                supports_tools: model.supports_tools,
-                context_window: model.context_window,
-                max_input: model.max_input.map(|_| model.input_window()),
-                reasoning: model.supports_reasoning_effort(),
-                // OpenCode's zero-cost catalog entries are only free inside
-                // OpenCode; this app needs an OpenCode key/plan for them, so
-                // they must never carry the Free badge. OpenRouter free routes
-                // genuinely work with the user's own OpenRouter key.
-                free: opencode_integrations::config::model_pricing_known(&catalog, model)
-                    && model.input_cost_per_mtok == 0.0
-                    && model.output_cost_per_mtok == 0.0,
+            .map(|model| {
+                // Unknown and plan-based routes may also have zero placeholders.
+                let free = model.input_cost_per_mtok == 0.0
+                    && model.output_cost_per_mtok == 0.0
+                    && opencode_integrations::config::model_pricing_known(&catalog, model);
+                SetupModel {
+                    id: model.id.clone(),
+                    label: setup_model_label(model, &bundled, free),
+                    retired_replacement: model.retired_replacement.clone(),
+                    input_media: model.input_media.clone(),
+                    supports_tools: model.supports_tools,
+                    context_window: model.context_window,
+                    max_input: model.max_input.map(|_| model.input_window()),
+                    reasoning: model.supports_reasoning_effort(),
+                    free,
+                }
             })
             .collect();
+        if provider.id == "openrouter"
+            && !models.iter().any(|model| {
+                model.id == "openrouter/free" && model.free && model.retired_replacement.is_none()
+            })
+        {
+            presentation.description =
+                "Check your provider's pricing and plan limits for the selected model.".to_owned();
+        }
         let recommended_model = models
             .first()
             .map(|model| model.id.clone())
@@ -1292,6 +1329,113 @@ mod tests {
     }
 
     // --- info detection ----------------------------------------------------
+
+    #[test]
+    fn setup_free_titles_follow_endpoint_and_wire_model_changes() {
+        let (_root, workspace, paths) = workspace_fixture();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        for (url, aliases, router_free, gemma_free) in [
+            ("https://openrouter.ai/api/v1/", "", true, true),
+            ("https://example.invalid/v1", "", false, false),
+            (
+                "https://openrouter.ai/api/v1",
+                "model_aliases = { 'openrouter/free' = 'free' }",
+                false,
+                true,
+            ),
+        ] {
+            fs::write(paths.user_model_catalog(), format!(
+                "[[providers]]\nid='openrouter'\nkind='openai_compat'\nbase_url='{url}'\napi_key_env='TEST_KEY'\n{aliases}\n"
+            )).unwrap();
+            let info = build_setup_info(&paths, &workspace, |_| None).unwrap();
+            let provider = info
+                .providers
+                .iter()
+                .find(|p| p.id == "openrouter")
+                .unwrap();
+            let route = |id: &str| provider.models.iter().find(|m| m.id == id).unwrap();
+            let router = route("openrouter/free");
+            let gemma = route("google/gemma-4-31b-it:free");
+            assert_eq!(router.free, router_free);
+            assert_eq!(
+                router.label,
+                if router_free {
+                    "OpenRouter Free"
+                } else {
+                    "OpenRouter"
+                }
+            );
+            assert_eq!(gemma.free, gemma_free);
+            assert_eq!(
+                gemma.label,
+                if gemma_free {
+                    "Gemma 4 31B (free)"
+                } else {
+                    "Gemma 4 31B"
+                }
+            );
+            assert_eq!(
+                provider.description.contains("Free Models Router"),
+                router_free
+            );
+        }
+    }
+
+    #[test]
+    fn setup_separates_declared_titles_from_price_suffixes_for_paid_and_custom_routes() {
+        let (_root, workspace, paths) = workspace_fixture();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        fs::write(
+            paths.user_model_catalog(),
+            r#"
+[[models]]
+id = "google/gemma-4-31b-it:free"
+provider = "openrouter"
+context_window = 4096
+max_output = 1024
+input_cost_per_mtok = 0
+output_cost_per_mtok = 1
+
+[[models]]
+id = "meta/muse-ember-1.1:free"
+provider = "openrouter"
+context_window = 4096
+max_output = 1024
+release = { name = "Free Thinking", released = "2026-01-02" }
+input_cost_per_mtok = 2
+output_cost_per_mtok = 0
+
+[[providers]]
+id = "proxy"
+kind = "openai_compat"
+base_url = "https://example.invalid/v1"
+api_key_env = "TEST_KEY"
+model_aliases = { "proxy/google/gemma-4-31b-it:free" = "google/gemma-4-31b-it:free" }
+
+[[models]]
+id = "proxy/google/gemma-4-31b-it:free"
+provider = "proxy"
+context_window = 4096
+max_output = 1024
+"#,
+        )
+        .unwrap();
+        let info = build_setup_info(&paths, &workspace, |_| None).unwrap();
+        for (id, title) in [
+            ("google/gemma-4-31b-it:free", "Gemma 4 31B"),
+            ("meta/muse-ember-1.1:free", "Free Thinking"),
+            ("proxy/google/gemma-4-31b-it:free", "Gemma 4 31B"),
+        ] {
+            let entry = info
+                .providers
+                .iter()
+                .flat_map(|p| &p.models)
+                .find(|m| m.id == id)
+                .unwrap();
+            assert!(!entry.free);
+            assert_eq!(entry.label, title);
+        }
+    }
 
     #[test]
     fn setup_info_is_empty_when_missing_and_prefers_configured_model_provider() {

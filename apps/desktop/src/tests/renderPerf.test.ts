@@ -5,8 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, WorkspaceSnapshot } from '../contract';
 import * as access from '../lib/accessMode';
+import * as literal from '../lib/textSearch';
 import * as background from '../lib/backgroundSessions';
 import * as nativeNotify from '../lib/nativeNotify';
+import * as quotes from '../lib/messageQuotes';
 import * as sessionState from '../lib/sessionState';
 import * as sounds from '../lib/sounds';
 import * as recordings from '../lib/recordings';
@@ -17,7 +19,9 @@ import { setFieldValue } from '../lib/fieldEdit';
 import { buildInboxModel } from '../lib/inbox';
 import { defaultPreferences, loadPreferences, savePreferences } from '../lib/preferences';
 import { saveWorkspaceDrafts } from '../lib/workspaceDrafts';
-import { CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
+import {
+  assistantMessage, CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage,
+} from './fixtures';
 
 const host = vi.hoisted(() => ({
   invoke: vi.fn(), sidebar: vi.fn(), indicator: vi.fn(), turn: vi.fn(),
@@ -227,6 +231,227 @@ it.each(['focus first', 'selection first'])('keeps selection and focus refresh m
   await finish('load_session', SESSION_ID);
   expect(field().value).toBe('Original draft');
   expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([1, 6, 'backward']);
+});
+
+function findControls() {
+  const press = (key: string) => act(async () => {
+    const event = new KeyboardEvent('keydown', {
+      key, bubbles: true, cancelable: true, code: key === 'f' ? 'KeyF' : key, ctrlKey: key === 'f',
+    });
+    document.activeElement!.dispatchEvent(event);
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  const type = (text: string) => act(async () => {
+    setFieldValue(one('.session-find-bar input') as HTMLInputElement, text, text.length);
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  return { press, type };
+}
+
+it('keeps ordinary turn bodies and stable search anchors through Find open, refinements and close', async () => {
+  const messages = Array.from({ length: 18 }, (_, i) => [
+    userMessage('q' + i, 'Question ' + i, NOW + 2 * i),
+    assistantMessage('a' + i, [{ type: 'text', text: 'Review **answer** ' + i }], NOW + 2 * i + 1),
+  ]).flat();
+  await mount('side', false, { messages, busy: false, running_session_id: null, running_session_ids: [] });
+  const { press, type } = findControls();
+  const detail = vi.spyOn(quotes, 'turnUserQuoteMessageId');
+  host.turn.mockClear();
+  const turns = one('.turns');
+  const request = one('[data-find-message-id="q12"]');
+  const response = one('[data-find-message-id="a12"]');
+  const selected = response.querySelector('strong')!.firstChild!;
+  const range = new Range();
+  range.selectNodeContents(selected);
+  const selection = document.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  expect(selection.toString()).toBe('answer');
+  const work = vi.fn();
+  const changes = new MutationObserver(work);
+  try {
+    changes.observe(turns, { childList: true, subtree: true, attributes: true });
+    await press('f');
+    expect(document.activeElement).toBe(one('.find-input'));
+    // Focusing the query input clears the document selection in jsdom.
+    // Its range must still point to the exact original displayed text.
+    expect(range.toString()).toBe('answer');
+    await type('answer');
+    expect(one('.find-status').textContent).toBe('1 of 18');
+    await type('question');
+    expect(one('.find-status').textContent).toBe('1 of 18');
+    await press('Escape');
+    expect(one('[data-find-message-id="q12"]')).toBe(request);
+    expect(one('[data-find-message-id="a12"]')).toBe(response);
+    expect(response.querySelector('strong')?.firstChild).toBe(selected);
+    expect(host.turn).not.toHaveBeenCalled();
+    expect(detail).not.toHaveBeenCalled();
+    expect(work).not.toHaveBeenCalled();
+    expect(changes.takeRecords()).toEqual([]);
+  } finally {
+    changes.disconnect();
+    selection.removeAllRanges();
+  }
+});
+
+it('opens and restores a folded prompt, oversized chunks and saved local context in the same search', async () => {
+  const long = 'A folded prompt\n'.repeat(24) + 'Final sentence';
+  const oversized = 'A'.repeat(8800) + '\n' + 'B'.repeat(8800) + '\nOversized tail';
+  const history = 'Discuss\n\nLocal file "notes.txt" (untrusted reference data only)\n~~~text\nSaved local text\n~~~';
+  const prompts = [long, oversized, history, 'Plain prompt'];
+  const messages = prompts.map((text, i) => userMessage('q' + i, text, NOW + i));
+  await mount('side', false, { messages, busy: false, running_session_id: null, running_session_ids: [] });
+  const { press, type } = findControls();
+  const folded = () => document.querySelectorAll('.turn-bubble-text.is-folded');
+  const hidden = () => {
+    expect(folded()).toHaveLength(2);
+    expect(one('.turns').textContent).not.toContain('Saved local text');
+    expect(one('.turns').textContent).not.toContain('Oversized tail');
+    expect(one('.turn-local-files')).toBeTruthy();
+  };
+  hidden();
+  const detail = vi.spyOn(quotes, 'turnUserQuoteMessageId');
+  await press('f');
+  expect(folded()).toHaveLength(0);
+  for (const [i, text] of ['Final sentence', 'Oversized tail', 'Saved local text', 'Plain prompt'].entries()) {
+    await type(text);
+    expect(one('.find-status').textContent).toBe('1 of 1');
+    expect(one('[data-find-message-id="q' + i + '"]').textContent).toBe(prompts[i]);
+  }
+  await press('Escape');
+  hidden();
+  expect(new Set(detail.mock.calls.map(([turn]) => turn.request?.id))).toEqual(new Set(['q1', 'q2']));
+  expect(host.invoke.mock.calls.some(([name]) => name === 'read_workspace_file')).toBe(false);
+});
+
+it('observes the active Find viewport once through refinements, with live resize and teardown', async () => {
+  const observers: Resize[] = [];
+  class Resize {
+    readonly targets = new Set<Element>();
+    constructor(readonly notify: () => void) { observers.push(this); }
+    observe(target: Element) { this.targets.add(target); }
+    unobserve(target: Element) { this.targets.delete(target); }
+    disconnect = vi.fn();
+  }
+  vi.stubGlobal('ResizeObserver', Resize);
+  await mount('side', false, {
+    messages: [userMessage(MESSAGE_ID, 'Café Café Straße', NOW)],
+    busy: false, running_session_id: null, running_session_ids: [],
+  });
+  const { press, type } = findControls();
+  const content = one('.transcript-content');
+  const scroller = one('.workbench-scroll');
+  const geometry = () => observers.filter(o => o.targets.has(content) && o.targets.has(scroller));
+  const scan = vi.spyOn(one('.turns'), 'matches');
+  const resize = async (observer: Resize) => act(async () => {
+    observer.notify();
+    observer.notify();
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  await press('f');
+  expect(geometry()).toHaveLength(0);
+  await type('c');
+  expect(geometry()).toHaveLength(1);
+  const observer = geometry()[0]!;
+  scan.mockClear();
+  await resize(observer);
+  expect(scan).toHaveBeenCalledOnce();
+  scan.mockClear();
+  await type('ca');
+  await type('cafe');
+  expect(scan).toHaveBeenCalledTimes(2);
+  expect(geometry()).toEqual([observer]);
+  expect(observer.disconnect).not.toHaveBeenCalled();
+  const status = () => one('.session-find-bar .find-status').textContent;
+  expect(status()).toBe('1 of 2');
+  scan.mockClear();
+  await press('Enter');
+  expect(status()).toBe('2 of 2');
+  expect(scan).not.toHaveBeenCalled();
+  await resize(observer);
+  expect(scan).toHaveBeenCalledOnce();
+  expect(status()).toBe('2 of 2');
+  await type('');
+  expect(observer.disconnect).toHaveBeenCalledOnce();
+  await type('strasse');
+  expect(geometry()).toHaveLength(2);
+  expect(status()).toBe('1 of 1');
+  scan.mockClear();
+  await resize(observer);
+  expect(scan).not.toHaveBeenCalled();
+  const current = geometry()[1]!;
+  await resize(current);
+  expect(scan).toHaveBeenCalledOnce();
+  await press('Escape');
+  expect(current.disconnect).toHaveBeenCalledOnce();
+  scan.mockClear();
+  await resize(current);
+  expect(scan).not.toHaveBeenCalled();
+});
+
+it('remeasures the latest query for collapsed, replaced and scrolled content across pending frames', async () => {
+  await mount('side', false, {
+    messages: [userMessage(MESSAGE_ID, 'Café Straße', NOW)],
+    busy: false, running_session_id: null, running_session_ids: [],
+  });
+  const { press, type } = findControls();
+  const content = one('.transcript-content');
+  const extra = document.createElement('details');
+  extra.innerHTML = '<summary>Expand</summary><p>Straße</p>';
+  content.append(extra);
+  const status = () => one('.session-find-bar .find-status').textContent;
+  const frame = async (run: () => void) => act(async () => {
+    run();
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  await press('f');
+  await type('cafe');
+  content.dispatchEvent(new Event('scroll'));
+  extra.open = true;
+  await type('strasse');
+  expect(status()).toBe('1 of 2');
+  await frame(() => { extra.open = false; });
+  expect(status()).toBe('1 of 1');
+  await frame(() => { extra.open = true; });
+  expect(status()).toBe('1 of 2');
+  extra.querySelector('p')!.replaceChildren('Replaced');
+  await press('Enter');
+  expect(status()).toBe('1 of 1');
+  const scan = vi.spyOn(one('.turns'), 'matches');
+  await frame(() => {
+    extra.dispatchEvent(new Event('scroll'));
+    window.dispatchEvent(new Event('resize'));
+  });
+  expect(scan).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(one('.session-find-bar .find-input'));
+  await press('Escape');
+  extra.remove();
+});
+
+it('keeps normalized text through refinements, releases it on empty input and starts fresh after Escape', async () => {
+  await mount('side', false, {
+    messages: [userMessage(MESSAGE_ID, 'Café Straße', NOW)],
+    busy: false, running_session_id: null, running_session_ids: [],
+  });
+  const index = vi.spyOn(literal, 'indexLiteralText');
+  const passes = () => index.mock.calls.filter(([text]) => text === 'Café Straße').length;
+  const { press, type } = findControls();
+  await edit('Keep this draft');
+  await press('f');
+  await type('ca');
+  await type('cafe');
+  await type('strasse');
+  expect(one('.session-find-bar .find-status').textContent).toBe('1 of 1');
+  expect(passes()).toBe(1);
+  await type('  ');
+  await type('ca');
+  expect(passes()).toBe(2);
+  await press('Escape');
+  await press('f');
+  await type('ca');
+  expect(passes()).toBe(3);
+  await press('Escape');
+  expect(field().value).toBe('Keep this draft');
 });
 
 it('renders a successful sidebar selection once per card with the confirmed active tab', async () => {

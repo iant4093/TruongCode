@@ -387,13 +387,16 @@ export function validateWorkspacePath(value: string): string | null {
   return null;
 }
 
-/** One-line key summary for the workspace step. */
-/**
- * One-line provider blurb for onboarding rows (T21): the backend description is
- * kept for search/accessibility, but visible rows stay minimal.
- */
-export function providerBlurb(provider: SetupProvider): string {
+/** Current hosts omit retired entries. Older catalogs may still include them. */
+export function freeSetupModel(model: SetupModel): boolean {
+  return model.free === true && !('retired_replacement' in model && model.retired_replacement != null);
+}
+
+/** Keep the accessible description and the short provider row consistent. */
+export function providerBlurb(provider: SetupProvider, style: 'short' | 'description' = 'short'): string {
   if (environmentOnly(provider)) return 'Environment only';
+  if (provider.id === 'openrouter' && !provider.models.some(freeSetupModel)) return 'Multi-provider gateway';
+  if (style === 'description') return provider.description;
   const blurbs: Record<string, string> = {
     anthropic: 'Claude models',
     opencode: 'Requires an OpenCode key',

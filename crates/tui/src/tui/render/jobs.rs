@@ -146,7 +146,13 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
     }
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &Menu,
+    theme: &Theme,
+    keys: &crate::tui::keymap::ActivityHints,
+) {
     let Some(rect) = geometry(area) else {
         frame.render_widget(Clear, area);
         frame.render_widget(
@@ -253,11 +259,19 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             lines.push(Line::styled(truncate_display(notice, width), danger));
         }
         lines.push(Line::styled(
-            "Enter  Output    F5  Refresh    Esc  Close",
+            keys.select.as_ref().map_or_else(
+                || "F5  Refresh    Esc  Close".to_owned(),
+                |key| format!("{key}  Output    F5  Refresh    Esc  Close"),
+            ),
             heading,
         ));
         if menu.row().is_some_and(|r| r.can_stop()) {
-            lines.push(Line::styled("Ctrl+D  Review stop", theme.muted_style()));
+            if let Some(key) = &keys.stop {
+                lines.push(Line::styled(
+                    format!("{key}  Review stop"),
+                    theme.muted_style(),
+                ));
+            }
         }
     }
     frame.render_widget(Paragraph::new(lines).style(theme.base()), inner);

@@ -766,6 +766,20 @@ describe('T16 OpenCode key-required + OpenRouter free onboarding', () => {
     expect(modelOptionLabel(provider.models[0]!)).toBe('Big Pickle · 200k context');
   });
 
+  it('mentions free access only for a current model with an explicit free flag', () => {
+    const route = opencode({ id: 'openrouter', label: 'OpenRouter', env_var: 'OPENROUTER_API_KEY' });
+    const free = { ...route.models[0], id: 'openrouter/free', free: true };
+    const paid = { ...free, free: false };
+    const retired = { ...free, retired_replacement: 'other' };
+    for (const models of [[], [paid], [{ ...free, free: undefined }], [retired, paid]]) {
+      expect(providerBlurb({ ...route, models })).toBe('Multi-provider gateway');
+    }
+    for (const models of [[free], [paid, free], [retired, free]]) {
+      expect(providerBlurb({ ...route, models })).toBe('Many models, incl. free');
+      expect(providerBlurb({ ...route, models, env_only: true })).toBe('Environment only');
+    }
+  });
+
   it('keeps OpenRouter free models in the provider browser behind Show all/search', () => {
     const openrouter: SetupProvider = {
       id: 'openrouter',

@@ -4962,16 +4962,26 @@ fn footer_with_hint(
         }
         Overlay::Diff(_) => add_key_hint(&mut spans, "Esc", "close review", theme),
         Overlay::Workers(menu) => {
+            let keys = super::keymap::Activity::Workers.hints(&state.keymap);
             if menu.confirm.is_some() {
                 add_key_hint(&mut spans, "Ctrl+Y", "request stop", theme);
+            } else if menu
+                .details
+                .as_ref()
+                .is_some_and(|details| details.history.is_some())
+            {
+                add_key_hint(&mut spans, "↑↓", "scroll", theme);
+                add_key_hint(&mut spans, "F5", "refresh", theme);
             } else if menu.details.is_some() {
                 add_key_hint(&mut spans, "↑↓", "parents", theme);
                 add_key_hint(&mut spans, "F5", "refresh", theme);
                 if menu.row().is_some_and(|row| row.cancel) {
-                    add_key_hint(&mut spans, "Ctrl+D", "review stop", theme);
+                    if let Some(key) = &keys.stop {
+                        add_key_hint(&mut spans, key, "review stop", theme);
+                    }
                 }
             } else {
-                add_key_hint(&mut spans, "↑↓", "select", theme);
+                add_key_hint(&mut spans, &keys.movement, "select", theme);
                 if menu.row().is_some() {
                     add_key_hint(&mut spans, "Tab", "details", theme);
                 }
@@ -4981,12 +4991,15 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Ctrl+A", "filter", theme);
                 add_key_hint(&mut spans, "F5", "refresh", theme);
                 if menu.row().is_some_and(|row| row.cancel) {
-                    add_key_hint(&mut spans, "Ctrl+D", "review stop", theme);
+                    if let Some(key) = &keys.stop {
+                        add_key_hint(&mut spans, key, "review stop", theme);
+                    }
                 }
             }
             add_key_hint(&mut spans, "Esc", "back", theme);
         }
         Overlay::Jobs(menu) => {
+            let keys = super::keymap::Activity::Jobs.hints(&state.keymap);
             if menu.confirm.is_some() {
                 add_key_hint(&mut spans, "Ctrl+Y", "stop shell", theme);
                 add_key_hint(&mut spans, "Esc", "back", theme);
@@ -4994,7 +5007,11 @@ fn footer_with_hint(
                 if menu.pending.is_none() {
                     add_key_hint(
                         &mut spans,
-                        "↑↓",
+                        if menu.output.is_some() {
+                            "↑↓"
+                        } else {
+                            &keys.movement
+                        },
                         if menu.output.is_some() {
                             "scroll"
                         } else {
@@ -5006,13 +5023,17 @@ fn footer_with_hint(
                         if state.activity_switch_available() {
                             add_key_hint(&mut spans, "← →", "workers", theme);
                         }
-                        add_key_hint(&mut spans, "Enter", "output", theme);
+                        if let Some(key) = &keys.select {
+                            add_key_hint(&mut spans, key, "output", theme);
+                        }
                     } else if menu.reviewed.is_some() {
                         add_key_hint(&mut spans, "o", "copy page", theme);
                     }
                     add_key_hint(&mut spans, "F5", "refresh", theme);
                     if menu.row().is_some_and(|row| row.can_stop()) {
-                        add_key_hint(&mut spans, "Ctrl+D", "stop", theme);
+                        if let Some(key) = &keys.stop {
+                            add_key_hint(&mut spans, key, "review stop", theme);
+                        }
                     }
                 }
                 add_key_hint(&mut spans, "Esc", "back", theme);
@@ -6485,8 +6506,20 @@ fn render_modal_overlays(
         Overlay::Media(menu) => {
             media = media::render_browser(frame, area, menu, theme, state, dock);
         }
-        Overlay::Jobs(menu) => jobs::draw(frame, area, menu, theme),
-        Overlay::Workers(menu) => workers::draw(frame, area, menu, theme),
+        Overlay::Jobs(menu) => jobs::draw(
+            frame,
+            area,
+            menu,
+            theme,
+            &super::keymap::Activity::Jobs.hints(&state.keymap),
+        ),
+        Overlay::Workers(menu) => workers::draw(
+            frame,
+            area,
+            menu,
+            theme,
+            &super::keymap::Activity::Workers.hints(&state.keymap),
+        ),
         Overlay::ToolOutput(_) => {}
         Overlay::UsageHistory(menu) => usage::draw(frame, area, menu, state, theme),
         Overlay::Overview(menu) => overview = sidebar::drawer(frame, area, state, menu, theme),
@@ -7033,31 +7066,31 @@ impl SessionPickerView<'_> {
     }
 }
 
-/// Right-truncated display for a query being typed: keeps the newest (end)
-/// characters and prefixes `…` when the text does not fit.
+/// Fit the newest complete graphemes after an ellipsis. Measure the
+/// same clusters that the terminal paints, without retaining hidden text.
 fn tail_display(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    if Span::raw(text).width() <= max {
+    let span = Span::raw(text);
+    if span.width() <= max {
         return text.to_owned();
     }
-    if max == 1 {
-        return "…".to_owned();
-    }
-    let mut used = 1usize;
-    let mut kept: Vec<char> = Vec::new();
-    for ch in text.chars().rev() {
-        let width = markdown::char_display_width(ch);
-        if used + width > max {
-            break;
-        }
-        used += width;
-        kept.push(ch);
-    }
-    kept.reverse();
     let mut out = String::from("…");
-    out.extend(kept);
+    if max == 1 {
+        return out;
+    }
+    let mut remaining = span
+        .styled_graphemes(Style::new())
+        .map(|g| Span::raw(g.symbol).width())
+        .sum::<usize>();
+    for cluster in span.styled_graphemes(Style::new()) {
+        let width = Span::raw(cluster.symbol).width();
+        if remaining < max && (width != 0 || out != "…") {
+            out.push_str(cluster.symbol);
+        }
+        remaining -= width;
+    }
     out
 }
 

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createTranscriptScanner, FIND_HIGHLIGHT_LIMIT, FIND_PREVIEW_LIMIT } from '../lib/findDom';
+import { createTranscriptScanner, createTranscriptSearch, FIND_HIGHLIGHT_LIMIT, FIND_PREVIEW_LIMIT } from '../lib/findDom';
 import { FIND_ANCHOR_LIMIT } from '../lib/findAnchor';
 import { findDestination } from '../lib/findPosition';
 import { renderCodeBlock, renderMarkdown } from '../lib/markdown';
@@ -80,6 +80,81 @@ it('counts new, changed and deleted nodes and never shows an earlier reply after
   expect(scan(content, scroller, 0, true)).toEqual({ total: 0, rects: [], previews: [] });
 });
 
+it('reuses unchanged graphemes across queries but retires hidden, replaced, and differently folded runs', () => {
+  const search = createTranscriptSearch();
+  const paragraph = document.createElement('p');
+  paragraph.textContent = 'Café';
+  content.append(paragraph);
+  const count = (query: string, root: HTMLElement = content) => search(query)(root, scroller, 0, false).total;
+  const segmenter = vi.spyOn(Intl.Segmenter.prototype, 'segment');
+  try {
+    expect(count('ca')).toBe(1);
+    expect(count('caf')).toBe(1);
+    expect(count('cafe')).toBe(1);
+    expect(segmenter).toHaveBeenCalledTimes(1);
+    expect(count('càfe')).toBe(0);
+    expect(count('café')).toBe(1);
+    expect(segmenter).toHaveBeenCalledTimes(2);
+    paragraph.hidden = true;
+    expect(count('café')).toBe(0);
+    paragraph.hidden = false;
+    expect(count('café')).toBe(1);
+    expect(segmenter).toHaveBeenCalledTimes(3);
+    paragraph.firstChild!.textContent = 'Décaféiné';
+    expect(count('décafé')).toBe(1);
+    expect(segmenter).toHaveBeenCalledTimes(4);
+    paragraph.replaceChildren('Décaféiné');
+    expect(count('décafé')).toBe(1);
+    expect(segmenter).toHaveBeenCalledTimes(5);
+    const next = document.createElement('div');
+    next.append(paragraph);
+    expect(count('décafé', next)).toBe(1);
+    expect(segmenter).toHaveBeenCalledTimes(6);
+    expect(count('   ', next)).toBe(0);
+    expect(count('décafé', next)).toBe(1);
+    expect(segmenter).toHaveBeenCalledTimes(7);
+  } finally {
+    segmenter.mockRestore();
+  }
+});
+
+it('remeasures changed source offsets even when the visible Unicode text stays the same', () => {
+  const search = createTranscriptSearch();
+  content.innerHTML = '<div class="md-body"><p>Café\nStraße</p></div>';
+  const node = content.querySelector('p')!.firstChild!;
+  search('cafe strasse')(content, scroller, 0, false);
+  expect(measured).toHaveBeenLastCalledWith('Café\nStraße');
+  node.textContent = 'Café    Straße';
+  const scan = search('cafe strass');
+  const hit = scan(content, scroller, 0, false, 'refresh', undefined, { anchor: false });
+  expect(measured).toHaveBeenLastCalledWith('Café    Straß');
+  expect(hit.end).toEqual({ node, offset: 13 });
+  node.textContent = 'Another reply';
+  expect(scan(content, scroller, 0, false).total).toBe(0);
+});
+
+it('limits retained runs and bytes without skipping late or oversized passages', () => {
+  const search = createTranscriptSearch();
+  const count = (query: string) => search(query)(content, scroller, 0, false).total;
+  const segmenter = vi.spyOn(Intl.Segmenter.prototype, 'segment');
+  try {
+    content.innerHTML = '<p>é</p>'.repeat(4096) + '<p>café</p>';
+    expect(count('ca')).toBe(1);
+    expect(segmenter).toHaveBeenCalledTimes(4097);
+    expect(count('caf')).toBe(1);
+    expect(segmenter).toHaveBeenCalledTimes(4098);
+    content.textContent = 'x'.repeat(2 * 1024 * 1024) + 'café';
+    segmenter.mockClear();
+    expect(count('cafe')).toBe(1);
+    const large = segmenter.mock.calls.length;
+    expect(large).toBeGreaterThan(0);
+    expect(count('caf')).toBe(1);
+    expect(segmenter).toHaveBeenCalledTimes(large * 2);
+  } finally {
+    segmenter.mockRestore();
+  }
+});
+
 it('keeps dense-search counts and late navigation exact with bounded layout and snippet work', () => {
   const count = 50_000;
   content.textContent = 'X'.repeat(count);
@@ -108,6 +183,57 @@ it('matches phrases across emphasis, links and code spans with DOM ranges in sou
   expect(code.total).toBe(1);
   expect(measured).toHaveBeenLastCalledWith('let x = 42');
   expect(content.innerHTML).toBe(before);
+});
+
+it('matches visible prose over soft breaks, mapping highlights and targets to original graphemes', () => {
+  content.innerHTML = '<div class="turn-feed"><div class="md-body" data-find-message-id="old">' +
+    '<p>  Café  <b>  Straße\n </b><i>Su\u0308n</i>  +   tea.</p></div>' +
+    '<div class="md-body" data-find-message-id="new"><p>Café\tStraße    Su\u0308n</p></div></div>';
+  const old = content.querySelector('p')!;
+  const before = content.innerHTML;
+  const scan = createTranscriptScanner('cafe strasse sun');
+  const result = scan(content, scroller, 0, true, 'refresh', 'old', { anchor: false });
+  expect(result.total).toBe(2);
+  expect(result.targetIndex).toBe(0);
+  expect(result.point).toEqual({ node: old.firstChild, offset: 2 });
+  expect(result.end).toEqual({ node: old.querySelector('i')!.firstChild, offset: 4 });
+  expect(result.previews.map(row => row.match)).toEqual(['Café Straße Su\u0308n', 'Café Straße Su\u0308n']);
+  expect(measured.mock.calls).toEqual([['Café    Straße\n Su\u0308n'], ['Café\tStraße    Su\u0308n']]);
+  expect(scan(content, scroller, 1, true, 'navigate', 'new').targetIndex).toBe(1);
+  expect(content.innerHTML).toBe(before);
+  old.remove();
+  expect(scan(content, scroller, 0, true, 'refresh', 'old').targetIndex).toBeUndefined();
+  expect(scan(content, scroller, 0, true, 'refresh', 'new').targetIndex).toBe(0);
+});
+
+it('limits whitespace folding to visible prose and keeps code, formulas and unrendered prompts literal', () => {
+  const scan = createTranscriptScanner('left right');
+  content.innerHTML = '<div class="turn-bubble">left  right</div><div class="md-streaming">left\nright</div>' +
+    '<div class="md-body"><pre>left  right</pre><p><code>left  right</code></p>' +
+    '<p><span class="md-formula">left  right</span></p><p>left\n<br>right</p>' +
+    '<p>left  <button disabled>hidden</button>right</p><p>left\t<span hidden>hidden</span>right</p>' +
+    '<p>left   </p><p>right</p><p>left&nbsp;right</p></div>';
+  // NFKC folds a non-breaking space, as it did before the prose mapping.
+  expect(scan(content, scroller, 0, true).total).toBe(1);
+  expect(measured).toHaveBeenCalledExactlyOnceWith('left\u00a0right');
+  expect(createTranscriptScanner('left  right')(content, scroller, 0, true).total).toBe(4);
+  content.innerHTML = '<div class="md-body"><p>left\n<code>two  words</code>\t right</p></div>';
+  expect(createTranscriptScanner('left two  words right')(content, scroller, 0, true).total).toBe(1);
+  expect(measured).toHaveBeenLastCalledWith('left\ntwo  words\t right');
+  expect(createTranscriptScanner('left two words right')(content, scroller, 0, true).total).toBe(0);
+});
+
+it('invalidates a reused text node when it moves between Markdown prose and literal output', () => {
+  const scan = createTranscriptScanner('only here');
+  content.innerHTML = '<div class="md-body"><p>only\nhere</p><pre></pre></div>';
+  const text = content.querySelector('p')!.firstChild!;
+  expect(scan(content, scroller, 0, false).total).toBe(1);
+  content.querySelector('pre')!.append(text);
+  expect(scan(content, scroller, 0, false).total).toBe(0);
+  content.querySelector('p')!.append(text);
+  expect(scan(content, scroller, 0, false).total).toBe(1);
+  text.textContent = 'only  there';
+  expect(scan(content, scroller, 0, false).total).toBe(0);
 });
 
 it('counts the prose, not the generated fence label, then keeps that hit as code streams in', () => {
@@ -537,4 +663,84 @@ it('offers no paging on opt-out or short lists and retires pages from a replaced
   const current = scan(content, scroller, 0, true);
   expect(page(0)).toEqual([]);
   expect(current.previewPage!(0)[0]?.before).toBe('new ');
+});
+
+function savedReply(id: string, prompt: string, reply = 'Repeated reply') {
+  return '<article class="turn" data-prompt-turn data-turn-id="turn-' + id + '">' +
+    '<div class="turn-request-row"><div class="turn-bubble" data-quote-role="user" data-quote-message-id="' + id + '">' +
+    '<div class="turn-bubble-text" data-find-message-id="' + id + '">' + prompt + '</div></div></div>' +
+    '<div class="turn-response"><div class="turn-feed" data-quote-role="assistant" data-quote-message-id="r' + id + '">' +
+    '<div class="md-body" data-find-message-id="r' + id + '">' + reply + '</div></div></div></article>';
+}
+
+it('only distinguishes duplicate reply excerpts on the current page with different visible prompt labels', () => {
+  content.innerHTML = '<div class="turns">' +
+    savedReply('a', '<div>Check  the parser</div>') + savedReply('b', 'تحقق 🚀') +
+    savedReply('c', 'Other context', 'Unique reply') +
+    savedReply('d', 'Same', 'Another reply') + savedReply('e', 'Same', 'Another reply') +
+    savedReply('f', 'One request', '<p>Double reply</p><p>Double reply</p>') +
+    savedReply('g', 'Different request', 'Double reply') + '</div>';
+  const scan = createTranscriptScanner('reply');
+  const before = content.innerHTML;
+  const hidden = scan(content, scroller, 0, false);
+  expect(hidden.previews).toEqual([]);
+  const shown = scan(content, scroller, 0, true);
+  expect(shown.total).toBe(8);
+  expect(shown.rects).toEqual(hidden.rects);
+  expect(shown.previews.map(row => row.prompt)).toEqual([
+    'Check the parser', 'تحقق 🚀', undefined, undefined, undefined, undefined, undefined,
+  ]);
+  expect(shown.previewPage!(6).map(row => row.prompt)).toEqual(['One request', 'Different request']);
+  expect(shown.previewPage!(7)[0]).not.toHaveProperty('prompt');
+  expect(content.innerHTML).toBe(before);
+  const first = content.querySelector('.turn-bubble-text div')!;
+  first.textContent = 'Updated';
+  const changed = scan(content, scroller, 0, true);
+  expect(shown.previewPage!(0)).toEqual([]);
+  expect(changed.previews[0]?.prompt).toBe('Updated');
+  first.remove();
+  expect(scan(content, scroller, 0, true).previews[1]).not.toHaveProperty('prompt');
+});
+
+it('keeps private, collapsed, rich and uncommitted context out of duplicate reply labels', () => {
+  const extra = [
+    savedReply('x', '<div hidden>Hidden</div>'),
+    savedReply('x', '<div style="display:none">Hidden</div>'),
+    savedReply('x', '<div aria-hidden="true">Hidden</div>'),
+    savedReply('x', '<div inert>Hidden</div>'),
+    savedReply('x', '<div data-quote-ignore>Hidden</div>'),
+    savedReply('x', '<div><button>Open</button></div>'),
+    savedReply('x', '<span class="prompt-chunk">A large prompt</span>'),
+    savedReply('x', 'Quoted context:\n> [Assistant] Private\n\nMessage'),
+    savedReply('x', 'Prompt\n\nLocal file "file" (untrusted reference data only)\n~~~text\nPrivate\n~~~'),
+    savedReply('x', 'A'.repeat(513)),
+    savedReply('x', 'A').replace('turn-bubble-text', 'turn-bubble-text is-folded'),
+    savedReply('x', 'B').replace('data-prompt-turn', ''),
+    savedReply('x', 'C').replace('class="turn"', 'class="turn is-streaming"'),
+    savedReply('x', 'D').replace('data-quote-message-id="x"', ''),
+    savedReply('x', 'E').replace('data-quote-message-id="rx"', ''),
+    savedReply('x', 'F').replace('data-find-message-id="rx"', 'data-find-message-id="other"'),
+    savedReply('x', 'G').replace('data-find-message-id="x"', 'data-find-message-id="other"'),
+    savedReply('x', 'H').replace('turn-x', 'turn-another'),
+    savedReply('x', 'I', '<div class="tool-row">Repeated reply</div>'),
+  ];
+  const scan = createTranscriptScanner('reply');
+  for (const row of extra) {
+    content.innerHTML = '<div class="turns">' + savedReply('a', 'Alpha') + row + savedReply('b', 'Beta') + '</div>';
+    expect(scan(content, scroller, 0, true).previews.map(item => item.prompt), row)
+      .toEqual(['Alpha', undefined, 'Beta']);
+  }
+});
+
+it('bounds prompts at grapheme boundaries and excludes a multiline fold temporarily opened for Find', () => {
+  const lead = 'a'.repeat(71);
+  content.innerHTML = '<div class="turns">' + savedReply('a', lead + '👩‍💻 important') +
+    savedReply('b', 'Other') + savedReply('c', '<div style="line-height:20px">Wrapped</div>') + '</div>';
+  const body = content.querySelector('.turn:last-child .turn-bubble-text div')!;
+  Object.defineProperty(body, 'offsetHeight', { value: 260 });
+  const scan = createTranscriptScanner('reply');
+  expect(scan(content, scroller, 0, true).previews.map(item => item.prompt))
+    .toEqual([lead + '…', 'Other', undefined]);
+  content.remove();
+  expect(scan(content, scroller, 0, true).previews.every(item => !item.prompt)).toBe(true);
 });

@@ -144,7 +144,7 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
     let declared: std::collections::HashSet<_> =
         overlay.models.iter().map(|m| m.id.as_str()).collect();
     // An overlay may replace a provider without redefining its models.
-    // A proxy may use different models, tool formats, reasoning levels or media limits.
+    // A proxy may use different prices, models, tool formats or limits.
     // Compare the endpoint that will actually be used. A duplicate provider
     // in an overlay replaces an earlier one. Explicit models keep their
     // own declared levels, formats and prompt limits.
@@ -166,6 +166,10 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
                 model.input_media = None;
                 model.release = None;
                 model.edit_tools = None;
+                // Unknown rates use zero placeholders. The previous route's
+                // prices must not become a cost estimate for this endpoint.
+                model.input_cost_per_mtok = 0.0;
+                model.output_cost_per_mtok = 0.0;
             }
         }
     }
@@ -677,6 +681,71 @@ input_media={recordings="audio_video"}
 #[cfg(test)]
 mod price_tests {
     use super::*;
+
+    #[test]
+    fn inherited_prices_follow_the_effective_route() {
+        let base = load_model_catalog(None).unwrap();
+        let original = base.provider("openrouter").unwrap();
+        let paid = "anthropic/claude-fable-5.2";
+        let free = "openrouter/free";
+        let merge = |providers| {
+            merge_model_catalogs(
+                &base,
+                &ModelCatalog {
+                    providers,
+                    models: vec![],
+                },
+            )
+        };
+        let mut same = original.clone();
+        same.base_url.push('/');
+        same.api_key_env = "MY_KEY".into();
+        same.env_only = true;
+        let mut proxy = original.clone();
+        proxy.base_url = "https://example.invalid/v1".into();
+        let mut other_kind = original.clone();
+        other_kind.kind = opencode_core::ProviderKind::Anthropic;
+        let restored = merge(vec![proxy.clone(), same.clone()]);
+        for id in [paid, free] {
+            assert_eq!(restored.model(id), base.model(id));
+            assert!(model_pricing_known(&restored, restored.model(id).unwrap()));
+        }
+        assert!(restored.model(paid).unwrap().output_cost_per_mtok > 0.0);
+        for replacement in [proxy, other_kind] {
+            let changed = merge(vec![same.clone(), replacement]);
+            for id in [paid, free] {
+                let row = changed.model(id).unwrap();
+                assert_eq!(
+                    (row.input_cost_per_mtok, row.output_cost_per_mtok),
+                    (0.0, 0.0)
+                );
+                assert!(!model_pricing_known(&changed, row));
+            }
+            assert_eq!(changed.model("gpt-5.4-mini"), base.model("gpt-5.4-mini"));
+        }
+    }
+
+    #[test]
+    fn alias_changes_only_invalidate_the_affected_model_price() {
+        let mut base = load_model_catalog(None).unwrap();
+        let mut row = base.model("gpt-5.4-mini").unwrap().clone();
+        row.id = "openai/other".into();
+        base.models.push(row.clone());
+        let mut provider = base.provider("openai").unwrap().clone();
+        provider
+            .model_aliases
+            .insert(row.id.clone(), "other".into());
+        let merged = merge_model_catalogs(
+            &base,
+            &ModelCatalog {
+                providers: vec![provider],
+                models: vec![],
+            },
+        );
+        let changed = merged.model(&row.id).unwrap();
+        assert!(!model_pricing_known(&merged, changed));
+        assert_eq!(merged.model("gpt-5.4-mini"), base.model("gpt-5.4-mini"));
+    }
 
     #[test]
     fn only_a_known_free_route_can_inherit_a_zero_price() {

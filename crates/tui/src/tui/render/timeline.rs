@@ -67,18 +67,21 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
             lines.push(Line::styled("No matching actions", theme.muted_style()));
         }
         lines.resize(rows, Line::default());
-        lines.push(Line::styled(
-            if count == 0 {
-                "Ctrl+U Clear · Esc Back"
-            } else if start + rows < count {
-                "↑↓ Select · Enter Open · Esc Back · ↓ More"
-            } else if !menu.query.is_empty() {
-                "↑↓ · Enter Open · Ctrl+U Clear · Esc Back"
-            } else {
-                "↑↓ Select · Enter Open · Esc Back"
-            },
-            theme.muted_style(),
-        ));
+        let hint = if count == 0 {
+            "Ctrl+U Clear · Esc Back"
+        } else if start + rows < count {
+            "↑↓ Select · Enter Open · Esc Back · ↓ More"
+        } else if !menu.query.is_empty() {
+            "↑↓ · Enter Open · Ctrl+U Clear · Esc Back"
+        } else {
+            "↑↓ Select · Enter Open · Esc Back"
+        };
+        let mut hint = Line::styled(hint, theme.muted_style());
+        let edges = Span::styled(" · Home / End", theme.muted_style());
+        if count > 1 && hint.width() + edges.width() <= usize::from(inner.width) {
+            hint.push_span(edges);
+        }
+        lines.push(hint);
         frame.render_widget(Paragraph::new(lines), inner);
         return Some(review.page.clone());
     }

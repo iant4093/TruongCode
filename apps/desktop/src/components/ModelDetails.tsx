@@ -2,8 +2,8 @@ import { useId } from 'react';
 import type { KeyboardEvent } from 'react';
 import { ChevronDown } from 'lucide-react';
 import type { ModelDto, ReasoningEffort, ReasoningVariantId } from '../contract';
-import { formatTokenRate, modelDisplayName } from '../lib/format';
-import { modelRelease } from '../lib/modelLabel';
+import { formatTokenRate } from '../lib/format';
+import { modelName, modelRelease } from '../lib/modelLabel';
 import { modelCost } from '../lib/modelPicker';
 import { modelLimits, validCapacity } from '../lib/modelLimits';
 import { mediaConflict, mediaHints, type StagedMedia } from '../lib/inputMedia';
@@ -53,7 +53,7 @@ export function ModelDetails({ model, effort, staged, unavailable, expanded, onT
 }) {
   const id = useId();
   const release = modelRelease(model?.release);
-  const name = release?.name ?? (model && modelDisplayName(model.id));
+  const name = model && modelName(model);
   const media = mediaHints(model?.input_media);
   const conflict = model && staged && mediaConflict(model.input_media, staged);
   const features = [model?.supports_thinking && 'Thinking', model?.supports_caching && 'Prompt caching',

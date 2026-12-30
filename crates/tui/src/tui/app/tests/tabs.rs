@@ -37,6 +37,38 @@ async fn copy_picked(host: &mut Host, key: KeyEvent) -> Option<String> {
 }
 
 #[tokio::test]
+async fn tab_filter_grapheme_repair_clears_stale_pointer_and_copy_frames() {
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        let target = pick_inactive(&mut host, mini);
+        let original = host.session_id;
+        for closed in [false, true] {
+            host.state
+                .browse_tabs("Selected".into(), Some(target), closed);
+            tab_screen(&mut host);
+            host.state.handle_paste("👩‍💻e\u{301}");
+            for expected in ["Selected👩‍💻", "Selected"] {
+                picker_key(&mut host, KeyCode::Backspace, KeyModifiers::NONE).await;
+                assert!(
+                    matches!(&host.state.overlay,Overlay::Tabs{query,painted:None,..} if query==expected)
+                );
+                assert!(host.state.tabs.picker.is_none() && host.state.tabs.action_frame.is_none());
+            }
+            host.state.handle_paste("\u{200b}hidden");
+            assert!(
+                matches!(&host.state.overlay,Overlay::Tabs{filter_rejected:true,matches,..} if matches.is_empty())
+            );
+            assert!(!tab_screen(&mut host).contains("hidden"));
+            picker_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert_eq!(host.session_id, original);
+            assert_eq!(host.state.composer.text(), "UNSENT");
+        }
+    }
+}
+
+#[tokio::test]
 async fn cancelling_an_older_image_read_cannot_also_authorize_a_picker_action() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

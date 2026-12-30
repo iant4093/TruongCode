@@ -1,5 +1,5 @@
 import type { ModelDto } from '../contract';
-import { modelDisplayName } from './format';
+import { FREE_MODEL_LABELS, modelDisplayName } from './format';
 
 type Release = NonNullable<ModelDto['release']>;
 const releases = new WeakMap<Release, Readonly<Release>>();
@@ -26,10 +26,33 @@ export function modelRelease(value: ModelDto['release']) {
   return release;
 }
 
+/** Older hosts omit pricing_unknown. OpenCode's zero rates still require a plan. */
+export function isFreeModel(
+  model: Pick<ModelDto, 'input_cost_per_mtok' | 'output_cost_per_mtok'> & {
+    provider?: string;
+    pricing_unknown?: boolean;
+  },
+): boolean {
+  return (model.pricing_unknown === undefined || model.pricing_unknown === false) && model.provider !== 'opencode' &&
+    model.input_cost_per_mtok === 0 && model.output_cost_per_mtok === 0;
+}
+
+// A proxy can reuse a bundled ID or prefix it with its own provider.
+// Only remove price suffixes supplied by our own friendly-name table.
+function neutralTitle(model: ModelDto): string | undefined {
+  if (isFreeModel(model)) return;
+  const id = model.id.trim();
+  const prefix = model.provider + '/';
+  const label = FREE_MODEL_LABELS[id] ?? (id.startsWith(prefix) && FREE_MODEL_LABELS[id.slice(prefix.length)]);
+  if (typeof label !== 'string') return;
+  const neutral = label.replace(/ (?:Free|\(free\))$/, '');
+  if (neutral !== label) return neutral;
+}
+
 /** Use a concise title beside a separately displayed ID. Native selects,
  * confirmations and switches need the exact route in the label itself. */
 export function modelName(model: ModelDto, style: 'brief' | 'route' = 'brief'): string {
-  const name = modelRelease(model.release)?.name;
+  const name = modelRelease(model.release)?.name ?? neutralTitle(model);
   if (!name) return modelDisplayName(model.id);
   return style === 'route' && name !== model.id ? name + ' · ' + model.id : name;
 }

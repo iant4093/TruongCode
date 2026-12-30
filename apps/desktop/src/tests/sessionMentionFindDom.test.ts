@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { TurnCard } from '../components/TurnCard';
+import { TranscriptTurns, TurnCard } from '../components/TurnCard';
 import { createTranscriptScanner } from '../lib/findDom';
 import { buildTurnsFromMessages, turnCopyText } from '../lib/ledger';
 import { imageBudget } from '../lib/markdownImage';
@@ -75,6 +75,43 @@ it('finds both rendered titles without indexing metadata, changing selection or 
   expect(open).not.toHaveBeenCalled();
   act(() => { for (const chip of chips) chip.click(); });
   expect(open.mock.calls).toEqual([[id], [id]]);
+});
+
+it('keeps selected chips and target anchors intact when the query bar toggles without taking focus', () => {
+  const row = { id, title: 'Canary island', workspacePath: '/work/private-metadata' };
+  const child = createElement(TurnCard, {
+    turn, selectedCallId: null, onSelectTool: noop, onForkHere: noop, onRewindHere: noop, onQuote: noop,
+    sessionLinks: new Map([[id, row]]), onOpenSessionLink: open,
+  });
+  const show = (finding: boolean) => act(() => {
+    root.render(createElement(TranscriptTurns, { finding, children: child }));
+  });
+  show(false);
+  const chips = buttons();
+  expect(chips).toHaveLength(2);
+  chips.forEach(button => {
+    button.firstElementChild!.getBoundingClientRect = () => new DOMRect(20, 10, 200, 22);
+  });
+  chips[1]!.focus();
+  const range = new Range();
+  range.selectNodeContents(chips[1]!);
+  const selection = document.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  const search = createTranscriptScanner('canary');
+  for (const finding of [true, false, true]) {
+    show(finding);
+    expect(buttons()[0]).toBe(chips[0]);
+    expect(buttons()[1]).toBe(chips[1]);
+    expect(selection.toString()).toBe('Canary island');
+    expect(document.activeElement).toBe(chips[1]);
+    if (finding) {
+      expect(search(el, el, 0, false, 'refresh', MESSAGE_ID).targetIndex).toBe(0);
+      expect(search(el, el, 0, false, 'refresh', MESSAGE_ID_2).targetIndex).toBe(1);
+      expect(search(el, el, 0, false, 'refresh', 'retired').targetIndex).toBeUndefined();
+    }
+  }
+  expect(open).not.toHaveBeenCalled();
 });
 
 it('updates both labels on rename and never includes the clipped title tail or a fallback identifier', () => {

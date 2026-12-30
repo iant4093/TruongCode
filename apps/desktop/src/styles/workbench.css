@@ -17456,6 +17456,7 @@ html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[ari
 
 .find-previews [role="option"] {
   display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   width: 100%;
   min-width: 0;
   gap: 3px;
@@ -17468,6 +17469,15 @@ html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[ari
   font-size: 12px;
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+
+.find-previews [role="option"] > :last-child { grid-column: 1 / -1; }
+
+.find-preview-prompt {
+  padding-inline-start: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .find-previews .muted { font-size: 11px; font-variant-numeric: tabular-nums; }

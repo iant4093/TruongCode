@@ -53,8 +53,34 @@ impl Menu {
         .chain(self.restore)
         .chain([Action::KeepFiles])
         .filter(move |action| {
-            !self.rejected && action.label().to_ascii_lowercase().contains(&query)
+            if self.rejected {
+                return false;
+            }
+            // OpenCode calls the reversible choices Revert and Revert
+            // (keep files). Never alias the permanent rewind.
+            action.label().to_ascii_lowercase().contains(&query)
+                || match action {
+                    Action::Undo => query == "revert",
+                    Action::KeepFiles => {
+                        query.starts_with("revert")
+                            && ("revert (keep files)".starts_with(&query)
+                                || "revert keep files".starts_with(&query))
+                    }
+                    _ => false,
+                }
         })
+    }
+
+    pub(super) fn navigate(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Home => self.index = 0,
+            KeyCode::End => self.index = self.matches().count().saturating_sub(1),
+            KeyCode::Up => self.index = self.index.saturating_sub(1),
+            KeyCode::Down => {
+                self.index = (self.index + 1).min(self.matches().count().saturating_sub(1));
+            }
+            _ => {}
+        }
     }
 
     fn edit(&mut self, key: KeyEvent) {
@@ -85,10 +111,7 @@ impl Menu {
                 self.query.pop();
                 self.index = 0;
             }
-            KeyCode::Up if key.modifiers.is_empty() => self.index = self.index.saturating_sub(1),
-            KeyCode::Down if key.modifiers.is_empty() => {
-                self.index = (self.index + 1).min(self.matches().count().saturating_sub(1));
-            }
+            code if key.modifiers.is_empty() => self.navigate(code),
             _ => {}
         }
     }

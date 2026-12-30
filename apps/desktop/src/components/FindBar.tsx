@@ -412,6 +412,7 @@ export function FindBar({
               if (!event.detail || !held || held === row) select(row);
             }}>
             <span className="muted">{row.source} · {row.index + 1}</span>
+            {row.prompt && <span className="muted find-preview-prompt">Prompt · <bdi>{row.prompt}</bdi></span>}
             <span dir="auto">{row.before}<mark>{row.match}</mark>{row.after}</span>
           </button>)}
         </div>

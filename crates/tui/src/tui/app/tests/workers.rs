@@ -281,6 +281,30 @@ async fn workers_request_stops_only_a_visible_background_child_and_parent_collec
     assert!(details.contains(&parent.to_string()) && details.contains(&id.to_string()));
     assert!(!details.contains("private-thread") && !details.contains("secret-task"));
     assert_eq!(panel(&host).details.as_ref().unwrap().id, id);
+    let initial = host.state.keymap.clone();
+    host.state.keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "composer.subagent.interrupt":"f7","composer.subagent.select":"f6"
+    }}"#,
+    )
+    .unwrap();
+    key(&mut host, KeyCode::Esc).await;
+    assert!(screen(&mut host).contains("F6/Tab"));
+    key(&mut host, KeyCode::Enter).await;
+    assert!(panel(&host).details.is_none());
+    screen(&mut host);
+    key(&mut host, KeyCode::F(6)).await;
+    assert_eq!(panel(&host).details.as_ref().unwrap().id, id);
+    assert!(screen(&mut host).contains("F7  Review stop"));
+    ctrl(&mut host, 'd').await;
+    assert!(panel(&host).confirm.is_none());
+    key(&mut host, KeyCode::F(7)).await;
+    assert_eq!(panel(&host).confirm, Some(id));
+    assert!(screen(&mut host).contains("Ctrl+Y"));
+    key(&mut host, KeyCode::F(7)).await;
+    ctrl(&mut host, 'y').await;
+    assert!(runner.background_worker_cancel(id).is_some() && panel(&host).confirm.is_none());
+    host.state.keymap = initial;
     for mode in 0..4 {
         screen(&mut host);
         ctrl(&mut host, 'd').await;

@@ -1537,7 +1537,7 @@ impl AppState {
         match text {
             None if clear => query.clear(),
             None => {
-                query.pop();
+                super::palette::erase_filter_grapheme(query);
             }
             Some("") => return,
             Some(text) => {

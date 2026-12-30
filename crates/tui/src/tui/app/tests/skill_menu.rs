@@ -307,6 +307,29 @@ async fn terminal_skill_menu_enforces_custom_primary_tool_and_read_rules() {
 }
 
 #[tokio::test]
+async fn skill_filter_grapheme_edit_shows_only_the_allowed_result_after_backspace() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    fixture.write_workspace_file(".opencode/skills/visible/SKILL.md", MANUAL);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("stay unsent");
+    press(&mut host, KeyCode::F(5)).await;
+    assert!(fork_picker::draw(&mut host, 92, 18).contains("@visible"));
+    host.state.handle_paste("visible👩‍💻e\u{301}");
+    for expected in ["visible👩‍💻", "visible"] {
+        press(&mut host, KeyCode::Backspace).await;
+        assert!(matches!(&host.state.overlay,Overlay::Skills{query,..} if query==expected));
+    }
+    press(&mut host, KeyCode::Enter).await;
+    let view = fork_picker::draw(&mut host, 81, 15);
+    assert!(
+        view.contains("@visible") && !view.contains("PRIVATE_BODY"),
+        "{view}"
+    );
+    assert_eq!(host.state.composer.text(), "stay unsent");
+    unsubmitted(&host);
+}
+
+#[tokio::test]
 async fn terminal_skill_menu_rejects_invisible_filters_and_pending_permission_keys() {
     use opencode_core::permission::{PermissionAction, PermissionRequest};
     let provider = MockAnthropic::start().await;

@@ -45,6 +45,40 @@ fn occurrence(host: &Host) -> usize {
 }
 
 #[tokio::test]
+async fn navigation_filter_grapheme_edits_invalidate_a_prior_pointer_press_and_preserve_the_draft()
+{
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, _) = timeline(&provider, mini).await;
+        let target = point(&draw(&mut host, 106, 23), "2024-01-02 03:05 UTC");
+        pointer(&mut host, Down(Left), target).await;
+        for prompts_only in [true, false] {
+            if !prompts_only {
+                host.state.open_navigation(false, "saved");
+            }
+            host.handle_terminal_event(Event::Paste("👩‍💻a\u{308}".into()))
+                .await;
+            for expected in ["saved👩‍💻", "saved"] {
+                physical(&mut host, KeyCode::Backspace).await;
+                assert!(
+                    matches!(&host.state.overlay,Overlay::Navigation{query,..} if query==expected)
+                );
+            }
+            assert_eq!(focus(&host), 2);
+            draw(&mut host, 106, 23);
+            pointer(&mut host, Up(Left), target).await;
+            assert_eq!(focus(&host), 2);
+            assert!(
+                host.state.pending_jump.is_none() && host.state.visible_timeline_review().is_none()
+            );
+            assert_eq!(host.state.composer.text(), "unchanged draft");
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn timeline_pages_walk_prompts_and_require_a_fresh_frame_before_jump_or_preview() {
     let provider = MockAnthropic::start().await;
     for mini in [false, true] {

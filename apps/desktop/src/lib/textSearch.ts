@@ -114,11 +114,12 @@ export function literalAccents(query: string) {
 type OnMatch = (start: number, end: number) => void;
 export type LiteralScanner = (query: string, onMatch: OnMatch) => void;
 
-function scan(text: string, needle: string, runs: number[] | null, onMatch: OnMatch) {
+function scan(text: string, needle: string, runs: number[] | null, onMatch: OnMatch, firstOnly = false) {
   if (!needle) return;
   if (!runs) {
     for (let pos = text.indexOf(needle); pos >= 0; pos = text.indexOf(needle, pos + needle.length)) {
       onMatch(pos, pos + needle.length);
+      if (firstOnly) return;
     }
     return;
   }
@@ -165,21 +166,46 @@ function scan(text: string, needle: string, runs: number[] | null, onMatch: OnMa
     }
     if (start < previousEnd) continue;
     onMatch(start, end);
+    if (firstOnly) return;
     previousEnd = end;
   }
 }
 
-export function compileLiteralSearch(query: string) {
-  const accents = literalAccents(query);
-  const needle = foldSearchText(query, accents);
-  return (line: string, onMatch: OnMatch) => {
-    if (!line || !needle) return;
-    if (!NON_ASCII.test(line)) return scan(line.toLowerCase(), needle, null, onMatch);
-    const work = project(line, accents);
+/** Eager equivalent of prepareLiteralText for an open, synchronous picker.
+ * The caller folds the query once for every row using the same accent policy.
+ * Expose a storage estimate so the picker can bound its retained projections. */
+export function indexLiteralText(source: string, accents: boolean) {
+  let text: string;
+  let runs: number[] | null = null;
+  if (NON_ASCII.test(source)) {
+    const work = project(source, accents);
     let part = work.next();
     while (!part.done) part = work.next();
-    scan(part.value.text, needle, part.value.runs, onMatch);
+    ({ text, runs } = part.value);
+  } else {
+    text = source.toLowerCase();
+  }
+  return {
+    bytes: text.length * 2 + (runs?.length ?? 0) * 8,
+    scanFolded(needle: string, onMatch: OnMatch, firstOnly = false) {
+      scan(text, needle, runs, onMatch, firstOnly);
+    },
   };
+}
+
+export function prepareLiteralQuery(query: string) {
+  const accents = literalAccents(query);
+  const needle = foldSearchText(query, accents);
+  const find = (line: string, onMatch: OnMatch) => {
+    if (!line || !needle) return;
+    if (!NON_ASCII.test(line)) return scan(line.toLowerCase(), needle, null, onMatch);
+    indexLiteralText(line, accents).scanFolded(needle, onMatch);
+  };
+  return { accents, needle, find };
+}
+
+export function compileLiteralSearch(query: string) {
+  return prepareLiteralQuery(query).find;
 }
 
 /** Reuse one projection for successive queries with the same accent policy.

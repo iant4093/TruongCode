@@ -280,6 +280,21 @@ impl AppState {
         let Overlay::Workers(menu) = &mut self.overlay else {
             return Vec::new();
         };
+        // The confirmation has exactly one physical accept key. Never
+        // transform it, or allow panel bindings to apply to a second view.
+        let key = if menu.confirm.is_some() {
+            key
+        } else {
+            let Some(key) = crate::tui::keymap::Activity::Workers.event(
+                &self.keymap,
+                key,
+                menu.details.is_none(),
+            ) else {
+                self.suppress_repeat = true;
+                return Vec::new();
+            };
+            key
+        };
         let press = key.kind == KeyEventKind::Press;
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         let plain = key.modifiers.is_empty();

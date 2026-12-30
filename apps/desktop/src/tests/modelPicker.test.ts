@@ -3,7 +3,9 @@
 // and keyboard index helpers.
 import { describe, expect, it } from 'vitest';
 import { model } from './fixtures';
-import { formatTokenRate } from '../lib/format';
+import { formatTokenRate, FREE_MODEL_LABELS } from '../lib/format';
+import { modelName } from '../lib/modelLabel';
+import { modelDisplayLabel, modelOptions } from '../lib/view';
 import { changePreset, incompatiblePreset, normalizePresets, slotForAction } from '../lib/modelPresets';
 import { parsePreferences } from '../lib/preferences';
 import {
@@ -58,6 +60,36 @@ function rowsFor(result: ReturnType<typeof build>, groupId: string) {
   const group = result.groups.find((entry) => entry.id === groupId);
   return group ? group.models.map((row) => row.id) : null;
 }
+
+it('keeps literal route search and distinguishes paid or unpriced routes from confirmed free titles', () => {
+  const direct = { provider: 'openrouter', input_cost_per_mtok: 0, output_cost_per_mtok: 0 };
+  for (const [id, title] of Object.entries(FREE_MODEL_LABELS)) {
+    const neutral = title.replace(/ (?:Free|\(free\))$/, '');
+    if (neutral === title) continue;
+    for (const pricing_unknown of [false, undefined]) {
+      expect(modelName(model({ id, ...direct, pricing_unknown }))).toBe(title);
+    }
+    for (const change of [
+      { pricing_unknown: true }, { provider: 'opencode' }, { output_cost_per_mtok: 2 },
+      { provider: 'proxy', input_cost_per_mtok: 1e-10 }, { provider: 'proxy', pricing_unknown: true },
+    ]) {
+      const entry = model({ id, ...direct, ...change });
+      const result = buildModelPicker([entry], { currentModelId: id, favouriteIds: [], hiddenIds: [], query: id });
+      expect(result.rows[0]).toMatchObject({ id, current: true, name: neutral, free: false });
+      expect(modelDisplayLabel([entry], id)).toContain(' / ' + neutral);
+      expect(modelOptions([entry], id)[0].slice(0, 2)).toEqual([id, neutral + ' · ' + id]);
+    }
+  }
+});
+
+it('respects explicit titles and retains ordinary uses of Free outside curated price suffixes', () => {
+  const id = 'proxy/google/gemma-4-31b-it:free';
+  const entry = model({ id, provider: 'proxy', pricing_unknown: true });
+  expect(modelName(entry)).toBe('Gemma 4 31B');
+  expect(modelName({ ...entry, release: { name: 'Free Thinking', released: '2026-01-02' } })).toBe('Free Thinking');
+  expect(modelName({ ...entry, id: 'proxy/free-writer' })).toBe('Free Writer');
+  expect(modelName({ ...entry, id: 'big-pickle' })).toBe('Big Pickle');
+});
 
 describe('model picker grouping', () => {
   it('groups by provider in catalog order with friendly titles', () => {

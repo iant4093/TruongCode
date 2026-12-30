@@ -1191,3 +1191,91 @@ async fn jobs_shell_pages_hold_split_emoji_and_incomplete_lines_without_advancin
     finish(&entry);
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn shell_bindings_preserve_scroll_and_require_a_new_painted_stop_review() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "composer.shell.up":"down","composer.shell.down":"up",
+        "composer.shell.select":"f7","composer.shell.kill":"f6"
+    }}"#,
+    )
+    .unwrap();
+    let one = register(host.session_id, host.runtime.workspace_root.clone());
+    let two = register(host.session_id, host.runtime.workspace_root.clone());
+    for entry in [&one, &two] {
+        entry.append_output("checked output\n".repeat(70).as_bytes());
+    }
+    submit_draft(&mut host, "/jobs").await;
+    settle(&mut host).await;
+    let before = screen(&mut host);
+    assert!(
+        before.contains("F7  Output") && before.contains("F6  Review stop"),
+        "{before}"
+    );
+    assert!(!before.contains("Ctrl+D") && !before.contains("checked output"));
+    assert_eq!(panel(&host).selected, 0);
+    key(&mut host, KeyCode::Up).await;
+    assert_eq!(panel(&host).selected, 1);
+    let (target, other) = if panel(&host).row().unwrap().key.id == one.id() {
+        (&one, &two)
+    } else {
+        (&two, &one)
+    };
+    screen(&mut host);
+    key(&mut host, KeyCode::Enter).await;
+    ctrl(&mut host, 'd').await;
+    assert!(
+        host.job_review.is_none()
+            && panel(&host).output.is_none()
+            && panel(&host).confirm.is_none()
+    );
+    screen(&mut host);
+    key(&mut host, KeyCode::F(7)).await;
+    settle(&mut host).await;
+    assert!(screen(&mut host).contains("checked output"));
+    key(&mut host, KeyCode::Home).await;
+    screen(&mut host);
+    assert_eq!(panel(&host).offset, 0);
+    key(&mut host, KeyCode::Down).await;
+    assert_eq!(panel(&host).offset, 1);
+    assert_eq!(panel(&host).selected, 1);
+    screen(&mut host);
+    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::F(6),
+        KeyModifiers::NONE,
+        crossterm::event::KeyEventKind::Repeat,
+    )))
+    .await;
+    assert!(panel(&host).confirm.is_none());
+    for painted in [false, true] {
+        screen(&mut host);
+        key(&mut host, KeyCode::F(6)).await;
+        assert_eq!(panel(&host).confirm.as_ref().unwrap().id, target.id());
+        if painted {
+            assert!(screen(&mut host).contains("Ctrl+Y"));
+            key(&mut host, KeyCode::F(6)).await;
+        }
+        ctrl(&mut host, 'y').await;
+        assert!(
+            host.job_review.is_none()
+                && target.kill_reason().is_none()
+                && other.kill_reason().is_none()
+        );
+    }
+    screen(&mut host);
+    key(&mut host, KeyCode::F(6)).await;
+    assert!(screen(&mut host).contains(&format!("Stop {}?", target.id())));
+    ctrl(&mut host, 'y').await;
+    settle(&mut host).await;
+    assert_eq!(target.kill_reason(), Some(KillReason::Killed));
+    assert!(other.kill_reason().is_none());
+    assert!(provider.turn_requests().is_empty());
+    finish(&one);
+    finish(&two);
+    provider.shutdown();
+}

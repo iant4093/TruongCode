@@ -96,9 +96,13 @@ function compare(mod: typeof search, fallback: boolean) {
     for (const accents of [false, true]) {
       const expected = oracle(source, accents, fallback);
       const { scan } = finish(mod.prepareLiteralText(source, accents));
+      const index = mod.indexLiteralText(source, accents);
       for (const query of queries) {
         const ranges = expected(query);
         expect(collect(scan, query)).toEqual(ranges);
+        const first: Range[] = [];
+        index.scanFolded(mod.foldSearchText(query, accents), (start, end) => first.push([start, end]), true);
+        expect(first).toEqual(ranges.slice(0, 1));
         if (mod.literalAccents(query) !== accents) continue;
         const actual: Range[] = [];
         mod.compileLiteralSearch(query)(source, (start, end) => actual.push([start, end]));

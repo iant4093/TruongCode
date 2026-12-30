@@ -267,7 +267,12 @@ impl Review {
         if !self.visible {
             return;
         }
-        if self.page.scroll(key) {
+        if let Some(menu) = &mut self.actions {
+            // The action list covers a completed prompt. Its wheel must
+            // never move the hidden prompt away from the last read page.
+            menu.navigate(key);
+            self.visible = false;
+        } else if self.page.scroll(key) {
             self.visible = false;
             self.paste_blocked = false;
         }

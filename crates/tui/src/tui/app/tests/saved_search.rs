@@ -47,6 +47,32 @@ async fn submit(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn saved_text_filter_grapheme_edit_invalidates_even_a_return_to_the_same_query() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let target = saved_session(&host, "Archive", None);
+    add(&host, target.id, Role::Assistant, "matching saved content");
+    host.state.composer.set_text("stay unsent");
+    begin(&mut host, "matching").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let old = receive(&mut host).await;
+    host.state.handle_paste("🇻🇳e\u{301}👩‍💻");
+    for expected in ["matching🇻🇳e\u{301}", "matching🇻🇳", "matching"] {
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        let panel = host.state.saved_search.as_ref().unwrap();
+        assert_eq!(panel.query.as_str(), expected);
+        assert!(panel.pending.is_none() && panel.hits.is_empty() && !panel.painted);
+    }
+    host.handle_background(old).await;
+    let panel = host.state.saved_search.as_ref().unwrap();
+    assert!(panel.hits.is_empty() && !panel.painted);
+    assert!(paint(&mut host).contains("Enter Search"));
+    assert_eq!(host.session_id, session);
+    assert_eq!(host.state.composer.text(), "stay unsent");
+}
+
+#[tokio::test]
 async fn saved_message_pages_revoke_review_and_leave_pending_and_detail_untouched() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

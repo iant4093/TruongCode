@@ -1,4 +1,5 @@
 import { findSnippet } from './find';
+import { foldSearchText, indexLiteralText, literalAccents } from './textSearch';
 import { isPrompt, type PromptTurn } from './messageNavTargets';
 import { historyContext } from './localContextHistory';
 import { quotedPromptProse } from './promptQuotes';
@@ -81,34 +82,68 @@ function sourceUnit(offsets: Uint32Array, position: number) {
   return position - low;
 }
 
-/** The newest prompt is first. Index the same visible text once per open
- * picker, never the raw message or any local attachment bodies. */
+// A search for a literal part of a composed glyph can disappear during
+// normalization. Keep the old case-insensitive substring behavior as a
+// fallback (for example, the combining dot in lowercased İ).
+function literalPart(label: string, literal: string): [number, number] | undefined {
+  const text = label.toLowerCase();
+  const at = text.indexOf(literal);
+  if (at < 0) return;
+  const offsets = expansionOffsets(label, text.length - label.length);
+  return offsets
+    ? [sourceUnit(offsets, at), sourceUnit(offsets, at + literal.length - 1) + 1]
+    : [at, at + literal.length];
+}
+
+interface Entry {
+  row: PromptRow;
+  ascii: boolean;
+  cached?: { accents: boolean; index: ReturnType<typeof indexLiteralText> };
+}
+
+const PROMPT_INDEX_BYTES = 4 * 1024 * 1024;
+
+/** The newest prompt is first. Index only visible text, on demand, for
+ * this picker. A change in query accents replaces the old projection. */
 export function preparePromptSearch(rows: readonly PromptRow[]) {
-  const entries = rows.map((row) => {
-    const folded = row.label.toLowerCase();
-    const offsets = expansionOffsets(row.label, folded.length - row.label.length);
-    return { row, folded, offsets, ascii: !/[^\x00-\x7f]/.test(row.label) };
-  }).reverse();
+  const entries: Entry[] = rows.map(row => ({ row, ascii: !/[^\x00-\x7f]/.test(row.label) })).reverse();
+  let retained = 0;
+  function indexFor(entry: Entry, accents: boolean) {
+    const cached = entry.cached;
+    if (cached && (entry.ascii || cached.accents === accents)) return cached.index;
+    if (cached) {
+      retained -= cached.index.bytes;
+      entry.cached = undefined;
+    }
+    const index = indexLiteralText(entry.row.label, accents);
+    if (retained + index.bytes <= PROMPT_INDEX_BYTES) {
+      entry.cached = { accents, index };
+      retained += index.bytes;
+    }
+    return index;
+  }
+
   return (query: string) => {
-    const needle = query.trim().replace(/\s+/g, ' ').toLowerCase();
+    const typed = query.trim().replace(/\s+/g, ' ');
+    const literal = typed.toLowerCase();
+    const accents = literalAccents(typed);
+    const needle = foldSearchText(typed, accents);
     const matches: PromptMatch[] = [];
-    for (const { row, folded, offsets, ascii } of entries) {
-      const index = needle ? folded.indexOf(needle) : -1;
-      const numbered = `#${row.number}` === needle;
-      if (needle && index < 0 && !numbered) continue;
-      let start = Math.max(index, 0);
-      let end = index < 0 ? 0 : start + needle.length;
-      if (offsets && end) {
-        start = sourceUnit(offsets, start);
-        end = sourceUnit(offsets, end - 1) + 1;
+    for (const entry of entries) {
+      const { row, ascii } = entry;
+      const numbered = `#${row.number}` === typed;
+      let hit: [number, number] | undefined;
+      if (typed) {
+        indexFor(entry, accents).scanFolded(needle, (start, end) => { hit = [start, end]; }, true);
+        if (!hit && !ascii) hit = literalPart(row.label, literal);
+        if (!hit && !numbered) continue;
       }
-      // Filtering needs only the match bounds. Defer the grapheme-aware
-      // excerpt until this option actually enters the visible list.
+      // Defer excerpt construction until this option enters the visible list.
       matches.push({
         row, numbered,
         get snippet() {
-          if (index < 0 && row.prose) return findSnippet(row.prose, 0, 0);
-          return findSnippet(row.label, start, end, ascii ? 'ascii' : 'grapheme');
+          if (!hit && row.prose) return findSnippet(row.prose, 0, 0);
+          return findSnippet(row.label, hit?.[0] ?? 0, hit?.[1] ?? 0, ascii ? 'ascii' : 'grapheme');
         },
       });
     }

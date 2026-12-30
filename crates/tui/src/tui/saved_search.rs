@@ -158,7 +158,7 @@ impl Panel {
                 KeyCode::Char(ch) => self.append(ch.encode_utf8(&mut [0; 4])),
                 KeyCode::Backspace => {
                     self.reset("");
-                    self.query.pop();
+                    super::palette::erase_filter_grapheme(&mut self.query);
                 }
                 KeyCode::PageUp | KeyCode::PageDown if self.pending.is_none() => {
                     if let Some(next) =

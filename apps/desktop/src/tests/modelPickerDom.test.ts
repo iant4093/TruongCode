@@ -508,6 +508,37 @@ it('skips disabled presets, compares their real routes and restores the model se
   expect(host.querySelector('.model-picker-empty')).not.toBeNull();
 });
 
+it('refreshes picker and detail titles when the same free-tier ID changes route or rates', () => {
+  const id = 'google/gemma-4-31b-it:free';
+  const entry = model({ id, provider: 'openrouter', input_cost_per_mtok: 0, output_cost_per_mtok: 0,
+    pricing_unknown: false });
+  let provider = entry.provider;
+  for (const [updated, title, free] of [
+    [entry, 'Gemma 4 31B (free)', true],
+    [{ ...entry, output_cost_per_mtok: 3 }, 'Gemma 4 31B', false],
+    [{ ...entry, provider: 'proxy', pricing_unknown: true }, 'Gemma 4 31B', false],
+    [entry, 'Gemma 4 31B (free)', true],
+  ] as const) {
+    show({ models: [updated], currentModelId: id, favouriteIds: [] });
+    if (updated.provider !== provider) {
+      expect(active()).toBeUndefined();
+      expect(details().textContent).toContain('This model changed');
+      key('ArrowDown');
+      provider = updated.provider;
+    }
+    expect(active()).toBe(id);
+    const row = host.querySelector('[role="option"]')!;
+    expect(row.querySelector('.model-picker-row-name')?.textContent).toBe(title);
+    expect(row.getAttribute('aria-label')).toBe(title + ' — ' + (updated.provider === 'proxy' ? 'Proxy' : 'OpenRouter'));
+    expect(row.getAttribute('aria-description')).toContain(id);
+    expect(Boolean(row.querySelector('[data-free]'))).toBe(free);
+    expect(details().querySelector('strong')?.textContent).toBe(title);
+    expect(details().querySelector('.model-details-id')?.textContent).toBe(id);
+    if (updated.pricing_unknown) expect(details().textContent).toContain('PricingUnknown');
+    if (updated.output_cost_per_mtok) expect(details().textContent).toContain('$3');
+  }
+});
+
 it('shows exact rates and refuses malformed numbers and pricing flags in the model details', () => {
   const rates = () => Array.from(details().querySelectorAll('[aria-label="Price per million tokens"] dd'),
     (price) => price.textContent);
