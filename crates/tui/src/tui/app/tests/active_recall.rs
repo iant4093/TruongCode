@@ -231,3 +231,220 @@ async fn mapped_recall_reopens_verified_rows_and_keeps_staged_files_private() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn palette_return_skips_intervening_history_and_keeps_selection_files_and_undo() {
+    let provider = MockAnthropic::start().await;
+    for mini in [None, Some(18)] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let seeded = test_host(&fixture).await;
+        let id = seeded.session_id;
+        record(&seeded, "earlier user prompt");
+        record(&seeded, "newer user prompt");
+        let stored = seeded.runtime.repository.load_messages(id).unwrap();
+        drop(seeded);
+        let mut host = reopened(&fixture, id, mini).await;
+        host.state.view.mouse_capture = false;
+        host.state.keymap = serde_json::from_str(
+            r#"{"keybinds":{
+            "prompt.history.next":false,
+            "session.list":"ctrl+down",
+            "command.palette.show":"f6"
+        }}"#,
+        )
+        .unwrap();
+        fixture.write_workspace_file("draft.pdf", "%PDF-1.7\nPRIVATE_DRAFT\n%%EOF");
+        let path = fixture.workspace.join("draft.pdf");
+        host.state.pending_files.append(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let batch = host.state.pending_files.batch_id();
+        let text = "local 雪 and cafe\u{301}";
+        host.state.composer.set_text(text);
+        press(&mut host, KeyCode::Char('!'), KeyModifiers::NONE).await;
+        host.state.composer.select_drag(2..7, false);
+        let cursor = host.state.composer.cursor();
+        assert_eq!(host.state.composer.selection(), Some(2..7));
+        for prompt in ["newer user prompt", "earlier user prompt"] {
+            press(&mut host, KeyCode::Up, KeyModifiers::CONTROL).await;
+            assert_eq!(host.state.composer.text(), prompt);
+            assert!(host.state.picker_barrier);
+            fork_picker::draw(&mut host, 110, 29);
+            host.state.picker_barrier = false;
+        }
+        press(&mut host, KeyCode::F(6), KeyModifiers::NONE).await;
+        for c in "Return to draft".chars() {
+            press(&mut host, KeyCode::Char(c), KeyModifiers::NONE).await;
+        }
+        assert!(
+            host.state.selected_prompt_history() == Some(crate::tui::palette::PromptHistory::Draft)
+        );
+        assert!(host.state.history_review().is_none());
+        press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(host.state.composer.text(), "earlier user prompt");
+        let frame = fork_picker::draw(&mut host, 110, 29);
+        assert!(frame.contains("restore your original draft"));
+        assert!(!frame.contains("PRIVATE_DRAFT") && !frame.contains("local 雪"));
+        assert!(host
+            .state
+            .history_review()
+            .is_some_and(|(_, choice)| choice == crate::tui::palette::PromptHistory::Draft));
+        press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), format!("{text}!"));
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.state.composer.selection(), Some(2..7));
+        assert!(host.state.has_files());
+        assert_eq!(host.state.pending_files.batch_id(), batch);
+        assert!(host.state.picker_barrier && host.awaiting_confirmation_frame());
+        press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host.active_job.is_none());
+        assert_eq!(host.state.composer.text(), format!("{text}!"));
+        fork_picker::draw(&mut host, 110, 29);
+        host.state.picker_barrier = false;
+        host.state.history_barrier = false;
+        press(&mut host, KeyCode::Char('_'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.state.composer.text(), text);
+        assert_eq!(host.runtime.repository.load_messages(id).unwrap(), stored);
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn palette_history_steps_validate_reopened_rows_and_keep_the_original_draft() {
+    use crate::tui::palette::PromptHistory::{Next, Previous};
+    let provider = MockAnthropic::start().await;
+    for mini in [None, Some(18)] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let seeded = test_host(&fixture).await;
+        let id = seeded.session_id;
+        record(&seeded, "earlier user prompt");
+        record(&seeded, "newer user prompt");
+        seeded
+            .runtime
+            .repository
+            .save_message(&Message::text(
+                id,
+                Role::User,
+                "external row",
+                opencode_core::now_millis(),
+            ))
+            .unwrap();
+        let original = seeded.runtime.repository.load_messages(id).unwrap();
+        drop(seeded);
+        let mut host = reopened(&fixture, id, mini).await;
+        host.state.view.mouse_capture = false;
+        host.state.keymap = serde_json::from_str(
+            r#"{"keybinds":{
+                "prompt.history.previous":false,
+                "prompt.history.next":false,
+                "model.list":"ctrl+up",
+                "session.list":"ctrl+down"
+            }}"#,
+        )
+        .unwrap();
+        fixture.write_workspace_file("draft.pdf", "%PDF-1.7\nPRIVATE_DRAFT\n%%EOF");
+        let path = fixture.workspace.join("draft.pdf");
+        host.state.pending_files.append(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let batch = host.state.pending_files.batch_id();
+        let text = "local 雪 and cafe\u{301}";
+        host.state.composer.set_text(text);
+        host.state.composer.select_drag(2..7, false);
+        let cursor = host.state.composer.cursor();
+        for (query, step, target) in [
+            ("prompt.history.previous", Previous, "newer user prompt"),
+            ("prompt_history_previous", Previous, "earlier user prompt"),
+            ("prompt.history.next", Next, "newer user prompt"),
+            ("prompt_history_next", Next, text),
+        ] {
+            palette::search_transcript(&mut host, query).await;
+            assert_eq!(host.state.selected_prompt_history(), Some(step));
+            assert!(host.state.history_review().is_none());
+            let shown = fork_picker::draw(&mut host, 110, 29);
+            assert!(!shown.contains("PRIVATE_DRAFT"));
+            assert!(host
+                .state
+                .history_review()
+                .is_some_and(|(_, choice)| choice == step));
+            for _ in 0..2 {
+                press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+                assert!(host.state.overlay.is_none());
+                assert!(host.state.picker_barrier && host.state.history_barrier);
+                assert_eq!(host.state.composer.text(), target);
+                assert_eq!(host.state.pending_files.batch_id(), batch);
+                assert!(host.active_job.is_none());
+            }
+            fork_picker::draw(&mut host, 110, 29);
+            host.state.picker_barrier = false;
+            host.state.history_barrier = false;
+        }
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.state.composer.selection(), Some(2..7));
+        assert!(!host.state.composer.recalling_prompt());
+        assert_eq!(host.runtime.repository.load_messages(id).unwrap(), original);
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn palette_history_rechecks_the_shared_receipt_and_protection_on_press() {
+    let provider = MockAnthropic::start().await;
+    for cause in ["receipt", "protection", "archive", "local"] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let seeded = test_host(&fixture).await;
+        let id = seeded.session_id;
+        let message = record(&seeded, "protected candidate");
+        drop(seeded);
+        let mut host = reopened(&fixture, id, None).await;
+        host.state.composer.set_text("kept draft");
+        if cause == "local" {
+            host.state.composer.record_prompt("private local candidate");
+            host.state.composer.record_prompt("/new");
+            host.state.composer.record_prompt("!echo skipped");
+            host.state.composer.inherit_prompt("external row");
+        }
+        palette::search_transcript(&mut host, "prompt.history.previous").await;
+        fork_picker::draw(&mut host, 110, 29);
+        assert!(host.state.history_review().is_some());
+        let other = opencode_storage::repository::SqliteRepository::open(
+            crate::runtime::database_path(&fixture.paths),
+        )
+        .unwrap();
+        match cause {
+            "receipt" => {
+                other.save_message(&message).unwrap();
+            }
+            "archive" => other.set_session_archived(id, true).unwrap(),
+            "protection" | "local" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "HIDDEN",
+                        "candidate",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        for _ in 0..2 {
+            press(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert!(host.state.overlay.is_none(), "{cause}");
+            assert_eq!(host.state.composer.text(), "kept draft", "{cause}");
+            assert!(host.state.picker_barrier && host.state.history_barrier);
+            assert!(host.active_job.is_none());
+        }
+        assert!(!host.state.composer.recalling_prompt());
+        assert!(
+            matches!(host.state.transcript.last(),Some(TranscriptEntry::Notice {text,..})
+            if text.contains("No earlier prompt") && !text.contains("candidate"))
+        );
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

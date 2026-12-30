@@ -652,6 +652,28 @@ describe('Chat directory', () => {
     expectNoSubmissions();
   });
 
+  it.each([false, true])('retains only a typed /cd prefix for a custom worker alias (pasted %s)', async pasted => {
+    bridge.commands = [{
+      name: 'cd', template: 'Explain $ARGUMENTS', builtin: false, description: 'Docs', hint: null, subtask: true,
+    }];
+    await mount(false, false, 'build', false, [], '');
+    await act(async () => author('/cd', pasted ? 'insertFromPaste' : 'insertText'));
+    await enterDraft();
+    expectNoSubmissions();
+    const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    expect(field.value).toBe(pasted ? '/cd' : '/cd ');
+    if (!pasted) {
+      await act(async () => author('/cd example', 'insertText', 'example'));
+      bridge.invoke.mockResolvedValueOnce({ session_id: owner.id });
+      await enterDraft();
+      expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', {
+        displayTarget, prompt: 'Explain example',
+        overrides: { agent: null, model: null, subtask: true, title: 'Docs' },
+      });
+    }
+    expect(bridge.cd).not.toHaveBeenCalled();
+  });
+
   it('prevents a pasted slash action from dispatching a shadowing custom command', async () => {
     bridge.commands = [{ name: 'cd', template: 'Explain $ARGUMENTS', builtin: false, description: 'Docs', hint: null }];
     await mount(false, false, 'build', false, [], '');
@@ -681,6 +703,26 @@ describe('Chat directory', () => {
     await enterDraft();
     expect(bridge.invoke).toHaveBeenCalledWith('change_session_directory', { ...target, path: 'source files' });
     expectNoSubmissions();
+  });
+
+  it('waits for explicit submission before running a selected custom command as a worker', async () => {
+    bridge.commands = [{
+      name: 'helper', builtin: false, template: 'Examine $1', description: 'Worker review',
+      hint: null, agent: 'explore', subtask: true,
+    }];
+    await mount(false, false, 'build', false, [], '');
+    const field = await typeDraft('/helpe');
+    await enterDraft();
+    expect(field.value).toBe('/helper ');
+    expectNoSubmissions();
+    await typeDraft('/helper example');
+    bridge.invoke.mockResolvedValueOnce({ session_id: owner.id });
+    await enterDraft();
+    const requests = bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt');
+    expect(requests).toEqual([['send_prompt', {
+      displayTarget, prompt: 'Examine example',
+      overrides: { agent: 'explore', model: null, subtask: true, title: 'Worker review' },
+    }]]);
   });
 
   it('leaves untrusted slash text from a workspace command template editable', async () => {
@@ -1914,6 +1956,56 @@ describe('Selecting source in the active chat', () => {
     expect(sent()).toHaveLength(2);
     expect(sent()[1]).toEqual(sent()[0]);
     expect(sent()[1]![1].prompt.match(/let x = 2/g)).toHaveLength(1);
+  });
+
+  it('keeps a selected worker on a rejected draft after a newer edit and manual restore', async () => {
+    bridge.commands = [{
+      name: 'auditworker', template: 'Check $ARGUMENTS', hint: null, description: 'Audit worker', subtask: true, builtin: false,
+    }];
+    await mount(false, false, 'build', false, [], '');
+    await typeDraft('/auditw');
+    await enterDraft();
+    expect(editor().value).toBe('/auditworker ');
+    await typeDraft('/auditworker focus');
+    const reject = rejectLater();
+    await enterDraft();
+    expect(sent()[0]![1].overrides.subtask).toBe(true);
+    await typeDraft('new text');
+    await reject();
+    expect(editor().value).toBe('new text');
+    bridge.commands = [{ ...bridge.commands[0]!, subtask: false }];
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+    try {
+      await typeDraft('/auditw');
+      await typeDraft('');
+      await act(async () => restore().click());
+      expect(editor().value).toBe('/auditworker focus');
+      expect(container.querySelector('.composer-media-conflict')?.textContent).toContain('command changed');
+      await enterDraft();
+      expect(sent()).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('keeps a reviewed quote on a selected agent command and expands its arguments just once', async () => {
+    bridge.commands = [{
+      name: 'auditfile', template: 'Audit $ARGUMENTS', hint: null, description: 'Audit', agent: 'plan', builtin: false,
+    }];
+    await mount(false, false, 'build', false, [], '');
+    await quoteSource();
+    await typeDraft('/auditf');
+    await enterDraft();
+    expect(editor().value).toBe('/auditfile ');
+    expect(container.querySelectorAll('.composer-quote')).toHaveLength(1);
+    expectNoSubmissions();
+    await typeDraft('/auditfile $1 as text');
+    bridge.invoke.mockResolvedValueOnce({ session_id: owner.id });
+    await enterDraft();
+    expect(sent()).toEqual([['send_prompt', {
+      displayTarget, prompt: 'Quoted context:\n> [File · src/main.rs:2]   let x = 2;\n\nAudit $1 as text',
+      overrides: { agent: 'plan', model: null, subtask: false },
+    }]]);
   });
 
   it.each([false, true])('keeps rejected context away from newer text (subtask %s)', async (subtask) => {

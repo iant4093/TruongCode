@@ -490,6 +490,52 @@ impl AppState {
         effects
     }
 
+    pub(super) fn queue_review_hint(&self, session: Uuid) -> Option<String> {
+        use super::completions::{BuiltinCommand, SlashCommandKind};
+
+        if self.session_id != Some(session)
+            || self.queued().is_none()
+            || self.worker_parent.is_some()
+            || !self.prompt_available()
+            || self.overlay.is_modal()
+            || self.followups.delivery_pending(session)
+        {
+            return None;
+        }
+        let native = self
+            .commands
+            .iter()
+            .any(|row| row.kind == SlashCommandKind::Builtin(BuiltinCommand::Queue));
+        if let Some(key) = self.queue_review_key(native) {
+            return Some(key);
+        }
+        if !native {
+            return None;
+        }
+        // A slash command needs the draft. The palette keeps the draft
+        // and its cursor, even when entered from an existing completion.
+        let mut named = self
+            .commands
+            .iter()
+            .filter(|row| row.name.eq_ignore_ascii_case("queue"));
+        let slash = self.overlay.is_none()
+            && self.composer.is_empty()
+            && !self.composer.has_recall_draft()
+            && !self.has_files()
+            && named
+                .next()
+                .is_some_and(|row| row.kind == SlashCommandKind::Builtin(BuiltinCommand::Queue))
+            && named.next().is_none();
+        Some(
+            if slash {
+                "/queue"
+            } else {
+                "Ctrl+P → Review queued prompts"
+            }
+            .into(),
+        )
+    }
+
     pub(super) fn queue_request(&mut self, action: QueueAction) -> Vec<Effect> {
         self.suppress_repeat = true;
         let Some(session) = self.session_id else {
@@ -578,7 +624,11 @@ impl AppState {
             return;
         }
         if draft.is_some() && self.composer.has_recall_draft() {
-            self.push_notice(NoticeKind::Warning, "Return to your draft with ↓ first.");
+            let hint = self.next_prompt_key().map_or_else(
+                || "Use Ctrl+P → Return to draft first.".to_owned(),
+                |key| format!("Return to your draft with {key} first."),
+            );
+            self.push_notice(NoticeKind::Warning, hint);
             return;
         }
         let row = row.map(|(index, _)| index);
@@ -616,10 +666,11 @@ impl AppState {
                 let mut query = String::new();
                 if slash {
                     if self.composer.cursor() != self.composer.chars().len() {
-                        self.push_notice(
-                            NoticeKind::Warning,
-                            "Move to the end of the draft or use Ctrl+X Q.",
+                        let hint = self.queue_review_hint(session).map_or_else(
+                            || "Move to the end of the draft.".to_owned(),
+                            |key| format!("Move to the end of the draft or use {key}."),
                         );
+                        self.push_notice(NoticeKind::Warning, hint);
                         return;
                     }
                     let Some(command) = draft.as_deref().and_then(|s| s.strip_prefix('/')) else {

@@ -385,6 +385,89 @@ it('uses the actual optimized format and count for pasted and dropped images', a
   expect(sent).toEqual([{ files: 1, priority: false, override: undefined }]);
 });
 
+it.each(['pdf', 'png'] as const)('keeps the selected model for a %s already in the tray through rejection and retry', async kind => {
+  commands = [
+    { name: 'inspectfile', description: 'Inspect', template: 'Inspect', model: 'vision', builtin: false, hint: null },
+  ];
+  await mount();
+  await attach(kind === 'pdf' ? 'picker' : 'paste', kind);
+  expect(count()).toBe(1);
+  expect(send().disabled).toBe(true);
+  await type('/inspectf');
+  await click('[role="option"][aria-label="/inspectfile"]');
+  expect(input().value).toBe('/inspectfile ');
+  expect(count()).toBe(1);
+  expect(send().disabled).toBe(false);
+  expect(sent).toEqual([]);
+  rejected = true;
+  await enter();
+  const request = { files: 1, priority: false, override: 'vision' };
+  expect(sent).toEqual([request]);
+  expect(input().value).toBe('/inspectfile ');
+  expect(count()).toBe(1);
+  rejected = false;
+  await enter();
+  expect(sent).toEqual([request, request]);
+});
+
+it('keeps staged media with a picked text-only command or worker, without falling back to the chat model', async () => {
+  commands = [
+    { name: 'textonly', description: 'Text', template: 'Read $ARGUMENTS', model: 'plain', builtin: false, hint: null },
+    { name: 'workercheck', description: 'Worker', template: 'Inspect $1', subtask: true, agent: 'explore', builtin: false, hint: null },
+  ];
+  await mount();
+  await pick('vision');
+  await attach('picker');
+  for (const name of ['textonly', 'workercheck']) {
+    await type('/' + name);
+    await enter();
+    expect(input().value).toBe('/' + name + ' ');
+    expect(issue()).toContain(name === 'textonly' ? 'PDF documents are unsupported' : 'Subtask commands');
+    await enter();
+    expect(sent).toEqual([]);
+    expect(count()).toBe(1);
+  }
+});
+
+it.each(['typed', 'picked'])('sends a %s qualified command with the original selector, PDF and image', async route => {
+  const name = 'inspectmedia';
+  const target = 'anthropic/vision#high';
+  commands = [{ name, description: 'Inspect', template: 'Inspect $ARGUMENTS', model: target, builtin: false, hint: null }];
+  await mount();
+  await attach('picker');
+  await attach('paste', 'png');
+  expect(count()).toBe(2);
+  expect(send().disabled).toBe(true);
+  if (route === 'picked') {
+    await type('/inspectm');
+    await click('[role="option"][aria-label="/inspectmedia"]');
+    expect(input().value).toBe('/inspectmedia ');
+  } else {
+    await type('/inspectmedia both');
+  }
+  expect(sent).toEqual([]);
+  expect(issue()).toBe('');
+  expect(send().disabled).toBe(false);
+  await enter();
+  expect(sent).toEqual([{ files: 2, priority: false, override: target }]);
+});
+
+it.each(['duplicate', 'literal'])('preserves the media tray when a %s row blocks the selected command', async mode => {
+  const target = mode === 'duplicate' ? 'vision' : 'anthropic/vision#high';
+  displayed = { ...displayed, models: [capable, { ...basic, provider: 'other', id: target }] };
+  commands = [{ name: 'inspectfile', description: 'Check', template: 'Check', model: target, builtin: false, hint: null }];
+  await mount();
+  await type('/inspectf');
+  await enter();
+  await attach('picker');
+  expect(issue()).toContain(mode === 'duplicate' ? 'unavailable' : 'PDF documents are unsupported');
+  expect(send().disabled).toBe(true);
+  await enter();
+  expect(count()).toBe(1);
+  expect(input().value).toBe('/inspectfile ');
+  expect(sent).toEqual([]);
+});
+
 it('rechecks restored files after rejection and follows command-specific model overrides', async () => {
   commands = [
     { name: 'see', description: 'See', template: 'See $ARGUMENTS', model: 'vision', builtin: false, hint: null },

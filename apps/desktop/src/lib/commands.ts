@@ -16,7 +16,11 @@ import type {
   ModelDto,
   ReasoningVariant,
 } from '../contract';
-import { parseCommandArguments } from './composer';
+import { desktopAction, parseCommandArguments } from './composer';
+import { reviewedChoiceIndex } from './composerChoice';
+import { MAX_DRAFT_ENTRIES } from './drafts';
+import { isPrivateCommand } from './secretCommands';
+import type { WorkbenchState } from './workbench';
 import { modelName, modelRoutes } from './modelLabel';
 import { providerLabel } from './view';
 
@@ -524,13 +528,74 @@ export interface CustomCommandDraftMatch {
 
 const CUSTOM_COMMAND_DRAFT = /^\/([a-z0-9][a-z0-9_-]{0,31})(?:\s+([\s\S]*))?$/;
 
+/** Keep the name available to the submit-time expander. Plain templates
+ * remain editable prefills, as do setup aliases which cannot take arguments. */
+export function customCommandCompletion(command: ComposerCommand): string | null {
+  const token = '/' + command.name;
+  if (isPrivateCommand(token)) return null;
+  const match = matchCustomCommandDraft(token, [command]);
+  if (!match) return null;
+  // Legacy templates can shadow local actions such as /agent. Keep their
+  // editable prefill unless that would discard an execution override.
+  if (commandMatchHasOverrides(match)) return token + ' ';
+  if (desktopAction(token) || match.name === 'cd') return null;
+  return customCommandTemplateUsesArguments(match.template) ? token + ' ' : null;
+}
+
+function commandName(draft: string): string | undefined {
+  return CUSTOM_COMMAND_DRAFT.exec(draft)?.[1];
+}
+
+/** Never send an existing selection to a different template, primary agent,
+ * model or worker after a menu refresh. Arguments can still be edited. */
+export function customCommandIssue(
+  draft: string, picked: ComposerCommand | undefined, commands: readonly ComposerCommand[],
+): string | undefined {
+  const name = commandName(draft);
+  if (!name || isPrivateCommand(draft)) return;
+  const rows = commands.filter(row => !row.builtin && !row.mcp && row.name === name);
+  if (rows.length > 1) return 'Multiple custom commands have this name. Choose a different command.';
+  if (picked && picked.name === name && reviewedChoiceIndex(
+    rows.map(command => ({ kind: 'command', command })), { kind: 'command', command: picked },
+  ) < 0) return 'The selected command changed. Choose it again or edit the command name.';
+}
+
+type CommandOwner = Pick<WorkbenchState, 'workspacePath' | 'activeSessionId' | 'activeSession'>;
+
+function commandOwner(board: CommandOwner) {
+  return JSON.stringify([board.workspacePath, board.activeSessionId, board.activeSession?.created_at]);
+}
+
+/** A parked selection is evidence of what was picked, never an execution
+ * target. The live menu must still agree before a draft can be submitted. */
+export class SelectedCommands {
+  private readonly parked = new Map<string, ComposerCommand>();
+
+  forDraft(picked: ComposerCommand | undefined, draft: string) {
+    return picked && commandName(draft) === picked.name ? picked : undefined;
+  }
+
+  switch(before: CommandOwner, picked: ComposerCommand | undefined, after: CommandOwner, draft: string) {
+    if (picked) {
+      this.parked.set(commandOwner(before), picked);
+      if (this.parked.size > MAX_DRAFT_ENTRIES) {
+        const oldest = this.parked.keys().next().value;
+        if (oldest !== undefined) this.parked.delete(oldest);
+      }
+    }
+    const key = commandOwner(after);
+    const saved = this.parked.get(key);
+    this.parked.delete(key);
+    return this.forDraft(saved, draft);
+  }
+}
+
 /**
  * Match a draft that starts with a **custom** slash command (`/name` or
  * `/name args…`) against the composer's current command list. Returns `null`
  * for ordinary text, built-ins, MCP prompts (`server:prompt`) and unknown
- * names, so every non-custom path stays exactly as it was. The popup still
- * prefills templates on selection; this handles a command typed directly and
- * sent with Enter (including `/name hello` after a Settings save).
+ * names. Selected commands with arguments or routing use the same
+ * invocation as a command entered directly.
  */
 export function matchCustomCommandDraft(
   draft: string,

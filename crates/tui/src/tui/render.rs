@@ -936,6 +936,13 @@ fn draw_chat(
         if let Some(review) = &mut menu.review {
             review.screen = modals.compact_visible.then_some(frame.area().as_size());
         }
+        if let Some(review) = &mut menu.history {
+            review.painted = modals
+                .palette
+                .history
+                .filter(|_| !state.directory_blurred && area.width >= 24 && area.height >= 8)
+                .map(|step| (frame.area().as_size(), menu.selected, step));
+        }
     }
     if state.prompt_available() && area.width >= 24 && area.height >= 8 {
         state.palette_pointer.arrived();

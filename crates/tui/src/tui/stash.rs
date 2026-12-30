@@ -393,7 +393,7 @@ impl AppState {
         if self.composer.has_recall_draft() {
             return Err((
                 NoticeKind::Warning,
-                "Return to your draft with ↓ before stashing.",
+                "Return to your draft before stashing. Use Ctrl+P → Return to draft.",
             ));
         }
         if self.composer.chars().len() > MAX_TEXT_BYTES {
@@ -487,7 +487,7 @@ impl AppState {
 
     pub(in crate::tui) fn restore_blocked(&self) -> Option<&'static str> {
         if self.composer.has_recall_draft() {
-            return Some("Return to your draft with ↓ before restoring.");
+            return Some("Return to your draft before restoring. Use Ctrl+P → Return to draft.");
         }
         if !self.composer.is_empty() || self.has_files() {
             return Some("Stash your current draft and files before restoring.");

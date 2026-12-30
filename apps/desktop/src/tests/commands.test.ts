@@ -32,6 +32,9 @@ import {
   hasCommandOverrides,
   commandBodyByteLength,
   commandNameFormatError,
+  customCommandCompletion,
+  customCommandIssue,
+  SelectedCommands,
   customCommandDescription,
   customCommandEditable,
   customCommandFormFromSetting,
@@ -52,6 +55,7 @@ import {
   type CustomCommandFormState,
 } from '../lib/commands';
 import { buildDesktopCommands } from '../lib/composer';
+import { session } from './fixtures';
 
 function setting(overrides: Partial<CustomCommandSetting> = {}): CustomCommandSetting {
   return {
@@ -701,6 +705,52 @@ describe('custom command execution validation (T91)', () => {
     expect(blank.subtask).toBe(false);
     // Defaults for a brand-new form.
     expect(emptyCustomCommandForm()).toMatchObject({ agent: '', model: '', subtask: false });
+  });
+});
+
+describe('custom command completion', () => {
+  it('retains invocation syntax for placeholders and execution choices only', () => {
+    const plain = composerCommand({ template: 'Editable text' });
+    expect(customCommandCompletion(plain)).toBeNull();
+    for (const fields of [
+      { template: 'Review $ARGUMENTS' }, { template: '$2 then $1' },
+      { agent: 'plan' }, { model: 'local/my-model#high' }, { subtask: true },
+    ]) expect(customCommandCompletion({ ...plain, ...fields })).toBe('/review2 ');
+    for (const name of ['connect', 'secret', 'btw', 'side', 'goal']) {
+      expect(customCommandCompletion(composerCommand({ name, subtask: true }))).toBeNull();
+    }
+    for (const name of ['cd', 'agent', 'rename']) {
+      expect(customCommandCompletion(composerCommand({ name }))).toBeNull();
+      expect(customCommandCompletion(composerCommand({ name, model: 'local' }))).toBe('/' + name + ' ');
+    }
+    expect(customCommandCompletion(composerCommand({ builtin: true }))).toBeNull();
+    expect(customCommandCompletion(composerCommand({ template: null, model: 'target' }))).toBeNull();
+  });
+
+  it('holds a selected invocation only for the original workspace and chat generation', () => {
+    const drafts = new SelectedCommands();
+    const worker = composerCommand({ agent: 'explore', subtask: true });
+    const original = { workspacePath: '/project', activeSessionId: 'chat', activeSession: session({ id: 'chat' }) };
+    const other = { ...original, workspacePath: '/another' };
+    expect(drafts.forDraft(worker, '/review2 more')).toBe(worker);
+    expect(drafts.forDraft(worker, '/review20 more')).toBeUndefined();
+    expect(drafts.switch(original, worker, other, '/review2 more')).toBeUndefined();
+    expect(drafts.switch(other, undefined, original, '/review2 original')).toBe(worker);
+    expect(drafts.switch(original, worker, other, '/review2')).toBeUndefined();
+    expect(drafts.switch(other, undefined, original, 'other draft')).toBeUndefined();
+    const replaced = { ...original, activeSession: { ...original.activeSession, created_at: 1 } };
+    expect(drafts.switch(original, worker, replaced, '/review2 original')).toBeUndefined();
+  });
+
+  it('requires the reviewed command to remain unique with its exact template and routing', () => {
+    const picked = composerCommand({ subtask: true, agent: 'explore' });
+    const token = '/review2 focus';
+    expect(customCommandIssue(token, picked, [{ ...picked }])).toBeUndefined();
+    expect(customCommandIssue(token, undefined, [picked, picked])).toContain('Multiple');
+    for (const changed of [
+      [], [picked, picked], [{ ...picked, agent: 'plan' }], [{ ...picked, model: 'alt' }],
+      [{ ...picked, template: 'other' }], [{ ...picked, subtask: false }], [{ ...picked, builtin: true }],
+    ]) expect(customCommandIssue(token, picked, changed)).toContain('command');
   });
 });
 

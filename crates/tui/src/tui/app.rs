@@ -495,7 +495,12 @@ impl EditorField {
         {
             return None;
         }
-        Some(Box::new(Self {
+        Self::identity(host, slash).map(Box::new)
+    }
+
+    fn identity(host: &Host, slash: bool) -> Option<Self> {
+        let state = &host.state;
+        Some(Self {
             slash,
             tab: state.tabs.find(host.session_id)?.identity(),
             checkout: Arc::downgrade(&host.checkout_owner),
@@ -507,13 +512,12 @@ impl EditorField {
             revision: state.composer.projection_revision(),
             cursor: state.composer.cursor(),
             batch: state.pending_files.batch_id(),
-        }))
+        })
     }
 
-    fn current(&self, host: &Host, slash: bool) -> bool {
+    fn same_field(&self, host: &Host) -> bool {
         let state = &host.state;
-        self.slash == slash
-            && self.tab.id == host.session_id
+        self.tab.id == host.session_id
             && state
                 .tabs
                 .find(self.tab.id)
@@ -528,9 +532,130 @@ impl EditorField {
             && self.cursor == state.composer.cursor()
             && self.batch == state.pending_files.batch_id()
             && host.active_clipboard.is_none()
+    }
+
+    fn current(&self, host: &Host, slash: bool) -> bool {
+        let state = &host.state;
+        self.slash == slash
+            && self.same_field(host)
             && state.editor_shortcut_ready()
             && state.can_edit_externally(slash)
             && host.directory_owner()
+    }
+}
+
+// Pin the physical palette opening and history list. An arriving queued
+// submission must not silently retarget a step. Do not retain prompt text.
+struct PromptHistoryOwner {
+    id: Uuid,
+    field: EditorField,
+    history: std::sync::Weak<()>,
+    keys: super::keymap::Keymap,
+    mini: Option<usize>,
+}
+
+impl Host {
+    fn bind_prompt_history(&mut self) {
+        let Overlay::Palette(menu) = &self.state.overlay else {
+            return;
+        };
+        let Some(review) = &menu.history else {
+            return;
+        };
+        self.history_owner = EditorField::identity(self, false).map(|field| {
+            Box::new(PromptHistoryOwner {
+                id: review.id,
+                field,
+                history: self.state.composer.history_revision(),
+                keys: self.state.keymap.clone(),
+                mini: self.state.mini_replay,
+            })
+        });
+    }
+
+    fn prompt_history_input(&mut self, event: &Event) {
+        use crossterm::event::{KeyCode, KeyEventKind, MouseEventKind};
+        let available = self.state.prompt_available();
+        let Overlay::Palette(menu) = &mut self.state.overlay else {
+            self.history_owner = None;
+            return;
+        };
+        if let Some(review) = &mut menu.history {
+            // Any intervening edit, resize or hidden decision needs a new
+            // paint. A release or a hover cannot initiate a selection.
+            let keep = match event {
+                Event::Key(key) => {
+                    key.kind == KeyEventKind::Release
+                        || key.kind == KeyEventKind::Press
+                            && key.code == KeyCode::Enter
+                            && key.modifiers.is_empty()
+                }
+                Event::Mouse(mouse) => mouse.kind == MouseEventKind::Moved,
+                _ => false,
+            };
+            if !keep || !available {
+                review.painted = None;
+            }
+        }
+    }
+
+    fn recall_from_palette(&mut self) {
+        use super::palette::PromptHistory;
+        let Some((id, step)) = self.state.history_review() else {
+            return;
+        };
+        if self.history_owner.as_deref().is_some_and(|owner| {
+            owner.id == id
+                && owner.field.same_field(self)
+                && owner
+                    .history
+                    .ptr_eq(&self.state.composer.history_revision())
+                && owner.keys == self.state.keymap
+                && owner.mini == self.state.mini_replay
+        }) && self.state.active_agent == self.active_agent
+            && !self.quitting
+            && self.terminal_action.is_none()
+            && !self.state.terminals.focused()
+            && !self.state.directory_blurred
+            && !self.state.picker_barrier
+            && !self.state.clipboard_barrier
+            && !self.state.history_barrier
+        {
+            self.history_owner = None;
+            if step == PromptHistory::Draft {
+                self.state.return_to_draft();
+                return;
+            }
+            let before = self.state.composer.projection_revision();
+            let entries = self.state.transcript.len();
+            self.state.close_overlay();
+            // Use the same protected local and reopened-row validator as
+            // a physical history step. Never stage or dispatch a command.
+            self.state.recall_prompt(
+                step == PromptHistory::Next,
+                false,
+                Some(&admission::recall_validator(
+                    &self.runtime,
+                    &self.workspaces,
+                    self.session_id,
+                    self.active_agent.as_deref(),
+                )),
+                || excerpt_host::reference_protection(&self.runtime, &self.secret_store),
+            );
+            if before.ptr_eq(&self.state.composer.projection_revision())
+                && entries == self.state.transcript.len()
+            {
+                self.state.push_notice(
+                    NoticeKind::Info,
+                    "No earlier prompt is available in this chat.",
+                );
+            }
+            // Even a failed lookup must drain a second Enter before the
+            // now-visible composer can submit anything.
+            self.state.picker_barrier = true;
+            self.state.history_barrier = true;
+            self.state.suppress_repeat = true;
+        }
     }
 }
 
@@ -963,6 +1088,7 @@ pub(crate) struct Host {
     editor_owner: Option<Box<EditorField>>,
     copy_frame: Option<Box<clipboard_host::CopyFrame>>,
     undo_frame: Option<Box<UndoFrame>>,
+    history_owner: Option<Box<PromptHistoryOwner>>,
     copy_prefix: Option<Box<clipboard_host::CopyPrefix>>,
     copy_review: Option<Box<clipboard_host::CopyPrefix>>,
     /// T90: background-shell completion listener task; aborted when the host
@@ -1163,10 +1289,20 @@ impl Host {
     }
 
     pub(crate) fn open(
+        runtime: Runtime,
+        options: TuiOptions,
+        existing: Option<SessionRecord>,
+        agent: Option<String>,
+    ) -> Result<Self, TuiError> {
+        Self::open_launch(runtime, options, existing, agent, None)
+    }
+
+    pub(crate) fn open_launch(
         mut runtime: Runtime,
         options: TuiOptions,
         existing: Option<SessionRecord>,
         agent: Option<String>,
+        launch_name: Option<&opencode_storage::repository::SessionName>,
     ) -> Result<Self, TuiError> {
         crate::cli::distribution::interactive::remember_executable();
         // T101: only the interactive TUI host attaches the ask-user `question`
@@ -1201,7 +1337,7 @@ impl Host {
                 .map_err(crate::runtime::RuntimeError::from)?;
             (session, messages)
         } else {
-            let session = runtime.create_session_with_agent("", agent.as_deref())?;
+            let session = runtime.create_launch_session("", agent.as_deref(), launch_name)?;
             (session, Vec::new())
         };
         let runner = runtime.runner_for_agent(&session, agent.as_deref());
@@ -1350,6 +1486,7 @@ impl Host {
             editor_owner: None,
             copy_frame: None,
             undo_frame: None,
+            history_owner: None,
             copy_prefix: None,
             copy_review: None,
             shell_listener,
@@ -2506,6 +2643,11 @@ impl Host {
                                 }
                             }
                             if let Overlay::Palette(menu) = &mut self.state.overlay {
+                                if let Some(review) = &mut menu.history {
+                                    if review.painted.map(|(size,_,_)|size) != Some(terminal.size()?) {
+                                        review.painted = None;
+                                    }
+                                }
                                 if let Some(review) = &mut menu.review {
                                     if review.screen != Some(terminal.size()?) {
                                         review.screen = None;
@@ -3376,6 +3518,7 @@ impl Host {
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         self.state.discard_archive_review();
+        self.prompt_history_input(&event);
         if self.check_undo_frame(&event) {
             return true;
         }
@@ -4279,6 +4422,20 @@ impl Host {
                     && matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R'));
                 let local = self.state.session_id == Some(self.session_id)
                     && self.state.workspace_root == self.runtime.workspace_root;
+                if key.code == crossterm::event::KeyCode::Enter
+                    && self.state.prompt_available()
+                    && self.state.selected_prompt_history().is_some()
+                {
+                    if local
+                        && !selected
+                        && !clipboard
+                        && key.modifiers.is_empty()
+                        && key.kind == crossterm::event::KeyEventKind::Press
+                    {
+                        self.recall_from_palette();
+                    }
+                    return true;
+                }
                 if self.state.navigation_page.is_some()
                     && self.state.prompt_available()
                     && matches!(&self.state.overlay,Overlay::Navigation{timeline,..} if timeline.as_ref().is_none_or(|m|m.review.is_none()))
@@ -4572,6 +4729,9 @@ impl Host {
                         excerpt_host::reference_protection(&self.runtime, &self.secret_store)
                     }),
                 );
+                if direct_key && matches!(self.state.overlay, Overlay::Palette(_)) {
+                    self.bind_prompt_history();
+                }
                 let mut submission = if submit {
                     self.take_editor_prompt(direct_enter)
                         .map(|(prompt, review)| {

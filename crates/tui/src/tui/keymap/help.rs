@@ -312,6 +312,15 @@ impl Keymap {
                 "Ctrl+X Y or /paste-image" if !self.retain_help("Ctrl+X Y") => {
                     return ("/paste-image", action)
                 }
+                "Ctrl+↑ / ↓"
+                    if ["ctrl+up", "ctrl+down"].iter().any(|key| {
+                        Stroke::parse(key).is_some_and(|stroke| {
+                            self.bound(stroke).is_some() || self.replaced(stroke)
+                        })
+                    }) =>
+                {
+                    return ("Ctrl+P", "Search prompt history or Return to draft")
+                }
                 "Up / Down"
                     if self.changed(Action::HistoryPrevious)
                         || self.changed(Action::HistoryNext) =>
@@ -514,8 +523,30 @@ impl AppState {
         (self.fixed_leader_hint("s"), undo)
     }
 
+    // Mapped queue keys use the palette's native-command check. The
+    // original leader chord can still open its own picker directly.
+    pub(in crate::tui) fn queue_review_key(&self, native: bool) -> Option<String> {
+        if self.keymap.get(Action::Queue).is_some() && (!native || !self.overlay.is_none()) {
+            return None;
+        }
+        self.first_live_key(self.keymap.active(Action::Queue))
+    }
+
+    // Ctrl+arrows are independent of the normal movement bindings, but
+    // a profile can assign them to another action in the composer.
+    fn history_key(&self, action: Action, fallback: &str) -> Option<String> {
+        self.first_live_key(self.keymap.active(action)).or_else(|| {
+            let key = Stroke::parse(fallback)?;
+            (self.keymap.bound(key).is_none() && !self.keymap.replaced(key)).then(|| key.label(""))
+        })
+    }
+
+    pub(in crate::tui) fn next_prompt_key(&self) -> Option<String> {
+        self.history_key(Action::HistoryNext, "ctrl+down")
+    }
+
     pub(in crate::tui) fn previous_prompt_key(&self) -> Option<String> {
-        self.first_live_key(self.keymap.active(Action::HistoryPrevious))
+        self.history_key(Action::HistoryPrevious, "ctrl+up")
     }
 
     pub(in crate::tui) fn leader_label(&self) -> String {

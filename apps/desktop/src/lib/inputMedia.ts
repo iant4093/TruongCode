@@ -1,5 +1,6 @@
 import type { CommandOverrides, InputMedia } from '../contract';
 import { ALLOWED_IMAGE_TYPES, isPendingContext, isPendingDocument, isPendingRecording, type ImageMime, type PendingAttachment } from './attachments';
+import { commandModelSelection } from './commands';
 import type { WorkbenchState } from './workbench';
 import { MAX_RECORDINGS, recordingKind, RECORDING_ERRORS, type RecordingMime } from './recordings';
 
@@ -129,16 +130,20 @@ export function reviewMedia(
 ): MediaReview {
   const agent = overrides?.agent;
   const agentModel = agent ? board.agents.find((entry) => entry.name === agent)?.model : null;
-  const target = overrides?.model ?? agentModel ??
-    (agent ? board.activeSession?.model_id ?? board.draftModelId : null) ?? board.modelId;
+  const selector = overrides?.model ?? agentModel;
+  const inherited = (agent ? board.activeSession?.model_id ?? board.draftModelId : null) ?? board.modelId;
   const command = !!(overrides?.model || agent || overrides?.subtask);
-  const model = board.models.find((entry) => entry.id === target);
+  // Session IDs are literal. Explicit command and agent selectors can also
+  // include a provider and effort, after checking for an exact catalog ID.
+  const model = selector
+    ? commandModelSelection(selector.trim(), board.models)?.model
+    : board.models.find((entry) => entry.id === inherited);
   const input = model?.input_media;
   let blocked: string | null = null;
   if (files.documents || files.images.length || files.context || files.recordings?.length) {
     if (overrides?.subtask) {
       blocked = 'Subtask commands are text-only. Remove the attachments or use a different command.';
-    } else if (!model && (overrides?.model || agentModel)) {
+    } else if (!model && selector) {
       blocked = 'The command model is unavailable. Remove the attachments or change the command.';
     } else {
       const issue = mediaConflict(input, files);

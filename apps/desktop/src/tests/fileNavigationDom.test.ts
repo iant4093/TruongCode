@@ -2741,6 +2741,134 @@ it('copies only a manual gutter selection in source order with the exact spaces,
   expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
 });
 
+async function gutterPointer(target: HTMLElement, type: string, extra: PointerEventInit = {}) {
+  await act(async () => {
+    target.dispatchEvent(new PointerEvent(type, {
+      pointerType: 'mouse', pointerId: 7, isPrimary: true, button: 0, buttons: type === 'pointerup' ? 0 : 1,
+      clientY: target.getBoundingClientRect().top + 6, bubbles: true, cancelable: true, ...extra,
+    }));
+  });
+}
+
+const gutterSelection = () => Array.from(container.querySelectorAll<HTMLElement>('.file-viewer-line[data-selected]'),
+  element => Number(element.dataset.line));
+
+it('commits a single gutter range on release with the original blank lines, direction and Shift anchor', async () => {
+  const { rows, copy } = await sourceCopyRows('outside\n  first 🦊\r\n\r\nlast\t\nend\n');
+  rows[3].focus();
+  await gutterPointer(rows[3], 'pointerdown');
+  await gutterPointer(rows[1], 'pointermove');
+  expect(gutterSelection()).toEqual([]);
+  expect(copy()).toEqual([]);
+  await gutterPointer(rows[1], 'pointerup');
+  expect(gutterSelection()).toEqual([2, 3, 4]);
+  expect(document.activeElement).toBe(rows[1]);
+  expect(copy()).toEqual([['text/plain', '  first 🦊\r\n\r\nlast\t']]);
+  await gutterPointer(rows[1], 'pointerdown', { shiftKey: true });
+  await gutterPointer(rows[4], 'pointermove', { shiftKey: true });
+  expect(gutterSelection()).toEqual([2, 3, 4]);
+  await gutterPointer(rows[4], 'pointerup', { shiftKey: true });
+  expect(gutterSelection()).toEqual([4, 5]);
+  expect(document.activeElement).toBe(rows[4]);
+  expect(copy()).toEqual([['text/plain', 'last\t\nend']]);
+  // Scroll while held, then finish over another row at the original Y.
+  await gutterPointer(rows[4], 'pointerdown', { clientY: 50 });
+  await gutterPointer(rows[3], 'pointermove', { clientY: 31 });
+  await gutterPointer(rows[2], 'pointermove', { clientY: 50 });
+  await gutterPointer(rows[2], 'pointerup', { clientY: 50 });
+  expect(gutterSelection()).toEqual([3, 4, 5]);
+  expect(copy()).toEqual([['text/plain', '\r\nlast\t\nend']]);
+  expect(bridge.read).toHaveBeenCalledOnce();
+  expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+});
+
+it('keeps gutter drag subject to the ordinary quote cap and incomplete line rules', async () => {
+  const large = 'x'.repeat(12_000);
+  const { rows, copy } = await sourceCopyRows(large + '\ny\npartial', true);
+  const add = container.querySelector<HTMLButtonElement>('.file-context-bar > button')!;
+  await gutterPointer(rows[0], 'pointerdown');
+  await gutterPointer(rows[1], 'pointermove');
+  await gutterPointer(rows[1], 'pointerup');
+  expect(add.disabled).toBe(true);
+  expect(copy()).toEqual([['text/plain', large + '\ny']]);
+  await gutterPointer(rows[1], 'pointerdown');
+  await gutterPointer(rows[2], 'pointermove');
+  await gutterPointer(rows[2], 'pointerup');
+  expect(gutterSelection()).toEqual([2, 3]);
+  expect(container.querySelector('.file-context-bar')?.textContent).toContain('last line is incomplete');
+  expect(add.disabled).toBe(true);
+  expect(copy()).toEqual([]);
+});
+
+it('ignores non-mouse, modified, stationary, released outside or interrupted gutter movement', async () => {
+  const { rows } = await sourceCopyRows();
+  const first = rows[0];
+  const last = rows[2];
+  for (const init of [{ isPrimary: false }, { ctrlKey: true }, { altKey: true }, { metaKey: true },
+    { pointerType: 'touch' }, { pointerType: 'pen' }, { buttons: 2, button: 2 }]) {
+    await gutterPointer(first, 'pointerdown', init);
+    await gutterPointer(last, 'pointermove');
+    await gutterPointer(last, 'pointerup');
+    expect(gutterSelection()).toEqual([]);
+  }
+  await gutterPointer(first, 'pointerdown');
+  await gutterPointer(last, 'pointerup');
+  expect(gutterSelection()).toEqual([]);
+  for (const interrupt of ['blur', 'contextmenu', 'pointercancel', 'lostpointercapture', 'visibilitychange',
+    'truongcode-tray-visibility', 'outside', 'text', 'changed target', 'modifier', 'buttons', 'focus', 'watch']) {
+    first.focus();
+    await gutterPointer(first, 'pointerdown');
+    await gutterPointer(last, 'pointermove');
+    if (interrupt === 'outside') await gutterPointer(document.body, 'pointerup');
+    else if (interrupt === 'text') await gutterPointer(last.nextElementSibling as HTMLElement, 'pointerup');
+    else if (interrupt === 'changed target') await gutterPointer(rows[1], 'pointerup');
+    else if (interrupt === 'modifier') await gutterPointer(last, 'pointerup', { altKey: true });
+    else if (interrupt === 'buttons') await gutterPointer(last, 'pointermove', { buttons: 0 });
+    else if (interrupt === 'focus') container.querySelector<HTMLElement>('.file-viewer-close')!.focus();
+    else if (interrupt === 'watch') await changeSource(snapPath);
+    else if (interrupt === 'visibilitychange') document.dispatchEvent(new Event(interrupt));
+    else window.dispatchEvent(new Event(interrupt));
+    await gutterPointer(last, 'pointerup');
+    expect(gutterSelection(), interrupt).toEqual([]);
+  }
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+it('never transfers a held gutter press to another owner with identical rows or its late click', async () => {
+  const { FileSource } = await import('../components/FileSource');
+  const file = source(snapPath);
+  const context = { onAdd: vi.fn(), matches: () => false, shortcut: '' };
+  let owner = 1;
+  const display = (id: number) => act(async () => root.render(createElement(FileSource, {
+    file, context, initialLine: 1, currentSource: () => id === owner,
+  })));
+  await display(1);
+  const [first, second] = container.querySelectorAll<HTMLButtonElement>('button.file-viewer-ln');
+  await gutterPointer(first, 'pointerdown');
+  await gutterPointer(second, 'pointermove', { clientY: 50 });
+  owner = 2;
+  await display(2);
+  await gutterPointer(second, 'pointerup', { clientY: 50 });
+  expect(gutterSelection()).toEqual([]);
+  await gutterPointer(first, 'pointerdown');
+  window.dispatchEvent(new Event('blur'));
+  await gutterPointer(first, 'pointerup');
+  await activate('[data-line="1"] button', 'click', { detail: 1 });
+  expect(gutterSelection()).toEqual([]);
+  await gutterPointer(first, 'pointerdown');
+  first.hidden = true;
+  await gutterPointer(first, 'pointerup');
+  await activate('[data-line="1"] button', 'click', { detail: 1 });
+  expect(gutterSelection()).toEqual([]);
+  first.hidden = false;
+  await gutterPointer(first, 'pointerdown');
+  await gutterPointer(first, 'pointerup');
+  await activate('[data-line="1"] button', 'click', { detail: 1 });
+  expect(gutterSelection()).toEqual([1]);
+  expect(context.onAdd).not.toHaveBeenCalled();
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
 it('pages logical source lines under wrapping, preserving the Shift anchor and incomplete tail checks', async () => {
   const lines = Array.from({ length: 33 }, (_, i) => i === 11 ? 'long '.repeat(300) : String(i + 1));
   const { rows, copy } = await sourceCopyRows(lines.join('\r\n'), true);
@@ -3075,6 +3203,104 @@ async function editSourceNote() {
   expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(false);
   return input;
 }
+
+async function commentRows(content?: string, truncated = false) {
+  let fixture!: Awaited<ReturnType<typeof sourceCopyRows>>;
+  await settleCommentFingerprint(async () => { fixture = await sourceCopyRows(content, truncated); });
+  return fixture.rows;
+}
+
+it('starts a comment on the focused number without promoting a passive link to a selection', async () => {
+  const rows = await commentRows();
+  expect(linkedRows()).toEqual(['1', '2']);
+  expect(gutterSelection()).toEqual([]);
+  expect(rows[0].title).toContain('C to comment');
+  expect(rows[0].getAttribute('aria-keyshortcuts')?.split(' ')).toContain('C');
+  expect(await localKey(rows[0], 'c')).toBe(true);
+  const input = container.querySelector<HTMLTextAreaElement>(sourceEditor)!;
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('');
+  expect(container.querySelector('.source-comment-label')?.textContent).toBe('Comment on line 1');
+  expect(gutterSelection()).toEqual([1]);
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(true);
+  typeDraft(input, commentText);
+  expect(await localKey(input, 'c')).toBe(false);
+  // The editor still accepts ordinary clicks to reattach this draft.
+  const row = rows[1];
+  await gutterPointer(row, 'pointerdown');
+  row.focus();
+  await gutterPointer(row, 'pointerup');
+  await activate('[data-line="2"] button', 'click', { detail: 1 });
+  expect(await localKey(row, 'c')).toBe(false);
+  expect(container.querySelector(sourceEditor)).toBe(input);
+  const use = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-source-editor] button'))
+    .find(button => button.textContent === 'Use line 2')!;
+  await act(async () => use.click());
+  expect(container.querySelector('.source-comment-label')?.textContent).toBe('Comment on line 2');
+  expect(input.value).toBe(commentText);
+  await activate('[data-source-cancel]');
+  expect(container.querySelector(sourceEditor)).toBeNull();
+  expect(container.querySelector('.source-comment-controls')?.textContent).toContain('Undo discard');
+  expect(container.querySelector('.composer-quote')).toBeNull();
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+it('comments on the focused range and complete blank lines but never a partial end', async () => {
+  const rows = await commentRows('one\n\nthird\npartial', true);
+  rows[2].focus();
+  await activate('[data-line="3"] button');
+  expect(await localKey(rows[2], 'ArrowUp', { shiftKey: true })).toBe(true);
+  expect(await localKey(rows[1], 'C')).toBe(true);
+  expect(container.querySelector('.source-comment-label')?.textContent).toBe('Comment on lines 2–3');
+  await activate('[data-source-cancel]');
+  rows[1].focus();
+  await activate('[data-line="2"] button');
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar > button')?.disabled).toBe(true);
+  expect(await localKey(rows[1], 'c')).toBe(true);
+  expect(container.querySelector('.source-comment-label')?.textContent).toBe('Comment on line 2');
+  await activate('[data-source-cancel]');
+  rows[3].focus();
+  expect(rows[3].title).not.toContain('C to comment');
+  expect(await localKey(rows[3], 'c')).toBe(false);
+  await activate('[data-line="4"] button');
+  await localKey(rows[3], 'ArrowUp', { shiftKey: true });
+  expect(gutterSelection()).toEqual([3, 4]);
+  expect(await localKey(rows[2], 'c')).toBe(false);
+  expect(container.querySelector(sourceEditor)).toBeNull();
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+it('requires an unmodified, visible, current comment target and keeps other keys native', async () => {
+  const [first, second] = await commentRows();
+  expect(document.activeElement).toBe(first);
+  for (const init of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { shiftKey: true },
+    { isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+    expect(await localKey(first, 'c', init)).toBe(false);
+  }
+  expect(await localKey(first, 'Enter')).toBe(false);
+  expect(await localKey(first, ' ')).toBe(false);
+  expect(await localKey(second, 'c')).toBe(false);
+  first.hidden = true;
+  expect(await localKey(first, 'c')).toBe(false);
+  first.hidden = false;
+  first.focus();
+  const rect = first.getBoundingClientRect;
+  first.getBoundingClientRect = () => new DOMRect(0, 230, 30, 20);
+  expect(await localKey(first, 'c')).toBe(false);
+  first.getBoundingClientRect = rect;
+  const range = document.createRange();
+  range.selectNodeContents(second.nextElementSibling!);
+  document.getSelection()!.removeAllRanges();
+  document.getSelection()!.addRange(range);
+  expect(await localKey(first, 'c')).toBe(false);
+  document.getSelection()!.removeAllRanges();
+  await changeSource(snapPath);
+  expect(await localKey(first, 'c')).toBe(false);
+  expect(container.querySelector(sourceEditor)).toBeNull();
+  expect(container.querySelector('.composer-quote')).toBeNull();
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
 
 it('keeps line navigation out of the active source comment editor and its draft', async () => {
   const input = await editSourceNote();

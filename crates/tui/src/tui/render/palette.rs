@@ -92,6 +92,7 @@ pub(super) fn near_caret(text: &str, width: usize, before: bool) -> String {
 
 #[derive(Default)]
 pub(super) struct Paint {
+    pub(super) history: Option<crate::tui::palette::PromptHistory>,
     pub(super) command: Option<crate::tui::tool_output::TranscriptCommand>,
     pub(super) pointer: Option<Box<crate::tui::app::palette_pointer::Frame>>,
 }
@@ -186,6 +187,7 @@ pub(super) fn draw(
             rows.push(complete.then(|| row.clone()));
         }
         if selected && !disabled && !menu.invalid && complete {
+            paint.history = row.prompt_history();
             paint.command = row.transcript_command();
             if pointer
                 && inline

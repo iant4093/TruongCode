@@ -341,6 +341,48 @@ fn profile_supports_names_alternates_disabling_and_legacy_identifiers() {
 }
 
 #[test]
+fn queue_recovery_keys_ignore_stolen_aliases_and_missing_native_commands() {
+    for (raw, native, queue, next) in [
+        (r#"{}"#, false, Some("Ctrl+X Q"), Some("Down")),
+        (
+            r#"{"leader":"f11","prompt.history.next":"<leader>j"}"#,
+            true,
+            Some("F11 Q"),
+            Some("F11 J"),
+        ),
+        (
+            r#"{"leader":"none","prompt.history.next":"<leader>j"}"#,
+            true,
+            None,
+            Some("Ctrl+Down"),
+        ),
+        (
+            r#"{"session.queued_prompts":"f6"}"#,
+            false,
+            None,
+            Some("Down"),
+        ),
+        (
+            r#"{"session.queued_prompts":"f6,f7","input.undo":"f6"}"#,
+            true,
+            Some("F7"),
+            Some("Down"),
+        ),
+        (
+            r#"{"session.list":"<leader>q","prompt.history.next":"none","session.new":"ctrl+down"}"#,
+            true,
+            None,
+            None,
+        ),
+    ] {
+        let mut state = crate::tui::state::AppState::new(".");
+        state.keymap = serde_json::from_str(raw).unwrap();
+        assert_eq!(state.queue_review_key(native).as_deref(), queue, "{raw}");
+        assert_eq!(state.next_prompt_key().as_deref(), next, "{raw}");
+    }
+}
+
+#[test]
 fn interruption_keys_skip_disabled_shadowed_and_unreachable_bindings() {
     for (raw, leader, undo) in [
         (r#"{"keybinds":{}}"#, Some("Ctrl+X S"), None),

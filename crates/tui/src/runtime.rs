@@ -1808,12 +1808,28 @@ impl Runtime {
         title: &str,
         agent: Option<&str>,
     ) -> Result<SessionRecord, RuntimeError> {
+        self.create_launch_session(title, agent, None)
+    }
+
+    /// A launch name is claimed only when committing a fresh chat. A
+    /// concurrent creator must never receive this invocation's prompt.
+    pub(crate) fn create_launch_session(
+        &self,
+        title: &str,
+        agent: Option<&str>,
+        name: Option<&opencode_storage::repository::SessionName>,
+    ) -> Result<SessionRecord, RuntimeError> {
         let new_session = NewSession::new(self.workspace_key.clone(), self.model.id.clone())
             .with_mode(self.mode)
             .with_title(title);
-        let session = self
-            .repository
-            .create_session_with_settings(&new_session, agent, None)?;
+        let session = match name {
+            Some(name) => self
+                .repository
+                .create_named_session(&new_session, agent, name)?,
+            None => self
+                .repository
+                .create_session_with_settings(&new_session, agent, None)?,
+        };
         self.announce_session(&session);
         Ok(session)
     }

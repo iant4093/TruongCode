@@ -66,6 +66,48 @@ it('checks command model before agent override and keeps ordinary submissions on
   expect(reviewMedia(board, photo, { ...custom, model: 'missing' }).blocked).toContain('unavailable');
 });
 
+it('reviews command and agent media against the exact native selector and preserves command precedence', () => {
+  const media = model({ id: 'vision', provider: 'Local', input_media: {
+    images: ['image/png'], pdf: 'gateway', recordings: 'audio',
+  } });
+  const board = stateFromSnapshot(snapshot({
+    agents: [{ name: 'reviewer', model: 'Local/vision#X_HIGH', scope: 'project', mode: 'primary', description: '', tools: '' }],
+    models: [media, model({ id: 'text', input_media: { images: [], pdf: 'unsupported' } })],
+  }));
+  const command = { agent: 'reviewer', model: null, subtask: false };
+  for (const value of [null, 'vision', 'vision#high', 'Local/vision', 'Local/vision#default', 'Local/vision#X_HIGH']) {
+    const route = { ...command, model: value };
+    expect(reviewMedia(board, photo, route).blocked).toBeNull();
+    expect(reviewMedia(board, document, route).warning).toContain('OCR');
+    const clip = reviewMedia(board, { ...document, recordings: ['audio/mpeg'] }, route);
+    expect(clip.recordingRoute).toBe(JSON.stringify(['Local', 'vision', 'audio', true]));
+    expect(clip.warning).toContain('command model');
+    expect(reviewMedia(board, { ...document, recordings: ['video/mp4'] }, route).blocked).toContain('Video');
+  }
+  expect(reviewMedia(board, photo, { ...command, model: 'text#high' }).blocked).toContain('Images are unsupported');
+  expect(reviewMedia(board, document, { ...command, subtask: true }).blocked).toContain('text-only');
+  for (const value of ['local/vision', 'Local/Vision', 'other/vision', 'vision#DEFAULT', 'vision#persistent', 'vision#other']) {
+    expect(reviewMedia(board, photo, { ...command, model: value }).blocked).toContain('unavailable');
+  }
+});
+
+it('uses exact literal IDs before suffixes and never grants an ambiguous command the first row’s capabilities', () => {
+  const base = model({ id: 'vision', provider: 'Local', input_media: { pdf: 'native' } });
+  const literal = model({ id: 'Local/vision#high', provider: 'other', input_media: { pdf: 'unsupported' } });
+  const run = (models: typeof base[], target: string) => reviewMedia(stateFromSnapshot(snapshot({ models })), document,
+    { model: target, agent: null, subtask: false });
+  expect(run([base, literal], 'Local/vision#high').blocked).toContain('PDF documents are unsupported');
+  expect(run([literal, base], 'Local/vision#HIGH').blocked).toBeNull();
+  expect(run([base, { ...literal, id: 'Local/vision' }], 'Local/vision#high').blocked).toContain('PDF');
+  const duplicate = { ...literal, id: 'vision' };
+  for (const target of ['vision', 'vision#high', 'Local/vision', 'other/vision#default']) {
+    expect(run([base, duplicate], target).blocked).toContain('unavailable');
+    expect(run([duplicate, base], target).blocked).toContain('unavailable');
+  }
+  expect(run([base, duplicate, literal], literal.id).blocked).toContain('PDF');
+  expect(run([base, literal, literal], literal.id).blocked).toContain('unavailable');
+});
+
 it('uses the current draft selection when a command switches from an agent back to Build', () => {
   const draft = stateFromSnapshot(snapshot({
     model_id: 'agent', base_model_id: 'chosen', session: null, sessions: [], agent: 'helper',

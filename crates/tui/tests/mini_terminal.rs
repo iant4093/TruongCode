@@ -79,6 +79,8 @@ mod kitty_graphics;
 mod launch_chat;
 #[path = "mini_terminal/launch_session.rs"]
 mod launch_session;
+#[path = "mini_terminal/named.rs"]
+mod named;
 
 #[path = "mini_terminal/activity_keys.rs"]
 mod activity_keys;

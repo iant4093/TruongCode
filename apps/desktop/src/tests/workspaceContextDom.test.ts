@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, ReadLocalContext, WorkspaceContextPreview } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
@@ -67,7 +67,7 @@ const response = { ticket, path, lines: '7-8', file };
 let done: (result: WorkspaceContextPreview) => void;
 let fail: (reason: string) => void;
 let confirm: (result: ReadLocalContext) => void;
-const resolve = (result = response) => act(async () => done(result));
+const resolve = (result: WorkspaceContextPreview = response) => act(async () => done(result));
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -114,6 +114,149 @@ afterEach(() => {
   localStorage.clear();
   for (const name of ['read_workspace_file', 'read_local_context', 'pick_local_context',
     'send_prompt_to_session', 'steer_prompt']) expect(calls(name)).toEqual([]);
+});
+
+const inspectCommand = {
+  name: 'inspectdocs', description: 'Inspect', builtin: false, hint: null,
+  template: 'Inspect $ARGUMENTS', model: 'claude-sonnet-4-5',
+};
+
+async function menuWith(rows = [inspectCommand]) {
+  const prior = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => name === 'get_composer_menu'
+    ? { files: [], commands: rows, skills: [], mcp_prompts: [] } : prior(name, args));
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1600);
+  onTestFinished(() => clock.mockRestore());
+}
+
+it.each(['Enter', 'Tab'])('completes a custom command with %s and sends only its approved range with the selected model', async gesture => {
+  await menuWith();
+  await text('/inspectd');
+  await key(gesture);
+  expect(field().value).toBe('/inspectdocs ');
+  expect(calls('send_prompt')).toEqual([]);
+  await text('@Report#7-8', 'insertText', true);
+  await advance();
+  expect(calls(preview)).toEqual([]);
+  await click(review()!);
+  await resolve();
+  expect(calls(attach)).toEqual([]);
+  await click(control('Attach'));
+  await act(async () => confirm(file));
+  expect(field().value).toBe('/inspectdocs @app/src/Report Notes.rs#7-8 ');
+  expect(calls('send_prompt')).toEqual([]);
+  await key('Enter');
+  expect(calls('send_prompt')).toEqual([{
+    displayTarget,
+    prompt: 'Inspect @app/src/Report Notes.rs#7-8\n\nAttachment references\n@app/src/Report Notes.rs#7-8 [local context 1 of 1, file]',
+    overrides: { model: inspectCommand.model, agent: null, subtask: false },
+    attachments: [{ media_type: file.media_type, name: file.name, data: file.data }],
+  }]);
+  expect(calls(preview)).toHaveLength(1);
+  expect(calls(attach)).toEqual([{ ticket }]);
+});
+
+it.each(['removed', 'renamed recipient', 'duplicate'])('holds a reviewed 64 KiB file after a %s command refresh', async change => {
+  await menuWith();
+  await text('/inspectd');
+  await key('Enter');
+  expect(field().value).toBe('/inspectdocs ');
+  await text('@Report', 'insertText', true);
+  await advance();
+  await click(review()!);
+  const large = { ...file, name: 'Report Notes.rs', data: 'é'.repeat(32 * 1024), size: 65536 };
+  await resolve({ ...response, lines: null, file: large });
+  await click(control('Attach'));
+  await act(async () => confirm(large));
+  const other = { ...inspectCommand, model: 'other' };
+  const dismissThenSubmit = async () => {
+    // Enter while Escape is still down dismisses the list without
+    // submitting. Only a fresh press can exercise the command check.
+    await key('Escape');
+    await key('Enter');
+    expect(calls('send_prompt')).toEqual([]);
+    await act(async () => {
+      field().dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+      field().dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+    });
+    await key('Enter');
+    await act(async () => {
+      field().dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+    });
+  };
+  await menuWith(change === 'removed' ? [] : change === 'duplicate' ? [inspectCommand, other] : [other]);
+  await text('@more', 'insertText', true);
+  await advance();
+  await dismissThenSubmit();
+  expect(calls('send_prompt')).toEqual([]);
+  expect(field().value).toBe('/inspectdocs @app/src/Report Notes.rs @more');
+  expect(card()?.textContent).toContain(large.name);
+  expect(host.querySelector('.composer-media-conflict')?.textContent).toContain('command');
+  expect(calls(attach)).toEqual([{ ticket }]);
+  await menuWith();
+  await text(' @resume', 'insertText', true);
+  await advance();
+  await dismissThenSubmit();
+  const requests = calls('send_prompt');
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({ overrides: { model: inspectCommand.model }, attachments: [
+    { media_type: large.media_type, name: large.name, data: large.data },
+  ] });
+  expect(calls(attach)).toEqual([{ ticket }]);
+});
+
+it('sends an explicitly approved file to a qualified command without rewriting the reasoning effort', async () => {
+  const model = 'anthropic/claude-sonnet-4-5#X_HIGH';
+  await menuWith([{ ...inspectCommand, model }]);
+  await text('/inspectd');
+  await key('Tab');
+  await text('@Report#7-8', 'insertText', true);
+  await advance();
+  expect(calls(preview)).toEqual([]);
+  await click(review()!);
+  await resolve();
+  expect(calls(attach)).toEqual([]);
+  await click(control('Attach'));
+  await act(async () => confirm(file));
+  expect(calls('send_prompt')).toEqual([]);
+  await key('Enter');
+  expect(calls('send_prompt')).toEqual([{
+    displayTarget,
+    prompt: 'Inspect @app/src/Report Notes.rs#7-8\n\nAttachment references\n@app/src/Report Notes.rs#7-8 [local context 1 of 1, file]',
+    overrides: { model, agent: null, subtask: false },
+    attachments: [{ media_type: file.media_type, name: file.name, data: file.data }],
+  }]);
+  expect(calls(preview)).toHaveLength(1);
+  expect(calls(attach)).toEqual([{ ticket }]);
+});
+
+it('does not redirect a selected worker command to a primary turn after a refresh', async () => {
+  const worker = { ...inspectCommand, subtask: true };
+  await menuWith([worker]);
+  await text('/inspectd');
+  await key('Tab');
+  expect(field().value).toBe('/inspectdocs ');
+  await menuWith();
+  await text('@focus', 'insertText', true);
+  await advance();
+  await key('Escape');
+  await key('Enter');
+  expect(field().value).toBe('/inspectdocs @focus');
+  expect(host.querySelector('.composer-media-conflict')?.textContent).toContain('command changed');
+  expect(calls('send_prompt')).toEqual([]);
+  expect(calls(preview)).toEqual([]);
+  expect(calls(attach)).toEqual([]);
+});
+
+it('leaves an ambiguous custom command unselected and does not send it as ordinary text', async () => {
+  await menuWith([inspectCommand, { ...inspectCommand, model: 'other' }]);
+  await text('/inspectd');
+  await key('Enter');
+  expect(field().value).toBe('/inspectd');
+  await text('/inspectdocs argument');
+  await key('Enter');
+  expect(host.querySelector('.composer-media-conflict')?.textContent).toContain('Multiple');
+  expect(calls('send_prompt')).toEqual([]);
 });
 
 it('never reads unconfirmed content and keeps ordinary range insertion literal', async () => {

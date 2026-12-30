@@ -56,6 +56,7 @@ enum Action {
     PromptMedia { epoch: u64, batch: Uuid },
     StashPrompt,
     RestorePrompt,
+    PromptHistory(PromptHistory),
     Output,
     Transcript(TranscriptCommand),
     Motion(TranscriptMotion),
@@ -102,7 +103,39 @@ pub(super) struct Row {
     pub(super) command: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PromptHistory {
+    Previous,
+    Next,
+    Draft,
+}
+
+impl PromptHistory {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Previous => "Previous prompt history",
+            Self::Next => "Next prompt history",
+            Self::Draft => "Return to draft",
+        }
+    }
+
+    fn available(self, state: &AppState) -> bool {
+        state.worker_parent.is_none()
+            && match self {
+                Self::Previous => state.composer.has_prompt_history(),
+                Self::Next | Self::Draft => state.composer.recalling_prompt(),
+            }
+    }
+}
+
 impl Row {
+    pub(super) fn prompt_history(&self) -> Option<PromptHistory> {
+        let Action::PromptHistory(step) = self.action else {
+            return None;
+        };
+        (self.title == step.title()).then_some(step)
+    }
+
     pub(super) fn fitting_title(&self, width: usize) -> &str {
         if let Action::Setting(index) = self.action {
             if let Some(setting) = Setting::ALL.get(index) {
@@ -298,6 +331,8 @@ impl Row {
             Action::Stash => Edit::StashList,
             Action::ClearPrompt => Edit::ClearPrompt,
             Action::StashPrompt => Edit::StashPrompt,
+            Action::PromptHistory(PromptHistory::Previous) => Edit::HistoryPrevious,
+            Action::PromptHistory(PromptHistory::Next) => Edit::HistoryNext,
             Action::RestorePrompt => Edit::RestorePrompt,
             Action::Unread => Edit::UnreadNext,
             Action::Reopen => Edit::ReopenTab,
@@ -325,6 +360,12 @@ impl Row {
             }
             Action::PromptMedia { .. } => {
                 return std::borrow::Cow::Owned(state.draft_media_key().unwrap_or_default());
+            }
+            Action::PromptHistory(PromptHistory::Previous) => {
+                return std::borrow::Cow::Owned(state.previous_prompt_key().unwrap_or_default());
+            }
+            Action::PromptHistory(PromptHistory::Next) => {
+                return std::borrow::Cow::Owned(state.next_prompt_key().unwrap_or_default());
             }
             _ => {}
         }
@@ -389,8 +430,21 @@ impl Row {
         if self.action == Action::Themes && state.theme_alias(query) {
             return Some(10_100);
         }
-        if self.binding_id() == Some(query) {
+        let binding = self.binding_id();
+        let legacy_history = match self.action {
+            Action::PromptHistory(PromptHistory::Previous) => Some("prompt_history_previous"),
+            Action::PromptHistory(PromptHistory::Next) => Some("prompt_history_next"),
+            _ => None,
+        };
+        if binding == Some(query) || legacy_history == Some(query) {
             return Some(10_100);
+        }
+        if (query.starts_with("prompt.") || query.starts_with("prompt_"))
+            && binding
+                .zip(legacy_history)
+                .is_some_and(|(id, legacy)| id.starts_with(query) || legacy.starts_with(query))
+        {
+            return Some(8_000);
         }
         if !self.command.is_empty() && self.command.eq_ignore_ascii_case(canonical) {
             return Some(10_000);
@@ -466,6 +520,11 @@ impl Row {
             ],
             Action::Native(Reload) => &["config.reload"],
             Action::Native(Help) => &["help.show"],
+            Action::PromptHistory(PromptHistory::Draft) => {
+                &["return to draft", "leave prompt history"]
+            }
+            Action::PromptHistory(PromptHistory::Previous) => &["recall previous prompt"],
+            Action::PromptHistory(PromptHistory::Next) => &["recall next prompt"],
             Action::ClearPrompt => &["prompt.clear", "input_clear", "clear input"],
             Action::Editor(super::editor_context::Action::Clear, _) => {
                 &["prompt_editor_context_clear", "remove editor context"]
@@ -591,6 +650,7 @@ impl Row {
                     | Action::Debug(_)
                     | Action::Overview
                     | Action::UsageHistory
+                    | Action::PromptHistory(_)
                     | Action::Native(
                         Help | Find
                             | Timeline
@@ -679,6 +739,9 @@ impl Row {
             {
                 return Some("No undone turn available in this chat.");
             }
+            Action::PromptHistory(step) if !step.available(state) => {
+                return Some("Prompt history changed. Reopen the palette.");
+            }
             Action::ClearPrompt => return state.clear_blocked(),
             Action::StashPrompt => return state.stash_size().err().map(|(_, reason)| reason),
             Action::RestorePrompt if state.stash_len() == 0 => {
@@ -749,6 +812,9 @@ impl Row {
             Action::StashPrompt => "Keep this prompt and staged files in memory for this workspace.",
             Action::PromptMedia { .. } => "Browse only files staged in this draft. Delete asks before detaching.",
             Action::ClearPrompt => "Move the entire draft and staged files to memory. Restore from stashed drafts.",
+            Action::PromptHistory(PromptHistory::Previous) => "Recall an earlier prompt in this chat for editing. Your draft stays available.",
+            Action::PromptHistory(PromptHistory::Next) => "Recall a later prompt or return to your original draft.",
+            Action::PromptHistory(PromptHistory::Draft) => "Leave prompt history and restore your original draft without sending it.",
             Action::RestorePrompt => "Move the latest stash to the empty composer for editing.",
             Action::Setting(_) => "Open the setting without changing it.",
             Action::Themes => "Search and preview terminal colors. Enter saves a theme. Esc cancels.",
@@ -810,10 +876,17 @@ pub(super) struct CompactionReview {
 }
 
 #[derive(Clone, PartialEq)]
+pub(super) struct HistoryReview {
+    pub(super) id: Uuid,
+    pub(super) painted: Option<(ratatui::layout::Size, usize, PromptHistory)>,
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Palette {
     session: Uuid,
     compact: Option<Box<CompactionTarget>>,
     pub(super) review: Option<CompactionReview>,
+    pub(super) history: Option<HistoryReview>,
     stash: super::state::stash::Stamp,
     pub(super) query: String,
     // UTF-8 offset at a grapheme boundary, independent of the draft.
@@ -1017,6 +1090,13 @@ impl AppState {
             session,
             compact: self.compaction_target(),
             review: None,
+            history: (completion.is_none()
+                && self.worker_parent.is_none()
+                && (self.composer.has_prompt_history() || self.composer.recalling_prompt()))
+            .then(|| HistoryReview {
+                id: Uuid::new_v4(),
+                painted: None,
+            }),
             stash: self.stash_stamp(),
             query: String::new(),
             caret: 0,
@@ -1046,6 +1126,7 @@ impl AppState {
         self.overlay = Overlay::Palette(Palette {
             session,
             compact: Some(target),
+            history: None,
             review: Some(CompactionReview {
                 revision,
                 screen: None,
@@ -1062,6 +1143,31 @@ impl AppState {
             completion: None,
         });
         true
+    }
+
+    pub(super) fn selected_prompt_history(&self) -> Option<PromptHistory> {
+        let Overlay::Palette(menu) = &self.overlay else {
+            return None;
+        };
+        menu.rows.get(menu.selected)?.prompt_history()
+    }
+
+    pub(super) fn history_review(&self) -> Option<(Uuid, PromptHistory)> {
+        let Overlay::Palette(menu) = &self.overlay else {
+            return None;
+        };
+        let review = menu.history.as_ref()?;
+        let (_, index, step) = review.painted?;
+        let row = menu.rows.get(index)?;
+        (menu.selected == index
+            && row.prompt_history() == Some(step)
+            && !menu.invalid
+            && menu.review.is_none()
+            && self.session_id == Some(menu.session)
+            && self.palette_pointer_ready()
+            && menu.stash == self.stash_stamp()
+            && row.blocked(self).is_none())
+        .then_some((review.id, step))
     }
 
     pub(super) fn compaction_review(&self) -> Option<&CompactionReview> {
@@ -1096,6 +1202,9 @@ impl AppState {
         let Overlay::Palette(menu) = &mut self.overlay else {
             return;
         };
+        if let Some(review) = &mut menu.history {
+            review.painted = None;
+        }
         if menu.query.is_empty() {
             menu.pasted = false;
         }
@@ -1335,6 +1444,22 @@ impl AppState {
         }
         add(self.turn_row(false));
         add(self.turn_row(true));
+        if menu.history.is_some() {
+            for step in [
+                PromptHistory::Previous,
+                PromptHistory::Next,
+                PromptHistory::Draft,
+            ] {
+                if step.available(self) {
+                    add(Row::new(
+                        Action::PromptHistory(step),
+                        step.title(),
+                        "Prompt",
+                        "",
+                    ));
+                }
+            }
+        }
         for (action, title, key) in [
             (Action::ClearPrompt, "Clear prompt", ""),
             (Action::StashPrompt, "Stash prompt", "F9"),
@@ -1874,7 +1999,11 @@ impl AppState {
         let Some(row) = menu.rows.get(menu.selected) else {
             return Vec::new();
         };
-        if menu.invalid || row.blocked(self).is_some() {
+        // Only a fresh physical Enter at the host may recall a prompt or draft.
+        if menu.invalid
+            || matches!(row.action, Action::PromptHistory(_))
+            || row.blocked(self).is_some()
+        {
             return Vec::new();
         }
         if row.transcript_command().is_some_and(|command| {
@@ -1990,6 +2119,7 @@ impl AppState {
             Action::PromptMedia { .. } => return self.request_draft_media(),
             Action::StashPrompt => self.stash_draft(),
             Action::RestorePrompt => self.restore_stash(0),
+            Action::PromptHistory(_) => return Vec::new(),
             Action::Stash => self.open_stash(),
             Action::Output => return self.request_tool_output(),
             Action::Transcript(TranscriptCommand::Summary) => {

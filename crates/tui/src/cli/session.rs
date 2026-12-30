@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::worktrees::WorkspaceDirectory;
 
 mod create;
+mod names;
 
 use super::{
     export_command, import_command, runtime, sessions_command, write_mutation_receipt, CliError,
@@ -103,6 +104,7 @@ impl SessionArgs {
         matches!(
             self.operation,
             Operation::List(_)
+                | Operation::Names(_)
                 | Operation::Lineage { .. }
                 | Operation::Export(_)
                 | Operation::Import(_)
@@ -129,6 +131,11 @@ struct ArchiveArgs {
 enum Operation {
     /// List active top-level chats in this workspace (newest 100 by default) or search in batches.
     List(ListArgs),
+    /// List local ses_NAME selectors, full UUIDs and archive state in this workspace.
+    ///
+    /// Includes active and archived top-level chats in name order. Does not
+    /// print titles or transcript text. To resolve one name, pass it with --ids.
+    Names(names::NamesArgs),
     /// Save an empty local chat and print a fresh UUID for run --session.
     ///
     /// Uses this workspace's model settings without contacting a provider
@@ -177,9 +184,9 @@ enum Operation {
     Unarchive(ArchiveArgs),
     /// Permanently delete a local conversation and all of its child sessions.
     Delete {
-        /// Top-level session in the current workspace.
-        #[arg(value_name = "UUID")]
-        id: Uuid,
+        /// Top-level session UUID or exact local name in the current workspace.
+        #[arg(value_name = "UUID|ses_NAME")]
+        id: super::LaunchSession,
         /// Confirm deletion of the conversation, child sessions and snapshot records.
         #[arg(long, required = true)]
         yes: bool,
@@ -255,8 +262,9 @@ pub(super) fn opencode_summaries(
 }
 
 pub(super) async fn command(args: SessionArgs, explicit_log: bool) -> Result<i32, CliError> {
-    let (id, yes, json) = match args.operation {
+    let (selector, yes, json) = match args.operation {
         Operation::New(args) => return create::command(args),
+        Operation::Names(args) => return names::command(args),
         Operation::Rename { id, title, json } => return rename_command(id, &title, json),
         Operation::List(args) => {
             let mut options = args.options;
@@ -309,14 +317,25 @@ pub(super) async fn command(args: SessionArgs, explicit_log: bool) -> Result<i32
     }
     let workspace = runtime::current_workspace_root()?;
     let unavailable = || {
+        let target = match &selector {
+            super::LaunchSession::Id(id) => format!("session {id}"),
+            super::LaunchSession::Named(_) => "named session".to_owned(),
+        };
         CliError::Message(format!(
-            "Cannot delete session {id}. Choose a top-level session whose entire conversation belongs to this workspace."
+            "Cannot delete {target}. Choose a top-level session whose entire conversation belongs to this workspace."
         ))
     };
-    let deleted = existing_repository(&runtime::config_paths(&workspace)?)?
-        .ok_or_else(unavailable)?
-        .delete_workspace_session_tree(id, &normalize_path(&workspace))?
-        .ok_or_else(unavailable)?;
+    let db = existing_repository(&runtime::config_paths(&workspace)?)?.ok_or_else(unavailable)?;
+    let workspace = normalize_path(&workspace);
+    let (id, deleted) = match &selector {
+        super::LaunchSession::Id(id) => db
+            .delete_workspace_session_tree(*id, &workspace)?
+            .map(|count| (*id, count)),
+        super::LaunchSession::Named(name) => db
+            .delete_named_session_tree(name, &workspace)
+            .map_err(|_| history_unavailable())?,
+    }
+    .ok_or_else(unavailable)?;
     let receipt = if json {
         json!({"deleted": true, "session_id": id, "deleted_sessions": deleted}).to_string()
     } else if deleted == 1 {

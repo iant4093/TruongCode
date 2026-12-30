@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import { MessageSquarePlus, Undo2 } from 'lucide-react';
 import type { WorkspaceFileContent } from '../contract';
 import type { QuoteDraft } from '../lib/messageQuotes';
@@ -32,6 +32,7 @@ type Editor = {
 };
 type Caret = Parameters<HTMLTextAreaElement['setSelectionRange']>;
 type Discarded = { editor: Editor; caret: Caret };
+export type BeginSourceComment = (range: SourceRange) => boolean;
 
 function sameComment(note: SourceComment, original: SourceComment) {
   return note.id === original.id && note.body === original.body && note.fingerprint === original.fingerprint &&
@@ -41,7 +42,7 @@ function sameComment(note: SourceComment, original: SourceComment) {
 /** Keep the editor out of the code rows. Native selections and find ranges
  * must contain only the original source, including when syntax colors load. */
 export function SourceComments({
-  actions, file, lines, fingerprint, range, suspended, ready, onLocate, onAdd, onEditing,
+  actions, file, lines, fingerprint, range, suspended, ready, onLocate, onAdd, onEditing, beginComment,
 }: {
   actions: SourceCommentActions;
   file: WorkspaceFileContent;
@@ -53,6 +54,7 @@ export function SourceComments({
   onLocate: (range: SourceRange, focus: boolean) => void;
   onEditing: (editing: boolean) => void;
   onAdd: (draft: QuoteDraft, note: SourceComment) => void;
+  beginComment?: Ref<BeginSourceComment>;
 }) {
   const reveal = actions.reveal;
   const [open, setOpen] = useState(() => !!reveal && !suspended && currentSourceComment(reveal, fingerprint, file, lines) &&
@@ -125,13 +127,23 @@ export function SourceComments({
   });
 
   function edit(note: SourceComment, creating = false) {
-    if (suspended || !ready()) return;
+    if (suspended || !ready()) return false;
     setOpen(true);
     setError(null);
     setDiscarded(null);
     setEditor({ note, creating, original: editor?.original ?? note, file, owner: actions.project?.owner });
     focusAfter.current = 'editor';
+    return true;
   }
+
+  // A focused line need not have a selection. Use the same editor and
+  // revision checks without first changing the toolbar's selected range.
+  function create(range: SourceRange) {
+    if (editor || pending.current || busy || !fingerprint || !controls.current?.isConnected) return false;
+    const note = { id: sourceCommentId(), body: '', ...range, fingerprint };
+    return current(note) && edit(note, true);
+  }
+  useImperativeHandle(beginComment, () => create);
 
   function closeEditor() {
     if (!editor || pending.current) return;
@@ -231,9 +243,7 @@ export function SourceComments({
         <button className="button button-quiet" type="button" data-source-focus="new"
           disabled={busy || !range}
           title={range ? 'Comment on ' + sourceLineLabel(range).toLowerCase() : 'Select source lines to comment'}
-          onClick={() => {
-            if (range && fingerprint) edit({ id: sourceCommentId(), body: '', ...range, fingerprint }, true);
-          }}>
+          onClick={() => { if (range) create(range); }}>
           <MessageSquarePlus size={14} aria-hidden /> Comment
         </button>
       )}

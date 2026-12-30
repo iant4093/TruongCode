@@ -613,6 +613,9 @@ import {
 } from './lib/composer';
 import {
   commandOverridesForMatch,
+  customCommandCompletion,
+  customCommandIssue,
+  SelectedCommands,
   expandCustomCommandTemplate,
   hasCommandOverrides,
   matchCustomCommandDraft,
@@ -1495,6 +1498,8 @@ interface AppState {
   /** Host slash commands + workspace files for the composer popups. */
   composerMenu: ComposerMenu | null;
   mcpBinding: ReturnType<typeof bindMcpDraft>;
+  pickedCommand?: ComposerCommand;
+  commandIssue?: string;
   /** Recent projects from session history for the shared project switcher. */
   projects: ProjectDto[];
   projectNames: ProjectNames;
@@ -2747,6 +2752,10 @@ export function App() {
   useWheelZoom(stepZoom, { enabled: state.phase === 'ready' && !state.setupReconfigure });
   const setupRefresh = useRef(0);
   const [mcpDrafts] = useState(() => new McpDrafts());
+  const [selectedCommands] = useState(() => new SelectedCommands());
+  // Keep menu identity separate from the unsent message. It can only veto a
+  // changed route on restore. Execution always uses the live command list.
+  const [rejectedCommands] = useState(() => new WeakMap<UnsentMessage, ComposerCommand>());
   const [titleSuggestions] = useState(() => new TitleSuggestions());
   const [reviewFiles] = useState<ReviewFileMemory>(() => new Map());
   const [reviewDrafts] = useState<ReviewDraftMemory>(() => ({ entries: [] }));
@@ -3458,6 +3467,16 @@ export function App() {
         ? mcpDrafts.switch(previous.board, previous.mcpBinding, next.board, next.draft)
         : bindMcpDraft(previous.mcpBinding, next.draft, next.composerMenu?.mcp_prompts ?? []);
       if (binding !== next.mcpBinding) next = { ...next, mcpBinding: binding };
+    }
+    if (changedOwner || next.draft !== previous.draft || next.composerMenu !== previous.composerMenu ||
+        next.pickedCommand !== previous.pickedCommand) {
+      const pickedCommand = changedOwner
+        ? selectedCommands.switch(previous.board, previous.pickedCommand, next.board, next.draft)
+        : selectedCommands.forDraft(next.pickedCommand, next.draft);
+      const commandIssue = customCommandIssue(next.draft, pickedCommand, next.composerMenu?.commands ?? []);
+      if (pickedCommand !== next.pickedCommand || commandIssue !== next.commandIssue) {
+        next = { ...next, pickedCommand, commandIssue };
+      }
     }
     // Draft replacements outside the editor have no trustworthy edit range.
     // A rejected send restores its own immutable media snapshot separately.
@@ -5640,6 +5659,7 @@ export function App() {
   function validSubmission(start: AppState) {
     const now = ref.current;
     return sameSubmission(start, now) && start.sourceChecks === now.sourceChecks &&
+      !now.commandIssue && start.pickedCommand === now.pickedCommand &&
       start.board.agent === now.board.agent && agentAvailable(now.board.agent, now.board.agents) &&
       now.view === 'workbench' && !now.shellMode &&
       !navigationLocked(now) && workerParentId(now.board) === null &&
@@ -6532,6 +6552,10 @@ export function App() {
   // remapped keys). A workspace template wins the exact token. A missing
   // menu or unsupported local command must never turn into a prompt.
   function consumeDesktopAction(cur: AppState, direct = false): boolean {
+    if (cur.commandIssue) {
+      pushToast('warning', cur.commandIssue);
+      return true;
+    }
     const goal = goalCommand(cur.draft);
     if (goal !== null) {
       if (direct) showGoal(null, goal);
@@ -10921,7 +10945,7 @@ export function App() {
     if (append ? !origin || !heldAppendText(cur, failed) : !canRestoreDraft(cur, failed)) return false;
     if (!failed.heldForReview) {
       persistDraftForSession(failed.activeSessionId, failed.draft);
-      update(s => restoreDraft(s, failed));
+      update(s => restoreDraft({ ...s, pickedCommand: rejectedCommands.get(failed) }, failed));
       return true;
     }
     const id = failed.activeSessionId;
@@ -10995,6 +11019,7 @@ export function App() {
 
   function rejectSubmission(
     failed: RejectedDraft, clearedRevision: number, turnId: string | null, reason: unknown,
+    pickedCommand?: ComposerCommand,
   ) {
     const cur = ref.current;
     const id = failed.activeSessionId;
@@ -11035,10 +11060,11 @@ export function App() {
       next = checkSourceQuotes({ ...next, retainedSubmission: undefined }, { retry: true, ...savedQuoteRecords });
     } else if (restore) {
       persistDraftForSession(id, failed.draft);
-      next = restoreDraft(next, failed);
+      next = restoreDraft({ ...next, pickedCommand }, failed);
     } else if ((id !== null || here) && keepRejectedDraft(failed) && !recoveryFull(cur.rejected, failed) &&
         (!id || (!cur.pendingDelete?.hiddenIds.includes(id) && workerParentId(cur.board, id) === null))) {
       saved = { ...failed, sequence: ++rejectionSequence.current };
+      if (pickedCommand) rejectedCommands.set(saved, pickedCommand);
       next = { ...next, rejected: [saved, ...cur.rejected] };
     }
     update(() => next);
@@ -11059,6 +11085,7 @@ export function App() {
     const match = matchCustomCommandDraft(s.draft, s.composerMenu?.commands ?? []);
     const overrides = match ? commandOverridesForMatch(match) : null;
     const review = reviewMedia(s.board, files, overrides);
+    if (s.commandIssue) return { ...review, command: true, blocked: s.commandIssue, warning: null };
     // Local composer actions consume no attachments. A custom command with
     // the same spelling takes precedence and does require validation.
     if (isPrivateCommand(s.draft)) return { ...review, blocked: null };
@@ -11233,7 +11260,7 @@ export function App() {
         );
         void resync();
       } catch (reason) {
-        rejectSubmission(submitted, clearedRevision, null, reason);
+        rejectSubmission(submitted, clearedRevision, null, reason, cur.pickedCommand);
       } finally {
         sendInFlightRef.current = false;
       }
@@ -11293,7 +11320,7 @@ export function App() {
       }
       lastResyncAtRef.current = Date.now();
     } catch (reason) {
-      if (queueClient.current.mounted) rejectSubmission(submitted, clearedRevision, turnId, reason);
+      if (queueClient.current.mounted) rejectSubmission(submitted, clearedRevision, turnId, reason, cur.pickedCommand);
     } finally {
       // T63: the host has accepted or rejected the payload (or the turn ended
       // first). Clear the in-flight guard and the `Sending image…` status; the
@@ -20949,8 +20976,8 @@ export function App() {
   }
 
   // Single top-level dispatcher for `/` commands selected from the composer
-  // popup. Custom `.opencode/commands` templates and `/review` + `/init`
-  // prefill the draft (never send); direct commands clear the slash text, bump
+  // popup. Templates and routed commands prepare the draft for a separate
+  // send. Direct commands clear the slash text, bump
   // focus and delegate to the existing handlers so backend logic is not
   // duplicated. Mutating commands stay guarded while busy/locked and explain
   // why with a toast.
@@ -21089,8 +21116,8 @@ export function App() {
       return;
     }
     const name = command.name.trim().toLowerCase();
-    // Custom command templates and prompt-prefill commands fill the composer
-    // and focus it; nothing runs until the user sends.
+    // Keep simple templates editable. Parameterized or routed commands need
+    // their slash token until the user explicitly sends.
     const template = command.template ?? commandPrefill(name);
     if (template !== null) {
       if (goalCommand(template) !== null) {
@@ -21103,16 +21130,39 @@ export function App() {
           : 'Use a local setup command directly, outside a template.');
         return;
       }
-      persistDraftForSession(ref.current.board.activeSessionId, template);
+      const completion = customCommandCompletion(command);
+      if (!command.builtin) {
+        const issue = customCommandIssue('/' + command.name, command, cur.composerMenu?.commands ?? []);
+        if (issue) return pushToast('warning', issue);
+      }
+      if (completion) {
+        const query = slashQuery(cur.draft);
+        const field = composeInput.target.current?.field;
+        if (query === null || !cur.composerMenu || !field?.isConnected || field.value !== cur.draft ||
+            field.disabled || field.readOnly || field.dataset.composing || field.closest('[inert]') ||
+            !filterCommandPopup(buildDesktopCommands(cur.composerMenu, fastTarget(cur.board) !== null), query)
+              .includes(command)) return;
+        if (name === 'cd') {
+          const warning = directoryDraftWarning(cur);
+          if (warning) return pushToast('info', warning);
+        }
+      }
+      const directory = name === 'cd' && completion ? directoryIntent.current : null;
+      const draft = completion ?? template;
+      persistDraftForSession(cur.board.activeSessionId, draft);
       update((s) => ({
         ...s,
-        draft: template,
+        draft,
+        pickedCommand: completion ? command : undefined,
         historyCursor: null,
         historyDraft: '',
         focusSignal: s.focusSignal + 1,
       }));
-      directoryIntent.current = command.builtin && name === 'cd' && template === '/cd ' &&
-        ref.current.draft === template ? { authored: 3 } : null;
+      // A custom /cd alias can retain a manually typed prefix. Only the
+      // built-in row creates permission to use /cd from a menu selection.
+      directoryIntent.current = name === 'cd' && draft === '/cd ' && ref.current.draft === draft
+        ? command.builtin ? { authored: 3 } : directory
+        : null;
       return;
     }
     // Direct commands consume the slash text and keep the composer focused —

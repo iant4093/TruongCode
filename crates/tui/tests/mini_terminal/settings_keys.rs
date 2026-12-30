@@ -813,6 +813,10 @@ struct QueueFixture {
 }
 
 async fn held_queue_with_profile(mode: &str, profile: &str) -> QueueFixture {
+    held_queue_with_input(mode, profile, false).await
+}
+
+async fn held_queue_with_input(mode: &str, profile: &str, keyboard_only: bool) -> QueueFixture {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     let cassette = dir.join("queue-binding.jsonl");
@@ -828,6 +832,13 @@ async fn held_queue_with_profile(mode: &str, profile: &str) -> QueueFixture {
     let paths = ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
     let keys = paths.data_dir.join("tui-keys.json");
     fs::write(&keys, profile).unwrap();
+    if keyboard_only {
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"mouse_capture":false}"#,
+        )
+        .unwrap();
+    }
     let mut term = Pty::attach(cmd, false);
     let mut screen = WorkbenchScreen::new();
     screen.wait(&mut term, &["RECENT_REPLY"]);
@@ -2475,5 +2486,146 @@ fn grouped_shortcuts_follow_the_visible_profile_and_keep_editing_private_in_both
         assert_eq!(db.load_messages(id).unwrap(), original);
         assert_eq!(fs::read_to_string(keys).unwrap(), profile);
         assert!(!Pty::primary(&term.bytes).contains("KEYS_UNSENT"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn palette_return_recovers_a_stranded_draft_once_on_a_keyboard_only_terminal() {
+    const PROFILE: &str = r#"{"keybinds":{
+        "prompt.history.previous":"f5",
+        "prompt.history.next":false,
+        "session.list":"ctrl+down",
+        "command.palette.show":"f6"
+    }}"#;
+    for mode in ["mini", "tui"] {
+        let QueueFixture {
+            _root,
+            server,
+            release,
+            keys,
+            mut term,
+            mut screen,
+        } = held_queue_with_input(mode, PROFILE, true).await;
+        release.send(()).unwrap();
+        screen.wait(&mut term, &["● ready", "All done"]);
+        let path = _root.path().join("project").join("parked.pdf");
+        fs::write(&path, b"%PDF-1.7\nPRIVATE_DATA\n%%EOF").unwrap();
+        term.send(b"/attach parked.pdf\r");
+        screen.wait(&mut term, &["1 staged", "1 parked.pdf"]);
+        fs::remove_file(path).unwrap();
+        term.send(b"LOCAL_DRAFT\x1b[200~ONE\nHIDDEN_PASTE\nTHREE\x1b[201~");
+        screen.check(
+            &mut term,
+            &["LOCAL_DRAFT[Pasted 3 lines]"],
+            &["HIDDEN_PASTE", "PRIVATE_DATA"],
+        );
+        term.send(b"\x1b[15~");
+        term.wait_for_draft_frame("hold this response");
+        screen.check(&mut term, &["hold this response"], &["LOCAL_DRAFT"]);
+        // Down no longer navigates history. Ctrl+Down belongs to Sessions.
+        term.send(b"\x1b[B\x1b[1;5B");
+        screen.check(&mut term, &["sessions · newest first"], &["LOCAL_DRAFT"]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["hold this response"],
+            &["sessions · newest first"],
+        );
+        term.send(b"\x1b[20~");
+        screen.check(
+            &mut term,
+            &["Return to your draft", "Return to draft"],
+            &["↓ before", "LOCAL_DRAFT"],
+        );
+        term.send(b"\x1b[17~Return to draft");
+        screen.check(
+            &mut term,
+            &["Commands", "restore your original draft"],
+            &["LOCAL_DRAFT", "HIDDEN_PASTE"],
+        );
+        term.send(b"\r\r");
+        term.wait_for_draft_frame("LOCAL_DRAFT");
+        screen.check(
+            &mut term,
+            &["LOCAL_DRAFT[Pasted 3 lines]", "1 parked.pdf"],
+            &["Commands ·", "HIDDEN_PASTE", "PRIVATE_DATA"],
+        );
+        term.shutdown();
+        assert_eq!(fs::read_to_string(keys).unwrap(), PROFILE);
+        assert_eq!(server.request_count(), 1);
+        let public = Pty::primary(&term.bytes);
+        for text in [
+            "LOCAL_DRAFT",
+            "HIDDEN_PASTE",
+            "parked.pdf",
+            "PRIVATE_DATA",
+            "hold this response",
+        ] {
+            assert!(!public.contains(text), "{mode}");
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn palette_history_reaches_both_directions_after_the_arrows_are_claimed() {
+    const PROFILE: &str = r#"{"keybinds":{
+        "prompt.history.previous":false,
+        "prompt.history.next":false,
+        "model.list":"ctrl+up",
+        "session.list":"ctrl+down",
+        "command.palette.show":"f6"
+    }}"#;
+    for mode in ["mini", "tui"] {
+        let QueueFixture {
+            _root,
+            server,
+            release,
+            keys,
+            mut term,
+            mut screen,
+        } = held_queue_with_input(mode, PROFILE, true).await;
+        release.send(()).unwrap();
+        screen.wait(&mut term, &["● ready", "All done"]);
+        term.send(b"PARKED_LOCAL_DRAFT\x1b[A");
+        screen.wait(&mut term, &["PARKED_LOCAL_DRAFT"]);
+        term.send(b"\x1b[1;5A");
+        screen.wait(&mut term, &["Search models"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["PARKED_LOCAL_DRAFT"], &["Search models"]);
+        term.send(b"\x1b[17~prompt.history.previous");
+        screen.check(
+            &mut term,
+            &["Previous prompt history", "Recall an earlier prompt"],
+            &["No matches"],
+        );
+        term.send(b"\r\r");
+        term.wait_for_draft_frame("hold this response");
+        screen.check(
+            &mut term,
+            &["hold this response"],
+            &["PARKED_LOCAL_DRAFT", "Commands ·"],
+        );
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\x10prompt.history.next");
+        screen.check(
+            &mut term,
+            &["Next prompt history", "Recall a later prompt"],
+            &["No matches"],
+        );
+        term.send(b"\r\r");
+        term.wait_for_draft_frame("PARKED_LOCAL_DRAFT");
+        screen.check(&mut term, &["PARKED_LOCAL_DRAFT"], &["Commands ·"]);
+        term.shutdown();
+        assert_eq!(fs::read_to_string(keys).unwrap(), PROFILE);
+        assert_eq!(server.request_count(), 1);
+        let public = Pty::primary(&term.bytes);
+        for text in [
+            "PARKED_LOCAL_DRAFT",
+            "hold this response",
+            "prompt.history.",
+        ] {
+            assert!(!public.contains(text));
+        }
     }
 }

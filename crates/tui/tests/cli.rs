@@ -708,7 +708,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             fork: false,
             archived: false,
             title: None,
-            session: Some(session_id),
+            session: Some(opencode_tui::cli::LaunchSession::Id(session_id)),
             model: Some("test-model".to_owned()),
             mode: Some(CliMode::Build),
             agent: None,
@@ -5592,7 +5592,7 @@ fn run_accepts_unquoted_words_and_reference_short_options() {
     };
     assert_eq!(run.prompt.join(" "), "review this diff");
     assert_eq!(run.model.as_deref(), Some("vendor/model#low"));
-    assert_eq!(run.session, Some(id));
+    assert_eq!(run.session, Some(opencode_tui::cli::LaunchSession::Id(id)));
     assert!(run.thinking);
     let parsed =
         Cli::try_parse_from(["opencode-rs", "run", "-w=fix-1", "--", "check", "--literal"])

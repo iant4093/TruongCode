@@ -2190,3 +2190,422 @@ async fn theme_aliases_filter_locally_respect_user_commands_and_explain_launch_o
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+const RETURN_DRAFT: &str = "Return to draft";
+
+async fn browse_prompt(host: &mut Host) {
+    host.state.composer.record_prompt("local recall");
+    host.state.composer.set_text("private draft");
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Up,
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+    assert_eq!(host.state.composer.text(), "local recall");
+    assert!(host.state.composer.has_recall_draft());
+    fork_picker::draw(host, 112, 31);
+    host.state.picker_barrier = false;
+}
+
+#[tokio::test]
+async fn palette_return_needs_a_complete_keyboard_row_and_an_active_parked_draft() {
+    let endpoint = MockAnthropic::start().await;
+    for mini in [None, Some(12)] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini;
+        host.state.view.mouse_capture = false;
+        search_transcript(&mut host, RETURN_DRAFT).await;
+        assert!(menu(&host)
+            .rows
+            .iter()
+            .all(|row| row.prompt_history() != Some(crate::tui::palette::PromptHistory::Draft)));
+        transcript_key(&mut host, KeyCode::Esc).await;
+        browse_prompt(&mut host).await;
+        search_transcript(&mut host, RETURN_DRAFT).await;
+        let row = menu(&host).rows.first().unwrap();
+        assert!(
+            row.prompt_history() == Some(crate::tui::palette::PromptHistory::Draft)
+                && !row.pointer_chooser()
+        );
+        fork_picker::draw(&mut host, 15, 11);
+        assert!(host.state.history_review().is_none());
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "local recall");
+        fork_picker::draw(&mut host, 112, 31);
+        assert!(host
+            .state
+            .history_review()
+            .is_some_and(|(_, choice)| choice == crate::tui::palette::PromptHistory::Draft));
+        assert!(host.state.accept_palette().is_empty());
+        assert_eq!(host.state.composer.text(), "local recall");
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                kind,
+            )))
+            .await;
+            assert_eq!(host.state.composer.text(), "local recall");
+        }
+        fork_picker::draw(&mut host, 112, 31);
+        transcript_key(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "local recall");
+        search_transcript(&mut host, RETURN_DRAFT).await;
+        fork_picker::draw(&mut host, 112, 31);
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "private draft");
+        assert!(host.state.overlay.is_none());
+        assert!(!host.state.composer.recalling_prompt());
+        assert!(host.active_job.is_none());
+        host.runtime.shutdown().await;
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn palette_return_disarms_on_input_size_and_review_changes() {
+    let endpoint = MockAnthropic::start().await;
+    for change in [
+        "resize",
+        "paste",
+        "focus",
+        "secret",
+        "approval",
+        "invalid query",
+    ] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        let session_id = host.session_id;
+        browse_prompt(&mut host).await;
+        search_transcript(&mut host, RETURN_DRAFT).await;
+        fork_picker::draw(&mut host, 112, 31);
+        assert!(host
+            .state
+            .history_review()
+            .is_some_and(|(_, choice)| choice == crate::tui::palette::PromptHistory::Draft));
+        match change {
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(120, 33)).await;
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste(" ".into())).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+                host.handle_terminal_event(Event::FocusGained).await;
+            }
+            "secret" => {
+                host.state.present_secret_request(PendingSecretRequest {
+                    id: Uuid::new_v4(),
+                    session_id,
+                    call_id: "env".into(),
+                    created_at: 1,
+                    name: "TEST_KEY".into(),
+                    reason: None,
+                    scope: EnvSecretScope::Project,
+                });
+                let screen = fork_picker::draw(&mut host, 112, 31);
+                assert!(!screen.contains("private draft"));
+                assert!(host.state.pending_secret.as_ref().unwrap().value.is_empty());
+                host.state.clear_secret_requests();
+            }
+            "approval" => {
+                host.state.present_permission(PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id,
+                    action: PermissionAction::Read,
+                    target: "file".into(),
+                    description: None,
+                });
+                let screen = fork_picker::draw(&mut host, 112, 31);
+                assert!(!screen.contains("private draft"));
+                host.state.pending_permission = None;
+            }
+            _ => {
+                host.handle_terminal_event(Event::Paste("no\ncommand".into()))
+                    .await;
+            }
+        }
+        assert!(host.state.history_review().is_none(), "{change}");
+        if host.state.selected_prompt_history() == Some(crate::tui::palette::PromptHistory::Draft) {
+            transcript_key(&mut host, KeyCode::Enter).await;
+        }
+        assert_eq!(host.state.composer.text(), "local recall", "{change}");
+        assert!(host.state.composer.has_recall_draft());
+        if !host.state.overlay.is_none() {
+            transcript_key(&mut host, KeyCode::Esc).await;
+        }
+        search_transcript(&mut host, RETURN_DRAFT).await;
+        fork_picker::draw(&mut host, 120, 33);
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "private draft", "{change}");
+        assert!(host.active_job.is_none());
+        host.runtime.shutdown().await;
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn palette_return_rejects_changed_owners_and_never_reopens_a_typed_command() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    for case in [
+        "checkout",
+        "session",
+        "profile",
+        "epoch",
+        "same text",
+        "cursor",
+        "mini",
+        "batch",
+        "model",
+        "owner",
+        "reopened",
+    ] {
+        let mut host = test_host(&fixture).await;
+        browse_prompt(&mut host).await;
+        search_transcript(&mut host, RETURN_DRAFT).await;
+        fork_picker::draw(&mut host, 112, 31);
+        assert!(host
+            .state
+            .history_review()
+            .is_some_and(|(_, choice)| choice == crate::tui::palette::PromptHistory::Draft));
+        match case {
+            "checkout" => host.checkout_owner = Arc::new(()),
+            "session" => host.state.session_id = Some(Uuid::new_v4()),
+            "profile" => {
+                host.state.keymap =
+                    serde_json::from_str(r#"{"prompt.history.next":"none"}"#).unwrap()
+            }
+            "epoch" => host.state.transcript_epoch += 1,
+            "same text" => host.state.composer.set_text("local recall"),
+            "cursor" => host.state.composer.move_left(),
+            "mini" => host.state.mini_replay = Some(2),
+            "batch" => {
+                fixture.write_workspace_file("new.pdf", "%PDF-1.7\nPRIVATE\n%%EOF");
+                host.state
+                    .pending_files
+                    .append(&fixture.workspace.join("new.pdf"))
+                    .unwrap();
+            }
+            "model" => host.state.model_id = "replaced".into(),
+            "owner" => host.active_agent = Some("another".into()),
+            _ => {
+                host.state.close_overlay();
+                host.state.open_palette();
+                host.state.edit_palette_query(Some(RETURN_DRAFT));
+                fork_picker::draw(&mut host, 112, 31);
+            }
+        }
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "local recall", "{case}");
+        assert!(host.active_job.is_none());
+        host.runtime.shutdown().await;
+    }
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    host.state.composer.record_prompt("history item");
+    host.state.handle_paste("/new");
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Up,
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+    assert_eq!(host.state.composer.text(), "history item");
+    fork_picker::draw(&mut host, 112, 31);
+    host.state.picker_barrier = false;
+    search_transcript(&mut host, RETURN_DRAFT).await;
+    fork_picker::draw(&mut host, 112, 31);
+    transcript_key(&mut host, KeyCode::Enter).await;
+    transcript_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "/new");
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.session_id, id);
+    assert!(host.active_job.is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn palette_return_guidance_survives_a_shadowed_next_key_and_no_extra_palette_alias() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "prompt.history.next":false,
+        "session.list":"ctrl+down",
+        "command.palette.show":false
+    }}"#,
+    )
+    .unwrap();
+    let help = host
+        .state
+        .keymap
+        .help_group("Ctrl+↑ / ↓", "Previous / next sent prompt here");
+    assert_eq!(help.0, "Ctrl+P");
+    assert!(help.1.contains(RETURN_DRAFT));
+    assert!(help.1.contains("prompt history"));
+    browse_prompt(&mut host).await;
+    assert!(host.state.request_editor(false).is_empty());
+    assert!(host
+        .state
+        .restore_blocked()
+        .unwrap()
+        .contains("Ctrl+P → Return to draft"));
+    let warning = fork_picker::draw(&mut host, 112, 29);
+    assert!(warning.contains("Ctrl+P → Return to draft") && !warning.contains("↓ before"));
+    prepare_queue_job(&mut host);
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('q'),
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+    let Some(TranscriptEntry::Notice { text, .. }) = host.state.transcript.last() else {
+        panic!("expected return hint")
+    };
+    assert_eq!(text, "Use Ctrl+P → Return to draft first.");
+    search_transcript(&mut host, RETURN_DRAFT).await;
+    fork_picker::draw(&mut host, 112, 29);
+    transcript_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "private draft");
+    assert!(host.state.busy && host.state.queued().is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn palette_history_ids_precede_project_commands_and_keep_live_navigation_distinct() {
+    use crate::tui::palette::PromptHistory::{Next, Previous};
+    let provider = MockAnthropic::start().await;
+    for mini in [None, Some(12)] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini;
+        host.state.view.mouse_capture = false;
+        browse_prompt(&mut host).await;
+        // Custom command names permit underscores but not periods. Both
+        // legacy IDs can therefore collide with a real project command.
+        for name in ["prompt_history_previous", "prompt_history_next"] {
+            let mut item = SlashCommand::builtin(BuiltinCommand::Help);
+            item.kind = SlashCommandKind::Custom;
+            item.name = name.into();
+            item.template = Some("private template".into());
+            host.state.commands.push(item);
+        }
+        host.state.keymap =
+            serde_json::from_str(r#"{"prompt.history.previous":"f5","prompt.history.next":"f6"}"#)
+                .unwrap();
+        for (query, step, label) in [
+            ("prompt_history_previous", Previous, "F5"),
+            ("prompt_history_next", Next, "F6"),
+            ("prompt.hist", Next, "F6"),
+            ("prompt_history_pre", Previous, "F5"),
+        ] {
+            search_transcript(&mut host, query).await;
+            let menu = menu(&host);
+            let row = menu
+                .rows
+                .iter()
+                .find(|row| row.prompt_history() == Some(step))
+                .unwrap();
+            if query.ends_with("previous") || query.ends_with("next") {
+                assert_eq!(menu.rows[0].prompt_history(), Some(step));
+                assert!(menu.rows.iter().any(|row| row.command == query));
+            }
+            assert_eq!(row.shortcut_hint(&host.state), label);
+            let view = fork_picker::draw(&mut host, 112, 31);
+            assert!(view.contains(label) && !view.contains("private template"));
+            transcript_key(&mut host, KeyCode::Esc).await;
+        }
+        for query in ["Previous prompt", "Next prompt"] {
+            search_transcript(&mut host, query).await;
+            assert_eq!(menu(&host).rows[0].title, query);
+            assert!(host.state.selected_prompt_history().is_none());
+            transcript_key(&mut host, KeyCode::Esc).await;
+        }
+        host.state.keymap = serde_json::from_str(
+            r#"{"keybinds":{"prompt.history.previous":false,"prompt.history.next":false,
+                "model.list":"ctrl+up","session.list":"ctrl+down"}}"#,
+        )
+        .unwrap();
+        for query in ["prompt.history.previous", "prompt.history.next"] {
+            search_transcript(&mut host, query).await;
+            assert!(menu(&host).rows[0].prompt_history().is_some());
+            assert!(menu(&host).rows.iter().all(|row| row.command != query));
+            assert!(menu(&host).rows[0].shortcut_hint(&host.state).is_empty());
+            transcript_key(&mut host, KeyCode::Esc).await;
+        }
+        assert_eq!(host.state.composer.text(), "local recall");
+        assert!(host.active_job.is_none());
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn palette_history_paint_never_retargets_between_steps_or_owners() {
+    use crate::tui::palette::PromptHistory::{Next, Previous};
+    let provider = MockAnthropic::start().await;
+    for cause in [
+        "swap",
+        "append",
+        "replace",
+        "checkout",
+        "unpainted",
+        "repeat",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.composer.record_prompt("older candidate");
+        browse_prompt(&mut host).await;
+        search_transcript(&mut host, "prompt history").await;
+        let Overlay::Palette(menu) = &mut host.state.overlay else {
+            unreachable!()
+        };
+        let index = menu
+            .rows
+            .iter()
+            .position(|row| row.prompt_history() == Some(Previous))
+            .unwrap();
+        let other = menu
+            .rows
+            .iter()
+            .position(|row| row.prompt_history() == Some(Next))
+            .unwrap();
+        menu.selected = index;
+        if cause != "unpainted" {
+            fork_picker::draw(&mut host, 112, 31);
+            assert!(host
+                .state
+                .history_review()
+                .is_some_and(|(_, step)| step == Previous));
+        }
+        let mut key = KeyEvent::from(KeyCode::Enter);
+        match cause {
+            "swap" => {
+                let Overlay::Palette(menu) = &mut host.state.overlay else {
+                    unreachable!()
+                };
+                menu.rows.swap(index, other);
+                assert!(host.state.history_review().is_none());
+            }
+            "append" => host.state.composer.record_prompt("newer candidate"),
+            "replace" => host.state.composer.record_prompt("local recall"),
+            "checkout" => host.checkout_owner = Arc::new(()),
+            "repeat" => key.kind = KeyEventKind::Repeat,
+            _ => assert!(host.state.history_review().is_none()),
+        }
+        host.handle_terminal_event(Event::Key(key)).await;
+        assert_eq!(host.state.composer.text(), "local recall", "{cause}");
+        assert!(host.state.composer.has_recall_draft());
+        assert!(host.active_job.is_none());
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

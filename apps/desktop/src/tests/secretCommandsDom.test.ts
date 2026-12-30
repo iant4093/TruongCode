@@ -218,6 +218,20 @@ describe('composer credential actions', () => {
     expectLocal();
   });
 
+  it('keeps the no-arguments rule when a setup alias has placeholders or model overrides', async () => {
+    commands = [{
+      name: 'secret', builtin: false, template: 'Explain $ARGUMENTS', model: 'other', description: 'Custom', hint: null,
+    }];
+    await mount();
+    await type('/secret');
+    await key('Enter');
+    expect(field().value).toBe('Explain $ARGUMENTS');
+    await type('/secret DEPLOY_TOKEN inline-private');
+    await key('Enter');
+    expect(field('#secret-name').value).toBe('DEPLOY_TOKEN');
+    expectLocal();
+  });
+
   it('keeps an existing template accessible but never forwards slash arguments to it', async () => {
     commands = [{ name: 'secret', builtin: false, template: 'Custom prefill', description: 'Custom', hint: null }];
     await mount();

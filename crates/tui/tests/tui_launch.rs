@@ -629,3 +629,33 @@ fn mini_explains_redirected_input_and_refuses_to_run_a_pipe_without_terminal_out
         assert!(db.list_sessions().unwrap().is_empty());
     }
 }
+
+#[test]
+fn missing_named_launch_needs_a_prompt_and_never_forks_a_missing_source() {
+    let lab = tempdir().unwrap();
+    for args in [
+        &["--session", "ses_missing"][..],
+        &["tui", "-s", "ses_missing"],
+        &["mini", "--session", "ses_missing"],
+    ] {
+        let output = launch_command(lab.path())
+            .current_dir(lab.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains("Named session not found") && error.contains("--prompt"),
+            "{error}"
+        );
+    }
+    let fork = selection_error(lab.path(), &["tui", "-s", "ses_missing", "--fork"], 1);
+    assert!(fork.contains("existing named session") && !fork.contains("PRIVATE_DRAFT"));
+    for invalid in ["ses_", "ses_../other", "ses_under score", "ses_a/b"] {
+        let error = selection_error(lab.path(), &["mini", "-s", invalid], 2);
+        assert!(error.contains("invalid value"), "{error}");
+    }
+    assert_eq!(std::fs::read_dir(lab.path()).unwrap().count(), 0);
+}

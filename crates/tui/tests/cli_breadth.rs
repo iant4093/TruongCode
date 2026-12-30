@@ -528,7 +528,7 @@ fn help_and_parse_cover_every_new_subcommand() {
             to_opencode: false,
             include_recordings: false,
             session_flag: None,
-            session: Some(session_id),
+            session: Some(opencode_tui::cli::LaunchSession::Id(session_id)),
             output: Some(PathBuf::from("session.json")),
             json: true,
         }))

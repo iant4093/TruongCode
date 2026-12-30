@@ -56,6 +56,8 @@ pub use import::CheckedImport;
 pub(crate) mod history_profile;
 mod import_open;
 mod move_session;
+mod named_sessions;
+pub use named_sessions::{NamedSession, SessionName};
 mod prompt_failure;
 mod recording_export;
 mod request_draft;
@@ -125,6 +127,11 @@ pub enum StorageError {
     /// The referenced session row does not exist.
     #[error("session not found: {0}")]
     SessionNotFound(Uuid),
+    /// A requested name is already claimed, or is not a root in this workspace.
+    #[error(
+        "session name unavailable in this workspace. Check the project or choose a different name"
+    )]
+    SessionNameUnavailable,
     /// A session move was requested with an empty/blank target workspace path.
     #[error("workspace path cannot be empty")]
     InvalidWorkspacePath,
@@ -420,6 +427,7 @@ impl SqliteRepository {
         // frozen migration files stay untouched; `from_connection` runs on
         // every open (including in-memory test databases).
         crate::session_agents::ensure_table(&connection)?;
+        named_sessions::ensure_table(&connection)?;
         crate::session_effort::ensure_table(&connection)?;
         crate::archive::ensure_table(&connection)?;
         crate::auxiliary::ensure_table(&mut connection)?;
@@ -614,7 +622,7 @@ impl SqliteRepository {
         agent: Option<&str>,
         directory: Option<&str>,
     ) -> Result<SessionRecord, StorageError> {
-        self.create_configured_session(new, agent, directory, None)
+        self.create_configured_session(new, agent, directory, None, None)
     }
 
     /// Commit a reviewed primary chat, directory and explicit effort together.
@@ -629,7 +637,7 @@ impl SqliteRepository {
         effective_model: &str,
         effort: Option<ReasoningEffort>,
     ) -> Result<SessionRecord, StorageError> {
-        self.create_configured_session(new, agent, directory, Some((effective_model, effort)))
+        self.create_configured_session(new, agent, directory, Some((effective_model, effort)), None)
     }
 
     fn create_configured_session(
@@ -638,9 +646,10 @@ impl SqliteRepository {
         agent: Option<&str>,
         directory: Option<&str>,
         selection: Option<(&str, Option<ReasoningEffort>)>,
+        name: Option<&SessionName>,
     ) -> Result<SessionRecord, StorageError> {
         if new.parent_id.is_some()
-            && (agent.is_some() || directory.is_some() || selection.is_some())
+            && (agent.is_some() || directory.is_some() || selection.is_some() || name.is_some())
         {
             return Err(StorageError::InvalidData {
                 column: "parent_id",
@@ -656,6 +665,9 @@ impl SqliteRepository {
             ensure_session_exists(&transaction, parent_id)?;
         }
         insert_session_row(&transaction, &record)?;
+        if let Some(name) = name {
+            name.claim(&transaction, record.id)?;
+        }
         if let Some(agent) = agent {
             transaction
                 .prepare(
@@ -1303,6 +1315,14 @@ impl SqliteRepository {
         // move a descendant or add a child between validation and the cascade.
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::delete_checked_tree(tx, id, workspace)
+    }
+
+    fn delete_checked_tree(
+        tx: rusqlite::Transaction<'_>,
+        id: Uuid,
+        workspace: &str,
+    ) -> Result<Option<i64>, StorageError> {
         let id = id.to_string();
         let (total, local): (i64, i64) = tx.query_row(
             "WITH RECURSIVE tree(id, workspace_path) AS (

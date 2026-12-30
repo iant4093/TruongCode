@@ -870,7 +870,16 @@ impl AppState {
         let warning =
             if self.session_id != Some(session) || self.followups.active != Some((session, job)) {
                 if self.queued().is_some() {
-                    "Queue paused. Review with Ctrl+X Q or restore with Ctrl+K."
+                    // Queueing requires a nonempty draft, so Ctrl+K cannot
+                    // restore an item here without first clearing the draft.
+                    if let Some(key) = self.queue_review_hint(session) {
+                        self.push_notice(
+                            NoticeKind::Warning,
+                            format!("Queue paused. Review with {key}."),
+                        );
+                        return;
+                    }
+                    "Queue paused. Your draft was kept."
                 } else {
                     "Only a running chat can accept follow-ups. Your draft was kept."
                 }

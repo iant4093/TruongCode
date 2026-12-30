@@ -14,7 +14,7 @@ use std::{
 
 // The picker and the final export make separate, short reads. A
 // closed WAL database must not grow journal files because it was read.
-fn verified_reader(path: &Path) -> Result<Option<(Snapshot, Connection)>, StorageError> {
+pub(super) fn verified_reader(path: &Path) -> Result<Option<(Snapshot, Connection)>, StorageError> {
     let Some((snapshot, db)) = Snapshot::open(path)? else {
         return Ok(None);
     };
@@ -109,10 +109,38 @@ impl ExportReader {
         path: &Path,
         id: uuid::Uuid,
     ) -> Result<Option<(Self, SessionRecord)>, StorageError> {
+        Self::select(path, |db| super::select_session(db, id))
+    }
+
+    /// Export an explicit launch name in the active project. A profile
+    /// predating launch names is a miss, never a reason to migrate it.
+    pub fn by_name(
+        path: &Path,
+        name: &super::SessionName,
+        workspace: &str,
+    ) -> Result<Option<(Self, SessionRecord)>, StorageError> {
+        if workspace.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        Self::select(path, |db| {
+            if !db.table_exists(None, "session_names")? {
+                return Ok(None);
+            }
+            match name.lookup(db, workspace) {
+                Err(StorageError::SessionNameUnavailable) => Ok(None),
+                result => result,
+            }
+        })
+    }
+
+    fn select(
+        path: &Path,
+        lookup: impl FnOnce(&Connection) -> Result<Option<SessionRecord>, StorageError>,
+    ) -> Result<Option<(Self, SessionRecord)>, StorageError> {
         let Some((snapshot, db)) = verified_reader(path)? else {
             return Ok(None);
         };
-        let session = super::select_session(&db, id)?;
+        let session = lookup(&db)?;
         snapshot.verify(&db)?;
         Ok(session.map(|session| {
             (
@@ -490,6 +518,77 @@ mod tests {
             explicit.materialize(|db| db.get_session(row.id)).unwrap(),
             Some(after)
         );
+    }
+
+    #[test]
+    fn named_export_stays_on_the_original_committed_row_and_never_creates_a_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("session#%2f.db");
+        let name = "ses_named".parse().unwrap();
+        let read = || ExportReader::by_name(&path, &name, "here");
+        assert!(read().unwrap().is_none());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        let repo = SqliteRepository::open(&path).unwrap();
+        let row = repo
+            .create_named_session(
+                &NewSession::new("here", "model").with_title("original"),
+                None,
+                &name,
+            )
+            .unwrap();
+        repo.set_session_archived(row.id, true).unwrap();
+        let other = create(&repo, "newer");
+        assert!(ExportReader::by_name(&path, &name, "elsewhere")
+            .unwrap()
+            .is_none());
+        let (reader, before) = read().unwrap().unwrap();
+        assert_eq!(before, row);
+        repo.lock()
+            .unwrap()
+            .execute(
+                "UPDATE session_names SET session_id=?1",
+                [other.id.to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            reader.materialize(|db| db.get_session(before.id)).unwrap(),
+            Some(row)
+        );
+        assert_eq!(read().unwrap().unwrap().1, other);
+        drop(repo);
+        let bytes = fs::read(&path).unwrap();
+        let (reader, selected) = read().unwrap().unwrap();
+        assert_eq!(selected, other);
+        assert_eq!(
+            reader
+                .materialize(|db| db.get_session(selected.id))
+                .unwrap(),
+            Some(other)
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn named_export_never_adds_a_name_table_to_a_legacy_store() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("legacy.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let row = create(&repo, "ses_missing");
+        repo.lock()
+            .unwrap()
+            .execute("DROP TABLE session_names", [])
+            .unwrap();
+        drop(repo);
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            ExportReader::by_name(&path, &"ses_missing".parse().unwrap(), "here")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(ExportReader::by_id(&path, row.id).unwrap().unwrap().1, row);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[test]

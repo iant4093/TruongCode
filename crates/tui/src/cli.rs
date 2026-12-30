@@ -5,7 +5,7 @@
 //! ```text
 //! opencode-rs [tui] [directory] [-c | -s <uuid>] [--fork] [-p <prompt>] [-m <model>] [--agent <name>]
 //! opencode-rs run ["<prompt>"] [--stdin] [--context-file <path>]... [--file <path>]...
-//!                 [--continue|-c | --session <uuid>] [--fork] [--worktree[=name]]
+//!                 [--continue|-c | --session <uuid|ses_NAME>] [--fork] [--worktree[=name]]
 //!                 [--ephemeral | --title <text>] [--archived] [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes]
 //!                 [--on-denial <fail|continue>] [--json | --format <default|text|transcript|json|opencode>] [--thinking]
 //! opencode-rs sessions [--json] [--full] [--archived] [--search <query> [--search-offset <n>]] [--limit <n>]
@@ -47,9 +47,12 @@
 //! always written to stderr. Tracing logs go to
 //! `${XDG_STATE_HOME:-~/.local/state}/opencode-rs/debug.log`, never stdout.
 //!
+//! A local name such as `ses_review` can create a chat with its first prompt.
+//! The name continues to select the same UUID until that chat is deleted.
+//!
 //! T93 adds terminal continuation and credential management: `run --continue`
 //! (most recently updated unarchived top-level session in the current workspace) or
-//! `run --session <uuid>` (a specific top-level session of this workspace)
+//! `run --session <uuid|ses_NAME>` (a specific top-level session of this workspace)
 //! loads the stored history through the same runtime/runner path as a fresh
 //! run, appends the new user prompt, runs the turn, and touches the session's
 //! `updated_at`; `--agent <name>` selects a loaded custom primary agent for
@@ -139,6 +142,7 @@ mod export_pick;
 mod final_output;
 pub(crate) mod highlights;
 mod interactive;
+mod launch_session;
 mod logging;
 pub use logging::LogLevel;
 mod masked;
@@ -152,6 +156,7 @@ mod references;
 mod run_title;
 mod session_pager;
 pub use interactive::{InteractiveArgs, MiniArgs};
+pub use launch_session::LaunchSession;
 pub mod doctor;
 pub mod history;
 pub mod inventory;
@@ -450,14 +455,17 @@ pub struct RunArgs {
     /// With --format opencode, resuming without --fork ignores --archived.
     #[arg(long)]
     pub archived: bool,
-    /// Continue a top-level session UUID belonging to this workspace.
+    /// Continue a session by UUID or local name in this workspace.
+    ///
+    /// An unused name such as ses_review starts a new chat. Repeat the
+    /// same name to continue it. Missing UUIDs never create a chat.
     #[arg(
         short = 's',
         long,
-        value_name = "UUID",
+        value_name = "UUID|ses_NAME",
         conflicts_with = "continue_session"
     )]
-    pub session: Option<Uuid>,
+    pub session: Option<LaunchSession>,
     /// Catalog ID or provider/ID, optionally followed by #variant.
     ///
     /// Exact catalog IDs take priority. Select #minimal, #low, #medium, #high,
@@ -603,13 +611,13 @@ pub struct UndoArgs {
 /// `opencode-rs export [session | --pick] [-o <file>] [--include-recordings] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ExportArgs {
-    /// Session UUID to export. Without a picker or ID, use the most recently
-    /// updated active top-level chat in the current workspace.
+    /// Session UUID or a local name such as ses_review in this workspace.
+    /// Without a picker or ID, use the most recently updated active chat.
     #[arg(conflicts_with = "session_flag")]
-    pub session: Option<Uuid>,
-    /// Explicit alternative to a positional session UUID.
-    #[arg(long = "session", short = 's', value_name = "UUID")]
-    pub session_flag: Option<Uuid>,
+    pub session: Option<LaunchSession>,
+    /// Explicit alternative to a positional session UUID or local name.
+    #[arg(long = "session", short = 's', value_name = "UUID|ses_NAME")]
+    pub session_flag: Option<LaunchSession>,
     /// Choose from up to 50 recent active chats in this workspace.
     /// Uses interactive stdin and stderr. Stdout remains available for JSON.
     #[arg(long, conflicts_with_all = ["session", "session_flag"])]
@@ -1529,7 +1537,9 @@ const DENIAL_OUTPUT_CONFLICT: &str =
 
 impl RunArgs {
     fn resumes_parent(&self) -> bool {
-        !self.fork && (self.continue_session || self.session.is_some())
+        // A name may be new. Check creation flags for that case after
+        // looking up the current workspace, before any provider setup.
+        !self.fork && (self.continue_session || matches!(self.session, Some(LaunchSession::Id(_))))
     }
 
     fn ignores_creation_options(&self) -> bool {
@@ -1552,17 +1562,22 @@ impl RunArgs {
         }
         let mode = CliMode::requested(self.mode, self.agent.as_deref())?;
         if self.resumes_parent() && !self.ignores_creation_options() {
-            if self.archived {
-                return Err(FlagError::new("archived", "--archived only applies to new sessions and forks. Use session archive <UUID> for an existing session."));
-            }
-            if self.title.is_some() {
-                return Err(FlagError::new(
-                    "title",
-                    "--title only applies to new sessions. Use --fork to name a copy.",
-                ));
-            }
+            self.check_resumed_flags()?;
         }
         Ok(mode)
+    }
+
+    fn check_resumed_flags(&self) -> Result<(), FlagError> {
+        if self.archived {
+            return Err(FlagError::new("archived", "--archived only applies to new sessions and forks. Use session archive <UUID> for an existing session."));
+        }
+        if self.title.is_some() {
+            return Err(FlagError::new(
+                "title",
+                "--title only applies to new sessions. Use --fork to name a copy.",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_prompt(&self, attached: bool, output_requested: bool) -> Result<(), FlagError> {
@@ -1709,11 +1724,20 @@ async fn run_command(
         resolve_continued_session(
             options.repository.as_ref(),
             &workspace_key,
-            args.session,
+            args.session.as_ref(),
             args.continue_session,
             args.fork,
+            true,
         )?
     };
+    if existing.is_some() && !args.fork && matches!(args.session, Some(LaunchSession::Named(_))) {
+        if args.format == Some(RunFormat::OpenCode) {
+            args.title = None;
+            args.archived = false;
+        } else {
+            args.check_resumed_flags()?;
+        }
+    }
 
     let permission_mode = if args.yes {
         PermissionMode::AutoApprove
@@ -1865,11 +1889,30 @@ fn latest_continuation(
 fn resolve_continued_session(
     repository: Option<&SqliteRepository>,
     workspace_key: &str,
-    session_id: Option<Uuid>,
+    session: Option<&LaunchSession>,
     resume: bool,
     fork: bool,
+    can_create_named: bool,
 ) -> Result<Option<SessionRecord>, CliError> {
-    if let Some(id) = session_id {
+    if let Some(source) = session {
+        let id = match source {
+            LaunchSession::Id(id) => *id,
+            LaunchSession::Named(name) => {
+                let row = repository
+                    .map(|db| db.named_session(name, workspace_key))
+                    .transpose()?
+                    .flatten();
+                if row.is_none() && (fork || !can_create_named) {
+                    let message = if fork {
+                        "--fork requires an existing named session."
+                    } else {
+                        "Named session not found. Include --prompt with a message to start it."
+                    };
+                    return Err(CliError::Message(message.to_owned()));
+                }
+                return Ok(row);
+            }
+        };
         let repository = repository.ok_or(RuntimeError::SessionNotFound(id))?;
         let Some(session) = repository.get_session(id)? else {
             return Err(RuntimeError::SessionNotFound(id).into());
@@ -2499,9 +2542,10 @@ async fn execute_run(
             }
             session
         }
-        None => runtime.create_session_with_agent(
+        None => runtime.create_launch_session(
             args.title.as_deref().unwrap_or_default(),
             agent.as_deref(),
+            args.session.as_ref().and_then(LaunchSession::name),
         )?,
     };
     if args.archived {
@@ -4007,22 +4051,27 @@ fn explicit_or_latest_export(
     paths: &ConfigPaths,
     workspace_key: &str,
 ) -> Result<(opencode_storage::repository::ExportReader, SessionRecord), CliError> {
-    let Some(id) = args.session.or(args.session_flag) else {
+    use opencode_storage::repository::ExportReader;
+    let Some(source) = args.session.as_ref().or(args.session_flag.as_ref()) else {
         return export_pick::latest(paths, workspace_key);
     };
-    // An explicit ID can also refer to archived chats, workers and other
-    // workspaces. It must never initialize a database just to look up a row.
-    let missing = || CliError::Message(format!("session `{id}` was not found"));
     let path = session::history_path(paths)?;
-    opencode_storage::repository::ExportReader::by_id(&path, id)
-        .map_err(|_| session::history_unavailable())?
-        .ok_or_else(missing)
+    // An explicit UUID may select a worker or another project. A launch
+    // name is only meaningful for a root in this workspace.
+    match source {
+        LaunchSession::Id(id) => ExportReader::by_id(&path, *id)
+            .map_err(|_| session::history_unavailable())?
+            .ok_or_else(|| CliError::Message(format!("session `{id}` was not found"))),
+        LaunchSession::Named(name) => ExportReader::by_name(&path, name, workspace_key)
+            .map_err(|_| session::history_unavailable())?
+            .ok_or_else(|| CliError::Message("Named session not found in this workspace.".into())),
+    }
 }
 
 async fn export_command(mut args: ExportArgs, mode: export_pick::Mode) -> Result<i32, CliError> {
     // Never dump the newest chat to a pipeline just because the script
     // omitted its ID. Refuse even before inspecting a file or database.
-    if args.to_opencode && args.session.or(args.session_flag).is_none() {
+    if args.to_opencode && args.session.is_none() && args.session_flag.is_none() {
         if !export_pick::interactive() {
             return Err(CliError::Message(
                 "Pass a session ID to --to-opencode in a script or choose a chat in a terminal."
@@ -4038,7 +4087,8 @@ async fn export_command(mut args: ExportArgs, mode: export_pick::Mode) -> Result
             .output
             .as_deref()
             .filter(|_| {
-                !args.sanitize && (args.pick || args.session.or(args.session_flag).is_some())
+                !args.sanitize
+                    && (args.pick || args.session.is_some() || args.session_flag.is_some())
             })
             .ok_or_else(|| {
                 CliError::Message(

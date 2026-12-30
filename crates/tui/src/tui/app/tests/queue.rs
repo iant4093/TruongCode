@@ -1856,6 +1856,186 @@ async fn session_undo_reviews_the_latest_waiting_line_only_at_its_exact_revision
     endpoint.shutdown();
 }
 
+fn queue_notice(host: &mut Host, message: &str) {
+    let Some(TranscriptEntry::Notice { text, .. }) = host.state.transcript.last() else {
+        panic!("missing queue notice")
+    };
+    assert_eq!(text, message);
+    assert!(display(host, 128, 32).contains(message), "{message}");
+}
+
+#[tokio::test]
+async fn queue_recovery_keys_review_the_paused_queue_without_replacing_an_occupied_draft() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    for mini in [None, Some(12)] {
+        for (profile, key) in [
+            (r#"{}"#, "Ctrl+X Q"),
+            (r#"{"leader":"f11"}"#, "F11 Q"),
+            (r#"{"session.queued_prompts":"f5"}"#, "F5"),
+            (
+                r#"{"session.queued_prompts":"none"}"#,
+                "Ctrl+P → Review queued prompts",
+            ),
+            (
+                r#"{"keybinds":{"leader":false}}"#,
+                "Ctrl+P → Review queued prompts",
+            ),
+            (
+                r#"{"session.list":"<leader>q"}"#,
+                "Ctrl+P → Review queued prompts",
+            ),
+        ] {
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini;
+            host.state.keymap = serde_json::from_str(profile).unwrap();
+            prepare_steer_job(&mut host);
+            queue_text(&mut host, "kept in this queue").await;
+            host.state.followups.pause();
+            queue_text(&mut host, "local draft").await;
+            queue_notice(&mut host, &format!("Queue paused. Review with {key}."));
+            match key {
+                "Ctrl+X Q" => workspace_shortcut(&mut host, 'q').await,
+                "F11 Q" => {
+                    physical_key(&mut host, KeyCode::F(11), KeyModifiers::NONE).await;
+                    physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::NONE).await;
+                }
+                "F5" => physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await,
+                _ => {
+                    ctrl_key(&mut host, 'p').await;
+                    host_type(&mut host, "Review queued prompts").await;
+                    assert!(display(&mut host, 120, 30).contains("Review queued prompts"));
+                    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+                }
+            }
+            assert!(
+                display(&mut host, 120, 30).contains("Queued prompts"),
+                "{profile}"
+            );
+            assert_eq!(host.state.composer.text(), "local draft");
+            assert_eq!(waiting(&host), ["kept in this queue"]);
+            assert!(!host.state.followups.running(host.session_id));
+            host.runtime.shutdown().await;
+        }
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn queue_recovery_keys_keep_mid_line_slash_filters_and_hide_missing_commands() {
+    use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    for (profile, key) in [
+        (r#"{"session.queued_prompts":"f5"}"#, "F5"),
+        (
+            r#"{"session.list":"<leader>q"}"#,
+            "Ctrl+P → Review queued prompts",
+        ),
+    ] {
+        let mut host = test_host(&fixture).await;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        prepare_steer_job(&mut host);
+        queue_text(&mut host, "current queue row").await;
+        host_type(&mut host, "/queue search").await;
+        host_key_plain(&mut host, KeyCode::Left).await;
+        let cursor = host.state.composer.cursor();
+        assert_eq!(cursor, 12);
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        queue_notice(
+            &mut host,
+            &format!("Move to the end of the draft or use {key}."),
+        );
+        assert_eq!(host.state.composer.text(), "/queue search");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        host.state
+            .commands
+            .retain(|row| row.kind != SlashCommandKind::Builtin(BuiltinCommand::Queue));
+        assert!(host.state.queue_review_hint(host.session_id).is_none());
+        assert_eq!(waiting(&host), ["current queue row"]);
+        assert!(host.state.followups.running(host.session_id));
+        host.runtime.shutdown().await;
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn queue_recovery_keys_keep_staged_files_and_never_assume_a_slash_command() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(r#"{"keybinds":{"leader":false}}"#).unwrap();
+    prepare_queue_job(&mut host);
+    queue_text(&mut host, "waiting").await;
+    let id = host.session_id;
+    assert_eq!(host.state.queue_review_hint(id).as_deref(), Some("/queue"));
+    assert!(host.state.queue_review_hint(Uuid::new_v4()).is_none());
+    fixture.write_workspace_file("staged.pdf", "%PDF-1.7\nlocal\n%%EOF");
+    host.state
+        .pending_files
+        .append(&fixture.workspace.join("staged.pdf"))
+        .unwrap();
+    let batch = host.state.pending_files.batch_id();
+    assert_eq!(
+        host.state.queue_review_hint(id).as_deref(),
+        Some("Ctrl+P → Review queued prompts")
+    );
+    ctrl_key(&mut host, 'p').await;
+    host_type(&mut host, "Review queued prompts").await;
+    assert!(display(&mut host, 120, 30).contains("Review queued prompts"));
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert!(display(&mut host, 120, 30).contains("Queued prompts"));
+    assert!(host.state.queue_review_hint(id).is_none());
+    assert!(host.state.has_files());
+    assert_eq!(host.state.pending_files.batch_id(), batch);
+    assert_eq!(waiting(&host), ["waiting"]);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn queue_recovery_keys_recall_the_original_draft_without_queueing_history() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    for (profile, key, code, mods) in [
+        (r#"{}"#, "Down", KeyCode::Down, KeyModifiers::NONE),
+        (
+            r#"{"prompt.history.next":"f5"}"#,
+            "F5",
+            KeyCode::F(5),
+            KeyModifiers::NONE,
+        ),
+        (
+            r#"{"prompt.history.next":"none"}"#,
+            "Ctrl+Down",
+            KeyCode::Down,
+            KeyModifiers::CONTROL,
+        ),
+    ] {
+        let mut host = test_host(&fixture).await;
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        prepare_steer_job(&mut host);
+        host.state.composer.record_prompt("already sent");
+        host.state.composer.set_text("keep this draft");
+        physical_key(&mut host, KeyCode::Up, KeyModifiers::CONTROL).await;
+        assert_eq!(host.state.composer.text(), "already sent");
+        display(&mut host, 120, 28);
+        physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+        queue_notice(
+            &mut host,
+            &format!("Return to your draft with {key} first."),
+        );
+        physical_key(&mut host, code, mods).await;
+        assert_eq!(host.state.composer.text(), "keep this draft");
+        assert!(waiting(&host).is_empty());
+        host.runtime.shutdown().await;
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
 #[tokio::test]
 async fn disabled_queued_prompt_shortcuts_leave_no_append_ticket_or_stale_confirm() {
     let endpoint = MockAnthropic::start().await;
@@ -3980,6 +4160,39 @@ mod pending_steers {
     }
 
     #[tokio::test]
+    async fn queue_recovery_keys_point_to_the_parked_steer_even_without_a_leader() {
+        for (mini, profile, key) in [
+            (None, r#"{"session.queued_prompts":"f5"}"#, "F5"),
+            (Some(12), r#"{"keybinds":{"leader":false}}"#, "/queue"),
+        ] {
+            let (_fixture, mut host, endpoint, release) = held_turn().await;
+            host.state.mini_replay = mini;
+            host.state.keymap = serde_json::from_str(profile).unwrap();
+            direct(&mut host, "only the paused steer").await;
+            open(&mut host).await;
+            press(&mut host, plain(KeyCode::F(8))).await;
+            queue_notice(
+                &mut host,
+                &format!("Steer withdrawn. Review the paused prompt with {key}."),
+            );
+            assert_eq!(host.runner.pending_steers(), 0);
+            if key == "F5" {
+                press(&mut host, plain(KeyCode::F(5))).await;
+            } else {
+                host_type(&mut host, "/queue").await;
+                press(&mut host, plain(KeyCode::Enter)).await;
+            }
+            assert!(display(&mut host, 110, 28).contains("Queued prompts"));
+            assert_eq!(waiting(&host), ["only the paused steer"]);
+            assert!(host.state.composer.is_empty());
+            release.send(()).unwrap();
+            next_turn(&mut host).await;
+            assert_eq!(endpoint.turn_requests().len(), 1);
+            endpoint.shutdown();
+        }
+    }
+
+    #[tokio::test]
     async fn a_withdrawn_queue_receipt_stays_in_its_original_paused_slot() {
         let (_fixture, mut host, endpoint, release) = held_turn().await;
         for text in ["first", "keep this one", "last"] {
@@ -6000,6 +6213,54 @@ mod append {
             assert!(!host.state.followups.running(session), "{case}");
             assert!(host.state.composer.history().is_empty());
         }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn queue_recovery_keys_on_blocked_undo_never_target_a_different_queue() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        prepare_steer_job(&mut host);
+        queue_text(&mut host, "appended").await;
+        host.state.composer.set_text("unchanged");
+        workspace_shortcut(&mut host, 'q').await;
+        assert!(display(&mut host, 112, 28).contains("Ctrl+U Append"));
+        ctrl_key(&mut host, 'u').await;
+        display(&mut host, 112, 28);
+        let session = host.session_id;
+        host.state.session_id = Some(Uuid::new_v4());
+        undo(&mut host).await;
+        queue_notice(
+            &mut host,
+            "Can't return this prompt to the paused queue. Draft kept.",
+        );
+        host.state.session_id = Some(session);
+        let mut fresh = crate::tui::state::Composer::default();
+        for n in 0..5 {
+            let pending = fresh.take_accepted_steer(format!("waiting {n}"));
+            host.state.followups.park_withdrawn(session, pending);
+        }
+        host.state.keymap = serde_json::from_str(r#"{"session.queued_prompts":"f6"}"#).unwrap();
+        undo(&mut host).await;
+        queue_notice(
+            &mut host,
+            "Can't return this prompt to the paused queue. Draft kept. Check F6 before undoing.",
+        );
+        physical_key(&mut host, KeyCode::F(6), KeyModifiers::NONE).await;
+        assert!(display(&mut host, 120, 30).contains("Queued prompts"));
+        assert_eq!(host.state.composer.text(), "unchanged\n\nappended");
+        assert_eq!(
+            waiting(&host),
+            [
+                "waiting 0",
+                "waiting 1",
+                "waiting 2",
+                "waiting 3",
+                "waiting 4"
+            ]
+        );
         assert!(endpoint.turn_requests().is_empty());
         endpoint.shutdown();
     }

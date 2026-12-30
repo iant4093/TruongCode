@@ -48,6 +48,9 @@ impl Receipt {
 
 #[derive(Clone, Default)]
 pub(super) struct Prompts {
+    // An append or replacement can change a palette step's destination
+    // even when the editor and the foreground job are unchanged.
+    revision: Arc<()>,
     text: Vec<String>,
     // An entry is eligible for keyboard recall only when it was sent from
     // this chat's interactive composer. Keep its original presentation marks.
@@ -116,6 +119,7 @@ impl Prompts {
         {
             return;
         }
+        self.revision = Arc::new(());
         let marks = marks.map(Arc::new);
         if self.text.last().is_some_and(|last| last == prompt) {
             if let Some(previous) = self.local.last_mut() {
@@ -151,11 +155,6 @@ impl Composer {
 
     pub(in crate::tui) fn inherit_prompt(&mut self, prompt: &str) {
         self.history.push(prompt, None);
-    }
-
-    #[cfg(test)]
-    pub(in crate::tui) fn has_prompt_history(&self) -> bool {
-        self.history.local.iter().any(Option::is_some)
     }
 
     #[cfg(test)]
@@ -287,6 +286,18 @@ impl Composer {
         self.edit = saved.edit;
         self.cursor = saved.cursor;
         true
+    }
+
+    pub(in crate::tui) fn history_revision(&self) -> Weak<()> {
+        Arc::downgrade(&self.history.revision)
+    }
+
+    pub(in crate::tui) fn has_prompt_history(&self) -> bool {
+        self.history.local.iter().any(Option::is_some)
+    }
+
+    pub(in crate::tui) fn recalling_prompt(&self) -> bool {
+        self.history_pos.is_some() && self.parked.is_some()
     }
 
     /// Previous programmatic history entry, preserving the in-progress draft.
@@ -428,6 +439,28 @@ impl AppState {
         true
     }
 
+    fn finish_recall(&mut self) {
+        // A recalled @reference is literal text. Never arm completion,
+        // a hidden review, an automatic file read or a slash command.
+        self.file_menu.reset();
+        self.close_overlay();
+        // Up may have just replaced a different draft. Down can restore
+        // that draft, including staged files. Drain buffered submission
+        // shortcuts until the new selection has reached the terminal.
+        self.picker_barrier |= !self.composer.is_empty() || self.has_files();
+    }
+
+    /// The checked palette decision returns to the parked editor directly.
+    /// No intervening sent prompts need to be exposed or reloaded.
+    pub(in crate::tui) fn return_to_draft(&mut self) {
+        if self.composer.move_history(true, None, false) {
+            self.finish_recall();
+            self.picker_barrier = true;
+            self.history_barrier = true;
+            self.suppress_repeat = true;
+        }
+    }
+
     pub(in crate::tui) fn recall_prompt(
         &mut self,
         next: bool,
@@ -477,14 +510,7 @@ impl AppState {
             self.composer.move_history(next, target, start)
         };
         if changed {
-            // A recalled @reference is literal text. Never arm completion,
-            // a hidden review, an automatic file read or a slash command.
-            self.file_menu.reset();
-            self.close_overlay();
-            // Up may have just replaced a different draft. Down can restore
-            // that draft, including staged files. Drain buffered submission
-            // shortcuts until the new selection has reached the terminal.
-            self.picker_barrier |= !self.composer.is_empty() || self.has_files();
+            self.finish_recall();
         } else if fallback_start {
             // Projected vertical motion already handled multi-row drafts
             // and selections. The first row of a wrapped draft can reach

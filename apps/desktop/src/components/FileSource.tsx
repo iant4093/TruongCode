@@ -13,10 +13,10 @@ import { HighlightedLine, useCodeHighlight } from './CodeTokens';
 import { beginSyntaxPointer, useSyntaxPaint } from '../lib/syntaxPointer';
 import { fileQuoteDetail, MAX_FILE_CONTEXT_CHARS, type QuoteDraft } from '../lib/messageQuotes';
 import { currentSourceComment, type SourceComment, type SourceCommentActions } from '../lib/sourceComments';
-import { SourceComments, useSourceFingerprint } from './SourceComments';
+import { SourceComments, useSourceFingerprint, type BeginSourceComment } from './SourceComments';
 import type { OutlineJump } from './FileOutline';
 import { getContextMenuRequest } from './ContextMenu';
-import { windowVisible } from '../lib/visibility';
+import { watchVisibility, windowVisible } from '../lib/visibility';
 import { useSourceSelection } from '../lib/sourceSelection';
 
 export interface FileContextActions {
@@ -652,6 +652,8 @@ export function FileSource({
     return () => { activeSelection.current = null; };
   }, [canAdd, selection, editingComment]);
   const notes = context?.comments?.items;
+  const beginComment = useRef<BeginSourceComment>(null);
+  const hasComments = !!context?.comments;
   const fingerprint = useSourceFingerprint(file, notes !== undefined, context?.comments?.reveal?.fingerprint);
   const markers = useMemo(() => {
     // Keep a stable identity on unannotated files so completing the digest
@@ -733,25 +735,125 @@ export function FileSource({
   const activeHit = highlight?.hits.at(highlight.current)?.line;
   const symbol = symbolJump?.file === file ? symbolJump.line : undefined;
 
+  function gutterLine(target: EventTarget | null) {
+    if (!(target instanceof HTMLButtonElement) || !target.matches('.file-viewer-ln') ||
+        !target.isConnected || target.closest('[hidden], [inert], [aria-hidden="true"]')) return 0;
+    const line = Number(target.parentElement?.dataset.line);
+    return sourceRow(root.current, line)?.querySelector('button') === target ? line : 0;
+  }
+  function gutterReady() {
+    const code = root.current;
+    return code?.isConnected && !code.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      interactive && !suspended && !editingComment && !composing.current &&
+      windowVisible() && !getContextMenuRequest() && currentSource?.() !== false &&
+      !Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"]')).some(d => !d.contains(code));
+  }
+  function sameGutterOwner() {
+    return gutterReady() && commentsReady?.() !== false && context?.comments?.project?.current() !== false;
+  }
+
+  // Keep native text selection and mouse hit testing. Capturing the pointer
+  // on the first number would retarget a release outside to that same button.
+  const cancelGutter = useRef<(() => void) | null>(null);
+  const skipGutterClick = useRef(false);
+  useLayoutEffect(() => () => cancelGutter.current?.(),
+    [file, cursor, selection, wrapLines, interactive, suspended, editingComment]);
+  useLayoutEffect(() => {
+    if (cancelGutter.current && !sameGutterOwner()) cancelGutter.current();
+  });
+  function pressGutter(event: React.PointerEvent<HTMLDivElement>) {
+    cancelGutter.current?.();
+    skipGutterClick.current = false;
+    // The open editor can reattach a draft via a click or Shift-click.
+    if (editingComment) return;
+    const button = event.target;
+    const first = gutterLine(button);
+    if (!first || event.pointerType !== 'mouse' || !event.isPrimary || event.button !== 0 ||
+        event.buttons !== 1 || event.ctrlKey || event.metaKey || event.altKey) return;
+    // A cancelled press can still generate a compatibility click.
+    skipGutterClick.current = true;
+    if (event.defaultPrevented || !sameGutterOwner()) return;
+    const { pointerId, clientY, shiftKey } = event;
+    const anchor = shiftKey ? selection?.anchor ?? cursor : first;
+    const controller = new AbortController();
+    const options = { capture: true, signal: controller.signal };
+    const cancel = () => {
+      controller.abort();
+      stopWatching();
+      cancelGutter.current = null;
+    };
+    const stopWatching = watchVisibility(cancel);
+    cancelGutter.current = cancel;
+    let movedTo: EventTarget | null = null;
+    window.addEventListener('pointermove', move => {
+      if (move.pointerId !== pointerId) return;
+      if (move.buttons !== 1) cancel();
+      // After scrolling, a different row can occupy the original pixel.
+      else if (movedTo || Math.abs(move.clientY - clientY) >= 3) movedTo = move.target;
+    }, options);
+    window.addEventListener('pointerup', up => {
+      if (up.pointerId !== pointerId) return;
+      cancel();
+      const target = up.target;
+      if (up.defaultPrevented || up.button !== 0 || up.buttons !== 0 || up.pointerType !== 'mouse' ||
+          !up.isPrimary || up.ctrlKey || up.metaKey || up.altKey || !sameGutterOwner() ||
+          gutterLine(button) !== first || !(target instanceof HTMLButtonElement)) return;
+      const next = gutterLine(target);
+      if (!next) return;
+      if (button === target) {
+        skipGutterClick.current = false;
+        return;
+      }
+      if (target !== movedTo || !document.hasFocus() || document.getSelection()?.isCollapsed === false ||
+          (document.activeElement !== button && document.activeElement !== document.body)) return;
+      setSelection({ anchor, focus: next, gutterFile: file });
+      setCursor(next);
+      target.focus({ preventScroll: true });
+    }, options);
+    window.addEventListener('pointerout', out => { if (!out.relatedTarget) cancel(); }, options);
+    window.addEventListener('blur', cancel, { signal: controller.signal });
+    for (const name of ['pointerdown', 'pointercancel', 'lostpointercapture', 'contextmenu', 'keydown']) {
+      window.addEventListener(name, cancel, options);
+    }
+  }
+
   // Handle the live owner at the region, without rebuilding memoized rows
   // every time the workbench replaces its callbacks.
-  function moveLine(event: React.KeyboardEvent<HTMLDivElement>) {
+  function gutterKey(event: React.KeyboardEvent<HTMLDivElement>) {
     const button = event.target;
     const arrow = event.key === 'ArrowUp' || event.key === 'ArrowDown';
-    if (!arrow && (event.shiftKey || !['PageUp', 'PageDown', 'Home', 'End'].includes(event.key))) return;
+    const comment = event.key === 'c' || event.key === 'C';
+    if (!arrow && event.shiftKey) return;
+    if (!arrow && !comment && !['PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) return;
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.getModifierState('AltGraph') ||
-        event.nativeEvent.isComposing || event.keyCode === 229 || composing.current ||
-        !(button instanceof HTMLButtonElement) || !button.matches('.file-viewer-ln') ||
-        !interactive || suspended || editingComment || !windowVisible() || getContextMenuRequest() ||
-        !button.isConnected || button.closest('[hidden], [inert], [aria-hidden="true"]') ||
-        currentSource?.() === false ||
-        Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"]')).some(d => !d.contains(button))) return;
-    const line = Number(button.parentElement?.dataset.line);
+        event.nativeEvent.isComposing || event.keyCode === 229 ||
+        !(comment ? sameGutterOwner() : gutterReady())) return;
+    const line = gutterLine(button);
     const active = document.activeElement;
     // A gutter click can leave focus on the body in WebKit. Keep existing
     // arrow extensions on that cursor, but never take over another control.
-    if (sourceRow(root.current, line)?.querySelector('button') !== button ||
-        (active !== button && !(arrow && active === document.body && line === cursor))) return;
+    if (!line || (active !== button && !(arrow && active === document.body && line === cursor))) return;
+    if (comment) {
+      const code = root.current;
+      const frame = code?.parentElement;
+      if (!code || !frame || event.repeat || !hasComments || !document.hasFocus() ||
+          !(button instanceof HTMLButtonElement) || getComputedStyle(button).visibility !== 'visible') return;
+      const view = frame.getBoundingClientRect();
+      const rect = button.getBoundingClientRect();
+      if (!rect.width || !rect.height || rect.bottom <= view.top || rect.top >= view.bottom ||
+          rect.right <= view.left || rect.left >= view.right) return;
+      const selected = start <= line && line <= end;
+      if (line > complete || (selected && (incomplete || (selection?.gutterFile && selection.gutterFile !== file)))) return;
+      if (document.getSelection()?.isCollapsed === false) {
+        const native = selectedSourceRange(code);
+        if (!selected || native?.anchor !== start || native.focus !== end) return;
+      }
+      if (beginComment.current?.(selected ? { first: start, last: end } : { first: line, last: line })) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      return;
+    }
     const step = arrow ? 1 : SOURCE_PAGE_LINES;
     const next = event.key === 'Home' ? 1 : event.key === 'End' ? lines.length :
       event.key === 'ArrowUp' || event.key === 'PageUp' ? Math.max(1, line - step) : Math.min(lines.length, line + step);
@@ -787,13 +889,14 @@ export function FileSource({
               type="button"
               className="file-viewer-ln"
               title={(count ? count + (count === 1 ? ' comment · ' : ' comments · ') : '') +
-                'Select line · Shift-click to extend'}
+                'Select line · Drag or Shift-click to extend' + (hasComments && number <= complete ? ' · C to comment' : '')}
               data-source-comments={count}
               aria-label={'Select line ' + number}
               aria-description={count ? count + (count === 1 ? ' comment' : ' comments') +
                 (number === jump && reference ? '. ' + reference : '') : number === jump ? reference : undefined}
               aria-pressed={selected}
-              aria-keyshortcuts={cursor === number ? 'Home End PageUp PageDown Shift+ArrowUp Shift+ArrowDown' : undefined}
+              aria-keyshortcuts={cursor === number ? 'Home End PageUp PageDown Shift+ArrowUp Shift+ArrowDown' +
+                (hasComments && number <= complete ? ' C' : '') : undefined}
               tabIndex={cursor === number ? 0 : -1}
               onClick={(event) => select(number, event.shiftKey)}
             >{number}</button>
@@ -828,7 +931,7 @@ export function FileSource({
       );
     });
   }, [file, lines, tokens, interactive, cursor, selection, start, end, jump, fromOutline, referenceEnd, reference,
-    markers, view, groups, activeHit, symbol]);
+    markers, view, groups, activeHit, symbol, hasComments, complete]);
 
   useSourceSelection({
     root, file, lines, blocked: !!suspended || editingComment,
@@ -946,11 +1049,19 @@ export function FileSource({
         <div ref={root} className={wrapLines ? 'file-viewer-code is-wrapped' : 'file-viewer-code'}
           role="region" aria-label={'Contents of ' + file.path} aria-description={reference}
           data-source-column={column}
-          onKeyDown={moveLine}
+          onKeyDown={gutterKey}
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
           onBlur={() => { composing.current = false; }}
+          onClickCapture={event => {
+            if (skipGutterClick.current && event.detail && event.target instanceof HTMLButtonElement &&
+                event.target.matches('.file-viewer-ln')) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
           onPointerDownCapture={event => {
+            pressGutter(event);
             if (source && event.target instanceof Element && event.target.closest('.file-viewer-text')) {
               beginSyntaxPointer(event);
             }
@@ -982,7 +1093,7 @@ export function FileSource({
           {(context?.comments || editingComment) && (
             <SourceComments actions={context?.comments ?? {
                 draft: draftOwner, items: [], save: () => 'Wait for the current action to finish.',
-              }} file={file} lines={lines} fingerprint={fingerprint}
+              }} file={file} lines={lines} fingerprint={fingerprint} beginComment={beginComment}
               range={selection && !incomplete ? { first: start, last: end } : null}
               suspended={suspended || !context?.comments}
               ready={() => !!context?.comments && (commentsReady?.() ?? true)}

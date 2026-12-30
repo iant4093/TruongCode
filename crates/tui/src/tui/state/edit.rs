@@ -564,7 +564,18 @@ impl AppState {
                 .and_then(|inserted| inserted.strip_prefix(&['\n', '\n']))
                 .map(|chars| chars.iter().collect::<String>());
             if !text.is_some_and(|prompt| self.return_merged_prompt(origin, index, prompt)) {
-                self.push_notice(NoticeKind::Warning,"Can't return this prompt to the paused queue. Draft kept. Check Ctrl+X Q before undoing.");
+                let mut warning =
+                    "Can't return this prompt to the paused queue. Draft kept.".to_owned();
+                if self
+                    .tabs
+                    .find(origin.id)
+                    .is_some_and(|tab| tab.identity() == origin)
+                {
+                    if let Some(key) = self.queue_review_hint(origin.id) {
+                        warning.push_str(&format!(" Check {key} before undoing."));
+                    }
+                }
+                self.push_notice(NoticeKind::Warning, warning);
                 return;
             }
             self.history_barrier = true;

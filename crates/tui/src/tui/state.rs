@@ -8505,7 +8505,7 @@ impl AppState {
         } else if self.composer.has_recall_draft() {
             self.push_notice(
                 NoticeKind::Warning,
-                "Return to your draft with ↓ before editing.",
+                "Return to your draft before editing. Use Ctrl+P → Return to draft.",
             );
         } else if self.stash_available() && !self.overlay.is_modal() {
             self.close_overlay();

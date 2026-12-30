@@ -208,6 +208,46 @@ describe('File context for a chat', () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it('only opens a keyboard note for an available fingerprint and waits for explicit save', async () => {
+    const save = vi.fn(() => null);
+    const digest = vi.spyOn(crypto.subtle, 'digest');
+    let ready = true;
+    try {
+      act(() => root.render(createElement(FileSource, {
+        file, initialLine: 2, commentsReady: () => ready,
+        context: { ...context, comments: { draft: false, items: [], save } },
+      })));
+      const button = line(2);
+      const frame = button.closest<HTMLElement>('.file-viewer-code-wrap')!;
+      frame.getBoundingClientRect = () => new DOMRect(0, 0, 400, 160);
+      button.getBoundingClientRect = () => new DOMRect(8, 26, 32, 18);
+      const begin = () => {
+        const event = new KeyboardEvent('keydown', { key: 'c', cancelable: true, bubbles: true });
+        act(() => { button.dispatchEvent(event); });
+        return event.defaultPrevented;
+      };
+      expect(begin()).toBe(false);
+      await act(async () => { await Promise.all(digest.mock.results.map(result => result.value)); });
+      ready = false;
+      expect(begin()).toBe(false);
+      ready = true;
+      expect(begin()).toBe(true);
+      const input = container.querySelector<HTMLTextAreaElement>('[data-source-editor] textarea')!;
+      expect(document.activeElement).toBe(input);
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Check this');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(save).not.toHaveBeenCalled();
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-source-editor] .button-primary')!.click());
+      expect(save).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ first: 2, last: 2, body: 'Check this' })],
+        expect.any(String), expect.any(Function));
+      expect(add).not.toHaveBeenCalled();
+    } finally {
+      digest.mockRestore();
+    }
+  });
+
   it('keeps the original passive viewer when no chat is writable', () => {
     act(() => root.render(createElement(FileSource, { file })));
     expect(attach()).toBeNull();

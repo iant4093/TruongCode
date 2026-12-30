@@ -42,6 +42,8 @@ mod interrupt_ownership;
 mod interrupted;
 #[path = "cli_continue/mcp_input.rs"]
 mod mcp_input;
+#[path = "cli_continue/named.rs"]
+mod named;
 #[path = "cli_continue/opencode_metadata.rs"]
 mod opencode_metadata;
 #[path = "cli_continue/owner.rs"]

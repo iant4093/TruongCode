@@ -320,7 +320,14 @@ impl AppState {
             (Action::Park, None) => "Steer withdrawn. The original queue row stays paused.",
             (Action::Park, Some(draft)) => {
                 self.followups.park_withdrawn(session, draft);
-                "Steer withdrawn. Review the paused prompt with Ctrl+X Q."
+                if let Some(key) = self.queue_review_hint(session) {
+                    self.push_notice(
+                        NoticeKind::Info,
+                        format!("Steer withdrawn. Review the paused prompt with {key}."),
+                    );
+                    return;
+                }
+                "Steer withdrawn. The prompt is paused."
             }
             (Action::Restore, Some(draft)) => {
                 self.composer.restore_steer(draft, false);

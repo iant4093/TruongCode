@@ -7,8 +7,8 @@ pub(super) use piped::with_backup_input;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
+use super::LaunchSession;
 use clap::Args;
-use uuid::Uuid;
 
 use super::{
     display, latest_continuation, launch_repository, logging, model, normalize_path,
@@ -74,9 +74,11 @@ pub struct InteractiveArgs {
     /// Only the starting chat on a private screen is eligible for this launch.
     #[arg(long)]
     pub show_chat_title: bool,
-    /// Open a specific top-level session in this workspace.
-    #[arg(short = 's', long, value_name = "UUID")]
-    pub session: Option<Uuid>,
+    /// Open a session by UUID or local name in this workspace.
+    ///
+    /// Include --prompt to start a chat with an unused name such as ses_review.
+    #[arg(short = 's', long, value_name = "UUID|ses_NAME")]
+    pub session: Option<LaunchSession>,
     /// Copy the selected conversation before opening it.
     /// With --continue and --prompt, a missing source leaves the prompt
     /// unsent for review before starting a fresh chat.
@@ -273,9 +275,10 @@ async fn launch_with_layout(
         resolve_continued_session(
             repository.as_ref(),
             &workspace,
-            args.session,
+            args.session.as_ref(),
             args.resume,
             args.fork,
+            args.prompt.is_some(),
         )
     }?;
     let review_draft = allow_draft && existing.is_none();
@@ -540,7 +543,13 @@ async fn launch_with_layout(
         runtime.shutdown().await;
         return Ok(code);
     }
-    let mut host = tui::app::Host::open(runtime, options, session, agent)?;
+    let mut host = tui::app::Host::open_launch(
+        runtime,
+        options,
+        session,
+        agent,
+        args.session.as_ref().and_then(LaunchSession::name),
+    )?;
     for notice in notices {
         use tui::state::NoticeKind;
         match notice {

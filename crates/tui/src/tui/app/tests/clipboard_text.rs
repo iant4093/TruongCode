@@ -529,7 +529,7 @@ async fn copy_resume_builds_a_scoped_cli_command_for_full_and_mini() {
         assert_eq!(
             interactive,
             InteractiveArgs {
-                session: Some(id),
+                session: Some(crate::cli::LaunchSession::Id(id)),
                 ..Default::default()
             }
         );
