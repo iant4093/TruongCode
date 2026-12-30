@@ -2262,6 +2262,66 @@ fn worker_mentions_use_live_role_policy_without_authorizing_or_starting_a_child(
 }
 
 #[tokio::test]
+async fn selected_worker_names_annotate_one_matching_turn_with_live_role_filters() {
+    let child = Arc::new(ScriptedProvider::new(vec![]));
+    let h = harness(
+        Options::new(
+            (0..5)
+                .map(|_| Script::ok(vec![text("answer"), done()]))
+                .collect(),
+        )
+        .with_subagent(SubagentConfig::new(child.clone(), cheap_model()))
+        .with_general_subagent(SubagentConfig::new(child.clone(), general_model())),
+    );
+    let prompt = "🔧 ask @general, @explore @general @ghost @explorer word@general";
+    let spans = || {
+        let mut all = vec![1..2, 0..usize::MAX, 0..0];
+        for (i, token) in prompt.match_indices('@') {
+            let end = prompt[i..].find([',', ' ']).unwrap_or(prompt.len() - i);
+            all.push(i..i + end);
+            if prompt[i..].starts_with("@explorer") {
+                all.push(i..i + token.len() + "explore".len());
+            }
+        }
+        all
+    };
+    let selected = || h.runner.clone().with_worker_mentions(prompt, spans());
+    let first = selected();
+    first.clone().run_turn(prompt).await.unwrap();
+    first.run_turn(prompt).await.unwrap();
+    let mismatch = selected();
+    mismatch.run_turn("new text").await.unwrap();
+    mismatch.run_turn(prompt).await.unwrap();
+    let rechecked = selected();
+    rechecked.set_mode(AgentMode::Plan);
+    rechecked.run_turn(prompt).await.unwrap();
+    let requests = h.requests();
+    assert_eq!(requests.len(), 5);
+    let descriptions: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            r.tools
+                .iter()
+                .find(|t| t.name == SUBAGENT_TOOL_NAME)
+                .unwrap()
+                .description
+                .as_str()
+        })
+        .collect();
+    let suffix = ". References do not grant permission to delegate.";
+    assert!(descriptions[0].ends_with(&format!(
+        "Worker references in the initial prompt: @general, @explore{suffix}"
+    )));
+    assert_eq!(descriptions[1..4], [descriptions[1]; 3]);
+    assert!(!descriptions[1].contains("Worker references"));
+    assert!(descriptions[4].ends_with(&format!(
+        "Worker references in the initial prompt: @explore{suffix}"
+    )));
+    assert!(child.requests().is_empty());
+    assert!(h.runner.active_worker_launches().is_empty());
+}
+
+#[tokio::test]
 async fn explore_mode_withholds_subagent_and_rejects_calling_it() {
     let probe = ProbeTool::new("probe");
     let write = WriteTool::new("write");

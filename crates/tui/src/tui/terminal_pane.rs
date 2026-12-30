@@ -84,6 +84,16 @@ impl fmt::Debug for Panel {
 }
 
 impl Panel {
+    #[cfg(test)]
+    pub(super) fn docked_fixture() -> (Self, impl Sized) {
+        let (session, receiver) = Session::fixture();
+        let mut panel = Self::default();
+        panel.sessions.push(session);
+        panel.poll();
+        panel.switch(Mode::Docked);
+        (panel, receiver)
+    }
+
     pub(super) fn bound(&self) -> bool {
         self.owner.is_some()
     }

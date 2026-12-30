@@ -159,6 +159,69 @@ const inboxRow = (id: string) =>
   container.querySelector<HTMLButtonElement>(`[data-testid="inbox-row-${id}"]`);
 
 describe('Sidebar — Inbox layout (T66)', () => {
+  const manyDrafts = Array.from({ length: 11 }, (_, i) =>
+    session({ id: `d${i}`, updated_at: NOW - i * MIN }));
+  const draftIds = manyDrafts.map((chat) => chat.id);
+  const overflow = {
+    sessions: manyDrafts, allSessions: manyDrafts, overview: null, activeSessionId: 'd0',
+    drafts: Object.fromEntries(draftIds.map((id) => [`session:${id}`, `Saved ${id}`])),
+    unreadIds: ['d9', 'd10'],
+  };
+  const draftButton = (id: string) =>
+    container.querySelector<HTMLButtonElement>(`[data-testid="inbox-draft-row-${id}"]`);
+  const showDrafts = () => container.querySelector<HTMLButtonElement>('[data-testid="inbox-show-drafts"]');
+
+  it('shows all saved drafts, focuses the first revealed button and keeps the selection in the short list', () => {
+    const props = render(overflow);
+    expect(rowIds('drafts')).toEqual(draftIds.slice(0, 8));
+    expect(groupCount('drafts')).toBe('11');
+    const more = showDrafts()!;
+    expect(more.getAttribute('aria-controls')).toBe('inbox-group-drafts-rows');
+    expect(more.getAttribute('aria-label')).toBe('Show all 11 drafts');
+    expect(more.getAttribute('aria-expanded')).toBe('false');
+    act(() => more.click());
+    expect(rowIds('drafts')).toEqual(draftIds);
+    expect(document.activeElement).toBe(draftButton('d8'));
+    expect(more.getAttribute('aria-label')).toBe('Show fewer drafts');
+    expect(more.getAttribute('aria-expanded')).toBe('true');
+    expect(draftButton('d10')?.getAttribute('aria-description')).toBe('Unread. Open the draft');
+    act(() => draftButton('d10')!.click());
+    expect(props.onSelectSession).toHaveBeenCalledExactlyOnceWith('d10');
+    render({ ...props, activeSessionId: 'd10', unreadIds: ['d9'] });
+    act(() => more.click());
+    expect(rowIds('drafts')).toEqual([...draftIds.slice(0, 7), 'd10']);
+    expect(draftButton('d10')?.getAttribute('aria-current')).toBe('true');
+    expect(draftButton('d10')?.dataset.unread).toBeUndefined();
+    act(() => more.click());
+    expect(document.activeElement).toBe(draftButton('d7'));
+    expect(rowIds('drafts')).toEqual(draftIds);
+  });
+
+  it('reveals an older unread selection after navigation and rechecks drafts on changes and project switches', () => {
+    const props = render(overflow);
+    const toggle = container.querySelector<HTMLButtonElement>('[data-inbox-group-toggle="drafts"]')!;
+    act(() => toggle.click());
+    expect(showDrafts()).toBeNull();
+    render({ ...props, activeSessionId: 'd9' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(rowIds('drafts')).toEqual([...draftIds.slice(0, 7), 'd9']);
+    expect(draftButton('d9')?.getAttribute('aria-current')).toBe('true');
+    act(() => showDrafts()!.click());
+    render({ ...props, drafts: { ...props.drafts, 'session:d9': 'Revised', 'session:d10': '' } });
+    expect(rowIds('drafts')).toEqual(draftIds.slice(0, 10));
+    expect(draftButton('d9')?.title).toContain('Revised');
+    expect(inboxRow('d10')?.dataset.unread).toBe('true');
+    render({ ...props, pendingDeletedIds: ['d8', 'd9', 'd10'] });
+    expect(showDrafts()).toBeNull();
+    render(props);
+    expect(rowIds('drafts')).toEqual(draftIds.slice(0, 8));
+    act(() => showDrafts()!.click());
+    render({ ...props, workspacePath: BOREALIS });
+    expect(rowIds('drafts')).toEqual(draftIds.slice(0, 8));
+    render(props);
+    expect(showDrafts()?.getAttribute('aria-expanded')).toBe('false');
+  });
+
   it('only dismisses owned Inbox rows and the displayed new-thread draft, never an archive or a menu', () => {
     const onDismissRow = vi.fn();
     const parked = { text: 'parked', projectName: 'Aurora', imageCount: 0, quoteCount: 0, flags: [], active: false };

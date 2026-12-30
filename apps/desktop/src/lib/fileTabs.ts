@@ -8,6 +8,7 @@ import type { FileViewModeChoice } from './filePreview';
 import type { MarkdownPosition } from './markdownPosition';
 import { rootSessionIdFor } from './accessMode';
 import { normalizeRelativeWatchPath } from './workspaceWatch';
+import { chordFromEvent, fixedTabIndex, type EffectiveKeymap, type KeymapActionId } from './keymap';
 
 export const FILE_TABS_KEY = historyKey('truongcode.ui.fileTabs.v1');
 export const FILE_TAB_LIMIT = 24;
@@ -56,6 +57,38 @@ export function adoptDraftFiles(all: FileTabs[], workspace: string, root: string
 export function validTabPath(path: unknown): path is string {
   return typeof path === 'string' && path.length <= 4096 && path !== '.' &&
     !/[\u0000-\u001f\u007f\ud800-\udfff]|^[a-z]:/iu.test(path) && normalizeRelativeWatchPath(path) === path;
+}
+
+/** Resolve against the displayed strip, including a temporary dock preview.
+ * Keep missing positions local so they cannot select an unrelated chat. */
+export function fileTabNavigation(
+  event: globalThis.KeyboardEvent, keymap: EffectiveKeymap, action: KeymapActionId | null, count: number,
+): { index: number } | { delta: -1 | 1 } | null {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+      event.getModifierState?.('AltGraph') || /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return null;
+  if (action === 'prevTab' || action === 'nextTab') return { delta: action === 'prevTab' ? -1 : 1 };
+  if (action) return null;
+  const index = fixedTabIndex(event, keymap.isMac);
+  if (index !== null) return { index: index === 8 ? count - 1 : index };
+  const chord = chordFromEvent(event, keymap.isMac);
+  if (chord !== 'Mod+Shift+[' && chord !== 'Mod+Shift+]') return null;
+  // These pane aliases must not override another action or a sequence stroke.
+  if (Object.keys(keymap.byChord).some(key => key.split(' ').includes(chord))) return null;
+  return { delta: chord === 'Mod+Shift+[' ? -1 : 1 };
+}
+
+export function fileTabFocus(target: EventTarget | null, panel: HTMLElement | null) {
+  return target instanceof HTMLElement && target === document.activeElement && target.isConnected &&
+    panel?.contains(target) && !document.hidden &&
+    !target.closest('[hidden],[inert],[aria-hidden="true"],input,textarea,select,[contenteditable],' +
+      '[role="textbox"],[role="searchbox"],[role="combobox"],[role="menu"]') &&
+    !Array.from(document.querySelectorAll('[aria-modal="true"],dialog[open],[role="menu"]'))
+      .some(overlay => !overlay.contains(target));
+}
+
+export function fileNumberShortcuts(index: number, count: number, isMac: boolean) {
+  const mod = isMac ? 'Meta' : 'Control';
+  return (index < 8 ? ` ${mod}+${index + 1}` : '') + (index === count - 1 ? ` ${mod}+9` : '');
 }
 
 /** Horizontal scrolling can leave focus on an invisible label or close

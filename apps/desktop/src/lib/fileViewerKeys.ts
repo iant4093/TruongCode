@@ -43,7 +43,7 @@ export function useFileViewerKeys(options: ViewerKeys) {
       const entry = current.expandedVideo?.current;
       const video = entry?.surface.isConnected && current.panel.current?.contains(entry.surface) ? entry : null;
       if (!current.fullscreen && !video) {
-        if (current.tabs && handleFileTabKey(event, current.tabs)) return;
+        if (current.tabs && handleFileTabKey(event, current.tabs, current.panel.current)) return;
         if (current.handleFind?.(event)) return;
       }
       if (event.key === 'Escape') {

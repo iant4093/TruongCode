@@ -1281,7 +1281,11 @@ impl Host {
         self.state.record_submission(&text);
         let occupied = std::iter::once(0..piped_bytes).collect();
         self.execute_reviewed_effect(
-            Effect::SendMarkedPrompt(Submission { text, occupied }),
+            Effect::SendMarkedPrompt(Submission {
+                text,
+                occupied,
+                ..Default::default()
+            }),
             Some(review),
         )
         .await;
@@ -6407,6 +6411,7 @@ impl Host {
         let Submission {
             text: prompt,
             occupied,
+            workers,
         } = submission;
         if let Some(warning) = self.state.direct_prompt_warning(&prompt) {
             self.state.push_notice(NoticeKind::Warning, warning);
@@ -6471,7 +6476,8 @@ impl Host {
         let runner = self
             .runner
             .clone()
-            .with_skill_mention_exclusions(&prompt, occupied);
+            .with_skill_mention_exclusions(&prompt, occupied)
+            .with_worker_mentions(&prompt, workers);
         self.begin_shell_turn(job_id);
         self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());

@@ -214,6 +214,52 @@ describe.each([true, false])('file shortcuts (macOS %s)', isMac => {
   const left = { code: 'BracketLeft', shiftKey: true };
   const right = { code: 'BracketRight', shiftKey: true };
 
+  it('requires current modal focus for window and document keys and never adopts a foreign target', () => {
+    const panel = document.createElement('section');
+    panel.setAttribute('aria-modal', 'true');
+    const tab = document.createElement('button');
+    const other = document.createElement('button');
+    const input = document.createElement('input');
+    panel.append(tab, input);
+    document.body.append(panel, other);
+    const onAction = vi.fn();
+    const controls = { isMac, tabs: open(open(empty, 'a'), 'b'), overrides: {}, onNew: vi.fn(), onAction };
+    const press = (target: EventTarget) => {
+      const event = new KeyboardEvent('keydown', { key: '[', ...typed, ...left, cancelable: true });
+      target.dispatchEvent(event);
+      return handleFileTabKey(event, controls, panel);
+    };
+    try {
+      tab.focus();
+      expect(press(window)).toBe(true);
+      expect(press(document)).toBe(true);
+      expect(press(other)).toBe(false);
+      expect(press(input)).toBe(false);
+      other.focus();
+      expect(press(window)).toBe(false);
+      expect(press(tab)).toBe(false);
+      input.focus();
+      expect(press(document)).toBe(false);
+      tab.focus();
+      panel.setAttribute('inert', '');
+      expect(press(window)).toBe(false);
+      expect(onAction.mock.calls).toEqual([[{ type: 'step', delta: -1 }], [{ type: 'step', delta: -1 }]]);
+    } finally {
+      panel.remove();
+      other.remove();
+    }
+  });
+
+  it('consumes absent positions and held keys without switching away from the file viewer', () => {
+    const { press, onAction, onNew } = pane({});
+    for (const key of ['2', '3', '8', '9']) expect(press(key)).toBe(true);
+    expect(press('1', { repeat: true })).toBe(true);
+    expect(onAction).not.toHaveBeenCalled();
+    expect(press('1')).toBe(true);
+    expect(onAction).toHaveBeenCalledExactlyOnceWith({ type: 'open', path: 'a' });
+    expect(onNew).not.toHaveBeenCalled();
+  });
+
   it('moves both ways inside the file viewer and keeps the new-file alias local', () => {
     const { press, onAction, onNew } = pane({});
     expect(press('{', left)).toBe(true);

@@ -812,6 +812,112 @@ fn remapped_visibility_never_offers_partial_or_displaced_keys() {
 }
 
 #[tokio::test]
+async fn settings_reset_requires_the_actual_docked_chat_width_to_show_the_review() {
+    use crate::tui::terminal_pane::Panel;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(4);
+        let default = host.state.view;
+        host.state.view.mouse_capture = !default.mouse_capture;
+        let before = host.state.view;
+        let selected = Setting::ALL
+            .iter()
+            .position(|s| *s == Setting::Mouse)
+            .unwrap();
+        host.state.overlay = Overlay::Transcript { selected };
+        assert!(host
+            .state
+            .settings_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)));
+        let whole = fork_picker::draw(&mut host, 112, 12);
+        assert!(whole.contains("Enter Reset this setting"), "{whole}");
+        let (panel, _receiver) = Panel::docked_fixture();
+        host.state.terminals = panel;
+        let split = fork_picker::draw(&mut host, 112, 12);
+        assert!(
+            split.contains("Enlarge window") && !split.contains("Enter Reset this setting"),
+            "{split}"
+        );
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(host.state.settings_key(enter));
+        assert_eq!(host.state.view, before);
+        assert!(
+            matches!(&host.state.overlay,Overlay::Settings(menu) if !menu.visible && menu.review.is_some())
+        );
+        let grown = fork_picker::draw(&mut host, 140, 16);
+        assert!(grown.contains("Enter Reset this setting"), "{grown}");
+        assert!(host.state.settings_key(enter));
+        assert_eq!(host.state.view, default);
+        assert!(host.state.terminals.shutdown().await);
+    }
+}
+
+#[tokio::test]
+async fn settings_heading_shares_room_with_the_count_and_keeps_complete_graphemes() {
+    use crossterm::event::KeyEventKind;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(4);
+        host.state.composer.set_text("unsent");
+        let view = host.state.view;
+        press(&mut host, KeyCode::F(3)).await;
+        press(&mut host, KeyCode::Char('/')).await;
+        host.state.handle_paste("session.toggle.sc");
+        let page = settings_screen(&mut host);
+        assert!(
+            page.contains("Search settings · 1 match · Find › session.toggle.sc▏"),
+            "{page}"
+        );
+        assert_eq!(page.matches("Find ›").count(), 1);
+        let narrow = fork_picker::draw(&mut host, 44, 28);
+        assert!(
+            narrow.contains("Search settings · 1 match")
+                && narrow.contains("Find › session.toggle.sc▏")
+        );
+        assert!(!narrow.contains("1 match · Find") && narrow.contains("› Scrollbar"));
+        host.state.handle_paste("👩‍💻e\u{301}");
+        assert!(settings_screen(&mut host).contains("No matching settings"));
+        for query in ["session.toggle.sc👩‍💻", "session.toggle.sc"] {
+            press(&mut host, KeyCode::Backspace).await;
+            let Overlay::Settings(menu) = &host.state.overlay else {
+                panic!()
+            };
+            assert_eq!(menu.query, query);
+            assert!(!menu.visible);
+        }
+        press(&mut host, KeyCode::Enter).await;
+        assert!(settings_screen(&mut host).contains("› Scrollbar"));
+        host.state.handle_paste("invalid\npaste");
+        assert!(settings_screen(&mut host).contains("Use one line"));
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let mut key = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+            key.kind = kind;
+            assert!(host.state.settings_key(key));
+            let Overlay::Settings(menu) = &host.state.overlay else {
+                panic!()
+            };
+            assert!(menu.invalid && menu.query == "session.toggle.sc");
+        }
+        settings_ctrl(&mut host, 'u').await;
+        host.state
+            .handle_paste(&format!("{}界e\u{301}", "x".repeat(80)));
+        let clipped = fork_picker::draw(&mut host, 44, 26);
+        assert!(
+            clipped.contains("Find › …") && clipped.contains("界 e\u{301}▏"),
+            "{clipped}"
+        );
+        settings_ctrl(&mut host, 'u').await;
+        assert!(settings_screen(&mut host).contains("matches · Find › ▏"));
+        press(&mut host, KeyCode::Esc).await;
+        press(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.view, view);
+        assert_eq!(host.state.composer.text(), "unsent");
+        assert!(!fixture.paths.data_dir.join("tui-view.json").exists());
+    }
+}
+
+#[tokio::test]
 async fn settings_filter_matches_palette_keywords_without_saving_or_touching_a_draft() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

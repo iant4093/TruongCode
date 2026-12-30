@@ -1,9 +1,12 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from 'react';
 import { Eye, FolderTree, Pin, X } from 'lucide-react';
 import { canPreviewSource, type DockRead } from '../lib/fileSnapshot';
 import { filePaths } from '../lib/filePathCopy';
-import { FILE_TAB_LIMIT, guardFileTabAction, type FileTabs } from '../lib/fileTabs';
+import { FILE_TAB_LIMIT, fileNumberShortcuts, fileTabFocus, fileTabNavigation, guardFileTabAction, type FileTabs } from '../lib/fileTabs';
 import type { TreePosition } from '../lib/fileTree';
+import type { EffectiveKeymap, KeymapActionId } from '../lib/keymap';
+
+export type DockFileShortcut = (event: globalThis.KeyboardEvent, action: KeymapActionId | null) => boolean;
 
 export interface DockFiles {
   tabs: FileTabs;
@@ -12,6 +15,8 @@ export interface DockFiles {
   preview: (path: string, origin?: TreePosition) => void;
   close: (path: string) => void;
   keep?: () => void;
+  keymap?: EffectiveKeymap;
+  shortcut?: RefObject<DockFileShortcut | null>;
 }
 
 function activate(event: MouseEvent<HTMLButtonElement>) {
@@ -22,11 +27,11 @@ function activate(event: MouseEvent<HTMLButtonElement>) {
 
 /** Manual activation. Focusing and moving among labels never load a file.
  * The one italic path belongs to the displayed source, never to history. */
-export function DockFileTabs({ tabs, compact, current, preview, close, keep }: DockFiles) {
+export function DockFileTabs({ tabs, compact, current, preview, close, keep, keymap, shortcut }: DockFiles) {
   const strip = useRef<HTMLDivElement>(null);
   const [focus, setFocus] = useState<string | null>(null);
   const paths = tabs.paths.filter(path => filePaths(tabs.workspace, path));
-  const temporary = current && !tabs.paths.includes(current) ? current : null;
+  const temporary = current && !tabs.paths.includes(current) && filePaths(tabs.workspace, current) ? current : null;
   if (temporary) paths.push(temporary);
   const index = Math.max(0, paths.indexOf(focus && paths.includes(focus) ? focus : current ?? tabs.active ?? ''));
   function reveal(button: HTMLElement | undefined) {
@@ -43,6 +48,31 @@ export function DockFileTabs({ tabs, compact, current, preview, close, keep }: D
     return strip.current?.querySelectorAll<HTMLButtonElement>('.dock-file-label')[i];
   }
   useLayoutEffect(() => { reveal(item(index)); }, [index, keep, current, paths.length]);
+  // Register the exact rendered list and its preview callback, including the
+  // tree position captured by FilesPanel. App resolves custom sequences first.
+  useLayoutEffect(() => {
+    const root = strip.current;
+    if (!shortcut || !keymap || !root) return;
+    const handle: DockFileShortcut = (event, action) => {
+      const panel = root.closest<HTMLElement>('#dock-panel-files');
+      const target = event.target;
+      if (!panel || !(target instanceof HTMLElement) ||
+          !(root.contains(target) || (panel.matches('[data-source-snapshot], .dock-read-panel') &&
+            panel.contains(target)))) return false;
+      const navigation = fileTabNavigation(event, keymap, action, paths.length);
+      if (!navigation) return false;
+      if (shortcut.current !== handle || !fileTabFocus(target, panel)) return true;
+      event.preventDefault();
+      if (event.repeat) return true;
+      const from = current && paths.includes(current) ? paths.indexOf(current) : index;
+      const next = 'index' in navigation ? navigation.index : (from + navigation.delta + paths.length) % paths.length;
+      const path = paths[next];
+      if (path && path !== current) preview(path);
+      return true;
+    };
+    shortcut.current = handle;
+    return () => { if (shortcut.current === handle) shortcut.current = null; };
+  });
   if (!paths.length) return null;
   function key(event: KeyboardEvent<HTMLButtonElement>, i: number) {
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
@@ -82,7 +112,8 @@ export function DockFileTabs({ tabs, compact, current, preview, close, keep }: D
         return <div className="dock-file-tab" key={path} data-current={path === current || undefined}
           data-temporary={path === temporary || undefined}>
           <button type="button" className="dock-file-label" title={label + ' · ' + path}
-            tabIndex={i === index ? 0 : -1} aria-pressed={path === current} aria-keyshortcuts="Delete"
+            tabIndex={i === index ? 0 : -1} aria-pressed={path === current}
+            aria-keyshortcuts={'Delete' + (keymap && shortcut ? fileNumberShortcuts(i, paths.length, keymap.isMac) : '')}
             aria-label={label + ' · ' + path}
             onFocus={event => { setFocus(path); reveal(event.currentTarget); }}
             onKeyDown={event => key(event, i)}

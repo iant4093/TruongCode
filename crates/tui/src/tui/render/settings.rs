@@ -41,8 +41,50 @@ pub(super) fn row(
     ])
 }
 
-fn content(area: Rect, menu: &Menu, view: TranscriptDisplay, theme: &Theme) -> Vec<Line<'static>> {
-    let width = usize::from(area.width.saturating_sub(4).clamp(1, 66));
+fn width(area: Rect) -> usize {
+    usize::from(area.width.saturating_sub(4).clamp(1, 66))
+}
+
+// modal_block reserves two cells for its diamond and space. Move the
+// entire field, including the caret, below the title if it would be clipped.
+fn heading(area: Rect, menu: &Menu) -> (String, Option<String>) {
+    if menu.shortcuts.is_some() {
+        return ("Keyboard shortcuts".into(), None);
+    }
+    if menu.review.is_some() {
+        return ("Reset one setting".into(), None);
+    }
+    let width = width(area);
+    let count = menu.matches.len();
+    let mut title = if menu.themes.is_some() {
+        "Search themes".to_owned()
+    } else if count == 1 {
+        "Search settings · 1 match".to_owned()
+    } else {
+        format!("Search settings · {count} matches")
+    };
+    let field = format!(
+        "Find › {}▏",
+        tail_display(&menu.query, width.saturating_sub(8))
+    );
+    let inline = format!("{title} · {field}");
+    if Span::raw(&inline).width() + 2 <= width {
+        return (inline, None);
+    }
+    if menu.themes.is_none() && Span::raw(&title).width() + 2 > width {
+        title = format!("Search settings · {count}");
+    }
+    (title, Some(field))
+}
+
+fn content(
+    area: Rect,
+    menu: &Menu,
+    view: TranscriptDisplay,
+    theme: &Theme,
+    field: Option<String>,
+) -> Vec<Line<'static>> {
+    let width = width(area);
     if let Some(editor) = menu.shortcuts.as_deref() {
         return super::keymap::content(editor, area, width, theme);
     }
@@ -77,13 +119,10 @@ fn content(area: Rect, menu: &Menu, view: TranscriptDisplay, theme: &Theme) -> V
         ));
         return lines;
     }
-    let mut lines = vec![Line::styled(
-        format!(
-            "Find › {}▏",
-            tail_display(&menu.query, width.saturating_sub(8))
-        ),
-        accent,
-    )];
+    let mut lines = Vec::new();
+    if let Some(field) = field {
+        lines.push(Line::styled(field, accent));
+    }
     if menu.invalid {
         lines.extend(render_text_block(
             "Use one line of up to 96 characters. Edit the search or press Ctrl+U.",
@@ -156,7 +195,7 @@ fn content(area: Rect, menu: &Menu, view: TranscriptDisplay, theme: &Theme) -> V
         &[],
     );
     let rows = usize::from(area.height)
-        .saturating_sub(details.len() + 7)
+        .saturating_sub(details.len() + lines.len() + 6)
         .clamp(1, 12);
     let start = visible_window(menu.selected, menu.matches.len(), rows);
     for (i, &index) in menu.matches.iter().enumerate().skip(start).take(rows) {
@@ -189,7 +228,8 @@ fn full(area: Rect, lines: &[Line<'_>]) -> bool {
 }
 
 pub(super) fn fits(area: Rect, menu: &Menu, view: TranscriptDisplay) -> bool {
-    full(area, &content(area, menu, view, &Theme::default()))
+    let (_, field) = heading(area, menu);
+    full(area, &content(area, menu, view, &Theme::default(), field))
 }
 
 pub(super) fn draw(
@@ -199,7 +239,8 @@ pub(super) fn draw(
     view: TranscriptDisplay,
     theme: &Theme,
 ) {
-    let mut lines = content(area, menu, view, theme);
+    let (title, field) = heading(area, menu);
+    let mut lines = content(area, menu, view, theme, field);
     if !full(area, &lines) {
         lines = vec![Line::raw("Enlarge window · Esc Back")];
     }
@@ -208,18 +249,6 @@ pub(super) fn draw(
         area.width.saturating_sub(2).min(68),
         (lines.len() as u16 + 2).min(area.height),
     );
-    let title = if menu.themes.is_some() {
-        "Search themes".to_owned()
-    } else if menu.shortcuts.is_some() {
-        "Keyboard shortcuts".to_owned()
-    } else if menu.review.is_some() {
-        "Reset one setting".to_owned()
-    } else {
-        match menu.matches.len() {
-            1 => "Search settings · 1 match".to_owned(),
-            count => format!("Search settings · {count} matches"),
-        }
-    };
     let block = modal_block(title, theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);

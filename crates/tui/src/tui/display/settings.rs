@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::{AppState, ColorMode, Overlay, Setting, TranscriptDisplay};
 use crate::tui::{
     keymap::{editor::Editor, Action},
-    palette::unsafe_character,
+    palette::{erase_filter_grapheme, unsafe_character},
     render::transcript_shortcut,
     state::NoticeKind,
 };
@@ -391,7 +391,7 @@ impl Menu {
             }
             self.query.push_str(text);
         } else {
-            self.query.pop();
+            erase_filter_grapheme(&mut self.query);
         }
         self.invalid = false;
         self.visible = false;
@@ -640,9 +640,10 @@ impl AppState {
         } else if reset && press && menu.visible && menu.themes.is_none() {
             menu.review = menu.choice().map(|choice| (choice, self.view));
             menu.visible = false;
-        } else if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {
+        } else if ctrl && press && matches!(key.code, KeyCode::Char('u' | 'U')) {
             menu.query.clear();
             menu.edit(None);
+            self.suppress_repeat = true;
         } else if plain || key.modifiers == KeyModifiers::SHIFT {
             let last = menu.matches.len().saturating_sub(1);
             match key.code {

@@ -47,6 +47,7 @@ export type PaletteCommandId =
   | 'add-file-selection'
   | 'open-file'
   | 'toggle-files'
+  | 'toggle-dock'
   | 'worker-sessions'
   | 'worker-parent'
   | 'worker-root'
@@ -211,6 +212,7 @@ export interface PaletteCommandInput {
   closedSearchShortcut?: string;
   canCycleAgent?: boolean;
   canToggleSidebar?: boolean;
+  dockBlocked?: string;
   canAttachFile?: boolean;
   reference?: { blocked?: string; shortcut?: string };
   canBackgroundShells?: boolean;
@@ -799,6 +801,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     add('archive-session', 'Archive session', 'Move this thread to the archive', ['session.archive'], hints.archiveSession, primaryOnly ?? locked);
   }
   add('move-session', 'Move session…', 'Choose a different project or worktree', ['session.move'], undefined, primaryOnly ?? locked ?? busyReason);
+  add('toggle-dock', 'Toggle workspace dock', 'Hide the side panel or restore the last open panel',
+    ['side', 'side.toggle'], hints.dock, input.dockBlocked ?? locked);
   add('toggle-sidebar', 'Toggle sidebar', 'Show or hide side tabs', ['sidebar.toggle'], hints.toggleSidebar,
     input.canToggleSidebar === false ? 'Requires Side tabs' : undefined);
   add('previous-tab', 'Previous tab', 'Switch to the previous open tab', ['tab.prev'], hints.prevTab, tabBlocked);
@@ -932,8 +936,13 @@ export function filterPaletteCommands(
     : needle === 'session.message.user.next' ? 'next-message' : undefined;
   if (prompt) return commands.filter(command => command.id === prompt);
   const matches = matchLabel(query);
-  return commands.filter(({ id, label, description, keywords }) =>
+  const filtered = commands.filter(({ id, label, description, keywords }) =>
     matches([id, label, description, ...keywords].join(' ')));
+  // The exact OpenCode command takes precedence over partial sidebar matches.
+  if (needle === 'side') {
+    return [...filtered.filter(c => c.id === 'toggle-dock'), ...filtered.filter(c => c.id !== 'toggle-dock')];
+  }
+  return filtered;
 }
 
 /**

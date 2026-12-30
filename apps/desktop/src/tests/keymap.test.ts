@@ -51,7 +51,8 @@ import { composerKey } from '../lib/composerKeys';
 
 const ACTION_IDS = KEYMAP_ACTIONS.map((action) => action.id);
 const optional = (id: KeymapActionId) =>
-  id === 'composerQueueFirst' || id === 'composerInPlace' || id === 'terminalLeader' || id === 'attachReference';
+  id === 'composerQueueFirst' || id === 'composerInPlace' || id === 'terminalLeader' ||
+  id === 'attachReference' || id === 'toggleDock';
 
 const CODE_BY_KEY: Readonly<Record<string, string>> = {
   '`': 'Backquote',
@@ -146,6 +147,7 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   nextMessage: ['⌥⌘]'],
   quickOpen: ['⌘P'],
   toggleFiles: ['⌘\\'],
+  toggleDock: [],
   toggleReview: ['⌥⌘B', '⇧⌘R'],
   toggleBrowser: ['⌃⌘B'],
   toggleHome: ['⌘B'],
@@ -217,6 +219,7 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   nextMessage: ['Ctrl+Alt+]'],
   quickOpen: ['Ctrl+P'],
   toggleFiles: ['Ctrl+\\'],
+  toggleDock: [],
   toggleReview: ['Ctrl+Shift+R'],
   toggleBrowser: ['Ctrl+Alt+B'],
   toggleHome: ['Ctrl+B'],
@@ -266,6 +269,18 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
 };
 
 describe('action registry', () => {
+  it.each([true, false])('binds the dock independently without taking the Review defaults (Mac %s)', isMac => {
+    const initial = effectiveKeymap({}, isMac);
+    expect(initial.bindings.toggleDock).toEqual([]);
+    const edited = effectiveKeymap({ toggleDock: ['F8', 'F2 F3'] }, isMac);
+    expect(edited.bindings.toggleDock).toEqual(['F8', 'F2 F3']);
+    expect(resolveKeymapAction(eventFor('F8', isMac), edited)).toBe('toggleDock');
+    expect(edited.bindings.toggleReview).toEqual(initial.bindings.toggleReview);
+    const conflict = effectiveKeymap({ toggleDock: ['Mod+Shift+R'] }, isMac);
+    expect(conflict.bindings.toggleDock).toEqual([]);
+    expect(conflict.byChord['Mod+Shift+R']).toBe('toggleReview');
+  });
+
   it('covers the real everyday actions, in groups, with unique ids and canonical defaults', () => {
     expect(new Set(ACTION_IDS).size).toBe(ACTION_IDS.length);
     // T50: four allowed. The macOS composer preserves Control and Command
@@ -301,6 +316,7 @@ describe('action registry', () => {
       'nextMessage',
       'quickOpen',
       'toggleFiles',
+      'toggleDock',
       'toggleReview',
       'toggleTerminal',
       'newTerminal',
@@ -338,7 +354,7 @@ describe('action registry', () => {
     // T285: nine independently rebindable model presets.
     // T516 adds two worker navigation shortcuts.
     // The reference chooser can be bound without changing the file shortcut.
-    expect(ACTION_IDS).toHaveLength(68);
+    expect(ACTION_IDS).toHaveLength(69);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1489,7 +1505,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 68, fixed: 12 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 69, fixed: 12 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1504,7 +1520,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 68, fixed: 15 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 69, fixed: 15 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {

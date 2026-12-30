@@ -1,6 +1,9 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { Bell, Plus, RotateCcw, SquareTerminal, X } from 'lucide-react';
 import { TERMINAL_MAX_TABS, terminalLabel, terminalTabTitle, terminalTabTooltip, type TerminalTab } from '../lib/terminal';
+import type { EffectiveKeymap } from '../lib/keymap';
+import { blockedOverlay } from '../lib/shortcutSequence';
+import { terminalTabIndex, terminalTabShortcuts } from '../lib/terminalTabs';
 
 interface TerminalTabsProps {
   tabs: readonly TerminalTab[];
@@ -12,6 +15,7 @@ interface TerminalTabsProps {
   newTabAria?: string;
   side: (key: number) => 'left' | 'right' | undefined;
   activate: (key: number) => void;
+  navigation?: { keymap: EffectiveKeymap; select: (tab: TerminalTab) => boolean };
   close: (key: number) => void;
   create: () => void;
   move: (key: number, destination: number) => void;
@@ -101,7 +105,7 @@ function TerminalName({
 /** Reorder only the strip. The PTYs and xterm containers keep their original
  * keys and positions in the DOM. Pointer capture avoids native file-drop APIs. */
 export function TerminalTabs({
-  tabs, ringing, active, shown, width, newTabShortcut, newTabAria, side, activate, close, create, move, rename, notice,
+  tabs, ringing, active, shown, width, newTabShortcut, newTabAria, side, activate, navigation, close, create, move, rename, notice,
 }: TerminalTabsProps) {
   const strip = useRef<HTMLDivElement>(null);
   const drag = useRef<Gesture | null>(null);
@@ -147,8 +151,9 @@ export function TerminalTabs({
   }, [active, editing, shown, tabs, width]);
 
   function keyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
-    if (event.key === 'F2' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
-        !event.nativeEvent.isComposing) {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+        event.getModifierState('AltGraph')) return;
+    if (event.key === 'F2' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
       if (!event.repeat) edit(tabs[index].key);
@@ -160,8 +165,24 @@ export function TerminalTabs({
       event.stopPropagation();
       return;
     }
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-    if (event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+    const arrow = !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      (event.key === 'ArrowLeft' || event.key === 'ArrowRight');
+    if (!arrow) {
+      if (!navigation) return;
+      const selected = tabs.findIndex(tab => tab.key === active);
+      const next = terminalTabIndex(event.nativeEvent, navigation.keymap, selected, tabs.length);
+      if (next === null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const origin = event.currentTarget;
+      const target = tabs[next];
+      if (!shown || selected < 0 || !target || event.repeat || editing !== null || drag.current ||
+          origin !== event.target || origin !== document.activeElement || !origin.isConnected || document.hidden ||
+          origin.closest('[hidden],[inert],[aria-hidden="true"]') || document.querySelector(blockedOverlay + ',dialog[open]')) return;
+      const button = strip.current?.querySelector<HTMLButtonElement>('#terminal-tab-' + target.key);
+      if (button && navigation.select(target) && document.activeElement === origin) button.focus({ preventScroll: true });
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     const next = index + (event.key === 'ArrowRight' ? 1 : -1);
@@ -209,7 +230,7 @@ export function TerminalTabs({
                   aria-selected={selected}
                   aria-description={bell ? 'Terminal bell' : undefined}
                   aria-controls={'terminal-pane-' + tab.key}
-                  aria-keyshortcuts="F2 Alt+ArrowLeft Alt+ArrowRight"
+                  aria-keyshortcuts={terminalTabShortcuts(index, tabs.length, navigation?.keymap)}
                   className="terminal-tab-main"
                   title={terminalTabTooltip(tab) + ' · Double-click or F2 to rename · Drag or Alt+Left/Right to reorder'}
                   onDoubleClick={() => edit(tab.key)}

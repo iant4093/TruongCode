@@ -9375,6 +9375,60 @@ async fn terminal_typeahead_cannot_authorize_a_side_question_or_goal() {
 }
 
 #[test]
+fn terminal_stash_filter_backspace_removes_a_whole_grapheme_in_both_lists() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (mut command, id) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        command.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"PRIVATE_GRAPHEME text\x1b[20~\x1b[21~");
+        screen.wait(&mut term, &["Memory", "PRIVATE_GRAPHEME", "/ Find"]);
+        term.send(b"s");
+        screen.wait(&mut term, &["Save memory draft 1?", "Y Save copy"]);
+        term.send(b"y");
+        screen.wait(
+            &mut term,
+            &["Saved drafts", "PRIVATE_GRAPHEME", "F5 Refresh"],
+        );
+        for title in ["Saved drafts", "Memory"] {
+            if title == "Memory" {
+                term.send(b"\t");
+                screen.wait(&mut term, &["Memory", "PRIVATE_GRAPHEME", "/ Find"]);
+            }
+            term.send("/graphemee\u{301}".as_bytes());
+            screen.wait(
+                &mut term,
+                &[&format!("{title} · Find · 0 of 1"), "No matching drafts"],
+            );
+            term.send(b"\x7f");
+            screen.wait(
+                &mut term,
+                &[
+                    &format!("{title} · Find · 1 of 1"),
+                    "/ grapheme",
+                    "PRIVATE_GRAPHEME",
+                ],
+            );
+            term.send(b"\x1b");
+            screen.check(&mut term, &[title, "PRIVATE_GRAPHEME"], &["· Find ·"]);
+        }
+        term.send(b"\x1b");
+        screen.check(&mut term, &["RECENT_REPLY"], &["PRIVATE_GRAPHEME"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert!(!Pty::primary(&term.bytes).contains("PRIVATE_GRAPHEME"));
+    }
+}
+
+#[test]
 fn terminal_stash_filter_finds_and_restores_memory_and_saved_rows_privately() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

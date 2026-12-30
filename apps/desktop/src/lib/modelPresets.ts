@@ -1,10 +1,8 @@
 import type { ModelDto, ReasoningEffort, ReasoningVariant, ReasoningVariantId } from '../contract';
 import { modelName } from './modelLabel';
+import { MODEL_SLOTS, type ModelSlot } from './modelSlots';
 
-export const MODEL_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
-export type ModelSlot = typeof MODEL_SLOTS[number];
-export type PresetAction = `modelPreset${ModelSlot}`;
-export type PresetCommand = `model-preset-${ModelSlot}`;
+export { MODEL_SLOTS, presetAction, slotForAction, type ModelSlot, type PresetAction, type PresetCommand } from './modelSlots';
 
 export interface ModelPreset {
   slot: ModelSlot;
@@ -44,14 +42,6 @@ export interface ModelPresetChoice {
   label: string;
   shortcut: string;
   disabledReason?: string;
-}
-
-export function presetAction(slot: ModelSlot): PresetAction {
-  return `modelPreset${slot}`;
-}
-
-export function slotForAction(id: string): ModelSlot | undefined {
-  return MODEL_SLOTS.find((slot) => id === presetAction(slot) || id === `model-preset-${slot}`);
 }
 
 // Never repair a malformed slot by picking a different cost/effort or provider.

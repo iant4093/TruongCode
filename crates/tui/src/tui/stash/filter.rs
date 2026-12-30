@@ -1,11 +1,13 @@
 //! Private, paint-bound filtering over the same clipped text as a draft row.
 //! A match is an index in the original store, never a new draft or ticket.
 use crate::tui::{
-    completions::fuzzy_match, input::picker_jump, markdown::truncate_display,
-    palette::unsafe_character, state::wrap_index,
+    completions::fuzzy_match,
+    input::picker_jump,
+    palette::{erase_filter_grapheme, unsafe_character},
+    state::wrap_index,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::text::Span;
+use ratatui::{style::Style, text::Span};
 use zeroize::Zeroizing;
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -17,6 +19,20 @@ pub(in crate::tui) struct Filter {
 }
 
 pub(in crate::tui) fn preview(text: &str, width: usize) -> String {
+    let (mut label, clipped) = visible_text(text, width);
+    if clipped {
+        label.push('…');
+    }
+    label
+}
+
+// Match only source text. One scalar of lookahead detects a cluster
+// crossing the existing 120-character limit without scanning the whole row.
+fn visible_text(text: &str, width: usize) -> (String, bool) {
+    const LIMIT: usize = 120;
+    if width == 0 {
+        return (String::new(), false);
+    }
     let first: String = text
         .lines()
         .map(str::trim)
@@ -24,9 +40,29 @@ pub(in crate::tui) fn preview(text: &str, width: usize) -> String {
         .unwrap_or_default()
         .chars()
         .filter(|&c| !hidden(c))
-        .take(120)
+        .take(LIMIT + 1)
         .collect();
-    truncate_display(&first, width)
+    let mut label = String::new();
+    let mut cells = 0;
+    let mut chars = 0;
+    let mut last = 0;
+    for cluster in Span::raw(first.as_str()).styled_graphemes(Style::new()) {
+        let size = Span::raw(cluster.symbol).width();
+        chars += cluster.symbol.chars().count();
+        if chars > LIMIT || cells + size > width {
+            // Only reserve an ellipsis when the next cluster did not fit.
+            if cells == width {
+                label.truncate(last);
+            }
+            return (label, true);
+        }
+        if size > 0 {
+            last = label.len();
+            label.push_str(cluster.symbol);
+            cells += size;
+        }
+    }
+    (label, false)
 }
 
 fn hidden(c: char) -> bool {
@@ -72,17 +108,20 @@ impl Filter {
                 }
                 KeyCode::Backspace if plain => {
                     if !self.overflow {
-                        query.pop();
+                        erase_filter_grapheme(query);
                     }
                     self.overflow = false;
                 }
                 KeyCode::Char(c) if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
                     if !self.overflow && !hidden(c) {
+                        let accepted = query.len();
                         query.push(c);
                         // Keep the entire query visible at the smallest
                         // usable picker width. Never act on a silent prefix.
                         if query.len() > 128 || Span::raw(query.as_str()).width() > 32 {
-                            query.pop();
+                            // Undo only this rejected scalar, even if it would
+                            // have joined the preceding accepted grapheme.
+                            query.truncate(accepted);
                             self.overflow = true;
                         }
                     }
@@ -119,7 +158,7 @@ impl Filter {
             return;
         }
         for (i, text) in rows.enumerate() {
-            if query.is_empty() || fuzzy_match(query, &preview(text, width)).is_some() {
+            if query.is_empty() || fuzzy_match(query, &visible_text(text, width).0).is_some() {
                 self.indices.push(i);
             }
         }

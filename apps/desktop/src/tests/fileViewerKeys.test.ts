@@ -9,6 +9,70 @@ import { registerDiagram } from '../lib/mermaidView';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+it.each([true, false])('keeps numbered file navigation inside the focused, current modal (Mac %s)', isMac => {
+  const holder = document.createElement('div');
+  const outside = document.createElement('button');
+  document.body.append(holder, outside);
+  const root = createRoot(holder);
+  const action = vi.fn();
+  const close = vi.fn();
+  let current = true;
+  const mod = { metaKey: isMac, ctrlKey: !isMac };
+  const paths = Array.from({ length: 11 }, (_, i) => `src/file-${i + 1}.ts`);
+  function Viewer({ suspended }: { suspended: boolean }) {
+    const panel = useRef<HTMLDivElement>(null);
+    const controls = {
+      tabs: { workspace: '/work', root: 'chat', paths, active: paths[0], closed: [] },
+      isMac, overrides: {}, shortcutsCurrent: () => current, onAction: action, onNew: vi.fn(),
+    };
+    useFileViewerKeys({ panel, tabs: controls, onClose: close, suspended });
+    return createElement('div', { ref: panel, role: 'dialog', 'aria-modal': true },
+      createElement(FileTabsBar, { ...controls, suspended }), createElement('textarea'));
+  }
+  function press(target: HTMLElement, key: string, init: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...mod, ...init });
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+  try {
+    act(() => root.render(createElement(Viewer, { suspended: false })));
+    const tabs = holder.querySelectorAll<HTMLButtonElement>('.file-tab-label');
+    const editor = holder.querySelector('textarea')!;
+    const prefix = isMac ? 'Meta' : 'Control';
+    expect(tabs[7].getAttribute('aria-keyshortcuts')).toContain(prefix + '+8');
+    expect(tabs[8].getAttribute('aria-keyshortcuts')).not.toContain(prefix + '+9');
+    expect(tabs[10].getAttribute('aria-keyshortcuts')).toContain(prefix + '+9');
+    tabs[0].focus();
+    for (const key of ['1', '2', '8', '9']) expect(press(tabs[0], key)).toBe(true);
+    expect(action.mock.calls).toEqual([1, 7, 10].map(index => [{ type: 'open', path: paths[index] }]));
+    action.mockClear();
+    expect(press(tabs[0], '2', { repeat: true })).toBe(true);
+    for (const init of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { altKey: true },
+      { metaKey: !isMac, ctrlKey: isMac }]) expect(press(tabs[0], '2', init)).toBe(false);
+    expect(press(tabs[0], 'Dead', { code: 'Digit2' })).toBe(false);
+    editor.focus();
+    expect(press(editor, '2')).toBe(false);
+    expect(press(tabs[0], '2')).toBe(false);
+    outside.focus();
+    expect(press(outside, '2')).toBe(false);
+    tabs[0].focus();
+    outside.setAttribute('aria-modal', 'true');
+    expect(press(tabs[0], '2')).toBe(false);
+    outside.removeAttribute('aria-modal');
+    current = false;
+    expect(press(tabs[0], '2')).toBe(false);
+    current = true;
+    act(() => root.render(createElement(Viewer, { suspended: true })));
+    expect(press(tabs[0], '2')).toBe(false);
+    expect(action).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    holder.remove();
+    outside.remove();
+  }
+});
+
 it('defers viewer capture only to its own registered, still connected diagram', () => {
   const close = vi.fn();
   const find = vi.fn(() => false);

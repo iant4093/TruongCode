@@ -10436,6 +10436,42 @@ body:has(.modal-backdrop > :is(.mcp-dialog, .mcp-import-dialog)) .toast-stack {
   font-weight: 500;
 }
 
+.composer-shortcuts {
+  padding: 3px 0 9px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.composer-shortcuts .shortcut-description {
+  margin-right: auto;
+}
+
+.composer-enter-review {
+  margin-top: 5px;
+  padding: 9px;
+  background: var(--surface-input);
+  border-radius: 7px;
+  font-size: 11px;
+}
+
+.composer-enter-review ul {
+  margin: 8px 0;
+  padding: 0;
+}
+
+.composer-enter-review li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin: 4px 0;
+  color: var(--text-secondary);
+}
+
+.composer-enter-review strong {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
 .shortcut-list {
   display: flex;
   flex-direction: column;

@@ -307,6 +307,86 @@ it('keeps ordinary turn bodies and stable search anchors through Find open, refi
   }
 });
 
+it('keeps a stable transcript edge and selected history while pausing and following live replies', async () => {
+  await mount('side', false, { messages: [
+    userMessage('q1', 'First request', NOW),
+    assistantMessage('a1', [{ type: 'text', text: 'Earlier **answer**' }], NOW + 1),
+    userMessage(MESSAGE_ID, 'Next request', NOW + 2),
+  ] });
+  const log = one('.workbench-scroll');
+  const edge = log.nextElementSibling;
+  expect(edge?.hasAttribute('hidden')).toBe(true);
+  const selected = one('[data-find-message-id="a1"] strong');
+  const selection = document.getSelection()!;
+  selection.selectAllChildren(selected);
+  let height = 1000;
+  let top = 700;
+  Object.defineProperties(log, {
+    scrollHeight: { get: () => height }, clientHeight: { value: 300 },
+    scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - 300); } },
+  });
+  const move = async (position: number, paused: boolean) => {
+    host.turn.mockClear();
+    await act(async () => { log.scrollTop = position; log.dispatchEvent(new Event('scroll')); });
+    expect(log.nextElementSibling).toBe(edge);
+    expect(!!one('.jump-latest')).toBe(paused);
+    expect(host.turn).not.toHaveBeenCalled();
+  };
+  try {
+    await move(643, true);
+    height += 100;
+    await delta('First fragment');
+    expect(log.scrollTop).toBe(643);
+    expect(one('.jump-latest').previousElementSibling).toBe(edge);
+    await move(744, false);
+    height += 100;
+    await delta(' and another');
+    expect(log.scrollTop).toBe(900);
+    expect(log.textContent).toContain('First fragment and another');
+    expect(one('.jump-latest')).toBeNull();
+    expect(log.nextElementSibling).toBe(edge);
+    expect(one('[data-find-message-id="a1"] strong')).toBe(selected);
+    expect(selection.toString()).toBe('answer');
+  } finally { selection.removeAllRanges(); }
+});
+
+it('follows new output during a smooth jump and honors takeover before the next delta', async () => {
+  await mount();
+  const log = one('.workbench-scroll');
+  let height = 1000;
+  let top = 700;
+  Object.defineProperties(log, {
+    scrollHeight: { get: () => height }, clientHeight: { value: 300 },
+    scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - 300); } },
+  });
+  const move = log.scrollTo = vi.fn();
+  const scroll = (position: number) => act(async () => {
+    log.scrollTop = position;
+    log.dispatchEvent(new Event('scroll'));
+  });
+  const jump = async () => {
+    await scroll(120);
+    await act(async () => { one('.jump-latest').click(); });
+    expect(move).toHaveBeenLastCalledWith({ top: height, behavior: 'smooth' });
+    await scroll(260);
+    expect(one('.jump-latest')).toBeNull();
+  };
+  await jump();
+  height += 300;
+  await delta('New output');
+  expect(log.scrollTop).toBe(1000);
+  await act(async () => { log.dispatchEvent(new Event('scrollend')); });
+  expect(one('.jump-latest')).toBeNull();
+  await jump();
+  await act(async () => { log.dispatchEvent(new Event('wheel')); });
+  await scroll(160);
+  height += 200;
+  await delta(' after takeover');
+  expect(log.textContent).toContain('New output after takeover');
+  expect(log.scrollTop).toBe(160);
+  expect(one('.jump-latest')).not.toBeNull();
+});
+
 it('opens and restores a folded prompt, oversized chunks and saved local context in the same search', async () => {
   const long = 'A folded prompt\n'.repeat(24) + 'Final sentence';
   const oversized = 'A'.repeat(8800) + '\n' + 'B'.repeat(8800) + '\nOversized tail';

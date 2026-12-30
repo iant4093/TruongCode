@@ -173,6 +173,7 @@ use crate::tool::{Tool, ToolDefinition};
 use super::call::ParsedCall;
 
 mod catalog;
+mod mentions;
 use super::compaction::{
     context_tokens, is_context_overflow, AutoCompaction, CompactionAttempt, CompactionTrigger,
     DEFAULT_COMPACTION_THRESHOLD,
@@ -869,6 +870,7 @@ pub struct AgentRunner {
     // Only names, never executable handles or schemas for denied tools.
     pub(super) denied_mcp: Arc<HashSet<String>>,
     skill_mentions: Option<Arc<SkillMentions>>,
+    worker_mentions: Option<Arc<mentions::Selection>>,
     one_shot_titles: bool,
     pub(super) job_wait: Option<super::foreground_wait::Policy>,
     output_schema: Option<serde_json::Value>,
@@ -1411,6 +1413,7 @@ impl AgentRunner {
             saved_message: None,
             denied_mcp: Arc::default(),
             skill_mentions: None,
+            worker_mentions: None,
             one_shot_titles: false,
             job_wait: None,
             output_schema: None,
@@ -1490,7 +1493,10 @@ impl AgentRunner {
     /// the delegation tool. It neither prompts nor grants access. A real call must
     /// still check the full task, optional model and any requested write access.
     pub fn can_mention_worker(&self, name: &str) -> bool {
-        let mode = self.mode();
+        self.worker_visible_in(name, self.mode())
+    }
+
+    fn worker_visible_in(&self, name: &str, mode: AgentMode) -> bool {
         mode != AgentMode::Explore
             && self.config.model.supports_tools != Some(false)
             && self
@@ -2140,6 +2146,10 @@ impl AgentRunner {
         // Never derive references from replay, attachments, tool results or
         // an automatic worker wakeup. Keep provider tool metadata stable
         // through retries and subsequent steps in this turn.
+        let worker_mentions = self
+            .worker_mentions
+            .as_deref()
+            .filter(|selected| selected.claim(prompt) && goal.is_none());
         let skill_ids = match (prompt, &self.skill_mentions) {
             (Some(text), Some(resolve)) if text.contains('@') => resolve(text),
             _ => Vec::new(),
@@ -2322,6 +2332,9 @@ impl AgentRunner {
             let mut tool_definitions: Vec<ToolDefinition> =
                 active_tools.iter().map(|tool| tool.definition()).collect();
             super::tool_documents::configure_read(config, &mut tool_definitions);
+            if let Some(selected) = worker_mentions {
+                selected.describe(self, step_mode, &mut tool_definitions);
+            }
             if !skill_ids.is_empty() {
                 if let Some(skill) = tool_definitions
                     .iter_mut()

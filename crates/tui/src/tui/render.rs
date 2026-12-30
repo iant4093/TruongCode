@@ -606,7 +606,7 @@ fn draw_chat(
             && state.pending_question.is_none()
             && state.pending_secret.is_none()
             && ((menu.shortcuts.is_none() && menu.themes.is_none()) || shortcuts_available)
-            && settings::fits(frame.area(), menu, state.view);
+            && settings::fits(area, menu, state.view);
         menu.key_screen = (menu.visible && (menu.shortcuts.is_some() || menu.themes.is_some()))
             .then(|| frame.area().as_size());
     }

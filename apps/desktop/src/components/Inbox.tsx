@@ -18,7 +18,7 @@
 // open archived thread so it never disappears, and navigation auto-reveals the
 // group holding the opened session.
 import { ChevronDown, ChevronRight, FileText, Loader2, MessageSquare, MoreHorizontal, Paperclip, Pin, BellOff } from 'lucide-react';
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { formatRelativeTime } from '../lib/format';
 import {
@@ -92,6 +92,28 @@ export function InboxList({
   onToggleGroup,
 }: InboxListProps) {
   const [recentExpanded, setRecentExpanded] = useState(false);
+  const [expandedDraftWorkspace, setExpandedDraftWorkspace] = useState<string | null>(null);
+  const draftsExpanded = model.draftOverflow.length > 0 && expandedDraftWorkspace === model.workspacePath;
+  // Keep an older draft opened by unseen navigation visible within the eight-row preview.
+  const draftPeek = !draftsExpanded && view === 'workbench' && activeSessionId !== null
+    ? model.draftOverflow.find((draft) => draft.sessionId === activeSessionId)
+    : undefined;
+  const draftRows = draftsExpanded ? model.drafts.concat(model.draftOverflow)
+    : draftPeek ? [...model.drafts.slice(0, -1), draftPeek] : model.drafts;
+  const draftToggle = useRef<HTMLButtonElement>(null);
+  const revealDraft = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (!draftsExpanded && expandedDraftWorkspace !== null) setExpandedDraftWorkspace(null);
+    const index = revealDraft.current;
+    revealDraft.current = null;
+    if (index === null || !draftToggle.current) return;
+    if (draftsExpanded) {
+      // Newly added rows precede the toggle, so Tab would otherwise skip every one.
+      draftToggle.current.parentElement?.querySelectorAll<HTMLButtonElement>('.inbox-row-draft')[index]?.focus();
+    } else {
+      draftToggle.current.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [draftsExpanded, expandedDraftWorkspace]);
   const archivedExpanded = !collapsedGroups.includes('archived');
   const disabled = !ready || pending || locked;
   const recentRows = recentExpanded ? model.recent : model.recent.slice(0, INBOX_RECENT_LIMIT);
@@ -365,7 +387,7 @@ export function InboxList({
             draft.running ? ' is-running' : ''
           }${draft.waiting !== null ? ' is-waiting' : ''}${draft.archived ? ' is-archived' : ''}`}
           aria-current={active ? 'true' : undefined}
-          aria-description="Open the draft"
+          aria-description={draft.unread ? 'Unread. Open the draft' : 'Open the draft'}
           data-session-id={sessionId ?? undefined}
           data-draft-key={draft.key}
           data-project-path={draft.workspacePath}
@@ -512,11 +534,29 @@ export function InboxList({
               {groupHead('drafts', 'Drafts', model.draftsTotal)}
               {!isCollapsed('drafts') && (
                 <div className="inbox-group-rows" id="inbox-group-drafts-rows">
-                  {model.drafts.map((draft) => renderDraftRow(draft))}
-                  {model.draftsTotal > model.drafts.length && (
-                    <p className="inbox-group-note">
-                      Showing the {model.drafts.length} most recent of {model.draftsTotal} drafts.
-                    </p>
+                  {draftRows.map((draft) => renderDraftRow(draft))}
+                  {model.draftOverflow.length > 0 && (
+                    <button
+                      ref={draftToggle}
+                      type="button"
+                      className="inbox-show-more"
+                      data-testid="inbox-show-drafts"
+                      aria-expanded={draftsExpanded}
+                      aria-controls="inbox-group-drafts-rows"
+                      aria-label={draftsExpanded ? 'Show fewer drafts' : `Show all ${model.draftsTotal} drafts`}
+                      onClick={() => {
+                        revealDraft.current = model.drafts.length - (draftPeek ? 1 : 0);
+                        setExpandedDraftWorkspace(draftsExpanded ? null : model.workspacePath);
+                      }}
+                    >
+                      <ChevronDown
+                        size={12}
+                        aria-hidden="true"
+                        className={draftsExpanded ? 'inbox-chevron is-open' : 'inbox-chevron'}
+                      />
+                      <span>{draftsExpanded ? 'Show fewer' : 'Show all'}</span>
+                      {!draftsExpanded && <span className="inbox-show-more-count">{model.draftsTotal}</span>}
+                    </button>
                   )}
                 </div>
               )}

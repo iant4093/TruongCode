@@ -109,13 +109,49 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return event;
   }
 
+  it('previews the OpenCode Enter layout and restores just those keys in one save per change', () => {
+    renderPanel({ toggleSidebar: [] });
+    const start = () => click(button('[data-enter-layout="OpenCode"]'));
+    start();
+    const review = container.querySelector('[aria-label="OpenCode Enter shortcuts"]')!;
+    expect(review.textContent).toContain('Queue first');
+    expect(review.textContent).toContain('Send in place');
+    expect(review.textContent).toContain('Insert newline');
+    expect(changes).toEqual([]);
+    click(button('[data-enter-cancel]'));
+    expect(changes).toEqual([]);
+    start();
+    click(button('[data-enter-apply]'));
+    expect(changes).toHaveLength(1);
+    expect(lastOverrides()).toMatchObject({
+      toggleSidebar: [], composerQueueFirst: ['Alt+Enter'], composerInPlace: ['Ctrl+Enter'],
+      composerNewline: ['Shift+Enter', 'Alt+Shift+Enter'],
+    });
+    expect(container.querySelector('[data-enter-apply]')).toBeNull();
+    click(button('[data-enter-layout="TruongCode"]'));
+    click(button('[data-enter-apply]'));
+    expect(changes).toHaveLength(2);
+    expect(lastOverrides()).toEqual({ toggleSidebar: [] });
+  });
+
+  it('keeps an open Enter review from replacing a newer shortcut change', () => {
+    renderPanel();
+    click(button('[data-enter-layout="OpenCode"]'));
+    click(button('[data-shortcut-unbind="toggleSidebar"]'));
+    expect(changes).toHaveLength(1);
+    click(button('[data-enter-apply]'));
+    expect(changes).toHaveLength(1);
+    expect(container.querySelector('.composer-shortcuts [role="alert"]')?.textContent).toContain('Shortcuts changed');
+    expect(lastOverrides()).toEqual({ toggleSidebar: [] });
+  });
+
   function lastOverrides(): KeymapOverrides | null {
     const patch = changes[changes.length - 1];
     if (patch === undefined || patch.keymapOverrides === undefined) return null;
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 68 editable rows and 12 fixed rows with no edit controls on fixed rows', () => {
+  it('renders six groups, 69 editable rows and 12 fixed rows with no edit controls on fixed rows', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -127,7 +163,10 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(68);
+    expect(editable).toHaveLength(69);
+    expect(row('toggleDock').textContent).toContain('Toggle workspace dock');
+    expect(row('toggleDock').textContent).toContain('Not bound');
+    expect(row('toggleDock').querySelector('[data-shortcut-edit="toggleDock"]')).not.toBeNull();
     expect(row('cycleDraftWorkspace').textContent).toContain('⌥⌘L');
     expect(row('openSettingsWindow').textContent).toContain('⇧⌘,');
     expect(row('attachReference').textContent).toContain('Attach from reference');
@@ -221,7 +260,8 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
       expect(visible()).toEqual([]);
       expect(container.querySelector('.shortcut-filter-count')?.textContent).toBe('No shortcuts match');
       click(button('[aria-label="Clear shortcut filter"]'));
-      expect(visible()).toHaveLength(80);
+      expect(visible()).toHaveLength(81);
+      expect(visible()).toContain('toggleDock');
       expect(visible()).toContain('newTerminal');
       expect(document.activeElement).toBe(search());
       expect(changes).toEqual([]);
@@ -257,7 +297,8 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(find());
     filterKey('Backspace');
     expect(search().value).toBe('');
-    expect(visible()).toHaveLength(80);
+    expect(visible()).toHaveLength(81);
+    expect(visible()).toContain('toggleDock');
     expect(visible()).toContain('newTerminal');
     expect(changes).toEqual([]);
   });

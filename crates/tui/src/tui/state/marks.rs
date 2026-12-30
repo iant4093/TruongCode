@@ -185,6 +185,22 @@ impl Marks {
             .collect()
     }
 
+    pub(super) fn submission(&self, text: String) -> super::Submission {
+        let mut occupied = Vec::new();
+        let mut workers = Vec::new();
+        for (mark, bytes) in self.occupied_mentions(&text) {
+            if matches!(mark.kind, Kind::Worker(_)) {
+                workers.push(bytes.clone());
+            }
+            occupied.push(bytes);
+        }
+        super::Submission {
+            text,
+            occupied,
+            workers,
+        }
+    }
+
     fn queue_origin(&self, draft: &str, mergeable: bool) -> QueueOrigin {
         QueueOrigin {
             mergeable,

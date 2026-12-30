@@ -202,6 +202,45 @@ async function display(options: { child?: boolean; expired?: boolean; duplicate?
   return { scroller, places, board, read, enter };
 }
 
+it('settles only the current connected jump and never records its intermediate rows', async () => {
+  const { places, enter, scroller, board, read } = await display();
+  enter();
+  vi.useFakeTimers();
+  scroller.scrollTo = vi.fn();
+  const settled = vi.fn();
+  places.latest(scroller, false, settled);
+  expect(places.jumping(scroller)).toBe(true);
+  expect(places.jumping(document.body)).toBe(false);
+  scroller.scrollTop = 120;
+  places.schedule(read);
+  places.flush();
+  expect(read).not.toHaveBeenCalled();
+  expect(saved().rows).toEqual([]);
+
+  vi.advanceTimersByTime(1000);
+  places.latest(scroller, false, settled);
+  vi.advanceTimersByTime(1000);
+  expect(places.jumping(scroller)).toBe(true);
+  expect(settled).not.toHaveBeenCalled();
+  scroller.dispatchEvent(new Event('scrollend'));
+  scroller.dispatchEvent(new Event('wheel'));
+  expect(settled).toHaveBeenCalledTimes(1);
+  expect(places.jumping(scroller)).toBe(false);
+
+  places.latest(scroller, false, settled);
+  expect(places.leave(board, scroller, false)).toBe(true);
+  scroller.dispatchEvent(new Event('scrollend'));
+  vi.runAllTimers();
+  expect(settled).toHaveBeenCalledTimes(1);
+  expect(saved().rows).toEqual([]);
+
+  places.latest(scroller, false, settled);
+  scroller.remove();
+  vi.runAllTimers();
+  expect(places.jumping(scroller)).toBe(false);
+  expect(settled).toHaveBeenCalledTimes(1);
+});
+
 it('coalesces scrolls, flushes on demand, and reads the visible geometry at the quiet or maximum deadline', async () => {
   const { places, enter, scroller, read } = await display();
   enter();

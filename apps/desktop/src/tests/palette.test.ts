@@ -131,6 +131,21 @@ it('finds the explicit workspace reload by action id, label or slash command, in
   expect(filterPaletteCommands(paletteCommands(commandInput()), 'config.reload')).toEqual([]);
 });
 
+it('finds the workspace dock by side without displacing the sidebar or changing Review', () => {
+  const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
+  const side = filterPaletteCommands(commands(), '  SIDE ');
+  expect(side[0]).toMatchObject({ id: 'toggle-dock', label: 'Toggle workspace dock', shortcut: '', disabled: false });
+  expect(side.map(c => c.id)).toContain('toggle-sidebar');
+  const edited = commands({ hints: shortcutHints(false, { toggleDock: ['F8'] }) });
+  expect(filterPaletteCommands(edited, 'workspace dock')[0]).toMatchObject({ id: 'toggle-dock', shortcut: 'F8' });
+  expect(edited.find(c => c.id === 'review')?.shortcut).toBe('Ctrl+Shift+R');
+  for (const options of [{ settingsLocked: true }, { dockBlocked: 'Finish editing' }]) {
+    expect(filterPaletteCommands(commands(options), 'side')[0]).toMatchObject({
+      id: 'toggle-dock', disabled: true, disabledReason: options.dockBlocked ?? 'Another action is in progress',
+    });
+  }
+});
+
 it('matches canonical user navigation aliases without exposing unavailable prompts', () => {
   const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
   for (const [name, id] of [
@@ -305,6 +320,7 @@ describe('paletteCommands', () => {
       'copy-project',
       'archive-session',
       'move-session',
+      'toggle-dock',
       'toggle-sidebar',
       'previous-tab',
       'next-tab',
@@ -327,7 +343,7 @@ describe('paletteCommands', () => {
       'manage-secrets',
       'toggle-auto-accept',
     ]);
-    expect(commands).toHaveLength(75);
+    expect(commands).toHaveLength(76);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -436,6 +452,7 @@ describe('paletteCommands', () => {
       'toggle-terminal',
       'new-terminal',
       'toggle-files',
+      'toggle-dock',
       'import-session',
       'import-opencode',
       'import-opencode-files',
@@ -790,13 +807,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(75);
+    expect(all.commands).toHaveLength(76);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(77);
+    expect(all.entries).toHaveLength(78);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[75]?.kind).toBe('session');
+    expect(all.entries[76]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[75] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[76] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

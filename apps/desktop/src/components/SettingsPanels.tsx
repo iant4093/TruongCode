@@ -86,6 +86,7 @@ import { McpDeleteModal, McpServerModal } from './McpServerModal';
 import { McpSkillsReview } from './McpSkillsReview';
 import { ToggleSwitch } from './SettingsPages';
 import { ShortcutsFilter } from './ShortcutsFilter';
+import { ComposerShortcuts } from './ComposerShortcuts';
 import { filterShortcutGroups, type ShortcutFilter } from '../lib/keymapSearch';
 import { Badge, SectionTitle, Spinner } from './ui';
 
@@ -1944,6 +1945,15 @@ export function ShortcutsPanel({
                 <Keyboard size={14} aria-hidden="true" />
                 {group.title}
               </div>
+              {group.id === 'composer' && !recording && 'text' in filter && !filter.text.trim() && (
+                <ComposerShortcuts isMac={isMac} overrides={overrides}
+                  onApply={(next, expected) => {
+                    if (!save(null, next, expected)) return false;
+                    setError(null);
+                    emitToast('info', 'Enter shortcuts updated.');
+                    return true;
+                  }} />
+              )}
               <div className="shortcut-list">
                 {group.rows.map((row) =>
                   row.kind === 'action' ? renderActionRow(row) : renderFixedRow(row),

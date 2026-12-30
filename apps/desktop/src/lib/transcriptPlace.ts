@@ -61,7 +61,7 @@ export class TranscriptPlaces {
   private readonly saved = new Map<string, Place>();
   private displayed: Owner | null = null;
   private stop?: () => void;
-  private unpin?: () => void;
+  private jump?: { scroller: HTMLElement; cancel: () => void };
   private readonly store = new TranscriptPlaceStore();
   private pending?: { timer: number; deadline: number; read: ReadView };
 
@@ -87,7 +87,7 @@ export class TranscriptPlaces {
   // No layout reads or storage calls per scroll event. Save after three
   // seconds of quiet, or at most six seconds into continuous scrolling.
   schedule(read: ReadView) {
-    if (!this.store.recording || this.unpin || document.hidden) return;
+    if (!this.store.recording || this.jump || document.hidden) return;
     const now = performance.now();
     const deadline = this.pending?.deadline ?? now + 6000;
     this.stopSaving();
@@ -99,7 +99,7 @@ export class TranscriptPlaces {
     const read = this.pending?.read;
     this.stopSaving();
     const view = read?.();
-    if (!view || !this.displayed || this.unpin || !sameOwner(this.displayed, owner(view.board)) ||
+    if (!view || !this.displayed || this.jump || !sameOwner(this.displayed, owner(view.board)) ||
         !primary(view.board)) return;
     if (view.following) this.store.save(null);
     else {
@@ -113,35 +113,51 @@ export class TranscriptPlaces {
     this.store.save(null);
   }
 
+  jumping(scroller: HTMLElement) { return this.jump?.scroller === scroller; }
+
   cancelRestore() { this.stop?.(); }
 
   cancel() {
     this.cancelRestore();
-    this.unpin?.();
+    this.jump?.cancel();
   }
 
   // A smooth trip to the end may outlive this chat's display. Never save
   // one of its intermediate frames unless the reader took over scrolling.
-  latest(scroller: HTMLElement, reduceMotion: boolean) {
+  latest(scroller: HTMLElement, reduceMotion: boolean, onSettled?: () => void) {
     this.cancel();
     this.bottom();
     if (!reduceMotion) {
       const controller = new AbortController();
-      const end = () => {
-        if (this.unpin !== end) return;
-        this.unpin = undefined;
+      const cancel = () => {
+        this.jump = undefined;
         controller.abort();
         window.clearTimeout(timer);
       };
+      // A replacement chat or an explicit destination cancels silently.
+      // Only the original trip can ask the UI to check its final position.
+      const end = (interrupted = false) => {
+        if (this.jump?.cancel !== cancel) return;
+        cancel();
+        if (!scroller.isConnected) return;
+        // WebKit can keep animating through a wheel or pointer event.
+        // Stop at this frame and leave the reader's input untouched.
+        if (interrupted) scroller.scrollTo({ top: scroller.scrollTop, behavior: 'instant' });
+        onSettled?.();
+      };
+      const takeover = () => end(true);
       const timer = window.setTimeout(end, 2000);
-      this.unpin = end;
+      this.jump = { scroller, cancel };
       const options = { capture: true, passive: true, signal: controller.signal };
-      for (const name of ['wheel', 'touchstart', 'pointerdown', 'scrollend']) {
-        scroller.addEventListener(name, end, options);
+      for (const name of ['wheel', 'touchstart', 'pointerdown']) {
+        scroller.addEventListener(name, takeover, options);
       }
+      scroller.addEventListener('scrollend', event => {
+        if (event.target === scroller) end();
+      }, options);
       scroller.addEventListener('keydown', event => {
         if (!event.altKey && !event.metaKey &&
-            [' ', 'Home', 'End', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown'].includes(event.key)) end();
+            [' ', 'Home', 'End', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown'].includes(event.key)) takeover();
       }, options);
     }
     scroller.scrollTo({ top: scroller.scrollHeight, behavior: reduceMotion ? 'auto' : 'smooth' });
@@ -166,7 +182,7 @@ export class TranscriptPlaces {
    * painted during a fast round trip cannot inherit someone else's place.
    * Return true if the next transcript needs a fresh scroll container. */
   leave(board: Board, scroller: HTMLElement | null, following: boolean): boolean {
-    const jumping = !!this.unpin;
+    const jumping = this.jump?.scroller === scroller;
     this.stopSaving();
     this.cancel();
     const previous = this.displayed;

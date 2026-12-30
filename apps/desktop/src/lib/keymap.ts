@@ -49,7 +49,7 @@ export function detectMacPlatform(): boolean {
   }
 }
 
-import { MODEL_SLOTS, presetAction, type PresetAction } from './modelPresets';
+import { MODEL_SLOTS, presetAction, type PresetAction } from './modelSlots';
 
 export type KeymapGroupId = 'general' | 'tabs' | 'sessions' | 'composer' | 'models' | 'terminal';
 
@@ -85,6 +85,7 @@ export type KeymapActionId =
   | 'quickOpen'
   | 'addFileSelection'
   | 'toggleFiles'
+  | 'toggleDock'
   | 'toggleReview'
   | 'toggleBrowser'
   | 'toggleHome'
@@ -229,6 +230,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     label: 'Toggle Files tree',
     description: 'Toggle the workspace Files tree',
     defaults: { mac: ['Mod+\\'], other: ['Mod+\\'] },
+  },
+  {
+    id: 'toggleDock',
+    group: 'general',
+    label: 'Toggle workspace dock',
+    description: 'Hide the side panel or restore the last open panel',
+    defaults: { mac: [], other: [] },
   },
   {
     id: 'toggleReview',
@@ -980,7 +988,7 @@ function formatPhysical(physical: PhysicalChord, isMac: boolean): string {
 export const MAX_SEQUENCE_STROKES = 4;
 const NAVIGATION_ACTIONS = new Set<KeymapActionId>([
   'commandPalette', 'searchCommands', 'searchSessions', 'openProject', 'selectProject',
-  'toggleHome', 'toggleSidebar', 'openSettings', 'quickOpen', 'toggleFiles', 'toggleReview',
+  'toggleHome', 'toggleSidebar', 'openSettings', 'quickOpen', 'toggleFiles', 'toggleDock', 'toggleReview',
   'findInSession', 'jumpMessage', 'previousMessage', 'nextMessage', 'focusComposer', 'pickModel',
   'goBack', 'goForward', 'nextTab', 'prevTab', 'previousSession', 'nextSession', 'previousUnseen', 'nextUnseen',
   'workerSessions', 'parentSession',

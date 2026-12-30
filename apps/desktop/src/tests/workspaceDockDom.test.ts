@@ -360,8 +360,9 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     vi.unstubAllGlobals();
   });
 
-  async function mount(enabled: boolean, initial: string | null = SESSION_ID, createdWorkspace = workspace) {
-    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ rememberChatPanels: enabled }));
+  async function mount(enabled: boolean, initial: string | null = SESSION_ID, createdWorkspace = workspace,
+    keymapOverrides?: Record<string, string[]>) {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ rememberChatPanels: enabled, keymapOverrides }));
     function display(id: string | null) {
       const active = [...roots, child].find((row) => row.id === id) ?? null;
       return snapshot({
@@ -1014,6 +1015,39 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
   const headerAction = (id: string) =>
     document.querySelector<HTMLButtonElement>('#workspace-header-menu [data-menu-item="' + id + '"]');
 
+  const dockChoice = '[role="option"][aria-label="Toggle workspace dock"]';
+  it('restores the selected workspace panel from commands and an optional key, isolated from modal input', async () => {
+    await mount(false, SESSION_ID, workspace, { toggleDock: ['F8'] });
+    const toggle = element('.dock-toggle');
+    expect(toggle.getAttribute('aria-keyshortcuts')).toBe('F8');
+    expect(toggle.title).toBe('Open workspace dock — Files (F8)');
+    const press = (init: KeyboardEventInit = {}) => act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'F8', code: 'F8', bubbles: true, cancelable: true, ...init,
+      }));
+    });
+    await press();
+    expect(state().slice(0, 2)).toEqual(['open', 'files']);
+    expect(toggle.title).toBe('Close workspace dock (F8)');
+    await press({ repeat: true });
+    await press({ isComposing: true });
+    await press({ keyCode: 229 });
+    await shortcut('k', 'KeyK');
+    expect(element(dockChoice).textContent).toContain('F8');
+    await press();
+    expect(state().slice(0, 2)).toEqual(['open', 'files']);
+    await activate(dockChoice);
+    expect(state()[0]).toBe('closed');
+    await activate('.dock-trigger[aria-label="Open Review tab"]');
+    await press();
+    expect(state()[0]).toBe('closed');
+    expect(toggle.title).toBe('Open workspace dock — Review (F8)');
+    await shortcut('k', 'KeyK');
+    await activate(dockChoice);
+    expect(state().slice(0, 2)).toEqual(['open', 'review']);
+    expect(native.invoke.mock.calls.some(([name]) => ['send_prompt', 'load_session'].includes(name))).toBe(false);
+  });
+
   it('keeps folded workspace actions keyboard accessible and restores the visible trigger after closing the dock', async () => {
     await mount(false);
     const more = element('.header-more');
@@ -1171,6 +1205,8 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     }
     await shortcut('k', 'KeyK');
     expect(element(closeChoice).getAttribute('aria-disabled')).toBe('true');
+    expect(element(dockChoice).getAttribute('aria-disabled')).toBe('true');
+    expect(element(dockChoice).getAttribute('aria-description')).toBe('Save or cancel the comment first');
     expect(element(closeChoice).getAttribute('aria-description')).toBe('Save or cancel the comment first');
     await activate(closeChoice);
     await shortcut('k', 'KeyK');

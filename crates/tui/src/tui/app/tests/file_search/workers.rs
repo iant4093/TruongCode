@@ -113,6 +113,22 @@ async fn worker_mentions_protect_only_selected_skill_collisions_on_direct_and_qu
     assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
     let requests = provider.turn_requests();
     assert_eq!(requests.len(), 4);
+    for (body, picked) in requests.iter().zip([true, true, true, false]) {
+        let request = request_json(body);
+        let tool = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "subagent")
+            .unwrap();
+        assert_eq!(
+            tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("Worker references in the initial prompt: @general."),
+            picked
+        );
+    }
     for (body, ids) in
         requests
             .iter()
@@ -245,6 +261,10 @@ async fn worker_mentions_keep_a_staged_photo_and_do_not_impersonate_paths_or_ski
             .context_hint()
             .is_some_and(|s| s.contains("Path only · general")));
         assert_eq!(host.state.pending_files.batch_id(), original);
+        let submitted = host.state.composer.clone().take_submission().unwrap();
+        assert_eq!(submitted.workers.len(), 1);
+        assert_eq!(submitted.workers[0], 4..12);
+        assert_eq!(&submitted.text[submitted.workers[0].clone()], "@general");
     }
 }
 

@@ -192,6 +192,8 @@ pub enum PinSource {
 pub struct Submission {
     pub(super) text: String,
     pub(super) occupied: Vec<std::ops::Range<usize>>,
+    // A subset of occupied. Only tokens picked from the worker list count.
+    pub(super) workers: Vec<std::ops::Range<usize>>,
 }
 
 impl std::ops::Deref for Submission {

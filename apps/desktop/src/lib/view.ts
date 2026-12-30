@@ -98,6 +98,8 @@ export interface ShortcutHints {
   newTerminal: string;
   /** mod+\ — show/hide the workspace Files tree (T32, OpenCode `fileTree.toggle`). */
   files: string;
+  /** Optional shortcut for the last open workspace panel. */
+  dock: string;
   /** mod+alt+b (macOS) / mod+shift+r — toggle the session Review pane (T30). */
   review: string;
   /** ⌃⌘B (macOS) / Ctrl+Alt+B — toggle the in-app Browser panel (T38; OpenCode browser `open`). */
@@ -171,6 +173,7 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     terminal: label('toggleTerminal'),
     newTerminal: label('newTerminal'),
     files: label('toggleFiles'),
+    dock: label('toggleDock'),
     review: label('toggleReview'),
     browser: label('toggleBrowser'),
     closeTab: label('closeTab'),

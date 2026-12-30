@@ -507,6 +507,37 @@ describe('buildInboxModel — overlays, drafts, caps and empty states', () => {
 });
 
 describe('unseen navigation', () => {
+  it('keeps older unread and waiting drafts in display order without repeating or admitting stale rows', () => {
+    const chats = Array.from({ length: 12 }, (_, i) => session({ id: `d${i}`, updated_at: NOW - i * MIN }));
+    const state = input({
+      sessions: [...chats, session({ id: 'other' })],
+      overview: overview([home(AURORA, chats[9])]),
+      drafts: Object.fromEntries(chats.filter((s) => s.id !== 'd9').map((s) => [`session:${s.id}`, s.id])),
+      newThreadDraft: 'Started',
+      sessionAttachments: new Map([['d9', {
+        workspace: AURORA, created: chats[9].created_at, imageCount: 0, fileCount: 1, quoteCount: 0,
+      }]]),
+      unreadIds: ['d2', 'd7', 'd8', 'd9', 'd10', 'd11', 'other'],
+      mutedIds: ['d8'],
+      hiddenIds: ['d10'],
+      pendingDeletedIds: ['d11'],
+      waiting: [{ sessionId: 'd8', kind: 'approval' }, { sessionId: 'd9', kind: 'question' }],
+    });
+    const model = buildInboxModel(state);
+    expect(model.drafts.map((d) => d.sessionId)).toEqual([null, 'd0', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6']);
+    expect(model.draftOverflow.map((d) => d.sessionId)).toEqual(['d7', 'd8', 'd9']);
+    expect(model.draftOverflow[2].attachments?.label).toBe('1 file');
+    expect(model.draftsTotal).toBe(11);
+    expect(model.needs.map((r) => r.session.id)).toEqual(['other']);
+    expect(unseenIdsOf(model)).toEqual(['d2', 'd7', 'd8', 'd9', 'other']);
+    expect(cycleUnseenId(unseenIdsOf(model), 'd2', 'next')).toBe('d7');
+    expect(cycleUnseenId(unseenIdsOf(model), 'other', 'previous')).toBe('d9');
+    expect(inboxGroupForSession(model, 'd9')).toBe('drafts');
+    const moved = buildInboxModel({ ...state, workspacePath: BOREALIS });
+    expect(moved.draftOverflow.map((d) => d.sessionId)).toEqual(['d7', 'd8']);
+    expect(inboxGroupForSession(moved, 'd9')).toBe('needs');
+  });
+
   const ids = ['a', 'b', 'c'];
 
   it('cycles next/previous with wrap-around', () => {

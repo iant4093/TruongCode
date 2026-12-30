@@ -422,7 +422,7 @@ import type { TreePosition } from './lib/fileTree';
 import type { CommentProject } from './lib/commentFiles';
 import { filePaths } from './lib/filePathCopy';
 import { visibleWorkspacePath } from './lib/visiblePath';
-import { DockReadPanel, type DockFiles } from './components/DockFileTabs';
+import { DockReadPanel, type DockFiles, type DockFileShortcut } from './components/DockFileTabs';
 import { diagnosticLocation, diagnosticSource, type DiagnosticTarget } from './lib/lspDiagnostic';
 import type { QuickOpenScope, TabScope } from './lib/quickOpen';
 import { FindBar } from './components/FindBar';
@@ -3292,9 +3292,14 @@ export function App() {
       // A jump to the last prompt or Send may leave a prompt announcement
       // active. The end pin still takes precedence over a saved position.
       if (!next.findOpen && !previous.followLatest && next.followLatest) transcriptPlaces.bottom();
-      if (next.findOpen || next.messageNavAnnouncement?.turnId) {
+      // A refresh of an already-open Find bar can accompany a live jump.
+      // Only a new destination takes ownership of the scroll position.
+      const finding = next.findOpen && (!previous.findOpen || next.findQuery !== previous.findQuery ||
+        next.findVisit !== previous.findVisit || next.findMessage !== previous.findMessage);
+      if (finding || next.messageNavAnnouncement?.turnId) {
         transcriptPlaces.cancel();
-      } else if (next.pendingSessionId || next.workspaceBusy || (next.navigating && !previous.navigating) || next.followLatest) {
+      } else if (next.findOpen || next.pendingSessionId || next.workspaceBusy ||
+          (next.navigating && !previous.navigating) || next.followLatest) {
         transcriptPlaces.cancelRestore();
       }
     }
@@ -18184,6 +18189,14 @@ export function App() {
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     switch (id) {
+      case 'toggle-dock': {
+        if (!cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
+            !sameFileOwner(state, cur) || cur.workspaceDock !== state.workspaceDock || dockToggleBlocked(cur)) return;
+        const anchor = paletteReturnFocusRef.current;
+        closePalette(false);
+        toggleDock(anchor);
+        return;
+      }
       case 'open-folder':
       case 'open-home': {
         if (id === 'open-home' && (!isTauri() || (cur.paletteMode !== 'projects' && cur.paletteMode !== 'quick'))) return;
@@ -19982,6 +19995,14 @@ export function App() {
     return true;
   }
 
+  function dockToggleBlocked(cur: AppState): string | undefined {
+    if (settingsActionLocked(cur) || cur.worktreeBusy || cur.permissionPending) return 'Another action is in progress';
+    if (dockTabOpen(cur.workspaceDock, 'review') &&
+        document.querySelector('[data-review-comment-input], [data-review-comment-confirm]')) {
+      return 'Save or cancel the comment first';
+    }
+  }
+
   /**
    * T72: the single dock toggle (top-right panel icon). Closing works like the
    * active tab's own close; reopening returns to the remembered tab (Files
@@ -20788,6 +20809,9 @@ export function App() {
       if (windowFocusedRef.current) leavePromptFocus(el);
       update((s) => ({ ...s, messageNavAnnouncement: null }));
     }
+    // Intermediate frames of a native jump still belong to live output.
+    // Recheck the actual distance when motion ends or the reader takes over.
+    if (transcriptPlaces.jumping(el)) return;
     const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 56;
     if (!near && ref.current.preferences.rememberTranscriptPosition) transcriptPlaces.schedule(readingView);
     update((s) =>
@@ -20802,7 +20826,9 @@ export function App() {
     update((s) => ({ ...s, messageNavAnnouncement: null, followLatest: true, showJump: false }));
     const el = scrollerRef.current;
     if (!el) return;
-    transcriptPlaces.latest(el, reduceTranscriptMotion(ref.current.preferences.reduceMotion));
+    transcriptPlaces.latest(el, reduceTranscriptMotion(ref.current.preferences.reduceMotion), () => {
+      if (scrollerRef.current === el) handleScroll();
+    });
   }
 
   // --- Remote control (T14) ------------------------------------------------
@@ -21512,6 +21538,8 @@ export function App() {
       return;
     }
 
+    if (dockFileShortcut.current?.(event, action)) return;
+
     // The source owns its own Find. The active Files tab and multi-key
     // shortcuts arrive here, outside the snapshot's local key handler.
     if (cur.sourceSnapshot && event.target instanceof HTMLElement &&
@@ -21939,6 +21967,15 @@ export function App() {
       if (busyGuard || cur.workspaceBusy || cur.sessionMenu !== null) return;
       event.preventDefault();
       navigateUnseen(action === 'previousUnseen' ? 'previous' : 'next');
+      return;
+    }
+
+    if (action === 'toggleDock') {
+      event.preventDefault();
+      if (event.repeat || busyGuard || dockToggleBlocked(cur) || cur.sessionMenu || cur.projectMenuAnchor ||
+          cur.worktreeMenuAnchor || getContextMenuRequest() ||
+          document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [role="menu"], [aria-modal="true"], dialog[open]')) return;
+      toggleDock();
       return;
     }
 
@@ -23289,6 +23326,7 @@ export function App() {
     });
   }, [update]);
 
+  const dockFileShortcut = useRef<DockFileShortcut | null>(null);
   const dockFilesAvailable = dockTabOpen(state.workspaceDock, 'files') && snapshotAllowed(state);
   const dockFiles = useMemo<DockFiles | undefined>(() => {
     if (!dockFilesAvailable) return undefined;
@@ -23302,7 +23340,7 @@ export function App() {
         coveredWorkbench === dockCoversWorkbench(cur.workspaceDock) && cur.board.workspacePath === workspace;
     };
     return {
-      tabs: openFiles, compact: coveredWorkbench, current,
+      tabs: openFiles, compact: coveredWorkbench, current, keymap: currentKeymap, shortcut: dockFileShortcut,
       preview(path, origin?: DockTreePosition) {
         if (!available() || !validTabPath(path) || !filePaths(workspace, path)) return;
         if (path === current) {
@@ -23345,7 +23383,7 @@ export function App() {
       },
     };
   }, [dockFilesAvailable, coveredWorkbench, openFiles, state.fileTabs, state.sourceSnapshot, state.sourceRead,
-    state.preferences.keymapOverrides, filePanelActions, readDockFile, update]);
+    state.preferences.keymapOverrides, currentKeymap, filePanelActions, readDockFile, update]);
 
   async function openPreviewLink(url: string, current: () => boolean) {
     const target = terminalBrowserDestination(url);
@@ -24913,6 +24951,7 @@ export function App() {
     sectionHistory: { undo: !!sectionUndo, redo: !!sectionRedo },
     closedSearchShortcut: IS_MAC_PLATFORM ? undefined : 'Ctrl+H',
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
+    dockBlocked: dockToggleBlocked(state),
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0 &&
       agentAvailable(board.agent, board.agents),
     canAttachFile: !attachFileBlocked(state),
@@ -26061,7 +26100,7 @@ export function App() {
         { id: 'inspector', label: dockTriggerLabel('inspector', inspectorDockActive), icon: Wrench,
           onSelect: () => toggleInspector(anchor) },
         { id: 'dock', label: dockToggleLabel(state.workspaceDock.open, state.workspaceDock.tab),
-          icon: PanelRight, onSelect: () => toggleDock(anchor) },
+          icon: PanelRight, shortcut: shortcuts.dock, onSelect: () => toggleDock(anchor) },
       );
     }
     const history: ContextMenuItem[] = [
@@ -26239,7 +26278,8 @@ export function App() {
                 aria-label={dockToggleLabel(state.workspaceDock.open, state.workspaceDock.tab)}
                 aria-pressed={state.workspaceDock.open}
                 aria-expanded={state.workspaceDock.open}
-                title={dockToggleLabel(state.workspaceDock.open, state.workspaceDock.tab)}
+                aria-keyshortcuts={shortcutAriaMap?.toggleDock}
+                title={shortcutTitle(dockToggleLabel(state.workspaceDock.open, state.workspaceDock.tab), shortcuts.dock)}
                 onClick={(event) => toggleDock(event.currentTarget)}
                 data-dock-toggle
               >
@@ -27353,6 +27393,10 @@ export function App() {
                   )}
                 </div>
 
+                {/* SessionChipPreview uses a portal. Keep the scroller out of
+                    :last-child when Jump to latest disappears so WebKit
+                    doesn't restyle every message on arrival. */}
+                <span hidden />
                 {workbenchInputAvailable(state) && !state.workspaceDock.expanded && !selectionTransition(state) &&
                   <SessionChipPreview key={'chips-' + state.transcriptFrame} scroll={scrollerRef} read={previewSessionChip} />}
                 {state.showJump && (

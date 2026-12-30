@@ -182,9 +182,9 @@ impl Composer {
     }
 
     fn record_marked(&mut self, text: String, marks: Marks, local: bool) -> Submission {
-        let occupied = marks.occupied(&text);
-        self.history.push(&text, local.then_some(marks));
-        Submission { text, occupied }
+        let submission = marks.submission(text);
+        self.history.push(&submission.text, local.then_some(marks));
+        submission
     }
 
     /// Called only after undoing the original edit of this recall. Text

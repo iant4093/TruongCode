@@ -2060,6 +2060,45 @@ fn commands_search_ids_recheck_owner_keep_effective_hints_and_never_guess_an_id(
 }
 
 #[tokio::test]
+async fn themes_heading_keeps_preview_ephemeral_and_clear_requires_a_fresh_press() {
+    use crate::tui::theme::ColorMode;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(4);
+        host.state.composer.set_text("theme draft");
+        let view = host.state.view;
+        host.state.open_themes("high");
+        let page = fork_picker::draw(&mut host, 102, 28);
+        assert!(page.contains("Search themes · Find › high▏") && page.contains("High contrast"));
+        assert_eq!(host.state.frame_colors(), ColorMode::Contrast);
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let mut key = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+            key.kind = kind;
+            assert!(host.state.settings_key(key));
+            assert_eq!(host.state.frame_colors(), ColorMode::Contrast);
+        }
+        host.state.handle_paste("🇻🇳");
+        assert!(fork_picker::draw(&mut host, 102, 28).contains("No matching themes"));
+        transcript_key(&mut host, KeyCode::Backspace).await;
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.view, view);
+        assert!(fork_picker::draw(&mut host, 102, 28).contains("Search themes · Find › high▏"));
+        host.state.handle_paste(" contrast");
+        let narrow = fork_picker::draw(&mut host, 38, 24);
+        assert!(narrow.contains("Search themes") && narrow.contains("Find › high contrast▏"));
+        assert!(!narrow.contains("Search themes · Find") && narrow.contains("High contrast"));
+        let tiny = fork_picker::draw(&mut host, 30, 24);
+        assert!(tiny.contains("Enlarge window"));
+        transcript_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.view, view);
+        transcript_key(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "theme draft");
+        assert!(!fixture.paths.data_dir.join("tui-view.json").exists());
+    }
+}
+
+#[tokio::test]
 async fn theme_palette_previews_only_until_a_visible_selection_and_keeps_unsent_text() {
     use crate::tui::theme::ColorMode;
     let provider = MockAnthropic::start().await;

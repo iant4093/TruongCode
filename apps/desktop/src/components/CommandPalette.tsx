@@ -193,6 +193,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'find-in-session': Search,
   'open-file': FileText,
   'toggle-files': FolderTree,
+  'toggle-dock': PanelRight,
   'worker-sessions': GitBranch,
   'worker-parent': ArrowUp,
   'worker-root': Home,

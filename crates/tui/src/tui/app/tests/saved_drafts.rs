@@ -379,6 +379,110 @@ async fn saved_stash_filter_tracks_real_ordinals_and_disarms_stale_tickets_and_d
     provider.shutdown();
 }
 
+#[test]
+fn stash_filter_clips_rows_at_whole_graphemes_and_searches_only_the_original_text() {
+    use crate::tui::state::stash::filter::preview;
+    assert_eq!(preview("ab👩‍💻xy", 5), "ab👩‍💻…");
+    assert_eq!(preview("ab🇻🇳xy", 4), "ab…");
+    assert_eq!(preview("abe\u{301}xy", 4), "abe\u{301}…");
+    assert_eq!(preview("👩‍💻", 2), "👩‍💻");
+    assert_eq!(preview("a", 0), "");
+    let almost = format!("a{}", "\u{301}".repeat(118));
+    assert_eq!(
+        preview(&format!("{almost}🇻🇳secret"), 88),
+        format!("{almost}…")
+    );
+    assert_eq!(preview("\n  \n  one\u{200b}two\nsecret", 36), "onetwo");
+}
+
+#[tokio::test]
+async fn stash_filter_uses_complete_keystrokes_in_both_draft_lists_and_both_layouts() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(4);
+        save(&mut host, "chosen alpha").await;
+        save(&mut host, "other beta").await;
+        let before = std::fs::read(store_path(&host)).unwrap();
+        for saved in [false, true] {
+            if saved {
+                browse(&mut host).await;
+            } else {
+                terminal_key(&mut host, KeyCode::F(10)).await;
+            }
+            type_filter(&mut host, "/alpha👩‍💻e\u{301}🇻🇳").await;
+            assert!(draw(&mut host).contains("No matching drafts"));
+            for expected in ["alpha👩‍💻e\u{301}", "alpha👩‍💻", "alpha"] {
+                terminal_key(&mut host, KeyCode::Backspace).await;
+                let filter = match &host.state.overlay {
+                    Overlay::Stash { .. } => host.state.memory_filter(),
+                    Overlay::SavedDrafts(menu) => &menu.filter,
+                    _ => panic!("draft list closed"),
+                };
+                assert_eq!(filter.label(), format!("/ {expected}"));
+                terminal_key(&mut host, KeyCode::Enter).await;
+                assert!(host.state.composer.is_empty());
+            }
+            let view = fork_picker::draw(&mut host, 44, 12);
+            assert!(
+                view.contains("Find · 1 of 2")
+                    && view.contains("chosen alpha")
+                    && !view.contains("other beta"),
+                "{view}"
+            );
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let mut key = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+                key.kind = kind;
+                host.handle_terminal_event(Event::Key(key)).await;
+                assert!(draw(&mut host).contains("/ alpha"));
+            }
+            host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+            assert!(draw(&mut host).contains("Find · 2 of 2"));
+            type_filter(&mut host, &format!("e{}", "\u{301}".repeat(64))).await;
+            assert!(draw(&mut host).contains("Search too long"));
+            terminal_key(&mut host, KeyCode::Backspace).await;
+            let filter = match &host.state.overlay {
+                Overlay::Stash { .. } => host.state.memory_filter(),
+                Overlay::SavedDrafts(menu) => &menu.filter,
+                _ => panic!("draft list closed"),
+            };
+            assert_eq!(filter.label(), format!("/ e{}", "\u{301}".repeat(63)));
+            terminal_key(&mut host, KeyCode::Backspace).await;
+            assert!(draw(&mut host).contains("Find · 2 of 2"));
+            terminal_key(&mut host, KeyCode::Esc).await;
+            terminal_key(&mut host, KeyCode::Esc).await;
+            assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+            assert_eq!(std::fs::read(store_path(&host)).unwrap(), before);
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn stash_filter_does_not_match_an_ellipsis_added_only_by_layout() {
+    let f = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&f).await;
+    save(&mut host, &"x".repeat(55)).await;
+    save(&mut host, "real…text").await;
+    for saved in [false, true] {
+        if saved {
+            browse(&mut host).await;
+        } else {
+            terminal_key(&mut host, KeyCode::F(10)).await;
+        }
+        type_filter(&mut host, "/…").await;
+        let page = fork_picker::draw(&mut host, 44, 13);
+        assert!(
+            page.contains("Find · 1 of 2") && page.contains("real…text") && !page.contains("xxxxx"),
+            "{page}"
+        );
+        terminal_key(&mut host, KeyCode::Esc).await;
+        terminal_key(&mut host, KeyCode::Esc).await;
+    }
+}
+
 #[tokio::test]
 async fn stash_filter_never_matches_a_clipped_suffix_or_acts_on_an_overlong_prefix() {
     let provider = MockAnthropic::start().await;

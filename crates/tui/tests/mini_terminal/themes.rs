@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn themes_heading_filters_previews_and_cancels_without_saving() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut command, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        command.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/themes\r");
+        let initial = ["Search themes · Find › ▏", "High contrast", "Copper Tide"];
+        screen.wait(&mut term, &initial);
+        term.send(b"high");
+        screen.check(
+            &mut term,
+            &["Search themes · Find › high▏", "High contrast", "Preview"],
+            &["Copper Tide"],
+        );
+        term.send(b"\x15");
+        screen.wait(&mut term, &initial);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["RECENT_REPLY"], &["Search themes"]);
+        term.shutdown();
+        assert!(!paths.data_dir.join("tui-view.json").exists());
+        assert!(!Pty::primary(&term.bytes).contains("Find › high"));
+    }
+}
+
 fn syntax(screen: &WorkbenchScreen) -> (vt100::Color, vt100::Color) {
     let grid = screen.parser.screen();
     let (rows, cols) = grid.size();

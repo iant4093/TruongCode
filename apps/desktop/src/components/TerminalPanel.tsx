@@ -2520,6 +2520,17 @@ function TerminalPanelImpl({
       leader?.run(action);
     }
   }, () => setNotice('No navigation shortcut matched. Terminal leader cancelled.'), regions ? onMoveRegion : undefined);
+  function selectFromStrip(target: TerminalTab) {
+    if (!openRef.current || !visibleRef.current || workspaceRef.current !== workspacePath ||
+        ownerRef.current !== owner || keymapRef.current !== keymap || composing.current ||
+        menuValueRef.current || pendingPaste.current || pasteBlockedRef.current || prefix.hint ||
+        (leader && !leader.available()) || !active || activeKeyRef.current !== active.key ||
+        tabsRef.current !== tabs || !tabs.includes(target)) return false;
+    // Failed and exited tabs remain selectable. Switching to one never
+    // starts another PTY. Click and Enter still focus a running terminal.
+    setActiveKey(target.key, true);
+    return true;
+  }
   const hideHint = shortcut.length > 0 ? `Hide terminal · ${shortcut}` : 'Hide terminal';
 
   if (connecting) return shown ? <TerminalStatus
@@ -2573,6 +2584,7 @@ function TerminalPanelImpl({
       <div className="terminal-tabstrip">
         <TerminalTabs key={workspacePath} tabs={tabs} ringing={ringing} active={activeKey} shown={shown} width={width}
           newTabShortcut={newTabShortcut} newTabAria={newTabAria}
+          navigation={map && { keymap: map, select: selectFromStrip }}
           side={tabSide} activate={activateTab} close={closeTab} create={createTab} move={moveTab} rename={renameTab} notice={setNotice} />
         <div className="terminal-panel-actions">
           {shown && active && (

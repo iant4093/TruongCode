@@ -1312,10 +1312,14 @@ it('moves keyboard focus to the transcript before Jump to latest unmounts withou
   const move = log.scrollTo = vi.fn();
   await act(async () => { log.scrollTop = 180; log.dispatchEvent(new Event('scroll')); });
   const latest = get('.jump-latest');
+  const edge = log.nextElementSibling;
+  expect(edge?.hasAttribute('hidden')).toBe(true);
+  expect(latest.previousElementSibling).toBe(edge);
   await act(async () => { latest.focus(); });
   expect(document.activeElement).toBe(latest);
   await click('.jump-latest');
   expect(latest.isConnected).toBe(false);
+  expect(log.nextElementSibling).toBe(edge);
   expect(document.activeElement).toBe(log);
   expect(move).toHaveBeenCalledWith({ top: 1000, behavior: 'auto' });
   expect(query.isConnected).toBe(true);
@@ -1354,6 +1358,71 @@ it('keeps the prompt caret on pointer Jump to latest and refuses a covered butto
   expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
     .toEqual(['Local draft', 1, 6, 'backward']);
   expect(bridge.invoke.mock.calls.some(([cmd]) => ['send_prompt', 'steer_prompt', 'cancel_turn'].includes(cmd))).toBe(false);
+});
+
+it.each(['wheel', 'pointerdown', 'touchstart', 'keyboard', 'scrollend', 'timeout'])(
+  'hides Jump to latest during smooth motion and rechecks the reader on %s', async end => {
+    await mount({ reduceMotion: 'off' });
+    const log = get('.workbench-scroll');
+    Object.defineProperties(log, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+    const move = log.scrollTo = vi.fn();
+    const scroll = (top: number) => act(async () => { log.scrollTop = top; log.dispatchEvent(new Event('scroll')); });
+    await scroll(130);
+    const button = get('.jump-latest');
+    await act(async () => { button.focus(); });
+    if (end === 'timeout') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await click('.jump-latest');
+      expect(move).toHaveBeenCalledWith({ top: 1000, behavior: 'smooth' });
+      expect(button.isConnected).toBe(false);
+      for (const top of [190, 310, 500]) {
+        await scroll(top);
+        expect(get('.jump-latest')).toBeNull();
+      }
+      // A descendant code scroller can finish while the outer trip continues.
+      await act(async () => { get('.turn').dispatchEvent(new Event('scrollend')); });
+      expect(get('.jump-latest')).toBeNull();
+      if (end === 'timeout') {
+        await act(async () => { await vi.advanceTimersByTimeAsync(1999); });
+        expect(get('.jump-latest')).toBeNull();
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      } else if (end === 'keyboard') await key('PageUp', {}, log);
+      else await act(async () => { log.dispatchEvent(new Event(end)); });
+      expect(get('.jump-latest')).not.toBeNull();
+      expect(log.scrollTop).toBe(500);
+      if (end === 'timeout' || end === 'scrollend') expect(move).toHaveBeenCalledTimes(1);
+      else expect(move).toHaveBeenLastCalledWith({ top: 500, behavior: 'instant' });
+      expect(document.activeElement).toBe(log);
+      await scroll(700);
+      expect(get('.jump-latest')).toBeNull();
+    } finally {
+      if (end === 'timeout') vi.useRealTimers();
+    }
+  },
+);
+
+it('keeps an open Find query and ignores unrelated updates during a smooth keyboard return', async () => {
+  await mount({ reduceMotion: 'off' });
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  await type('.session-find-bar .find-input', 'no such match');
+  const query = get('.session-find-bar .find-input') as HTMLInputElement;
+  const log = get('.workbench-scroll');
+  Object.defineProperties(log, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+  log.scrollTo = vi.fn();
+  const scroll = (top: number) => act(async () => { log.scrollTop = top; log.dispatchEvent(new Event('scroll')); });
+  await scroll(110);
+  await act(async () => { get('.jump-latest').focus(); });
+  await click('.jump-latest');
+  await scroll(260);
+  await type('.composer-input', 'Local edits');
+  await scroll(380);
+  expect(get('.jump-latest')).toBeNull();
+  // A new Find destination owns scrolling even before the old trip ends.
+  await type('.session-find-bar .find-input', 'Line 7');
+  await scroll(160);
+  expect(get('.jump-latest')).not.toBeNull();
+  expect(query.value).toBe('Line 7');
+  expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Local edits');
 });
 
 it('isolates a final native animation frame if the user switches tabs during Jump to latest', async () => {

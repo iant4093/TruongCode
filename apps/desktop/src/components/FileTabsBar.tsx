@@ -1,7 +1,10 @@
 import { useLayoutEffect, useMemo, useRef } from 'react';
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, RefObject } from 'react';
 import { ArrowLeft, ArrowRight, Plus, RotateCcw, Search, X } from 'lucide-react';
-import { fileTabDropIndex, guardFileTabAction, type FileTabAction, type FileTabs } from '../lib/fileTabs';
+import {
+  fileNumberShortcuts, fileTabDropIndex, fileTabFocus, fileTabNavigation, guardFileTabAction,
+  type FileTabAction, type FileTabs,
+} from '../lib/fileTabs';
 import {
   ariaKeyshortcutsForChord, chordFromEvent, effectiveKeymap, formatChord, resolveKeymapAction,
   type EffectiveKeymap, type KeymapOverrides,
@@ -27,31 +30,40 @@ export interface FileTabControls {
 
 // The file pane shares the default New session chord, but its aliases
 // must never override another configured action or a sequence stroke.
-function paneAlias(chord: string, { byChord }: EffectiveKeymap) {
-  const alias = chord === 'Mod+T' ? 'quickOpen'
-    : chord === 'Mod+Shift+[' ? 'prevTab'
-    : chord === 'Mod+Shift+]' ? 'nextTab' : null;
-  if (!alias || (byChord[chord] && !(alias === 'quickOpen' && byChord[chord] === 'newSession'))) return null;
-  return Object.keys(byChord).some(key => key.includes(' ') && key.split(' ').includes(chord)) ? null : alias;
+function newFileAlias({ byChord }: EffectiveKeymap) {
+  const owner = byChord['Mod+T'];
+  return (!owner || owner === 'newSession') &&
+    !Object.keys(byChord).some(key => key.includes(' ') && key.split(' ').includes('Mod+T'));
 }
 
 /** Resolve the viewer's shortcuts before either the focus trap or session
  * navigation. Only the file pane owns the extra OpenCode tab chords. */
-export function handleFileTabKey(event: KeyboardEvent, controls: FileTabControls): boolean {
+export function handleFileTabKey(event: KeyboardEvent, controls: FileTabControls, panel?: HTMLElement | null): boolean {
   const { isMac, overrides, tabs, onAction, onNew } = controls;
   const chord = chordFromEvent(event, isMac);
   if (!chord || event.defaultPrevented || !tabs.active || event.getModifierState?.('AltGraph') ||
       /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return false;
   const keymap = controls.keymap?.isMac === isMac ? controls.keymap : effectiveKeymap(overrides, isMac);
-  const action = paneAlias(chord, keymap) ?? resolveKeymapAction(event, keymap, isMac);
+  const action = chord === 'Mod+T' && newFileAlias(keymap) ? 'quickOpen' : resolveKeymapAction(event, keymap, isMac);
   if (action === 'addFileSelection') return false;
+  const navigation = fileTabNavigation(event, keymap, action, tabs.paths.length);
+  if (navigation && panel !== undefined) {
+    // Window-level commands have no element target. Use the live focus only
+    // for those events. A key from a different control must not be rerouted.
+    const globalKey = event.target === document || (event.target instanceof Window && event.target.document === document);
+    const target = globalKey ? document.activeElement : event.target;
+    if (!fileTabFocus(target, panel)) return false;
+  }
   const closeFile = controls.onCloseFileKey ?? ((path: string) => onAction({ type: 'close', path }));
   const run = action === 'closeTab' ? () => closeFile(tabs.active!)
     : action === 'closeSessionTab' ? controls.onCloseSessionTab
     : action === 'reopenClosedTab' ? () => onAction({ type: 'reopen' })
     : action === 'quickOpen' ? onNew
-    : action === 'prevTab' ? () => onAction({ type: 'step', delta: -1 })
-    : action === 'nextTab' ? () => onAction({ type: 'step', delta: 1 })
+    : navigation ? () => {
+        if ('delta' in navigation) return onAction({ type: 'step', delta: navigation.delta });
+        const path = tabs.paths[navigation.index];
+        if (path && path !== tabs.active) onAction({ type: 'open', path });
+      }
     : null;
   if (!run || controls.shortcutsCurrent?.() === false) return false;
   event.preventDefault();
@@ -294,7 +306,7 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
   const { bindings: keys } = effective;
   const closeHint = keys.closeTab[0] ? formatChord(keys.closeTab[0], isMac) : '';
   const reopenHint = keys.reopenClosedTab[0] ? formatChord(keys.reopenClosedTab[0], isMac) : '';
-  const newKey = !active || suspended ? undefined : paneAlias('Mod+T', effective) ? 'Mod+T'
+  const newKey = !active || suspended ? undefined : newFileAlias(effective) ? 'Mod+T'
     : keys.quickOpen.find(key => !key.includes(' ') && effective.byChord[key] === 'quickOpen');
   const focusActive = () => strip.current?.querySelector<HTMLElement>('[aria-selected=true]')?.focus();
 
@@ -355,7 +367,8 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
               <button type="button" className="file-tab-label" role="tab" tabIndex={selected ? 0 : -1}
                 aria-selected={selected} aria-label={path} title={path}
                 aria-controls={selected ? 'file-tab-body' : undefined}
-                aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight"
+                aria-keyshortcuts={'Alt+ArrowLeft Alt+ArrowRight' +
+                  (suspended ? '' : fileNumberShortcuts(index, paths.length, isMac))}
                 onPointerDown={(event) => drag.arm(event, path, index)}
                 onMouseDown={(event) => {
                   // Preserve the source selection and Find caret until a click commits.

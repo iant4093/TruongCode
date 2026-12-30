@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn settings_heading_matches_the_selection_and_keeps_filter_edits_private() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut command, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        command.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"HEADING_DRAFT\x1bOR");
+        screen.wait(&mut term, &["Transcript display"]);
+        term.send(b"/session.toggle.sc");
+        let result = [
+            "Search settings · 1 match · Find › session.toggle.sc▏",
+            "› Scrollbar",
+        ];
+        screen.wait(&mut term, &result);
+        term.send("\x1b[200~e\u{301}\x1b[201~".as_bytes());
+        screen.wait(&mut term, &["No matching settings", "0 matches · Find ›"]);
+        term.send(b"\x7f");
+        screen.wait(&mut term, &result);
+        term.send(b"\x15");
+        screen.wait(&mut term, &["matches · Find › ▏"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["Transcript display"], &["Search settings"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["HEADING_DRAFT"], &["Transcript display"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert!(!paths.data_dir.join("tui-view.json").exists());
+        assert!(!Pty::primary(&term.bytes).contains("session.toggle.sc"));
+    }
+}
+
+#[test]
 fn picker_archive_requires_refresh_after_a_second_clients_choice_and_preserves_private_drafts() {
     for mode in ["mini", "tui"] {
         let temp = tempfile::tempdir().unwrap();

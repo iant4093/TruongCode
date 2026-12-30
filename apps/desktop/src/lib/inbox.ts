@@ -9,7 +9,7 @@
 // so the sections are a strict priority partition of the visible sessions:
 //
 //  * Drafts          saved composer draft for a session (or the bare new-thread
-//                    draft while no session is open), capped at 8;
+//                    draft while no session is open), eight initially;
 //  * Needs attention waiting on a permission/question (current board or the
 //                    running turn) or unread (T20); muted suppresses the unread
 //                    dot/mark, so muted threads only appear here while waiting;
@@ -53,7 +53,7 @@ import type { InboxGroupKey } from './sidebarCollapse';
 
 /** Recent shows this many rows before `Show more` (OpenCode `RECENT_LIMIT` is 10). */
 export const INBOX_RECENT_LIMIT = 8;
-/** Drafts lists at most this many saved drafts (the store itself caps at 20). */
+/** Number of saved drafts in the initial preview. */
 export const INBOX_DRAFT_LIMIT = 8;
 /** Archived lists at most this many threads (OpenCode `ARCHIVED_LIMIT`). */
 export const INBOX_ARCHIVED_LIMIT = 50;
@@ -180,8 +180,10 @@ export interface InboxDraftRow {
 }
 
 export interface InboxModel {
+  workspacePath: string;
   drafts: InboxDraftRow[];
-  /** Total eligible drafts before the `INBOX_DRAFT_LIMIT` cap. */
+  /** Older drafts remain eligible for navigation, even with the preview closed. */
+  draftOverflow: InboxDraftRow[];
   draftsTotal: number;
   needs: InboxSessionRow[];
   working: InboxSessionRow[];
@@ -475,7 +477,6 @@ export function buildInboxModel(input: InboxInput): InboxModel {
     }
     return left.key.localeCompare(right.key);
   });
-  const draftRows = allDrafts.slice(0, INBOX_DRAFT_LIMIT);
   const draftedIds = new Set(
     allDrafts.map((draft) => draft.sessionId).filter((id): id is string => id !== null),
   );
@@ -555,7 +556,7 @@ export function buildInboxModel(input: InboxInput): InboxModel {
     seenUnseen.add(row.session.id);
     unseen.push(row);
   };
-  for (const draft of draftRows) {
+  for (const draft of allDrafts) {
     if (draft.sessionId !== null) addUnseen(rows.get(draft.sessionId));
   }
   for (const list of [needs, working, pinned, recent, archived]) {
@@ -563,7 +564,9 @@ export function buildInboxModel(input: InboxInput): InboxModel {
   }
 
   return {
-    drafts: draftRows,
+    workspacePath,
+    drafts: allDrafts.slice(0, INBOX_DRAFT_LIMIT),
+    draftOverflow: allDrafts.slice(INBOX_DRAFT_LIMIT),
     draftsTotal: allDrafts.length,
     needs,
     working,
@@ -631,7 +634,8 @@ export function unseenIdsOf(model: InboxModel): string[] {
  */
 export function inboxGroupForSession(model: InboxModel, sessionId: string): InboxGroupKey | null {
   if (sessionId.length === 0) return null;
-  if (model.drafts.some((draft) => draft.sessionId === sessionId)) return 'drafts';
+  if (model.drafts.some((draft) => draft.sessionId === sessionId) ||
+      model.draftOverflow.some((draft) => draft.sessionId === sessionId)) return 'drafts';
   const has = (rows: readonly InboxSessionRow[]) =>
     rows.some((row) => row.session.id === sessionId);
   if (has(model.needs)) return 'needs';

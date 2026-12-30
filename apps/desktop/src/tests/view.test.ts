@@ -259,6 +259,7 @@ describe('shortcutHints', () => {
       terminal: '⌘J',
       newTerminal: '⌃⌥T',
       files: '⌘\\',
+      dock: '',
       review: '⌥⌘B',
       browser: '⌃⌘B',
       closeTab: '⌘W',
@@ -312,6 +313,7 @@ describe('shortcutHints', () => {
       terminal: 'Ctrl+J',
       newTerminal: 'Ctrl+Alt+T',
       files: 'Ctrl+\\',
+      dock: '',
       review: 'Ctrl+Shift+R',
       browser: 'Ctrl+Alt+B',
       closeTab: 'Ctrl+W',
@@ -327,11 +329,15 @@ describe('shortcutHints with edits (T39)', () => {
     const custom = shortcutHints(true, {
       commandPalette: ['Mod+Alt+P'],
       toggleHome: [],
+      toggleDock: ['Mod+Y', 'F2'],
       toggleReview: ['Mod+Shift+R'],
       openProject: ['Mod+O'],
     });
     expect(custom.palette).toBe('⌥⌘P');
     expect(custom.home).toBe('');
+    expect(custom.dock).toBe('⌘Y');
+    expect(shortcutAria(true, { toggleDock: ['Mod+Y', 'F2'] }).toggleDock).toBe('Meta+Y F2');
+    expect(shortcutAria(false).toggleDock).toBeUndefined();
     // Review override keeps only the ⇧⌘R chord from the macOS default pair.
     expect(custom.review).toBe('⇧⌘R');
     // Project-only search keeps its own binding.
