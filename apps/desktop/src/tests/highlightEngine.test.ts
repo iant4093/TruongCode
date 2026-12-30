@@ -60,15 +60,31 @@ it('matches stock grammar colors, boundaries and styles for Unicode and embedded
   });
   try {
     expect(await ensureHighlighter()).toBe(true);
-    for (const lang of Object.keys(examples) as (keyof typeof examples)[]) {
-      const text = examples[lang];
-      for (const theme of SHIKI_THEMES) {
-        const expected = stock.codeToTokens(text, { lang, theme });
-        const actual = pageTokenizer(lang, theme)(text);
-        expect(actual?.tokens, lang + ' ' + theme).toEqual(expected.tokens);
-        expect(actual?.fg).toBe(expected.fg);
-        expect(actual?.bg).toBe(expected.bg);
+    // TextMate samples Date.now between tokens. If a runner pauses for
+    // 500 ms, it colors the remaining line as one unfinished token. Give
+    // both engines a fixed clock during this synchronous grammar comparison
+    // only. The separate cold TypeScript check uses the real line budget.
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      for (const lang of Object.keys(examples) as (keyof typeof examples)[]) {
+        const text = examples[lang];
+        for (const theme of SHIKI_THEMES) {
+          const expected = stock.codeToTokens(text, { lang, theme });
+          const actual = pageTokenizer(lang, theme)(text);
+          expect(actual?.tokens, lang + ' ' + theme).toEqual(expected.tokens);
+          expect(actual?.fg).toBe(expected.fg);
+          expect(actual?.bg).toBe(expected.bg);
+          if (lang === 'cpp') {
+            // Two equally truncated outputs must also fail.
+            const line = actual?.tokens[0] ?? [];
+            expect(line.map(token => token.content).join('')).toBe(text);
+            expect(line.some(token => token.content.trim() === 'return')).toBe(true);
+            expect(line.at(-1)?.offset).toBeGreaterThan(text.indexOf('return'));
+          }
+        }
       }
+    } finally {
+      clock.mockRestore();
     }
   } finally {
     stock.dispose();
