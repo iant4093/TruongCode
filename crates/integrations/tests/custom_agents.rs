@@ -912,3 +912,92 @@ fn default_agent_never_overrides_a_deny_through_a_global_allow_or_ask() {
         assert!(!notices.contains("Internal prompt"));
     }
 }
+
+#[test]
+fn a_bodyless_agent_keeps_its_own_system_or_legacy_prompt_and_policy() {
+    let fixture = Fixture::new();
+    let dir = &fixture.paths.project_agents_dir;
+    fixture.write(
+        &fixture.paths.global_agents_dir.join("reviewer.md"),
+        "---\nmodel: old-model\npermission:\n  edit: allow\n---\nTRUSTED_BODY\n",
+    );
+    fixture.write(
+        &dir.join("reviewer.md"),
+        "---\r\nmode: primary\r\nsystem: |-\r\n  # Review changes\r\n\r\n  Example\r\n    tools: write\r\n    permission: allow\r\n  ---\r\n  End.\r\ntools: read\r\npermission:\r\n  edit: allow\r\n  bash: deny\r\n---\r\n  \r\n",
+    );
+    fixture.write(
+        &dir.join("helper.md"),
+        "---\nprompt: \"Read the patch.\\nCheck the tests.\"\n---\n",
+    );
+    fixture.write(
+        &dir.join("folded.md"),
+        "---\nprompt: >-\n  Group\n  related findings.\n\n  Report each.\n    example\n  Finish.\n---",
+    );
+    let loaded = load_custom_agents(&fixture.paths).unwrap();
+    let reviewer = &loaded.agents["reviewer"];
+    assert_eq!(reviewer.scope, ConfigScope::Project);
+    assert_eq!(reviewer.mode, CustomAgentMode::Primary);
+    assert_eq!(reviewer.description, "Review changes");
+    assert_eq!(
+        reviewer.body,
+        "# Review changes\n\nExample\n  tools: write\n  permission: allow\n---\nEnd."
+    );
+    assert_eq!(reviewer.model, None);
+    assert_eq!(
+        reviewer.tools,
+        CustomAgentToolPolicy::Allow(vec!["read".into()])
+    );
+    assert_eq!(reviewer.permissions.len(), 1);
+    assert_eq!(
+        reviewer.permissions[0].action,
+        opencode_core::permission::PermissionAction::Shell
+    );
+    assert_eq!(
+        reviewer.permissions[0].effect,
+        opencode_core::permission::PermissionEffect::Deny
+    );
+    assert_eq!(
+        loaded.agents["helper"].body,
+        "Read the patch.\nCheck the tests."
+    );
+    assert_eq!(
+        loaded.agents["folded"].body,
+        "Group related findings.\nReport each.\n  example\nFinish."
+    );
+    assert!(!loaded
+        .notices
+        .iter()
+        .any(|s| s.contains("unsupported field") || s.contains("TRUSTED_BODY")));
+}
+
+#[test]
+fn explicit_body_wins_and_invalid_inline_prompts_never_override_agent_policy() {
+    let fixture = Fixture::new();
+    let dir = &fixture.paths.project_agents_dir;
+    fixture.write(
+        &dir.join("body.md"),
+        "---\nsystem: OLD_SYSTEM\nprompt: OLD_PROMPT\n---\nRead the tests.\n",
+    );
+    for (name, header) in [
+        ("blank", "prompt: '   '"),
+        ("disabled", "system: DO_NOT_START\ndisabled: true"),
+        ("mix", "system: A\nprompt: B"),
+        ("repeated", "prompt: A\nprompt: B"),
+        ("nested", "prompt:\n  text: unsupported"),
+        ("control", "prompt: a\u{7}b"),
+        ("indent", "system: |4\n  invalid"),
+        ("short", "prompt: |-\n    start\n  tools: write"),
+    ] {
+        fixture.write(
+            &dir.join(format!("{name}.md")),
+            &format!("---\n{header}\n---\n"),
+        );
+    }
+    let loaded = load_custom_agents(&fixture.paths).unwrap();
+    assert_eq!(loaded.agents.len(), 1, "{:?}", loaded.notices);
+    assert_eq!(loaded.agents["body"].body, "Read the tests.");
+    assert!(!loaded
+        .notices
+        .iter()
+        .any(|notice| notice.contains("DO_NOT_START") || notice.contains("OLD_SYSTEM")));
+}

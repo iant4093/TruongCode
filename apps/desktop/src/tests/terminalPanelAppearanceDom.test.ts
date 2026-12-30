@@ -345,6 +345,42 @@ function typeQuery(value: string): void {
 }
 
 describe('TerminalPanel — T109 terminal appearance', () => {
+  it('updates Option as Meta for new and hidden tabs without refitting or touching running shells', async () => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+    render();
+    await flush();
+    await newTab();
+    const first = terminal(0);
+    const second = terminal(1);
+    expect([first.options.macOptionIsMeta, second.options.macOptionIsMeta]).toEqual([true, true]);
+    const fits = xterm.fitCalls.length;
+    const sizes = contractMock.resizeTerminal.mock.calls.length;
+    render({ terminalOptionMeta: false });
+    await flush();
+    expect([first.options.macOptionIsMeta, second.options.macOptionIsMeta]).toEqual([false, false]);
+    expect(xterm.fitCalls).toHaveLength(fits);
+    expect(contractMock.resizeTerminal).toHaveBeenCalledTimes(sizes);
+    await newTab();
+    expect(terminal(2).options.macOptionIsMeta).toBe(false);
+    render({ open: false, terminalOptionMeta: false });
+    await flush();
+    render({ open: false, terminalOptionMeta: true });
+    await flush();
+    expect(xterm.instances.map(term => term.options.macOptionIsMeta)).toEqual([true, true, true]);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(3);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it.each(['Win32', 'Linux x86_64'])('ignores a Mac Option as Meta override on %s', async platform => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('WebView');
+    render({ terminalOptionMeta: false });
+    await flush();
+    expect(terminal().options.macOptionIsMeta).toBe(true);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
   it('mounts with the previous appearance by default, including system mono + bar/blink/1.2', async () => {
     render();
     await flush();

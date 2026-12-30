@@ -1149,6 +1149,18 @@ impl BackgroundShells {
         self.lock().get(&session_id).cloned().unwrap_or_default()
     }
 
+    /// Active jobs across this process. A desktop quit review can compare
+    /// opaque identities without exposing commands, paths or session text.
+    /// Reading this snapshot never claims completion notices.
+    pub fn running_notification_ids(&self) -> Vec<Uuid> {
+        self.lock()
+            .values()
+            .flatten()
+            .filter(|entry| entry.status().is_running())
+            .map(|entry| entry.notification_id())
+            .collect()
+    }
+
     /// Number of entries (running + finished) currently registered for a
     /// session.
     pub fn len(&self, session_id: Uuid) -> usize {
@@ -1669,6 +1681,30 @@ mod tests {
         assert_eq!(registry.take_pending_notices(session_a).len(), 1);
         assert_eq!(registry.len(session_a), 1);
         assert!(registry.is_empty(session_b));
+    }
+
+    #[test]
+    fn quit_review_sees_running_shells_across_sessions_without_claiming_notices() {
+        let registry = BackgroundShells::new();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let done = completed_entry(first, Path::new("/tmp/ws"), "finished", 0);
+        registry.register(done.clone()).unwrap();
+        assert!(registry.running_notification_ids().is_empty());
+        let running = Arc::new(ShellEntry::new(second, "/tmp/ws", "working", None));
+        registry.register(running.clone()).unwrap();
+        assert_eq!(
+            registry.running_notification_ids(),
+            [running.notification_id()]
+        );
+        running.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: running.started_at() + 1,
+        });
+        assert!(registry.running_notification_ids().is_empty());
+        assert!(!done.notice_claimed() && !running.notice_claimed());
     }
 
     #[test]

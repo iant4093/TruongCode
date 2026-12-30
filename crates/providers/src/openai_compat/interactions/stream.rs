@@ -35,19 +35,12 @@ fn rejected(event: &Value) -> ProviderError {
         Some("MISSING_THOUGHT_SIGNATURE") => {
             "Google requires a thought signature for this tool history."
         }
-        Some(
-            "CONTENT_BLOCKED"
-            | "SAFETY"
-            | "RECITATION"
-            | "BLOCKLIST"
-            | "PROHIBITED_CONTENT"
-            | "SPII"
-            | "MODEL_ARMOR"
-            | "IMAGE_SAFETY"
-            | "IMAGE_RECITATION"
-            | "IMAGE_PROHIBITED_CONTENT"
-            | "LANGUAGE",
-        ) => "Google blocked this response under its content policy.",
+        Some("PUP_LIMITED_DISABLED") => {
+            "Google stopped this response because the account is limited or disabled."
+        }
+        Some(reason) if matches!(crate::interruption(reason), Ok(Some("content_filter"))) => {
+            "Google blocked this response under its content policy."
+        }
         Some("TOO_MANY_TOOL_CALLS") => "Google rejected an excessive number of tool calls.",
         Some("MALFORMED_FUNCTION_CALL" | "MALFORMED_TOOL_CALL" | "UNEXPECTED_TOOL_CALL") => {
             "Google reported an invalid tool call."

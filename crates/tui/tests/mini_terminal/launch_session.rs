@@ -482,8 +482,23 @@ async fn terminal_named_agent_keeps_its_hidden_model_on_the_wire_only() {
             &["› observer▌", "agent · current guide", "Custom agent"],
             &[KEY, "PRIVATE_BODY_ROUTE", "PRIVATE_BODY_CLIPPED"],
         );
+        // The header already names guide and the placeholder disappears
+        // while typing. Neither means Escape has been consumed. Wait for
+        // the filtered picker to close before sending another key group.
+        let filtered = screen.parsed;
         term.send(b"\x1b");
-        screen.check(&mut term, &["agent: guide"], &["Search agents", KEY]);
+        screen.check(
+            &mut term,
+            &["agent: guide", "RECENT_REPLY"],
+            &[
+                "Search agents",
+                "agent · current guide",
+                "› observer▌",
+                "Custom agent",
+                KEY,
+            ],
+        );
+        assert!(screen.parsed > filtered);
         bench.idle();
         assert!(!String::from_utf8_lossy(&term.bytes).contains(KEY));
         term.send(b"KEEP_PROFILE");

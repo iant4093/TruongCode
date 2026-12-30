@@ -205,6 +205,27 @@ it('normalizes keyboard composition consistently across settings and the quick s
   }
 });
 
+it('finds Option as Meta by keyboard layout and accent terms only on a Mac', () => {
+  const platform = vi.spyOn(navigator, 'platform', 'get');
+  const agent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('WebView');
+  try {
+    platform.mockReturnValue('MacIntel');
+    for (const query of ['Option as Meta', 'terminal accents', 'terminal keyboard layout']) {
+      expect(searchSettings(query).flat()).toContainEqual({
+        group: 'Preferences', tab: 'preferences', label: 'Option as Meta',
+      });
+      expect(searchSettings(query, false, 'side')).toEqual([]);
+    }
+    for (const other of ['Win32', 'Linux x86_64']) {
+      platform.mockReturnValue(other);
+      expect(searchSettings('Option as Meta')).toEqual([]);
+    }
+  } finally {
+    agent.mockRestore();
+    platform.mockRestore();
+  }
+});
+
 it('advertises the Ctrl+V paste option only in Windows terminal settings', () => {
   const platform = vi.spyOn(navigator, 'platform', 'get');
   try {

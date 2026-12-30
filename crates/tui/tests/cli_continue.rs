@@ -6726,6 +6726,20 @@ async fn persistent_responses_cli_selection_is_scoped_to_one_turn_and_never_expo
         "system"
     );
     assert!(first["input"].to_string().contains("rolling 24-hour"));
+    let clock = first["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(clock.matches(" UTC (Unix time ").count(), 2);
+    for prefix in ["Current time ", "deadline is "] {
+        let date = clock
+            .split_once(prefix)
+            .unwrap()
+            .1
+            .split_once(' ')
+            .unwrap()
+            .0;
+        assert_eq!(date.split('-').map(str::len).collect::<Vec<_>>(), [4, 2, 2]);
+    }
     let next = requests[1].json();
     assert!(next.get("reasoning").is_none());
     assert!(!next.to_string().contains("Persistent mode"));

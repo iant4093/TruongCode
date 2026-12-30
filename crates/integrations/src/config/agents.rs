@@ -7,8 +7,9 @@
 //! `[a-z0-9][a-z0-9_-]{0,31}`; `explore` and `general` are reserved for the
 //! built-in subagents), optional simple frontmatter supplies `description`,
 //! `mode`, `model`, `tools`, `temperature`, `steps` and OpenCode-compatible
-//! fields handled as notices, and the Markdown body is the child's system
-//! prompt. Project definitions override global definitions with the same name;
+//! fields handled as notices. A nonempty Markdown body supplies the system
+//! prompt. Otherwise the same file can provide a scalar system or prompt field.
+//! Project definitions override global definitions with the same name.
 //! within a layer `agents/` wins over the `agent/` alias.
 //!
 //! Malformed frontmatter, invalid names/values, oversize files and symlinked
@@ -21,6 +22,7 @@
 //!
 //! | Key | Meaning |
 //! | :--- | :--- |
+//! | `system` / `prompt` | Prompt text when the Markdown body is blank |
 //! | `description` | One-line description shown to the model and in Settings; falls back to the first body line |
 //! | `mode` | `primary` (selectable as the main chat agent), `subagent` (subagent tool only), `all` (both; default `all`) |
 //! | `model` | Optional catalog model id; resolved by the runtime, Automatic (chat model) when absent/unavailable. A primary has its own model override; subagent children keep their resolved model |
@@ -223,7 +225,7 @@ pub struct CustomAgentDefinition {
     /// One-line description (frontmatter `description`, else the first body
     /// line), truncated to [`CUSTOM_AGENT_DESCRIPTION_MAX_CHARS`].
     pub description: String,
-    /// Markdown body after the frontmatter: the child's system prompt.
+    /// The effective system prompt from this file's body or frontmatter.
     pub body: String,
     /// Optional catalog model id; `None` means Automatic (the chat model).
     /// Unknown/unavailable ids are resolved by the runtime with an Automatic
@@ -402,7 +404,7 @@ fn read_agent_document(path: &Path, scope: ConfigScope) -> Result<frontmatter::D
             ))
         }
     };
-    frontmatter::parse(&source).map_err(|message| format!("`{}`: {message}", path.display()))
+    frontmatter::parse_agent(&source).map_err(|message| format!("`{}`: {message}", path.display()))
 }
 
 fn disabled_directive(
@@ -428,6 +430,31 @@ fn disabled_directive(
         return Ok(Some(value));
     }
     Ok(flag("disable")?.or(hidden))
+}
+
+// A Markdown body wins, as in OpenCode. Never fill an empty definition
+// with a prompt or permissions from a less specific file. Refuse ambiguous
+// inline instructions instead of guessing which ones to send to a model.
+fn inline_prompt(document: &frontmatter::Document) -> Result<Option<&str>, String> {
+    if !document.body.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut fields = document
+        .frontmatter
+        .iter()
+        .filter(|(key, _)| matches!(key.as_str(), "system" | "prompt"));
+    let Some((key, value)) = fields.next() else {
+        return Ok(None);
+    };
+    if fields.next().is_some() || document.get_map(key).is_some() {
+        return Err("expected a single text field for the agent prompt".to_owned());
+    }
+    let prompt = value.trim();
+    if prompt.is_empty() {
+        return Ok(None);
+    }
+    validate_agent_prompt(prompt)?;
+    Ok(Some(key.as_str()))
 }
 
 fn parse_agent_fields(
@@ -456,7 +483,13 @@ fn parse_agent_fields(
         }
     };
 
-    let body = document.body.trim().to_owned();
+    let inline =
+        inline_prompt(&document).map_err(|reason| format!("`{}`: {reason}", path.display()))?;
+    let body = inline
+        .and_then(|key| document.get(key))
+        .unwrap_or(&document.body)
+        .trim()
+        .to_owned();
     if body.is_empty() && !hidden {
         return Err(format!("`{}`: missing prompt body", path.display()));
     }
@@ -570,7 +603,7 @@ fn parse_agent_fields(
     }
     let ignored: Vec<&str> = ["prompt", "system", "top_p", "color", "options", "variant"]
         .into_iter()
-        .filter(|key| document.get(key).is_some())
+        .filter(|key| Some(*key) != inline && document.get(key).is_some())
         .collect();
     if !ignored.is_empty() {
         notices.push(format!(
@@ -588,6 +621,7 @@ fn parse_agent_fields(
     let mut extra_fields: Vec<String> = Vec::new();
     for (key, _) in &document.frontmatter {
         if !MANAGED_AGENT_FRONTMATTER_KEYS.contains(&key.as_str())
+            && inline != Some(key.as_str())
             && !extra_fields.iter().any(|existing| existing == key)
         {
             extra_fields.push(key.clone());
@@ -595,6 +629,7 @@ fn parse_agent_fields(
     }
     for (key, _) in &document.maps {
         if !MANAGED_AGENT_FRONTMATTER_KEYS.contains(&key.as_str())
+            && inline != Some(key.as_str())
             && !extra_fields.iter().any(|existing| existing == key)
         {
             extra_fields.push(key.clone());
@@ -1905,13 +1940,17 @@ fn render_existing_agent(
     target: &Path,
     agent: &NormalizedAgent,
 ) -> Result<String, String> {
-    let existing_document = frontmatter::parse(source).map_err(|message| {
+    let existing_document = frontmatter::parse_agent(source).map_err(|message| {
         format!(
             "`{}` already exists but its frontmatter is malformed ({message}). Fix or remove that file before saving `{name}`.",
             target.display(),
             name = agent.name
         )
     })?;
+    // Saving moves the edited prompt into the Markdown body. Remove only
+    // the consumed prompt field so stale instructions cannot reappear when
+    // the body is later emptied. Keep unrelated legacy fields verbatim.
+    let inline = inline_prompt(&existing_document)?;
     let preserved_permissions = preserved_unknown_permission_lines(&existing_document);
 
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
@@ -1946,7 +1985,7 @@ fn render_existing_agent(
                 .split_once(':')
                 .map(|(key, _)| key.trim())
                 .unwrap_or_default();
-            if MANAGED_AGENT_FRONTMATTER_KEYS.contains(&key) {
+            if MANAGED_AGENT_FRONTMATTER_KEYS.contains(&key) || inline == Some(key) {
                 skipping_managed = true;
                 continue;
             }

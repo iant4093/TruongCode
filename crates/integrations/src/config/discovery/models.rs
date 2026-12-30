@@ -314,7 +314,9 @@ impl Collector {
             self.entries.insert(id.to_owned(), None);
             return;
         };
-        if source == Source::Models && info["owned_by"] == "vllm" {
+        if source == Source::Models
+            && matches!(info["owned_by"].as_str(), Some("vllm" | "vllm-frontend-rs"))
+        {
             // vLLM reports total context, not a separate completion budget.
             model.context_window = model
                 .context_window

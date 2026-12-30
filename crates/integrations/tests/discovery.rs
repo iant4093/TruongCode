@@ -272,6 +272,58 @@ async fn openai_vllm_context_is_a_typed_owner_specific_fallback_only() {
 }
 
 #[tokio::test]
+async fn vllm_rust_frontend_uses_total_context_without_guessing_features_or_accepting_lookalikes() {
+    let list = json!({"data":[
+        {"id":"a","owned_by":"vllm-frontend-rs","max_model_len":32768},
+        {"id":"b","owned_by":"vllm-frontend-rs","max_model_len":65536,"context_length":8192},
+        {"id":"c","owned_by":"vllm-frontend-rs","max_model_len":65536,"max_input_tokens":4096},
+        {"id":"d","owned_by":"vllm-frontend-rs","max_model_len":4096},
+        {"id":"d","owned_by":"vllm","max_model_len":16384},
+        {"id":"e","owned_by":"vllm-frontend-rs-test","max_model_len":32768},
+        {"id":"f","owned_by":"VLLM-frontend-rs","max_model_len":32768},
+        {"id":"g","owned_by":"vllm-frontend-rs","max_model_len":"32768"},
+        {"id":"h","owned_by":"vllm-frontend-rs","max_model_len":0},
+        {"id":"i","owned_by":"vllm-frontend-rs","max_model_len":null},
+        {"id":"j","owned_by":["vllm-frontend-rs"],"max_model_len":32768},
+        {"id":"k","owned_by":"vllm-frontend-rs","max_model_len":4294967296u64},
+        {"id":"text-embedding-3-small","owned_by":"vllm-frontend-rs","max_model_len":32768}
+    ]});
+    let (base, task) = mock(vec![reply(200, list)]).await;
+    let result = discover(&format!("{base}/v1"), Format::OpenAi, None)
+        .await
+        .unwrap();
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /v1/models HTTP/1.1"));
+    assert_eq!(result.source, Source::Models);
+    assert_eq!(result.omitted, 2);
+    assert_eq!(
+        result
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.context_window))
+            .collect::<Vec<_>>(),
+        [
+            ("a", Some(32768)),
+            ("b", Some(8192)),
+            ("c", Some(4096)),
+            ("d", Some(4096)),
+            ("e", None),
+            ("f", None),
+            ("g", None),
+            ("h", None),
+            ("i", None),
+            ("j", None),
+            ("k", None)
+        ]
+    );
+    for model in &result.models {
+        assert_eq!(model.max_input, (model.id == "c").then_some(4096));
+        assert!(model.max_output.is_none() && model.tools.is_none() && model.vision.is_none());
+    }
+}
+
+#[tokio::test]
 async fn openai_projects_only_explicit_positive_input_counts_without_clipping_other_limits() {
     let invalid = json!([0, -1, 0.5, 42.0, "8192", false, {}, [], 4294967296u64, null]);
     let mut rows = vec![

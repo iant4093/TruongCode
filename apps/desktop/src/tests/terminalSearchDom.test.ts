@@ -2912,6 +2912,25 @@ describe('side-by-side terminal ownership', () => {
     await flush();
   }
 
+  it('updates Option as Meta on both halves of a split and keeps Command+F local', async () => {
+    Object.defineProperty(window.navigator, 'platform', { value: 'MacIntel', configurable: true });
+    await splitNew({ terminalOptionMeta: false });
+    const input = attachFindInput(1);
+    act(() => input.field.focus());
+    const fits = xterm.fitCalls.length;
+    expect(xterm.instances.map(term => term.options.macOptionIsMeta)).toEqual([false, false]);
+    render({ terminalOptionMeta: true });
+    await flush();
+    expect(xterm.instances.map(term => term.options.macOptionIsMeta)).toEqual([true, true]);
+    expect(document.activeElement).toBe(input.field);
+    expect(xterm.fitCalls).toHaveLength(fits);
+    expect(input.press({ key: 'f', code: 'KeyF', metaKey: true }).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(byTestId('terminal-search-input'));
+    expect(input.sent).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+  });
+
   it('gives the menu immediate keyboard ownership and leaves later focus alone', async () => {
     await splitNew();
     const inputs = [attachFindInput(0), attachFindInput(1)];
@@ -3381,6 +3400,60 @@ describe('side-by-side terminal ownership', () => {
     expect(pane(1).dataset.side).toBe('right');
     expect(pane(8).dataset.side).toBe('left');
     expect(contractMock.openTerminal).toHaveBeenCalledTimes(8);
+  });
+
+  it('keeps the focused terminal selection for Copy after a rejected quote and clears it only after success', async () => {
+    const clipboard = await import('../lib/clipboard');
+    const copied = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
+    const onQuote = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    await splitNew({ onQuote });
+    const input = attachFindInput(0);
+    vi.spyOn(terminal(0), 'focus').mockImplementation(() => input.field.focus());
+    visibleSelection('left text', 0);
+    visibleSelection('right text', 1);
+    context(1);
+    clickTestId('terminal-menu-quote');
+    expect(onQuote).toHaveBeenCalledWith(expect.objectContaining({ role: 'terminal', text: 'left text' }));
+    expect(terminal(0).selection).toBe('left text');
+    expect(terminal(1).selection).toBe('right text');
+    expect(document.activeElement).toBe(input.field);
+    expect(copied).not.toHaveBeenCalled();
+    context(1);
+    clickTestId('terminal-menu-copy');
+    await flush();
+    expect(copied).toHaveBeenCalledWith('left text', expect.any(Function), input.field);
+    context(1);
+    clickTestId('terminal-menu-quote');
+    expect(onQuote).toHaveBeenCalledTimes(2);
+    expect(terminal(0).selection).toBeNull();
+    expect(terminal(1).selection).toBe('right text');
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('does not reuse a terminal quote menu after a composer handoff, even to another tab for the same chat', async () => {
+    const old = vi.fn();
+    const next = vi.fn();
+    await splitNew({ onQuote: old });
+    visibleSelection('Do not redirect', 0);
+    context(1);
+    const add = () => byTestId<HTMLButtonElement>('terminal-menu-quote')!;
+    expect(add().disabled).toBe(false);
+    render({ onQuote: next });
+    expect(add().disabled).toBe(true);
+    clickTestId('terminal-menu-quote');
+    expect(old).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+    expect(terminal(0).selection).toBe('Do not redirect');
+    expect(byTestId<HTMLButtonElement>('terminal-menu-copy')?.disabled).toBe(false);
+    render({ onQuote: undefined });
+    render({ onQuote: old });
+    expect(add().disabled).toBe(true);
+    dispatchKey(add(), { key: 'Escape' });
+    context(1);
+    expect(add().disabled).toBe(false);
+    clickTestId('terminal-menu-quote');
+    expect(old).toHaveBeenCalledOnce();
+    expect(terminal(0).selection).toBeNull();
   });
 
   it('keeps inactive selections intact and uses the clicked pane for Find, Copy, Paste, Quote and Clear', async () => {

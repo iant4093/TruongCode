@@ -102,6 +102,16 @@ impl Document {
 
 /// Parse a Markdown document with optional simple `---` frontmatter.
 pub(crate) fn parse(source: &str) -> Result<Document, String> {
+    parse_document(source, false)
+}
+
+/// Agent prompt blocks are instructions, not single-line display metadata.
+/// Other Markdown readers retain their own existing frontmatter dialect.
+pub(crate) fn parse_agent(source: &str) -> Result<Document, String> {
+    parse_document(source, true)
+}
+
+fn parse_document(source: &str, agent: bool) -> Result<Document, String> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
 
     let Some(newline) = source.find('\n') else {
@@ -216,8 +226,12 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
             ));
         }
         let raw_value = raw_value.trim();
-        let value = parse_field(key, raw_value, &mut lines)
-            .map_err(|message| format!("frontmatter `{key}`: {message}"))?;
+        let value = if agent && matches!(key, "system" | "prompt") {
+            parse_prompt(raw_value, &mut lines)
+        } else {
+            parse_field(key, raw_value, &mut lines)
+        }
+        .map_err(|message| format!("frontmatter `{key}`: {message}"))?;
         if value.is_empty() && raw_value.is_empty() {
             // `key:` with nothing after it opens a one-level map; indented
             // lines that follow belong to it (possibly none).
@@ -238,6 +252,56 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
         blocks,
         body,
     })
+}
+
+fn parse_prompt<'a>(
+    value: &str,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a str)>>,
+) -> Result<String, String> {
+    let Some(mut indent) = block_indent(value) else {
+        return parse_field("prompt", value, lines);
+    };
+    let folded = value.starts_with('>');
+    let mut text = String::new();
+    let mut blanks = 0;
+    let mut previous_indented = false;
+    while let Some((number, part)) =
+        lines.next_if(|(_, part)| part.trim().is_empty() || part.starts_with([' ', '\t']))
+    {
+        if part.trim().is_empty() {
+            blanks += 1;
+            continue;
+        }
+        let depth = part.len() - part.trim_start_matches(' ').len();
+        if indent == 0 {
+            indent = depth;
+        }
+        if indent == 0 || depth < indent {
+            return Err(format!(
+                "line {}: insufficient prompt indentation",
+                number + 1
+            ));
+        }
+        let indented = depth > indent;
+        if !text.is_empty() {
+            // Fold only adjacent ordinary lines. Preserve the structure of
+            // indented examples, literal text and paragraph boundaries.
+            if folded && !indented && !previous_indented {
+                if blanks == 0 {
+                    text.push(' ');
+                }
+            } else {
+                text.push('\n');
+            }
+            for _ in 0..blanks {
+                text.push('\n');
+            }
+        }
+        text.push_str(&part[indent..]);
+        blanks = 0;
+        previous_indented = indented;
+    }
+    Ok(text)
 }
 
 fn parse_field<'a>(

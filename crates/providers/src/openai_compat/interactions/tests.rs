@@ -1550,6 +1550,39 @@ async fn malformed_continuation_or_owner_cannot_release_an_earlier_tool() {
 }
 
 #[tokio::test]
+async fn google_policy_error_codes_keep_partial_calls_private_and_show_a_safe_cause() {
+    let req = request();
+    let mut pending = frames();
+    let success = pending.pop().unwrap();
+    for (code, label) in [
+        ("ESCALATION", "content policy"),
+        ("pup-limited-disabled", "limited or disabled"),
+        ("MODEL_ARMOR", "content policy"),
+        ("IMAGE_RECITATION", "content policy"),
+    ] {
+        let error = json!({
+            "event_type":"interaction.failed",
+            "interaction":{"status":"failed","errors":[{"code":code,"message":"private-marker"}]},
+            "finishMessage":"private-marker","usage":{"total_output_tokens":102}
+        });
+        let events = decode(
+            &req,
+            &format!("{}{}{success}", pending.concat(), wire([error])),
+        )
+        .await;
+        assert_failed(&events);
+        assert!(
+            matches!(&events[events.len() - 2],Ok(StreamChunk::Usage(usage)) if usage.output_tokens>=102)
+        );
+        let error = events.last().unwrap().as_ref().unwrap_err();
+        assert!(error.to_string().contains(label), "{code}");
+        assert!(!error.is_retryable());
+        assert!(!error.to_string().contains("private-marker"));
+    }
+    assert!(!prepare(&req).to_string().contains("continuation_token"));
+}
+
+#[tokio::test]
 async fn private_failures_report_known_causes_without_replaying_tools_or_secrets() {
     let req = request();
     let mut base = frames();

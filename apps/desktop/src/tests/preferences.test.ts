@@ -78,6 +78,20 @@ describe('UI preference defaults', () => {
     expect(savePreferenceEdit(initial, enabled, storage)).toMatchObject({ rememberTranscriptPosition: true });
     expect(loadPreferences(storage)).toMatchObject({ rememberTranscriptPosition: true, wrapCodeBlocks: true });
   });
+  it('keeps Option as Meta unless a saved boolean explicitly opts into layout characters', () => {
+    const storage = memoryStorage();
+    const original = defaultPreferences();
+    expect(original.terminalOptionMeta).toBe(true);
+    for (const bad of [undefined, null, 'false', 'off', 0, {}, [false]]) {
+      expect(parsePreferences({ terminalOptionMeta: bad }).terminalOptionMeta).toBe(true);
+    }
+    const layout = { ...original, terminalOptionMeta: false };
+    expect(savePreferenceEdit(original, layout, storage)).toEqual(layout);
+    expect(loadPreferences(storage).terminalOptionMeta).toBe(false);
+    expect(savePreferenceEdit(layout, original, storage)).toEqual(original);
+    expect(loadPreferences(storage).terminalOptionMeta).toBe(true);
+  });
+
   it('keeps quoted insert until a saved boolean enables Windows terminal Ctrl+V paste', () => {
     const storage = memoryStorage();
     for (const bad of [undefined, null, 'true', 1, false, {}, ['true']]) {
@@ -256,6 +270,7 @@ describe('UI preference defaults', () => {
   terminalCursorStyle: 'bar',
   terminalCursorBlink: true,
   terminalCtrlVPaste: false,
+  terminalOptionMeta: true,
   terminalPalette: 'auto',
   notifyAgent: true,
       notifyPermissions: true,

@@ -1297,6 +1297,32 @@ impl Inner {
             .or_else(|| self.goal_review.as_ref().and_then(goal::Ticket::reserved))
     }
 
+    // A detached or background chat can have work even when the selected
+    // one is idle. Keep run identities private to the native quit review.
+    fn quit_work(&self) -> crate::quit::Work {
+        use crate::quit::Task;
+        let mut work = crate::quit::Work::new();
+        work.extend(self.running.values().map(|turn| Task::Turn(turn.id)));
+        work.extend(self.pending_turns.iter().copied().map(Task::Starting));
+        work.extend(self.auto_scheduled.iter().copied().map(Task::Scheduled));
+        work.extend(self.goal_reservation().map(Task::Goal));
+        for (session, owner) in &self.pending_handoffs {
+            if owner.strong_count() > 0 {
+                work.insert(Task::Handoff(*session));
+            }
+        }
+        if self.pending_new_session {
+            work.insert(Task::NewSession);
+        }
+        if self.removing_worktree.strong_count() > 0 {
+            work.insert(Task::Worktree);
+        }
+        if let Some((LocalShell::Command { request_id, .. }, _)) = &self.user_shell {
+            work.insert(Task::Command(*request_id));
+        }
+        work
+    }
+
     /// Maintenance requires an idle host. The displayed busy flag alone
     /// misses background and starting turns, including a reserved first send.
     fn idle_for_maintenance(&self) -> bool {
@@ -4741,6 +4767,14 @@ impl AppRuntime {
     /// returns never leave a stuck lock behind.
     pub fn try_lock_update(&self) -> Option<UpdateLockGuard> {
         UpdateLockGuard::try_acquire(&self.update_in_progress)
+    }
+
+    pub(crate) async fn quit_work(&self) -> crate::quit::Work {
+        let mut work = self.inner.lock().await.quit_work();
+        if self.update_in_progress.load(Ordering::Acquire) {
+            work.insert(crate::quit::Task::Update);
+        }
+        work
     }
 
     /// Answer a pending permission prompt.
@@ -12690,6 +12724,59 @@ fn classic_fork_waits_for_reserved_sends_before_claiming_a_transition() {
     assert!(state.check_fork_target(target).is_err());
     state.pending_new_session = false;
     assert!(state.check_fork_target(target).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn quit_checks_hidden_turns_and_live_reservations_even_with_an_idle_display() {
+    use crate::quit::{Task, Work};
+    let mut state = Inner::new(AgentMode::Build);
+    let hidden = Uuid::new_v4();
+    let goal = Uuid::new_v4();
+    let scheduled = Uuid::new_v4();
+    let handoff = Arc::new(());
+    let removal = Arc::new(());
+    assert!(state.quit_work().is_empty());
+    state.pending_turns.insert(hidden);
+    state.pending_new_session = true;
+    state.sync_running_summary();
+    assert!(state.busy);
+    assert!(state.quit_work().contains(&Task::NewSession));
+    state.session = Some(SessionRecord {
+        id: Uuid::new_v4(),
+        parent_id: None,
+        title: "Visible".into(),
+        workspace_path: "workspace".into(),
+        mode: AgentMode::Build,
+        model_id: "fixture".into(),
+        created_at: 1,
+        updated_at: 1,
+    });
+    state.pending_new_goal = Some(goal);
+    state
+        .pending_handoffs
+        .push((hidden, Arc::downgrade(&handoff)));
+    state.removing_worktree = Arc::downgrade(&removal);
+    state.auto_scheduled.insert(scheduled);
+    state.sync_running_summary();
+    assert!(!state.busy);
+    assert_eq!(
+        state.quit_work(),
+        Work::from([
+            Task::Starting(hidden),
+            Task::NewSession,
+            Task::Goal(goal),
+            Task::Handoff(hidden),
+            Task::Worktree,
+            Task::Scheduled(scheduled)
+        ])
+    );
+    drop((handoff, removal));
+    state.pending_new_goal = None;
+    state.pending_new_session = false;
+    state.pending_turns.clear();
+    state.auto_scheduled.clear();
+    assert!(state.quit_work().is_empty());
 }
 
 #[cfg(test)]

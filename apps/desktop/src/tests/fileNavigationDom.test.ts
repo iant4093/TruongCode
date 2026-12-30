@@ -4,7 +4,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { App } from '../App';
 import { createTranscriptScanner } from '../lib/findDom';
-import { SOURCE_RUN_SIZE, sourceRuns } from '../lib/sourceRanges';
+import { SOURCE_GROUP_SIZE, SOURCE_RUN_SIZE, sourceRow, sourceRunRange, sourceRuns } from '../lib/sourceRanges';
+import { sourceTextSelection } from '../lib/sourceSelection';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { resolveQuoteSelection } from '../lib/messageQuotesDom';
 import * as workspaceWatch from '../lib/workspaceWatch';
 import { ToolTimeline } from '../components/ToolTimeline';
@@ -1972,6 +1974,261 @@ it('measures a late source column and a Find range across runs in one original l
   }, range => { measured.push(range.toString()); });
 });
 
+it('keeps exact source and keyboard positions across a grouped file boundary', { timeout: 30_000 }, async () => {
+  const path = 'src/grouped.rs';
+  const content = 'first\n' + 'x\n'.repeat(8190) + 'a🦊\r\nneedle\nlast';
+  const measured: string[] = [];
+  bridge.read.mockResolvedValueOnce({ ...source(path), content, size: new TextEncoder().encode(content).length });
+  await withSourceSearch(async () => {
+    await mount('[Column](src/grouped.rs#L8192C3)');
+    await activate(link);
+    const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+    const first = sourceRow(code, 8192)!;
+    const next = sourceRow(code, 8193)!;
+    expect(first.querySelector('code')?.textContent).toBe('a🦊');
+    expect(document.activeElement).toBe(first.querySelector('button'));
+    expect(measured).toContain('🦊');
+    expect(linkedLabel()).toBe('Line 8192, column 3 highlighted');
+    expect(container.querySelector('.file-keep-source')).toBeNull();
+    await localKey(document.activeElement as HTMLElement, 'ArrowDown', { shiftKey: true });
+    expect(document.activeElement).toBe(next.querySelector('button'));
+    expect(next.querySelector('button')?.getAttribute('tabindex')).toBe('0');
+    expect(first.dataset.selected).toBe('true');
+    expect(next.dataset.selected).toBe('true');
+    expect(container.querySelector('.file-context-bar')?.textContent).toContain('Lines 8192–8193');
+    await activate('.file-wrap-toggle');
+    expect(code.classList.contains('is-wrapped')).toBe(true);
+    const groups = code.querySelectorAll('[data-source-first]');
+    expect(groups).toHaveLength(65);
+    expect(groups[63].childElementCount).toBe(128);
+    expect(groups[64].childElementCount).toBe(2);
+    expect(sourceRow(code, 8192)).toBe(first);
+    expect(sourceRow(code, 8193)).toBe(next);
+    expect(sourceRow(code, 8194)?.querySelector('code')?.textContent).toBe('last');
+    expect(sourceRow(code, 8195)).toBeNull();
+    await activate('.file-find-toggle');
+    await localInput(sourceQuery()!, 'needle');
+    expect(sourceOrdinal()).toBe('1 of 1');
+    expect(measured).toContain('needle');
+    await localKey(sourceQuery()!, 'Escape');
+    await act(async () => {
+      document.getSelection()!.setBaseAndExtent(next.querySelector('code')!.firstChild!, 2,
+        first.querySelector('code')!.firstChild!, 1);
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    expect(document.getSelection()?.anchorNode).toBe(next.querySelector('code')!.firstChild);
+    expect(document.getSelection()?.focusNode).toBe(first.querySelector('code')!.firstChild);
+    expect(container.querySelector('.file-context-bar')?.textContent).toContain('Lines 8192–8193');
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+    expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+  }, range => { measured.push(range.toString()); });
+});
+
+it('measures complete offscreen text runs and opens only the current Find destination', async () => {
+  const path = 'src/large.rs';
+  const rows = Array.from({ length: 12_500 }, (_, i) => i % 17 ? 'line ' + (i + 1) : '');
+  rows[3] = 'first needle';
+  rows[5199] = '\t🦊 needle';
+  rows[9842] = 'last needle';
+  rows[7219] = 'w'.repeat(SOURCE_RUN_SIZE + 1);
+  const content = rows.join('\r\n');
+  const measured: string[] = [];
+  bridge.read.mockResolvedValueOnce({ ...source(path), content, size: new TextEncoder().encode(content).length });
+  await withSourceSearch(async () => {
+    await mount('[Large](src/large.rs#L4)');
+    await activate(link);
+    const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+    expect(code.querySelectorAll('button.file-viewer-ln').length).toBeLessThan(SOURCE_GROUP_SIZE * 6);
+    expect(Array.from(code.querySelectorAll('code'), cell => cell.textContent).join('\n')).toBe(rows.join('\n'));
+    expect(sourceRow(code, 5200)).toBeNull();
+    expect(sourceRow(code, 7220)?.querySelectorAll('code span')).toHaveLength(2);
+    expect(sourceRunRange(code, { line: 5200, start: 1, end: 3 })?.toString()).toBe('🦊');
+    expect(sourceRunRange(code, { line: 5200, start: 4, end: 11 })).toBeNull();
+    expect(sourceRunRange(code, { line: 5200, start: -1, end: 1 })).toBeNull();
+    expect(sourceRunRange(code, { line: 4, start: 0, end: 1 })).toBeNull();
+    await activate('.file-find-toggle');
+    await localInput(sourceQuery()!, 'needle');
+    expect(sourceOrdinal()).toBe('1 of 3');
+    expect(code.querySelectorAll('[data-file-match]')).toHaveLength(3);
+    expect(measured.length).toBeGreaterThanOrEqual(3);
+    expect(measured.every(match => match === 'needle')).toBe(true);
+    expect(sourceRow(code, 5200)).toBeNull();
+    await localKey(sourceQuery()!, 'Enter');
+    expect(sourceOrdinal()).toBe('2 of 3');
+    expect(document.activeElement).toBe(sourceQuery());
+    expect(sourceRow(code, 5200)?.querySelector('code')?.textContent).toBe('\t🦊 needle');
+    expect(sourceRow(code, 9843)).toBeNull();
+    await localKey(sourceQuery()!, 'Enter');
+    expect(sourceOrdinal()).toBe('3 of 3');
+    expect(sourceRow(code, 9843)?.querySelector('code')?.textContent).toBe('last needle');
+    expect(sourceRow(code, 5200)).toBeNull();
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+    expect(container.querySelector('[data-selected].file-viewer-line, .composer-quote')).toBeNull();
+  }, range => { measured.push(range.toString()); });
+});
+
+it('pages the focused source line across groups and reveals a repeated boundary after scrolling away', async () => {
+  const path = 'src/pages.rs';
+  const content = 'x\n'.repeat(32_000);
+  bridge.read.mockResolvedValueOnce({ ...source(path), content, size: content.length });
+  await mount('[Pages](src/pages.rs#L4223)');
+  await activate(link);
+  const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+  const button = (n: number) => sourceRow(code, n)!.querySelector('button')!;
+  expect(document.activeElement).toBe(button(4223));
+  const move = async (key: string, n: number) => {
+    expect(await localKey(document.activeElement as HTMLElement, key)).toBe(true);
+    expect(document.activeElement).toBe(button(n));
+    expect(button(n).tabIndex).toBe(0);
+    expect(code.querySelectorAll('button[tabindex="0"]')).toHaveLength(1);
+    expect(button(n).getAttribute('aria-keyshortcuts')).toContain('PageUp PageDown');
+  };
+  await move('PageDown', 4243);
+  await move('PageUp', 4223);
+  await move('Home', 1);
+  await move('PageUp', 1);
+  await move('End', 32_000);
+  await move('PageDown', 32_000);
+  code.parentElement!.scrollTop = 0;
+  button(32_000).scrollIntoView = vi.fn();
+  await move('End', 32_000);
+  expect(button(32_000).scrollIntoView).toHaveBeenCalledExactlyOnceWith({
+    block: 'nearest', inline: 'nearest', behavior: 'instant',
+  });
+  expect(code.querySelector('[data-selected]')).toBeNull();
+  expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+});
+
+it('keeps the exact scroller and drag endpoints while changing live source groups', async () => {
+  const path = 'src/scroll.rs';
+  const content = 'a\n'.repeat(31_999) + 'b';
+  bridge.read.mockResolvedValueOnce({ ...source(path), content, size: content.length });
+  await mount('[Scroll](src/scroll.rs#L3)');
+  await activate(link);
+  const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+  const scroll = code.parentElement!;
+  const groups = Array.from(code.querySelectorAll<HTMLElement>('[data-source-first]'));
+  const height = 20 * SOURCE_GROUP_SIZE;
+  let top = 0;
+  scroll.getBoundingClientRect = () => new DOMRect(0, 0, 600, 300);
+  groups.forEach((group, index) => {
+    group.getBoundingClientRect = () => new DOMRect(0, height * index - top, 600, height);
+  });
+  const group = groups[33];
+  // Simulate WebKit adjusting scrollTop while React swaps a compact group
+  // for actual rows, despite no change in the group's rendered height.
+  let expanded = false;
+  Object.defineProperty(scroll, 'scrollTop', {
+    configurable: true,
+    get() {
+      if (!expanded && group.childElementCount === SOURCE_GROUP_SIZE) {
+        top += height * 2;
+        expanded = true;
+      }
+      return top;
+    },
+    set(next: number) { top = next; },
+  });
+  const move = async (index: number) => {
+    const target = index * height + 7;
+    await act(async () => {
+      scroll.scrollTop = target;
+      scroll.dispatchEvent(new Event('scroll'));
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    });
+    expect(scroll.scrollTop).toBe(target);
+  };
+  await move(33);
+  expect(expanded).toBe(true);
+  const head = sourceRow(code, 33 * SOURCE_GROUP_SIZE + 3)!;
+  const start = head.querySelector('code')!.firstChild!;
+  const selection = document.getSelection()!;
+  await act(async () => {
+    start.parentElement!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    selection.setBaseAndExtent(start, 0, start, 0);
+  });
+  await move(147);
+  expect(head.isConnected).toBe(true);
+  const tail = sourceRow(code, 147 * SOURCE_GROUP_SIZE + 8)!;
+  const finish = tail.querySelector('code')!.firstChild!;
+  await act(async () => {
+    selection.setBaseAndExtent(finish, 1, start, 0);
+    document.dispatchEvent(new Event('selectionchange'));
+    window.dispatchEvent(new Event('pointerup'));
+  });
+  await move(91);
+  expect(selection.anchorNode).toBe(finish);
+  expect(selection.focusNode).toBe(start);
+  expect(head.dataset.selected).toBe('true');
+  expect(tail.dataset.selected).toBe('true');
+  expect(sourceRow(code, 91 * SOURCE_GROUP_SIZE + 1)?.dataset.selected).toBe('true');
+  expect(sourceRow(code, 54 * SOURCE_GROUP_SIZE + 1)).toBeNull();
+  expect(code.querySelectorAll('button.file-viewer-ln').length).toBeLessThan(SOURCE_GROUP_SIZE * 10);
+  expect(container.querySelector('.file-context-bar')?.textContent).toContain('Select up to 12,000 characters');
+  expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+});
+
+it('keeps read-only native source endpoints when leaving wrap, never across a replaced snapshot',
+  { timeout: 30_000 }, async () => {
+    const { FileSource } = await import('../components/FileSource');
+    const content = 'row\n'.repeat(8_300);
+    const file = { ...source('src/readonly.rs'), content, size: content.length };
+    await act(async () => root.render(createElement(FileSource, { file, wrapLines: true })));
+    const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+    const scroll = code.parentElement!;
+    scroll.getBoundingClientRect = () => new DOMRect(0, 0, 600, 300);
+    code.querySelectorAll<HTMLElement>('[data-source-first]').forEach((group, i) => {
+      const height = SOURCE_GROUP_SIZE * 20;
+      group.getBoundingClientRect = () => new DOMRect(0, i * height, 600, height);
+    });
+    const start = sourceRow(code, 4131)!.querySelector('code')!.firstChild!;
+    const finish = sourceRow(code, 5334)!.querySelector('code')!.firstChild!;
+    const selection = document.getSelection()!;
+    await act(async () => {
+      selection.setBaseAndExtent(finish, 2, start, 0);
+      document.dispatchEvent(new Event('selectionchange'));
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    });
+    await act(async () => root.render(createElement(FileSource, { file, wrapLines: false })));
+    expect(sourceRow(code, 5000)).toBeNull();
+    expect(selection.anchorNode).toBe(finish);
+    expect(selection.anchorOffset).toBe(2);
+    expect(selection.focusNode).toBe(start);
+    expect(selection.focusOffset).toBe(0);
+    expect(code.querySelector('[data-selected], button')).toBeNull();
+    await act(async () => root.render(createElement(FileSource, { file: source(file.path) })));
+    expect(start.isConnected || finish.isConnected).toBe(false);
+    expect(container.querySelector('[data-source-first], .file-context-bar')).toBeNull();
+    expect(bridge.read).not.toHaveBeenCalled();
+  });
+
+it('never accepts an overlay, a moved group or a mismatched displayed number as a source row', () => {
+  const code = document.createElement('div');
+  const row = document.createElement('div');
+  row.className = 'file-viewer-line';
+  row.dataset.line = '1';
+  code.append(row);
+  expect(sourceRow(code, 1)).toBe(row);
+  expect(sourceRow(code, 0)).toBeNull();
+  expect(sourceRow(code, 1.1)).toBeNull();
+  const group = document.createElement('div');
+  group.dataset.sourceFirst = '1';
+  group.append(row);
+  const overlay = document.createElement('div');
+  overlay.className = 'file-find-highlights';
+  code.append(group, overlay);
+  expect(sourceRow(code, 1)).toBe(row);
+  expect(sourceRow(code, 129)).toBeNull();
+  group.dataset.sourceFirst = '129';
+  expect(sourceRow(code, 1)).toBeNull();
+  group.dataset.sourceFirst = '1';
+  row.dataset.line = '129';
+  expect(sourceRow(code, 1)).toBeNull();
+  expect(sourceRow(code, 129)).toBeNull();
+});
+
 it('routes a relative Markdown source point but never targets a clipped line or column', async () => {
   await openGuide('[Source](../src/points.rs#L2C2)');
   const path = 'src/points.rs';
@@ -2319,6 +2576,150 @@ async function sourceCopyRows(content = 'one\ntwo\nthree\n', truncated = false) 
   return { rows, copy };
 }
 
+// jsdom does not create trusted WebView shortcuts. Exercise the listeners
+// installed on the exact source element without trusting a synthetic event.
+function sourceKeyFixture() {
+  const add = vi.spyOn(HTMLDivElement.prototype, 'addEventListener');
+  const remove = vi.spyOn(HTMLDivElement.prototype, 'removeEventListener');
+  onTestFinished(() => { add.mockRestore(); remove.mockRestore(); hideContextMenu(); });
+  return async (code: HTMLElement, key: string, init: Partial<KeyboardEvent> = {}) => {
+    const preventDefault = vi.fn();
+    const event = {
+      key, target: document.activeElement, metaKey: false, ctrlKey: false, isTrusted: true,
+      preventDefault, stopPropagation: vi.fn(), getModifierState: () => false, ...init,
+    } as KeyboardEvent;
+    await act(async () => {
+      const detached = new Set(remove.mock.calls.map(([, listener]) => listener));
+      add.mock.calls.forEach(([type, listener], i) => {
+        if (type === 'keydown' && add.mock.contexts[i] === code && typeof listener === 'function' &&
+            !detached.has(listener)) listener.call(code, event);
+      });
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    return preventDefault.mock.calls.length;
+  };
+}
+
+it.each(['metaKey', 'ctrlKey'] as const)('keeps %s Select All inside source and copies original line endings', async modifier => {
+  const key = sourceKeyFixture();
+  const content = 'one 🦊\r\n\r\n\tthree \n';
+  const { rows, copy } = await sourceCopyRows(content);
+  const code = rows[0].closest<HTMLElement>('.file-viewer-code')!;
+  rows[0].focus();
+  expect(await key(code, 'a', { [modifier]: true })).toBe(1);
+  expect(sourceTextSelection(code, ['one 🦊', '', '\tthree '])?.full).toBe(true);
+  expect(copy()).toEqual([['text/plain', content]]);
+  expect(copy({ target: rows[0].nextElementSibling!.firstChild })).toEqual([['text/plain', content]]);
+  expect(copy({ target: rows[1].nextElementSibling!.firstChild })).toEqual([]);
+  expect(copy({ isTrusted: false })).toEqual([]);
+  expect(copy({ target: rows[1] })).toEqual([]);
+  const selection = document.getSelection()!;
+  await act(async () => {
+    selection.selectAllChildren(rows[2].nextElementSibling!);
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  expect(copy()).toEqual([]);
+  expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+it('offers only the loaded selection in a clipped source, with no full-copy or quote authority', async () => {
+  const key = sourceKeyFixture();
+  const { rows, copy } = await sourceCopyRows('first\r\npartial', true);
+  const code = rows[0].closest<HTMLElement>('.file-viewer-code')!;
+  rows[0].focus();
+  for (const init of [{ isComposing: true }, { shiftKey: true }, { altKey: true }, { metaKey: true }]) {
+    expect(await key(code, 'a', { ctrlKey: true, ...init })).toBe(0);
+  }
+  expect(await key(code, 'a', { ctrlKey: true })).toBe(1);
+  expect(sourceTextSelection(code, ['first', 'partial'])?.full).toBe(true);
+  expect(copy()).toEqual([]);
+  expect(container.querySelector('.file-context-bar')?.textContent).toContain('incomplete');
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar button')?.disabled).toBe(true);
+  await activate('.file-find-toggle');
+  expect(document.activeElement).toBe(sourceQuery());
+  expect(await key(code, 'a', { ctrlKey: true })).toBe(0);
+  expect(copy()).toEqual([]);
+});
+
+it('binds exact whole-copy permission to the original snapshot even when the bytes are identical', async () => {
+  const { FileSource } = await import('../components/FileSource');
+  const copy = sourceCopyFixture();
+  const key = sourceKeyFixture();
+  const file = source(snapPath);
+  let owner = 1;
+  const display = (id: number) => act(async () => root.render(createElement(FileSource, {
+    file, currentSource: () => id === owner,
+  })));
+  await display(1);
+  const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+  code.parentElement!.getBoundingClientRect = () => new DOMRect(0, 0, 420, 200);
+  code.focus();
+  await key(code, 'a', { metaKey: true });
+  expect(copy()).toEqual([['text/plain', file.content]]);
+  owner = 2;
+  await display(2);
+  expect(document.getSelection()?.isCollapsed).toBe(false);
+  expect(copy()).toEqual([]);
+  await key(code, 'a', { ctrlKey: true });
+  expect(copy()).toEqual([['text/plain', file.content]]);
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
+it('refuses stale source menu actions and hidden or untrusted selection triggers', async () => {
+  const key = sourceKeyFixture();
+  const { rows, copy } = await sourceCopyRows();
+  const code = rows[0].closest<HTMLElement>('.file-viewer-code')!;
+  rows[0].focus();
+  await key(code, 'a', { metaKey: true, isTrusted: false });
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  code.hidden = true;
+  await key(code, 'a', { metaKey: true });
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  code.hidden = false;
+  rows[0].focus();
+  await key(code, 'F10', { shiftKey: true });
+  const menu = getContextMenuRequest()!;
+  expect(menu.menuId).toBe('source-selection-menu');
+  const select = menu.sections[0].items.find(item => item.id === 'source-select-all')!;
+  await act(async () => hideContextMenu());
+  bridge.read.mockResolvedValueOnce(source(snapPath));
+  await activate('[data-refresh-file]');
+  await act(async () => { await select.onSelect(); });
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  expect(copy()).toEqual([]);
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+});
+
+it('keeps empty rows in native selection without inserting source text or claiming another selection', async () => {
+  const { rows, copy } = await sourceCopyRows('first\r\n\r\n\n\t\nlast');
+  const cells = rows.map(row => row.nextElementSibling!);
+  expect(cells.map(cell => cell.textContent)).toEqual(['first', '', '', '\t', 'last']);
+  expect(cells.map(cell => !!cell.querySelector('br[aria-hidden="true"]'))).toEqual([false, true, true, false, false]);
+  const selection = document.getSelection()!;
+  const head = document.createTreeWalker(cells[0], NodeFilter.SHOW_TEXT).nextNode()!;
+  const tail = document.createTreeWalker(cells[4], NodeFilter.SHOW_TEXT).nextNode()!;
+  await act(async () => {
+    selection.setBaseAndExtent(tail, 2, head, 2);
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  expect(container.querySelector('.file-context-bar')?.textContent).toContain('Lines 1–5');
+  expect(copy()).toEqual([]);
+  await activate('.file-wrap-toggle');
+  expect(selection.anchorNode).toBe(tail);
+  expect(selection.focusNode).toBe(head);
+  expect(cells[1].firstElementChild?.tagName).toBe('BR');
+  const outside = container.appendChild(document.createTextNode('Outside'));
+  await act(async () => {
+    selection.setBaseAndExtent(outside, 3, head, 1);
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  expect(copy()).toEqual([]);
+  await activate('.file-viewer-close');
+  expect(copy()).toEqual([]);
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
 it('copies only a manual gutter selection in source order with the exact spaces, Unicode and separators', async () => {
   const selected = '  first 🦀\r\n\tsecond\n\r\nlast  ';
   const { rows, copy } = await sourceCopyRows('outside\n' + selected + '\r\noutside');
@@ -2338,6 +2739,85 @@ it('copies only a manual gutter selection in source order with the exact spaces,
   expect(copy({ target: rows[4] })).toEqual([]);
   expect(bridge.read).toHaveBeenCalledOnce();
   expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+});
+
+it('pages logical source lines under wrapping, preserving the Shift anchor and incomplete tail checks', async () => {
+  const lines = Array.from({ length: 33 }, (_, i) => i === 11 ? 'long '.repeat(300) : String(i + 1));
+  const { rows, copy } = await sourceCopyRows(lines.join('\r\n'), true);
+  await activate('.file-wrap-toggle');
+  expect(rows[0].closest('.file-viewer-code')?.classList.contains('is-wrapped')).toBe(true);
+  rows[0].focus();
+  expect(await localKey(rows[0], 'ArrowDown', { shiftKey: true })).toBe(true);
+  expect(await localKey(rows[1], 'PageDown', { repeat: true })).toBe(true);
+  expect(document.activeElement).toBe(rows[21]);
+  expect(rows[0].getAttribute('aria-pressed')).toBe('true');
+  expect(rows[21].getAttribute('aria-pressed')).toBe('false');
+  expect(copy()).toEqual([]);
+  expect(await localKey(rows[21], 'ArrowUp', { shiftKey: true })).toBe(true);
+  expect(container.querySelector('.file-context-bar')?.textContent).toContain('Lines 1–21');
+  expect(await localKey(rows[20], 'PageUp')).toBe(true);
+  expect(copy()).toEqual([['text/plain', lines.slice(0, 21).join('\r\n')]]);
+  expect(await localKey(rows[0], 'End')).toBe(true);
+  expect(document.activeElement).toBe(rows[32]);
+  expect(copy()).toEqual([]);
+  await activate('[aria-label="Select line 33"]');
+  expect(container.querySelector('.file-context-bar')?.textContent).toContain('last line is incomplete');
+  expect(copy()).toEqual([]);
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+it('leaves modified navigation, IME, hidden or unrelated controls and other owners alone', async () => {
+  const { rows } = await sourceCopyRows();
+  const first = rows[0];
+  first.focus();
+  for (const init of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+    for (const key of ['End', 'PageDown', 'ArrowDown']) expect(await localKey(first, key, init)).toBe(false);
+  }
+  for (const key of ['End', 'PageDown']) expect(await localKey(first, key, { shiftKey: true })).toBe(false);
+  expect(await localKey(rows[1], 'End')).toBe(false);
+  first.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+  expect(await localKey(first, 'PageDown')).toBe(false);
+  first.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+  const code = first.closest<HTMLElement>('.file-viewer-code')!;
+  for (const attr of ['inert', 'hidden', 'aria-hidden']) {
+    code.setAttribute(attr, 'true');
+    expect(await localKey(first, 'ArrowDown')).toBe(false);
+    code.removeAttribute(attr);
+    first.focus();
+  }
+  const dialog = container.appendChild(document.createElement('dialog'));
+  dialog.open = true;
+  expect(await localKey(first, 'End')).toBe(false);
+  dialog.remove();
+  expect(document.activeElement).toBe(first);
+  const close = container.querySelector<HTMLElement>('.file-viewer-close')!;
+  close.focus();
+  expect(await localKey(first, 'End')).toBe(false);
+  expect(document.activeElement).toBe(close);
+  expect(code.querySelector('[data-selected]')).toBeNull();
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+it('does not reuse a stale or suspended source cursor even when the text is unchanged', async () => {
+  const { FileSource } = await import('../components/FileSource');
+  const file = source(snapPath);
+  const context = { onAdd: vi.fn(), matches: () => false, shortcut: '' };
+  let current = 1;
+  const display = (owner: number, suspended = false) => act(async () => root.render(createElement(FileSource, {
+    file, initialLine: 1, context, suspended, currentSource: () => owner === current,
+  })));
+  await display(1);
+  const first = container.querySelector<HTMLButtonElement>('[data-line="1"] button')!;
+  current = 2;
+  expect(await localKey(first, 'End')).toBe(false);
+  await display(2, true);
+  expect(await localKey(first, 'End')).toBe(false);
+  await display(2);
+  expect(document.activeElement).toBe(first);
+  expect(await localKey(first, 'End')).toBe(true);
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Select line 3');
+  expect(context.onAdd).not.toHaveBeenCalled();
+  expect(bridge.read).not.toHaveBeenCalled();
 });
 
 it('keeps a complete logical line copy independent of the chat cap and excludes the partial tail', async () => {
@@ -2595,6 +3075,20 @@ async function editSourceNote() {
   expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(false);
   return input;
 }
+
+it('keeps line navigation out of the active source comment editor and its draft', async () => {
+  const input = await editSourceNote();
+  const first = container.querySelector<HTMLButtonElement>('[data-line="1"] button')!;
+  input.focus();
+  expect(await localKey(input, 'End')).toBe(false);
+  expect(await localKey(input, 'PageDown')).toBe(false);
+  first.focus();
+  expect(await localKey(first, 'End')).toBe(false);
+  expect(document.activeElement).toBe(first);
+  expect(input.value).toBe(commentText);
+  expect(Array.from(container.querySelectorAll('.file-viewer-line[data-selected]'),
+    row => row.getAttribute('data-line'))).toEqual(['2']);
+});
 
 it('keeps the editor in Source mode until explicit cancel, then allows Preview', async () => {
   const input = await editSourceNote();

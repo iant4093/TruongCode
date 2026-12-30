@@ -132,7 +132,7 @@ mod native {
                         },
                         || {
                             crate::trace_window("request-exit");
-                            app.exit(0);
+                            crate::quit::request(app);
                         },
                     );
                 }
@@ -159,12 +159,8 @@ mod native {
                 SHOW => {
                     let _ = restore(app);
                 }
-                QUIT => {
-                    app.state::<Preference>()
-                        .enabled
-                        .store(false, Ordering::Release);
-                    app.exit(0);
-                }
+                // A cancelled quit must leave the tray available for restore.
+                QUIT => crate::quit::request(app),
                 _ => {}
             })
             .on_tray_icon_event(|tray, event| {

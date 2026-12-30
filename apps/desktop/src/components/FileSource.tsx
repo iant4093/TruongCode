@@ -5,7 +5,9 @@ import type { FileFindPosition, FileHit } from '../lib/fileSearch';
 import type { LinkedLines, SourceFind } from '../lib/fileFindMemory';
 import type { FindOverlayRect } from '../lib/findDom';
 import { clusterAt, graphemes } from '../lib/grapheme';
-import { SOURCE_RUN_SIZE, sourceRuns } from '../lib/sourceRanges';
+import {
+  FLAT_SOURCE_LINES, SOURCE_GROUP_SIZE, SOURCE_RUN_SIZE, sourceGroup, sourceRow, sourceRunRange, sourceRuns,
+} from '../lib/sourceRanges';
 import { reviewLanguageForPath, tokenizeLines } from '../lib/reviewHighlight';
 import { HighlightedLine, useCodeHighlight } from './CodeTokens';
 import { beginSyntaxPointer, useSyntaxPaint } from '../lib/syntaxPointer';
@@ -15,6 +17,7 @@ import { SourceComments, useSourceFingerprint } from './SourceComments';
 import type { OutlineJump } from './FileOutline';
 import { getContextMenuRequest } from './ContextMenu';
 import { windowVisible } from '../lib/visibility';
+import { useSourceSelection } from '../lib/sourceSelection';
 
 export interface FileContextActions {
   onAdd: (draft: QuoteDraft, note?: SourceComment) => void;
@@ -66,8 +69,12 @@ interface SourceRowsProps {
 }
 type Endpoint = { code: Element; text: string; offset: number };
 type SourceSelection = { focus: Element | null; anchor: Endpoint; extent: Endpoint };
-type WrapAnchor = { row: Element; offset: number; left: number };
-type SourcePaint = { layout: WrapAnchor | null; selection: SourceSelection | null };
+type WrapAnchor = { owner: Element; line: number; offset: number; left: number };
+type SourcePaint = {
+  layout: WrapAnchor | null;
+  selection: SourceSelection | null;
+  top?: number;
+};
 
 export function keepSourceSelection(event: MouseEvent<HTMLButtonElement>) {
   if (event.button !== 0) return;
@@ -75,6 +82,23 @@ export function keepSourceSelection(event: MouseEvent<HTMLButtonElement>) {
   if (!selection || selection.isCollapsed) return;
   const root = event.currentTarget.closest('.file-viewer-panel, .source-snapshot')?.querySelector('.file-viewer-code');
   if (root?.contains(selection.anchorNode) && root.contains(selection.focusNode)) event.preventDefault();
+}
+
+// A group keeps the same owner across wrap changes. Only an offscreen
+// unwrapped group can lack individual rows, each exactly one line high.
+function rowBounds(root: Element, line: number, count: number) {
+  const group = count > FLAT_SOURCE_LINES ? sourceGroup(root, line) : null;
+  const row = sourceRow(root, line);
+  if (row) {
+    const { top, bottom, height } = row.getBoundingClientRect();
+    return { owner: group ?? row, top, bottom, height };
+  }
+  if (!group?.firstElementChild?.classList.contains('file-viewer-run')) return null;
+  const rect = group.getBoundingClientRect();
+  const offset = (line - 1) % SOURCE_GROUP_SIZE;
+  const height = rect.height / Math.min(SOURCE_GROUP_SIZE, count - line + offset + 1);
+  const top = rect.top + offset * height;
+  return { owner: group, top, bottom: top + height, height };
 }
 
 // Read one visible logical line just before the wrap class changes. Prefer a
@@ -85,13 +109,14 @@ function wrapAnchor({ root: { current: root }, lines, line }: SourceRowsProps): 
   if (!root || !scroll?.isConnected || !lines.length || root.closest('[hidden], [aria-hidden="true"]')) return null;
   const view = scroll.getBoundingClientRect();
   if (!view.height) return null;
-  let row = line ? root.children[line - 1] : undefined;
-  const top = row?.getBoundingClientRect().top;
-  if (top === undefined || top < view.top || top >= view.bottom) {
-    row = root.children[firstVisible(0, lines.length - 1, i =>
-      root.children[i].getBoundingClientRect().bottom <= view.top + 1)];
+  let anchor = line ?? 1;
+  const bounds = (n: number) => rowBounds(root, n, lines.length);
+  let row = bounds(anchor);
+  if (!row || row.top < view.top || row.top >= view.bottom) {
+    anchor = 1 + firstVisible(0, lines.length - 1, i => (bounds(i + 1)?.bottom ?? Infinity) <= view.top + 1);
+    row = bounds(anchor);
   }
-  return row ? { row, offset: row.getBoundingClientRect().top - view.top, left: scroll.scrollLeft } : null;
+  return row ? { owner: row.owner, line: anchor, offset: row.top - view.top, left: scroll.scrollLeft } : null;
 }
 
 function endpoint(root: Element, lines: readonly string[], node: Node | null, offset: number): Endpoint | null {
@@ -135,7 +160,12 @@ class SourceRows extends PureComponent<SourceRowsProps, object, SourcePaint | nu
     if (blocked || previous.blocked || previous.file !== file || previous.jump !== jump) return null;
     const layout = previous.wrapLines !== wrapLines && !followingHit ? wrapAnchor(this.props) : null;
     const selection = previous.tokens !== tokens ? this.captureSelection() : null;
-    return layout || selection ? { layout, selection } : null;
+    // WebKit can anchor to a removed cell and shift a restored tab by
+    // entire groups despite unchanged dimensions. Only compensate within
+    // this commit. Subsequent user input and explicit Find jumps win.
+    const top = !wrapLines && !previous.wrapLines && this.props.lines.length > FLAT_SOURCE_LINES &&
+      previous.children !== this.props.children ? this.props.root.current?.parentElement?.scrollTop : undefined;
+    return layout || selection || top !== undefined ? { layout, selection, top } : null;
   }
 
   private captureSelection() {
@@ -151,16 +181,18 @@ class SourceRows extends PureComponent<SourceRowsProps, object, SourcePaint | nu
   componentDidUpdate(previous: SourceRowsProps, _state: object, paint: SourcePaint | null) {
     if (previous.file !== this.props.file) this.unwrappedLeft = 0;
     const layout = paint?.layout;
-    const scroll = this.props.root.current?.parentElement;
-    if (layout && scroll && layout.row.parentElement === this.props.root.current) {
+    const code = this.props.root.current;
+    const scroll = code?.parentElement;
+    if (scroll && paint?.top !== undefined && scroll.scrollTop !== paint.top) scroll.scrollTop = paint.top;
+    const row = layout && code && rowBounds(code, layout.line, this.props.lines.length);
+    if (layout && scroll && code && row?.owner === layout.owner) {
       const view = scroll.getBoundingClientRect();
       const scale = scroll.currentCSSZoom || (scroll.offsetWidth && view.width / scroll.offsetWidth) || 1;
-      const row = layout.row.getBoundingClientRect();
       const offset = Math.max(layout.offset, -row.height / 2);
       scroll.scrollTop += (row.top - view.top - offset) / scale;
       // WebKit rounds scrollTop at fractional zoom. Keep the preceding
       // row from becoming the anchor on the next toggle.
-      const drift = offset <= 1 ? layout.row.getBoundingClientRect().top - view.top : 0;
+      const drift = offset <= 1 ? (rowBounds(code, layout.line, this.props.lines.length)?.top ?? view.top) - view.top : 0;
       if (drift > 1) scroll.scrollTop += Math.ceil(drift / scale);
       if (this.props.wrapLines) this.unwrappedLeft = layout.left;
       else scroll.scrollLeft = this.unwrappedLeft;
@@ -186,6 +218,7 @@ class SourceRows extends PureComponent<SourceRowsProps, object, SourcePaint | nu
 // The ordinary direct read limit. A reference may name a much larger range,
 // but must never expand the amount of data loaded or allocate by line number.
 const MAX_REFERENCE_LINES = 2_000;
+const SOURCE_PAGE_LINES = 20;
 
 /** Diagnostic columns are one-based UTF-16 offsets. Expand an offset in a
  * surrogate pair or combining sequence to the full visible grapheme. The
@@ -212,10 +245,10 @@ const LongSourceLine = memo(function LongSourceLine({ line }: { line: string }) 
 /** Resolve a source offset through Shiki's text nodes. A match may begin in a
  * keyword and end in another token. Never split nodes or touch the selection. */
 function hitRange(root: HTMLElement, hit: FileHit): Range | null {
-  const code = root.children.item(hit.line - 1)?.querySelector('.file-viewer-text');
-  if (!code) return null;
-  const range = document.createRange();
-  if (typeof range.getBoundingClientRect !== 'function') return null;
+  const code = sourceRow(root, hit.line)?.querySelector('.file-viewer-text');
+  const range = code ? document.createRange() : sourceRunRange(root, hit);
+  if (!range || typeof range.getBoundingClientRect !== 'function') return null;
+  if (!code) return range;
   const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
   let offset = 0;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -238,6 +271,88 @@ function firstVisible(lo: number, hi: number, before: (index: number) => boolean
     else hi = mid;
   }
   return lo;
+}
+
+// The text is always present. Only the gutter buttons and per-line cells
+// outside the viewport need to be exchanged for a single, selectable run.
+// Measure actual group bounds so fractional zoom and font changes are safe.
+function useSourceWindow(root: RefObject<HTMLDivElement | null>, count: number, readOnly: boolean) {
+  const [view, setView] = useState({ first: 0, last: 0, focus: 0, anchor: 0, extent: 0, pressed: 0 });
+  useLayoutEffect(() => {
+    const code = root.current;
+    const scroll = code?.parentElement;
+    if (!code || !scroll || count <= FLAT_SOURCE_LINES) return;
+    const end = Math.ceil(count / SOURCE_GROUP_SIZE) - 1;
+    const line = (node: Node | null) => {
+      const row = (node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>('[data-line]');
+      return row && code.contains(row) ? Number(row.dataset.line) : 0;
+    };
+    let frame = 0;
+    let pressed = 0;
+    const update = () => {
+      frame = 0;
+      const port = scroll.getBoundingClientRect();
+      if (!port.height) return;
+      const at = (top: number) => firstVisible(0, end, i =>
+        (code.children.item(i)?.getBoundingClientRect().bottom ?? Infinity) <= top);
+      const first = at(port.top);
+      const last = at(port.bottom);
+      // A drag can be in progress before selectionchange arrives. Keep
+      // the actual endpoints and focused control alive even then.
+      const selection = document.getSelection();
+      const focus = line(document.activeElement);
+      const anchor = line(selection?.anchorNode ?? null);
+      const extent = line(selection?.focusNode ?? null);
+      const held = pressed;
+      setView(old => old.first === first && old.last === last && old.focus === focus &&
+        old.anchor === anchor && old.extent === extent && old.pressed === held ? old :
+        { first, last, focus, anchor, extent, pressed: held });
+    };
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(update); };
+    const press = (event: PointerEvent) => { pressed = line(event.target instanceof Node ? event.target : null); };
+    const release = () => { pressed = 0; };
+    code.addEventListener('pointerdown', press, true);
+    window.addEventListener('pointerup', release, true);
+    window.addEventListener('pointercancel', release, true);
+    window.addEventListener('blur', release);
+    scroll.addEventListener('scroll', schedule);
+    if (readOnly) document.addEventListener('selectionchange', schedule);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+    observer?.observe(scroll);
+    observer?.observe(code);
+    window.addEventListener('resize', schedule);
+    schedule();
+    return () => {
+      code.removeEventListener('pointerdown', press, true);
+      window.removeEventListener('pointerup', release, true);
+      window.removeEventListener('pointercancel', release, true);
+      window.removeEventListener('blur', release);
+      scroll.removeEventListener('scroll', schedule);
+      if (readOnly) document.removeEventListener('selectionchange', schedule);
+      observer?.disconnect();
+      window.removeEventListener('resize', schedule);
+      cancelAnimationFrame(frame);
+    };
+  }, [root, count, readOnly]);
+  return view;
+}
+
+function sourceGroups(lines: readonly string[]) {
+  if (lines.length <= FLAT_SOURCE_LINES) return null;
+  const groups = [];
+  for (let i = 0; i < lines.length; i += SOURCE_GROUP_SIZE) {
+    const rows = lines.slice(i, i + SOURCE_GROUP_SIZE);
+    const text = rows.join('\n');
+    // A longer run would reintroduce WebKit's Range offset limit.
+    const run = text.length <= SOURCE_RUN_SIZE ? (
+      <div className="file-viewer-run">
+        <span aria-hidden="true" className="file-viewer-ln">{rows.map((_, j) => i + j + 1).join('\n')}</span>
+        <code className="file-viewer-text" data-source-run="">{text}{rows.at(-1) === '' && <br aria-hidden="true" />}</code>
+      </div>
+    ) : null;
+    groups.push({ rows, run });
+  }
+  return groups;
 }
 
 /** Only the active occurrence moves the file scroller. Keep other highlights
@@ -355,10 +470,9 @@ export function selectedSourceRange(root: HTMLElement): SourceRange | null {
     const element = node instanceof Element ? node : node.parentElement;
     const code = element?.closest<HTMLElement>('.file-viewer-text');
     const line = code?.parentElement;
-    if (!line || line.parentElement !== root || !line.classList.contains('file-viewer-line')) return 0;
+    if (!line) return 0;
     const number = Number(line.dataset.line);
-    return Number.isSafeInteger(number) && number > 0 && number <= root.children.length &&
-      root.children.item(number - 1) === line ? number : 0;
+    return sourceRow(root, number) === line ? number : 0;
   }
   const anchor = row(range.startContainer);
   const end = row(range.endContainer);
@@ -367,7 +481,7 @@ export function selectedSourceRange(root: HTMLElement): SourceRange | null {
   if (end > anchor && range.endOffset === 0) {
     // Zero in a later syntax token is inside this line. Only exclude an
     // endpoint at the very beginning of the line, before its first token.
-    const last = root.querySelector('[data-line="' + end + '"] .file-viewer-text');
+    const last = sourceRow(root, end)?.querySelector('.file-viewer-text');
     if (!last) return null;
     const prefix = range.cloneRange();
     prefix.selectNodeContents(last);
@@ -488,7 +602,7 @@ export function FileSource({
   // never move keyboard focus back to this line or silently quote it.
   useLayoutEffect(() => {
     if (!jump) return;
-    const row = root.current?.querySelector<HTMLElement>('[data-line="' + jump + '"]');
+    const row = sourceRow(root.current, jump);
     if (!row) return;
     row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
     if (!passiveJump && (!context?.comments?.reveal || !document.activeElement?.closest('[data-source-reveal]'))) {
@@ -499,8 +613,8 @@ export function FileSource({
   // comment selection, path to follow or reason to re-read the file.
   useLayoutEffect(() => {
     if (!symbolJump || symbolJump.file !== file || suspended || editingComment || !symbolJump.current()) return;
-    const row = root.current?.children.item(symbolJump.line - 1);
-    if (!(row instanceof HTMLElement) || row.dataset.line !== String(symbolJump.line)) return;
+    const row = sourceRow(root.current, symbolJump.line);
+    if (!row) return;
     if (symbolJump.clearSelection) {
       // Only a confirmed definition move consumes the lookup selection.
       // Never leave Add to chat armed on the previous symbol.
@@ -519,12 +633,13 @@ export function FileSource({
   const start = selection ? Math.min(selection.anchor, selection.focus) : 0;
   const end = selection ? Math.max(selection.anchor, selection.focus) : 0;
   const label = start === end ? String(start) : start + '–' + end;
-  const text = selection ? lines.slice(start - 1, end).join('\n') : '';
+  const text = useMemo(() => start ? lines.slice(start - 1, end).join('\n') : '', [lines, start, end]);
   const incomplete = file.truncated && end === lines.length && !file.content.endsWith('\n');
   const problem = !selection ? null
     : incomplete ? 'The last line is incomplete. Select earlier lines.'
     : !text.trim() ? 'Select lines containing text to add to chat.'
-    : Array.from(text).length > MAX_FILE_CONTEXT_CHARS ? 'Select up to 12,000 characters to add to chat.'
+    : text.length > MAX_FILE_CONTEXT_CHARS * 2 || Array.from(text).length > MAX_FILE_CONTEXT_CHARS
+      ? 'Select up to 12,000 characters to add to chat.'
     : null;
   const interactive = context !== undefined;
   const canAdd = Boolean(interactive && selection && !problem && !suspended);
@@ -592,6 +707,66 @@ export function FileSource({
     return () => document.removeEventListener('selectionchange', change);
   }, [interactive, suspended, tabReference, fromOutline]);
 
+  // Restoring a note can target a group that hasn't yet been expanded.
+  // Locate only after painting this exact selection in the same snapshot.
+  function locateNote(first: number, focus: boolean) {
+    const row = sourceRow(root.current, first);
+    row?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    if (focus) row?.querySelector('button')?.focus({ preventScroll: true });
+    return !!row;
+  }
+  const pendingNote = useRef<{ file: WorkspaceFileContent; range: SourceRange; focus: boolean } | null>(null);
+  useLayoutEffect(() => {
+    const note = pendingNote.current;
+    pendingNote.current = null;
+    if (!note || note.file !== file || note.range !== selection || suspended || !context?.comments ||
+        commentsReady?.() === false || currentSource?.() === false) return;
+    locateNote(note.range.anchor, note.focus);
+  }, [file, selection, suspended]);
+
+  const groups = useMemo(() => sourceGroups(lines), [lines]);
+  // Keep tracking while wrapped, including in a read-only worker. Switching
+  // back must retain the native selection even when there is no gutter
+  // selection. A scroll alone must not rebuild the fully wrapped source.
+  const viewport = useSourceWindow(root, lines.length, !interactive);
+  const view = wrapLines ? null : viewport;
+  const activeHit = highlight?.hits.at(highlight.current)?.line;
+  const symbol = symbolJump?.file === file ? symbolJump.line : undefined;
+
+  // Handle the live owner at the region, without rebuilding memoized rows
+  // every time the workbench replaces its callbacks.
+  function moveLine(event: React.KeyboardEvent<HTMLDivElement>) {
+    const button = event.target;
+    const arrow = event.key === 'ArrowUp' || event.key === 'ArrowDown';
+    if (!arrow && (event.shiftKey || !['PageUp', 'PageDown', 'Home', 'End'].includes(event.key))) return;
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.getModifierState('AltGraph') ||
+        event.nativeEvent.isComposing || event.keyCode === 229 || composing.current ||
+        !(button instanceof HTMLButtonElement) || !button.matches('.file-viewer-ln') ||
+        !interactive || suspended || editingComment || !windowVisible() || getContextMenuRequest() ||
+        !button.isConnected || button.closest('[hidden], [inert], [aria-hidden="true"]') ||
+        currentSource?.() === false ||
+        Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"]')).some(d => !d.contains(button))) return;
+    const line = Number(button.parentElement?.dataset.line);
+    const active = document.activeElement;
+    // A gutter click can leave focus on the body in WebKit. Keep existing
+    // arrow extensions on that cursor, but never take over another control.
+    if (sourceRow(root.current, line)?.querySelector('button') !== button ||
+        (active !== button && !(arrow && active === document.body && line === cursor))) return;
+    const step = arrow ? 1 : SOURCE_PAGE_LINES;
+    const next = event.key === 'Home' ? 1 : event.key === 'End' ? lines.length :
+      event.key === 'ArrowUp' || event.key === 'PageUp' ? Math.max(1, line - step) : Math.min(lines.length, line + step);
+    const target = sourceRow(root.current, next)?.querySelector('button');
+    if (!target) return;
+    event.preventDefault();
+    if (event.shiftKey && next !== line) {
+      setSelection({ anchor: selection?.anchor ?? line, focus: next, gutterFile: file });
+    }
+    setCursor(next);
+    target.focus({ preventScroll: true });
+    // A second Home/End can have the same focus after a wheel scroll.
+    target.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  }
+
   // App also renders while the agent streams. Reuse the source rows until
   // a line or selection changes, even if the toolbar callbacks are replaced.
   const rows = useMemo(() => {
@@ -599,7 +774,7 @@ export function FileSource({
       setSelection({ anchor: extend ? selection?.anchor ?? cursor : line, focus: line, gutterFile: file });
       setCursor(line);
     }
-    return lines.map((line, index) => {
+    function renderLine(line: string, index: number) {
       const number = index + 1;
       const selected = start <= number && number <= end;
       const count = markers?.get(number);
@@ -618,29 +793,54 @@ export function FileSource({
               aria-description={count ? count + (count === 1 ? ' comment' : ' comments') +
                 (number === jump && reference ? '. ' + reference : '') : number === jump ? reference : undefined}
               aria-pressed={selected}
+              aria-keyshortcuts={cursor === number ? 'Home End PageUp PageDown Shift+ArrowUp Shift+ArrowDown' : undefined}
               tabIndex={cursor === number ? 0 : -1}
               onClick={(event) => select(number, event.shiftKey)}
-              onKeyDown={(event) => {
-                if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
-                event.preventDefault();
-                const next = number + (event.key === 'ArrowUp' ? -1 : 1);
-                if (next < 1 || next > lines.length) return;
-                if (event.shiftKey) select(next, true);
-                else setCursor(next);
-                root.current?.querySelector<HTMLButtonElement>('[data-line="' + next + '"] button')?.focus();
-              }}
             >{number}</button>
           ) : (
             <span className="file-viewer-ln" aria-hidden="true">{number}</span>
           )}
           <code className="file-viewer-text">
-            {tokens?.[index]?.length ? <HighlightedLine segments={tokens[index]} /> :
+            {/* Both engines omit empty flex cells from native text selection.
+                A real line break preserves the gap without adding a character
+                to the source or intercepting a copy outside this selection. */}
+            {!line && lines.length > 1 ? <br aria-hidden="true" /> :
+              tokens?.[index]?.length ? <HighlightedLine segments={tokens[index]} /> :
               line.length > SOURCE_RUN_SIZE ? <LongSourceLine line={line} /> : line}
           </code>
         </div>
       );
+    }
+    if (!groups) return lines.map(renderLine);
+    // Keep both document ends, the next keyboard step in either direction,
+    // and only the boundaries of an arbitrarily large selection.
+    const live = new Set([1, lines.length, cursor - SOURCE_PAGE_LINES, cursor, cursor + SOURCE_PAGE_LINES, start, end, jump, symbol,
+      activeHit, view?.focus, view?.anchor, view?.extent, view?.pressed]
+      .map(n => n ? Math.floor((n - 1) / SOURCE_GROUP_SIZE) : -1));
+    return groups.map(({ rows, run }, index) => {
+      const offset = index * SOURCE_GROUP_SIZE;
+      const near = view && index >= view.first - 1 && index <= view.last + 1;
+      return (
+        <div key={offset} data-source-first={offset + 1}>
+          {run && view && !near && !live.has(index) ? run :
+            rows.map((line, i) => renderLine(line, offset + i))}
+        </div>
+      );
     });
-  }, [file, lines, tokens, interactive, cursor, selection, start, end, jump, fromOutline, referenceEnd, reference, markers]);
+  }, [file, lines, tokens, interactive, cursor, selection, start, end, jump, fromOutline, referenceEnd, reference,
+    markers, view, groups, activeHit, symbol]);
+
+  useSourceSelection({
+    root, file, lines, blocked: !!suspended || editingComment,
+    current: () => !composing.current && currentSource?.() === true && commentsReady?.() !== false &&
+      context?.comments?.project?.current() !== false,
+    gutter: target => {
+      const row = target.closest<HTMLElement>('.file-viewer-line[data-selected]');
+      if (!row || selection?.gutterFile !== file || start < 1 || end > complete ||
+          sourceRow(root.current, Number(row.dataset.line)) !== row) return null;
+      return sourceLines(file.content, start, end);
+    },
+  });
 
   // A gutter selection is logical, so the browser has no text to copy.
   // Listen for Copy itself (including Edit → Copy), never intercept keys.
@@ -746,6 +946,7 @@ export function FileSource({
         <div ref={root} className={wrapLines ? 'file-viewer-code is-wrapped' : 'file-viewer-code'}
           role="region" aria-label={'Contents of ' + file.path} aria-description={reference}
           data-source-column={column}
+          onKeyDown={moveLine}
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
           onBlur={() => { composing.current = false; }}
@@ -755,7 +956,7 @@ export function FileSource({
             }
           }}
           tabIndex={0} onMouseDown={(event) => {
-            if ((event.target as Element).closest('.file-viewer-text')) setSelection(null);
+            if (event.button === 0 && (event.target as Element).closest('.file-viewer-text')) setSelection(null);
           }}>
           <SourceRows root={root} file={file} lines={lines} tokens={tokens}
             wrapLines={wrapLines} line={selection?.focus ?? jump} followingHit={!!highlight}
@@ -787,11 +988,10 @@ export function FileSource({
               ready={() => !!context?.comments && (commentsReady?.() ?? true)}
               onAdd={(draft, note) => context?.onAdd(draft, note)} onEditing={setEditingComment}
               onLocate={({ first, last }, focus) => {
-                setSelection({ anchor: first, focus: last });
+                const range = { anchor: first, focus: last };
+                setSelection(range);
                 setCursor(first);
-                const row = root.current?.querySelector<HTMLElement>('[data-line="' + first + '"]');
-                row?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
-                if (focus) row?.querySelector('button')?.focus({ preventScroll: true });
+                if (!locateNote(first, focus)) pendingNote.current = { file, range, focus };
               }} />
           )}
         </div>

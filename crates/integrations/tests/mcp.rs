@@ -150,6 +150,8 @@ fn run_mock_stdio_server(mode: &str) {
             | "live_visibility"
             | "live_collisions"
             | "live_schema"
+            | "live_same"
+            | "live_order"
     );
     let mut live_changed = false;
     for line in stdin.lock().lines() {
@@ -303,7 +305,13 @@ fn run_mock_stdio_server(mode: &str) {
         }
         if live && method == "tools/call" && !live_changed {
             live_changed = true;
-            for notification in live_notifications() {
+            let mut changes = live_notifications();
+            if matches!(mode, "live_same" | "live_order") {
+                // A prompt change follows the tool list and acts as a
+                // barrier, without changing the public resource inventory.
+                changes.truncate(2);
+            }
+            for notification in changes {
                 let _ = writeln!(out, "{notification}");
             }
             let _ = out.flush();
@@ -660,6 +668,24 @@ fn live_response(mode: &str, id: &Value, method: &str, params: &Value, changed: 
         "tools/list" => {
             if changed && mode == "live_broken" {
                 return rpc_error(id, -32000, "tools/list refresh failed");
+            }
+            if matches!(mode, "live_same" | "live_order") {
+                let mut ping = live_tool("ping");
+                // Required names are a set, unlike the ordered tool list.
+                let required = if changed {
+                    json!(["x", "y"])
+                } else {
+                    json!(["y", "x"])
+                };
+                ping["inputSchema"] = json!({
+                    "type":"object","properties":{"x":{"type":"string"},"y":{"type":"integer"}},
+                    "required":required
+                });
+                let mut tools = vec![ping, live_tool("pong")];
+                if mode == "live_order" && changed {
+                    tools.reverse();
+                }
+                return rpc_result(id, json!({"tools":tools}));
             }
             if mode == "live_schema" {
                 let order = if changed {
@@ -5517,6 +5543,57 @@ async fn wait_for_catalog_change(
             }
             Err(_) => panic!("timed out waiting for {what}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn unchanged_tool_notifications_leave_active_turns_alone_but_order_changes_are_live() {
+    for (mode, reordered) in [("live_same", false), ("live_order", true)] {
+        let (manager, info) =
+            connected_manager(stdio_config("live", mode, None), SMALL_TIMEOUT).await;
+        assert_eq!(info.tool_count, 2);
+        let mut changes = manager.subscribe_changes();
+        let generation = manager.tool_generation();
+        let before = manager.tools();
+        let temp = TempDir::new().unwrap();
+        let (ctx, _) = allowing_context(&temp);
+        let args = json!({"x":"test","y":1});
+        assert_eq!(
+            before[0].execute(args.clone(), &ctx).await.unwrap().content,
+            "pong"
+        );
+        // Both refreshes must be acknowledged even when an active runner
+        // can keep the exact same tool inventory and call handles.
+        let expected = vec![McpCatalogChangeKind::Tools, McpCatalogChangeKind::Prompts];
+        let observed = collect_catalog_changes(&mut changes, expected.len() as u64).await;
+        assert_eq!(
+            observed.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            expected,
+            "{mode}"
+        );
+        assert_eq!(
+            observed
+                .iter()
+                .map(|event| event.generation)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(manager.catalog_generation(), expected.len() as u64);
+        assert_eq!(
+            manager
+                .prompts()
+                .into_iter()
+                .map(|prompt| prompt.name)
+                .collect::<Vec<_>>(),
+            ["review", "summary"]
+        );
+        assert_eq!(manager.tool_generation(), generation + u64::from(reordered));
+        let after = manager.tools();
+        assert_eq!(after.len(), 2);
+        assert!(Arc::ptr_eq(&before[0], &after[usize::from(reordered)]));
+        assert!(Arc::ptr_eq(&before[1], &after[usize::from(!reordered)]));
+        assert_eq!(before[0].execute(args, &ctx).await.unwrap().content, "pong");
+        manager.shutdown().await;
     }
 }
 

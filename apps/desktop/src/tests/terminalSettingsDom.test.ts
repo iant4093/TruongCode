@@ -121,6 +121,32 @@ function click(button: HTMLButtonElement): void {
 }
 
 describe('Preferences — Terminal section (T96)', () => {
+  it.each(['Win32', 'MacIntel', 'Linux x86_64'])('offers Option as Meta only on macOS (%s)', async platform => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('WebView');
+    const changes = render();
+    await flush();
+    const option = container.querySelector<HTMLButtonElement>('[role=switch][aria-label="Option as Meta"]');
+    if (platform !== 'MacIntel') {
+      expect(option).toBeNull();
+      return;
+    }
+    expect(option?.getAttribute('aria-checked')).toBe('true');
+    expect(container.textContent).toContain('accents and symbols');
+    click(option!);
+    expect(option?.getAttribute('aria-checked')).toBe('false');
+    click(option!);
+    expect(option?.getAttribute('aria-checked')).toBe('true');
+    expect(changes.mock.calls).toEqual([[{ terminalOptionMeta: false }], [{ terminalOptionMeta: true }]]);
+    const reset = render({ terminalOptionMeta: false, terminalCursorStyle: 'underline' });
+    await flush();
+    expect(container.querySelector('[aria-label="Option as Meta"]')?.getAttribute('aria-checked')).toBe('false');
+    click(byTestId<HTMLButtonElement>('terminal-appearance-reset'));
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(reset.mock.calls[0][0]).not.toHaveProperty('terminalOptionMeta');
+    expect(container.querySelector('[aria-label="Option as Meta"]')?.getAttribute('aria-checked')).toBe('false');
+  });
+
   it.each(['Win32', 'MacIntel', 'Linux x86_64'])('offers Ctrl+V terminal paste only on Windows (%s)', async platform => {
     vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);
     const changes = render();

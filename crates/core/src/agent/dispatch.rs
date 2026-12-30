@@ -151,6 +151,32 @@ impl CallOutcome {
     }
 }
 
+// Models can carry tool names over from other harnesses. Hint only at
+// known spellings from this step, with no fuzzy matching or automatic retry.
+// A new call must provide its own arguments and pass every ordinary check.
+fn suggested_tool(name: &str, active: &[Arc<dyn Tool>]) -> Option<&'static str> {
+    let candidate = match name {
+        "Bash" | "shell" | "Shell" => "bash",
+        "Read" | "read_file" => "read",
+        "List" | "list_dir" => "list",
+        "Glob" => "glob",
+        "Grep" => "grep",
+        "Edit" | "edit_file" => "edit",
+        "Write" | "write_file" => "write",
+        "ApplyPatch" | "applyPatch" => "apply_patch",
+        "TodoWrite" => "todowrite",
+        "AskUserQuestion" => "question",
+        _ => return None,
+    };
+    active
+        .iter()
+        .any(|tool| {
+            tool.name() == candidate
+                && tool.permission_action() != Some(crate::PermissionAction::Mcp)
+        })
+        .then_some(candidate)
+}
+
 impl AgentRunner {
     pub(super) fn step_context(
         &self,
@@ -317,7 +343,15 @@ impl AgentRunner {
                     Ok(()) => {}
                 }
             }
-            return self.error_outcome(call, format!("Unknown tool: {}", call.name));
+            let mut message = format!("Unknown tool: {}", call.name);
+            if !self.denied_mcp.contains(&call.name) {
+                if let Some(name) = suggested_tool(&call.name, active_tools) {
+                    message.push_str(&format!(
+                        ". Nothing ran. If you meant `{name}`, use its advertised name and input schema."
+                    ));
+                }
+            }
+            return self.error_outcome(call, message);
         };
 
         // Admission lives inside the interruptible scope and precedes any

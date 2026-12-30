@@ -228,7 +228,20 @@ impl ServerEntry {
     /// A running turn can retain handles from before a catalog refresh.
     /// Reuse the unchanged ones and permanently retire anything else,
     /// including a name that has become app-only.
-    fn replace_tools(&mut self, mut next: Vec<Arc<McpTool>>) {
+    fn replace_tools(&mut self, mut next: Vec<Arc<McpTool>>) -> bool {
+        // Complete every accepted refresh under the private revision, even
+        // when no public binding changes. An older in-flight list must not
+        // subsequently displace this one.
+        self.tool_revision = self.tool_revision.wrapping_add(1);
+        if self.tools.len() == next.len()
+            && self
+                .tools
+                .iter()
+                .zip(&next)
+                .all(|(bound, tool)| bound.same_binding(tool))
+        {
+            return false;
+        }
         let mut previous: BTreeMap<_, _> =
             self.tools.iter().map(|tool| (tool.name(), tool)).collect();
         for tool in &mut next {
@@ -243,9 +256,9 @@ impl ServerEntry {
         for old in previous.into_values() {
             old.retire();
         }
-        self.tool_revision = self.tool_revision.wrapping_add(1);
         self.info.tool_count = next.len();
         self.tools = next;
+        true
     }
 }
 
@@ -2130,6 +2143,13 @@ fn spawn_notification_worker(
     })
 }
 
+enum ToolRefresh {
+    Notification,
+    // A rejected call invalidates the caller's assumptions even if the
+    // server supplies a descriptor with the same visible fields.
+    RejectedCall,
+}
+
 /// Snapshot of the connection facts a refresh needs (never holds the state lock across awaits).
 struct RefreshTarget {
     connection: Uuid,
@@ -2169,7 +2189,12 @@ impl ToolCatalog {
             descriptors.retain(|d| d.name != name);
         }
         manager()?
-            .install_tool_list(original.server(), &target, &descriptors)?
+            .install_tool_list(
+                original.server(),
+                &target,
+                &descriptors,
+                ToolRefresh::RejectedCall,
+            )?
             .into_iter()
             .find(|t| t.mcp_name() == name && t.tool_name() == original.tool_name())
     }
@@ -2284,7 +2309,7 @@ impl McpManager {
                 return;
             }
         };
-        self.install_tool_list(server, target, &descriptors);
+        self.install_tool_list(server, target, &descriptors, ToolRefresh::Notification);
     }
 
     fn install_tool_list(
@@ -2292,6 +2317,7 @@ impl McpManager {
         server: &str,
         target: &RefreshTarget,
         descriptors: &[McpToolDescriptor],
+        reason: ToolRefresh,
     ) -> Option<Vec<Arc<McpTool>>> {
         let installed = {
             let mut state = self.lock_state();
@@ -2309,8 +2335,13 @@ impl McpManager {
                 descriptors,
                 self.execution_timeout(&target.client),
             );
-            state.entries[index].replace_tools(tools);
-            state.tool_generation = state.tool_generation.wrapping_add(1);
+            let changed = state.entries[index].replace_tools(tools);
+            // An applied list is always acknowledged on the catalog
+            // channel, even when a notification raced initial discovery.
+            // Only effective changes invalidate the runner and its reviews.
+            if changed || matches!(reason, ToolRefresh::RejectedCall) {
+                state.tool_generation = state.tool_generation.wrapping_add(1);
+            }
             state.entries[index].tools.clone()
         };
         self.publish_change(server, McpCatalogChangeKind::Tools, None, None);

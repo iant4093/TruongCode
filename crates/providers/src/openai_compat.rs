@@ -4132,6 +4132,41 @@ mod refusal_tests {
     }
 
     #[test]
+    fn google_policy_stops_keep_usage_without_accepting_tools_or_private_finish_messages() {
+        for reason in [
+            "ESCALATION",
+            "PUP_LIMITED_DISABLED",
+            " escalation ",
+            "CONTENT_BLOCKED",
+            "RECITATION",
+            "BLOCKLIST",
+            "PROHIBITED_CONTENT",
+            "SPII",
+            "MODEL_ARMOR",
+            "IMAGE_SAFETY",
+            "IMAGE_RECITATION",
+            "IMAGE_PROHIBITED_CONTENT",
+            "LANGUAGE",
+        ] {
+            for finish in [reason, "content_filter", "tool_calls"] {
+                let mut state =
+                    ResponseState::new(Box::pin(futures::stream::empty()), String::new());
+                state.handle_json(&json!({"choices":[{
+                    "delta":{"tool_calls":[{"index":0,"function":{"arguments":"PRIVATE"}}]},
+                    "finish_reason":finish,"native_finish_reason":reason,
+                    "finishMessage":"PRIVATE","finish_message":"PRIVATE"
+                }]}));
+                state.handle_json(
+                    &json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6}}),
+                );
+                state.finalize_on_eof();
+                let expected = (finish != "tool_calls").then_some("content_filter");
+                assert_interrupted(state, expected);
+            }
+        }
+    }
+
+    #[test]
     fn chat_terminal_aliases_keep_late_usage_and_never_rebind_partial_calls() {
         for (reason, expected) in [
             ("model_context_window_exceeded", Some("length")),

@@ -18289,7 +18289,8 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
   user-select: none;
 }
 
-.file-viewer-line {
+.file-viewer-line,
+.file-viewer-run {
   display: flex;
   gap: 14px;
   padding: 0 20px 0 0;

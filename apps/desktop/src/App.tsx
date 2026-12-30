@@ -20676,7 +20676,8 @@ export function App() {
       if (result.reason === 'limit') pushToast('info', QUOTE_LIMIT_TOAST);
       else if (result.reason === 'duplicate') pushToast('info', QUOTE_DUPLICATE_TOAST);
       clearTranscriptSelection();
-      if (fromSurface && !fromViewer && !dockCoversWorkbench(cur.workspaceDock)) {
+      // A rejected terminal selection remains available for Copy or retry.
+      if (fromSurface && !fromViewer && draft.role !== 'terminal' && !dockCoversWorkbench(cur.workspaceDock)) {
         update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
       }
       return false;
@@ -26037,6 +26038,16 @@ export function App() {
     },
   }), [panelScope, board.workspacePath]);
 
+  function canQuoteTerminal(cur: AppState) {
+    return cur.terminalOpen && workbenchInputAvailable(cur) && !attachFileBlocked(cur);
+  }
+
+  const handleTerminalQuote = useCallback((draft: QuoteDraft) => {
+    const cur = ref.current;
+    return draft.role === 'terminal' && panelScope === workspacePanelOwner(cur) &&
+      canQuoteTerminal(cur) && windowVisible() && !getContextMenuRequest() && handleAddQuote(draft);
+  }, [panelScope, handleAddQuote]);
+
   const handleBrowserQuote = useCallback((draft: QuoteDraft) =>
     panelScope === workspacePanelOwner(ref.current) && !quoteCommentLocked(ref.current) &&
       handleAddQuote(draft),
@@ -28577,8 +28588,9 @@ export function App() {
               terminalCursorStyle={state.preferences.terminalCursorStyle}
               terminalCursorBlink={state.preferences.terminalCursorBlink}
               terminalCtrlVPaste={state.preferences.terminalCtrlVPaste}
+              terminalOptionMeta={state.preferences.terminalOptionMeta}
               terminalPalette={state.preferences.terminalPalette}
-              onQuote={handleAddQuote}
+              onQuote={canQuoteTerminal(state) ? handleTerminalQuote : undefined}
               onOpenFile={openTerminalFile}
               onOpenWebLink={openTerminalWebLink}
               onClosePanel={onCloseTerminalPanelStable}

@@ -83,6 +83,38 @@ pub(super) fn describe_mode(request: &mut CompletionRequest, mode: AgentMode, pr
     request.system_prompt.insert_str(0, guidance);
 }
 
+/// Format epoch milliseconds as a UTC date and clock, without the zone
+/// suffix. The CLI adds its trailing Z and model reminders name UTC.
+pub fn utc_timestamp(millis: i64) -> String {
+    let seconds = millis.div_euclid(1_000);
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    // Howard Hinnant's civil-from-days algorithm (1970-01-01 is day 0).
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
 /// A stateless Responses request gets exactly one current clock reading.
 /// Keep the changing part after history so the preceding input stays cacheable.
 /// This adds no conversation rows, timers, permissions or provider calls.
@@ -94,32 +126,32 @@ pub(super) fn describe_persistent_turn(
     step: u32,
     limit: u32,
 ) {
-    const HALF_DAY: i64 = 12 * 60 * 60 * 1_000;
-    let elapsed = now.saturating_sub(start).max(0);
-    let window_start = now.saturating_sub(elapsed % HALF_DAY);
-    let deadline = window_start.saturating_add(2 * HALF_DAY);
-    let clock = |ms: i64| {
-        let s = ms.div_euclid(1_000).rem_euclid(86_400);
-        format!("{:02}:{:02}:{:02} UTC", s / 3600, s / 60 % 60, s % 60)
-    };
     request.system_prompt.insert_str(0, concat!(
         "Persistent mode is active for this turn. Work through the user's request and verify the outcome. ",
         "If a check fails, diagnose it and try another authorized approach. ",
         "Report progress during long work. Finish when the result is verified or user input is essential. ",
         "Honor all user limits, pauses, stops, permissions, and the remaining step budget.\n\n",
     ));
-    let reminder = format!(
-        "Current time {} (Unix time {} seconds). Step {step} of {limit}. \
-         The rolling 24-hour work budget renews every 12 hours. Its current deadline is {} (Unix time {} seconds). \
-         Earlier user limits and the step cap take priority.",
-        clock(now), now.div_euclid(1_000), clock(deadline), deadline.div_euclid(1_000)
-    );
+    let reminder = persistent_reminder(start, now, step, limit);
     request.messages.push(Message::text(
         session_id,
         crate::Role::System,
         reminder,
         now,
     ));
+}
+
+fn persistent_reminder(start: i64, now: i64, step: u32, limit: u32) -> String {
+    const HALF_DAY: i64 = 12 * 60 * 60 * 1_000;
+    let elapsed = now.saturating_sub(start).max(0);
+    let window_start = now.saturating_sub(elapsed % HALF_DAY);
+    let deadline = window_start.saturating_add(2 * HALF_DAY);
+    format!(
+        "Current time {} UTC (Unix time {} seconds). Step {step} of {limit}. \
+         The rolling 24-hour work budget renews every 12 hours. Its current deadline is {} UTC (Unix time {} seconds). \
+         Earlier user limits and the step cap take priority.",
+        utc_timestamp(now), now.div_euclid(1_000), utc_timestamp(deadline), deadline.div_euclid(1_000)
+    )
 }
 
 /// Configured temperature, dropped for thinking models.
@@ -257,6 +289,31 @@ mod tests {
 
     fn text_message(text: &str) -> Message {
         message(crate::message::Role::User, vec![MessagePart::text(text)])
+    }
+
+    #[test]
+    fn persistent_clock_includes_dates_at_midnight_leap_days_and_renewal() {
+        const HALF_DAY: i64 = 43_200_000;
+        let start = 1_704_067_199_999;
+        let first = persistent_reminder(start, start, 1, 8);
+        assert!(
+            first.contains("Current time 2023-12-31 23:59:59 UTC (Unix time 1704067199 seconds)")
+        );
+        assert!(
+            first.contains("deadline is 2024-01-01 23:59:59 UTC (Unix time 1704153599 seconds)")
+        );
+        let before = persistent_reminder(start, start + HALF_DAY - 1, 2, 8);
+        let renewed = persistent_reminder(start, start + HALF_DAY, 3, 8);
+        assert!(before.contains("deadline is 2024-01-01 23:59:59 UTC"));
+        assert!(renewed.contains("deadline is 2024-01-02 11:59:59 UTC"));
+        assert!(renewed.contains("Step 3 of 8"));
+        let leap = persistent_reminder(1_709_078_400_000, 1_709_078_400_000, 1, 2);
+        assert!(leap.contains("deadline is 2024-02-29 00:00:00 UTC"));
+        let reversed = persistent_reminder(0, -1, 1, 2);
+        assert!(reversed.contains("Current time 1969-12-31 23:59:59 UTC (Unix time -1 seconds)"));
+        assert!(reversed.contains("deadline is 1970-01-01 23:59:59 UTC"));
+        assert_eq!(utc_timestamp(0), "1970-01-01 00:00:00");
+        assert!(persistent_reminder(i64::MIN, i64::MAX, 1, 1).contains(&utc_timestamp(i64::MAX)));
     }
 
     #[test]

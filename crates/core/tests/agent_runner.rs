@@ -2978,6 +2978,156 @@ async fn checkpoint_includes_only_current_accessible_running_shell_ids() {
 }
 
 #[tokio::test]
+async fn a_known_spelling_gets_a_paired_error_and_only_the_new_call_runs() {
+    for alias in ["Bash", "shell", "Shell"] {
+        let (bash, calls) = mock_tool_with_output("bash", false, vec![], ToolOutput::text("done"));
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("first", alias),
+                    call_args("first", r#"{"command":"PRIVATE"}"#),
+                    done(),
+                ]),
+                Script::ok(vec![
+                    call_start("second", "bash"),
+                    call_args("second", r#"{"command":"fresh"}"#),
+                    done(),
+                ]),
+                Script::ok(vec![text("recovered"), done()]),
+            ])
+            .with_tools(vec![bash]),
+        );
+        let result = h.run("check").await.unwrap();
+        assert_eq!(result.reason, TurnStopReason::Completed);
+        assert_eq!(result.steps, 3);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [json!({"command":"fresh"})]
+        );
+        let receipts = tool_completed(h.events());
+        assert_eq!(receipts.len(), 2);
+        let rejected = &receipts[0];
+        assert!(rejected.is_error && !rejected.cancelled);
+        assert_eq!(rejected.call_id, "first");
+        assert_eq!(rejected.name, alias);
+        assert!(rejected.output.contains("Nothing ran") && rejected.output.contains("`bash`"));
+        assert!(!rejected.output.contains("PRIVATE"));
+        assert_eq!(receipts[1].output, "done");
+        assert!(!receipts[1].is_error);
+        assert!(h.requests()[1].messages.iter().flat_map(|m| &m.parts).any(
+            |p| matches!(p, MessagePart::ToolResult{call_id,name,output,is_error:true,..}
+            if call_id=="first" && name==alias && output==&rejected.output)
+        ));
+        assert_tool_calls_paired(&h.messages());
+    }
+}
+
+#[tokio::test]
+async fn name_hints_respect_the_current_mode_exact_tool_and_denied_names() {
+    for (name, mode, exact, denied, expected) in [
+        (
+            "shell",
+            AgentMode::Plan,
+            false,
+            false,
+            "Unknown tool: shell",
+        ),
+        (
+            "shell",
+            AgentMode::Explore,
+            false,
+            false,
+            "Unknown tool: shell",
+        ),
+        (
+            "shell",
+            AgentMode::Build,
+            false,
+            true,
+            "Unknown tool: shell",
+        ),
+        ("shell", AgentMode::Build, true, false, "custom"),
+        (
+            "shell",
+            AgentMode::Plan,
+            true,
+            false,
+            "Tool `shell` is not available in plan mode",
+        ),
+        (
+            "ShellTool",
+            AgentMode::Build,
+            false,
+            false,
+            "Unknown tool: ShellTool",
+        ),
+        ("Read", AgentMode::Build, false, false, "Unknown tool: Read"),
+        (
+            "mcp__Read",
+            AgentMode::Build,
+            false,
+            false,
+            "Unknown tool: mcp__Read",
+        ),
+    ] {
+        let (bash, calls) =
+            mock_tool_with_output("bash", false, vec![], ToolOutput::text("native"));
+        let (shell, custom) =
+            mock_tool_with_output("shell", false, vec![], ToolOutput::text("custom"));
+        let mut tools = vec![bash];
+        if exact {
+            tools.push(shell);
+        }
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![call_start("a", name), call_args("a", "{}"), done()]),
+                Script::ok(vec![text("done"), done()]),
+            ])
+            .with_mode(mode)
+            .with_tools(tools),
+        );
+        if denied {
+            h.runner = h.runner.with_denied_mcp_names(["shell".to_owned()].into());
+        }
+        h.run("check").await.unwrap();
+        let results = tool_completed(h.events());
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].output, expected,
+            "{name} {mode} {exact} {denied}"
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(
+            custom.lock().unwrap().len(),
+            usize::from(expected == "custom")
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_name_hint_only_mentions_the_visible_native_name() {
+    let (read, calls) = mock_read_tool("read", "contents");
+    let (other, _) = mock_read_tool("unrelated_tool", "other");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("a", "read_file"),
+                call_args("a", r#"{"path":"PRIVATE"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_mode(AgentMode::Plan)
+        .with_tools(vec![read, other]),
+    );
+    h.run("check").await.unwrap();
+    let result = &tool_completed(h.events())[0];
+    assert!(result.is_error && result.output.contains("`read`"));
+    assert!(!result.output.contains("PRIVATE") && !result.output.contains("unrelated_tool"));
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn unknown_tool_returns_an_error_result_and_the_loop_continues() {
     let mut h = harness(Options::new(vec![
         Script::ok(vec![

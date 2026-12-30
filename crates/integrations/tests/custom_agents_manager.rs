@@ -1107,3 +1107,27 @@ fn new_project_agent_can_explicitly_replace_a_disabled_global_without_inheriting
         .expect("file")
         .contains("disabled: false\n"));
 }
+
+#[test]
+fn editing_an_inline_agent_moves_only_the_consumed_prompt_into_the_body() {
+    let fixture = Fixture::new();
+    for key in ["system", "prompt"] {
+        let path = fixture.project("inline-agent");
+        fixture.write(&path, &format!("---\n# keep\n{key}: |-\n  ORIGINAL\n  More instructions.\nowner: Team\nmode: primary\n---\n"));
+        let manager = load_custom_agent_manager(&fixture.paths).unwrap();
+        assert_eq!(manager.entries.len(), 1);
+        let row = &manager.entries[0];
+        assert_eq!(row.definition.body, "ORIGINAL\nMore instructions.");
+        assert_eq!(row.extra_fields, ["owner"]);
+        let mut change = input("inline-agent", ConfigScope::Project);
+        change.prompt = "New instructions.".to_owned();
+        save_custom_agent(&fixture.paths, &change).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# keep\nowner: Team\n"));
+        assert!(!saved.contains("ORIGINAL") && !saved.contains("More instructions."));
+        assert!(!saved.contains(&format!("{key}:")));
+        assert_eq!(saved.matches("New instructions.").count(), 1);
+        let after = load_custom_agents(&fixture.paths).unwrap();
+        assert_eq!(after.agents["inline-agent"].body, change.prompt);
+    }
+}

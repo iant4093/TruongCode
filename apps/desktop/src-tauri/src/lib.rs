@@ -52,6 +52,7 @@ mod mcp_view;
 pub mod open_in;
 pub mod question_tools;
 pub mod questions;
+mod quit;
 pub mod remote;
 pub mod review_patch;
 pub mod secret_requests;
@@ -220,6 +221,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let application = with_commands(builder)
         .setup(move |app| {
             let handle = app.handle().clone();
+            app.manage(quit::Gate::default());
+            #[cfg(target_os = "macos")]
+            quit::install_menu(&handle)?;
             let activity = activity::Activity::desktop(handle.clone());
             let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(handle.clone()));
             // T38: the in-app browser manager is created before the runtime so
@@ -400,6 +404,14 @@ fn create_main_window<R: tauri::Runtime>(
     let handle = app.handle().clone();
     window.on_window_event(move |event| {
         window_placement::on_event(&handle, event);
+        // Windows first decides whether to retain the workbench in the tray.
+        // This listener is installed on the main window only.
+        #[cfg(not(windows))]
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            quit::request(&handle);
+            return;
+        }
         dictation::window_event(&handle, event);
         if matches!(event, tauri::WindowEvent::Destroyed) {
             trace_window("destroyed");

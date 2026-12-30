@@ -16,6 +16,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FILE_TABS_KEY, loadFileTabs } from '../lib/fileTabs';
 import { App } from '../App';
+import type { TerminalPanelProps } from '../components/TerminalPanel';
+import { terminalQuoteDraft } from '../lib/messageQuotes';
 import { getContextMenuRequest } from '../components/ContextMenu';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { PROJECT_NAMES_KEY } from '../lib/projectNames';
@@ -47,6 +49,7 @@ import type { PendingQuestion, ProjectDto, SessionReview } from '../contract';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn(),
+  terminalQuote: undefined as TerminalPanelProps['onQuote'],
   question: null as null | ((event: { payload: PendingQuestion }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: native.invoke }));
@@ -57,7 +60,18 @@ vi.mock('@tauri-apps/api/event', () => ({
     return () => { if (name === 'question-asked' && native.question === receive) native.question = null; };
   },
 }));
-vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
+vi.mock('../components/TerminalPanel', () => ({
+  TerminalPanel: ({ open, visible, onConnected, onQuote }: TerminalPanelProps) => {
+    useEffect(() => {
+      if (open && visible) onConnected?.();
+    }, [open, visible, onConnected]);
+    useEffect(() => {
+      native.terminalQuote = open && visible ? onQuote : undefined;
+      return () => { native.terminalQuote = undefined; };
+    }, [open, visible, onQuote]);
+    return null;
+  },
+}));
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
   return { ...actual, reviewChanges: vi.fn(), listWorkspaceTree: vi.fn(),
@@ -1030,6 +1044,83 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await shortcut('k', 'KeyK');
     await activate('[role="option"][aria-label="' + label + '"]');
   }
+
+  const output = terminalQuoteDraft('Build finished')!;
+  const captureTerminal = async (quote = native.terminalQuote!) => {
+    let result: unknown;
+    await act(async () => { result = quote(output); });
+    return result;
+  };
+
+  it('allows terminal quotes only for the current normal composer, including live shell and private modes', async () => {
+    await mount(false);
+    await shortcut('j', 'KeyJ');
+    const original = native.terminalQuote;
+    expect(original).toBeDefined();
+    const draft = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(draft, 'Normal draft');
+    await promptShortcut();
+    const shell = element('[aria-label="Local shell command"]') as HTMLTextAreaElement;
+    await typeDraft(shell, 'Unsent shell');
+    expect(native.terminalQuote).toBeUndefined();
+    expect(await captureTerminal(original)).toBe(false);
+    expect(shell.value).toBe('Unsent shell');
+    expect(document.activeElement).toBe(shell);
+    await promptShortcut();
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    expect(field.value).toBe('Normal draft');
+    expect(element('.composer-quotes')).toBeNull();
+    await typeDraft(field, '/goal private draft');
+    expect(native.terminalQuote).toBeUndefined();
+    expect(await captureTerminal(original)).toBe(false);
+    expect(element('.composer-quotes')).toBeNull();
+    expect(field.value).toBe('/goal private draft');
+    await typeDraft(field, 'Normal draft');
+    await choose(SESSION_ID_2);
+    expect(activeChat()).toBe(SESSION_ID_2);
+    expect(native.terminalQuote).not.toBe(original);
+    expect(await captureTerminal(original)).toBe(false);
+    expect(element('.composer-quotes')).toBeNull();
+    expect(native.terminalQuote).toBeDefined();
+    expect(await captureTerminal()).toBe(true);
+    expect(element('[data-testid="composer-quotes-count"]').textContent).toBe('1/3');
+    expect(native.invoke.mock.calls.some(([name]) =>
+      ['terminal_write', 'send_prompt', 'run_session_shell'].includes(name))).toBe(false);
+  });
+
+  it('blocks terminal quotes in a worker chat', async () => {
+    await mount(false, CHILD_SESSION_ID);
+    await shortcut('j', 'KeyJ');
+    expect(element('[data-terminal-toggle]').getAttribute('aria-pressed')).toBe('true');
+    expect(native.terminalQuote).toBeUndefined();
+    expect(element('.composer-quotes')).toBeNull();
+  });
+
+  it('keeps a blocked terminal quote retryable and avoids refocusing chat after a duplicate', async () => {
+    await mount(false);
+    await shortcut('j', 'KeyJ');
+    await activate('[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-testid="review-expand-action"]');
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Save before leaving');
+    expect(await captureTerminal()).toBe(false);
+    expect(note.value).toBe('Save before leaving');
+    expect(state()).toEqual(['open', 'review', 'true']);
+    expect(element('.composer-quotes')).toBeNull();
+    press(note, 'Escape');
+    expect(await captureTerminal()).toBe(true);
+    expect(state()[0]).toBe('closed');
+    expect(element('[data-testid="composer-quotes-count"]').textContent).toBe('1/3');
+    const trigger = element('[aria-label="Open Review tab"]');
+    trigger.focus();
+    expect(await captureTerminal()).toBe(false);
+    await flushTimer();
+    expect(document.activeElement === trigger).toBe(true);
+    expect(element('[data-testid="composer-quotes-count"]').textContent).toBe('1/3');
+  });
 
   it.each(['narrow', 'expanded'])('reveals each requested prompt mode behind the %s dock', async mode => {
     const resize = responsiveDock();

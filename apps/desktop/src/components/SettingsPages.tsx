@@ -69,7 +69,7 @@ import {
   type ZoomPercent,
 } from '../lib/preferences';
 import { composerKeyHints } from '../lib/composerKeys';
-import { effectiveKeymap, isComposerAction } from '../lib/keymap';
+import { detectMacPlatform, effectiveKeymap, isComposerAction } from '../lib/keymap';
 import {
   SOUND_CHOICE_OPTIONS,
   SOUND_EVENT_ROWS,
@@ -513,6 +513,16 @@ function TerminalPreferencesCard({
           </p>
         )}
       </div>
+      {detectMacPlatform() && (
+        <Row title="Option as Meta"
+          description="Send Option shortcuts to the shell as Meta. Turn this off to type accents and symbols with your keyboard layout.">
+          <ToggleSwitch
+            checked={preferences.terminalOptionMeta !== false}
+            onChange={terminalOptionMeta => onChangePreferences({ terminalOptionMeta })}
+            label="Option as Meta"
+          />
+        </Row>
+      )}
       {isWindowsPlatform() && (
         <Row title="Paste with Ctrl+V"
           description="Use Ctrl+V to paste in the terminal. Leave this off to send Ctrl+V to the shell. You can still paste with Ctrl+Shift+V.">

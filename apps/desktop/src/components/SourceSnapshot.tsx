@@ -199,6 +199,6 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
         <X size={14} aria-hidden="true" /></button>
     </div>}
     <FileSource file={snapshot.file} wrapLines={wrap} initialLine={snapshot.line} passiveJump
-      find={find.position} symbolJump={jump} />
+      find={find.position} symbolJump={jump} currentSource={current} />
   </section>;
 }

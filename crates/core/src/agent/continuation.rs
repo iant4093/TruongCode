@@ -16,7 +16,24 @@ pub fn provider_interruption(reason: &str) -> Result<Option<&'static str>, &'sta
         | "max_output_tokens"
         | "model_context_window_exceeded"
         | "truncated" => Ok(Some("length")),
-        "content_filter" | "content-filter" | "safety" | "sensitive" => Ok(Some("content_filter")),
+        // Gemini's own finish reasons can also arrive via compatible
+        // relays. A policy stop never authorizes a tool or a continuation.
+        "content_filter"
+        | "content-filter"
+        | "safety"
+        | "sensitive"
+        | "content_blocked"
+        | "recitation"
+        | "blocklist"
+        | "prohibited_content"
+        | "spii"
+        | "model_armor"
+        | "image_safety"
+        | "image_recitation"
+        | "image_prohibited_content"
+        | "language"
+        | "escalation"
+        | "pup_limited_disabled" => Ok(Some("content_filter")),
         "refusal" => Ok(Some("refusal")),
         "error" => Err("Provider ended the response with an error."),
         "network_error" => Err("Provider ended the response with a network error."),

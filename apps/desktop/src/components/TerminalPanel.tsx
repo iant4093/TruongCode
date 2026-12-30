@@ -248,14 +248,16 @@ export interface TerminalPanelProps {
   terminalCursorBlink?: boolean;
   /** Opt in to Windows Ctrl+V in addition to Ctrl+Shift+V. */
   terminalCtrlVPaste?: boolean;
+  /** Opt out of Meta shortcuts for keyboard layout input on macOS. */
+  terminalOptionMeta?: boolean;
   /** T114: curated terminal palette (`auto` follows the app scheme/preset). */
   terminalPalette?: TerminalPalettePreference;
   /**
    * T49: add the selected terminal output to the composer's quote cards (App's
    * shared `handleAddQuote`). The menu's Quote item is enabled only with a
-   * selection; quoting clears the xterm selection and App focuses the composer.
+   * selection. A false result keeps the selection for Copy or retry.
    */
-  onQuote?: (draft: QuoteDraft) => void;
+  onQuote?: (draft: QuoteDraft) => boolean | void;
   onOpenFile?: (location: TerminalLocation, owner: TerminalFileLink, current: () => boolean) => void;
   onOpenWebLink?: (url: string, owner: TerminalWebLink) => void;
 }
@@ -303,6 +305,7 @@ interface TerminalMenuState {
   y: number;
   key: number;
   selection: TerminalSelection | null;
+  quoteTarget?: { add: NonNullable<TerminalPanelProps['onQuote']> };
   selectionBlocked: boolean;
   previousPrompt: boolean;
   nextPrompt: boolean;
@@ -364,6 +367,7 @@ function terminalPixelFontSize(size: number): number {
 function terminalOptions(
   appearance: TerminalAppearancePreferences = {},
   palette: TerminalPalettePreference = DEFAULT_TERMINAL_PALETTE,
+  macOptionIsMeta = true,
 ) {
   const options = mergeTerminalOptions(
     {
@@ -379,7 +383,7 @@ function terminalOptions(
         allowNonHttpProtocols: true,
         activate(event: MouseEvent) { event.preventDefault(); },
       },
-      macOptionIsMeta: true,
+      macOptionIsMeta,
       minimumContrastRatio: 1,
       rightClickSelectsWord: false,
       scrollback: TERMINAL_SCROLLBACK,
@@ -448,6 +452,7 @@ function TerminalPanelImpl({
   terminalCursorStyle = DEFAULT_TERMINAL_CURSOR_STYLE,
   terminalCursorBlink = DEFAULT_TERMINAL_CURSOR_BLINK,
   terminalCtrlVPaste = false,
+  terminalOptionMeta = true,
   terminalPalette = DEFAULT_TERMINAL_PALETTE,
 }: TerminalPanelProps) {
   const [listeners, setListeners] = useState<'pending' | 'failed' | 'ready'>('pending');
@@ -657,6 +662,14 @@ function TerminalPanelImpl({
   });
 
   const runtimesRef = useRef<Map<number, TerminalRuntime>>(new Map());
+  // Key translation is independent of cell geometry. Update even hidden tabs
+  // in place without fitting the terminal or resizing the shell.
+  const optionMeta = !mac || terminalOptionMeta !== false;
+  const optionMetaRef = useRef(optionMeta);
+  useLayoutEffect(() => {
+    optionMetaRef.current = optionMeta;
+    for (const { term } of runtimesRef.current.values()) term.options.macOptionIsMeta = optionMeta;
+  }, [optionMeta]);
   const containersRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const panesRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -1087,7 +1100,7 @@ function TerminalPanelImpl({
     (key: number, container: HTMLDivElement) => {
       if (runtimesRef.current.has(key)) return;
       const term = new Terminal(
-        terminalOptions(appearanceRef.current, paletteRef.current),
+        terminalOptions(appearanceRef.current, paletteRef.current, optionMetaRef.current),
       );
       const fit = new FitAddon();
       term.loadAddon(fit);
@@ -1679,6 +1692,9 @@ function TerminalPanelImpl({
 
   // --- right-click menu ----------------------------------------------------
 
+  // Two tabs can show the same chat. A menu belongs to the composer
+  // available when it opened, even if a later tab offers quoting again.
+  const quoteTarget = useMemo(() => onQuote && { add: onQuote }, [onQuote]);
   const closeMenu = useCallback(() => {
     const current = menuValueRef.current;
     setMenu(null);
@@ -1735,9 +1751,9 @@ function TerminalPanelImpl({
       }
       const x = Math.max(8, Math.min(anchorX / zoom, viewportWidth - width - 8));
       const y = Math.max(8, Math.min(anchorY / zoom, viewportHeight - height - 8));
-      setMenu({ x, y, key, selection, selectionBlocked: selected && !selection, previousPrompt, nextPrompt });
+      setMenu({ x, y, key, selection, quoteTarget, selectionBlocked: selected && !selection, previousPrompt, nextPrompt });
     },
-    [captureSelection, enterPane, setMenu],
+    [captureSelection, enterPane, quoteTarget, setMenu],
   );
 
   const openContextMenu = (event: ReactMouseEvent | ReactKeyboardEvent, tab: TerminalTab) => {
@@ -1818,14 +1834,11 @@ function TerminalPanelImpl({
           return;
         }
         case 'quote': {
-          const draft = terminalQuoteDraft(current.selection?.read() ?? '');
-          if (draft !== null && onQuote !== undefined) {
-            // App's shared quote handler adds the card (cap/dedupe/limit) and
-            // focuses the composer for terminal/review sources; do not steal
-            // focus back into xterm here.
-            onQuote(draft);
-            runtime?.term.clearSelection();
-          } else {
+          const draft = quoteTarget && current.quoteTarget === quoteTarget
+            ? terminalQuoteDraft(current.selection?.read() ?? '') : null;
+          if (draft && quoteTarget && quoteTarget.add(draft) !== false) {
+            if (current.selection?.current()) runtime?.term.clearSelection();
+          } else if (current.selection?.current()) {
             focusRuntime(current.key);
           }
           return;
@@ -1886,7 +1899,7 @@ function TerminalPanelImpl({
       copySelection,
       createTab,
       focusRuntime,
-      onQuote,
+      quoteTarget,
       openSearch,
       pasteFromClipboard,
       rebuildRuntimeSearch,
@@ -2979,9 +2992,10 @@ function TerminalPanelImpl({
             type="button"
             role="menuitem"
             className="terminal-menu-item"
-            disabled={!menu.selection || onQuote === undefined}
+            disabled={!menu.selection || !quoteTarget || menu.quoteTarget !== quoteTarget}
             data-testid="terminal-menu-quote"
-            title={blockedHint ?? 'Quote selection into chat'}
+            title={blockedHint ?? (!quoteTarget ? 'Return to a chat draft to quote terminal output'
+              : menu.quoteTarget !== quoteTarget ? 'Reopen the menu to quote in this chat' : 'Quote selection into chat')}
             onClick={() => handleMenuAction('quote')}
           >
             <QuoteIcon size={13} strokeWidth={1.8} aria-hidden="true" />
