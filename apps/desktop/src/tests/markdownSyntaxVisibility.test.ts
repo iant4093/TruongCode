@@ -141,6 +141,56 @@ it('keeps plain code copy, keyboard focus and reverse selection until the intera
   expect(pre().textContent).toBe('const chosen = 1;');
 });
 
+function pointer(type: string, target: EventTarget = pre()) {
+  const event = new MouseEvent(type, { bubbles: true, button: 0 });
+  Object.defineProperties(event, { pointerId: { value: 7 }, isPrimary: { value: true } });
+  act(() => { target.dispatchEvent(event); });
+}
+
+it.each([false, true])('leaves the pressed caret in place until a later selection clears (reverse %s)', async reverse => {
+  await show();
+  const before = pre();
+  const text = before.querySelector('code')!.firstChild!;
+  await enter(before);
+  const selection = document.getSelection()!;
+  pointer('pointerdown');
+  selection.collapse(text, reverse ? 12 : 6);
+  await loaded('typescript');
+  await show(source, 'chat', 'find');
+  await act(async () => { window.dispatchEvent(new Event(APPEARANCE_CHANGE_EVENT)); });
+  expect(pre()).toBe(before);
+  expect(colors.paint).not.toHaveBeenCalled();
+  selection.extend(text, reverse ? 6 : 12);
+  pointer('pointerup', window);
+  expect(selection.toString()).toBe('chosen');
+  expect(selection.anchorNode).toBe(text);
+  expect(selection.anchorOffset).toBe(reverse ? 12 : 6);
+  expect(pre()).toBe(before);
+  await act(async () => { host.querySelector<HTMLButtonElement>('[data-code-copy]')!.click(); });
+  expect(colors.copy).toHaveBeenCalledWith('const chosen = 1;');
+  expect(pre()).toBe(before);
+  await act(async () => {
+    selection.removeAllRanges();
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  expect(pre().className).toBe('shiki');
+  expect(pre().textContent).toBe('const chosen = 1;');
+});
+
+it('never paints a new reply with the same text from a previous pending pointer release', async () => {
+  await show();
+  await enter(pre());
+  pointer('pointerdown');
+  await loaded('typescript');
+  expect(colors.paint).not.toHaveBeenCalled();
+  await show(source, 'another-chat');
+  pointer('pointerup', window);
+  expect(colors.paint).not.toHaveBeenCalled();
+  expect(pre().className).toBe('md-code-plain');
+  await enter(pre());
+  expect(pre().className).toBe('shiki');
+});
+
 it('rejects a delayed notification and completion for a previous reply, even with equal text', async () => {
   await show();
   const old = pre();

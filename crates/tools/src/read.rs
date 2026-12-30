@@ -36,6 +36,7 @@ use crate::path_guard::{guard_workspace_path, DenyFilter};
 
 mod alternate;
 mod budget;
+mod columns;
 pub mod instructions;
 mod native_pdf;
 mod page;
@@ -237,19 +238,63 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.execute_checked(args, ctx, None).await
+    }
+}
+
+impl ReadTool {
+    /// Workspace agents can request a character window on one text line.
+    /// Slice only the redacted stream, never a prefix of the original bytes.
+    pub async fn execute_for_agent(
+        mut args: Value,
+        ctx: &ToolContext,
+        secrets: &dyn crate::env_secrets::EnvSecretProvider,
+    ) -> Result<ToolOutput, ToolError> {
+        let column = if let Some(value) = args
+            .as_object_mut()
+            .and_then(|fields| fields.remove("column"))
+        {
+            let column: usize = serde_json::from_value(value).map_err(|error| {
+                ToolError::InvalidArguments(format!("Invalid arguments: {error}"))
+            })?;
+            if column == 0
+                || args.get("offset").is_none()
+                || ["pages", "page_char", "native_pdf"]
+                    .iter()
+                    .any(|name| args.get(*name).is_some())
+            {
+                return Err(columns::invalid());
+            }
+            Some((column, secrets))
+        } else {
+            None
+        };
+        Self::for_agent().execute_checked(args, ctx, column).await
+    }
+
+    async fn execute_checked(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        column: Option<(usize, &dyn crate::env_secrets::EnvSecretProvider)>,
+    ) -> Result<ToolOutput, ToolError> {
         if args.get("native_pdf") == Some(&Value::Bool(true))
             && (!self.agent_pages || !opencode_core::document::native_pdf_read(&args))
         {
             return Err(ToolError::InvalidInput("A native PDF read requires an agent and only path and native_pdf. For a page range, omit native_pdf.".into()));
         }
         // Never substitute any spelling in a request for document access.
-        let ordinary = !["native_pdf", "pages", "page_char"]
-            .iter()
-            .any(|field| args.get(*field).is_some());
+        let ordinary = column.is_none()
+            && !["native_pdf", "pages", "page_char"]
+                .iter()
+                .any(|field| args.get(*field).is_some());
         let args: ReadArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         let pages = PageRange::parse(args.pages.as_deref(), args.page_char)?;
         let offset = args.offset.unwrap_or(1);
+        if column.is_some() && (offset == 0 || args.limit.is_some_and(|limit| limit != 1)) {
+            return Err(columns::invalid());
+        }
         let limit = args.limit.unwrap_or(DEFAULT_READ_LIMIT);
         if !self.agent_pages && offset <= 0 {
             return Err(ToolError::InvalidInput(
@@ -327,6 +372,9 @@ impl Tool for ReadTool {
                 Err(e) => return Err(read_error(&requested, e)),
             };
             if kind.is_dir() {
+                if column.is_some() {
+                    return Err(columns::invalid());
+                }
                 if args.native_pdf {
                     return Err(native_pdf::not_pdf());
                 }
@@ -381,6 +429,13 @@ impl Tool for ReadTool {
         if notice.is_some() && is_pdf_bytes(&bytes) {
             return Err(ToolError::NotFound(requested));
         }
+        if column.is_some()
+            && (is_pdf_bytes(&bytes)
+                || has_pdf_extension(&resolved)
+                || image_mime_for_bytes(&bytes).is_some())
+        {
+            return Err(columns::invalid());
+        }
         if args.native_pdf {
             let slot = source.pdf_slot(ctx, &guarded, input).await?;
             let output = native_pdf::read(file, bytes, &target, &ctx.cancel, slot).await?;
@@ -427,13 +482,23 @@ impl Tool for ReadTool {
         if pages.is_some() {
             return Err(pdf_only());
         }
+        let view = if let Some((from, secrets)) = column {
+            let redactor = secrets
+                .output_redactor(&[])
+                .map_err(|_| ToolError::Other("Cannot prepare a text excerpt safely.".into()))?;
+            page::View::Column(columns::Window::new(from, &redactor))
+        } else if self.agent_pages {
+            page::View::Agent
+        } else {
+            page::View::Direct
+        };
         let (output, hash) = page::text(
             (file, source.len()),
             bytes,
             (&target, notice.as_deref()),
             offset,
             limit,
-            self.agent_pages,
+            view,
             &ctx.cancel,
         )
         .await?;

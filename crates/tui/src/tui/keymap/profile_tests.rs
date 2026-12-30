@@ -1135,3 +1135,23 @@ fn dialog_select_profile_roundtrips_without_claiming_prompt_or_completion_keys()
         assert!(serde_json::from_str::<Keymap>(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn folder_and_per_reply_usage_keys_round_trip_and_remain_distinct_from_workspace_stats() {
+    let mut map:Keymap=serde_json::from_str(r#"{"keybinds":{"usage.show":"f7","opencode.status":"f3","session.cd":"<leader>j","stats.show":"f4"}}"#).unwrap();
+    for (name, action) in [
+        ("usage.show", Action::UsageHistory),
+        ("session.cd", Action::ChangeDirectory),
+        ("opencode.status", Action::Status),
+        ("stats.show", Action::Stats),
+    ] {
+        assert_eq!(Action::from_id(name), Some(action));
+        let assigned = map.active(action);
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(map.bound(assigned[0]), Some(action));
+        map = map.revised(action, Some(&assigned)).unwrap();
+        assert_eq!(map.active(action), assigned);
+    }
+    assert!(serde_json::from_str::<Keymap>(r#"{"session.cd":"f7","usage.show":"f7"}"#).is_err());
+    assert!(serde_json::from_str::<Keymap>(r#"{"usage.show":"enter"}"#).is_err());
+}

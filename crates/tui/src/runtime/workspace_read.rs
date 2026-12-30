@@ -42,6 +42,7 @@ impl Tool for WorkspaceRead {
     fn definition(&self) -> ToolDefinition {
         let mut def = ReadTool::for_agent().definition();
         def.description.push_str(" When the user asks about previous work, history://search lists recent workspace sessions or ranks matches from recent visible text. Read history://<UUID> for visible entries, newest first, or add query to search that session. Both require approval. Use 1-based offset and limit 1–20. Prefer an anchor instead of offset to keep a stable position when the session changes.");
+        def.description.push_str(" For an omitted long text line, set offset to its line number, column to 1 and omit limit. Follow the column shown to continue the same line.");
         def.description.push_str(" Read output://<UUID> to page a long tool result in this session using the suggested 1-based offset and column.");
         if self.skills.is_some() {
             def.description.push_str(" Read a skill:// path only from the skill tool in this request. Review is required. Use offset and column to continue.");
@@ -51,7 +52,7 @@ impl Tool for WorkspaceRead {
         def.parameters["properties"]["anchor"] = serde_json::json!({"type":"string","description":"history://<UUID> only. Visible part UUID printed by history search or read. Use without offset."});
         def.parameters["properties"]["before_session"] = serde_json::json!({"type":"string","description":"Only history://search. Copy the continuation for older sessions from a result. Keep the same filters and reset offset. Later offsets page that batch."});
         def.parameters["properties"]["direction"] = serde_json::json!({"type":"string","enum":["around","before","after"],"description":"history://<UUID> only. Around includes the anchor (default). Before reads older entries and after reads newer entries, excluding the anchor. After without an anchor starts at the oldest. Omit offset."});
-        def.parameters["properties"]["column"] = serde_json::json!({"type":"integer","minimum":1,"description":"1-based character of first output line, selected history anchor (around), or first returned entry"});
+        def.parameters["properties"]["column"] = serde_json::json!({"type":"integer","minimum":1,"description":"1-based character after redaction. For a text file, read one line at offset (omit limit or set 1). Also applies to the first output line, selected history anchor (around), or first returned entry"});
         def.parameters["properties"]["match"] = serde_json::json!({"type":"string","enum":["all","any","literal"],"description":"Only with a history query. Match all terms (default), any, or the whole literal substring including operators."});
         def.parameters["properties"]["sort"] = serde_json::json!({"type":"string","enum":["relevance","recent"],"description":"Only history://search. Relevance (default with a query) or newest matching message first. Listing uses update time."});
         def.parameters["properties"]["since"] = serde_json::json!({"type":"string","description":"History search or listing, inclusive ISO date or timestamp. Missing timezone means UTC. Example 2026-01-01."});
@@ -95,7 +96,7 @@ impl Tool for WorkspaceRead {
                 "Use before_session only with history://search.".into(),
             ));
         }
-        let mut output = ReadTool::for_agent().execute(args, ctx).await?;
+        let mut output = ReadTool::execute_for_agent(args, ctx, self.secrets.as_ref()).await?;
         let mut prior: Option<HashSet<String>> = None;
         instructions::attach_from_workspace(ctx, &mut output, |tag| {
             let seen = prior.get_or_insert_with(|| {
@@ -122,6 +123,18 @@ impl Tool for WorkspaceRead {
             true
         })
         .await?;
+        if output.metadata["lines_omitted"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+        {
+            use opencode_core::agent::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
+            const TIP: &str = "[Read an omitted line with offset=<line number> and column=1.]\n";
+            if output.content.len() + TIP.len() <= MAX_TOOL_OUTPUT_BYTES
+                && output.content.lines().count() < MAX_TOOL_OUTPUT_LINES
+            {
+                output.content.push_str(TIP);
+            }
+        }
         Ok(output)
     }
 }

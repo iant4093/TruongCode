@@ -8,7 +8,7 @@ import { modelLimits } from './modelLimits';
 
 type Measurement =
   | { status: 'empty' | 'compacted' | 'unreported' }
-  | { status: 'measured'; model: string; used: number };
+  | { status: 'measured'; model: string; used: number; uncertain?: boolean };
 
 export interface ContextHistory {
   measurement: Measurement;
@@ -21,13 +21,15 @@ export interface ContextHistory {
   // Fixed counters for all observed reports. The chart itself retains only
   // a short tail, so its visible entries cannot establish price coverage.
   prices: { priced: number; unpriced: number; missing: number; invalid: boolean };
+  counts: { missing: number; ambiguousCache: boolean };
   policy?: ContextPolicy;
 }
 
 export function emptyContext(policy?: ContextPolicy): ContextHistory {
   return {
     measurement: { status: 'empty' }, entries: [], additionalInput: 0,
-    prices: { priced: 0, unpriced: 0, missing: 0, invalid: false }, policy,
+    prices: { priced: 0, unpriced: 0, missing: 0, invalid: false },
+    counts: { missing: 0, ambiguousCache: false }, policy,
   };
 }
 
@@ -50,35 +52,43 @@ function account(
 ): ContextHistory {
   const input = tokens(usage.input_tokens);
   const cached = tokens(usage.cache_read_tokens) + tokens(usage.cache_write_tokens);
-  const disjoint = route?.cache_in_input === false || input === 0;
+  const known = ambiguous ? undefined : route;
+  const disjoint = known?.cache_in_input === false || input === 0;
+  const uncertain = input > 0 && cached > 0 && typeof known?.cache_in_input !== 'boolean';
   const extra = disjoint ? cached : 0;
   const used = input + extra + tokens(usage.output_tokens);
-  const reading = contextReading(usage, used, ambiguous ? undefined : route, message, cost);
+  // Output alone is still part of the ledger but cannot measure prompt space.
+  const reading = contextReading(usage, input + extra > 0 ? used : 0, known, message, cost);
+  const counts = {
+    missing: history.counts.missing + (reading.kind === 'unreported' ? 1 : 0),
+    ambiguousCache: history.counts.ambiguousCache || uncertain,
+  };
   const prices = { ...history.prices };
   if (cost === undefined) prices.missing++;
   else if (!Number.isFinite(cost) || cost < 0) prices.invalid = true;
   else if (cost === 0) prices.unpriced++;
   else prices.priced++;
   return {
-    ...history, prices,
+    ...history, prices, counts,
     additionalInput: history.additionalInput + extra,
     entries: appendContext(history.entries, reading, estimate),
     measurement: reading.kind === 'step' && model
-      ? { status: 'measured', model, used }
+      ? { status: 'measured', model, used, ...(uncertain && { uncertain }) }
       : { status: 'unreported' },
   };
 }
 
-// Live and restored readings have the same public shape. appendContext
-// keeps the exact entry objects until eviction. Tie a number to the entry
-// only, never a separate list of live message IDs or event payloads.
-const liveSteps = new WeakMap<ContextEntry, number>();
+// An unreported entry may still carry a charge. Keep its bounded receipt
+// identity private and let it expire with the entry, just like a measured step.
+const liveSteps = new WeakMap<ContextEntry, { message: string; step: number }>();
 
 export function reportedStep(history: ContextHistory, message: string, step: number) {
   if (history.restored?.has(message) ||
       (history.recent?.message === message && history.recent.step === step)) return true;
-  return typeof message === 'string' && Number.isSafeInteger(step) && history.entries.some(entry =>
-    (entry.kind === 'step' ? entry.message : entry.estimate?.message) === message && liveSteps.get(entry) === step);
+  return typeof message === 'string' && Number.isSafeInteger(step) && history.entries.some(entry => {
+    const receipt = liveSteps.get(entry);
+    return receipt?.message === message && receipt.step === step;
+  });
 }
 
 export function measureStep(
@@ -88,7 +98,8 @@ export function measureStep(
   const routes = models.filter((entry) => entry.id === model);
   const next = account(history, model, usage, routes[0], message, cost, routes.length > 1, estimate);
   const entry = next.entries.at(-1);
-  if (entry && step !== undefined && Number.isSafeInteger(step)) liveSteps.set(entry, step);
+  if (entry && step !== undefined && Number.isSafeInteger(step) && typeof message === 'string' &&
+      /^[A-Za-z0-9._:-]{1,96}$/u.test(message)) liveSteps.set(entry, { message, step });
   return next;
 }
 
@@ -132,6 +143,7 @@ export function restoreContext(
   }
   if (missing.size) history = {
     ...history, prices: { ...history.prices, missing: history.prices.missing + missing.size },
+    counts: { ...history.counts, missing: history.counts.missing + missing.size },
   };
   return restored.size ? { ...history, restored } : history;
 }
@@ -148,16 +160,15 @@ export function contextDetails(
   history: ContextHistory, totals: TokenTotalsView, active: string, models: readonly ModelDto[],
 ) {
   const label = (id: string) => /^[A-Za-z0-9._:+@/-]{1,160}$/u.test(id) ? id : null;
-  const selectedIndex = models.findIndex((model) => model.id === active);
-  const selected = models[selectedIndex];
+  const routes = models.filter((model) => model.id === active);
+  const selected = routes.length === 1 ? routes[0] : undefined;
   const limit = tokens(selected?.context_window ?? 0);
-  const limits = selected?.max_input !== undefined && !models.some((model, i) => i !== selectedIndex && model.id === active)
-    ? modelLimits(selected) : undefined;
+  const limits = modelLimits(selected);
   const last = history.measurement;
   const changed = last.status === 'measured' && last.model !== active;
   const previousLabel = last.status === 'measured' && models.some((entry) => entry.id === last.model)
     ? label(last.model) : null;
-  const used = selected && last.status === 'measured' && !changed ? last.used : null;
+  const used = selected && last.status === 'measured' && !last.uncertain && !changed ? last.used : null;
   const policy = selected && history.policy?.model_id === active ? history.policy : undefined;
   const input = tokens(totals.inputTokens) + history.additionalInput;
   const output = tokens(totals.outputTokens);
@@ -166,7 +177,7 @@ export function contextDetails(
     active: (selected && label(active)) || 'Current model', previousLabel,
     limit, used, fraction, changed, last, policy,
     ...(limits && { limits }),
-    input, output, total: input + output,
+    input, output, total: input + output, counts: history.counts,
     read: tokens(totals.cacheReadTokens), written: tokens(totals.cacheWriteTokens),
     cost: Number.isFinite(totals.costUsd) ? Math.max(0, totals.costUsd) : 0,
     price: {

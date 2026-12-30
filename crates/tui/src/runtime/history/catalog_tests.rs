@@ -229,3 +229,70 @@ async fn workspace_history_marks_partial_sessions_and_continues_past_the_byte_bu
     assert!(found.metadata["next_before_session"].is_null());
     assert!(found.metadata["partial_session"].is_null());
 }
+
+#[tokio::test]
+async fn workspace_read_recovers_a_long_line_with_fresh_consent_and_directory_guidance() {
+    use crate::runtime::workspace_read::WorkspaceRead;
+    use opencode_core::{agent::MAX_TOOL_OUTPUT_BYTES, Tool};
+    let (db, caller, _) = sessions();
+    let (mut ctx, gate) = context(caller, usize::MAX);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    ctx.workspace_root = root.clone();
+    ctx.working_dir = root.clone();
+    std::fs::create_dir(root.join("nested")).unwrap();
+    let rules = root.join("nested/AGENTS.md");
+    let path = root.join("nested/packed.js");
+    let body = format!(
+        "function packed(){{return 'private-token{}';}}",
+        "🍎".repeat(25000)
+    );
+    std::fs::write(path, format!("head\n{body}\nlast\n")).unwrap();
+    let provider = StaticEnvSecrets::from_pairs([("TEST", "private-token")]);
+    let tool = WorkspaceRead::new(db, Arc::new(provider));
+    assert!(tool.definition().description.contains("column to 1"));
+    let read = |args| tool.execute(args, &ctx);
+    let first = read(json!({"path":"nested/packed.js"})).await.unwrap();
+    assert!(first
+        .content
+        .contains("2: [line too long for one page, omitted]"));
+    assert!(first.content.contains("column=1"));
+    assert!(!first.content.contains("private-token"));
+    std::fs::write(rules, format!("Read me {}", "z".repeat(11500))).unwrap();
+    let mut column = 1;
+    let mut complete = String::new();
+    loop {
+        let out = read(json!({"path":"nested/packed.js","offset":2,"column":column}))
+            .await
+            .unwrap();
+        assert_eq!(out.metadata["column"], column);
+        assert!(out.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert_eq!(out.content.contains("Read me"), column == 1);
+        assert!(!out.content.contains("private-token"));
+        let fragment = out
+            .content
+            .lines()
+            .find_map(|s| s.strip_prefix("2: "))
+            .unwrap();
+        assert!(!fragment.is_empty());
+        complete.push_str(fragment);
+        if !out.truncated {
+            assert!(out.content.contains("End of line 2"));
+            break;
+        }
+        column += fragment.chars().count();
+        assert!(column <= body.len());
+        assert_eq!(out.metadata["next_column"], column);
+        assert!(out.content.contains(&format!("offset=2 column={column}")));
+    }
+    assert_eq!(complete, body.replace("private-token", "***"));
+    assert!(
+        gate.targets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("nested/packed.js"))
+            .count()
+            >= 3
+    );
+}

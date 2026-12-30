@@ -44,6 +44,7 @@ enum Action {
     Debug(&'static str),
     Locate(Uuid),
     OpenChats,
+    UsageHistory,
     Overview,
     McpPrompts,
     UndoTurn,
@@ -124,6 +125,15 @@ impl Row {
             key,
             command: String::new(),
         }
+    }
+
+    fn usage() -> Self {
+        Self::new(
+            Action::UsageHistory,
+            "Inspect usage by reply",
+            "Session",
+            "/usage history",
+        )
     }
 
     fn native(command: Builtin) -> Self {
@@ -235,6 +245,8 @@ impl Row {
             Action::CompactActive => return Some("session.compact"),
             Action::Native(Builtin::Workers) => Edit::WorkerList,
             Action::Native(Builtin::Status) => Edit::Status,
+            Action::Native(Builtin::Cd) => Edit::ChangeDirectory,
+            Action::UsageHistory => Edit::UsageHistory,
             Action::Native(Builtin::Stats) => Edit::Stats,
             Action::Native(Builtin::Media) => Edit::Media,
             Action::Native(Builtin::Editor) => Edit::PromptEditor,
@@ -558,6 +570,7 @@ impl Row {
                     | Action::Themes
                     | Action::Debug(_)
                     | Action::Overview
+                    | Action::UsageHistory
                     | Action::Native(
                         Help | Find
                             | Timeline
@@ -617,6 +630,7 @@ impl Row {
         // custom command can shadow that name while the palette is open.
         let owner = match self.action {
             Action::RenameActive => Action::Native(Rename),
+            Action::UsageHistory => Action::Native(Status),
             Action::CompactActive => {
                 if state.composer.has_recall_draft() {
                     return Some("Return to your draft before compacting.");
@@ -720,6 +734,8 @@ impl Row {
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
             Action::Overview => "Inspect session usage, tasks and MCP connections without changing your layout.",
             Action::OpenChats => "Search recent primary chats by title, ID or folder.",
+            Action::UsageHistory => "Review token counts and cost for each visible reply. Keep your draft.",
+            Action::Native(Builtin::Cd) => "Prepare /cd with folder suggestions. Review the path before running.",
             Action::McpPrompts => "Browse connected servers. Fetch and send require separate confirmation.",
             Action::Native(Builtin::Review) => "Compare worktree changes. Mark one file with m, then A to prepare a review draft.",
             Action::Native(Builtin::Init) => "Fill the empty composer. Edit the draft before sending.",
@@ -1082,6 +1098,10 @@ impl AppState {
         };
         for (index, entry) in self.commands.iter().enumerate() {
             match entry.kind {
+                SlashCommandKind::Builtin(Builtin::Status) => {
+                    add(Row::native(Builtin::Status));
+                    add(Row::usage());
+                }
                 SlashCommandKind::Builtin(Builtin::Compact) => {
                     add(Row::native(Builtin::Compact));
                     add(Row::new(
@@ -1659,6 +1679,43 @@ impl AppState {
         self.open_export(super::export::Action::OpenAt(preset, None))
     }
 
+    pub(super) fn usage_shortcut(&mut self) {
+        let Some(owner) = self.session_id else { return };
+        if self.prompt_shortcut_ready() && Row::usage().blocked(self).is_none() {
+            self.show_usage_history(owner);
+        }
+    }
+
+    pub(super) fn directory_shortcut(&mut self) {
+        if !self.turn_shortcut_ready() {
+            return;
+        }
+        let row = Row::native(Builtin::Cd);
+        if let Some(reason) = row.blocked(self) {
+            self.push_notice(super::state::NoticeKind::Warning, reason);
+            return;
+        }
+        self.prepare_palette_command(&row);
+    }
+
+    fn prepare_palette_command(&mut self, row: &Row) {
+        use Builtin::{Cd, Context, Detach, Rename};
+        let arguments = matches!(
+            row.action,
+            Action::Custom(_) | Action::Native(Cd | Rename | Context | Detach)
+        );
+        self.composer.set_text(&format!(
+            "/{}{}",
+            row.command,
+            if arguments { " " } else { "" }
+        ));
+        self.refresh_completion_overlay();
+        if row.action == Action::Native(Builtin::Cd) {
+            // Drawing suggestions and accepting one require distinct frames.
+            self.picker_barrier = true;
+        }
+    }
+
     fn can_shortcut(&mut self, command: Builtin) -> bool {
         if self.session_id.is_none()
             || !(self.overlay.is_none()
@@ -1839,16 +1896,7 @@ impl AppState {
             return Vec::new();
         }
         if row.prepare() {
-            let arguments = matches!(
-                row.action,
-                Action::Custom(_) | Action::Native(Cd | Rename | Context | Detach)
-            );
-            self.composer.set_text(&format!(
-                "/{}{}",
-                row.command,
-                if arguments { " " } else { "" }
-            ));
-            self.refresh_completion_overlay();
+            self.prepare_palette_command(&row);
             return Vec::new();
         }
         match row.action {
@@ -1872,6 +1920,7 @@ impl AppState {
             Action::Locate(id) => return vec![Effect::FindSession { session, id }],
             Action::McpPrompts => self.open_mcp_prompts(None),
             Action::Overview => self.open_overview(),
+            Action::UsageHistory => self.show_usage_history(session),
             Action::OpenChats => {
                 return self.workspace_command(
                     Some(WorkspaceList::Chats { focus: None }),

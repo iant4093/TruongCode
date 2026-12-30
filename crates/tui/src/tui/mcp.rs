@@ -320,6 +320,16 @@ impl fmt::Debug for Picker {
     }
 }
 
+/// Both MCP filters accept joined emoji and combining marks. Remove
+/// exactly one displayed grapheme, keeping the filter's byte cap intact.
+pub(super) fn erase_filter_grapheme(query: &mut String) {
+    let end = ratatui::text::Span::raw(query.as_str())
+        .styled_graphemes(ratatui::style::Style::new())
+        .last()
+        .map_or(0, |cluster| query.len() - cluster.symbol.len());
+    query.truncate(end);
+}
+
 impl Picker {
     pub(super) fn new(
         session: Uuid,
@@ -460,7 +470,7 @@ impl Picker {
             }
             self.query.push_str(text);
         } else {
-            self.query.pop();
+            erase_filter_grapheme(&mut self.query);
         }
         let query = self.query.to_lowercase();
         self.matches = self
@@ -569,6 +579,21 @@ impl AppState {
                 return vec![];
             }
             if menu.filter_rejected && key.code != KeyCode::Esc {
+                return vec![];
+            }
+            if current
+                && press
+                && key.modifiers.is_empty()
+                && matches!(key.code, KeyCode::Home | KeyCode::End)
+                && !menu.matches.is_empty()
+            {
+                let index = if key.code == KeyCode::Home {
+                    0
+                } else {
+                    menu.matches.len() - 1
+                };
+                menu.select(index);
+                self.suppress_repeat = true;
                 return vec![];
             }
         }

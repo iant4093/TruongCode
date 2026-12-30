@@ -73,6 +73,8 @@ impl AppState {
                         | Action::HistoryPrevious
                         | Action::HistoryNext
                         | Action::PromptMedia
+                        | Action::UsageHistory
+                        | Action::ChangeDirectory
                         | Action::PromptEditor
                         | Action::ClearEditorContext
                         | Action::CopyReply
@@ -238,6 +240,8 @@ impl AppState {
             Diffs => self.change_view(Setting::Diffs, false),
             WorkerList => return self.shortcut_picker(B::Workers),
             Status => return self.shortcut_picker(B::Status),
+            UsageHistory => self.usage_shortcut(),
+            ChangeDirectory => self.directory_shortcut(),
             Debug => return self.shortcut_picker(B::Debug),
             Stats => return self.shortcut_picker(B::Stats),
             Media => return self.shortcut_picker(B::Media),

@@ -6893,3 +6893,181 @@ async fn native_pdf_read_checks_size_page_count_and_content_without_a_binary_fal
         exact
     );
 }
+
+#[tokio::test]
+async fn read_columns_reassemble_redacted_unicode_and_verify_the_entire_file() {
+    use opencode_core::agent::MAX_TOOL_OUTPUT_BYTES;
+    use opencode_tools::env_secrets::StaticEnvSecrets;
+    let h = Harness::new(AgentMode::Build);
+    let secrets = StaticEnvSecrets::from_pairs([("SAMPLE", "REPLACE_WHOLE_VALUE")]);
+    // Cross the initial 1 KiB sniff, a 64 KiB read and a user-visible page.
+    let mut line = String::new();
+    for size in [1021, MAX_TOOL_OUTPUT_BYTES / 2 - 5, 65536 + 1017] {
+        line.push_str(&"a".repeat(size - line.len()));
+        line.push_str("REPLACE_WHOLE_VALUE");
+    }
+    line.push_str(&"e\u{301}🚀é中".repeat(25000));
+    let source = format!("a\n{line}\r\nafterwards\r\n");
+    let path = h.write_fixture("generated.json", &source);
+    let mut joined = String::new();
+    let mut column = 1usize;
+    loop {
+        let page = ReadTool::execute_for_agent(
+            json!({"path":"generated.json","offset":2,"column":column}),
+            &h.ctx,
+            &secrets,
+        )
+        .await
+        .unwrap();
+        assert!(page.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(!page.content.contains("REPLACE") && !page.content.contains("_VALUE"));
+        assert_eq!(page.metadata["column"], column);
+        assert_eq!(page.metadata["offset"], 2);
+        assert_eq!(page.metadata["total_lines"], 3);
+        let text = page
+            .content
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("2: ")
+            .unwrap();
+        assert!(!text.is_empty() && !text.contains('\r'));
+        joined.push_str(text);
+        assert_eq!(page.metadata["columns_returned"], text.chars().count());
+        if !page.truncated {
+            assert!(page.metadata.get("next_column").is_none());
+            assert!(page.content.contains("End of line 2"));
+            break;
+        }
+        column += text.chars().count();
+        assert_eq!(page.metadata["next_column"], column);
+        assert!(page
+            .content
+            .contains(&format!("Continue with offset=2 column={column}")));
+        assert!(column <= line.len());
+    }
+    assert_eq!(joined, line.replace("REPLACE_WHOLE_VALUE", "***"));
+    assert_eq!(
+        h.tracker.get(&path).unwrap().hash,
+        hash_of(source.as_bytes())
+    );
+    h.write_fixture("generated.json", format!("{source}changed"));
+    assert!(matches!(
+        EditTool::new()
+            .execute(
+                json!({"path":"generated.json","old_string":"afterwards","new_string":"later"}),
+                &h.ctx
+            )
+            .await,
+        Err(ToolError::StaleFile(_))
+    ));
+}
+
+#[tokio::test]
+async fn read_columns_support_tail_empty_lines_and_crlf_across_chunks() {
+    use opencode_tools::env_secrets::StaticEnvSecrets;
+    let h = Harness::new(AgentMode::Plan);
+    let secrets = StaticEnvSecrets::from_pairs([("SECRET", "REPLACEME")]);
+    let line = " ".repeat(1023);
+    h.write_fixture(
+        "notes",
+        format!("{line}\r\n\n🚀abcdefREPLACEME end\r\nlast\r"),
+    );
+    let read = |offset: i64, column: usize| {
+        ReadTool::execute_for_agent(
+            json!({"path":"notes","offset":offset,"column":column,"limit":1}),
+            &h.ctx,
+            &secrets,
+        )
+    };
+    assert!(read(1, 1023).await.unwrap().content.starts_with("1:  \n"));
+    assert!(read(2, 1).await.unwrap().content.starts_with("2: \n"));
+    assert!(read(-2, 2)
+        .await
+        .unwrap()
+        .content
+        .starts_with("3: abcdef*** end\n"));
+    assert!(read(-2, 11).await.unwrap().content.starts_with("3:  end\n"));
+    assert!(read(-1, 1)
+        .await
+        .unwrap()
+        .content
+        .starts_with("4: last\r\n"));
+    for (line, column) in [(1, 1024), (2, 2), (3, usize::MAX), (5, 1), (0, 1), (1, 0)] {
+        assert!(
+            matches!(read(line, column).await, Err(ToolError::InvalidInput(_))),
+            "{line}:{column}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_columns_require_guarded_text_and_fail_before_tracking_unusable_results() {
+    use opencode_tools::env_secrets::{FailingEnvSecrets, StaticEnvSecrets};
+    let h = Harness::new(AgentMode::Explore);
+    let secrets = StaticEnvSecrets::from_pairs([("TEST", "PRIVATE_VALUE")]);
+    let plain = h.write_fixture("sample", "body");
+    let read = |args| ReadTool::execute_for_agent(args, &h.ctx, &secrets);
+    for args in [
+        json!({"path":"sample","column":1}),
+        json!({"path":"sample","column":0,"offset":1}),
+        json!({"path":"sample","column":1,"offset":1,"limit":2}),
+        json!({"path":"sample","column":1,"offset":1,"pages":"1"}),
+        json!({"path":"sample","column":1,"offset":1,"native_pdf":true}),
+        json!({"path":"sample","column":1,"offset":1,"native_pdf":false}),
+        json!({"path":"sample","column":1,"offset":1,"page_char":2}),
+        json!({"path":"sample","column":"1","offset":1}),
+        json!({"path":"sample","column":1,"offset":0}),
+        json!({"path":".","column":1,"offset":1}),
+    ] {
+        assert!(read(args).await.is_err());
+    }
+    let direct = json!({"path":"sample","column":1,"offset":1});
+    assert!(ReadTool::for_agent()
+        .execute(direct.clone(), &h.ctx)
+        .await
+        .is_err());
+    let broken = FailingEnvSecrets::new("private fixture");
+    let error = ReadTool::execute_for_agent(direct.clone(), &h.ctx, &broken)
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("private fixture"));
+    for (name, body) in [
+        ("bad-file", b"read\n\xff".as_slice()),
+        ("binary", b"read\n\0hidden"),
+        ("pdf", b"%PDF-1.4\n"),
+        ("image", b"\x89PNG\r\n\x1a\n"),
+    ] {
+        let path = h.write_fixture(name, body);
+        assert!(read(json!({"path":name,"offset":1,"column":1}))
+            .await
+            .is_err());
+        assert!(h.tracker.get(&path).is_none());
+    }
+    let outside = tempfile::tempdir().unwrap();
+    let other = outside.path().join("notes");
+    std::fs::write(&other, "private").unwrap();
+    assert!(read(json!({"path":other,"offset":1,"column":1}))
+        .await
+        .is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&other, h.resolve("linked")).unwrap();
+        assert!(read(json!({"path":"linked","offset":1,"column":1}))
+            .await
+            .is_err());
+    }
+    h.permissions.deny_target_containing("sample");
+    assert!(matches!(
+        read(direct).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    let cancel = h.write_fixture("cancel", "no results");
+    h.ctx.cancel.cancel();
+    assert!(matches!(
+        read(json!({"path":"cancel","offset":1,"column":1})).await,
+        Err(ToolError::Cancelled)
+    ));
+    assert!(h.tracker.get(&plain).is_none());
+    assert!(h.tracker.get(&cancel).is_none());
+}

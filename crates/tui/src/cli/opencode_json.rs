@@ -31,6 +31,7 @@ struct Call {
 pub(super) struct Stream {
     parent: Uuid,
     thinking: bool,
+    inclusive_input: bool,
     message: Option<Uuid>,
     block: Option<Block>,
     calls: VecDeque<Call>,
@@ -124,6 +125,7 @@ impl Stream {
         Self {
             parent,
             thinking,
+            inclusive_input: false,
             message: None,
             block: None,
             calls: VecDeque::new(),
@@ -132,6 +134,11 @@ impl Stream {
             totals: None,
             closed_for_wait: false,
         }
+    }
+
+    pub(super) fn with_adapter(mut self, adapter: &str) -> Self {
+        self.inclusive_input = adapter == "openai_compat";
+        self
     }
 
     fn emit(&self, out: &mut impl Write, kind: &str, now: i64, mut data: Value) -> io::Result<()> {
@@ -191,7 +198,7 @@ impl Stream {
 
     fn close_step(&mut self, out: &mut impl Write, reason: &str, now: i64) -> io::Result<()> {
         self.flush(out, now)?;
-        let Some((usage, cost)) = self.totals.take() else {
+        let Some((mut usage, cost)) = self.totals.take() else {
             // A cancelled or failed request may never have returned usage.
             return Ok(());
         };
@@ -201,6 +208,23 @@ impl Stream {
         let reason = if self.tools { "tool-calls" } else { reason };
         self.tools = false;
         self.input_bytes = 0;
+        // OpenCode sums the input, cache reads and cache writes. Split a
+        // nonzero inclusive prompt on this compatibility copy alone. A
+        // cache-only report has no input to split. An impossible breakdown
+        // must not inflate the provider's authoritative prompt count.
+        if self.inclusive_input && usage.input_tokens > 0 {
+            match usage
+                .input_tokens
+                .checked_sub(usage.cache_read_tokens)
+                .and_then(|n| n.checked_sub(usage.cache_write_tokens))
+            {
+                Some(uncached) => usage.input_tokens = uncached,
+                None => {
+                    usage.cache_read_tokens = 0;
+                    usage.cache_write_tokens = 0;
+                }
+            }
+        }
         // Native usage has no separate reasoning count. Do not add model
         // estimates to billed output or invent a workspace snapshot.
         self.emit(

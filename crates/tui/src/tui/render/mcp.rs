@@ -4,9 +4,70 @@ use super::{centered_rect, modal_block, truncate_display, Frame, Rect, Theme};
 use crate::tui::mcp::{Diagnosis, Issue, Picker, Row, QUESTION};
 use ratatui::{
     style::{Modifier, Style},
-    text::Line,
-    widgets::{Clear, Paragraph},
+    text::{Line, Span},
+    widgets::{Block, Clear, Paragraph},
 };
+
+pub(super) enum Search<'a> {
+    Servers(&'a str),
+    Prompts(&'a str),
+}
+
+/// Keep a reserved row for the query on narrow screens and for navigation
+/// hints when it fits in the heading. Do not move the selected row on edit.
+pub(super) fn search(
+    title: String,
+    field: Search<'_>,
+    matches: usize,
+    width: usize,
+    theme: &Theme,
+) -> (Block<'static>, Line<'static>) {
+    let (query, label, placeholder) = match field {
+        Search::Servers(query) => (query, "Filter · ", "▌Search MCP servers"),
+        Search::Prompts(query) => (query, "Filter › ", "▌Search MCP prompts"),
+    };
+    let prefix = format!("◆ {title}   ");
+    let lead = Span::raw(&prefix).width();
+    let inline = lead + Span::raw(placeholder).width() <= width;
+    let room = if inline { width - lead } else { width };
+    let filter = if query.is_empty() {
+        truncate_display(placeholder, room)
+    } else if room == 0 {
+        String::new()
+    } else {
+        let label = if room >= Span::raw(label).width() + 5 {
+            label
+        } else {
+            ""
+        };
+        let tail = super::palette::near_caret(query, room - Span::raw(label).width() - 1, true);
+        format!("{label}{tail}▌")
+    };
+    let style = Style::new().fg(theme.accent_soft);
+    if !inline {
+        return (
+            modal_block(title, theme.accent, theme),
+            Line::styled(filter, style),
+        );
+    }
+    let block = super::modal_frame(theme.accent, theme).title(Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(filter, style),
+    ]));
+    let mut hints = Vec::new();
+    if matches > 1 {
+        hints.push("Home / End First / last");
+    }
+    if !query.is_empty() {
+        hints.push("Ctrl+U Clear filter");
+    }
+    hints.push("Esc Back");
+    let hint = truncate_display(&hints.join(" · "), width);
+    (block, Line::styled(hint, theme.muted_style()))
+}
 
 fn review(row: &Row) -> Vec<String> {
     vec![
@@ -210,7 +271,17 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, 
             menu.rows.len()
         )
     };
-    let block = modal_block(heading, theme.accent, theme);
+    let (block, search_row) = if review_open || menu.filter_rejected || menu.paste_blocked {
+        (modal_block(heading, theme.accent, theme), Line::default())
+    } else {
+        search(
+            heading,
+            Search::Servers(&menu.query),
+            menu.matches.len(),
+            usize::from(rect.width.saturating_sub(2)),
+            theme,
+        )
+    };
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
@@ -275,15 +346,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, 
         return;
     }
     let w = usize::from(inner.width);
-    let filter = if menu.query.is_empty() {
-        "Type to filter".to_owned()
-    } else {
-        format!("Filter · {}", menu.query.escape_debug())
-    };
-    let mut lines = vec![Line::styled(
-        truncate_display(&filter, w),
-        theme.muted_style(),
-    )];
+    let mut lines = vec![search_row];
     if menu.rows.is_empty() {
         lines.push(Line::raw("No global MCP servers configured."));
         if !menu.status_only() {

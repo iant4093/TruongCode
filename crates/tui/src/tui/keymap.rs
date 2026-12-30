@@ -147,6 +147,8 @@ actions! {
     FavoriteReverse => ("model.cycle_favorite_reverse","Previous favorite model","ctrl+shift+f2,<leader>comma"),
     WorkerList => ("session.child.first","Browse workers","none"),
     Status => ("opencode.status","Show session status","none"),
+    UsageHistory => ("usage.show","Inspect usage by reply","none"),
+    ChangeDirectory => ("session.cd","Prepare a working directory change","none"),
     Debug => ("opencode.debug","Show debug info","none"),
     Stats => ("stats.show","Activity and usage stats","none"),
     Media => ("session.media.view","Open session gallery","<leader>i"),

@@ -181,6 +181,9 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
 /// Returns whether to draw a terminal pane on top of this frame.
 fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
     state.sidebar.dock = None;
+    if let Overlay::Queue(menu) = &mut state.overlay {
+        menu.pointer = None;
+    }
     if let Overlay::Palette(menu) = &mut state.overlay {
         if let Some(review) = &mut menu.review {
             review.screen = None;
@@ -834,7 +837,7 @@ fn draw_chat(
     let steer = state.queue_source();
     let append = state.queue_merge_frame(frame.area().as_size());
     if let Overlay::Queue(menu) = &mut state.overlay {
-        let (rect, _, preview) = queue_geometry(frame.area(), menu.matches.len());
+        let (rect, _, preview) = queue_geometry(area, menu.matches.len());
         let visible = rect.width >= 38 && rect.height >= 7 && preview != 0;
         menu.painted = steer.filter(|_| visible);
         let append = append.filter(|_| visible);
@@ -872,6 +875,9 @@ fn draw_chat(
         state.suppress_repeat = true;
     }
     let (viewport, modals) = draw_frame(frame, state, true);
+    if let Overlay::Queue(menu) = &mut state.overlay {
+        menu.pointer = modals.queue_list;
+    }
     if let Some(can_dock) = modals.can_dock {
         state.bind_sidebar_dock(can_dock);
     }
@@ -1134,6 +1140,7 @@ struct ModalLayout {
     animated_tabs: bool,
     tab_picker: Option<Box<tab_picker::Frame>>,
     queue_labels: super::queue::Labels,
+    queue_list: Option<Box<super::queue::pointer::Frame>>,
     composer_area: Rect,
     composer_targets: Option<Box<ComposerTargets>>,
     status: StatusTargets,
@@ -1192,6 +1199,7 @@ fn draw_frame(
                 animated_tabs: false,
                 tab_picker: None,
                 queue_labels: Default::default(),
+                queue_list: None,
                 composer_area: Rect::default(),
                 composer_targets: None,
                 status: StatusTargets::default(),
@@ -6425,6 +6433,7 @@ fn render_modal_overlays(
     let mut navigation = None;
     let mut agent_page = None;
     let mut painted_skill = None;
+    let mut queue_list = None;
     let mut media = None;
     let mut overview = sidebar::DrawerLayout::default();
     let mut tab_picker = None;
@@ -6472,7 +6481,7 @@ fn render_modal_overlays(
         | Overlay::TurnRedo(_)
         | Overlay::PendingSteers(_) => {}
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
-        Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
+        Overlay::Queue(menu) => queue_list = render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => {
             media = media::render_browser(frame, area, menu, theme, state, dock);
         }
@@ -6599,6 +6608,7 @@ fn render_modal_overlays(
         animated_tabs: false,
         tab_picker,
         queue_labels: Default::default(),
+        queue_list,
         composer_area: Rect::default(),
         composer_targets: None,
         status: StatusTargets::default(),
@@ -8296,8 +8306,8 @@ fn render_queue(
     state: &AppState,
     menu: &super::queue::QueueMenu,
     theme: &Theme,
-) {
-    let Some(queue) = state.queued() else { return };
+) -> Option<Box<super::queue::pointer::Frame>> {
+    let queue = state.queued()?;
     let (rect, rows, preview) = queue_geometry(area, menu.matches.len());
     let title = if rect.width >= 48 && state.may_resume_queue() {
         format!(
@@ -8336,7 +8346,7 @@ fn render_queue(
     frame.render_widget(block, rect);
     if width < 1 || inner.height < 3 {
         frame.render_widget(Paragraph::new("Enlarge to review"), inner);
-        return;
+        return None;
     }
     // Keep a reserved row for the summary so filtering does not move
     // prompts or change the number of lines available for preview.
@@ -8352,6 +8362,13 @@ fn render_queue(
         };
         if menu.matches.len() > 1 && !menu.deleting && !menu.click_wait {
             label.push_str(" · Home / End First / last");
+        }
+        let pointer_hint = " · Click to highlight · Wheel to scroll";
+        if preview != 0
+            && menu.browsing(state)
+            && Span::raw(&label).width() + Span::raw(pointer_hint).width() <= width
+        {
+            label.push_str(pointer_hint);
         }
         label
     };
@@ -8385,6 +8402,12 @@ fn render_queue(
         let row = format!("{marker} {}  {short}", menu.ordinal(index));
         lines.push(Line::styled(truncate_display(&row, width), style));
     }
+    let list = Rect::new(
+        inner.x,
+        inner.y + 1,
+        inner.width,
+        lines.len().saturating_sub(1) as u16,
+    );
     let undo = state.key_hint("queued_prompt.undo", "Ctrl+U");
     let detail;
     let (hint, color) = if menu.filter_rejected {
@@ -8438,6 +8461,7 @@ fn render_queue(
         truncate_display(hint, width),
         Style::new().fg(color),
     ));
+    let mut pointer = None;
     if let Some(index) = menu.selection().filter(|_| preview > 0) {
         if let Some(draft) = queue.get(index) {
             let detail = render_text_block(draft, width, Style::new().fg(theme.text), &[]);
@@ -8454,10 +8478,25 @@ fn render_queue(
                 format!("Prompt {}", menu.ordinal(index))
             };
             lines.push(Line::styled(title, theme.muted_style()));
+            let content = Rect::new(
+                inner.x,
+                inner.y + lines.len() as u16,
+                inner.width,
+                preview.min(count.saturating_sub(top)) as u16,
+            );
+            pointer = super::queue::pointer::Frame::painted(
+                state,
+                menu,
+                list,
+                content,
+                start,
+                count.saturating_sub(preview),
+            );
             lines.extend(detail.into_iter().skip(top).take(preview));
         }
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    pointer
 }
 
 fn render_lineage(frame: &mut Frame, area: Rect, menu: &super::lineage::Picker, theme: &Theme) {

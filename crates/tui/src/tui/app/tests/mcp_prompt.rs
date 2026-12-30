@@ -150,6 +150,57 @@ fn prompt_press(host: &mut Host, sending: bool) -> Vec<Effect> {
 }
 
 #[tokio::test]
+async fn mcp_search_prompt_uses_complete_graphemes_and_needs_a_new_selection_frame() {
+    let (provider, _fixture, mut host, marker) = prompt_host().await;
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(20);
+        host.state.open_mcp_prompts(Some("demo"));
+        host.state.handle_paste("summ👩‍💻e\u{301}");
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        assert!(matches!(&panel(&host).content,Content::Browse(list) if list.query=="summ👩‍💻"));
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        assert!(matches!(&panel(&host).content,Content::Browse(list) if list.query=="summ"));
+        assert!(prompt_press(&mut host, true).is_empty());
+        let view = draw(&mut host);
+        assert!(
+            view.contains("MCP prompts · 1 of 3   Filter › summ▌")
+                && view.contains("/demo:summary"),
+            "{view}"
+        );
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        assert!(draw(&mut host).contains("MCP prompts · 3 of 3   ▌Search MCP prompts"));
+        let long = format!("PRIVATE_{}👩‍💻TAIL", "b".repeat(111));
+        host.state.handle_paste(&long);
+        for width in [120, 46] {
+            let view = fork_picker::draw(&mut host, width, 16);
+            assert!(
+                view.contains("Filter › …") && view.contains("👩‍💻") && view.contains("TAIL▌"),
+                "{view}"
+            );
+            assert!(
+                !view.contains("PRIVATE_") && !view.contains("Enter insert"),
+                "{view}"
+            );
+        }
+        let short = fork_picker::draw(&mut host, 40, 16);
+        assert!(short.contains("Enlarge") && !short.contains("TAIL"));
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        host_type(&mut host, "summ").await;
+        assert!(draw(&mut host).contains("Enter insert"));
+        host.handle_terminal_event(Event::Resize(90, 21)).await;
+        assert!(prompt_press(&mut host, true).is_empty());
+        assert!(draw(&mut host).contains("Enter insert"));
+        host.handle_terminal_event(Event::FocusLost).await;
+        assert!(prompt_press(&mut host, true).is_empty());
+        host.handle_terminal_event(Event::FocusGained).await;
+        assert!(host.state.composer.is_empty());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(!marker.exists() && provider.turn_requests().is_empty());
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn mcp_prompt_guard_invalid_filters_survive_catalog_refresh_and_need_repair() {
     let (provider, _fixture, mut host, marker) = prompt_host().await;
     host.state.open_mcp_prompts(Some("demo"));

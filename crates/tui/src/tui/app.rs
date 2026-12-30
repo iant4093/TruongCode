@@ -537,6 +537,7 @@ impl EditorField {
 // painted. No draft or prompt text is retained by a pointer.
 struct QueuePointer {
     labels: super::queue::Labels,
+    list: Option<(super::queue::pointer::Frame, std::sync::Weak<()>)>,
     editor: Option<std::sync::Weak<()>>,
     steer: Option<(Uuid, usize)>,
     screen: ratatui::layout::Size,
@@ -579,7 +580,14 @@ impl QueuePointer {
                         state.may_review_by_enter()
                     }
             })
-            && (state.dock_ready() || self.editor.is_some())
+            && match &self.list {
+                Some((frame, draft)) => {
+                    self.editor.is_none()
+                        && draft.ptr_eq(&state.composer.projection_revision())
+                        && state.queue_list_frame() == Some(frame)
+                }
+                None => state.dock_ready() || self.editor.is_some(),
+            }
             && state.workspace_root == host.runtime.workspace_root
             && host.active_clipboard.is_none()
             && host.terminal_action.is_none()
@@ -604,7 +612,8 @@ impl Host {
         self.keyboard_queue = None;
         let prior = self.queue_pointer.take();
         let labels = self.state.queue_labels;
-        if labels.iter().all(Option::is_none) {
+        let list = self.state.queue_list_frame();
+        if list.is_none() && labels.iter().all(Option::is_none) {
             return;
         }
         if let Some(pointer) = prior.filter(|p| p.screen == screen && p.current(self)) {
@@ -616,6 +625,7 @@ impl Host {
         };
         let pointer = QueuePointer {
             labels,
+            list: list.map(|frame| (frame.clone(), self.state.composer.projection_revision())),
             editor: labels[super::queue::ENTER_LABEL]
                 .or(labels[super::queue::FRONT_LABEL])
                 .or(labels[super::queue::BUSY_LABEL])
@@ -639,6 +649,38 @@ impl Host {
         }
     }
 
+    fn queue_list_mouse(
+        &mut self,
+        mut target: Box<QueuePointer>,
+        mouse: crossterm::event::MouseEvent,
+    ) {
+        use super::queue::pointer::Gesture;
+        if mouse.kind == crossterm::event::MouseEventKind::Moved {
+            target.pressed = None;
+            if target.current(self) {
+                self.queue_pointer = Some(target);
+            }
+            return;
+        }
+        let Some(gesture) = target
+            .list
+            .as_ref()
+            .and_then(|(frame, _)| frame.gesture(mouse, target.pressed))
+        else {
+            return;
+        };
+        if !target.owned(self) {
+            return;
+        }
+        if matches!(gesture, Gesture::Press) {
+            target.pressed = Some((mouse.column, mouse.row));
+            self.queue_pointer = Some(target);
+        } else if let Overlay::Queue(menu) = &mut self.state.overlay {
+            menu.point_with(gesture);
+            self.state.suppress_repeat = true;
+        }
+    }
+
     fn queue_click(
         &mut self,
         mut target: Box<QueuePointer>,
@@ -648,6 +690,9 @@ impl Host {
             MouseButton::Left,
             MouseEventKind::{Down, Moved, Up},
         };
+        if target.list.is_some() {
+            return None;
+        }
         let point = (mouse.column, mouse.row);
         if mouse.kind == Moved {
             target.pressed = None;
@@ -2279,7 +2324,8 @@ impl Host {
                                 // corresponding resize event reached this stream.
                                 use crossterm::event::MouseEventKind::{Down, Drag, Up, ScrollUp, ScrollDown, ScrollLeft, ScrollRight};
                                 if mouse_capture && (matches!(mouse.kind, Down(_) | Drag(_) | Up(_))
-                                    || (self.prompt_wheel.is_some() && matches!(mouse.kind, ScrollUp | ScrollDown))
+                                    || ((self.prompt_wheel.is_some() || self.queue_pointer.as_ref().is_some_and(|p| p.list.is_some()))
+                                        && matches!(mouse.kind, ScrollUp | ScrollDown))
                                     || ((self.state.tab_pointer.captures_tab_scroll() || self.state.tabs.picker.is_some())
                                         && matches!(mouse.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight))) {
                                     let size=terminal.size()?;
@@ -4380,6 +4426,20 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
+                if matches!(self.state.overlay, Overlay::Queue(_))
+                    && self.state.pending_permission.is_none()
+                {
+                    // Never let generic wheel navigation dismiss a review or
+                    // move its selection. Only a painted list accepts input.
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    if !blocked && !selected && self.state.prompt_available() {
+                        if let Some(target) = queue {
+                            self.queue_list_mouse(target, mouse);
+                        }
+                    }
+                    return true;
+                }
                 if matches!(self.state.overlay, Overlay::Media(_))
                     && self.state.pending_permission.is_none()
                 {

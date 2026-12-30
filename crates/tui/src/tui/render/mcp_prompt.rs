@@ -115,11 +115,9 @@ fn browse(
     height: usize,
     accent: Style,
     ready: bool,
+    search_row: Line<'static>,
 ) -> Vec<Line<'static>> {
-    let mut rows = vec![Line::styled(
-        truncate_display(&format!("Filter › {}", list.query), width),
-        accent,
-    )];
+    let mut rows = vec![search_row];
     let size = height.saturating_sub(3);
     let top = list
         .selected
@@ -164,9 +162,25 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Panel, theme: &Theme) {
         }
         _ => "MCP prompt · Review request",
     };
-    let block = modal_block(title.to_owned(), theme.accent, theme);
-    let inner = block.inner(rect);
     let (width, height) = dimensions(rect);
+    let (block, search_row) = match &menu.content {
+        Content::Browse(list)
+            if !menu.paste_blocked && !list.filter_rejected && width >= 42 && height >= 6 =>
+        {
+            super::mcp::search(
+                format!("{title} · {} of {}", list.matches.len(), list.total()),
+                super::mcp::Search::Prompts(&list.query),
+                list.matches.len(),
+                width,
+                theme,
+            )
+        }
+        _ => (
+            modal_block(title.to_owned(), theme.accent, theme),
+            Line::default(),
+        ),
+    };
+    let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     let accent = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
@@ -185,7 +199,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Panel, theme: &Theme) {
         small()
     } else {
         match &menu.content {
-            Content::Browse(list) => browse(list, width, height, accent, menu.visible()),
+            Content::Browse(list) => {
+                browse(list, width, height, accent, menu.visible(), search_row)
+            }
             Content::Request(req) => {
                 let mut page = request_page(req, width, height);
                 if page.size < 2 {

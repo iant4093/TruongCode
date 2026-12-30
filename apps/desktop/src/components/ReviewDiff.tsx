@@ -46,6 +46,7 @@
 // number (context is anchored to the new side — there is one marker per row).
 import { Fragment, useEffect, useMemo, useRef } from 'react';
 import type { ReactNode } from 'react';
+import { beginSyntaxPointer, useSyntaxPaint } from '../lib/syntaxPointer';
 import { Check, MessageSquare, MessageSquarePlus } from 'lucide-react';
 import { markText } from './DiffView';
 import { parseUnifiedDiff } from '../lib/diff';
@@ -273,21 +274,20 @@ export function ReviewDiff({
   const highlightable = fallbackReason === null && files.length > 0;
   const { highlightReady, highlightFailed, appearanceTick } = useCodeHighlight(highlightable ? language : null);
 
-  // Synchronous tokenization once Shiki is ready; memoized on the diff/path/
-  // theme so comment/composer state changes never re-tokenize. On a theme
-  // switch the appearance tick recomputes colors in the same render (no
-  // intermediate plain state, no layout shift).
+  const source = useMemo(() => highlightable ? Symbol() : null, [highlightable, files, path, oldPath]);
+  const paint = useSyntaxPaint(view, source, highlightReady, appearanceTick, 'selection');
+  // Neither comment updates nor selection changes re-tokenize the diff.
   const highlight = useMemo(
     () =>
       highlightable
-        ? buildReviewHighlight(diff, path, { parsed: files, ready: highlightReady })
+        ? buildReviewHighlight(diff, path, { parsed: files, ready: paint.ready })
         : null,
-    [highlightable, diff, path, files, highlightReady, appearanceTick],
+    [highlightable, diff, path, files, paint],
   );
   const highlightState =
     highlight !== null
       ? 'shiki'
-      : fallbackReason ?? (highlightReady || highlightFailed ? 'unavailable' : 'loading');
+      : fallbackReason ?? (paint.ready || highlightFailed ? 'unavailable' : 'loading');
 
   if (files.length === 0) {
     return (
@@ -307,7 +307,9 @@ export function ReviewDiff({
       data-review-old-path={quotePaths?.old}
       data-review-new-path={quotePaths?.new}
       onPointerDownCapture={(event) => {
-        if (!split || !(event.target instanceof Element)) return;
+        if (!(event.target instanceof Element)) return;
+        if (source && event.target.closest('.diff-text')) beginSyntaxPointer(event);
+        if (!split) return;
         const column = event.target.closest('[data-review-column]')?.getAttribute('data-review-column');
         if (column) event.currentTarget.dataset.selecting = column;
         else delete event.currentTarget.dataset.selecting;

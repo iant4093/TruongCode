@@ -255,6 +255,125 @@ fn mcp_confirm_effects(host: &mut Host) -> Vec<Effect> {
 }
 
 #[tokio::test]
+async fn mcp_search_server_and_status_keep_the_caret_and_remove_whole_graphemes() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    fixture.write_global_config(&(entry("demo", false) + &entry("extra", false)));
+    let mut host = test_host(&fixture).await;
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(20);
+        for (command, title) in [
+            ("/mcps", "MCP servers"),
+            ("/status mcp", "MCP status · Read-only"),
+        ] {
+            submit_draft(&mut host, command).await;
+            host.state.handle_paste("demo👩‍💻e\u{301}");
+            host_key_plain(&mut host, KeyCode::Backspace).await;
+            assert_eq!(menu(&host).query, "demo👩‍💻");
+            host_key_plain(&mut host, KeyCode::Backspace).await;
+            assert_eq!(menu(&host).query, "demo");
+            assert_eq!(menu(&host).selection().unwrap().name, "demo");
+            let screen = draw(&mut host);
+            assert!(
+                screen.contains(&format!("{title} · 1 of 2   Filter · demo▌")),
+                "{screen}"
+            );
+            host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+            assert!(draw(&mut host).contains(&format!("{title} · 2 of 2   ▌Search MCP servers")));
+            let long = format!("PRIVATE_{}👩‍💻TAIL", "a".repeat(90));
+            host.state.handle_paste(&long);
+            for width in [110, 44, 31] {
+                let view = fork_picker::draw(&mut host, width, 18);
+                assert!(
+                    view.contains("👩‍💻") && view.contains("TAIL▌") && view.contains("Filter · …"),
+                    "{view}"
+                );
+                assert!(
+                    !view.contains("PRIVATE_") && !view.contains(PRIVATE),
+                    "{view}"
+                );
+            }
+            assert_eq!(menu(&host).query, long);
+            host.state.handle_paste("\u{202e}REJECT_ME");
+            let rejected = draw(&mut host);
+            assert!(
+                rejected.contains("Filter rejected")
+                    && !rejected.contains("REJECT_ME")
+                    && !rejected.contains("TAIL")
+            );
+            host_key_plain(&mut host, KeyCode::End).await;
+            assert!(menu(&host).filter_rejected && menu(&host).selection().is_none());
+            host_key_plain(&mut host, KeyCode::Esc).await;
+        }
+    }
+    assert!(host.runtime.mcp.servers().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_search_home_and_end_stay_in_filtered_rows_and_cannot_retarget_a_pending_connection() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    fixture.write_global_config(
+        &(entry("core_first", false) + &entry("extra", false) + &entry("core_last", false)),
+    );
+    let mut host = test_host(&fixture).await;
+    for command in ["/mcps", "/status mcp"] {
+        submit_draft(&mut host, command).await;
+        host.state.handle_paste("core");
+        let screen = draw(&mut host);
+        assert!(
+            screen.contains("2 of 3") && screen.contains("Home / End"),
+            "{screen}"
+        );
+        assert_eq!(menu(&host).selection().unwrap().name, "core_first");
+        for (mods, kind) in [
+            (KeyModifiers::SHIFT, KeyEventKind::Press),
+            (KeyModifiers::CONTROL, KeyEventKind::Press),
+            (KeyModifiers::NONE, KeyEventKind::Repeat),
+            (KeyModifiers::NONE, KeyEventKind::Release),
+        ] {
+            let key = KeyEvent::new_with_kind(KeyCode::End, mods, kind);
+            assert!(host.state.mcp_key(key).is_empty());
+            assert_eq!(menu(&host).selection().unwrap().name, "core_first");
+        }
+        host_key_plain(&mut host, KeyCode::End).await;
+        assert_eq!(menu(&host).selection().unwrap().name, "core_last");
+        assert_eq!(menu(&host).query, "core");
+        assert!(menu(&host).ticket.is_none());
+        assert!(draw(&mut host).contains("› core_last"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(mcp_confirm_effects(&mut host).is_empty());
+        if menu(&host).status_only() {
+            assert!(menu(&host).ticket.is_none());
+        } else {
+            let ticket = menu(&host).ticket.unwrap();
+            let view = draw(&mut host);
+            assert!(
+                view.contains("Start process · core_last")
+                    && !view.contains("Filter · core")
+                    && !view.contains("Home / End")
+            );
+            host_key_plain(&mut host, KeyCode::Home).await;
+            assert_eq!(menu(&host).selection().unwrap().name, "core_last");
+            let stale = mcp_confirm_effects(&mut host);
+            assert_eq!(stale, [Effect::ToggleMcp(ticket)]);
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            host.handle_terminal_event(Event::FocusLost).await;
+            host_key_plain(&mut host, KeyCode::Home).await;
+            assert_eq!(menu(&host).selection().unwrap().name, "core_last");
+            host.handle_terminal_event(Event::FocusGained).await;
+            host_key_plain(&mut host, KeyCode::Home).await;
+            assert_eq!(menu(&host).selection().unwrap().name, "core_first");
+            host.execute_effect(stale[0].clone()).await;
+            assert!(!menu(&host).working && menu(&host).ticket.is_none());
+        }
+        host_key_plain(&mut host, KeyCode::Home).await;
+        assert!(draw(&mut host).contains("› core_first"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+        assert!(host.runtime.mcp.servers().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn mcp_selection_guard_drops_incomplete_filters_and_never_refreshes_an_old_choice() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

@@ -1,4 +1,5 @@
 import { bundledLanguage } from './highlight';
+import { syntaxPointer } from './syntaxPointer';
 
 // The ordinary source viewer caps syntax at 96 Ki UTF-16 units, 2,000
 // lines and 2,000 units per line. Share that staged allowance across a
@@ -130,7 +131,8 @@ export function whenMarkdownIdle(root: HTMLElement, repaint: () => void) {
     const selection = doc.getSelection();
     return !!selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(root);
   };
-  if (!busy()) {
+  const pressed = syntaxPointer(root);
+  if (!pressed && !busy()) {
     repaint();
     return;
   }
@@ -142,10 +144,17 @@ export function whenMarkdownIdle(root: HTMLElement, repaint: () => void) {
     listener.abort();
   }
   function check() {
-    if (signal.aborted || busy()) return;
+    if (signal.aborted) return;
+    const pointer = syntaxPointer(root);
+    if (pointer) {
+      pointer.addEventListener('abort', check, { once: true, signal });
+      return;
+    }
+    if (busy()) return;
     cancel();
     repaint();
   }
+  pressed?.addEventListener('abort', check, { once: true, signal });
   doc.addEventListener('selectionchange', check, { signal });
   // Allow Tab to complete a transfer between controls in the same block.
   root.addEventListener('focusout', () => {

@@ -170,6 +170,7 @@ it('labels unpriced steps in the meter, chart and overview without presenting a 
   expect(button().textContent).toContain('Unpriced');
   expect(button().getAttribute('aria-label')).toContain('No price reported');
   expect(button().title).toContain('1 step without a reported price');
+  expect(button().title).not.toContain('incomplete token counts');
   await click(button());
   expect(dialog()!.textContent).toContain('Estimated chat costUnpriced');
   expect(dialog()!.textContent).not.toMatch(/\$0\.00|free/i);
@@ -198,6 +199,73 @@ it('shows a tiny positive amount as a partial subtotal, even after chart evictio
   expect(dialog()!.textContent).toContain('Estimated step cost<$0.0001');
   expect(dialog()!.textContent).not.toContain('Partial cost');
   expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'compact_now' || cmd === 'send_prompt')).toBe(false);
+});
+
+it('explains missing token counts and uncertain cache totals separately from a fully reported price', async () => {
+  await mount({ messages: [
+    userMessage('q', 'Inspect'),
+    assistantMessage('old', [stepMetaPart({ model_id: 'PRIVATE-retired', cost_usd: 0.125 })]),
+    assistantMessage('absent', [stepMetaPart({ input_tokens: 0, output_tokens: 0,
+      cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.125 })]),
+    assistantMessage('latest', [stepMetaPart({ cost_usd: 0.25 })]),
+  ] });
+  expect(button().textContent).toContain('255 recorded');
+  expect(button().getAttribute('aria-label')).toContain('255 session tokens recorded');
+  expect(button().title).toContain('1 response has incomplete token counts.');
+  expect(button().title).toContain('Totals exclude cache counts');
+  expect(button().title).toContain('$0.5000 estimated chat cost');
+  expect(button().title).not.toMatch(/PRIVATE|Partial estimate/);
+  await click(button());
+  const text = dialog()!.textContent;
+  expect(text).toContain('135 of 1,000 tokens at the last model step · 865 left');
+  expect(text).toContain('Recorded tokens255');
+  expect(text).toContain('Recorded input215');
+  expect(text).toContain('Estimated chat cost$0.5000');
+  expect(text).toContain('1 response has incomplete token counts.');
+  expect(text).toContain('Totals exclude cache counts');
+  expect(text).not.toContain('PRIVATE');
+});
+
+it('explains why an unspecified cache policy cannot give an exact context reading', async () => {
+  await mount({ models: [{ ...route, cache_in_input: undefined }] });
+  expect(button().getAttribute('aria-label')).toContain('Context usage is uncertain');
+  expect(button().title).toContain('120 session tokens recorded');
+  await click(button());
+  expect(dialog()!.querySelector('progress')).toBeNull();
+  expect(dialog()!.textContent).toContain('input may include cached tokens');
+  expect(dialog()!.textContent).toContain('Totals exclude cache counts');
+});
+
+it.each([0, 20])('keeps a paid reply with no input and %i output tokens out of the context meter', async output => {
+  await mount({ messages: [userMessage('q', 'Inspect'), assistantMessage('partial', [
+    stepMetaPart({ input_tokens: 0, output_tokens: output, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.25 }),
+  ])] });
+  expect(button().title).toContain('Context usage has not been reported');
+  expect(button().title).toContain(output + ' session tokens recorded');
+  expect(button().textContent).toContain(output ? '20 recorded' : '—');
+  await click(button());
+  expect(dialog()!.querySelector('progress')).toBeNull();
+  expect(dialog()!.textContent).not.toContain('Compact now');
+  expect(dialog()!.textContent).toContain(output ? 'Recorded tokens20' : 'Recorded tokensUnavailable');
+  expect(dialog()!.textContent).toContain('Estimated chat cost$0.2500');
+});
+
+it.each([
+  [999, '99% of context used', '1 left'],
+  [1000, '100% of context used', '0 left'],
+  [1001, '1 token over the context limit', ''],
+  [1100, '100 tokens over the context limit', ''],
+] as const)('distinguishes the model limit from overage at %i tokens', async (input, label, left) => {
+  await mount({ messages: [userMessage('q', 'Inspect'), assistantMessage('reply', [
+    stepMetaPart({ input_tokens: input, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 }),
+  ])] });
+  expect(button().getAttribute('aria-label')).toContain(label);
+  await click(button());
+  expect(dialog()!.textContent).toContain(label);
+  const capacity = dialog()!.querySelector('.context-capacity')!;
+  expect(capacity.querySelector('progress')?.value).toBe(Math.min(input, 1000));
+  if (left) expect(capacity.textContent).toContain(left);
+  else expect(capacity.textContent).not.toContain(' left');
 });
 
 it('distinguishes missing data and invalid amounts from unpriced activity', async () => {

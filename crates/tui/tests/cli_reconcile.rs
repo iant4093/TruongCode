@@ -4,6 +4,7 @@
 mod support;
 
 use opencode_core::message::MessagePart;
+use opencode_core::ProviderKind;
 use opencode_storage::repository::SqliteRepository;
 use serde_json::{json, Value};
 use std::{fs, process::Stdio, time::Duration};
@@ -93,6 +94,15 @@ impl Run {
 }
 
 async fn run(turns: Vec<String>, args: &[&str], status: i32) -> Run {
+    run_with_adapter(ProviderKind::OpenAiCompat, turns, args, status).await
+}
+
+async fn run_with_adapter(
+    kind: ProviderKind,
+    turns: Vec<String>,
+    args: &[&str],
+    status: i32,
+) -> Run {
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
     let project = path.join("project");
@@ -110,19 +120,35 @@ async fn run(turns: Vec<String>, args: &[&str], status: i32) -> Run {
     let cassette = path.join("responses.jsonl");
     fs::write(&cassette, turns.join("\n")).unwrap();
     let server = MockCassetteServer::start(cassette).await;
+    let (provider, adapter, suffix, key, endpoint) = match kind {
+        ProviderKind::OpenAiCompat => (
+            "openai",
+            "openai_compat",
+            "/v1/responses",
+            "OPENAI_API_KEY",
+            "/v1/responses",
+        ),
+        ProviderKind::Anthropic => (
+            "anthropic",
+            "anthropic",
+            "",
+            "ANTHROPIC_API_KEY",
+            "/v1/messages",
+        ),
+    };
     let models = path.join("models.toml");
     fs::write(
         &models,
         format!(
             r#"[[providers]]
-id = "openai"
-kind = "openai_compat"
-base_url = "{}/v1/responses"
-api_key_env = "OPENAI_API_KEY"
+id = "{provider}"
+kind = "{adapter}"
+base_url = "{}{suffix}"
+api_key_env = "{key}"
 
 [[models]]
 id = "test-model"
-provider = "openai"
+provider = "{provider}"
 context_window = 200000
 max_output = 16384
 supports_thinking = false
@@ -149,7 +175,7 @@ output_cost_per_mtok = 2.0
         .env("APPDATA", path.join("config"))
         .env("LOCALAPPDATA", path.join("data"))
         .env("OPENCODE_RS_MODELS", models)
-        .env("OPENAI_API_KEY", KEY)
+        .env(key, KEY)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -175,7 +201,7 @@ output_cost_per_mtok = 2.0
         .iter()
         .map(|req| {
             assert_eq!(req.method, "POST");
-            assert_eq!(req.path, "/v1/responses");
+            assert_eq!(req.path, endpoint);
             assert!(req
                 .header("content-type")
                 .unwrap()
@@ -196,6 +222,114 @@ output_cost_per_mtok = 2.0
         out,
         err,
         requests,
+    }
+}
+
+fn cached_turn(kind: ProviderKind, input: u32, read: u32, write: u32) -> String {
+    if kind == ProviderKind::OpenAiCompat {
+        let mut response = completed(json!([message("msg_1", ANSWER)]), input.into(), 20);
+        if input == 0 {
+            // Some gateways send a cache breakdown without a prompt total.
+            response["response"]["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("input_tokens");
+        }
+        response["response"]["usage"]["input_tokens_details"] =
+            json!({"cached_tokens":read, "cache_write_tokens":write});
+        return turn(vec![response]);
+    }
+    let events = [
+        json!({"type":"message_start","message":{"id":"msg_1","model":"test-model","role":"assistant",
+            "usage":{"input_tokens":input,"cache_read_input_tokens":read,"cache_creation_input_tokens":write}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":ANSWER}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}),
+        json!({"type":"message_stop"}),
+    ];
+    let frames = events.map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()));
+    json!({"status":200,"sse_frames":frames}).to_string()
+}
+
+#[tokio::test]
+async fn compatibility_cache_buckets_reconcile_with_native_receipts_for_the_same_model_label() {
+    for (kind, input, read, write, expected_input, expected_read, expected_write, total) in [
+        (ProviderKind::Anthropic, 100, 60, 25, 100, 60, 25, 205),
+        (ProviderKind::OpenAiCompat, 100, 60, 25, 15, 60, 25, 120),
+        (ProviderKind::OpenAiCompat, 100, 60, 40, 0, 60, 40, 120),
+        (ProviderKind::OpenAiCompat, 0, 60, 25, 0, 60, 25, 105),
+        (ProviderKind::OpenAiCompat, 10, 60, 25, 10, 0, 0, 30),
+        (
+            ProviderKind::OpenAiCompat,
+            u32::MAX,
+            u32::MAX,
+            1,
+            u32::MAX,
+            0,
+            0,
+            u64::from(u32::MAX) + 20,
+        ),
+    ] {
+        let mut frames = vec![cached_turn(kind, input, read, write)];
+        if input == u32::MAX {
+            // The extreme prompt also crosses the automatic summary trigger.
+            // Its auxiliary receipt must not replace the parent step.
+            frames.push(turn(vec![completed(
+                json!([message("msg_summary", "Summarized fixture")]),
+                8,
+                4,
+            )]));
+        }
+        let native = run_with_adapter(kind, frames.clone(), &["--json", "--ephemeral"], 0).await;
+        let native_rows = native.rows();
+        let step = native_rows
+            .iter()
+            .find(|r| r["type"] == "step_finished")
+            .unwrap();
+        assert_eq!(step["model_id"], "test-model");
+        assert_eq!(step["usage"]["input_tokens"], input);
+        assert_eq!(step["usage"]["cache_read_tokens"], read);
+        assert_eq!(step["usage"]["cache_write_tokens"], write);
+        assert_eq!(step["usage"]["output_tokens"], 20);
+
+        let compat = run_with_adapter(kind, frames, &["--format=opencode"], 0).await;
+        let db = SqliteRepository::open_existing(
+            compat.root.path().join("data/opencode-rs/opencode.db"),
+        )
+        .unwrap()
+        .unwrap();
+        let session = db.list_sessions().unwrap().remove(0);
+        let messages = db.load_messages(session.id).unwrap();
+        assert!(messages[1].parts.iter().any(|part| matches!(part,
+            MessagePart::StepMeta { input_tokens, cache_read_tokens, cache_write_tokens, output_tokens: 20, .. }
+              if (*input_tokens, *cache_read_tokens, *cache_write_tokens) == (input, read, write))));
+        let rows = compat.rows();
+        assert_eq!(
+            rows.iter().filter(|r| r["type"] == "step_finish").count(),
+            1
+        );
+        let part = &rows.last().unwrap()["part"];
+        assert_eq!(part["sessionID"], json!(session.id));
+        assert_eq!(part["cost"], step["cost_usd"]);
+        let tokens = &part["tokens"];
+        assert_eq!(
+            tokens,
+            &json!({"input":expected_input,"output":20,"reasoning":0,
+            "cache":{"read":expected_read,"write":expected_write}}),
+            "{kind:?} {input}/{read}/{write}"
+        );
+        let downstream: u64 = [
+            &tokens["input"],
+            &tokens["output"],
+            &tokens["reasoning"],
+            &tokens["cache"]["read"],
+            &tokens["cache"]["write"],
+        ]
+        .into_iter()
+        .map(|n| n.as_u64().unwrap())
+        .sum();
+        assert_eq!(downstream, total);
     }
 }
 

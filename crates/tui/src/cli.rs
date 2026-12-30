@@ -2558,7 +2558,10 @@ async fn execute_run(
         // Once the parent renderer owns the stream, it also owns its only
         // terminal error, including late failures during answer delivery.
         *stage = RunStage::Streaming;
-        renderer.opencode = Some(opencode_json::Stream::new(session.id, args.thinking));
+        renderer.opencode = Some(
+            opencode_json::Stream::new(session.id, args.thinking)
+                .with_adapter(runner.config().provider.name()),
+        );
     }
     renderer.structured = output.schema.is_some();
     if !json && renderer.text.is_none() && !args.yes && !args.stdin && !output.requested() {
@@ -5239,6 +5242,38 @@ mod event_tests {
         let line = String::from_utf8(out).unwrap();
         assert!(!line.contains("hidden-model") && !line.contains("$123"));
         line
+    }
+
+    #[test]
+    fn opencode_cache_accounting_uses_only_the_parent_receipt() {
+        let parent = Uuid::new_v4();
+        let mut stream = opencode_json::Stream::new(parent, false).with_adapter("openai_compat");
+        let mut out = Vec::new();
+        let mut receipt = summary_step(parent, 25, 0.25);
+        if let AgentEvent::StepFinished { usage, .. } = &mut receipt {
+            usage.cache_read_tokens = 12;
+            usage.cache_write_tokens = 3;
+        }
+        stream.handle(&mut out, &receipt).unwrap();
+        stream
+            .handle(&mut out, &summary_step(Uuid::new_v4(), 999, 99.0))
+            .unwrap();
+        stream
+            .finish(&mut out, TurnStopReason::Completed, false)
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&out)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["sessionID"], serde_json::json!(parent));
+        assert_eq!(rows[1]["part"]["cost"], 0.25);
+        assert_eq!(
+            rows[1]["part"]["tokens"],
+            serde_json::json!({
+                "input":10, "output":25, "reasoning":0, "cache":{"read":12, "write":3}
+            })
+        );
     }
 
     #[test]

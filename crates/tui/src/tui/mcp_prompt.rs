@@ -118,6 +118,15 @@ impl List {
             .collect();
     }
 
+    pub(super) fn total(&self) -> usize {
+        self.server.as_ref().map_or(self.rows.len(), |server| {
+            self.rows
+                .iter()
+                .filter(|row| &row.info.server == server)
+                .count()
+        })
+    }
+
     pub(super) fn selection(&self) -> Option<&Binding> {
         self.matches
             .get(self.selected)
@@ -262,7 +271,7 @@ impl Panel {
                     list.query.push_str(text);
                 }
             } else {
-                list.query.pop();
+                super::mcp::erase_filter_grapheme(&mut list.query);
             }
             list.filter();
         }

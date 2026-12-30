@@ -1,6 +1,7 @@
 //! Review the current chat's waiting prompts in memory. Opening the editor
 //! pauses the waiting items. Only a separate, fully reviewed steer can
 //! deliver an item to the already running primary turn.
+pub(super) mod pointer;
 pub(super) mod withdraw;
 
 use super::find::timeline::Page;
@@ -92,6 +93,7 @@ pub struct QueueMenu {
     pub(super) offset: usize,
     pub(super) preview_size: (usize, usize),
     pub(super) painted: Option<Source>,
+    pub(super) pointer: Option<Box<pointer::Frame>>,
     job: Option<u64>,
     pub(super) merge: Option<Box<MergeFrame>>,
     ticket: Option<(Uuid, Source, QueuePlan)>,
@@ -671,6 +673,7 @@ impl AppState {
                     offset: 0,
                     preview_size: (0, 0),
                     painted: None,
+                    pointer: None,
                     job,
                     merge: None,
                     ticket: None,
@@ -1139,6 +1142,7 @@ pub(super) struct Review {
 impl QueueMenu {
     pub(super) fn disarm_steer(&mut self) {
         self.painted = None;
+        self.pointer = None;
         self.merge = None;
         self.ticket = None;
         self.review = None;

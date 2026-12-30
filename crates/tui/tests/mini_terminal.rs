@@ -11,6 +11,8 @@ mod assistant_palette;
 mod model_effort;
 #[path = "mini_terminal/picker_keys.rs"]
 mod picker_keys;
+#[path = "mini_terminal/usage_directory.rs"]
+mod usage_directory;
 
 #[path = "mini_terminal/auth_backup.rs"]
 mod auth_backup;
@@ -8825,6 +8827,68 @@ async fn terminal_busy_steer_keeps_the_visible_line_after_removing_joined_charac
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_queue_pointer_only_highlights_the_painted_prompt_before_a_fresh_restore() {
+    for mini in [true, false] {
+        let (_root, server, mut term, release) = held_queue_turn(mini, "queue-pointer.jsonl").await;
+        if mini {
+            term.wait("Working");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"PRIVATE_FIRST\x11PRIVATE_SECOND\x11\x18q");
+        screen.wait(
+            &mut term,
+            &[
+                "Queued prompts · 2 paused",
+                "› 1  PRIVATE_FIRST",
+                "2  PRIVATE_SECOND",
+                "Prompt 1",
+            ],
+        );
+        let (x, y) = screen
+            .parser
+            .screen()
+            .rows(0, 120)
+            .enumerate()
+            .find_map(|(y, line)| {
+                let (before, _) = line.split_once("2  PRIVATE_SECOND")?;
+                Some((1 + before.chars().count(), 1 + y))
+            })
+            .expect("visible second row");
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
+        screen.wait(
+            &mut term,
+            &["Queued prompts", "› 2  PRIVATE_SECOND", "Prompt 2"],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["1 paused", "PRIVATE_SECOND"],
+            &["Queued prompts"],
+        );
+        term.send(b"_EDIT");
+        screen.wait(&mut term, &["PRIVATE_SECOND_EDIT"]);
+        release.send(()).unwrap();
+        screen.wait(
+            &mut term,
+            &[
+                if mini { "1 step" } else { "Turn complete" },
+                "1 paused",
+                "PRIVATE_SECOND_EDIT",
+            ],
+        );
+        term.shutdown();
+        let sent = server.recorded_requests();
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].body.contains("PRIVATE_"));
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_") && !public.contains("Queued prompts"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_queue_filter_rejects_invalid_queries_until_repaired() {
     for mini in [true, false] {
         let (_root, server, mut term, release) = held_queue_turn(mini, "queue-filter.jsonl").await;
@@ -10129,6 +10193,85 @@ fn terminal_project_worktrees_require_visible_selection_and_return_to_the_same_p
         );
         assert_eq!(db.list_sessions().unwrap(), sessions);
         assert!(branch.join("greeting.txt").is_file());
+    }
+}
+
+#[test]
+fn mcp_search_filtered_edges_and_private_caret_work_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut cmd, session) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        cmd.args(["-s", &session.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        let config = ["CORE_FIRST", "CORE_LAST", "OTHER"]
+            .into_iter()
+            .map(|name| {
+                format!(
+                    "[mcp.servers.{name}]\ntransport='stdio'\nenabled=false\ncommand={}\n",
+                    serde_json::json!(root.join("NEVER_RUN_MCP_PATH")),
+                )
+            })
+            .collect::<String>();
+        fs::write(&paths.global_config, &config).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/mcps\r");
+        screen.wait(
+            &mut term,
+            &[
+                "MCP servers · 3 of 3",
+                "▌Search MCP servers",
+                "Home / End",
+                "› CORE_FIRST",
+            ],
+        );
+        term.send("\x1b[200~core👩‍💻e\u{301}\x1b[201~".as_bytes());
+        screen.wait(&mut term, &["No matching server"]);
+        term.send(b"\x7f\x7f");
+        screen.wait(
+            &mut term,
+            &["MCP servers · 2 of 3", "Filter · core▌", "› CORE_FIRST"],
+        );
+        term.send(b"\x1b[F");
+        screen.wait(&mut term, &["› CORE_LAST"]);
+        term.send(b"\r\x19");
+        screen.check(
+            &mut term,
+            &["Start process · CORE_LAST", "Ctrl+Y Confirm"],
+            &["Filter · core", "Connecting"],
+        );
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["› CORE_LAST", "Filter · core▌"]);
+        term.send(b"\x1b[H");
+        screen.wait(&mut term, &["› CORE_FIRST"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["ready"], &["MCP servers"]);
+        term.send(b"/status mcp\r");
+        screen.wait(
+            &mut term,
+            &["MCP status · Read-only", "▌Search MCP servers"],
+        );
+        term.send(format!("\x1b[200~{}PRIVATE_TAIL\x1b[201~", "x".repeat(100)).as_bytes());
+        screen.wait(
+            &mut term,
+            &["Filter · …", "PRIVATE_TAIL▌", "No matching server"],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["ready"], &["MCP status", "PRIVATE_TAIL"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(session).unwrap(), before);
+        assert_eq!(fs::read_to_string(&paths.global_config).unwrap(), config);
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("NEVER_RUN_MCP_PATH") && !all.contains("Connecting…"));
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PRIVATE_TAIL") && !public.contains("CORE_LAST"));
     }
 }
 
@@ -11710,6 +11853,13 @@ async fn mcp_prompt_guard_browse_fetch_and_send_use_separate_private_frames() {
         screen.wait(&mut term, &["MCP servers", "1 prompt"]);
         term.send(b"\t");
         screen.wait(&mut term, &["MCP prompts", "/demo:review", "Enter insert"]);
+        screen.wait(&mut term, &["▌Search MCP prompts"]);
+        term.send("\x1b[200~review👩‍💻e\u{301}\x1b[201~".as_bytes());
+        screen.wait(&mut term, &["No matching connected MCP prompts"]);
+        term.send(b"\x7f\x7f");
+        screen.wait(&mut term, &["Filter › review▌", "Enter insert"]);
+        term.send(b"\x15");
+        screen.wait(&mut term, &["▌Search MCP prompts"]);
         term.send(format!("\x1b[200~{}X\x1b[201~\r", " ".repeat(128)).as_bytes());
         screen.check(&mut term, &["Filter rejected", "Ctrl+U"], &["Enter insert"]);
         term.send(b"\x15review");

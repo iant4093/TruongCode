@@ -2945,6 +2945,260 @@ mod pointer {
         mouse(host, kind, point, KeyModifiers::NONE).await;
     }
 
+    fn queued_cell(host: &mut Host, needle: &str) -> Point {
+        let screen = paint(host, 110, 26);
+        (0..26)
+            .find_map(|y| {
+                let row = (0..110)
+                    .map(|x| screen[(x, y)].symbol())
+                    .collect::<String>();
+                let (before, _) = row.split_once(needle)?;
+                Some((before.chars().count() as u16, y))
+            })
+            .unwrap_or_else(|| panic!("missing {needle} on queue screen"))
+    }
+
+    #[tokio::test]
+    async fn queued_pointer_highlights_a_filtered_row_and_awaits_a_fresh_key() {
+        for mini in [false, true] {
+            let fixture = TuiFixture::new("http://127.0.0.1:1");
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini.then_some(20);
+            host.state.view.mouse_capture = true;
+            prepare_steer_job(&mut host);
+            for prompt in ["core first", "excluded", "core last"] {
+                queue_text(&mut host, prompt).await;
+            }
+            workspace_shortcut(&mut host, 'q').await;
+            host.handle_terminal_event(Event::Paste("core".into()))
+                .await;
+            queued_cell(&mut host, "Click to highlight · Wheel to scroll");
+            let cell = queued_cell(&mut host, "3  core last");
+            assert!(host
+                .queue_pointer
+                .as_ref()
+                .is_some_and(|p| p.list.is_some() && p.owned(&host)));
+            left(&mut host, Down(Left), cell).await;
+            assert!(
+                matches!(&host.state.overlay,Overlay::Queue(menu) if menu.selection()==Some(0) && menu.matches==[0,2])
+            );
+            assert_eq!(cell, queued_cell(&mut host, "3  core last"));
+            left(&mut host, Up(Left), cell).await;
+            assert!(
+                matches!(&host.state.overlay,Overlay::Queue(menu) if menu.selection()==Some(2) && menu.click_wait)
+            );
+            assert!(host.awaiting_confirmation_frame());
+            for (code, mods) in [
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Delete, KeyModifiers::NONE),
+                (KeyCode::Char('s'), KeyModifiers::CONTROL),
+                (KeyCode::Char('u'), KeyModifiers::CONTROL),
+            ] {
+                physical_key(&mut host, code, mods).await;
+            }
+            assert_eq!(waiting(&host), ["core first", "excluded", "core last"]);
+            assert!(host.state.composer.is_empty());
+            assert_eq!(host.runner.pending_steers(), 0);
+            queued_cell(&mut host, "› 3  core last");
+            // Even a second mouse click may only highlight the row.
+            left(&mut host, Down(Left), cell).await;
+            left(&mut host, Up(Left), cell).await;
+            assert!(host.awaiting_confirmation_frame());
+            assert!(host.state.composer.is_empty());
+            queued_cell(&mut host, "› 3  core last");
+            physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert_eq!(host.state.composer.text(), "core last");
+            assert_eq!(waiting(&host), ["core first", "excluded"]);
+            assert!(!host.state.followups.running(host.session_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_pointer_preview_scroll_is_separate_from_list_navigation() {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        prepare_steer_job(&mut host);
+        let long = (1..=32)
+            .map(|n| format!("LINE_{n:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        queue_text(&mut host, &long).await;
+        queue_text(&mut host, "next").await;
+        workspace_shortcut(&mut host, 'q').await;
+        let preview = queued_cell(&mut host, "Prompt 1 · 1–");
+        let point = (preview.0, preview.1 + 1);
+        left(&mut host, MouseEventKind::ScrollDown, point).await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Queue(menu) if menu.selection()==Some(0) && menu.offset==1 && menu.click_wait)
+        );
+        queued_cell(&mut host, "Prompt 1 · 2–");
+        left(&mut host, MouseEventKind::ScrollUp, point).await;
+        queued_cell(&mut host, "Prompt 1 · 1–");
+        left(&mut host, MouseEventKind::ScrollDown, (0, 0)).await;
+        let first = queued_cell(&mut host, "› 1  LINE_01");
+        left(&mut host, MouseEventKind::ScrollDown, first).await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Queue(menu) if menu.selection()==Some(1) && menu.offset==0 && menu.click_wait)
+        );
+        let next = queued_cell(&mut host, "› 2  next");
+        left(&mut host, MouseEventKind::ScrollUp, next).await;
+        queued_cell(&mut host, "› 1  LINE_01");
+        physical_key(&mut host, KeyCode::Delete, KeyModifiers::NONE).await;
+        paint(&mut host, 110, 26);
+        assert!(host.queue_pointer.is_none());
+        left(&mut host, MouseEventKind::ScrollDown, next).await;
+        left(&mut host, Down(Left), next).await;
+        left(&mut host, Up(Left), next).await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Queue(menu) if menu.deleting && menu.confirmation_visible && menu.selection()==Some(0))
+        );
+        assert!(host.state.composer.is_empty());
+        assert_eq!(waiting(&host), [long.as_str(), "next"]);
+    }
+
+    #[tokio::test]
+    async fn queued_pointer_drops_intervening_events_stale_rows_and_changed_owners() {
+        for case in [
+            "drag", "held", "moved", "modifier", "outside", "button", "focus", "resize", "reflow",
+            "narrow", "mini", "off", "owner", "session", "epoch", "job", "archive", "agent",
+            "filter", "reject", "reopened", "revision", "draft",
+        ] {
+            let fixture = TuiFixture::new("http://127.0.0.1:1");
+            let mut host = test_host(&fixture).await;
+            host.state.view.mouse_capture = true;
+            let session = host.session_id;
+            prepare_steer_job(&mut host);
+            queue_text(&mut host, "first").await;
+            queue_text(&mut host, "second").await;
+            workspace_shortcut(&mut host, 'q').await;
+            let cell = queued_cell(&mut host, "2  second");
+            left(&mut host, Down(Left), cell).await;
+            assert!(
+                host.queue_pointer
+                    .as_ref()
+                    .is_some_and(|p| p.pressed == Some(cell)),
+                "{case}"
+            );
+            let mut end = cell;
+            let mut mods = KeyModifiers::NONE;
+            let mut button = Left;
+            match case {
+                "drag" => left(&mut host, Drag(Left), cell).await,
+                "held" => left(&mut host, Down(Left), cell).await,
+                "moved" => left(&mut host, MouseEventKind::Moved, cell).await,
+                "modifier" => mods = KeyModifiers::SHIFT,
+                "outside" => end.0 += 1,
+                "button" => button = Right,
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                    paint(&mut host, 110, 26);
+                    assert!(host.queue_pointer.is_none());
+                    host.handle_terminal_event(Event::FocusGained).await;
+                    paint(&mut host, 110, 26);
+                }
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(110, 26)).await;
+                    paint(&mut host, 110, 26);
+                }
+                "reflow" => {
+                    paint(&mut host, 112, 26);
+                }
+                "narrow" => {
+                    paint(&mut host, 28, 18);
+                    assert!(host.queue_pointer.is_none());
+                }
+                "mini" => host.state.mini_replay = Some(20),
+                "off" => host.state.view.mouse_capture = false,
+                "owner" => host.checkout_owner = Arc::new(()),
+                "session" => host.state.session_id = Some(Uuid::new_v4()),
+                "epoch" => host.state.transcript_epoch += 1,
+                "job" => host.job_seq += 1,
+                "archive" => {
+                    host.runtime
+                        .repository
+                        .set_session_archived(session, true)
+                        .unwrap();
+                }
+                "agent" => {
+                    host.runtime
+                        .repository
+                        .set_session_agent(session, Some("changed"))
+                        .unwrap();
+                }
+                "filter" => {
+                    host.state.handle_paste("first");
+                }
+                "reject" => {
+                    host.handle_terminal_event(Event::Paste("malformed\nquery".into()))
+                        .await;
+                    paint(&mut host, 110, 26);
+                    assert!(host.queue_pointer.is_none());
+                }
+                "reopened" => {
+                    host_key_plain(&mut host, KeyCode::Esc).await;
+                    workspace_shortcut(&mut host, 'q').await;
+                    paint(&mut host, 110, 26);
+                }
+                "revision" => {
+                    let prior = host.state.followups.revision();
+                    host.state.followups.pause();
+                    assert_ne!(host.state.followups.revision(), prior);
+                }
+                "draft" => {
+                    let prior = host.state.followups.revision();
+                    host.state.composer.set_text("changed");
+                    host.state.queue_draft(session, host.job_seq);
+                    // The picker keeps this paused. Even a change to the
+                    // draft alone must interrupt an unfinished click.
+                    assert_eq!(host.state.followups.revision(), prior);
+                    assert_eq!(host.state.composer.text(), "changed");
+                }
+                _ => unreachable!(),
+            }
+            mouse(&mut host, Up(button), end, mods).await;
+            assert!(
+                !matches!(&host.state.overlay,Overlay::Queue(menu) if menu.selection()==Some(1) || menu.review.is_some() || menu.deleting),
+                "{case}"
+            );
+            assert_eq!(host.runner.pending_steers(), 0, "{case}");
+            assert_ne!(host.state.composer.text(), "second", "{case}");
+            assert!(
+                host.state
+                    .followups
+                    .list(session)
+                    .is_some_and(|rows| rows.get(1).is_some_and(|s| s == "second")),
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_pointer_wheel_never_changes_the_prompt_under_a_steer_review() {
+        for mini in [false, true] {
+            let fixture = TuiFixture::new("http://127.0.0.1:1");
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini.then_some(20);
+            host.state.view.mouse_capture = true;
+            prepare_steer_job(&mut host);
+            queue_text(&mut host, "first reviewed").await;
+            queue_text(&mut host, "second untouched").await;
+            workspace_shortcut(&mut host, 'q').await;
+            review_steer(&mut host).await;
+            assert!(host.state.displayed_queue_steer().is_some());
+            left(&mut host, MouseEventKind::ScrollDown, (48, 12)).await;
+            assert!(host.state.displayed_queue_steer().is_some());
+            assert!(
+                matches!(&host.state.overlay,Overlay::Queue(menu) if menu.selection()==Some(0) && menu.review.is_some())
+            );
+            let screen = display(&mut host, 100, 26);
+            assert!(screen.contains("first reviewed") && !screen.contains("second untouched"));
+            assert_eq!(waiting(&host), ["first reviewed", "second untouched"]);
+            assert_eq!(host.runner.pending_steers(), 0);
+            assert!(host.state.composer.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn clicked_pending_steer_reviews_only_the_last_receipt_and_keeps_its_queue_slot() {
         let (_fixture, mut host, endpoint, release) = pending_steers::held_turn().await;
@@ -3049,6 +3303,15 @@ mod pointer {
         ] {
             assert!(!screen.contains(text), "{text} in {screen}");
         }
+        let last = queued_cell(&mut host, "2  last waiting");
+        left(&mut host, Down(Left), last).await;
+        left(&mut host, Up(Left), last).await;
+        queued_cell(&mut host, "› 2  last waiting");
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(host.state.followups.reserved_row(id), Some(slot));
+        assert_eq!(waiting(&host), original);
+        assert!(host.state.composer.is_empty());
+        host_key_plain(&mut host, KeyCode::Up).await;
         host_key_plain(&mut host, KeyCode::Down).await;
         assert!(display(&mut host, 116, 27).contains("› 2  last waiting"));
         for (key, modifiers) in [

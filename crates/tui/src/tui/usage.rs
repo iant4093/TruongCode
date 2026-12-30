@@ -262,15 +262,27 @@ pub(super) fn percent(used: u64, limit: u64) -> String {
     if limit == 0 {
         return "unknown".into();
     }
-    let scaled = used.saturating_mul(100);
+    let used = u128::from(used);
+    let limit = u128::from(limit);
+    let scaled = used * 100;
     if used != 0 && scaled < limit {
         return "<1%".into();
     }
-    let rounded = scaled.saturating_add(limit / 2) / limit;
-    if rounded >= 100 && used < limit {
-        return ">99%".into();
+    let rounded = (scaled + limit / 2) / limit;
+    if rounded == 100 && used != limit {
+        return if used < limit { ">99%" } else { ">100%" }.into();
     }
     format!("{rounded}%")
+}
+
+/// Space in the measured request's model window, independent of the
+/// auto-compaction trigger or the size of the next prompt.
+pub(super) fn window_space(used: u64, limit: u64) -> String {
+    if used > limit {
+        format!("{} over", used - limit)
+    } else {
+        format!("{} left", limit - used)
+    }
 }
 
 impl Step {
@@ -635,10 +647,11 @@ impl AppState {
             let model = if route.limit == 0 {
                 "model limit unknown".to_owned()
             } else {
+                let limit = u64::from(route.limit);
                 format!(
-                    "{} of {} model tokens",
-                    percent(step.context, u64::from(route.limit)),
-                    route.limit
+                    "{} of {limit} model tokens · {}",
+                    percent(step.context, limit),
+                    window_space(step.context, limit)
                 )
             };
             lines.push(format!("Last context · {} tokens · {model}", step.context));
@@ -860,7 +873,7 @@ pub(super) mod tests {
         }
         let details = state.usage_details();
         assert!(details.contains("40000 token trigger · 50000 token budget"));
-        assert!(details.contains("40000 tokens · 20% of 200000 model tokens"));
+        assert!(details.contains("40000 tokens · 20% of 200000 model tokens · 160000 left"));
         assert_eq!(state.total_tokens(), 79999);
         state.workspace_root = "another".into();
         assert!(state.meter().is_none());
@@ -919,8 +932,12 @@ pub(super) mod tests {
         assert_eq!(state.total_tokens(), u64::from(u32::MAX) * 4);
         assert!(!state.meter().unwrap().context.contains('%'));
         assert!(state.usage_details().contains("model limit unknown"));
+        assert!(!state.usage_details().contains(" left"));
         assert_eq!(percent(1, 10000), "<1%");
         assert_eq!(percent(9999, 10000), ">99%");
+        assert_eq!(percent(10001, 10000), ">100%");
+        assert_eq!(percent(u64::MAX - 1, u64::MAX), ">99%");
+        assert_eq!(percent(u64::MAX, u64::MAX), "100%");
         assert_eq!(percent(120, 100), "120%");
     }
 }

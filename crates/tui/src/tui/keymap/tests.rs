@@ -2822,3 +2822,144 @@ fn picker_ctrl_n_keeps_the_checkout_form_and_requires_an_explicit_agent_override
         assert!(matches!(s.overlay,Overlay::Workspaces(ref menu) if menu.checkout.is_some()));
     }
 }
+
+const FOLDER_USAGE: &str = r#"{"keybinds":{"session.cd":"f6","usage.show":"f7","opencode.status":"f3","stats.show":"f4"}}"#;
+
+#[test]
+fn session_cd_only_prepares_the_builtin_on_an_idle_empty_prompt_after_a_fresh_key() {
+    use KeyCode::*;
+    for guard in [
+        "worker",
+        "no-owner",
+        "busy",
+        "cancelling",
+        "hidden",
+        "blur",
+        "picker",
+        "replay",
+        "draft",
+        "clipboard",
+        "shell",
+        "hidden-command",
+        "plain",
+    ] {
+        let mut s = state(FOLDER_USAGE);
+        match guard {
+            "worker" => s.worker_parent = Some(Uuid::new_v4()),
+            "no-owner" => s.session_id = None,
+            "busy" => s.busy = true,
+            "cancelling" => s.cancelling = true,
+            "hidden" => s.overlay = Overlay::Help,
+            "blur" => s.directory_blurred = true,
+            "picker" => s.picker_barrier = true,
+            "replay" => s.history_barrier = true,
+            "draft" => s.composer.set_text("untouched"),
+            "clipboard" => s.clipboard_barrier = true,
+            "shell" => s.user_shell = UserShell::ChangingDirectory,
+            "hidden-command" => s.commands.clear(),
+            _ => {}
+        }
+        let original = s.composer.text();
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            assert!(s
+                .handle_key(KeyEvent::new_with_kind(F(6), NONE, kind), Instant::now())
+                .is_empty());
+            assert_eq!(s.composer.text(), original, "{guard}");
+        }
+        assert!(press(&mut s, F(6), NONE).is_empty(), "{guard}");
+        if guard == "plain" {
+            assert_eq!(s.composer.text(), "/cd ");
+            assert!(s.picker_barrier);
+            assert!(press(&mut s, Enter, NONE).is_empty());
+            assert_eq!(s.composer.text(), "/cd ");
+        } else {
+            assert_eq!(s.composer.text(), original, "{guard}");
+        }
+    }
+}
+
+#[test]
+fn usage_show_keeps_a_multiline_draft_and_a_parked_recall_both_before_and_during_work() {
+    use crate::tui::editor::ProtectedValues;
+    use KeyCode::*;
+    for busy in [false, true] {
+        for recall in [false, true] {
+            let mut s = state(FOLDER_USAGE);
+            s.composer.record_prompt("the saved question");
+            s.composer.set_text("first\nsecond");
+            if recall {
+                let step = KeyEvent::new(Up, NONE);
+                for _ in 0..3 {
+                    if s.composer.has_recall_draft() {
+                        break;
+                    }
+                    assert!(s
+                        .handle_key_with_recall(step, Instant::now(), || Ok(
+                            ProtectedValues::from_values(vec![])
+                        ))
+                        .is_empty());
+                }
+                assert!(s.composer.has_recall_draft());
+                assert_eq!(s.composer.text(), "the saved question");
+                s.picker_barrier = false;
+                assert!(press(&mut s, F(6), NONE).is_empty());
+            } else {
+                assert!(press(&mut s, Left, NONE).is_empty());
+            }
+            s.busy = busy;
+            let before = (s.composer.text(), s.composer.cursor());
+            assert!(press(&mut s, F(7), NONE).is_empty());
+            assert!(
+                matches!(s.overlay, Overlay::UsageHistory(_)),
+                "busy={busy}, recall={recall}"
+            );
+            assert!(press(&mut s, Esc, NONE).is_empty());
+            assert!(s.overlay.is_none());
+            assert_eq!((s.composer.text(), s.composer.cursor()), before);
+            assert_eq!(s.composer.has_recall_draft(), recall);
+            s.picker_barrier = false;
+            assert_eq!(press(&mut s, F(3), NONE), vec![Effect::ShowStatus]);
+        }
+    }
+}
+
+#[test]
+fn folder_and_usage_bindings_preserve_pending_files_and_reject_missing_owners() {
+    use KeyCode::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("pending.png");
+    image::RgbaImage::from_pixel(2, 1, image::Rgba([2, 37, 80, 255]))
+        .save(&path)
+        .unwrap();
+    let mut s = state(FOLDER_USAGE);
+    s.pending_files.append(&path).unwrap();
+    let batch = s.pending_files.batch_id();
+    fs::remove_file(path).unwrap();
+    assert!(press(&mut s, F(6), NONE).is_empty());
+    assert!(s.composer.is_empty() && s.overlay.is_none());
+    assert!(press(&mut s, F(7), NONE).is_empty());
+    assert!(matches!(s.overlay, Overlay::UsageHistory(_)));
+    assert!(press(&mut s, Esc, NONE).is_empty());
+    assert!(s.has_files());
+    assert_eq!(s.pending_files.batch_id(), batch);
+    for guard in [
+        "owner",
+        "worker",
+        "picker",
+        "commands",
+        "cancelling",
+        "blur",
+    ] {
+        let mut t = state(FOLDER_USAGE);
+        match guard {
+            "owner" => t.session_id = None,
+            "worker" => t.worker_parent = Some(Uuid::new_v4()),
+            "picker" => t.picker_barrier = true,
+            "commands" => t.commands.clear(),
+            "cancelling" => t.cancelling = true,
+            _ => t.directory_blurred = true,
+        }
+        assert!(press(&mut t, F(7), NONE).is_empty());
+        assert!(t.overlay.is_none(), "{guard}");
+    }
+}

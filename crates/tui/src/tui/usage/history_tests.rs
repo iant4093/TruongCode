@@ -20,13 +20,8 @@ fn chat() -> AppState {
 }
 
 fn reply(s: &mut AppState, model: &str) -> Uuid {
-    let id = Uuid::new_v4();
-    s.transcript.push(TranscriptEntry::Assistant {
-        message_id: id,
-        text: "visible reply".into(),
-    });
-    s.usage_step(
-        id,
+    measured_reply(
+        s,
         model,
         TokenUsage {
             input_tokens: 20,
@@ -34,8 +29,16 @@ fn reply(s: &mut AppState, model: &str) -> Uuid {
             cache_read_tokens: 10,
             cache_write_tokens: 3,
         },
-        0.1234,
-    );
+    )
+}
+
+fn measured_reply(s: &mut AppState, model: &str, usage: TokenUsage) -> Uuid {
+    let id = Uuid::new_v4();
+    s.transcript.push(TranscriptEntry::Assistant {
+        message_id: id,
+        text: "visible reply".into(),
+    });
+    s.usage_step(id, model, usage, 0.1234);
     id
 }
 
@@ -95,6 +98,139 @@ fn terminal_usage_history_reports_actual_independent_context_and_jumps_without_s
     assert!(state.overlay.is_none());
     assert_eq!(state.pending_jump, Some(0));
     assert_eq!(state.navigation_cursor, Some(0));
+}
+
+#[test]
+fn history_meter_reserves_the_last_cell_and_reports_exact_window_space() {
+    for (tokens, rate, filled, space) in [
+        (1, "<1%", 1, "199999 left"),
+        (100000, "50%", 6, "100000 left"),
+        (184000, "92%", 11, "16000 left"),
+        (199999, ">99%", 11, "1 left"),
+        (200000, "100%", 12, "0 left"),
+        (200001, ">100%", 12, "1 over"),
+        (240000, "120%", 12, "40000 over"),
+    ] {
+        let mut s = crate::tui::usage::tests::bound();
+        measured_reply(
+            &mut s,
+            "metered",
+            TokenUsage {
+                input_tokens: tokens,
+                ..TokenUsage::default()
+            },
+        );
+        assert_eq!(s.meter().unwrap().context, rate);
+        assert!(s
+            .usage_details()
+            .contains(&format!("{rate} of 200000 model tokens · {space}")));
+        s.open_usage_history();
+        let bar = "━".repeat(filled) + &"·".repeat(12 - filled);
+        for (width, height) in [(62, 8), (92, 25)] {
+            let frame = screen(&mut s, width, height);
+            assert!(frame.contains(&format!(" {rate}  {bar}")), "{frame}");
+            assert!(
+                frame.contains(&format!("Context {tokens} / 200000 · {space}")),
+                "{frame}"
+            );
+        }
+    }
+}
+
+#[test]
+fn history_narrow_window_details_keep_the_limit_and_step_selection_on_resize() {
+    let mut s = chat();
+    s.usage.routes.insert(
+        "large".into(),
+        Profile::new("large", ProviderKind::Anthropic, 200000),
+    );
+    reply(&mut s, "cached");
+    measured_reply(
+        &mut s,
+        "large",
+        TokenUsage {
+            input_tokens: 180000,
+            output_tokens: 1000,
+            cache_read_tokens: 3000,
+            ..Default::default()
+        },
+    );
+    s.open_usage_history();
+    for width in [25, 26, 27, 37, 61] {
+        let frame = screen(&mut s, width, 20);
+        let pair = if width < 27 {
+            "Ctx 184000/200000"
+        } else {
+            "Context 184000 / 200000"
+        };
+        assert!(
+            frame.contains(pair) && frame.contains("16000 left"),
+            "{frame}"
+        );
+        assert!(frame.contains("92%") && !frame.contains('━'), "{frame}");
+        assert_eq!(view(&s).selected, 0);
+    }
+    assert!(screen(&mut s, 25, 8).contains("Ctx 184000/200000"));
+    assert!(screen(&mut s, 24, 8).contains("Resize for usage"));
+    key(&mut s, KeyCode::Down);
+    let prior = screen(&mut s, 48, 18);
+    assert!(prior.contains("Context 38 / 100 · 62 left"), "{prior}");
+    key(&mut s, KeyCode::Enter);
+    assert_eq!(s.pending_jump, Some(0));
+}
+
+#[test]
+fn history_keeps_extreme_context_counters_whole_in_a_compact_panel() {
+    let mut s = chat();
+    s.usage.routes.insert(
+        "large".into(),
+        Profile::new("large", ProviderKind::Anthropic, u32::MAX),
+    );
+    measured_reply(
+        &mut s,
+        "large",
+        TokenUsage {
+            input_tokens: u32::MAX,
+            output_tokens: u32::MAX,
+            cache_read_tokens: u32::MAX,
+            cache_write_tokens: u32::MAX,
+        },
+    );
+    s.open_usage_history();
+    let frame = screen(&mut s, 25, 20);
+    assert!(
+        frame.contains("Window 4294967295") && frame.contains("Used 17179869180"),
+        "{frame}"
+    );
+    assert!(screen(&mut s, 26, 8).contains("17179869180/4294967295"));
+}
+
+#[test]
+fn history_never_infers_remaining_space_from_unknown_windows_or_missing_counts() {
+    for (window, input, pair) in [(0, 45, "45 / —"), (200000, 0, "— / 200000")] {
+        let mut s = chat();
+        s.usage.routes.insert(
+            "known".into(),
+            Profile::new("known", ProviderKind::Anthropic, window),
+        );
+        measured_reply(
+            &mut s,
+            "known",
+            TokenUsage {
+                input_tokens: input,
+                ..Default::default()
+            },
+        );
+        s.open_usage_history();
+        for width in [25, 92] {
+            let frame = screen(&mut s, width, 20);
+            assert!(frame.contains(&format!("Context {pair}")), "{frame}");
+            assert!(
+                !frame.contains(" left") && !frame.contains(" over") && !frame.contains('━'),
+                "{frame}"
+            );
+        }
+    }
 }
 
 #[test]

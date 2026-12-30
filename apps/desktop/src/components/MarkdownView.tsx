@@ -21,6 +21,7 @@ import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useR
 import type { FC, MouseEvent, ReactElement, RefObject } from 'react';
 import { enableUiPreviews } from '../lib/uiPreview';
 import { observeCodeBlocks } from '../lib/codeBlocks';
+import { beginSyntaxPointer, discardSyntaxPointer } from '../lib/syntaxPointer';
 import { copyToClipboard } from '../lib/clipboard';
 import {
   bundledLanguage, ensureHighlighter, highlightCode, isHighlighterReady, onThemeRecovery,
@@ -169,11 +170,7 @@ const MarkdownViewImpl: FC<{
       setAppearance({ scope, visible: new Set(visible.current) });
     });
   }, [scope, defer]);
-  useLayoutEffect(() => () => {
-    waiting.current?.();
-    waiting.current = undefined;
-    visible.current = undefined;
-  }, [source]);
+  useLayoutEffect(() => () => { visible.current = undefined; }, [source]);
 
   // A refreshed chat can replace the link callbacks while a grammar or
   // palette repaint is waiting for selection/focus to clear. Rebuild those
@@ -324,6 +321,15 @@ const MarkdownViewImpl: FC<{
     return { rendered, targets, hasSyntax, paged, chips, siblingKey, formulas, pictures, imageMentions, clips, pending: [...missing].sort().join(' ') };
   }, [text, renderOptions, mermaid, uiPreviews, defer, inlineSyntax, previewCode, math, imageDocument, navigation?.pictures,
     links, siblingSource, navigation?.workspace, navigation?.sessionId]);
+
+  useLayoutEffect(() => {
+    const node = root.current;
+    return () => {
+      waiting.current?.();
+      waiting.current = undefined;
+      discardSyntaxPointer(node);
+    };
+  }, [source, siblingKey]);
 
   useLayoutEffect(() => {
     if (root.current && formulas?.entries.length) return observeFormulas(root.current, formulas.entries);
@@ -498,6 +504,7 @@ const MarkdownViewImpl: FC<{
   // separately in `lib/mermaid.ts`).
   const body = rendered.kind === 'mixed' ? (
       <div key={siblingKey} ref={root} className="md-body" data-find-message-id={findMessageId}
+        onPointerDownCapture={hasSyntax ? beginSyntaxPointer : undefined}
         onClick={handleClick} onAuxClick={handleClick}>
         {rendered.segments.map((segment, index) =>
           segment.kind === 'markdown' ? (
@@ -522,6 +529,7 @@ const MarkdownViewImpl: FC<{
       ref={root}
       className="md-body"
       data-find-message-id={findMessageId}
+      onPointerDownCapture={hasSyntax ? beginSyntaxPointer : undefined}
       onClick={handleClick}
       onAuxClick={handleClick}
       dangerouslySetInnerHTML={{ __html: rendered.html }}

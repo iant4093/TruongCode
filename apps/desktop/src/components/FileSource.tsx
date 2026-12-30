@@ -6,6 +6,7 @@ import type { LinkedLines, SourceFind } from '../lib/fileFindMemory';
 import type { FindOverlayRect } from '../lib/findDom';
 import { reviewLanguageForPath, tokenizeLines } from '../lib/reviewHighlight';
 import { HighlightedLine, useCodeHighlight } from './CodeTokens';
+import { beginSyntaxPointer, useSyntaxPaint } from '../lib/syntaxPointer';
 import { fileQuoteDetail, MAX_FILE_CONTEXT_CHARS, type QuoteDraft } from '../lib/messageQuotes';
 import { currentSourceComment, type SourceComment, type SourceCommentActions } from '../lib/sourceComments';
 import { SourceComments, useSourceFingerprint } from './SourceComments';
@@ -383,9 +384,12 @@ export function FileSource({
       ? reviewLanguageForPath(file.path) : null,
   [file.content.length, file.path, lines]);
   const { highlightReady, appearanceTick } = useCodeHighlight(language);
+  const highlightable = !!language && !suspended;
+  const source = useMemo(() => highlightable ? Symbol() : null, [highlightable, file]);
+  const paint = useSyntaxPaint(root, source, highlightReady, appearanceTick, 'press');
   const tokens = useMemo(
-    () => highlightReady && language ? tokenizeLines(lines, language) : null,
-    [lines, language, highlightReady, appearanceTick],
+    () => paint.ready && language ? tokenizeLines(lines, language) : null,
+    [lines, language, paint],
   );
   const [selection, setSelection] = useState<SourceRange | null>(null);
   const [editingComment, setEditingComment] = useState(false);
@@ -686,6 +690,11 @@ export function FileSource({
         <div ref={root} className={wrapLines ? 'file-viewer-code is-wrapped' : 'file-viewer-code'}
           role="region" aria-label={'Contents of ' + file.path} aria-description={reference}
           data-source-column={column}
+          onPointerDownCapture={event => {
+            if (source && event.target instanceof Element && event.target.closest('.file-viewer-text')) {
+              beginSyntaxPointer(event);
+            }
+          }}
           tabIndex={0} onMouseDown={(event) => {
             if ((event.target as Element).closest('.file-viewer-text')) setSelection(null);
           }}>

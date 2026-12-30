@@ -16,10 +16,30 @@ function reading(details: UsageDetails): string {
   const { last, fraction, changed, used } = details;
   if (last.status === 'compacted') return 'Context compacted. Waiting for the next model response.';
   if (changed) return 'Model changed. Waiting for a new context reading.';
+  if (last.status === 'measured' && last.uncertain) return 'Context usage is uncertain because input may include cached tokens.';
   if (used === null) return 'Context usage has not been reported.';
   if (fraction === null) return count(used) + ' tokens in the last context';
-  const percent = fraction > 0 && fraction < 0.01 ? '<1' : String(Math.min(100, Math.floor((used * 100) / details.limit)));
+  if (used > details.limit) {
+    const over = used - details.limit;
+    return count(over) + (over === 1 ? ' token' : ' tokens') + ' over the context limit';
+  }
+  const percent = fraction > 0 && fraction < 0.01 ? '<1' : String(Math.floor((used * 100) / details.limit));
   return percent + '% of context used';
+}
+
+function tokenSummary({ counts, total }: UsageDetails) {
+  const notes: string[] = [];
+  if (counts.missing) notes.push(count(counts.missing) +
+    (counts.missing === 1 ? ' response has' : ' responses have') + ' incomplete token counts.');
+  if (counts.ambiguousCache) notes.push('Totals exclude cache counts that may already be included in input.');
+  const partial = notes.length > 0;
+  const missing = partial && total === 0;
+  return {
+    partial, note: notes.join(' '),
+    title: count(total) + ' session tokens' + (partial ? ' recorded' : ''),
+    compact: missing ? '—' : formatTokens(total) + (partial ? ' recorded' : ''),
+    value: (n: number) => missing ? 'Unavailable' : count(n),
+  };
 }
 
 function priceSummary({ price, cost }: UsageDetails) {
@@ -59,7 +79,8 @@ export function ContextMeter({ details, open, onOpen }: {
   onOpen: (anchor: HTMLButtonElement) => void;
 }) {
   const price = priceSummary(details);
-  const title = [reading(details), count(details.total) + ' session tokens', price.title, price.note]
+  const tokens = tokenSummary(details);
+  const title = [reading(details), tokens.title, tokens.note, price.title, price.note]
     .filter(Boolean).join(' · ');
   return (
     <button type="button" className="session-usage context-meter tabular" title={title}
@@ -67,7 +88,7 @@ export function ContextMeter({ details, open, onOpen }: {
       onClick={(event) => onOpen(event.currentTarget)}>
       <Ring details={details} />
       <span className="context-price">
-        {formatTokens(details.total)} <span className="session-usage-sep" aria-hidden="true">·</span> {price.compact}
+        {tokens.compact} <span className="session-usage-sep" aria-hidden="true">·</span> {price.compact}
       </span>
     </button>
   );
@@ -95,6 +116,7 @@ export function UsageDialog({ details, entries, turns, onJump, onClose, onCompac
   }, [inspect]);
   const { policy, used, limit, last, changed } = details;
   const price = priceSummary(details);
+  const tokens = tokenSummary(details);
   const estimate = entries.at(-1)?.estimate;
   const trigger = policy?.trigger_tokens;
   const showAuto = trigger !== undefined && trigger !== null && limit > 0;
@@ -132,11 +154,12 @@ export function UsageDialog({ details, entries, turns, onJump, onClose, onCompac
             {used !== null && limit > 0 && (
               <div className="context-capacity">
                 <progress aria-label="Last measured context" max={limit} value={Math.min(used, limit)} />
-                <span className="tabular">{count(used)} of {count(limit)} tokens at the last model step</span>
+                <span className="tabular">{count(used)} of {count(limit)} tokens at the last model step
+                  {used <= limit && ' · ' + count(limit - used) + ' left'}</span>
               </div>
             )}
             {changed && last.status === 'measured' && (
-              <p>Last reading on {details.previousLabel || 'a previous model'} used {count(last.used)} tokens.</p>
+              <p>Last reading on {details.previousLabel || 'a previous model'} used {last.uncertain && 'at least '}{count(last.used)} tokens.</p>
             )}
             {details.limits && <p>
               {limit > 0 && 'Input and output share the ' + count(limit) + '-token context. '}
@@ -151,13 +174,14 @@ export function UsageDialog({ details, entries, turns, onJump, onClose, onCompac
             {limit > 0 && trigger === null && <p>Automatic compaction is off.</p>}
             {estimate?.model === details.active && !changed && <ContextEstimate values={estimate.values} latest />}
             <dl className="context-totals tabular">
-              <div><dt>Session tokens</dt><dd>{count(details.total)}</dd></div>
-              <div><dt>Input including cache</dt><dd>{count(details.input)}</dd></div>
-              <div><dt>Output</dt><dd>{count(details.output)}</dd></div>
-              <div><dt>Cache reads</dt><dd>{count(details.read)}</dd></div>
-              <div><dt>Cache writes</dt><dd>{count(details.written)}</dd></div>
+              <div><dt>{tokens.partial ? 'Recorded tokens' : 'Session tokens'}</dt><dd>{tokens.value(details.total)}</dd></div>
+              <div><dt>{tokens.partial ? 'Recorded input' : 'Input including cache'}</dt><dd>{tokens.value(details.input)}</dd></div>
+              <div><dt>Output</dt><dd>{tokens.value(details.output)}</dd></div>
+              <div><dt>Cache reads</dt><dd>{tokens.value(details.read)}</dd></div>
+              <div><dt>Cache writes</dt><dd>{tokens.value(details.written)}</dd></div>
               <div><dt>{price.label}</dt><dd>{price.value}</dd></div>
             </dl>
+            {tokens.note && <p>{tokens.note}</p>}
             {price.note && <p>{price.note}</p>}
             {details.price.status === 'empty' ? <p>No model usage yet.</p> : (
               <p>Totals use the available reports for this chat. {details.price.bounded &&

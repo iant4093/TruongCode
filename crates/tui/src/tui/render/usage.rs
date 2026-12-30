@@ -6,7 +6,10 @@ use super::{
 };
 use crate::tui::{
     state::format_tokens,
-    usage::history::{History, Sample},
+    usage::{
+        history::{History, Sample},
+        window_space,
+    },
 };
 
 fn bar(sample: &Sample<'_>) -> String {
@@ -14,12 +17,43 @@ fn bar(sample: &Sample<'_>) -> String {
     let Some((used, limit)) = sample.context().zip(sample.window()) else {
         return " ".repeat(LEN as usize);
     };
-    let on = used.min(limit).saturating_mul(LEN).div_ceil(limit);
+    // Round to the nearest cell, reserving empty and full for the endpoints.
+    // Below the limit the numerator is bounded by the model's u32 window.
+    let on = if used == 0 {
+        0
+    } else if used >= limit {
+        LEN
+    } else {
+        ((used * LEN + limit / 2) / limit).clamp(1, LEN - 1)
+    };
     "━".repeat(on as usize) + &"·".repeat((LEN - on) as usize)
 }
 
 fn count(n: Option<u64>) -> String {
     n.map_or_else(|| "—".into(), |v| v.to_string())
+}
+
+fn context_detail(sample: &Sample<'_>, width: usize) -> (String, Option<String>) {
+    let used = sample.context();
+    let limit = sample.window();
+    let space = used.zip(limit).map(|(n, w)| window_space(n, w));
+    let (used, limit) = (count(used), count(limit));
+    let mut context = format!("Context {used} / {limit}");
+    if context.chars().count() > width {
+        context = format!("{used}/{limit}");
+        if context.chars().count() + 4 <= width {
+            context.insert_str(0, "Ctx ");
+        } else if context.chars().count() > width {
+            // Even the two unlabelled counters can exceed 21 columns.
+            return (format!("Window {limit}"), Some(format!("Used {used}")));
+        }
+    }
+    if let Some(space) = &space {
+        if context.chars().count() + 3 + space.len() <= width {
+            return (format!("{context} · {space}"), None);
+        }
+    }
+    (context, space)
 }
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, view: &History, state: &AppState, theme: &Theme) {
@@ -74,33 +108,39 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, view: &History, state: &AppSta
         return;
     };
     let (input, output, read, write) = current.usage();
-    let mut details = vec![
-        format!("{} · {}", current.cost(), current.label()),
-        format!("In {} · Out {output}", count(input)),
-        format!("Cache {read} read · {write} written"),
-        format!(
-            "Context {} / {}",
-            count(current.context()),
-            count(current.window())
-        ),
-    ];
-    if width >= 58 {
-        details = vec![
+    let (context, extra) = context_detail(&current, width);
+    let mut details = if width >= 58 {
+        let cost = current.cost();
+        let summary = if context.chars().count() + 3 + cost.chars().count() <= width {
+            format!("{context} · {cost} · {}", current.label())
+        } else {
+            context
+        };
+        vec![
             format!(
                 "In {} · Out {output} · Cache {read} read / {write} written",
                 count(input)
             ),
-            format!(
-                "Context {} / {} · {} · {}",
-                count(current.context()),
-                count(current.window()),
-                current.cost(),
-                current.label()
-            ),
-        ];
+            summary,
+        ]
+    } else {
+        vec![
+            format!("{} · {}", current.cost(), current.label()),
+            format!("In {} · Out {output}", count(input)),
+            format!("Cache {read} read · {write} written"),
+            context,
+        ]
+    };
+    // Use the spacer for a second context line on narrow terminals without
+    // taking a row from the scrollable step list.
+    if let Some(line) = extra {
+        if height >= 8 || height > details.len() + total + 1 {
+            details.push(line);
+        }
+    } else if height >= 8 {
+        details.insert(0, String::new());
     }
     if height >= 8 {
-        details.insert(0, String::new());
         details.push(
             if width >= 60 {
                 "Visible steps · newest first · Enter to jump · Esc to close"

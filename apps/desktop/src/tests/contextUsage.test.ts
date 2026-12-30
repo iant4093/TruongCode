@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { afterCompaction, contextDetails, emptyContext, measureStep, restoreContext } from '../lib/contextUsage';
+import { CONTEXT_HISTORY_LIMIT } from '../lib/contextHistory';
 import { emptyTotals, totalUsage } from '../lib/ledger';
 import { applyAgentEvent, stateFromSessionDetail, stateFromSnapshot } from '../lib/workbench';
 import type { AgentEvent, SessionDetail } from '../contract';
@@ -10,6 +11,7 @@ const direct = model({ cache_in_input: false });
 const chat = model({ id: 'chat', provider: 'example', context_window: 1000, cache_in_input: true });
 const models = [direct, chat];
 const sample = { input_tokens: 100, output_tokens: 20, cache_read_tokens: 10, cache_write_tokens: 5 };
+const noCounts = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
 const policy = { model_id: chat.id, working_window: 800, trigger_tokens: 640 };
 const finished: AgentEvent = { type: 'step_finished', session_id: SESSION_ID,
   message_id: MESSAGE_ID, step: 1, model_id: chat.id, cost_usd: 0.02, usage: sample };
@@ -163,6 +165,65 @@ describe('last reported context and session totals', () => {
     }));
     const fresh = applyAgentEvent(newBoard, { ...finished, session_id: SESSION_ID_2, cost_usd: 0 });
     expect(fresh.contextHistory.prices).toMatchObject({ priced: 0, unpriced: 1 });
+  });
+
+  it('keeps paid steps without counts distinct from missing prices and rejects a delayed duplicate', () => {
+    const initial = stateFromSnapshot(snapshot({ model_id: chat.id, models, busy: true,
+      running_session_id: SESSION_ID, messages: [userMessage('q', 'Inspect')] }));
+    const noTokens = { ...finished, usage: noCounts, cost_usd: 0.25 };
+    const paid = applyAgentEvent(initial, noTokens);
+    expect(contextDetails(paid.contextHistory, totalUsage(paid.turns), chat.id, models)).toMatchObject({
+      used: null, total: 0, counts: { missing: 1 }, cost: 0.25, price: { status: 'reported' },
+    });
+    const measured = applyAgentEvent(paid, { ...finished, message_id: 'next', step: 2, cost_usd: 0.125 });
+    const repeated = applyAgentEvent(measured, noTokens);
+    expect(repeated).toBe(measured);
+    const details = contextDetails(repeated.contextHistory, totalUsage(repeated.turns), chat.id, models);
+    expect(details).toMatchObject({
+      total: 120, used: 120, counts: { missing: 1 }, cost: 0.375, price: { priced: 2, status: 'reported' },
+    });
+    expect(repeated.contextHistory.entries[0]).toEqual({ kind: 'unreported', order: 1, cost: 0.25 });
+    const distinct = applyAgentEvent(measured, { ...noTokens, step: 3 });
+    expect(distinct.contextHistory.counts.missing).toBe(2);
+    expect(distinct.contextHistory.prices.priced).toBe(3);
+  });
+
+  it('preserves missing and ambiguous count coverage on reload and beyond the chart while respecting ownership', () => {
+    const measures = Array.from({ length: CONTEXT_HISTORY_LIMIT }, (_, i) =>
+      assistantMessage('reply-' + i, [stepMetaPart({ model_id: chat.id })]));
+    const rows = [
+      assistantMessage('missing', []), assistantMessage('missing', []),
+      assistantMessage('recovered', []), assistantMessage('recovered', [stepMetaPart()]),
+      assistantMessage('absent', [stepMetaPart(noCounts)]),
+      assistantMessage('old', [stepMetaPart({ model_id: 'retired' })]),
+      assistantMessage('foreign', [], 1, SESSION_ID_2), ...measures,
+    ];
+    const restored = restoreContext(SESSION_ID, rows, models);
+    expect(restored.entries).toHaveLength(CONTEXT_HISTORY_LIMIT);
+    expect(restored.entries.every(e => e.kind === 'step' && e.model === chat.id)).toBe(true);
+    expect(restored.counts).toEqual({ missing: 2, ambiguousCache: true });
+    expect(restored.prices.missing).toBe(1);
+    expect(afterCompaction(restored).counts).toEqual(restored.counts);
+    expect(restoreContext(SESSION_ID_2, measures, models).counts).toEqual(emptyContext().counts);
+  });
+
+  it('keeps inclusive, disjoint, cache-only and ambiguous routes consistent between live and restored views', () => {
+    for (const catalog of [[direct, { ...chat, id: direct.id }], [{ ...chat, id: direct.id }, direct],
+      [model({ cache_in_input: undefined })], []]) {
+      const live = measureStep(emptyContext(), direct.id, sample, catalog, 'a', 0.125);
+      const restored = restoreContext(SESSION_ID, [assistantMessage('a', [stepMetaPart({ cost_usd: 0.125 })])], catalog);
+      expect(live.entries).toEqual(restored.entries);
+      expect(live.additionalInput).toBe(0);
+      expect(live.counts).toEqual({ missing: 0, ambiguousCache: true });
+      expect(contextDetails(live, emptyTotals(), direct.id, catalog).used).toBeNull();
+      expect(measureStep(emptyContext(), direct.id, { ...sample, input_tokens: 0 }, catalog))
+        .toMatchObject({ additionalInput: 15, counts: { missing: 0, ambiguousCache: false } });
+    }
+    for (const route of models) {
+      const live = measureStep(emptyContext(), route.id, sample, models, 'a');
+      expect(live.counts).toEqual(emptyContext().counts);
+      expect(live.additionalInput).toBe(route.cache_in_input ? 0 : 15);
+    }
   });
 
   it('distinguishes no activity, tokens without a cost, zero price and missing reports', () => {

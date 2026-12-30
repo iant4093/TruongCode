@@ -164,6 +164,16 @@ impl AppState {
             return;
         }
         self.composer.clear();
+        self.show_usage_history(owner);
+    }
+
+    /// Only a typed slash command consumes the composer. Palette entries
+    /// and shortcuts keep the original draft, selection and recall state.
+    pub(in crate::tui) fn show_usage_history(&mut self, owner: Uuid) {
+        if self.session_id != Some(owner) || self.overlay.is_modal() || !self.prompt_available() {
+            return;
+        }
+        self.suppress_repeat = true;
         let quiet = self.quiet_mini();
         let hidden = quiet.then(|| mini::quiet::hidden(self, 0, self.transcript.len()));
         let mut seen = HashSet::new();

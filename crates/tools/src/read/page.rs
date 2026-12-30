@@ -276,18 +276,31 @@ async fn tail_start(
     Ok(total.saturating_sub(usize::try_from(distance).unwrap_or(usize::MAX)) + 1)
 }
 
+pub(super) enum View {
+    Direct,
+    Agent,
+    Column(super::columns::Window),
+}
+
 #[derive(Default)]
 struct Lines {
+    column: Option<super::columns::Window>,
     complete: usize,
     pending: String,
     unfinished: bool,
 }
 
 impl Lines {
-    fn feed(&mut self, text: &str, page: &mut Page) {
+    fn feed(&mut self, text: &str, page: &mut Page) -> Result<(), ToolError> {
         for part in text.split_inclusive('\n') {
             let slice = part.strip_suffix('\n');
-            if page.wants(self.complete + 1) && (!page.agent || self.pending.len() <= BODY_BYTES) {
+            if let Some(column) = &mut self.column {
+                if self.complete + 1 == page.offset {
+                    column.feed(part)?;
+                }
+            } else if page.wants(self.complete + 1)
+                && (!page.agent || self.pending.len() <= BODY_BYTES)
+            {
                 self.pending.push_str(slice.unwrap_or(part));
             }
             self.unfinished = slice.is_none();
@@ -295,11 +308,12 @@ impl Lines {
                 self.end_line(page, true);
             }
         }
+        Ok(())
     }
 
     fn end_line(&mut self, page: &mut Page, newline: bool) {
         self.complete += 1;
-        if page.wants(self.complete) {
+        if self.column.is_none() && page.wants(self.complete) {
             let mut line = self.pending.as_str();
             if newline {
                 line = line.strip_suffix('\r').unwrap_or(line);
@@ -316,7 +330,7 @@ pub(super) async fn text(
     (target, recovered): (&str, Option<&str>),
     offset: i64,
     limit: usize,
-    agent: bool,
+    view: View,
     cancel: &CancellationToken,
 ) -> Result<(ToolOutput, String), ToolError> {
     let start = if offset < 0 {
@@ -326,12 +340,15 @@ pub(super) async fn text(
         usize::try_from(offset)
             .map_err(|_| ToolError::InvalidInput("offset is too large".into()))?
     };
-    let mut page = Page::new(start, limit, agent);
+    let mut page = Page::new(start, limit, !matches!(view, View::Direct));
     if let Some(name) = recovered {
         page.content = format!("[Read matching workspace path {}]\n", json!(name));
         page.layout.notice_bytes = page.content.len();
     }
     let mut lines = Lines::default();
+    if let View::Column(window) = view {
+        lines.column = Some(window);
+    }
     let mut hash = blake3::Hasher::new();
     let mut n = chunk.len();
     let mut file = file.take(len.saturating_sub(n as u64));
@@ -361,7 +378,7 @@ pub(super) async fn text(
             }
             Err(_) => return Err(invalid()),
         };
-        lines.feed(valid, &mut page);
+        lines.feed(valid, &mut page)?;
         let end = valid.len();
         let carry = n - end;
         chunk.copy_within(end..n, 0);
@@ -386,10 +403,12 @@ pub(super) async fn text(
     if lines.unfinished {
         lines.end_line(&mut page, false);
     }
-    Ok((
-        page.finish(target, lines.complete, false),
-        hash.finalize().to_hex().to_string(),
-    ))
+    let output = if let Some(window) = lines.column {
+        window.finish(target, start, lines.complete)?
+    } else {
+        page.finish(target, lines.complete, false)
+    };
+    Ok((output, hash.finalize().to_hex().to_string()))
 }
 
 #[cfg(test)]
@@ -410,7 +429,7 @@ mod tests {
                 ("log", None),
                 offset,
                 10,
-                true,
+                super::View::Agent,
                 &token,
             )
             .await
@@ -424,7 +443,7 @@ mod tests {
                     ("log", None),
                     offset,
                     10,
-                    true,
+                    super::View::Agent,
                     &token
                 )
                 .await,
