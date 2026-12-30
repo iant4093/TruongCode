@@ -4,15 +4,17 @@ import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
 interface Choice<T> {
   index: number;
   row: T;
+  manual?: boolean;
 }
 
 /** Only the filter can activate a keyboard choice. A new filter or a fresh
  * open can seed the first row. Neither scrolling nor a late render can. */
 export function useOutlineSelection<T extends object>(
   active: boolean, panel: RefObject<HTMLDivElement | null>, rows: readonly T[], query: string,
-  choose: (row: T) => void, paging = false,
+  choose: (row: T) => void,
 ) {
   const list = useRef<HTMLDivElement>(null);
+  const composing = useRef(false);
   const pressed = useRef<(Choice<T> & { node: HTMLElement; box: DOMRect }) | null>(null);
   // undefined seeds the first choice, null waits for deliberate reselection.
   const [choice, setChoice] = useState<Choice<T> | null>();
@@ -32,8 +34,22 @@ export function useOutlineSelection<T extends object>(
     return selected >= 0 && item?.dataset.choiceIndex === String(selected) && optionInView(item, true, panel.current);
   }
 
+  // Remap only across an intentional edit in this same filter. The
+  // underlying objects distinguish duplicate names, locations and titles.
+  // Changes to the document itself still require an exact positional match.
+  function refine(nextRows: () => readonly T[]) {
+    pressed.current = null;
+    if (!choice?.manual) return reset();
+    if (!visible()) return clear();
+    const index = nextRows().indexOf(choice.row);
+    setChoice(index < 0 ? undefined : { ...choice, index });
+  }
+
   useLayoutEffect(() => {
-    if (!active) return reset();
+    if (!active) {
+      composing.current = false;
+      return reset();
+    }
     if (choice && selected < 0) return clear();
     if (choice === undefined && selected >= 0) setChoice({ index: selected, row: rows[selected] });
   }, [active, choice, selected, rows]);
@@ -65,11 +81,12 @@ export function useOutlineSelection<T extends object>(
   }, [active, panel, rows, selected]);
 
   function keyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (!active || !rows.length || event.nativeEvent.isComposing || event.keyCode === 229 ||
+    if (!active || !rows.length || composing.current || event.nativeEvent.isComposing || event.keyCode === 229 ||
         event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        event.getModifierState('AltGraph') ||
         document.activeElement !== event.currentTarget || event.currentTarget.value !== query) return;
     const { key } = event;
-    const page = paging && (key === 'PageDown' || key === 'PageUp');
+    const page = key === 'PageDown' || key === 'PageUp';
     let next: number;
     if (key === 'ArrowDown' || key === 'ArrowUp' || page) {
       const step = key === 'ArrowDown' || key === 'PageDown' ? 1 : -1;
@@ -78,7 +95,7 @@ export function useOutlineSelection<T extends object>(
         if (next < 0) next = step === 1 ? 0 : rows.length - 1;
       } else next = page ? Math.max(0, Math.min(rows.length - 1, selected + 8 * step))
         : (selected + step + rows.length) % rows.length;
-    } else if (paging && !query && (key === 'Home' || key === 'End')) {
+    } else if (!query && (key === 'Home' || key === 'End')) {
       next = key === 'Home' ? 0 : rows.length - 1;
     } else if (key === 'Enter') {
       event.preventDefault();
@@ -90,7 +107,7 @@ export function useOutlineSelection<T extends object>(
     event.preventDefault();
     event.stopPropagation();
     pressed.current = null;
-    setChoice({ index: next, row: rows[next] });
+    setChoice({ index: next, row: rows[next], manual: true });
   }
 
   function option(index: number) {
@@ -124,5 +141,11 @@ export function useOutlineSelection<T extends object>(
     };
   }
 
-  return { selected, list, reset, option, field: { onKeyDown: keyDown, onBlur: clear } };
+  return { selected, list, refine, option, field: {
+    'aria-keyshortcuts': 'ArrowUp ArrowDown PageUp PageDown Enter' + (query ? '' : ' Home End'),
+    onKeyDown: keyDown,
+    onCompositionStart: () => { composing.current = true; pressed.current = null; },
+    onCompositionEnd: () => { composing.current = false; },
+    onBlur: () => { composing.current = false; clear(); },
+  } };
 }

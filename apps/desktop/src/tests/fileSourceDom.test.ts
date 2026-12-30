@@ -2,10 +2,13 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FileSource, type FileContextActions } from '../components/FileSource';
+import { FileSource, type FileContextActions, type FileSelectionCommand } from '../components/FileSource';
 import type { WorkspaceFileContent } from '../contract';
+import { searchFile } from '../lib/fileSearch';
+import type { SourceEscape } from '../lib/fileViewerKeys';
 import { effectiveKeymap, resolveKeymapAction } from '../lib/keymap';
 import { sourceFingerprint } from '../lib/sourceComments';
+import { FLAT_SOURCE_LINES, SOURCE_GROUP_SIZE } from '../lib/sourceRanges';
 import {
   addMessageQuote, composePromptWithQuotes, removeMessageQuote, type QuoteDraft,
 } from '../lib/messageQuotes';
@@ -52,6 +55,197 @@ afterEach(() => {
 });
 
 describe('Visual source references', () => {
+  it('rechecks the live read before running a retained range command, shortcut or button', () => {
+    container.classList.add('file-viewer-panel');
+    const requests = vi.fn<(request: FileSelectionCommand | null) => void>();
+    let owner = 1;
+    let pending = false;
+    const display = (id: number, readRevision: number) => act(() => root.render(createElement(FileSource, {
+      file, readRevision, currentSource: () => owner === id, commentsReady: () => !pending,
+      onSelectionCommands: requests, context: {
+        ...context, commands: { shortcut: 'F2', matches: e => e.key === 'F2', current: () => true },
+      },
+    })));
+    const choose = () => {
+      act(() => { line(1).focus(); line(1).click(); });
+      const event = new KeyboardEvent('keydown', { key: 'F2', bubbles: true, cancelable: true });
+      act(() => { line(1).dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+      const command = requests.mock.calls.at(-1)![0]!;
+      expect(command.current()).toBe(true);
+      return command;
+    };
+    display(1, 1);
+    const old = choose();
+    const button = attach();
+    // The request begins synchronously before the pending render commits.
+    pending = true;
+    expect(old.current()).toBe(false);
+    old.add();
+    act(() => button.click());
+    expect(shortcut().defaultPrevented).toBe(false);
+    expect(add).not.toHaveBeenCalled();
+    display(1, 1);
+    expect(button.disabled).toBe(true);
+    pending = false;
+    display(1, 2);
+    expect(document.activeElement).toBe(line(1));
+    expect(attach().disabled).toBe(true);
+    expect(button.isConnected).toBe(false);
+    const replacement = choose();
+    old.add();
+    act(() => button.click());
+    expect(add).not.toHaveBeenCalled();
+    owner = 2;
+    display(2, 2);
+    expect(attach().disabled).toBe(true);
+    expect(line(1).getAttribute('aria-pressed')).toBe('false');
+    expect(replacement.current()).toBe(false);
+    replacement.add();
+    expect(add).not.toHaveBeenCalled();
+    const fresh = choose();
+    old.add();
+    replacement.add();
+    expect(add).not.toHaveBeenCalled();
+    fresh.add();
+    expect(add).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ detail: 'src/a.rs:1', text: 'outside' }));
+  });
+
+  it('releases only the current source selection, even if the next owner displays identical bytes', () => {
+    const sourceEscape: { current: SourceEscape | null } = { current: null };
+    let owner = 1;
+    const display = (id: number) => act(() => root.render(createElement(FileSource, {
+      file, context, sourceEscape, currentSource: () => owner === id,
+    })));
+    display(1);
+    const first = line(1);
+    first.focus();
+    act(() => first.click());
+    function escape(target: HTMLElement, handle = sourceEscape.current!) {
+      const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      target.addEventListener('keydown', e => { handle(e); }, { once: true });
+      act(() => { target.dispatchEvent(event); });
+      return event.defaultPrevented;
+    }
+    const stale = sourceEscape.current!;
+    owner = 2;
+    expect(escape(first)).toBe(false);
+    expect(first.getAttribute('aria-pressed')).toBe('true');
+    display(2);
+    expect(escape(first)).toBe(false);
+    act(() => first.click());
+    expect(escape(first, stale)).toBe(false);
+    expect(first.getAttribute('aria-pressed')).toBe('true');
+    expect(escape(line(2))).toBe(false);
+    expect(first.getAttribute('aria-pressed')).toBe('true');
+    expect(escape(first)).toBe(true);
+    expect(first.getAttribute('aria-pressed')).toBe('false');
+    expect(add).not.toHaveBeenCalled();
+    act(() => root.render(null));
+    expect(sourceEscape.current).toBeNull();
+  });
+
+  it('clears only native text inside a focused read-only source', () => {
+    const sourceEscape: { current: SourceEscape | null } = { current: null };
+    act(() => root.render(createElement(FileSource, { file, sourceEscape, currentSource: () => true })));
+    const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+    const cells = code.querySelectorAll('code');
+    const other = container.appendChild(document.createTextNode('other'));
+    const selection = document.getSelection()!;
+    code.focus();
+    code.addEventListener('keydown', e => { sourceEscape.current!(e); });
+    const escape = () => {
+      const event = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true });
+      act(() => { code.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    selection.setBaseAndExtent(cells[0], 0, other, 2);
+    expect(escape()).toBe(false);
+    expect(selection.focusNode).toBe(other);
+    selection.setBaseAndExtent(cells[1], cells[1].childNodes.length, cells[0], 0);
+    expect(escape()).toBe(true);
+    expect(selection.isCollapsed).toBe(true);
+    expect(document.activeElement).toBe(code);
+    expect(escape()).toBe(false);
+    other.remove();
+  });
+
+  it.each([600, FLAT_SOURCE_LINES + 1])('pins only nearby rows or groups without rebuilding %i source lines', count => {
+    const source = { ...file, path: 'rows.txt', content: Array(count).fill('source').join('\n') };
+    const watched: Element[] = [];
+    const disconnect = vi.fn();
+    let nearby!: (target: Element, visible: boolean) => void;
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(notify: (entries: Partial<IntersectionObserverEntry>[]) => void, options: IntersectionObserverInit) {
+        expect(options.root).toBe(container.querySelector('.file-viewer-code-wrap'));
+        nearby = (target, isIntersecting) => notify([{ target, isIntersecting }]);
+      }
+      disconnect = disconnect;
+      observe(row: Element) { watched.push(row); }
+    });
+    try {
+      render(source);
+      const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+      const first = code.firstElementChild!;
+      expect(code.hasAttribute('data-gutter-window')).toBe(true);
+      expect(watched).toHaveLength(count <= FLAT_SOURCE_LINES ? count : Math.ceil(count / SOURCE_GROUP_SIZE));
+      expect(watched[0]).toBe(first);
+      const button = line(1);
+      act(() => button.click());
+      nearby(first, true);
+      expect(first.hasAttribute('data-gutter-pin')).toBe(true);
+      nearby(first, false);
+      expect(first.hasAttribute('data-gutter-pin')).toBe(false);
+      expect(line(1)).toBe(button);
+      expect(button.getAttribute('aria-pressed')).toBe('true');
+      render(file);
+      expect(code.hasAttribute('data-gutter-window')).toBe(false);
+      expect(disconnect).toHaveBeenCalledOnce();
+      nearby(first, true);
+      expect(first.hasAttribute('data-gutter-pin')).toBe(false);
+      expect(attach().disabled).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([38, 46])('reveals a Find hit behind the %ipx gutter without moving a passive or visible match', width => {
+    const source = { ...file, content: 'x'.repeat(100) + 'needle' + 'y'.repeat(100) };
+    render(source);
+    const frame = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+    const zoom = 1.25;
+    const view = new DOMRect(100, 110, 480, 200);
+    const gutter = new DOMRect(view.left, 130, width * zoom, 20);
+    Object.defineProperty(frame, 'offsetWidth', { value: view.width / zoom });
+    frame.getBoundingClientRect = () => view;
+    line(1).getBoundingClientRect = () => gutter;
+    frame.scrollLeft = 300;
+    const hit = () => new DOMRect(125 + (300 - frame.scrollLeft) * zoom, 130, 60, 20);
+    const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect');
+    Object.defineProperty(Range.prototype, 'getBoundingClientRect', { configurable: true, value: hit });
+    try {
+      const hits = searchFile([source.content], 'needle');
+      const show = (passive: boolean) => act(() => root.render(createElement(FileSource, {
+        file: source, context, find: { hits, current: 0, passive },
+      })));
+      show(true);
+      expect(frame.scrollLeft).toBe(300);
+      expect(hit().left).toBeLessThan(gutter.right);
+      show(false);
+      expect(hit().left).toBeGreaterThan(gutter.right);
+      expect(hit().right).toBeLessThan(view.right);
+      frame.scrollLeft += 12;
+      const moved = frame.scrollLeft;
+      show(false);
+      expect(frame.scrollLeft).toBe(moved);
+      expect(frame.scrollTop).toBe(0);
+      expect(attach().disabled).toBe(true);
+    } finally {
+      if (original) Object.defineProperty(Range.prototype, 'getBoundingClientRect', original);
+      else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
+    }
+  });
+
   function show(initialLine: number, initialEndLine: number, source = file, suspended = false) {
     act(() => root.render(createElement(FileSource, { initialLine, initialEndLine, file: source, context, suspended })));
   }

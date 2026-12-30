@@ -8,6 +8,8 @@ export interface ExpandedVideo {
   close: () => void;
 }
 
+export type SourceEscape = (event: KeyboardEvent) => boolean;
+
 interface ViewerKeys {
   panel: RefObject<HTMLDivElement | null>;
   onClose: () => void;
@@ -17,6 +19,7 @@ interface ViewerKeys {
   expandedVideo?: RefObject<ExpandedVideo | null>;
   exitFullscreen?: () => void;
   handleFind?: (event: KeyboardEvent) => boolean;
+  sourceEscape?: RefObject<SourceEscape | null>;
 }
 
 /** Keep file navigation and the focus trap live during the first import,
@@ -47,6 +50,9 @@ export function useFileViewerKeys(options: ViewerKeys) {
         if (current.handleFind?.(event)) return;
       }
       if (event.key === 'Escape') {
+        const cancelComment = current.panel.current?.querySelector<HTMLButtonElement>('[data-source-cancel]');
+        if (!event.repeat && !video && !current.fullscreen && !cancelComment &&
+            current.sourceEscape?.current?.(event)) return;
         event.preventDefault();
         event.stopPropagation();
         if (event.repeat) return;
@@ -58,7 +64,6 @@ export function useFileViewerKeys(options: ViewerKeys) {
           current.exitFullscreen?.();
           return;
         }
-        const cancelComment = current.panel.current?.querySelector<HTMLButtonElement>('[data-source-cancel]');
         if (cancelComment) cancelComment.click();
         else current.onClose();
         return;

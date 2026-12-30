@@ -194,10 +194,21 @@ pub(super) fn draw(
         } else {
             "output snapshot"
         };
-        lines.push(Line::styled(
-            format!("{} · {} · {heading_text}", row.key.id, row.label()),
-            heading,
-        ));
+        let mut title = format!("{} · {}", row.key.id, row.label());
+        if let Some(outcome) = row.outcome() {
+            title.push_str(" · ");
+            title.push_str(&outcome);
+        }
+        // Preserve the entire ID and numeric result at the minimum width.
+        // The snapshot suffix may shorten, never the last digit of a code.
+        let room = width.saturating_sub(Span::raw(&title).width() + 3);
+        if heading_text.len() <= room {
+            title.push_str(" · ");
+            title.push_str(heading_text);
+        } else if room >= "snapshot".len() {
+            title.push_str(" · snapshot");
+        }
+        lines.push(Line::styled(title, heading));
         let controls = if following {
             "↑ pauses"
         } else if row.can_stop() && menu.focused {
@@ -229,7 +240,16 @@ pub(super) fn draw(
             heading,
         ));
     } else {
-        lines.push(Line::styled("Shell ID       State       Elapsed", heading));
+        // A shell ID occupies eleven cells, the longest state nine and
+        // "signal " plus a positive i32 at most seventeen.
+        let elapsed = if width >= 49 { "Elapsed" } else { "Age" };
+        lines.push(Line::styled(
+            format!(
+                "  {:<11} {:<9} {:<17} {elapsed}",
+                "Shell ID", "State", "Result"
+            ),
+            heading,
+        ));
         let top = menu.selected.saturating_sub(page - 1);
         for (i, row) in menu.rows.iter().enumerate().skip(top).take(page) {
             let (prefix, style) = if menu.selected == i {
@@ -244,9 +264,10 @@ pub(super) fn draw(
                 (" ", theme.base())
             };
             let text = format!(
-                "{prefix} {:<12} {:<11} {}s",
+                "{prefix} {:<11} {:<9} {:<17} {}s",
                 row.key.id,
                 row.label(),
+                row.outcome().unwrap_or_default(),
                 row.elapsed_ms / 1000
             );
             lines.push(Line::from(Span::styled(

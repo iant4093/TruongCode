@@ -141,11 +141,12 @@ export function useFileOutline({
     }
   }
 
-  const rows = useMemo(() => {
+  function filtered(value: string) {
     const list = panel?.result?.symbols ?? [];
-    const text = query.trim().toLowerCase();
+    const text = value.trim().toLowerCase();
     return text ? list.filter(row => (row.name + ' ' + row.kind.replaceAll('_', ' ')).toLowerCase().includes(text)) : list;
-  }, [panel?.result, query]);
+  }
+  const rows = useMemo(() => filtered(query), [panel?.result, query]);
   function choose(row: FileSymbol) {
     if (!open || !panel.current() || !available() || !rows.includes(row)) return;
     close(false);
@@ -177,7 +178,11 @@ export function useFileOutline({
               autoComplete="off" spellCheck={false} placeholder="Filter file symbols" maxLength={192}
               role="combobox" aria-expanded="true" aria-controls={id + '-list'} aria-autocomplete="list"
               aria-activedescendant={rows[index] ? id + '-' + index : undefined} value={query}
-              onChange={event => { setQuery(event.target.value); selection.reset(); }}
+              onChange={event => {
+                const value = event.target.value;
+                selection.refine(() => filtered(value));
+                setQuery(value);
+              }}
               {...selection.field} />
           ) : <strong>File symbols</strong>}
           <button type="button" ref={dismiss} className="icon-button"

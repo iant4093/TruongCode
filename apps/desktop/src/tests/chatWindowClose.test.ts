@@ -189,6 +189,36 @@ it('does not discard a sending prompt and leaves a failed send reviewable', asyn
   expect(host.send).toHaveBeenCalledOnce();
 });
 
+it.each(['', '文字'])('releases only a removed field’s composition after busy (pre-edit %s)', async preedit => {
+  const original = field();
+  original.focus();
+  await act(async () => { original.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  if (preedit) await edit(preedit);
+  const refresh = async (snapshot: ChatWindowSnapshot) => {
+    host.read.mockResolvedValueOnce(snapshot);
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+  };
+  await refresh({ ...data, send_token: null, busy: true });
+  expect(field()).toBe(preedit ? original : null);
+  await refresh({ ...data, send_token: MESSAGE_ID_2 });
+  if (preedit) {
+    expect(field()).toBe(original);
+    expect(field().value).toBe(preedit);
+    await key('Enter');
+    await key('w', { metaKey: true });
+    expect(host.send).not.toHaveBeenCalled();
+    expect(choices()).toEqual([]);
+    await act(async () => { original.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  } else {
+    expect(field()).not.toBe(original);
+    await edit('First edit');
+  }
+  await key('w', { metaKey: true });
+  expect(choices()).toEqual(['close']);
+  await key('Enter');
+  expect(host.send.mock.calls).toEqual([[{ token: MESSAGE_ID_2, text: preedit || 'First edit' }]]);
+});
+
 it('does not lose a composition commit while the automatic Keep reply is in flight', async () => {
   await edit('before');
   let resolve!: (ok: boolean) => void;

@@ -935,6 +935,29 @@ describe('MCP prompt slash commands (T57)', () => {
     expect(parseMcpPromptArguments("don't 'unfinished")).toEqual(["don't", 'unfinished']);
   });
 
+  it('ignores syntax inside an approved filename and still validates every quote outside it', () => {
+    const label = '🗂/Ada "draft" and O\'Neil.rs#7-10';
+    const linked = '@' + label;
+    const check = (raw: string) => {
+      const draft = '/demo:review\t' + raw + ' \n';
+      const match = matchMcpPromptDraft(draft, [mcpPrompt()], [{
+        id: 'a', name: label, media_type: 'text/plain', data: '', size: 0,
+        mentions: [{ start: draft.indexOf(linked), label }],
+      }])!;
+      expect(match.rawArgs).toBe(raw);
+      return validateMcpPromptDraft(match);
+    };
+    expect(check(linked).arguments).toEqual({ topic: linked });
+    expect(check('"' + linked + '"\u00a0"two words"').arguments).toEqual({ topic: linked, style: 'two words' });
+    expect(check("[Image 1]\t'" + linked + "'").arguments).toEqual({ topic: '[Image 1]', style: linked });
+    for (const raw of [linked + ' "unfinished', '"' + linked, linked + " 'a'b", "'" + linked + "'tail"]) {
+      expect(check(raw), raw).toMatchObject({
+        ok: false, arguments: {}, error: 'Close each quoted argument and leave a space between values.',
+      });
+    }
+    expect(reviewed('@Report Notes.rs').arguments).toEqual({ topic: '@Report', style: 'Notes.rs' });
+  });
+
   it('preserves literal paths, contractions and deliberate empty and quoted values for delivery', () => {
     for (const [raw, topic, style] of [
       [`don't "Ada's notes"`, "don't", "Ada's notes"],

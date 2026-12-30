@@ -46,13 +46,14 @@ export function useReaderOutline({ file, current, watch, scope, blocked, finding
   const resize = useRef<{ root: HTMLElement; restore?: () => void } | null>(null);
   const available = !!owner && !blocked && !finding && visible;
   const root = available && contents?.owner === owner ? contents.root : null;
-  const rows = useMemo(() => {
-    const needle = query.trim().toLowerCase();
+  function filtered(value: string) {
+    const needle = value.trim().toLowerCase();
     if (!root || !contents) return [];
     return needle ? contents.index.rows.filter(row =>
       '#' + row.number === needle || row.label.toLowerCase().includes(needle)) : contents.index.rows;
-  }, [contents, query, root]);
-  const selection = useOutlineSelection(!!root, panel, rows, query, choose, true);
+  }
+  const rows = useMemo(() => filtered(query), [contents, query, root]);
+  const selection = useOutlineSelection(!!root, panel, rows, query, choose);
   const selected = selection.selected;
 
   function close(restore = false) {
@@ -172,7 +173,11 @@ export function useReaderOutline({ file, current, watch, scope, blocked, finding
             placeholder="Filter headings or #number" autoComplete="off" spellCheck={false} maxLength={192}
             role="combobox" aria-expanded="true" aria-controls={id + '-list'} aria-autocomplete="list"
             aria-activedescendant={rows[selected] ? id + '-' + selected : undefined} value={query}
-            onChange={event => { setQuery(event.target.value); selection.reset(); }}
+            onChange={event => {
+              const value = event.target.value;
+              selection.refine(() => filtered(value));
+              setQuery(value);
+            }}
             {...selection.field} />
           <button type="button" className="icon-button" aria-label="Close document headings"
             title="Close document headings" onClick={() => close(true)}><X size={14} aria-hidden="true" /></button>

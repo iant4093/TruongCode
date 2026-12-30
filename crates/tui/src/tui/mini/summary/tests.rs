@@ -529,3 +529,174 @@ fn quiet_never_commits_the_tail_of_a_continuation_after_clipping() {
     assert!(shown.contains("Only recent replies shown"));
     assert!(!shown.contains("private-tail") && !shown.contains("prefix"));
 }
+
+fn live_mixed_step() -> (AppState, Uuid) {
+    let mut state = demo();
+    state.set_model("private-model");
+    let id = Uuid::new_v4();
+    let session = state.session_id.unwrap();
+    start(&mut state, 1, "anthropic");
+    state.apply_event(&AgentEvent::TextDelta {
+        session_id: session,
+        message_id: id,
+        delta: "未公開 step answer".into(),
+    });
+    state.apply_event(&AgentEvent::ReasoningDelta {
+        session_id: session,
+        message_id: id,
+        delta: "PRIVATE_THOUGHT".into(),
+    });
+    step(&mut state, id, 1);
+    for call in ["first", "second"] {
+        state.apply_event(&AgentEvent::ToolCallStarted {
+            session_id: session,
+            message_id: id,
+            call_id: call.into(),
+            name: "private_tool".into(),
+            arguments: serde_json::json!({"path":"private_path"}),
+        });
+        state.apply_event(&AgentEvent::ToolCallProgress {
+            session_id: session,
+            call_id: call.into(),
+            delta: "PRIVATE_ACTIVITY".into(),
+        });
+    }
+    (state, id)
+}
+
+const STEP_HINT: &str = "F12 to review this step's reply";
+
+fn step_footer(state: &AppState, width: u16, settled: bool) -> String {
+    crate::tui::mini::footer::Preview::default().draw(state, width, settled, &|| {
+        panic!("Step hint must not request private output")
+    })
+}
+
+#[test]
+fn native_step_reply_is_a_complete_neutral_hint_only_while_the_step_runs() {
+    use crate::tui::display::MiniFooter;
+    let (mut state, id) = live_mixed_step();
+    assert!(state.mini_turn.as_ref().unwrap().current_step(&state, id));
+    for layout in [MiniFooter::Standard, MiniFooter::Detailed] {
+        state.view.mini_footer = layout;
+        for width in [40, 90, 145] {
+            let frame = step_footer(&state, width, false);
+            assert!(
+                frame.contains(STEP_HINT) && frame.contains("Running tool"),
+                "{frame:?}"
+            );
+            assert_eq!(frame.matches("F12").count(), 1);
+            for value in [
+                "未公開",
+                "step answer",
+                "private_tool",
+                "private_path",
+                "PRIVATE_",
+                "Waiting for the current step",
+            ] {
+                assert!(!frame.contains(value));
+            }
+        }
+        assert!(!step_footer(&state, 28, false).contains("F12 to"));
+        assert!(!step_footer(&state, 100, true).contains(STEP_HINT));
+    }
+    state.view.mini_footer = MiniFooter::Compact;
+    assert!(!step_footer(&state, 100, false).contains(STEP_HINT));
+    state.view.mini_footer = MiniFooter::Standard;
+    step(&mut state, Uuid::new_v4(), 2);
+    assert!(!state.mini_turn.as_ref().unwrap().current_step(&state, id));
+    assert!(!step_footer(&state, 100, false).contains(STEP_HINT));
+}
+
+#[test]
+fn native_step_reply_rejects_stale_steps_replayed_cards_and_hidden_views() {
+    for change in [
+        "workspace",
+        "session",
+        "model",
+        "mode",
+        "worker",
+        "epoch",
+        "lag",
+        "finish",
+        "cancel",
+        "quiet",
+        "hidden",
+        "blur",
+        "retry",
+        "job",
+        "wrong reply",
+        "no reply",
+        "blank",
+        "unrelated",
+        "completed",
+        "replayed",
+        "old prefix",
+        "no measurement",
+        "no mini",
+        "pending",
+    ] {
+        let (mut state, id) = live_mixed_step();
+        assert!(step_footer(&state, 100, false).contains(STEP_HINT));
+        let first = state.mini_turn.as_ref().unwrap().first_entry;
+        match change {
+            "workspace" => state.workspace_root = "/other".into(),
+            "session" => state.session_id = Some(Uuid::new_v4()),
+            "model" => state.set_model("changed"),
+            "mode" => state.mode = AgentMode::Plan,
+            "worker" => state.worker_parent = Some(Uuid::new_v4()),
+            "epoch" => state.transcript_epoch += 1,
+            "lag" => state.mini_turn.as_mut().unwrap().missed(),
+            "finish" => state
+                .mini_turn
+                .as_mut()
+                .unwrap()
+                .finished(1, TurnStopReason::Completed),
+            "cancel" => state.cancelling = true,
+            "quiet" => state.mini_quiet = true,
+            "hidden" => state.view.hide_tool_details = true,
+            "blur" => state.directory_blurred = true,
+            "retry" => state.retrying = Some("retry".into()),
+            "job" => state.busy = false,
+            "wrong reply" => {
+                state.transcript[first] = TranscriptEntry::Assistant {
+                    message_id: Uuid::new_v4(),
+                    text: "OTHER".into(),
+                }
+            }
+            "no reply" => {
+                state.transcript.remove(first);
+            }
+            "blank" => {
+                state.transcript[first] = TranscriptEntry::Assistant {
+                    message_id: id,
+                    text: " \t\n\u{200b}".into(),
+                }
+            }
+            "unrelated" => state.transcript.insert(
+                first + 1,
+                TranscriptEntry::User {
+                    text: "new question".into(),
+                },
+            ),
+            "completed" | "replayed" => {
+                let TranscriptEntry::Tool(card) = state.transcript.last_mut().unwrap() else {
+                    panic!()
+                };
+                if change == "completed" {
+                    card.status = crate::tui::state::ToolStatus::Completed;
+                } else {
+                    card.started_at = None;
+                }
+            }
+            "old prefix" => state.mini_turn.as_mut().unwrap().first_entry = first + 1,
+            "no measurement" => state.mini_turn = None,
+            "no mini" => state.mini_replay = None,
+            "pending" => state.tool_input = Some((id, "pending".into())),
+            _ => unreachable!(),
+        }
+        let frame = step_footer(&state, 100, false);
+        assert!(!frame.contains(STEP_HINT), "{change}: {frame:?}");
+        assert!(!frame.contains("PRIVATE_") && !frame.contains("未公開"));
+    }
+}

@@ -949,6 +949,45 @@ it('rejects a snapshot request when the file changed during its read, then permi
   expect(bridge.read).toHaveBeenCalledTimes(2);
 });
 
+it('preserves only the explicitly reviewed visible duplicate while refining loaded symbols', async () => {
+  const normal = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((name, args) => name === 'workspace_file_symbols'
+    ? Promise.resolve({
+      symbols: ['Tile', 'other', 'Tile'].map((name, i) => ({
+        name, line: i + 1, column: 1, end_line: i + 1, depth: 0, kind: 'method',
+      })),
+      truncated: false,
+    }) : normal(name, args));
+  bridge.read.mockImplementation(async (name: string) => ({ ...source(name), outline_ticket: snapshotTicket }));
+  await mount('[Source](src/lines.rs)');
+  await activate(link);
+  await activate('.file-outline-toggle');
+  const lookups = () => bridge.invoke.mock.calls.filter(([name]) => name === 'workspace_file_symbols');
+  expect(lookups()).toHaveLength(0);
+  await activate('.file-outline button.button');
+  const input = container.querySelector<HTMLInputElement>('.file-outline input')!;
+  const chosen = '.file-outline [role=option][aria-selected=true]';
+  await localKey(input, 'End');
+  const previous = container.querySelector<HTMLElement>(chosen)!;
+  previous.getBoundingClientRect = () => new DOMRect(0, 250, 180, 30);
+  await localInput(input, 'tile');
+  expect(input.hasAttribute('aria-activedescendant')).toBe(false);
+  await localKey(input, 'Enter');
+  expect(document.activeElement).toBe(input);
+  await localInput(input, '');
+  await localKey(input, 'End');
+  await activate(chosen, 'pointerdown', { detail: 1 });
+  await localInput(input, 'tile');
+  await activate(chosen, 'click', { detail: 1 });
+  expect(document.activeElement).toBe(input);
+  expect(container.querySelector(chosen)?.textContent).toContain('3:1');
+  await localKey(input, 'Enter');
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Select line 3');
+  expect(lookups()).toHaveLength(1);
+  expect(bridge.read).toHaveBeenCalledOnce();
+  expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+});
+
 it('does not jump to a recycled or scrolled-out symbol and re-enters at the visible edge without reloading', async () => {
   const normal = bridge.invoke.getMockImplementation()!;
   bridge.invoke.mockImplementation((name, args) => name === 'workspace_file_symbols'
@@ -2691,6 +2730,160 @@ it('refuses stale source menu actions and hidden or untrusted selection triggers
   expect(bridge.read).toHaveBeenCalledTimes(2);
 });
 
+it('drops a focused source range on one Escape press and closes only on a new press', async () => {
+  const { rows, copy } = await sourceCopyRows();
+  const frame = rows[0].closest<HTMLElement>('.file-viewer-code-wrap')!;
+  frame.scrollLeft = 123;
+  await localKey(rows[0], 'ArrowDown', { shiftKey: true });
+  expect(document.activeElement).toBe(rows[1]);
+  expect(copy()).toEqual([['text/plain', 'one\ntwo']]);
+  expect(await localKey(rows[1], 'Escape', { repeat: true })).toBe(true);
+  expect(await localKey(rows[1], 'Escape', { isComposing: true })).toBe(false);
+  expect(await localKey(rows[1], 'Escape', { keyCode: 229 })).toBe(false);
+  rows[1].dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+  expect(await localKey(rows[1], 'Escape')).toBe(false);
+  rows[1].dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+  const dialog = container.appendChild(document.createElement('dialog'));
+  dialog.open = true;
+  expect(await localKey(rows[1], 'Escape')).toBe(false);
+  dialog.remove();
+  expect(gutterSelection()).toEqual([1, 2]);
+  expect(await localKey(rows[1], 'Escape')).toBe(true);
+  expect(gutterSelection()).toEqual([]);
+  expect(copy()).toEqual([]);
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar > button')?.disabled).toBe(true);
+  expect(container.querySelector('[data-jump], [data-jump-range], .composer-quote')).toBeNull();
+  expect(frame.scrollLeft).toBe(123);
+  expect(await localKey(rows[1], 'Escape', { repeat: true })).toBe(true);
+  rows[1].dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+  expect(document.activeElement).toBe(rows[1]);
+  expect(await localKey(rows[1], 'Escape')).toBe(true);
+  expect(frame.isConnected).toBe(false);
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])('clears native Select All and its logical range, including incomplete files (%s)', async truncated => {
+  const key = sourceKeyFixture();
+  const content = 'one\r\n\r\nlast';
+  const { rows, copy } = await sourceCopyRows(content, truncated);
+  const code = rows[0].closest<HTMLElement>('.file-viewer-code')!;
+  code.focus();
+  expect(await key(code, 'a', { ctrlKey: true })).toBe(1);
+  expect(gutterSelection()).toEqual([1, 2, 3]);
+  expect(copy()).toEqual(truncated ? [] : [['text/plain', content]]);
+  expect(await localKey(code, 'Escape')).toBe(true);
+  expect(document.activeElement).toBe(code);
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  expect(gutterSelection()).toEqual([]);
+  expect(copy()).toEqual([]);
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+it('gives file Find and comment editing one Escape before reconsidering the focused source selection', async () => {
+  const rows = await commentRows();
+  await localKey(rows[0], 'ArrowDown', { shiftKey: true });
+  await activate('.file-find-toggle');
+  expect(await localKey(sourceQuery()!, 'Escape')).toBe(true);
+  expect(sourceQuery()).toBeNull();
+  expect(document.activeElement).toBe(rows[1]);
+  expect(gutterSelection()).toEqual([1, 2]);
+  expect(await localKey(rows[1], 'c')).toBe(true);
+  const editor = container.querySelector<HTMLTextAreaElement>(sourceEditor)!;
+  expect(document.activeElement).toBe(editor);
+  expect(await localKey(editor, 'Escape')).toBe(true);
+  expect(editor.isConnected).toBe(false);
+  expect(gutterSelection()).toEqual([1, 2]);
+  rows[1].focus();
+  expect(await localKey(rows[1], 'Escape')).toBe(true);
+  expect(gutterSelection()).toEqual([]);
+  expect(document.activeElement).toBe(rows[1]);
+  expect(container.querySelector('.composer-quote')).toBeNull();
+});
+
+it.each(['passive link', 'viewer toolbar'])('keeps the ordinary Escape close from the %s', async origin => {
+  const { rows } = await sourceCopyRows();
+  if (origin === 'viewer toolbar') {
+    await localKey(rows[0], 'ArrowDown', { shiftKey: true });
+    expect(gutterSelection()).toEqual([1, 2]);
+    container.querySelector<HTMLButtonElement>('.file-viewer-close')!.focus();
+  } else expect(linkedRows()).toEqual(['1', '2']);
+  expect(await localKey(document.activeElement as HTMLElement, 'Escape')).toBe(true);
+  expect(rows[0].isConnected).toBe(false);
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+it.each(['identical', 'changed', 'failed'])('blocks range actions through a pending and %s reload', async outcome => {
+  const { rows, copy } = await sourceCopyRows();
+  const add = container.querySelector<HTMLButtonElement>('.file-context-bar > button')!;
+  await localKey(rows[0], 'ArrowDown', { shiftKey: true });
+  expect(copy()).toEqual([['text/plain', 'one\ntwo']]);
+  expect(add.disabled).toBe(false);
+  let finish!: (next: WorkspaceFileContent) => void;
+  let fail!: (reason: Error) => void;
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>((resolve, reject) => {
+    finish = resolve;
+    fail = reject;
+  }));
+  await activate('[data-refresh-file]');
+  expect(add.disabled).toBe(true);
+  expect(gutterSelection()).toEqual([]);
+  expect(copy()).toEqual([]);
+  expect(await localKey(rows[1], 'c')).toBe(false);
+  expect(await localKey(rows[1], 'ArrowDown', { shiftKey: true })).toBe(false);
+  await localKey(rows[1], 'L', { keyCode: 76, code: 'KeyL', shiftKey: true, ctrlKey: true });
+  await localKey(rows[1], 'k', { code: 'KeyK', ctrlKey: true });
+  await activate('.file-context-bar > button');
+  expect(container.querySelector('.composer-quote, .palette-row, [data-source-editor]')).toBeNull();
+  const content = outcome === 'changed' ? 'one\nsix\nthree\n' : 'one\ntwo\nthree\n';
+  await act(async () => {
+    if (outcome === 'failed') fail(new Error('not available'));
+    else finish({ ...source(snapPath), content, size: content.length, copy_ticket: snapshotTicket });
+  });
+  expect(gutterSelection()).toEqual([]);
+  expect(copy()).toEqual([]);
+  expect(add.isConnected).toBe(false);
+  act(() => add.click());
+  expect(container.querySelector('.composer-quote')).toBeNull();
+  if (outcome === 'failed') {
+    expect(container.querySelector('.file-viewer-message.is-error')).not.toBeNull();
+  } else {
+    expect(document.activeElement).toBe(rows[1]);
+    expect(container.querySelector<HTMLButtonElement>('.file-context-bar > button')?.disabled).toBe(true);
+    await activate('[aria-label="Select line 2"]');
+    expect(copy()).toEqual([['text/plain', content.split('\n')[1]]]);
+    act(() => add.click());
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    await activate('.file-context-bar > button');
+    expect(container.querySelector('.composer-quote')?.textContent).toContain(content.split('\n')[1]);
+  }
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify(localStorage)).not.toContain(snapshotTicket);
+});
+
+it('retires the native text and line range when the same bytes return on a new read', async () => {
+  const key = sourceKeyFixture();
+  const content = 'one\r\n\r\nlast';
+  const { rows, copy } = await sourceCopyRows(content);
+  const code = rows[0].closest<HTMLElement>('.file-viewer-code')!;
+  code.focus();
+  expect(await key(code, 'a', { ctrlKey: true })).toBe(1);
+  expect(copy()).toEqual([['text/plain', content]]);
+  let finish!: (next: WorkspaceFileContent) => void;
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>(resolve => { finish = resolve; }));
+  await activate('[data-refresh-file]');
+  expect(document.activeElement).toBe(code);
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  expect(copy()).toEqual([]);
+  await act(async () => finish({ ...source(snapPath), content, size: content.length, copy_ticket: snapshotTicket }));
+  expect(document.activeElement).toBe(code);
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  await act(async () => { document.dispatchEvent(new Event('selectionchange')); });
+  expect(gutterSelection()).toEqual([]);
+  expect(copy()).toEqual([]);
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar > button')?.disabled).toBe(true);
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+});
+
 it('keeps empty rows in native selection without inserting source text or claiming another selection', async () => {
   const { rows, copy } = await sourceCopyRows('first\r\n\r\n\n\t\nlast');
   const cells = rows.map(row => row.nextElementSibling!);
@@ -3349,6 +3542,29 @@ it('pauses the same typed source note while another read asks for permission', a
   expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(false);
   expect(JSON.stringify(localStorage)).not.toContain(commentText);
   expect(bridge.read).toHaveBeenCalledExactlyOnceWith(draftFile.path);
+});
+
+it('keeps a typed note and its caret while a fresh ticket retires the raw selection', async () => {
+  const input = await editSourceNote();
+  input.focus();
+  input.setSelectionRange(2, 6, 'backward');
+  expect((await activate('[data-refresh-file]', 'mousedown', { button: 2 })).defaultPrevented).toBe(false);
+  expect((await activate('[data-refresh-file]', 'mousedown', { button: 0 })).defaultPrevented).toBe(true);
+  let finish!: (next: WorkspaceFileContent) => void;
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>(resolve => { finish = resolve; }));
+  await activate('[data-refresh-file]');
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(true);
+  expect(document.activeElement).toBe(input);
+  await settleCommentFingerprint(() => act(async () => finish({ ...draftFile, copy_ticket: snapshotTicket })));
+  expect(container.querySelector(sourceEditor)).toBe(input);
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe(commentText);
+  expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([2, 6, 'backward']);
+  expect(gutterSelection()).toEqual([]);
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(false);
+  expect(container.querySelector('.composer-quote')).toBeNull();
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+  expect(bridge.read).toHaveBeenCalledTimes(2);
 });
 
 it.each(['failure', 'binary', 'other path'])('keeps a typed source note through refresh %s until a verified reread', async result => {

@@ -1171,3 +1171,162 @@ fn busy_mini_guide_only_explains_an_idle_editor_when_the_binding_is_available() 
         assert!(!draw(&mut surface, &state).contains("editor"));
     }
 }
+
+#[test]
+fn native_step_reply_key_stays_reserved_and_opens_the_busy_private_transcript() {
+    let mut state = demo();
+    state.keymap = serde_json::from_str(r#"{"command.palette.show":"f6"}"#).unwrap();
+    assert!(
+        serde_json::from_str::<crate::tui::keymap::Keymap>(r#"{"session.list":"f12"}"#).is_err()
+    );
+    let mut view = Surface::new(&state, true).unwrap();
+    let id = Uuid::new_v4();
+    state.busy = true;
+    state.transcript.push(answer(id, "PRIVATE_MIXED_STEP"));
+    let mut card = ToolCard::new("id", "private_tool", serde_json::json!({}));
+    card.message_id = Some(id);
+    card.started_at = Some(std::time::Instant::now());
+    state.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+    view.primary = true;
+    // A card and matching text alone are not a live completed-step receipt.
+    let footer = paint(&mut view, &state, 99);
+    assert!(!footer.contains("F12 to review") && !footer.contains("PRIVATE_"));
+    let key = Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+    assert!(view.toggle(&mut state, &key));
+    assert!(view.review && !view.eligible(&state, Size::new(99, 30)));
+    assert!(compact(&state).contains("PRIVATE_MIXED_STEP"));
+    view.primary = false;
+    assert!(view.toggle(&mut state, &key));
+    assert!(!view.review && view.eligible(&state, Size::new(99, 30)));
+    assert!(state.busy);
+}
+
+fn shell_chat() -> AppState {
+    let mut state = demo();
+    let session = opencode_storage::repository::SessionRecord {
+        id: state.session_id.unwrap(),
+        parent_id: None,
+        title: "PRIVATE_CHAT".into(),
+        workspace_path: "/start".into(),
+        mode: opencode_core::AgentMode::Build,
+        model_id: "fixture".into(),
+        created_at: 7,
+        updated_at: 9,
+    };
+    state.begin_session(&session, &[]);
+    state.keymap = serde_json::from_str(r#"{"session.list":"f7"}"#).unwrap();
+    state
+}
+
+#[test]
+fn native_shell_activity_preserves_whole_counts_and_narrow_controls() {
+    use crate::tui::display::MiniFooter;
+    let mut state = shell_chat();
+    for footer in [
+        MiniFooter::Standard,
+        MiniFooter::Compact,
+        MiniFooter::Detailed,
+    ] {
+        state.view.mini_footer = footer;
+        for width in 40..=105 {
+            state.update_shell_activity(vec![]);
+            let baseline = measured_footer(&state, width);
+            assert!(
+                state.update_shell_activity(vec!["PRIVATE_RUN".into(), "PRIVATE_SECOND".into()])
+            );
+            let shown = measured_footer(&state, width);
+            assert!(!shown.contains("PRIVATE_"));
+            if shown.contains("shell") {
+                assert!(
+                    shown.contains("Ready  2 shells active"),
+                    "{width} {shown:?}"
+                );
+            } else {
+                assert_eq!(shown, baseline);
+            }
+            for control in [
+                "F12 chat",
+                "F12 transcript",
+                "F7 sessions",
+                "Type to edit",
+                "Ctrl+L clear",
+            ] {
+                if baseline.contains(control) {
+                    assert!(shown.contains(control), "{width} {shown:?}");
+                }
+            }
+        }
+        assert!(measured_footer(&state, 90).contains("2 shells active"));
+        assert!(!measured_footer(&state, 40).contains("shell"));
+        assert!(state.update_shell_activity(vec!["PRIVATE_RUN".into()]));
+        assert!(measured_footer(&state, 95).contains("1 shell active"));
+        state.mini_quiet = true;
+        assert!(!measured_footer(&state, 110).contains("shell"));
+        state.mini_quiet = false;
+    }
+}
+
+#[test]
+fn native_shell_activity_follows_the_current_foreground_owner_and_worker() {
+    use opencode_core::AgentEvent;
+    let mut state = shell_chat();
+    state.busy = true;
+    state.shell_turn = Some(6);
+    assert!(!state.jobs_available());
+    state.turn_finished_seen = false;
+    assert!(state.jobs_available());
+    let id = Uuid::new_v4();
+    let session_id = state.session_id.unwrap();
+    for event in [
+        AgentEvent::ToolCallStarted {
+            session_id,
+            message_id: id,
+            call_id: "worker".into(),
+            name: "subagent".into(),
+            arguments: serde_json::json!({"prompt":"PRIVATE_PROMPT","background":true}),
+        },
+        AgentEvent::ToolCallCompleted {
+            session_id,
+            message_id: id,
+            call_id: "worker".into(),
+            name: "subagent".into(),
+            output: "PRIVATE_JOB".into(),
+            is_error: false,
+            cancelled: false,
+            exit_code: None,
+            truncated: false,
+            diff: None,
+            images: Vec::new(),
+        },
+    ] {
+        state.apply_event(&event);
+    }
+    state.bind_worker_activity(&[(id, "worker".into())]);
+    assert!(state.update_shell_activity(vec!["PRIVATE_RUN".into()]));
+    let live = measured_footer(&state, 120);
+    assert!(
+        live.contains("Worker active (1)") && live.contains("1 shell active"),
+        "{live}"
+    );
+    assert!(!live.contains("PRIVATE"));
+    state.tool_input = Some((Uuid::new_v4(), "Preparing tool call".into()));
+    let foreground = measured_footer(&state, 120);
+    assert!(
+        foreground.contains("Preparing tool call")
+            && foreground.contains("1 worker")
+            && foreground.contains("1 shell active")
+            && foreground.contains("Esc cancels")
+    );
+    state.directory_blurred = true;
+    assert!(!measured_footer(&state, 120).contains("shell"));
+    state.directory_blurred = false;
+    state.cancelling = true;
+    let cancelling = measured_footer(&state, 120);
+    assert!(cancelling.contains("Stopping") && !cancelling.contains("shell"));
+    state.cancelling = false;
+    state.shell_turn = Some(7);
+    assert!(!measured_footer(&state, 120).contains("shell"));
+    state.shell_turn = Some(6);
+    state.transcript_epoch += 1;
+    assert!(!measured_footer(&state, 120).contains("shell"));
+}

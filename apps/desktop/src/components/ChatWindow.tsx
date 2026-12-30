@@ -1,8 +1,12 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import {
+  Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type ClipboardEvent, type DragEvent, type RefObject,
+} from 'react';
 import { ArrowDown, ArrowUp, ArrowUpRight, MessagesSquare, Search, X } from 'lucide-react';
 import { chatWindowControl, chatWindowPrompt, type ChatWindowMessage, type ChatWindowSnapshot } from '../contract';
 import {
-  chatMatches, chatPromptError, FIND_LIMIT, QUERY_LIMIT, sameChatTranscript, watchChatWindow,
+  chatCommandText, chatMatches, chatPromptError, chatTransferHasFiles, FIND_LIMIT, QUERY_LIMIT,
+  sameChatTranscript, watchChatWindow,
   type ChatIdentity, type ChatMatch,
 } from '../lib/chatWindow';
 import { setupCommand } from '../lib/secretCommands';
@@ -397,8 +401,10 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError, field, zoo
   const composing = useRef(false);
   const submitting = useRef(false);
   const pressed = useRef<string | null>(null);
+  const typing = useRef<'opening' | 'send' | 'return' | null>('opening');
   const [draft, setDraft] = useState('');
   const [draftToken, setDraftToken] = useState<string>();
+  const [fileNotice, setFileNotice] = useState<string>();
   const [sending, setSending] = useState(false);
   const [failed, setFailed] = useState(false);
   const token = data?.send_token;
@@ -406,7 +412,11 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError, field, zoo
   const close = useChatWindowClose(closeRequests, field, draft, composing, submitting, onError);
   useLayoutEffect(() => {
     const input = field.current;
-    if (!input) return;
+    if (!input) {
+      // Removing the empty field can end an IME session without compositionend.
+      composing.current = false;
+      return;
+    }
     const grow = () => {
       input.style.height = 'auto';
       input.style.height = input.scrollHeight + 'px';
@@ -416,18 +426,61 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError, field, zoo
     return () => window.removeEventListener('resize', grow);
   }, [draft, !!token, zoom]);
 
+  // The editor can disappear while a turn runs. Offer typing once on
+  // opening or when that same editor's focused send removed it. A reader,
+  // failed refresh or interaction while waiting gives up the offer.
+  useLayoutEffect(() => {
+    if (!typing.current || sending || data === undefined) return;
+    const input = field.current;
+    if (typing.current !== 'opening' && !input && data && (data.busy || refreshing)) {
+      typing.current = 'return';
+      return;
+    }
+    if (token && refreshing) return;
+    const request = typing.current;
+    typing.current = null;
+    if (request === 'send' || !token || !input?.isConnected || input.readOnly || input.value ||
+        composing.current || close.blocked() || document.hidden || !document.hasFocus() ||
+        document.activeElement !== document.body || document.getSelection()?.isCollapsed === false ||
+        document.querySelector('dialog[open], [aria-modal="true"], .chat-window-find, .chat-window-latest')) return;
+    input.focus({ preventScroll: true });
+  });
+
+  useLayoutEffect(() => {
+    if (!typing.current) return;
+    const cancel = () => { typing.current = null; };
+    const actions = ['keydown', 'pointerdown', 'wheel', 'focusin', 'paste', 'compositionstart', 'visibilitychange'];
+    for (const name of actions) window.addEventListener(name, cancel, { capture: true, passive: true });
+    window.addEventListener('blur', cancel);
+    return () => {
+      for (const name of actions) window.removeEventListener(name, cancel, true);
+      window.removeEventListener('blur', cancel);
+    };
+  }, [sending, token]);
+
   if (!token && !draft && !sending) return close.dialog;
   const disabled = !token || refreshing || sending || !!issue || !draft.trim() || close.closing;
 
+  function rejectFiles(event: ClipboardEvent | DragEvent) {
+    const transfer = 'clipboardData' in event ? event.clipboardData : event.dataTransfer;
+    if (!chatTransferHasFiles(transfer)) return;
+    event.preventDefault();
+    if (event.type !== 'dragover' && token && !sending && !close.blocked()) setFileNotice(token);
+  }
+
   async function submit() {
     if (disabled || !token || close.blocked() || composing.current || submitting.current || field.current?.value !== draft) return;
+    typing.current = document.activeElement === field.current && document.hasFocus() && !document.hidden
+      ? 'send' : null;
     submitting.current = true;
     setSending(true);
+    setFileNotice(undefined);
     setFailed(false);
     if (await send(token, draft)) {
       setDraft('');
       setDraftToken(undefined);
     } else {
+      typing.current = null;
       setFailed(true);
     }
     submitting.current = false;
@@ -442,9 +495,12 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError, field, zoo
   else if (!token) note = 'Check this chat in the workbench to send.';
   else if (failed) note = 'Could not send. Check the chat before trying again.';
   else if (draft && draftToken !== token) note = 'Chat changed. Review your draft before sending.';
+  else if (fileNotice === token) note = 'No files attached. Add files in the workbench.';
+  else if (chatCommandText(draft)) note = 'Commands are sent as plain text. Run them in the workbench.';
 
   return (
-    <section className="chat-window-prompt" style={{ zoom }} aria-label="Chat message">
+    <section className="chat-window-prompt" style={{ zoom }} aria-label="Chat message"
+      onPaste={rejectFiles} onDragOver={rejectFiles} onDrop={rejectFiles}>
       <div className="composer-card">
         <textarea className="composer-input" ref={field} value={draft} rows={2}
           aria-label="Message this chat" aria-describedby="chat-prompt-note chat-prompt-help"
@@ -458,6 +514,7 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError, field, zoo
             // No inline credentials or setup arguments in a window draft.
             setDraft(local && !local.bare ? '/' + local.action + ' ' : text);
             setDraftToken(token);
+            setFileNotice(undefined);
             setFailed(false);
           }}
           onCompositionStart={() => { if (close.edit()) composing.current = true; }}
@@ -524,7 +581,8 @@ export function ChatWindow() {
       const next = result?.send_token && result.send_token === accepted.current
         ? { ...result, send_token: null } : result;
       ready.current = fresh ? next?.send_token ?? null : null;
-      setRefreshing(!fresh);
+      // A replay of our own consumed token cannot establish a reader or a new prompt.
+      setRefreshing(!fresh || next !== result);
       setData(previous => previous && next && sameChatTranscript(previous, next)
         ? { ...next, messages: previous.messages } : next);
     }, () => {

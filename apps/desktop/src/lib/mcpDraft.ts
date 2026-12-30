@@ -1,5 +1,6 @@
 import type { ComposerMcpPrompt, McpPromptResult } from '../contract';
 import type { WorkbenchState } from './workbench';
+import type { PendingAttachment } from './attachments';
 import { MAX_DRAFT_ENTRIES } from './drafts';
 import { matchMcpPromptDraft, type McpPromptDraftMatch } from './composer';
 
@@ -56,20 +57,33 @@ export function bindMcpDraft(
 }
 
 function samePrompt(a: ComposerMcpPrompt, b: ComposerMcpPrompt): boolean {
+  // Compare the complete row the host verifies in invoke_mcp_prompt. A
+  // restored draft must never silently adopt a newly described argument.
   return a.connection === b.connection && a.server === b.server && a.name === b.name &&
-    a.command === b.command && a.arguments.length === b.arguments.length &&
+    a.command === b.command && a.title === b.title && a.description === b.description &&
+    a.hint === b.hint && a.arguments.length === b.arguments.length &&
     a.arguments.every((arg, i) => arg.name === b.arguments[i]?.name &&
-      arg.required === b.arguments[i]?.required);
+      arg.required === b.arguments[i]?.required && arg.description === b.arguments[i]?.description);
+}
+
+/** A rejected command whose original row is gone at recovery needs a fresh
+ * choice, even if the alias later returns with the same name. */
+export function restoreMcpBinding(binding: Binding | null, prompts: readonly ComposerMcpPrompt[]): Binding | null {
+  const selected = binding?.recipient;
+  return binding && selected && !prompts.some(prompt => samePrompt(selected, prompt))
+    ? { command: binding.command, recipient: null }
+    : binding;
 }
 
 export function resolveMcpDraft(
   bound: Binding | null,
   draft: string,
   prompts: readonly ComposerMcpPrompt[],
+  pendingAttachments?: readonly PendingAttachment[],
 ): McpPromptDraftMatch | { error: string } | null {
   const command = token(draft);
   if (!command) return null;
-  const match = matchMcpPromptDraft(draft, prompts);
+  const match = matchMcpPromptDraft(draft, prompts, pendingAttachments);
   if (!match) return { error: 'That MCP prompt is unavailable. Reconnect the server or choose another command.' };
   if (bound?.recipient === null) {
     return { error: 'This draft was restored. Remove the command name and choose the MCP prompt again.' };

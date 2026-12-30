@@ -193,6 +193,62 @@ it('traps only the registered video in this viewer and preserves image or prompt
   }
 });
 
+it('offers a fresh Escape to the live source only after Find, comments, fullscreen and video', () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const close = vi.fn();
+  const collapse = vi.fn();
+  const cancel = vi.fn();
+  const clear = vi.fn((event: KeyboardEvent) => { event.preventDefault(); return true; });
+  const sourceEscape = { current: clear };
+  const video: { current: ExpandedVideo | null } = { current: null };
+  const find = vi.fn(() => false);
+  function Viewer({ mode }: { mode: string }) {
+    const panel = useRef<HTMLDivElement>(null);
+    useFileViewerKeys({
+      panel, onClose: close, sourceEscape, expandedVideo: video, handleFind: find, suspended: mode === 'suspended',
+      fullscreen: mode === 'fullscreen', exitFullscreen: collapse,
+    });
+    return createElement('div', { ref: panel }, mode === 'comment'
+      ? createElement('button', { 'data-source-cancel': true, onClick: cancel }) : null);
+  }
+  const render = (mode: string) => act(() => root.render(createElement(Viewer, { mode })));
+  const press = (extra: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, ...extra });
+    host.firstElementChild!.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  try {
+    render('suspended');
+    expect(press()).toBe(false);
+    render('comment');
+    expect(press()).toBe(true);
+    expect(cancel).toHaveBeenCalledOnce();
+    render('fullscreen');
+    expect(press()).toBe(true);
+    render('source');
+    video.current = { surface: host.firstElementChild as HTMLElement, close: collapse };
+    expect(press()).toBe(true);
+    expect(collapse).toHaveBeenCalledTimes(2);
+    video.current = null;
+    find.mockReturnValueOnce(true);
+    press();
+    expect(press({ repeat: true })).toBe(true);
+    expect(press({ isComposing: true })).toBe(false);
+    expect(press({ keyCode: 229 })).toBe(false);
+    expect(clear).not.toHaveBeenCalled();
+    expect(press()).toBe(true);
+    expect(clear).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    clear.mockReturnValueOnce(false);
+    expect(press()).toBe(true);
+    expect(close).toHaveBeenCalledOnce();
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+  }
+});
+
 it.each([false, true])('shows only an available single key to open another file (Mac %s)', isMac => {
   const holder = document.createElement('div');
   document.body.append(holder);

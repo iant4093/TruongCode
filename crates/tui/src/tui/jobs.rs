@@ -26,6 +26,8 @@ pub(in crate::tui) struct Key {
 pub(in crate::tui) struct Row {
     pub(in crate::tui) key: Key,
     pub(in crate::tui) status: ShellStatus,
+    pub(in crate::tui) exit_code: Option<i32>,
+    pub(in crate::tui) signal: Option<i32>,
     pub(in crate::tui) stopping: bool,
     pub(in crate::tui) elapsed_ms: i64,
 }
@@ -33,6 +35,18 @@ pub(in crate::tui) struct Row {
 impl Row {
     pub(in crate::tui) fn can_stop(&self) -> bool {
         self.status.is_running() && !self.stopping
+    }
+    pub(in crate::tui) fn outcome(&self) -> Option<String> {
+        if self.status.is_running() {
+            return None;
+        }
+        match (self.exit_code, self.signal) {
+            // Match the report shown in the transcript. A Windows process
+            // can use all 32 bits of its exit code.
+            (Some(code), None) => Some(format!("exit {}", code.cast_unsigned())),
+            (None, Some(signal)) if signal > 0 => Some(format!("signal {signal}")),
+            _ => None,
+        }
     }
     pub(in crate::tui) fn label(&self) -> &'static str {
         if self.stopping && self.status.is_running() {

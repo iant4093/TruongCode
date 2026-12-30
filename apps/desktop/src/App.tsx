@@ -619,6 +619,8 @@ import {
   expandCustomCommandTemplate,
   hasCommandOverrides,
   matchCustomCommandDraft,
+  mayMatchCustomCommand,
+  validCommandListing,
 } from './lib/commands';
 import { advanceDirectoryIntent, type DirectoryEdit, type DirectoryIntent } from './lib/directoryIntent';
 import { normalizeProjectPath, sameProjectPath, shellBreadcrumb } from './lib/projects';
@@ -989,7 +991,7 @@ import type { WorkspaceContextRead } from './lib/workspaceContext';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
 import { attachmentDigest, recordingProofs } from './lib/recordings';
 import { mcpCatalogRefresh } from './lib/mcpCatalog';
-import { bindMcpDraft, checkedMcpResult, McpDrafts, resolveMcpDraft } from './lib/mcpDraft';
+import { bindMcpDraft, checkedMcpResult, McpDrafts, resolveMcpDraft, restoreMcpBinding } from './lib/mcpDraft';
 import type { DirectSubmit, QueueIntent } from './lib/composerKeys';
 import { ComposerScroll } from './lib/composerScroll';
 import { ComposerUndo, type DraftEditing, type UndoOwner } from './lib/composerUndo';
@@ -1733,6 +1735,8 @@ interface AppState {
   /** T105: bumped (debounced) when the palette is open and the workspace changed. */
   paletteWatchTick: number;
 }
+
+type DraftCommands = Pick<AppState, 'pickedCommand' | 'mcpBinding'>;
 
 const nativeMacTitlebar =
   typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
@@ -2755,7 +2759,7 @@ export function App() {
   const [selectedCommands] = useState(() => new SelectedCommands());
   // Keep menu identity separate from the unsent message. It can only veto a
   // changed route on restore. Execution always uses the live command list.
-  const [rejectedCommands] = useState(() => new WeakMap<UnsentMessage, ComposerCommand>());
+  const [rejectedCommands] = useState(() => new WeakMap<UnsentMessage, DraftCommands>());
   const [titleSuggestions] = useState(() => new TitleSuggestions());
   const [reviewFiles] = useState<ReviewFileMemory>(() => new Map());
   const [reviewDrafts] = useState<ReviewDraftMemory>(() => ({ entries: [] }));
@@ -2909,7 +2913,9 @@ export function App() {
   const historyMarks = useRef<SavedMarks>(new Map());
   // Sends replace the bounded history array, even from a hidden chat. Keep
   // the original order for this browse so an index always means the same row.
-  const recallRows = useRef<readonly string[] | null>(null);
+  // Keep the picked route with the parked draft, never with a recalled row
+  // or in the persistent history. An edit ends this browse immediately.
+  const recall = useRef<{ rows: readonly string[]; commands: DraftCommands } | null>(null);
   const contextRead = useRef<symbol | null>(null);
   const workspaceRead = useRef<symbol | null>(null);
   const fileMentionEpoch = useRef(0);
@@ -3446,32 +3452,27 @@ export function App() {
       // preview. A replacement chat with the same ID owns neither.
       const same = sameComposerOrigin(previous.board, next.board) &&
         previous.board.activeSession?.created_at === next.board.activeSession?.created_at;
-      next = {
-        ...next, historyCursor: null, historyDraft: '',
-        draft: same ? next.historyDraft : '',
-        // The active tab can change before its destination loads. Restore
-        // the parked position before detaching this editor in that interval.
-        historyNavSignal: same ? next.historyNavSignal + 1 : next.historyNavSignal,
-        pendingAttachments: same && historyMarks.current.size
-          ? restoreMarks(next.pendingAttachments, next.historyDraft, historyMarks.current)
-          : next.pendingAttachments,
-      };
+      // The active tab can change before its destination loads. Restore
+      // the parked position and command before this editor is detached.
+      next = same ? restoreHistoryDraft(next) : { ...next, historyCursor: null, historyDraft: '', draft: '' };
     }
     if (next.authoredDraft && (!next.draft || next.shellMode || next.historyCursor !== null ||
         next.pendingAttachments.length || next.composerEditor !== previous.composerEditor ||
         (next.draft !== previous.draft && next.authoredDraft === previous.authoredDraft))) {
       next = { ...next, authoredDraft: undefined };
     }
+    // A direct session switch parks the draft underneath a history preview.
+    const previousCommands = recall.current?.commands ?? previous;
     if (changedOwner || next.draft !== previous.draft || next.composerMenu !== previous.composerMenu) {
       const binding = changedOwner
-        ? mcpDrafts.switch(previous.board, previous.mcpBinding, next.board, next.draft)
-        : bindMcpDraft(previous.mcpBinding, next.draft, next.composerMenu?.mcp_prompts ?? []);
+        ? mcpDrafts.switch(previous.board, previousCommands.mcpBinding, next.board, next.draft)
+        : bindMcpDraft(next.mcpBinding, next.draft, next.composerMenu?.mcp_prompts ?? []);
       if (binding !== next.mcpBinding) next = { ...next, mcpBinding: binding };
     }
     if (changedOwner || next.draft !== previous.draft || next.composerMenu !== previous.composerMenu ||
         next.pickedCommand !== previous.pickedCommand) {
       const pickedCommand = changedOwner
-        ? selectedCommands.switch(previous.board, previous.pickedCommand, next.board, next.draft)
+        ? selectedCommands.switch(previous.board, previousCommands.pickedCommand, next.board, next.draft)
         : selectedCommands.forDraft(next.pickedCommand, next.draft);
       const commandIssue = customCommandIssue(next.draft, pickedCommand, next.composerMenu?.commands ?? []);
       if (pickedCommand !== next.pickedCommand || commandIssue !== next.commandIssue) {
@@ -3494,7 +3495,7 @@ export function App() {
       if (parkedAttachments !== next.parkedAttachments) next = { ...next, parkedAttachments };
     }
     if (next.historyCursor === null) {
-      recallRows.current = null;
+      recall.current = null;
       historyMarks.current.clear();
     }
     if (next.renameTarget && ((!next.renameOpen && !next.renameBusy) ||
@@ -6548,10 +6549,22 @@ export function App() {
     return true;
   }
 
+  function waitForComposerMenu(cur: AppState) {
+    // Never retry a submission on completion. The user may edit the draft,
+    // change tabs or leave the active turn while the command list loads.
+    if (composerMenuLoading.current !== cur.composerOwner) void refreshComposerMenu(true);
+    pushToast('info', 'Wait for workspace commands to load, then try again.');
+  }
+
   // All three submission paths can bypass the popup (paste, Esc, mouse or
   // remapped keys). A workspace template wins the exact token. A missing
   // menu or unsupported local command must never turn into a prompt.
   function consumeDesktopAction(cur: AppState, direct = false): boolean {
+    const action = desktopAction(cur.draft);
+    if (!cur.composerMenu && (action || cur.pickedCommand || mayMatchCustomCommand(cur.draft))) {
+      waitForComposerMenu(cur);
+      return true;
+    }
     if (cur.commandIssue) {
       pushToast('warning', cur.commandIssue);
       return true;
@@ -6567,13 +6580,7 @@ export function App() {
       showSideQuestion(null, question);
       return true;
     }
-    const action = desktopAction(cur.draft);
-    if (!action) return false;
-    if (!cur.composerMenu) {
-      void refreshComposerMenu(true);
-      pushToast('info', 'Wait for workspace commands to load, then try again.');
-      return true;
-    }
+    if (!action || !cur.composerMenu) return false;
     if (matchCustomCommandDraft(cur.draft, cur.composerMenu.commands)) return false;
     const command = buildDesktopCommands(cur.composerMenu, true)
       .find((item) => item.builtin && item.name === action.name);
@@ -6714,6 +6721,7 @@ export function App() {
   // the runtime is unavailable) the composer keeps its local built-in commands.
   const composerMenuAtRef = useRef(0);
   const composerMenuSequence = useRef(0);
+  const composerMenuLoading = useRef<number | null>(null);
   // Both the full menu and the cached prompts query deliver this one field.
   // Keep the most recent successful read even if the older request finishes last.
   const promptReads = useRef({ requested: 0, delivered: 0 });
@@ -6752,7 +6760,10 @@ export function App() {
       refresh.dispose();
     };
   }, [state.composerOwner]);
-  useLayoutEffect(() => () => { composerMenuSequence.current += 1; }, []);
+  useLayoutEffect(() => () => {
+    composerMenuSequence.current += 1;
+    composerMenuLoading.current = null;
+  }, []);
   // T57: one MCP `prompts/get` at a time; a double Enter while the prompt is
   // being fetched must never fall through and send the raw `/server:prompt`
   // text or duplicate the turn.
@@ -6761,16 +6772,19 @@ export function App() {
     if (ref.current.phase !== 'ready') return;
     if (force) setMcpSkillSignal(s => s + 1);
     const now = Date.now();
-    if (!force && now - composerMenuAtRef.current < 1500) return;
+    const owner = ref.current.composerOwner;
+    if (!force && (now - composerMenuAtRef.current < 1500 ||
+        (!ref.current.composerMenu && composerMenuLoading.current === owner))) return;
     composerMenuAtRef.current = now;
+    composerMenuLoading.current = owner;
     const sequence = ++composerMenuSequence.current;
     const ticket = ++promptReads.current.requested;
-    const owner = ref.current.composerOwner;
     const workspace = ref.current.board.workspacePath;
     try {
       const menu = await getComposerMenu();
       if (sequence !== composerMenuSequence.current || owner !== ref.current.composerOwner) return;
       if (ref.current.phase !== 'ready' || ref.current.board.workspacePath !== workspace) return;
+      if (!validCommandListing(menu?.commands)) return;
       const keepPrompts = ticket < promptReads.current.delivered;
       if (!keepPrompts) promptReads.current.delivered = ticket;
       update((s) => ({
@@ -6779,6 +6793,8 @@ export function App() {
       }));
     } catch {
       // Keep the previous menu (or the frontend fallback commands).
+    } finally {
+      if (sequence === composerMenuSequence.current) composerMenuLoading.current = null;
     }
   }
   const handleComposerMenuOpen = useCallback(() => {
@@ -6819,12 +6835,10 @@ export function App() {
     | null
   > {
     if (isPrivateCommand(rawDraft)) return { busy: true };
-    const customMatch = matchCustomCommandDraft(
-      rawDraft,
-      ref.current.composerMenu?.commands ?? [],
-    );
+    const current = ref.current;
+    const customMatch = matchCustomCommandDraft(rawDraft, current.composerMenu?.commands ?? []);
     if (customMatch !== null) {
-      const text = expandCustomCommandTemplate(customMatch.template, customMatch.argsText);
+      const text = expandCustomCommandTemplate(customMatch.template, customMatch.argsText, current);
       if (goalCommand(text) !== null) return { error: 'Review goals directly, outside a template.' };
       if (isPrivateCommand(text)) return { error: sideCommand(text) !== null
         ? 'Review side questions directly, outside a template.'
@@ -6832,8 +6846,9 @@ export function App() {
       if (desktopAction(text)) return { error: 'Run a local command directly, outside a template.' };
       return { text, overrides: commandOverridesForMatch(customMatch) };
     }
-    const current = ref.current;
-    const match = resolveMcpDraft(current.mcpBinding, rawDraft, current.composerMenu?.mcp_prompts ?? []);
+    const match = resolveMcpDraft(
+      current.mcpBinding, rawDraft, current.composerMenu?.mcp_prompts ?? [], current.pendingAttachments,
+    );
     if (match === null || 'error' in match) return match;
     // A second Enter while the first `prompts/get` is in flight is ignored
     // silently (the first submit owns the draft) — never send raw command text.
@@ -10693,6 +10708,7 @@ export function App() {
   function restoreDraft(s: AppState, failed: RejectedDraft, content = failed): AppState {
     return checkSourceQuotes({
       ...s, draft: content.draft, pendingAttachments: content.pendingAttachments, quotes: content.quotes,
+      mcpBinding: restoreMcpBinding(s.mcpBinding, s.composerMenu?.mcp_prompts ?? []),
       authoredDraft: undefined,
       fast: null, historyCursor: null, historyDraft: '', focusSignal: s.focusSignal + 1,
       rejected: s.rejected.filter(row => row !== failed),
@@ -10945,7 +10961,7 @@ export function App() {
     if (append ? !origin || !heldAppendText(cur, failed) : !canRestoreDraft(cur, failed)) return false;
     if (!failed.heldForReview) {
       persistDraftForSession(failed.activeSessionId, failed.draft);
-      update(s => restoreDraft({ ...s, pickedCommand: rejectedCommands.get(failed) }, failed));
+      update(s => restoreDraft({ ...s, ...rejectedCommands.get(failed) }, failed));
       return true;
     }
     const id = failed.activeSessionId;
@@ -11019,7 +11035,7 @@ export function App() {
 
   function rejectSubmission(
     failed: RejectedDraft, clearedRevision: number, turnId: string | null, reason: unknown,
-    pickedCommand?: ComposerCommand,
+    { pickedCommand, mcpBinding }: DraftCommands,
   ) {
     const cur = ref.current;
     const id = failed.activeSessionId;
@@ -11060,11 +11076,11 @@ export function App() {
       next = checkSourceQuotes({ ...next, retainedSubmission: undefined }, { retry: true, ...savedQuoteRecords });
     } else if (restore) {
       persistDraftForSession(id, failed.draft);
-      next = restoreDraft({ ...next, pickedCommand }, failed);
+      next = restoreDraft({ ...next, pickedCommand, mcpBinding }, failed);
     } else if ((id !== null || here) && keepRejectedDraft(failed) && !recoveryFull(cur.rejected, failed) &&
         (!id || (!cur.pendingDelete?.hiddenIds.includes(id) && workerParentId(cur.board, id) === null))) {
       saved = { ...failed, sequence: ++rejectionSequence.current };
-      if (pickedCommand) rejectedCommands.set(saved, pickedCommand);
+      if (pickedCommand || mcpBinding) rejectedCommands.set(saved, { pickedCommand, mcpBinding });
       next = { ...next, rejected: [saved, ...cur.rejected] };
     }
     update(() => next);
@@ -11260,7 +11276,7 @@ export function App() {
         );
         void resync();
       } catch (reason) {
-        rejectSubmission(submitted, clearedRevision, null, reason, cur.pickedCommand);
+        rejectSubmission(submitted, clearedRevision, null, reason, cur);
       } finally {
         sendInFlightRef.current = false;
       }
@@ -11320,7 +11336,7 @@ export function App() {
       }
       lastResyncAtRef.current = Date.now();
     } catch (reason) {
-      if (queueClient.current.mounted) rejectSubmission(submitted, clearedRevision, turnId, reason, cur.pickedCommand);
+      if (queueClient.current.mounted) rejectSubmission(submitted, clearedRevision, turnId, reason, cur);
     } finally {
       // T63: the host has accepted or rejected the payload (or the turn ended
       // first). Clear the in-flight guard and the `Sending image…` status; the
@@ -20925,6 +20941,21 @@ export function App() {
     update((s) => (s.quotes.length === 0 ? s : { ...s, quotes: [] }));
   }, [update]);
 
+  function restoreHistoryDraft(s: AppState): AppState {
+    const commands = recall.current?.commands;
+    return {
+      ...s,
+      draft: s.historyDraft,
+      pickedCommand: commands?.pickedCommand,
+      mcpBinding: restoreMcpBinding(commands?.mcpBinding ?? null, s.composerMenu?.mcp_prompts ?? []),
+      pendingAttachments: historyMarks.current.size
+        ? restoreMarks(s.pendingAttachments, s.historyDraft, historyMarks.current) : s.pendingAttachments,
+      historyDraft: '',
+      historyCursor: null,
+      historyNavSignal: s.historyNavSignal + 1,
+    };
+  }
+
   /**
    * Prompt-history navigation (ArrowUp/Down from the composer). `older` enters
    * at the newest prompt (keeping the in-progress draft), walks to the oldest
@@ -20933,14 +20964,17 @@ export function App() {
    */
   function handleHistoryNavigate(direction: HistoryDirection) {
     const cur = ref.current;
-    const history = cur.historyCursor === null ? searchablePrompts(promptHistoryRef.current) : recallRows.current;
+    const history = cur.historyCursor === null ? searchablePrompts(promptHistoryRef.current) : recall.current?.rows;
     if (!history?.length || isPrivateCommand(cur.draft)) return;
     if (direction === 'older') {
       const next = historyStep(cur.historyCursor, history.length, 'older');
       if (next === null) return;
       const inProgress = cur.historyCursor === null ? cur.draft : cur.historyDraft;
       if (cur.historyCursor === null) {
-        recallRows.current = history;
+        recall.current = {
+          rows: history,
+          commands: { pickedCommand: cur.pickedCommand, mcpBinding: cur.mcpBinding },
+        };
         historyMarks.current = saveMarks(cur.pendingAttachments);
       }
       update((s) => ({
@@ -20956,15 +20990,7 @@ export function App() {
     if (cur.historyCursor === null) return;
     const next = historyStep(cur.historyCursor, history.length, 'newer');
     if (next === null) {
-      update((s) => ({
-        ...s,
-        draft: s.historyDraft,
-        pendingAttachments: historyMarks.current.size
-          ? restoreMarks(s.pendingAttachments, s.historyDraft, historyMarks.current) : s.pendingAttachments,
-        historyDraft: '',
-        historyCursor: null,
-        historyNavSignal: s.historyNavSignal + 1,
-      }));
+      update(restoreHistoryDraft);
       return;
     }
     update((s) => ({
@@ -21050,15 +21076,14 @@ export function App() {
     }
     if (command.builtin) {
       if (!cur.composerMenu && ['agent', 'rename', 'fast', 'speed'].includes(command.name)) {
-        void refreshComposerMenu(true);
-        pushToast('info', 'Wait for workspace commands to load, then try again.');
+        waitForComposerMenu(cur);
         return;
       }
       if (!buildDesktopCommands(cur.composerMenu, true)
         .some((item) => item.builtin && item.name === command.name)) return;
       if (command.name === 'todos') {
         if (!cur.composerMenu) {
-          pushToast('info', 'Wait for workspace commands to load, then try again.');
+          waitForComposerMenu(cur);
           return;
         }
         const action = desktopAction(cur.draft);
@@ -25643,7 +25668,9 @@ export function App() {
   // prompt name, usage line and any positional-argument validation error under
   // the textarea (the send boundary re-validates and never sends raw args).
   const mcpPromptHint = useMemo(() => {
-    const match = resolveMcpDraft(state.mcpBinding, state.draft, state.composerMenu?.mcp_prompts ?? []);
+    const match = resolveMcpDraft(
+      state.mcpBinding, state.draft, state.composerMenu?.mcp_prompts ?? [], state.pendingAttachments,
+    );
     if (match === null || 'error' in match) return null;
     const validated = validateMcpPromptDraft(match);
     return {
@@ -25651,7 +25678,7 @@ export function App() {
       usage: validated.usage,
       error: validated.error,
     };
-  }, [state.draft, state.composerMenu, state.mcpBinding]);
+  }, [state.draft, state.composerMenu, state.mcpBinding, state.pendingAttachments]);
   const composerFiles = state.composerMenu?.files ?? NO_FILES;
   const composerSkills = state.composerMenu?.skills ?? NO_SKILLS;
 
@@ -27830,7 +27857,7 @@ export function App() {
               fastArmed={state.fast?.status === 'armed'}
               fastBlocked={speedBlocked}
               onToggleFast={offersFast ? toggleFast : undefined}
-              historyCount={(recallRows.current ?? historyEntries).length}
+              historyCount={(recall.current?.rows ?? historyEntries).length}
               historyCursor={state.historyCursor}
               historySignal={state.historyNavSignal}
               onHistoryNavigate={onHistoryNavigateStable}

@@ -218,7 +218,7 @@ import { useTableCellMenu } from './TableCellMenu';
 import { TableCellAction } from './TableCellAction';
 import { TableBody, TableHighlights, tableText } from './TableFind';
 import { TablePages, useTablePages } from './TablePages';
-import { useFileViewerKeys, type ExpandedVideo } from '../lib/fileViewerKeys';
+import { useFileViewerKeys, type ExpandedVideo, type SourceEscape } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
 import type { FilePosition } from '../lib/fileTabs';
 import type { FileFindMemory } from '../lib/fileFindMemory';
@@ -999,6 +999,17 @@ export function FileViewer({
   }
   refreshCurrentRef.current = refreshCurrent;
 
+  // Both reload buttons disable as soon as the read starts. Let a primary
+  // click leave focus on the source or comment rather than dropping its
+  // caret on the document body. Keyboard activation keeps its own focus.
+  function keepSourceFocus(event: ReactMouseEvent<HTMLButtonElement>) {
+    const active = document.activeElement;
+    if (mode === 'source' && event.button === 0 && active instanceof HTMLElement &&
+        panelRef.current?.contains(active) && active.closest('.file-viewer-code, [data-source-editor] textarea')) {
+      event.preventDefault();
+    }
+  }
+
   // T105: filesystem-watch refresh. App already debounced the burst and matched
   // this open path; confirm against disk with the same path-guarded stat probe
   // the T83 poll uses (macOS FSEvents rename/modify hints are imprecise), then
@@ -1159,8 +1170,9 @@ export function FileViewer({
       !!request || !!definition.panel || !!outline.panel,
   });
 
+  const sourceEscape = useRef<SourceEscape>(null);
   useFileViewerKeys({
-    tabs, suspended: viewerInert, onClose, panel: panelRef, expandedVideo,
+    tabs, suspended: viewerInert, onClose, panel: panelRef, expandedVideo, sourceEscape,
     handleFind: event => {
       if (definition.handleKey(event) || outline.escape(event) || readerOutline.escape(event)) return true;
       if (event.key === 'Escape' && event.target instanceof HTMLElement &&
@@ -2061,6 +2073,7 @@ export function FileViewer({
             <button
               type="button"
               className="icon-button file-viewer-refresh"
+              onMouseDown={keepSourceFocus}
               onClick={() => void refreshCurrent(false)}
               disabled={loading || refreshing || displayPath.trim().length === 0}
               aria-label={refreshing ? 'Refreshing file' : 'Refresh file'}
@@ -2194,6 +2207,7 @@ export function FileViewer({
               <button
                 type="button"
                 className="file-viewer-live-badge is-stale"
+                onMouseDown={keepSourceFocus}
                 onClick={() => void refreshCurrent(false)}
                 disabled={refreshing}
                 title={unavailable && commentOpen ? 'Reload the source before saving the comment' : 'Reload this file from disk'}
@@ -2282,13 +2296,13 @@ export function FileViewer({
               )}
               <FileSource file={file} context={fileContext} initialLine={line}
                 tabReference={initialColumn === undefined && !fileContext?.comments?.reveal ? findSource?.reference : undefined}
-                currentSource={currentSource}
+                currentSource={currentSource} sourceEscape={sourceEscape} readRevision={mediaRefreshKey} refreshing={refreshing}
                 suspended={suspended || (unavailable && !commentOpen)}
                 symbolJump={symbolJump} onCommentOpen={setCommentOpen}
                 onSelectionCommands={(request) => request ? openCommands(request) : finishCommands(false)}
                 initialColumn={initialColumn} initialEndLine={initialEndLine}
                 commentsReady={() => !unavailableRef.current && !refreshInFlightRef.current && activePathRef.current === file.path &&
-                  !refreshing && !checkingPreview && freshness === 'current'}
+                  !refreshing && !checkingPreview && freshness === 'current' && (!tabs || sourceReady)}
                 find={find.position} wrapLines={wrapLines} />
             </>
           ) : null}

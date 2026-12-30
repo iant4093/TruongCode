@@ -89,6 +89,20 @@ function validAgentLabel(agent: unknown): agent is string {
     encoder.encode(agent).byteLength <= 64 && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(agent);
 }
 
+/** Recognize command-shaped text without loading the workbench registry.
+ * Match whole slash and MCP tokens so a path like /src/main.rs stays quiet. */
+export function chatCommandText(text: string): boolean {
+  return /^\s*\/(?:[a-zA-Z0-9][\w-]{0,31}|[\w-]+:[\w-]+)(?=\s|$)/.test(text) ||
+    /^![a-zA-Z_][\w.-]*(?=\s|$)/.test(text);
+}
+
+/** Inspect transfer metadata only. Mixed file/text gestures can otherwise
+ * insert a path or caption in place of the selected part of the draft. */
+export function chatTransferHasFiles(data: DataTransfer | null): boolean {
+  return !!data && (Array.from(data.types ?? []).includes('Files') || !!data.files?.length ||
+    Array.from(data.items ?? []).some(item => item.kind === 'file'));
+}
+
 export function chatPromptError(text: string): string | undefined {
   if (goalCommand(text) !== null) return 'Review goals separately in the workbench.';
   if (sideCommand(text) !== null) return 'Review side questions separately in the workbench.';

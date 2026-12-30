@@ -18298,7 +18298,8 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 }
 
 .file-viewer-line:hover {
-  background: rgba(255, 255, 255, 0.025);
+  --source-line-fill: rgba(255, 255, 255, 0.025);
+  background: var(--source-line-fill);
 }
 
 .file-viewer-ln {
@@ -18321,6 +18322,27 @@ button.file-viewer-ln {
   cursor: pointer;
 }
 
+/* Keep the gutter opaque over horizontally scrolled text and Find marks.
+   Dim the digits independently so the text beneath cannot show through. */
+.file-viewer-code:not(.is-wrapped, [data-gutter-window]) .file-viewer-ln,
+.file-viewer-code[data-gutter-window] [data-gutter-pin] .file-viewer-ln,
+.file-viewer-code[data-gutter-window] .file-viewer-ln:focus {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  opacity: 1;
+  background: var(--surface-main);
+}
+
+.file-viewer-code:not(.is-wrapped) :where(.file-viewer-ln) {
+  color: color-mix(in srgb, var(--text-muted) 60%, transparent);
+}
+
+.file-viewer-code:not(.is-wrapped) .file-viewer-line:is(:hover, [data-jump], [data-jump-range], [data-selected]) .file-viewer-ln {
+  background-image: linear-gradient(var(--source-line-fill), var(--source-line-fill));
+  box-shadow: inherit;
+}
+
 button.file-viewer-ln:hover,
 button.file-viewer-ln:focus-visible,
 button.file-viewer-ln[aria-pressed="true"] {
@@ -18329,17 +18351,20 @@ button.file-viewer-ln[aria-pressed="true"] {
 }
 
 .file-viewer-line[data-jump-range] {
-  background: color-mix(in srgb, var(--info-text) 9%, transparent);
+  --source-line-fill: color-mix(in srgb, var(--info-text) 9%, transparent);
+  background: var(--source-line-fill);
   box-shadow: inset 2px 0 color-mix(in srgb, var(--info-text) 65%, transparent);
 }
 
 .file-viewer-line[data-jump] {
-  background: var(--surface-card);
+  --source-line-fill: var(--surface-card);
+  background: var(--source-line-fill);
   box-shadow: inset 2px 0 var(--info-text);
 }
 
 .file-viewer-line[data-selected] {
-  background: var(--surface-selected, rgba(100, 145, 230, 0.16));
+  --source-line-fill: var(--surface-selected, rgba(100, 145, 230, 0.16));
+  background: var(--source-line-fill);
 }
 
 .file-context-bar {
@@ -18377,6 +18402,7 @@ button.file-viewer-ln[aria-pressed="true"] {
 
 .file-viewer-ln[data-source-comments] {
   position: relative;
+  color: var(--text-muted);
   opacity: 1;
 }
 

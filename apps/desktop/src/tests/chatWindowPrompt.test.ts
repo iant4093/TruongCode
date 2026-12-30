@@ -83,6 +83,190 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it.each(['busy', 'consumed'])('returns to the focused prompt after a %s snapshot', async status => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  host.read.mockResolvedValueOnce(status === 'busy' ? busy : data).mockResolvedValueOnce(next);
+  await mount();
+  expect(document.activeElement).toBe(field());
+  const first = field();
+  await change('Question');
+  await enter();
+  expect(field()).toBeNull();
+  expect(host.prompt.mock.calls).toEqual([[{ token: MESSAGE_ID, text: 'Question' }]]);
+  await refresh();
+  expect(field()).not.toBe(first);
+  expect(document.activeElement).toBe(field());
+  expect(field().value).toBe('');
+  field().blur();
+  await refresh();
+  expect(document.activeElement).toBe(document.body);
+  expect(host.prompt).toHaveBeenCalledOnce();
+});
+
+it('waits for a clean snapshot before offering initial focus', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  let ready!: (result: ChatWindowSnapshot) => void;
+  host.subscribe.mockReturnValueOnce(new Promise<ChatWindowSnapshot>(done => { ready = done; }));
+  await mount();
+  await dirty();
+  await act(async () => ready(data));
+  expect(document.activeElement).toBe(document.body);
+  await tick();
+  expect(document.activeElement).toBe(field());
+  expect(host.prompt).not.toHaveBeenCalled();
+});
+
+it.each(['blur', 'pointerdown', 'wheel', 'paste', 'keydown', 'compositionstart', 'focusin', 'background'])(
+  'does not claim initial typing after %s', async reason => {
+    const active = vi.spyOn(document, 'hasFocus').mockReturnValue(reason !== 'background');
+    let ready!: (result: ChatWindowSnapshot) => void;
+    host.subscribe.mockReturnValueOnce(new Promise<ChatWindowSnapshot>(done => { ready = done; }));
+    await mount();
+    if (reason === 'blur') window.dispatchEvent(new Event('blur'));
+    else if (reason !== 'background') document.body.dispatchEvent(new Event(reason, { bubbles: true }));
+    await act(async () => ready(data));
+    active.mockReturnValue(true);
+    await refresh();
+    expect(document.activeElement).toBe(document.body);
+    expect(field().value).toBe('');
+    expect(host.prompt).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['reader', 'busy', 'switched', 'elsewhere', 'closed', 'selection', 'dialog', 'navigation', 'scroll'])(
+  'does not steal focus from a %s state when a prompt becomes ready', async reason => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    if (reason === 'reader' || reason === 'busy') {
+      host.subscribe.mockResolvedValueOnce(reason === 'reader' ? { ...data, send_token: null } : busy);
+      await mount();
+    } else {
+      host.read.mockResolvedValueOnce(busy);
+      await mount();
+      await change('Question');
+      if (reason === 'elsewhere') send().focus();
+      await click(send());
+      expect(field()).toBeNull();
+      if (reason === 'switched') window.dispatchEvent(new Event('blur'));
+      if (reason === 'closed') {
+        host.read.mockResolvedValueOnce({ ...data, send_token: null });
+        await refresh();
+      }
+      const log = container.querySelector<HTMLElement>('.chat-window-log')!;
+      if (reason === 'navigation') {
+        log.focus();
+        log.blur();
+      }
+      if (reason === 'scroll') log.dispatchEvent(new Event('wheel', { bubbles: true }));
+      if (reason === 'selection') document.getSelection()!.selectAllChildren(log);
+      if (reason === 'dialog') {
+        const modal = document.createElement('dialog');
+        modal.open = true;
+        container.appendChild(modal);
+      }
+    }
+    host.read.mockResolvedValueOnce(next);
+    await refresh();
+    expect(field().value).toBe('');
+    expect(document.activeElement).not.toBe(field());
+    expect(host.prompt).toHaveBeenCalledTimes(['reader', 'busy'].includes(reason) ? 0 : 1);
+    document.getSelection()?.removeAllRanges();
+  },
+);
+
+const status = () => container.querySelector('#chat-prompt-note')!.textContent;
+function transfer(action: 'paste' | 'drop' | 'dragover', data: object) {
+  const event = new Event(action, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, action === 'paste' ? 'clipboardData' : 'dataTransfer', { value: data });
+  act(() => { field().dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
+it.each(['/inspect first details', '/demo_1:repo-check quoted title', '/cd src', '!pwd', '  /review 📗\n@file  '])(
+  'explains and sends the exact literal %s without looking up a command', async text => {
+    await mount();
+    await change(text);
+    expect(status()).toContain('sent as plain text');
+    expect(status()).toContain('workbench');
+    expect(send().disabled).toBe(false);
+    expect(host.prompt).not.toHaveBeenCalled();
+    await enter();
+    expect(host.prompt.mock.calls).toEqual([[{ token: MESSAGE_ID, text }]]);
+  },
+);
+
+it('keeps ordinary paths, prose and private messages out of the command hint', async () => {
+  await mount();
+  for (const text of ['use /review', '/tmp/src/main.rs tests', '//server/share', '/app.ts', '/usr/local',
+    '/C:/example', '/https://example.com', 'C:\\work\\src', '/var/lib:1', 'Hello!']) {
+    await change(text);
+    expect(status()).toBe('');
+    expect(send().disabled).toBe(false);
+  }
+  for (const text of ['/secret inline', '/connect', '/side secret', '/goal check', '/btw check']) {
+    await change(text);
+    expect(status()).toContain('workbench');
+    expect(status()).not.toContain('sent as plain text');
+    expect(send().disabled).toBe(true);
+  }
+  expect(host.prompt).not.toHaveBeenCalled();
+});
+
+it('keeps changed routes, failures, unavailable readers and blocking input errors ahead of detached hints', async () => {
+  await mount();
+  await change('/inspect example');
+  host.read.mockResolvedValueOnce(next).mockResolvedValueOnce(next);
+  await refresh();
+  expect(status()).toContain('Chat changed');
+  expect(transfer('paste', { types: ['Files'] })).toBe(true);
+  expect(status()).toContain('Chat changed');
+  host.prompt.mockRejectedValueOnce(new Error('private'));
+  await click(send());
+  expect(status()).toContain('Could not send');
+  expect(transfer('drop', { types: ['Files'] })).toBe(true);
+  expect(status()).toContain('Could not send');
+  await change('/inspect ' + 'a'.repeat(65536));
+  expect(transfer('paste', { types: ['Files'] })).toBe(true);
+  expect(status()).toContain('64 KiB');
+  await change('/inspect edited');
+  expect(status()).toContain('sent as plain text');
+  host.read.mockResolvedValueOnce(busy);
+  await refresh();
+  expect(transfer('drop', { types: ['Files'] })).toBe(true);
+  expect(status()).toContain('Wait for this turn');
+  expect(host.prompt).toHaveBeenCalledOnce();
+});
+
+it.each(['paste', 'drop'] as const)('rejects file-bearing %s without opening an item or replacing a selection', async action => {
+  await mount();
+  const draft = 'Review my text';
+  await change(draft);
+  field().setSelectionRange(2, 8, 'backward');
+  const read = vi.fn(() => { throw new Error('Do not inspect files or fallback text'); });
+  for (const payload of [
+    { types: ['text/plain', 'Files'], getData: read },
+    { items: [{ kind: 'string' }, { kind: 'file', getAsFile: read }], getData: read },
+    { files: { length: 1, get 0() { return read(); } }, getData: read },
+  ]) {
+    if (action === 'drop') expect(transfer('dragover', payload)).toBe(true);
+    expect(transfer(action, payload)).toBe(true);
+    expect(status()).toContain('workbench');
+    expect(status()).toContain('files');
+    expect([field().value, field().selectionStart, field().selectionEnd, field().selectionDirection])
+      .toEqual([draft, 2, 8, 'backward']);
+    expect(document.activeElement).toBe(field());
+    expect(read).not.toHaveBeenCalled();
+    expect(host.prompt).not.toHaveBeenCalled();
+  }
+  const plain = { types: ['text/plain'], items: [{ kind: 'string' }], getData: read };
+  if (action === 'drop') expect(transfer('dragover', plain)).toBe(false);
+  expect(transfer(action, plain)).toBe(false);
+  expect(read).not.toHaveBeenCalled();
+  await change('Review new text');
+  expect(status()).toBe('');
+  await click(send());
+  expect(host.prompt.mock.calls).toEqual([[{ token: MESSAGE_ID, text: 'Review new text' }]]);
+});
+
 it('accepts null or absent reader capabilities and requires an exact idle UUID when supplied', () => {
   const { send_token, ...reader } = data;
   expect(send_token).toBe(MESSAGE_ID);

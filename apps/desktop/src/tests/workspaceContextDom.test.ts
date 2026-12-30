@@ -156,6 +156,78 @@ it.each(['Enter', 'Tab'])('completes a custom command with %s and sends only its
   expect(calls(attach)).toEqual([{ ticket }]);
 });
 
+it.each(['custom', 'prompt', 'prompt with style', 'edited'])(
+  'uses a reviewed range as a single positional value through Undo and Redo (%s)', async route => {
+    const custom = route === 'custom';
+    const command = custom ? '/inspectdocs' : '/demo:report';
+    const prompt = {
+      command: 'demo:report', name: 'report', server: 'demo', connection: 'current',
+      hint: '<topic> [style]', description: 'Report', title: null,
+      arguments: [
+        { name: 'topic', required: true, description: null },
+        { name: 'style', required: false, description: null },
+      ],
+    };
+    const prior = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'get_composer_menu') return {
+        files: [], skills: [], mcp_prompts: [prompt],
+        commands: [{ ...inspectCommand, template: 'Path=<$1> Style=<$2> Raw=<$ARGUMENTS>' }],
+      };
+      if (name === 'invoke_mcp_prompt') return { server: prompt.server, name: prompt.name, text: 'Generated report' };
+      return prior(name, args);
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1600);
+    onTestFinished(() => clock.mockRestore());
+    await text(command.slice(0, -1));
+    await key('Tab');
+    expect(field().value).toBe(command + ' ');
+    const token = '@' + path + '#7-8';
+    await text('@Report#7-8', 'insertText', true);
+    await advance();
+    await key('F4');
+    await resolve();
+    expect(calls(attach)).toEqual([]);
+    await click(control('Attach'));
+    await act(async () => confirm(file));
+    expect(field().value).toBe(command + ' ' + token + ' ');
+    await key('z', { ctrlKey: true });
+    expect(card()).toBeNull();
+    expect(field().value).toBe(command + ' @Report#7-8');
+    await key('y', { ctrlKey: true });
+    expect(card()).not.toBeNull();
+    expect(field().value).toBe(command + ' ' + token + ' ');
+    if (route === 'edited') await text(field().value.replace('Report', 'Changed'));
+    if (route !== 'prompt') await text('concise', 'insertText', true);
+    expect(calls('invoke_mcp_prompt')).toEqual([]);
+    expect(calls('send_prompt')).toEqual([]);
+    if (route === 'edited') {
+      expect(host.querySelector('.composer-mcp-hint-error')?.textContent).toContain('Too many arguments');
+      await key('Enter');
+      expect(calls('invoke_mcp_prompt')).toEqual([]);
+      expect(calls('send_prompt')).toEqual([]);
+      expect(card()).not.toBeNull();
+      expect(field().value).toContain('Changed Notes.rs#7-8 concise');
+    } else {
+      expect(host.querySelector('.composer-mcp-hint-error')).toBeNull();
+      await key('Enter');
+      expect(calls('invoke_mcp_prompt')).toEqual(custom ? [] : [{
+        expectedWorkspace: '/work/demo', expected: prompt,
+        arguments: route === 'prompt' ? { topic: token } : { topic: token, style: 'concise' },
+      }]);
+      const generated = custom ? 'Path=<' + token + '> Style=<concise> Raw=<' + token + ' concise>' : 'Generated report';
+      expect(calls('send_prompt')).toEqual([{
+        displayTarget,
+        prompt: generated + '\n\nAttachment references\n' + token + ' [local context 1 of 1, file]',
+        ...(custom ? { overrides: { model: inspectCommand.model, agent: null, subtask: false } } : {}),
+        attachments: [{ media_type: file.media_type, name: file.name, data: file.data }],
+      }]);
+    }
+    expect(calls(preview)).toHaveLength(1);
+    expect(calls(attach)).toEqual([{ ticket }]);
+  },
+);
+
 it.each(['removed', 'renamed recipient', 'duplicate'])('holds a reviewed 64 KiB file after a %s command refresh', async change => {
   await menuWith();
   await text('/inspectd');

@@ -101,6 +101,34 @@ function intact(value: string, mark: AttachmentMark): boolean {
     !/^(?:[\p{L}\p{N}\p{M}_@/\\-]|\.[\p{L}\p{N}_])/u.test(value.slice(end, end + 3));
 }
 
+export interface CommandArgumentSource {
+  draft: string;
+  pendingAttachments: Files;
+}
+
+/** Preserve UTF-16 offsets while hiding syntax inside live attachment links
+ * from the positional parser. Tokens are always read from the original text.
+ * Both command matchers supply the trimmed suffix of the original draft. */
+export function commandArgumentMask(args: string, source?: CommandArgumentSource): string {
+  if (!source?.pendingAttachments.length || !args.includes('@')) return args;
+  const { draft, pendingAttachments } = source;
+  const offset = draft.trimEnd().length - args.length;
+  if (offset < 0 || !draft.startsWith(args, offset)) return args;
+  const marks = pendingAttachments.flatMap(file => file.mentions ?? [])
+    .filter(mark => Number.isSafeInteger(mark.start) && mark.start >= offset &&
+      endOf(mark) <= offset + args.length && intact(draft, mark))
+    .sort((a, b) => a.start - b.start);
+  if (!marks.length) return args;
+  let mask = '';
+  let cursor = offset;
+  for (const mark of marks) {
+    if (mark.start < cursor) return args;
+    mask += draft.slice(cursor, mark.start) + 'x'.repeat(endOf(mark) - mark.start);
+    cursor = endOf(mark);
+  }
+  return mask + args.slice(cursor - offset);
+}
+
 function withMarks(file: PendingAttachment, mentions: AttachmentMark[]): PendingAttachment {
   if (mentions.length) return { ...file, mentions };
   if (!file.mentions) return file;

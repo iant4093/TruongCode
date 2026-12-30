@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, ComposerCommand, ComposerMcpPrompt, McpCatalogChangedEvent, SessionDto, SettingsOverview, WorkspaceSnapshot } from '../contract';
-import { draftStorageKey, loadDrafts, loadPromptHistory, saveDrafts } from '../lib/drafts';
+import { draftStorageKey, loadDrafts, loadPromptHistory, saveDrafts, savePromptHistory } from '../lib/drafts';
 import { MAX_UNSENT_MESSAGES } from '../lib/sendRecovery';
 import { loadAccessModes, saveAccessModes, type AccessMode } from '../lib/accessMode';
 import { draftAt, loadWorkspaceDrafts, projectPending, saveWorkspaceDrafts, withoutPending } from '../lib/workspaceDrafts';
@@ -106,6 +106,7 @@ async function mount(
   busy: boolean, emptyPlan = false, primaryMode?: SessionDto['mode'], draft = false,
   models: WorkspaceSnapshot['models'] = [],
   restored = 'My parent draft',
+  loadMenu?: () => Promise<unknown>,
 ) {
   let displayed: WorkspaceSnapshot = snapshot(worker, busy);
   if (primaryMode) {
@@ -135,7 +136,7 @@ async function mount(
         return displayed;
       case 'get_home_overview': return { workspace_path: '/work/demo', sessions: [], projects: [] };
       case 'list_mcp_prompts': return bridge.prompts;
-      case 'get_composer_menu': return {
+      case 'get_composer_menu': return loadMenu ? loadMenu() : {
         files: ['source files/example.rs', 'src/lib.rs'], commands: bridge.commands, skills: [], mcp_prompts: bridge.prompts,
       };
       case 'list_empty_sessions':
@@ -206,6 +207,198 @@ async function reloadCommand(term = 'config.reload') {
     Element.prototype.scrollIntoView = previous;
   }
 }
+
+describe('workspace commands before the first menu', () => {
+  const command: ComposerCommand = {
+    name: 'inspect', description: 'Inspect', hint: null, template: 'Check $ARGUMENTS',
+    builtin: false, agent: 'explore', subtask: true,
+  };
+  const menu = { commands: [command], files: [], skills: [], mcp_prompts: [] };
+  const overrides = { agent: 'explore', model: null, subtask: true, title: 'Inspect' };
+  const raw = '/inspect this change';
+  const queued = () => queueForSession(loadQueueStore(), owner.id);
+  const sent = () => bridge.invoke.mock.calls.filter(([name]) =>
+    ['send_prompt', 'send_prompt_to_session', 'steer_prompt'].includes(name));
+  async function delayed(busy = false) {
+    const reads: { resolve(value: unknown): void; reject(reason: unknown): void }[] = [];
+    await mount(busy, false, 'build', false, [], '', () => new Promise((resolve, reject) => {
+      reads.push({ resolve, reject });
+    }));
+    const invoke = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'send_prompt' || name === 'steer_prompt') return { session_id: owner.id, message_id: 'accepted' };
+      if (name === 'begin_new_thread') return { ...snapshot(owner, false), session: null, messages: [] };
+      return invoke(name, args);
+    });
+    expect(reads).toHaveLength(1);
+    return reads;
+  }
+
+  it.each(['send', 'queue', 'steer'])('keeps the %s draft until a fresh submit routes the subtask', async (action) => {
+    const reads = await delayed(action !== 'send');
+    const input = await typeDraft(raw);
+    await enterDraft(action === 'queue');
+    await enterDraft(action === 'queue');
+    expectNoSubmissions();
+    expect(queued()).toEqual([]);
+    expect(input.value).toBe(raw);
+    expect(container.textContent).toContain('Wait for workspace commands');
+    expect(reads).toHaveLength(1);
+    await act(async () => reads[0]!.resolve(menu));
+    expectNoSubmissions();
+    expect(queued()).toEqual([]);
+    expect(input.value).toBe(raw);
+    await enterDraft(action === 'queue');
+    if (action === 'send') {
+      expect(sent()).toEqual([['send_prompt', expect.objectContaining({ prompt: 'Check this change', overrides })]]);
+      expect(queued()).toEqual([]);
+    } else {
+      expect(sent()).toEqual([]);
+      expect(queued()).toEqual([expect.objectContaining({ text: 'Check this change', overrides })]);
+    }
+  });
+
+  it('retries failed and incomplete reads on demand without dispatching or restoring older text', async () => {
+    const reads = await delayed();
+    const input = await typeDraft(raw);
+    await act(async () => reads[0]!.reject(new Error('unavailable')));
+    await enterDraft();
+    expectNoSubmissions();
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[1]!.resolve({ ...menu, commands: undefined }));
+    await enterDraft();
+    expectNoSubmissions();
+    expect(reads).toHaveLength(3);
+    await act(async () => reads[2]!.resolve({ ...menu, commands: [{ ...command, template: null }] }));
+    await enterDraft();
+    expectNoSubmissions();
+    expect(reads).toHaveLength(4);
+    const changed = '/unlisted ordinary words';
+    await typeDraft(changed);
+    await act(async () => reads[3]!.resolve(menu));
+    expectNoSubmissions();
+    expect(input.value).toBe(changed);
+    await enterDraft();
+    expect(sent()).toEqual([['send_prompt', expect.objectContaining({ prompt: changed })]]);
+  });
+
+  it('keeps composition local even as commands arrive', async () => {
+    const reads = await delayed();
+    const input = await typeDraft(raw);
+    await act(async () => {
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      reads[0]!.resolve(menu);
+    });
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+      input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    });
+    expect(input.value).toBe(raw);
+    expectNoSubmissions();
+  });
+
+  it.each(['ordinary prose', '/tmp/src/lib.rs is the path'])('sends %s without waiting for commands', async (text) => {
+    const reads = await delayed();
+    await typeDraft(text);
+    await enterDraft();
+    expect(sent()).toEqual([['send_prompt', expect.objectContaining({ prompt: text })]]);
+    await act(async () => reads[0]!.resolve(menu));
+    expect(sent()).toHaveLength(1);
+  });
+
+  it('still opens an explicit local setup action before workspace commands arrive', async () => {
+    const reads = await delayed();
+    const invoke = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) => name === 'list_env_secrets' ? {
+      workspace_path: '/work/demo', workspace_name: 'demo', global: [], project: [], max_per_scope: 100,
+    } : invoke(name, args));
+    await typeDraft('/secret EXAMPLE');
+    await enterDraft();
+    expect(container.querySelector<HTMLInputElement>('#secret-name')?.value).toBe('EXAMPLE');
+    expect(reads).toHaveLength(1);
+    await act(async () => reads[0]!.resolve(menu));
+    expect(container.querySelector<HTMLInputElement>('#secret-name')?.value).toBe('EXAMPLE');
+    expectNoSubmissions();
+  });
+
+  it('never uses a menu returned by the previous project for a new workspace draft', async () => {
+    const reads = await delayed();
+    const invoke = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'list_projects') return [{ path: '/work/alpha', name: 'Alpha', session_count: 2, updated_at: 33 }];
+      if (name === 'open_workspace') {
+        return { ...snapshot(owner, false), workspace_path: '/work/alpha', sessions: [], session: null, messages: [] };
+      }
+      return invoke(name, args);
+    });
+    const previous = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn();
+    try {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'o', code: 'KeyO', ctrlKey: true, bubbles: true, cancelable: true,
+        }));
+      });
+      const project = container.querySelector<HTMLElement>('.palette-project-row[data-path="/work/alpha"]')!;
+      await act(async () => project.click());
+    } finally {
+      Element.prototype.scrollIntoView = previous;
+    }
+    expect(bridge.invoke).toHaveBeenCalledWith('open_workspace', { path: '/work/alpha' });
+    expect(reads).toHaveLength(2);
+    const input = await typeDraft(raw);
+    await enterDraft();
+    expectNoSubmissions();
+    await act(async () => reads[1]!.resolve(menu));
+    await act(async () => reads[0]!.resolve({ ...menu, commands: [] }));
+    expectNoSubmissions();
+    expect(input.value).toBe(raw);
+    await enterDraft();
+    expect(sent()).toEqual([['send_prompt', expect.objectContaining({ prompt: 'Check this change', overrides })]]);
+  });
+
+  it('ignores a previous chat read without blocking the new owner', async () => {
+    const reads = await delayed();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 't', code: 'KeyT', ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    expect(bridge.invoke).toHaveBeenCalledWith('begin_new_thread');
+    const input = await typeDraft(raw);
+    await enterDraft();
+    expectNoSubmissions();
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[0]!.resolve({ ...menu, commands: [] }));
+    await enterDraft();
+    expectNoSubmissions();
+    expect(input.value).toBe(raw);
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[1]!.resolve(menu));
+    expectNoSubmissions();
+    await enterDraft();
+    expect(sent()).toEqual([['send_prompt', expect.objectContaining({ prompt: 'Check this change', overrides })]]);
+  });
+
+  it('does not continue a pending command after unmount', async () => {
+    const reads = await delayed();
+    await typeDraft(raw);
+    await enterDraft();
+    expectNoSubmissions();
+    act(() => root.unmount());
+    root = createRoot(container);
+    await act(async () => root.render(createElement(App)));
+    expect(reads).toHaveLength(2);
+    await typeDraft(raw);
+    await act(async () => reads[0]!.resolve({ ...menu, commands: [] }));
+    await enterDraft();
+    expectNoSubmissions();
+    await act(async () => reads[1]!.resolve(menu));
+    expectNoSubmissions();
+    await enterDraft();
+    expect(sent()).toEqual([['send_prompt', expect.objectContaining({ prompt: 'Check this change', overrides })]]);
+  });
+});
 
 describe('MCP prompt delivery identity', () => {
   const initial: ComposerMcpPrompt = {
@@ -339,6 +532,165 @@ describe('MCP prompt delivery identity', () => {
     });
     expect(draft.value).toBe('/peer_one:review updated');
     expectNoSubmissions();
+  });
+});
+
+describe('command choices parked while browsing ordinary prompts', () => {
+  const recent = ['Most recent request', 'Earlier request'];
+  const prompt: ComposerMcpPrompt = {
+    server: 'demo', connection: 'first-client', command: 'demo:report', name: 'report',
+    description: 'Report', title: null, hint: null, arguments: [{ name: 'topic', required: true, description: null }],
+  };
+  const command: ComposerCommand = {
+    name: 'auditworker', template: 'Inspect $1', agent: 'explore', subtask: true,
+    builtin: false, description: 'Audit', hint: null,
+  };
+  const editor = () => container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  const navigate = (key: 'ArrowUp' | 'ArrowDown') => act(async () => {
+    editor().focus();
+    editor().setSelectionRange(0, 0);
+    editor().dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true }));
+  });
+  const tab = (id: string) => act(async () => {
+    container.querySelector<HTMLButtonElement>('[role="tab"][data-tab-id="' + id + '"]')!.click();
+  });
+  const calls = (type: string) => bridge.invoke.mock.calls.filter(([name]) => name === type);
+
+  async function browse(kind: string) {
+    bridge.commands = [command];
+    bridge.prompts = [prompt];
+    savePromptHistory(recent);
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'first', sessionId: owner.id }, { id: 'copy', sessionId: owner.id },
+        { id: 'child', sessionId: worker.id }], activeTabId: 'first',
+    }));
+    await mount(false, false, 'build', false, [], '');
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'load_session') return snapshot(args.sessionId === owner.id ? owner : worker, false);
+      if (name === 'invoke_mcp_prompt') return { server: prompt.server, name: prompt.name, text: 'Expanded topic' };
+      if (name === 'send_prompt') return { session_id: owner.id };
+      return host(name, args);
+    });
+    const token = '/' + (kind === 'worker' ? command.name : prompt.command);
+    await typeDraft(token.slice(0, -1));
+    await enterDraft();
+    expect(editor().value).toBe(token + ' ');
+    const draft = token + ' example';
+    await typeDraft(draft);
+    await navigate('ArrowUp');
+    expect(editor().value).toBe(recent[0]);
+    await navigate('ArrowUp');
+    expect(editor().value).toBe(recent[1]);
+    await navigate('ArrowDown');
+    expect(editor().value).toBe(recent[0]);
+    expect(loadDrafts()[draftStorageKey(owner.id)]).toBe(draft);
+    return draft;
+  }
+
+  it.each([
+    ['worker', 'Down'], ['worker', 'duplicate'], ['worker', 'child'], ['worker', 'cancel'],
+    ['prompt', 'Down'], ['prompt', 'duplicate'], ['prompt', 'child'], ['prompt', 'cancel'],
+  ])('blocks a replaced %s after leaving recall via %s until a fresh pick', async (kind, exit) => {
+    const draft = await browse(kind);
+    const replacement = { ...prompt, connection: 'replacement-client' };
+    bridge.commands = [{ ...command, agent: undefined, subtask: false }];
+    bridge.prompts = [replacement];
+    vi.useFakeTimers();
+    try {
+      bridge.catalog!({ payload: { change: 'prompts', server: 'demo', generation: 2 } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    } finally {
+      vi.useRealTimers();
+    }
+    if (exit === 'Down') await navigate('ArrowDown');
+    else if (exit === 'cancel') {
+      const prior = bridge.invoke.getMockImplementation()!;
+      bridge.invoke.mockImplementation(async (name, args) => {
+        if (name === 'load_session' && args.sessionId === worker.id) throw new Error('Session unavailable');
+        return prior(name, args);
+      });
+      await tab('child');
+      expect(calls('load_session')).toContainEqual(['load_session', { sessionId: worker.id }]);
+    } else {
+      await tab(exit === 'child' ? 'child' : 'copy');
+      if (exit === 'child') {
+        expect(editor()).toBeNull();
+        await tab('first');
+      }
+    }
+    expect(editor().value).toBe(draft);
+    expect(editor().dataset.historyRecall).toBeUndefined();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+    try {
+      await typeDraft(draft + ' @fi');
+      await typeDraft(draft + '2');
+    } finally {
+      clock.mockRestore();
+    }
+    await enterDraft();
+    expect(calls('invoke_mcp_prompt')).toEqual([]);
+    expectNoSubmissions();
+    expect(editor().value).toBe(draft + '2');
+    expect(loadPromptHistory()).toEqual(recent);
+    expect(JSON.stringify(localStorage)).not.toMatch(/first-client|replacement-client|Inspect \$1/);
+    await typeDraft(kind === 'worker' ? '/auditw' : '/demo:rep');
+    await enterDraft();
+    expect(editor().value).toBe(draft.replace('example', ''));
+    await typeDraft(draft);
+    await enterDraft();
+    expect(calls('send_prompt')).toHaveLength(1);
+    if (kind === 'worker') {
+      expect(calls('send_prompt')[0]![1]).toEqual({ displayTarget, prompt: 'Inspect example' });
+    } else {
+      expect(calls('invoke_mcp_prompt')).toEqual([['invoke_mcp_prompt', {
+        expectedWorkspace: '/work/demo', expected: replacement, arguments: { topic: 'example' },
+      }]]);
+    }
+  });
+
+  it.each(['worker', 'prompt'])('retains the unchanged %s after recall and an argument edit', async kind => {
+    const draft = await browse(kind);
+    await navigate('ArrowDown');
+    expect(editor().value).toBe(draft);
+    await typeDraft(draft + '2');
+    await enterDraft();
+    expect(calls('send_prompt')).toHaveLength(1);
+    if (kind === 'worker') {
+      expect(calls('send_prompt')[0]![1]).toMatchObject({
+        prompt: 'Inspect example2', overrides: { agent: 'explore', subtask: true },
+      });
+    } else {
+      expect(calls('invoke_mcp_prompt')).toEqual([['invoke_mcp_prompt', {
+        expectedWorkspace: '/work/demo', expected: prompt, arguments: { topic: 'example2' },
+      }]]);
+    }
+  });
+
+  it.each(['worker', 'prompt'])('retires the parked %s when the same ID is replaced during recall', async kind => {
+    await browse(kind);
+    const prior = bridge.invoke.getMockImplementation()!;
+    const replaced = { ...owner, created_at: owner.created_at + 1 };
+    bridge.invoke.mockImplementation(async (name, args) => name === 'bootstrap'
+      ? { ...snapshot(replaced, false), sessions: [worker, replaced] } : prior(name, args));
+    await act(async () => { bridge.agentEvent!({ payload: {
+      type: 'turn_finished', session_id: owner.id, reason: 'completed', steps: 1,
+    } }); });
+    expect(editor().value).toBe('');
+    await navigate('ArrowDown');
+    expect(editor().value).toBe('');
+    expect(calls('invoke_mcp_prompt')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it.each(['worker', 'prompt'])('drops the parked %s when a recalled message becomes the draft', async kind => {
+    await browse(kind);
+    await typeDraft('Edited earlier request');
+    await navigate('ArrowDown');
+    expect(editor().value).toBe('Edited earlier request');
+    await enterDraft();
+    expect(calls('invoke_mcp_prompt')).toEqual([]);
+    expect(calls('send_prompt')).toEqual([['send_prompt', { displayTarget, prompt: 'Edited earlier request' }]]);
   });
 });
 
@@ -1956,6 +2308,103 @@ describe('Selecting source in the active chat', () => {
     expect(sent()).toHaveLength(2);
     expect(sent()[1]).toEqual(sent()[0]);
     expect(sent()[1]![1].prompt.match(/let x = 2/g)).toHaveLength(1);
+  });
+
+  it.each([
+    ['direct', 'unchanged'], ['manual', 'unchanged'], ['direct', 'reconnected'],
+    ['manual', 'reconnected'], ['direct', 'removed'], ['manual', 'new schema'],
+  ])('retains the reviewed MCP recipient on %s recovery after a rejected send (%s)', async (recoveryMode, change) => {
+    const prompt: ComposerMcpPrompt = {
+      server: 'demo', connection: 'reviewed-client', name: 'notes', command: 'demo:notes',
+      title: null, hint: '<topic>', description: 'Read notes',
+      arguments: [{ name: 'topic', required: true, description: null }],
+    };
+    const draft = '/demo:notes "release notes"';
+    const manual = recoveryMode === 'manual';
+    const calls = () => bridge.invoke.mock.calls.filter(([name]) => name === 'invoke_mcp_prompt');
+    bridge.prompts = [prompt];
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ openTabs: [{ id: 'owner-tab', sessionId: owner.id }] }));
+    await mount(false, false, 'build', false, [], '');
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) =>
+      name === 'invoke_mcp_prompt' ? { server: prompt.server, name: prompt.name, text: 'Expanded notes' } : host(name, ...args));
+    await typeDraft('/demo:no');
+    await enterDraft();
+    expect(editor().value).toBe('/demo:notes ');
+    await typeDraft(draft);
+    await (await beginPdf('review.pdf'))();
+    const reject = rejectLater();
+    await enterDraft();
+    expect(calls()).toEqual([['invoke_mcp_prompt', {
+      expectedWorkspace: '/work/demo', expected: prompt, arguments: { topic: 'release notes' },
+    }]]);
+    expect(sent()).toHaveLength(1);
+    expect(editor().value).toBe('');
+    if (manual) await typeDraft('Still working');
+    const current = change === 'new schema'
+      ? { ...prompt, arguments: [{ name: 'path', required: true, description: null }] }
+      : { ...prompt, connection: change === 'reconnected' ? 'replacement-client' : prompt.connection };
+    async function publish(prompts: ComposerMcpPrompt[], generation: number) {
+      bridge.prompts = prompts;
+      vi.useFakeTimers();
+      try {
+        bridge.catalog!({ payload: { change: 'prompts', server: 'demo', generation } });
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+    await publish(change === 'removed' ? [] : [current], 2);
+    await reject();
+    if (manual) {
+      expect(editor().value).toBe('Still working');
+      expect(restore().disabled).toBe(true);
+      await typeDraft('');
+      const previous = restore();
+      await shortcut('t', 'KeyT');
+      expect(recovery()).toBeNull();
+      await act(async () => previous.click());
+      expect(editor().value).toBe('');
+      expect(staged()).toBeNull();
+      await shortcut('1', 'Digit1');
+      expect(restore().disabled).toBe(false);
+      await act(async () => restore().click());
+    }
+    expect(recovery()).toBeNull();
+    expect(editor().value).toBe(draft);
+    expect(staged()?.textContent).toContain('review.pdf');
+    expect(JSON.stringify(localStorage)).not.toMatch(/reviewed-client|replacement-client|Expanded notes|review\.pdf/);
+    await enterDraft();
+    if (change === 'unchanged') {
+      expect(calls()).toHaveLength(2);
+      expect(calls()[1]).toEqual(calls()[0]);
+      expect(sent()).toHaveLength(2);
+      expect(sent()[1]).toEqual(sent()[0]);
+      return;
+    }
+    expect(calls()).toHaveLength(1);
+    expect(sent()).toHaveLength(1);
+    expect(editor().value).toBe(draft);
+    expect(staged()?.textContent).toContain('review.pdf');
+    if (change === 'removed') {
+      // Re-advertising a row after an unavailable restoration does not
+      // turn the earlier choice into permission to invoke the alias.
+      await publish([prompt], 3);
+      await enterDraft();
+      expect(calls()).toHaveLength(1);
+      expect(sent()).toHaveLength(1);
+      expect(editor().value).toBe(draft);
+    }
+    await typeDraft('/demo:no');
+    await enterDraft();
+    expect(editor().value).toBe('/demo:notes ');
+    await typeDraft(draft);
+    await enterDraft();
+    expect(calls()).toHaveLength(2);
+    expect(calls()[1]).toEqual(['invoke_mcp_prompt', {
+      expectedWorkspace: '/work/demo', expected: current, arguments: { [current.arguments[0]!.name]: 'release notes' },
+    }]);
+    expect(sent()).toHaveLength(2);
   });
 
   it('keeps a selected worker on a rejected draft after a newer edit and manual restore', async () => {

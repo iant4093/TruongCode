@@ -122,6 +122,48 @@ it.each([md, html])('uses actual heading order in $name, handling duplicate and 
   expect(action).not.toHaveBeenCalled();
 });
 
+it.each([md, html])('keeps a manually chosen duplicate on its own $name heading through query changes', file => {
+  render(file);
+  if (file === html) activate(get('[data-file-view-mode=reader]'));
+  activate(trigger());
+  key('ArrowDown');
+  key('ArrowDown');
+  expect(rows()[2].getAttribute('aria-selected')).toBe('true');
+  type('#3');
+  expect(rows()[0].textContent).toBe('H2Same#3');
+  type('Same');
+  expect(rows()[2].getAttribute('aria-selected')).toBe('true');
+  expect(filter().getAttribute('aria-activedescendant')).toBe(rows()[2].id);
+  expect(key('End')).toBe(false);
+  expect(key('Home')).toBe(false);
+  type('');
+  expect(rows()[2].getAttribute('aria-selected')).toBe('true');
+  expect(key('Enter')).toBe(true);
+  expect(document.activeElement).toBe(region().querySelectorAll('h2')[1]);
+  expect(ipc).not.toHaveBeenCalled();
+  expect(action).not.toHaveBeenCalled();
+});
+
+it('does not retain a filtered choice when a duplicate heading is replaced under the same label', async () => {
+  render();
+  activate(trigger());
+  key('ArrowDown');
+  key('ArrowDown');
+  type('Same');
+  expect(rows()[2].getAttribute('aria-selected')).toBe('true');
+  const original = region().querySelectorAll('h2')[1];
+  await act(async () => {
+    original.replaceWith(original.cloneNode(true));
+    await Promise.resolve();
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  });
+  expect(filter().hasAttribute('aria-activedescendant')).toBe(false);
+  key('Enter');
+  expect(document.activeElement).toBe(filter());
+  expect(ipc).not.toHaveBeenCalled();
+  expect(action).not.toHaveBeenCalled();
+});
+
 it('retires hidden headings on scroll and blur, and supports explicit keyboard recovery in the same list', () => {
   render();
   activate(trigger());

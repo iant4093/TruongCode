@@ -1311,3 +1311,124 @@ async fn shell_bindings_preserve_scroll_and_require_a_new_painted_stop_review() 
     finish(&two);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn jobs_only_show_a_complete_os_result_on_its_authorized_terminal_row() {
+    let provider = MockAnthropic::start().await;
+    for (status, code, signal, label) in [
+        (ShellStatus::Exited, Some(0), None, Some("exit 0")),
+        (ShellStatus::Exited, Some(37), None, Some("exit 37")),
+        (ShellStatus::Exited, Some(-1), None, Some("exit 4294967295")),
+        (ShellStatus::Exited, None, Some(15), Some("signal 15")),
+        (ShellStatus::Killed, None, Some(9), Some("signal 9")),
+        (
+            ShellStatus::TimedOut,
+            None,
+            Some(i32::MAX),
+            Some("signal 2147483647"),
+        ),
+        (ShellStatus::TimedOut, None, None, None),
+        (ShellStatus::Exited, None, Some(0), None),
+        (ShellStatus::Killed, None, Some(-2), None),
+        (ShellStatus::Exited, Some(0), Some(9), None),
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        let entry = register(host.session_id, host.runtime.workspace_root.clone());
+        let unrelated = register(Uuid::new_v4(), host.runtime.workspace_root.clone());
+        let complete = |status, exit_code, signal| ShellCompletion {
+            status,
+            exit_code,
+            signal,
+            completed_at: opencode_core::now_millis(),
+        };
+        unrelated.finish(complete(ShellStatus::Exited, Some(817), None));
+        entry.append_output(b"sensitiveFlag exit 818 signal 819\n");
+        submit_draft(&mut host, "/jobs").await;
+        settle(&mut host).await;
+        let pending = screen(&mut host);
+        assert!(pending.contains("running") && !pending.contains("exit 817"));
+        assert!(panel(&host).row().unwrap().outcome().is_none());
+        entry.finish(complete(status, code, signal));
+        key(&mut host, KeyCode::F(5)).await;
+        settle(&mut host).await;
+        for detail in [false, true] {
+            if detail {
+                key(&mut host, KeyCode::Enter).await;
+                settle(&mut host).await;
+            }
+            assert_eq!(panel(&host).row().unwrap().outcome().as_deref(), label);
+            for (width, height) in [(52, 11), (104, 26)] {
+                let frame = fork_picker::draw(&mut host, width, height);
+                assert!(
+                    frame.contains(entry.id()) && frame.contains(status.as_str()),
+                    "{frame}"
+                );
+                if let Some(label) = label {
+                    assert!(frame.contains(label), "{frame}");
+                }
+                assert!(
+                    !frame.contains(unrelated.id()) && !frame.contains("exit 817"),
+                    "{frame}"
+                );
+                assert!(
+                    !frame.contains("sensitiveFlag")
+                        && !frame.contains("exit 818")
+                        && !frame.contains("signal 819"),
+                    "{frame}"
+                );
+                assert!(
+                    !frame.contains("Review stop") && !frame.contains("End follow"),
+                    "{frame}"
+                );
+            }
+        }
+        assert!(!entry.notice_claimed() && !unrelated.notice_claimed());
+        finish(&entry);
+        finish(&unrelated);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_follow_reports_a_signal_without_disclosing_the_final_output_before_f5() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    entry.append_output(b"FIRST_VISIBLE\n");
+    preview_output(&mut host).await;
+    assert!(screen(&mut host).contains("FIRST_VISIBLE"));
+    key(&mut host, KeyCode::End).await;
+    let due = host.job_follow_deadline().unwrap();
+    assert!(screen(&mut host).contains("Following output"));
+    entry.append_output(b"LAST_VISIBLE\n");
+    entry.finish(ShellCompletion {
+        status: ShellStatus::Killed,
+        exit_code: None,
+        signal: Some(15),
+        completed_at: opencode_core::now_millis(),
+    });
+    assert!(host.poll_job_follow(due, ratatui::layout::Size::new(104, 26)));
+    assert!(host.job_follow_deadline().is_none());
+    let stopped = screen(&mut host);
+    assert!(
+        stopped.contains("killed · signal 15")
+            && stopped.contains("Follow stopped.")
+            && !stopped.contains("LAST_VISIBLE"),
+        "{stopped}"
+    );
+    key(&mut host, KeyCode::F(5)).await;
+    settle(&mut host).await;
+    let refreshed = screen(&mut host);
+    assert!(
+        refreshed.contains("killed · signal 15") && refreshed.contains("LAST_VISIBLE"),
+        "{refreshed}"
+    );
+    assert!(!entry.notice_claimed() && provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}

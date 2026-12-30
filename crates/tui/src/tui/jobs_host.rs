@@ -8,7 +8,7 @@ use crate::tui::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use opencode_core::{
-    background_shells::{BackgroundShells, KillReason, ShellEntry},
+    background_shells::{BackgroundShells, KillReason, ShellEntry, ShellStatus},
     permission::{engine::PermissionEngine, PermissionEffect},
     AgentMode, PermissionAction, PermissionDecision, PermissionRequest, PermissionRequester,
     ToolContext,
@@ -79,14 +79,18 @@ fn lookup(ctx: &ToolContext, key: &Key) -> Result<Arc<ShellEntry>, &'static str>
 }
 
 fn snapshot(entry: &ShellEntry) -> Row {
-    let elapsed = entry
-        .completion()
+    // Read the wait status once so a concurrent exit cannot combine a
+    // terminal label with a missing code from a still-running snapshot.
+    let completion = entry.completion();
+    let elapsed = completion
         .map_or_else(opencode_core::now_millis, |done| done.completed_at)
         .saturating_sub(entry.started_at())
         .max(0);
     Row {
         key: identity(entry),
-        status: entry.status(),
+        status: completion.map_or(ShellStatus::Running, |done| done.status),
+        exit_code: completion.and_then(|done| done.exit_code),
+        signal: completion.and_then(|done| done.signal),
         elapsed_ms: elapsed,
         stopping: entry.kill_reason().is_some(),
     }

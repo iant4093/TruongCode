@@ -42,6 +42,24 @@ describe('live and restored MCP prompt recipients', () => {
     }
   });
 
+  it('checks the complete native prompt row before invoking or accepting a result', () => {
+    const selected = { ...prompt, arguments: [{ name: 'topic', required: false, description: 'Which topic' }] };
+    const bound = bindMcpDraft(null, draft, [selected]);
+    const result = { server: prompt.server, name: prompt.name, title: null, text: 'reviewed', messages: [], truncated: false };
+    for (const changed of [
+      { ...selected, title: 'New title' },
+      { ...selected, hint: 'New usage' },
+      { ...selected, description: 'Other behavior' },
+      { ...selected, arguments: [{ ...selected.arguments[0]!, description: 'New meaning' }] },
+    ]) {
+      expect(resolveMcpDraft(bound, draft, [changed])).toHaveProperty('error');
+      expect(checkedMcpResult(selected, [changed], result)).toHaveProperty('error');
+    }
+    const refreshed = { ...selected, arguments: selected.arguments.map(arg => ({ ...arg })) };
+    expect(resolveMcpDraft(bound, draft, [refreshed])).toMatchObject({ prompt: refreshed });
+    expect(checkedMcpResult(selected, [refreshed], result)).toEqual({ text: result.text, overrides: null });
+  });
+
   it('treats a matching complete answer as inert text and rejects stale results', () => {
     const result = { server: prompt.server, name: prompt.name, title: null, text: 'reviewed', messages: [], truncated: false };
     expect(checkedMcpResult(prompt, [prompt], result)).toEqual({ text: 'reviewed', overrides: null });

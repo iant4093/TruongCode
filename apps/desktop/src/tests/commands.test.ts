@@ -47,6 +47,8 @@ import {
   expandCustomCommandTemplate,
   isReservedCommandName,
   matchCustomCommandDraft,
+  mayMatchCustomCommand,
+  validCommandListing,
   validateCommandArgumentHint,
   validateCommandBody,
   validateCommandDescription,
@@ -336,6 +338,42 @@ describe('custom command template expansion (T79)', () => {
     // No args: the placeholder disappears literally (OpenCode replaceAll rule).
     expect(expandCustomCommandTemplate('Review: $ARGUMENTS', '')).toBe('Review:');
     expect(expandCustomCommandTemplate('  Trim me  ', '')).toBe('Trim me');
+  });
+
+  it('uses the original UTF-16 positions for repeated links and keeps raw template arguments literal', () => {
+    const left = '资料/🦀 API  $2.txt#15-18';
+    const right = 'src/Update [Image  3].rs';
+    const raw = '🚲  @' + left + '\t@' + right + '\n@' + left + '  "two  words"  tail';
+    const draft = '/compare \n\t' + raw + ' \t';
+    const file = { media_type: 'text/plain' as const, size: 0, data: '' };
+    const source = { draft, pendingAttachments: [
+      { ...file, id: 'b', name: right, mentions: [{ start: draft.indexOf('@' + right), label: right }] },
+      { ...file, id: 'a', name: left, mentions: [
+        { start: draft.lastIndexOf('@' + left), label: left }, { start: draft.indexOf('@' + left), label: left },
+      ] },
+    ] };
+    expect(expandCustomCommandTemplate('$3|$1|$2|$4|$2|$ARGUMENTS', raw, source))
+      .toBe('@' + right + '|🚲|@' + left + '|@' + left + ' two  words tail|@' + left + '|' + raw);
+    expect(expandCustomCommandTemplate('Read $ARGUMENTS', raw, source)).toBe('Read ' + raw);
+    expect(expandCustomCommandTemplate('Read', raw, source)).toBe('Read\n\n' + raw);
+  });
+
+  it('groups only intact picked instances of the same text and ignores stale marks', () => {
+    const label = 'Report Notes.rs';
+    const raw = '@Report Notes.rs @Report Notes.rs tail';
+    const draft = '/compare ' + raw;
+    const linked = { id: 'a', media_type: 'text/plain' as const, name: label, size: 0, data: '',
+      mentions: [{ start: draft.lastIndexOf('@'), label }] };
+    const template = '$1|$2|$3|$4';
+    expect(expandCustomCommandTemplate(template, raw, { draft, pendingAttachments: [linked] }))
+      .toBe('@Report|Notes.rs|@Report Notes.rs|tail');
+    for (const source of [
+      { draft, pendingAttachments: [] },
+      { draft: '/other ' + raw, pendingAttachments: [linked] },
+      { draft, pendingAttachments: [{ ...linked, mentions: [{ start: draft.lastIndexOf('@'), label: 'Report Note' }] }] },
+    ]) {
+      expect(expandCustomCommandTemplate(template, raw, source)).toBe('@Report|Notes.rs|@Report|Notes.rs tail');
+    }
   });
 
   it('substitutes positional $1..$N with quoted arguments kept whole and missing ones empty', () => {
@@ -705,6 +743,29 @@ describe('custom command execution validation (T91)', () => {
     expect(blank.subtask).toBe(false);
     // Defaults for a brand-new form.
     expect(emptyCustomCommandForm()).toMatchObject({ agent: '', model: '', subtask: false });
+  });
+});
+
+describe('workspace command discovery', () => {
+  it('waits for the same tokens and argument grammar used for expansion', () => {
+    for (const draft of ['/inspect', '/x_', '/9-test\tone\ntwo', '/' + 'a'.repeat(32) + ' 🖊']) {
+      expect(mayMatchCustomCommand(draft)).toBe(true);
+    }
+    for (const draft of ['prose', ' /inspect', '/UPPER', '/a.b', '/path/to/file', '//comment',
+      '/-', '/' + 'a'.repeat(33), '/peer:prompt text', '/secret example', '/connect', '/cd src',
+      '/goal test', '/btw hello', '/side example']) {
+      expect(mayMatchCustomCommand(draft)).toBe(false);
+    }
+  });
+
+  it('distinguishes a valid empty or older menu from incomplete routing data', () => {
+    const row = { name: 'inspect', template: 'Check $1', hint: null, description: 'Inspect', builtin: false };
+    expect(validCommandListing([])).toBe(true);
+    expect(validCommandListing([row, { ...row, name: 'todos', builtin: true, template: null }])).toBe(true);
+    expect(validCommandListing([{ ...row, template: null }])).toBe(false);
+    for (const broken of [null, [null], [{}], [{ ...row, agent: {} }], [{ ...row, subtask: 'true' }]]) {
+      expect(validCommandListing(broken as ComposerCommand[])).toBe(false);
+    }
   });
 });
 

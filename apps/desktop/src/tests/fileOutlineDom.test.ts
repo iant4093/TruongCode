@@ -117,6 +117,107 @@ it('holds the outline while the normal old-size probe refreshes stale text', asy
   await act(async () => finish(null));
 });
 
+async function filterSymbols(value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(filter(), value);
+    filter().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+const symbolIndex = () => get('.file-outline [aria-selected="true"]')?.dataset.choiceIndex;
+const duplicates: FileSymbols = {
+  truncated: false,
+  symbols: Array.from({ length: 21 }, (_, i) => ({
+    name: [0, 4, 10].includes(i) ? 'RenderTile' : 'Routine' + i, kind: 'method' as const,
+    depth: 0, line: 2, column: i === 4 ? 4 : 1, end_line: 2,
+  })),
+};
+
+it('retains a specific duplicate and UTF-16 column across narrowing and widening, without another lookup', async () => {
+  lookup.mockResolvedValue(duplicates);
+  await draw();
+  await click(toggle);
+  await click(load);
+  for (let i = 0; i < 4; i++) await key('ArrowDown');
+  expect(symbolIndex()).toBe('4');
+  await filterSymbols('tile');
+  expect(symbolIndex()).toBe('1');
+  await filterSymbols('RenderTile');
+  expect(symbolIndex()).toBe('1');
+  await filterSymbols('');
+  expect(symbolIndex()).toBe('4');
+  await filterSymbols('Tile');
+  const selected = get('.file-outline [aria-selected="true"]');
+  expect(filter().getAttribute('aria-activedescendant')).toBe(selected?.id);
+  expect(selected?.textContent).toContain('2:4');
+  await key('Enter');
+  expect(document.activeElement).toBe(get('[data-line="2"] button'));
+  expect(get('.file-viewer-code')?.getAttribute('aria-description')).toContain('Line 2, column 4');
+  await click(toggle);
+  expect(symbolIndex()).toBe('0');
+  expect(lookup).toHaveBeenCalledOnce();
+});
+
+it('pages the file symbol filter without overriding text editing, IME or explicit fresh search defaults', async () => {
+  lookup.mockResolvedValue(duplicates);
+  await draw();
+  await click(toggle);
+  await click(load);
+  expect(filter().getAttribute('aria-keyshortcuts')).toContain('PageUp PageDown');
+  expect(filter().getAttribute('aria-keyshortcuts')).toContain('Home End');
+  for (const options of [{ ctrlKey: true }, { shiftKey: true }, { metaKey: true }, { altKey: true },
+    { isComposing: true }, { keyCode: 229 }]) expect(await key('PageDown', options)).toBe(false);
+  filter().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+  expect(await key('PageDown')).toBe(false);
+  expect(await key('End')).toBe(false);
+  expect(await key('Enter')).toBe(false);
+  filter().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+  expect(symbolIndex()).toBe('0');
+  expect(await key('PageDown')).toBe(true);
+  expect(symbolIndex()).toBe('8');
+  expect(await key('End')).toBe(true);
+  expect(symbolIndex()).toBe('20');
+  expect(await key('PageUp')).toBe(true);
+  expect(symbolIndex()).toBe('12');
+  expect(await key('Home')).toBe(true);
+  expect(symbolIndex()).toBe('0');
+  await filterSymbols('Routine');
+  expect(symbolIndex()).toBe('0');
+  expect(filter().getAttribute('aria-keyshortcuts')).not.toContain('Home');
+  expect(await key('Home')).toBe(false);
+  expect(await key('End')).toBe(false);
+  await filterSymbols('');
+  expect(symbolIndex()).toBe('0');
+  await key('ArrowDown');
+  await filterSymbols('no result');
+  expect(symbolIndex()).toBeUndefined();
+  await filterSymbols('Routine');
+  expect(symbolIndex()).toBe('0');
+  expect(lookup).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(filter());
+});
+
+it.each(['snapshot', 'path', 'session'])('drops a filtered symbol on a replaced %s with the same source bytes', async reason => {
+  lookup.mockResolvedValue(duplicates);
+  await draw();
+  await click(toggle);
+  await click(load);
+  await key('End');
+  await filterSymbols('Routine');
+  const original = filter();
+  const next = { ...file, name: 'other.rs', path: 'src/other.rs' };
+  if (reason === 'path') await draw({
+    file: next, path: next.path, tabs: { ...tabs, tabs: { ...tabs.tabs, active: next.path, paths: [next.path] } },
+  });
+  else await draw(reason === 'snapshot' ? { file: { ...file } } : { outlineSession: 'another' });
+  expect(original.isConnected).toBe(false);
+  original.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  expect(get('[data-jump]')).toBeNull();
+  await click(toggle);
+  expect(get(load)).not.toBeNull();
+  expect(lookup).toHaveBeenCalledOnce();
+});
+
 it('filters locally, observes IME and jumps in the same file without reusing a prior range or quoting', async () => {
   await draw({ initialLine: 1, initialEndLine: 3 });
   await click(toggle);

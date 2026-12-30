@@ -5,7 +5,8 @@
 // No React, DOM or Tauri here so every rule is unit-testable and shared by
 // `Composer.tsx` (popup rendering) and `App.tsx` (command execution).
 
-import type { AttachmentChoice } from './attachmentMentions';
+import { commandArgumentMask, type AttachmentChoice, type CommandArgumentSource } from './attachmentMentions';
+import type { PendingAttachment } from './attachments';
 import type { CatalogMention } from './catalogMentions';
 import type {
   AgentOption,
@@ -957,24 +958,37 @@ const HIDDEN_HOST_BUILTINS = new Set(['sessions', 'plan', 'build']);
 const POSITIONAL_ARGUMENT =
   /\[Image\s+\d+\]|(?<!\S)"[^"]*"(?!\S)|(?<!\S)'[^']*'(?!\S)|\S+/gi;
 
-export function parseCommandArguments(input: string, usage: 'template' | 'prompt'): string[] {
-  const values: string[] = [];
-  for (const argument of input.match(POSITIONAL_ARGUMENT) ?? []) {
-    const first = argument[0];
+function positionalArguments(input: string, usage: 'template' | 'prompt', source?: CommandArgumentSource) {
+  const syntax = commandArgumentMask(input, source);
+  const args: string[] = [];
+  let invalidQuotes = false;
+  for (const token of syntax.matchAll(POSITIONAL_ARGUMENT)) {
+    const pattern = token[0];
+    const argument = input.slice(token.index, token.index + pattern.length);
+    const first = pattern[0];
     if (first === '"' || first === "'") {
-      if (argument.length >= 2 && argument.endsWith(first)) {
-        values.push(argument.slice(1, -1));
+      // The editable parser recovers unfinished quotes, but MCP must reject
+      // them. Inspect the very same tokens used to produce the values.
+      if ((token.index > 0 && !/\s/.test(syntax[token.index - 1])) ||
+          pattern.indexOf(first, 1) !== pattern.length - 1) invalidQuotes = true;
+      if (pattern.length >= 2 && pattern.endsWith(first)) {
+        args.push(argument.slice(1, -1));
         continue;
       }
-      // A dangling opening quote is ignored only in MCP prompt slots.
-      if (usage === 'prompt' && !argument.includes(first, 1)) {
-        if (argument.length > 1) values.push(argument.slice(1));
+      if (usage === 'prompt' && !pattern.includes(first, 1)) {
+        if (argument.length > 1) args.push(argument.slice(1));
         continue;
       }
     }
-    values.push(argument);
+    args.push(argument);
   }
-  return values;
+  return { args, invalidQuotes };
+}
+
+export function parseCommandArguments(
+  input: string, usage: 'template' | 'prompt', source?: CommandArgumentSource,
+): string[] {
+  return positionalArguments(input, usage, source).args;
 }
 
 export function parseMcpPromptArguments(input: string): string[] {
@@ -994,6 +1008,8 @@ export interface McpPromptDraftMatch {
   args: string[];
   /** Raw argument text after the command token (for diagnostics). */
   rawArgs: string;
+  /** An incomplete quote outside a linked path is never deliverable. */
+  invalidQuotes: boolean;
 }
 
 /**
@@ -1004,6 +1020,7 @@ export interface McpPromptDraftMatch {
 export function matchMcpPromptDraft(
   draft: string,
   prompts: readonly ComposerMcpPrompt[],
+  pendingAttachments: readonly PendingAttachment[] = [],
 ): McpPromptDraftMatch | null {
   const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(draft);
   if (!match) return null;
@@ -1011,7 +1028,7 @@ export function matchMcpPromptDraft(
   const prompt = prompts.find((candidate) => candidate.command === token);
   if (!prompt) return null;
   const rawArgs = (match[2] ?? '').trim();
-  return { prompt, args: parseMcpPromptArguments(rawArgs), rawArgs };
+  return { prompt, rawArgs, ...positionalArguments(rawArgs, 'prompt', { draft, pendingAttachments }) };
 }
 
 /** Validation result for one MCP prompt draft. */
@@ -1026,23 +1043,14 @@ export interface McpPromptArgumentResult {
   usage: string;
 }
 
-/** The editable parser recovers from unfinished quotes. Never send that
- * recovery to a server. Check the original tokens so a literal apostrophe
- * in a path cannot mask a later opening quote, even after an image token. */
 export function validateMcpPromptDraft(
-  { rawArgs, prompt, args }: McpPromptDraftMatch,
+  { prompt, args, invalidQuotes }: McpPromptDraftMatch,
 ): McpPromptArgumentResult {
-  for (const token of rawArgs.matchAll(POSITIONAL_ARGUMENT)) {
-    const value = token[0];
-    const quote = value[0];
-    if (quote !== '"' && quote !== "'") continue;
-    if ((token.index > 0 && !/\s/.test(rawArgs[token.index - 1])) ||
-        value.indexOf(quote, 1) !== value.length - 1) {
-      return {
-        ok: false, arguments: {}, usage: mcpPromptUsage(prompt),
-        error: 'Close each quoted argument and leave a space between values.',
-      };
-    }
+  if (invalidQuotes) {
+    return {
+      ok: false, arguments: {}, usage: mcpPromptUsage(prompt),
+      error: 'Close each quoted argument and leave a space between values.',
+    };
   }
   return buildMcpPromptArguments(prompt, args);
 }

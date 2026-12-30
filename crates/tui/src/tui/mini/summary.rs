@@ -41,6 +41,24 @@ struct Totals {
 }
 
 impl Measurement {
+    // The running card must belong to the last complete provider step
+    // of this foreground turn. Lag or a stale owner invalidates the hint.
+    pub(super) fn current_step(&self, state: &AppState, message: Uuid) -> bool {
+        state.busy
+            && !state.cancelling
+            && state.session_id == Some(self.session)
+            && state.worker_parent.is_none()
+            && state.mini_replay.is_some()
+            && state.workspace_root == self.workspace
+            && state.transcript_epoch == self.epoch
+            && state.model_id == self.model
+            && state.mode == self.mode
+            && self.finished.is_none()
+            && self.totals.is_some()
+            && !message.is_nil()
+            && self.latest == Some(message)
+    }
+
     pub(in crate::tui) fn missed(&mut self) {
         self.totals = None;
     }

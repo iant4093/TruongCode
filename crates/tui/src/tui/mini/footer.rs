@@ -78,6 +78,18 @@ fn leader_guide(state: &AppState, room: usize) -> String {
     actions
 }
 
+// Only the activity aggregate already authorized for this screen. Never
+// inspect a shell ID, a command line or its output from native scrollback.
+fn shell_status(state: &AppState, status: &str, room: usize) -> Option<String> {
+    if state.mini_replay.is_none() || state.mini_quiet || state.directory_blurred {
+        return None;
+    }
+    let (_, count) = state.running_shells()?;
+    let plural = if count == 1 { "" } else { "s" };
+    let active = format!("{status}  {count} shell{plural} active");
+    (active.len() <= room).then_some(active)
+}
+
 fn compact_title(state: &AppState, status: &str, room: usize) -> String {
     if state.leader_pending() {
         return format!(" {}   ? guide   Esc cancel", state.leader_label());
@@ -91,8 +103,12 @@ fn compact_title(state: &AppState, status: &str, room: usize) -> String {
     let full = format!(" {label} {mode} {status}");
     let narrow = format!("{short} {mode} {status}");
     let sessions = session_key(state);
+    let controls = format!("  F12 chat  {sessions} sessions");
+    if let Some(active) = shell_status(state, &full, room.saturating_sub(controls.len())) {
+        return active + &controls;
+    }
     for keys in [
-        format!("  F12 chat  {sessions} sessions"),
+        controls,
         format!(" F12 {sessions} sessions"),
         format!(" F12 {sessions}"),
     ] {
@@ -130,6 +146,65 @@ fn add_meter(title: &mut String, state: &AppState, room: usize) {
         title.push_str("   ");
         title.push_str(&label);
     }
+}
+
+const STEP_REVIEW: &str = " F12 to review this step's reply";
+
+// Only the alternate screen may show an unsettled reply alongside its
+// tools. The native footer has already passed Surface::eligible. F12 is
+// reserved there and opens that private transcript, even during a turn.
+fn step_reply(state: &AppState) -> bool {
+    if state.mini_quiet
+        || state.view.hide_tool_details
+        || state.leader_pending()
+        || state.quit_armed
+        || !state.prompt_available()
+        || state.directory_blurred
+        || state.stream_assistant.is_some()
+        || state.stream_reasoning.is_some()
+        || state.tool_input.is_some()
+        || state.retrying.is_some()
+    {
+        return false;
+    }
+    let Some(turn) = &state.mini_turn else {
+        return false;
+    };
+    let Some(entries) = state.transcript.get(turn.first_entry..) else {
+        return false;
+    };
+    let Some(TranscriptEntry::Tool(card)) = entries.last() else {
+        return false;
+    };
+    let Some(id) = card.message_id else {
+        return false;
+    };
+    if card.status != ToolStatus::Running
+        || card.started_at.is_none()
+        || !turn.current_step(state, id)
+    {
+        return false;
+    }
+    // A same-batch tool or thought can appear after the text. Never
+    // search an earlier step, cross a prompt or inspect the tool payload.
+    for row in entries
+        .iter()
+        .rev()
+        .take(opencode_core::agent::MAX_TOOL_CALLS_PER_STEP + 2)
+    {
+        match row {
+            TranscriptEntry::Tool(sibling) if sibling.message_id == Some(id) => {}
+            TranscriptEntry::Reasoning { message_id, .. } if *message_id == id => {}
+            TranscriptEntry::Assistant { message_id, text } if *message_id == id => {
+                return text
+                    .chars()
+                    .take(512)
+                    .any(|ch| !ch.is_whitespace() && char_display_width(ch) > 0);
+            }
+            _ => break,
+        }
+    }
+    false
 }
 
 impl Preview {
@@ -306,8 +381,14 @@ impl Preview {
                 truncate_display(action, room)
             );
         }
+        // Keep the worker count, mode and complete F12 label ahead of
+        // optional shell activity on narrow terminals.
+        let with_shells = shell_status(state, status, room.saturating_sub(40));
+        let status = with_shells.as_deref().unwrap_or(status);
+        let review = !settled && room >= STEP_REVIEW.len() && step_reply(state);
+        let transcript = if review { "" } else { "   F12 transcript" };
         let mut first = format!(
-            " {}   {}   {}   F12 transcript",
+            " {}   {}   {}{transcript}",
             if state.mini_quiet {
                 "Mini quiet"
             } else {
@@ -332,6 +413,8 @@ impl Preview {
             format!(" {}   ? guide   Esc cancel", state.leader_label())
         } else if let Some(partial) = self.partial(state, protect) {
             format!(" | {}", tail(&partial, room.saturating_sub(3)))
+        } else if review {
+            STEP_REVIEW.to_owned()
         } else if state.busy {
             let mark = if state.view.animations {
                 ["-", "\\", "|", "/"][(state.tick % 4) as usize]

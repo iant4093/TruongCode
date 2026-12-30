@@ -16,6 +16,7 @@ import type {
   ModelDto,
   ReasoningVariant,
 } from '../contract';
+import type { CommandArgumentSource } from './attachmentMentions';
 import { desktopAction, parseCommandArguments } from './composer';
 import { reviewedChoiceIndex } from './composerChoice';
 import { MAX_DRAFT_ENTRIES } from './drafts';
@@ -484,7 +485,9 @@ export function customCommandSlashName(name: string): string {
  * loses text). Substitution is single-pass: inserted argument text is never
  * re-expanded. No shell interpolation (`!`cmd``) is performed.
  */
-export function expandCustomCommandTemplate(template: string, argsText: string): string {
+export function expandCustomCommandTemplate(
+  template: string, argsText: string, source?: CommandArgumentSource,
+): string {
   const args = argsText.trim();
   let used = false;
   let highest = 0;
@@ -500,7 +503,7 @@ export function expandCustomCommandTemplate(template: string, argsText: string):
     highest = Math.max(highest, position);
   }
   if (!used) return args ? `${template}\n\n${args}`.trim() : template.trim();
-  const positional = highest > 0 ? parseCommandArguments(args, 'template') : [];
+  const positional = highest > 0 ? parseCommandArguments(args, 'template', source) : [];
   const tail = highest > 0 ? positional.slice(highest - 1).join(' ') : '';
   const output = template.replace(commandArgument, (_match, digits: string | undefined) => {
     if (digits === undefined) return args;
@@ -544,6 +547,26 @@ export function customCommandCompletion(command: ComposerCommand): string | null
 
 function commandName(draft: string): string | undefined {
   return CUSTOM_COMMAND_DRAFT.exec(draft)?.[1];
+}
+
+/** A missing menu cannot establish that a slash draft is ordinary text.
+ * Keep the strict template grammar. Local setup, questions, goals and
+ * the explicitly authored /cd route have their own submission guards. */
+export function mayMatchCustomCommand(draft: string): boolean {
+  const name = commandName(draft);
+  return !!name && name !== 'cd' && !isPrivateCommand(draft);
+}
+
+/** Never interpret a broken command listing as an empty registry. Older
+ * hosts can omit optional overrides, but supplied routes must be usable. */
+export function validCommandListing(commands: readonly ComposerCommand[]): boolean {
+  return Array.isArray(commands) && commands.every(row =>
+    typeof row?.name === 'string' && !!row.name && typeof row.builtin === 'boolean' &&
+    typeof row.description === 'string' && (row.hint == null || typeof row.hint === 'string') &&
+    (row.builtin || typeof row.template === 'string') && row.mcp === undefined &&
+    (row.agent == null || typeof row.agent === 'string') &&
+    (row.model == null || typeof row.model === 'string') &&
+    (row.subtask === undefined || typeof row.subtask === 'boolean'));
 }
 
 /** Never send an existing selection to a different template, primary agent,

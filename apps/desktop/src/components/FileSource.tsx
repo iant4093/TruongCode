@@ -1,7 +1,8 @@
-import { memo, PureComponent, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from 'react';
+import { memo, PureComponent, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type Ref, type RefObject } from 'react';
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
 import type { FileFindPosition, FileHit } from '../lib/fileSearch';
+import type { SourceEscape } from '../lib/fileViewerKeys';
 import type { LinkedLines, SourceFind } from '../lib/fileFindMemory';
 import type { FindOverlayRect } from '../lib/findDom';
 import { clusterAt, graphemes } from '../lib/grapheme';
@@ -273,6 +274,30 @@ function firstVisible(lo: number, hi: number, before: (index: number) => boolean
   return lo;
 }
 
+// WebKit can allocate a compositing layer for each sticky row, even far
+// offscreen. Watch the stable top-level rows (groups in very large files)
+// and keep a full viewport of native sticky gutters ready on either side.
+function useGutterWindow(root: RefObject<HTMLDivElement | null>, count: number, wrapLines: boolean) {
+  const windowed = !wrapLines && count > 512 && typeof IntersectionObserver === 'function';
+  useLayoutEffect(() => {
+    const code = root.current;
+    if (!windowed || !code?.parentElement) return;
+    let current = true;
+    const observer = new IntersectionObserver(entries => {
+      if (!current) return;
+      for (const { target, isIntersecting } of entries) target.toggleAttribute('data-gutter-pin', isIntersecting);
+    }, { root: code.parentElement, rootMargin: '100% 0px' });
+    for (const row of code.children) {
+      if (row.hasAttribute('data-line') || row.hasAttribute('data-source-first')) observer.observe(row);
+    }
+    return () => {
+      current = false;
+      observer.disconnect();
+    };
+  }, [count, root, windowed]);
+  return windowed;
+}
+
 // The text is always present. Only the gutter buttons and per-line cells
 // outside the viewport need to be exchanged for a single, selectable run.
 // Measure actual group bounds so fractional zoom and font changes are safe.
@@ -378,13 +403,17 @@ function FileHighlights({ find, tokens, suspended, wrapLines }: {
       const viewport = scroll.getBoundingClientRect();
       const scale = scroll.currentCSSZoom || (scroll.offsetWidth && viewport.width / scroll.offsetWidth) || 1;
       const active = bounds(current);
+      // The pinned gutter occludes the left edge of an unwrapped match.
+      // Measure its actual width, including compact layouts and CSS zoom.
+      const gutter = wrapLines ? 0 : root.querySelector('.file-viewer-ln')?.getBoundingClientRect().width ?? 0;
+      const visibleLeft = viewport.left + gutter;
       if (active && !find.passive && (find !== last.current?.find || wrapLines !== last.current.wrapLines)) {
         last.current = { find, wrapLines };
         if (active.top < viewport.top + 6 || active.bottom > viewport.bottom - 6) {
           scroll.scrollTop += (active.top - viewport.top - Math.max(8, (viewport.height - active.height) / 2)) / scale;
         }
-        if (active.left < viewport.left + 6 || active.right > viewport.right - 6) {
-          scroll.scrollLeft += (active.left - viewport.left - Math.max(12, (viewport.width - active.width) / 2)) / scale;
+        if (active.left < visibleLeft + 6 || active.right > viewport.right - 6) {
+          scroll.scrollLeft += (active.left - visibleLeft - Math.max(12, (viewport.width - gutter - active.width) / 2)) / scale;
         }
       }
       const origin = root.getBoundingClientRect();
@@ -424,7 +453,7 @@ function FileHighlights({ find, tokens, suspended, wrapLines }: {
       for (let i = first; i < end && budget > 0;) {
         const rowEnd = Math.min(end, hits.firstOnOrAfter(hits.at(i)!.line + 1));
         if (!wrapLines && dense && scroll.scrollLeft > 0) {
-          i = firstVisible(i, rowEnd, (j) => (bounds(j)?.right ?? Infinity) < viewport.left);
+          i = firstVisible(i, rowEnd, (j) => (bounds(j)?.right ?? Infinity) < visibleLeft);
         }
         for (; i < rowEnd && budget > 0; i++, budget--) {
           if (i === current) continue;
@@ -493,7 +522,8 @@ export function selectedSourceRange(root: HTMLElement): SourceRange | null {
 
 export function FileSource({
   file, context, initialLine, initialColumn, initialEndLine, suspended, find, wrapLines = false, commentsReady,
-  onSelectionCommands, symbolJump, onCommentOpen, passiveJump, tabReference, currentSource,
+  onSelectionCommands, symbolJump, onCommentOpen, passiveJump, tabReference, currentSource, sourceEscape,
+  readRevision, refreshing,
 }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
@@ -503,6 +533,9 @@ export function FileSource({
   passiveJump?: boolean;
   tabReference?: SourceFind['reference'];
   currentSource?: () => boolean;
+  sourceEscape?: Ref<SourceEscape>;
+  readRevision?: number;
+  refreshing?: boolean;
   onSelectionCommands?: (command: FileSelectionCommand | null) => void;
   commentsReady?: () => boolean;
   initialLine?: number;
@@ -642,8 +675,48 @@ export function FileSource({
       ? 'Select up to 12,000 characters to add to chat.'
     : null;
   const interactive = context !== undefined;
-  const canAdd = Boolean(interactive && selection && !problem && !suspended);
+  const canAdd = Boolean(interactive && selection && !problem && !suspended && !refreshing && commentsReady?.() !== false);
+  // An explicit Refresh retires the old range immediately. A successful
+  // background read also replaces its ticket, even for identical bytes.
+  // A standalone source has no read owner. Equivalent props during Find
+  // or syntax painting must leave its native selection intact.
+  const read = useMemo(() => Symbol(), [
+    currentSource ? file : null, file.path, file.content, file.size, file.mtime_ms, file.truncated,
+    file.copy_ticket, readRevision, refreshing, context?.comments?.project?.owner,
+  ]);
+  const activeRead = useRef<{ id: symbol; available: () => boolean } | null>(null);
+  useLayoutEffect(() => {
+    // Memoized row callbacks need the latest pending-read flag. A request
+    // can start before React has disabled the displayed controls.
+    activeRead.current = { id: read, available: () => !suspended && !refreshing && !!root.current?.isConnected &&
+      windowVisible() && currentSource?.() !== false && commentsReady?.() !== false };
+    return () => { activeRead.current = null; };
+  });
+  function currentRead() {
+    return activeRead.current?.id === read && activeRead.current.available();
+  }
   const activeSelection = useRef<SourceRange | null>(null);
+  const selectionOwner = useRef<{ read: symbol; current?: () => boolean } | null>(null);
+  useLayoutEffect(() => {
+    // A replacement snapshot can have the same path, text and line numbers.
+    selectionOwner.current = selection ? { read, current: currentSource } : null;
+  }, [selection]);
+  const previousRead = useRef(read);
+  useLayoutEffect(() => {
+    const replaced = previousRead.current !== read;
+    previousRead.current = read;
+    if (!replaced && !(selection && currentRead() && selectionOwner.current?.current?.() === false)) return;
+    // Keep the source and any comment editor mounted. Only retire ranges
+    // from this code surface, never a field selection or another pane.
+    if (root.current && selectedSourceRange(root.current)) document.getSelection()?.removeAllRanges();
+    activeSelection.current = null;
+    setSelection(null);
+    if (selection && !fromOutline) {
+      setRequestedLine(undefined);
+      setReturned(undefined);
+      setColumn(undefined);
+    }
+  });
   useLayoutEffect(() => {
     activeSelection.current = canAdd && !editingComment ? selection : null;
     // The range belongs to this component. Invalidate a pending command
@@ -688,7 +761,7 @@ export function FileSource({
   useEffect(() => {
     if ((!interactive && !tabReference) || suspended) return;
     const change = () => {
-      if (!root.current) return;
+      if (!root.current || !currentRead()) return;
       const next = selectedSourceRange(root.current);
       if (next) {
         // The viewer may have no composer (for example in shell mode).
@@ -707,7 +780,7 @@ export function FileSource({
     };
     document.addEventListener('selectionchange', change);
     return () => document.removeEventListener('selectionchange', change);
-  }, [interactive, suspended, tabReference, fromOutline]);
+  }, [interactive, suspended, tabReference, fromOutline, read]);
 
   // Restoring a note can target a group that hasn't yet been expanded.
   // Locate only after painting this exact selection in the same snapshot.
@@ -727,6 +800,7 @@ export function FileSource({
   }, [file, selection, suspended]);
 
   const groups = useMemo(() => sourceGroups(lines), [lines]);
+  const windowGutter = useGutterWindow(root, lines.length, wrapLines);
   // Keep tracking while wrapped, including in a read-only worker. Switching
   // back must retain the native selection even when there is no gutter
   // selection. A scroll alone must not rebuild the fully wrapped source.
@@ -741,16 +815,45 @@ export function FileSource({
     const line = Number(target.parentElement?.dataset.line);
     return sourceRow(root.current, line)?.querySelector('button') === target ? line : 0;
   }
-  function gutterReady() {
+  function sourceReady() {
     const code = root.current;
     return code?.isConnected && !code.closest('[hidden], [inert], [aria-hidden="true"]') &&
-      interactive && !suspended && !editingComment && !composing.current &&
+      !suspended && !editingComment && !composing.current &&
       windowVisible() && !getContextMenuRequest() && currentSource?.() !== false &&
       !Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"]')).some(d => !d.contains(code));
   }
-  function sameGutterOwner() {
-    return gutterReady() && commentsReady?.() !== false && context?.comments?.project?.current() !== false;
+  function gutterReady() {
+    return interactive && !refreshing && sourceReady() && commentsReady?.() !== false;
   }
+  function sameGutterOwner() {
+    return gutterReady() && context?.comments?.project?.current() !== false;
+  }
+
+  // Let the viewer handle an unselected file and all its other controls.
+  // A focused range belongs to this mounted source alone, including a
+  // native text selection in a read-only file with no composer actions.
+  useImperativeHandle(sourceEscape, () => event => {
+    const code = root.current;
+    const focus = document.activeElement;
+    if (!code || !code.contains(focus)) return false;
+    if (composing.current) return true;
+    const native = document.getSelection();
+    const selected = native && !native.isCollapsed;
+    if (!selected && !selection) return false;
+    if (event.target !== focus || !sourceReady() || !document.hasFocus()) return true;
+    if (selected && !selectedSourceRange(code)) return false;
+    const owner = selectionOwner.current;
+    if (selection && (owner?.read !== read || owner.current?.() === false)) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    if (selected) native.removeAllRanges();
+    activeSelection.current = null;
+    setSelection(null);
+    if (!fromOutline) setRequestedLine(undefined);
+    setReturned(undefined);
+    setColumn(undefined);
+    return true;
+  });
 
   // Keep native text selection and mouse hit testing. Capturing the pointer
   // on the first number would retarget a release outside to that same button.
@@ -873,6 +976,7 @@ export function FileSource({
   // a line or selection changes, even if the toolbar callbacks are replaced.
   const rows = useMemo(() => {
     function select(line: number, extend: boolean) {
+      if (!currentRead()) return;
       setSelection({ anchor: extend ? selection?.anchor ?? cursor : line, focus: line, gutterFile: file });
       setCursor(line);
     }
@@ -931,7 +1035,7 @@ export function FileSource({
       );
     });
   }, [file, lines, tokens, interactive, cursor, selection, start, end, jump, fromOutline, referenceEnd, reference,
-    markers, view, groups, activeHit, symbol, hasComments, complete]);
+    markers, view, groups, activeHit, symbol, hasComments, complete, read]);
 
   useSourceSelection({
     root, file, lines, blocked: !!suspended || editingComment,
@@ -975,8 +1079,12 @@ export function FileSource({
   }, [interactive, suspended, editingComment, selection, file, start, end, complete, cursor,
     currentSource, commentsReady, context]);
 
+  function currentSelection() {
+    return !!selection && activeSelection.current === selection && currentRead() &&
+      selectionOwner.current?.read === read && selectionOwner.current.current?.() !== false;
+  }
   function add() {
-    if (!canAdd || !context) return;
+    if (!canAdd || !context || !currentSelection()) return;
     context.onAdd({ role: 'file', detail: fileQuoteDetail(file.path, start, end), text, turnId: '', messageId: null });
   }
 
@@ -984,7 +1092,7 @@ export function FileSource({
     if (!context || !canAdd || suspended || editingComment) return;
     function onKey(event: KeyboardEvent) {
       const code = root.current;
-      if (!code || code.closest('[inert]') || event.isComposing || event.keyCode === 229 ||
+      if (!code || code.closest('[inert]') || !currentSelection() || event.isComposing || event.keyCode === 229 ||
           event.defaultPrevented || event.repeat ||
           (event.target instanceof Element && event.target.closest('.file-find-bar, .file-outline')) ||
           document.activeElement?.closest('.file-find-bar, .file-outline, .source-comments') ||
@@ -1021,7 +1129,7 @@ export function FileSource({
           file,
           origin: focus instanceof HTMLElement && panel.contains(focus) ? focus : code,
           description: 'Add ' + (start === end ? 'line ' : 'lines ') + label + ' from the open file',
-          current: () => activeSelection.current === selection && code.isConnected && commands.current(),
+          current: () => currentSelection() && commands.current(),
           restoreSelection,
           add,
         });
@@ -1047,6 +1155,7 @@ export function FileSource({
       )}
       <div className="file-viewer-code-wrap">
         <div ref={root} className={wrapLines ? 'file-viewer-code is-wrapped' : 'file-viewer-code'}
+          data-gutter-window={windowGutter || undefined}
           role="region" aria-label={'Contents of ' + file.path} aria-description={reference}
           data-source-column={column}
           onKeyDown={gutterKey}
@@ -1082,10 +1191,10 @@ export function FileSource({
               <span role="status">
                 {problem ?? reference ?? (selection ? (start === end ? 'Line ' : 'Lines ') + label : 'Select text or Shift-click line numbers')}
               </span>
-              <button className="button button-quiet" type="button" disabled={!canAdd}
+              <button key={readRevision} className="button button-quiet" type="button" disabled={!canAdd}
                 title={canAdd && context.commands?.shortcut
                   ? 'Find “Add selection to chat” in Commands (' + context.commands.shortcut + ')' : undefined}
-                aria-keyshortcuts={context.ariaShortcut} onClick={add}>
+                aria-keyshortcuts={context.ariaShortcut} onClick={() => { if (sourceReady()) add(); }}>
                 Add to chat {context.shortcut && <kbd>{context.shortcut}</kbd>}
               </button>
             </>
@@ -1097,7 +1206,7 @@ export function FileSource({
               range={selection && !incomplete ? { first: start, last: end } : null}
               suspended={suspended || !context?.comments}
               ready={() => !!context?.comments && (commentsReady?.() ?? true)}
-              onAdd={(draft, note) => context?.onAdd(draft, note)} onEditing={setEditingComment}
+              onAdd={(draft, note) => { if (currentRead()) context?.onAdd(draft, note); }} onEditing={setEditingComment}
               onLocate={({ first, last }, focus) => {
                 const range = { anchor: first, focus: last };
                 setSelection(range);

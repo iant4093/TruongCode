@@ -419,3 +419,55 @@ async fn activity_tab_stale_drag_resize_or_blur_never_bypass_fresh_shell_approva
     finish(&entry);
     server.shutdown();
 }
+
+#[tokio::test]
+async fn native_shell_count_disappears_when_list_or_individual_access_is_revoked() {
+    use crate::tui::mini::tests::measured_footer;
+    let server = MockAnthropic::start().await;
+    for list in [false, true] {
+        let fixture = TuiFixture::new(&server.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = Some(0);
+        let first = register(host.session_id, host.runtime.workspace_root.clone());
+        let second = register(host.session_id, host.runtime.workspace_root.clone());
+        let other = register(Uuid::new_v4(), host.runtime.workspace_root.clone());
+        first.append_output(b"PRIVATE_FRAGMENT");
+        assert!(host.sync_shell_activity());
+        let public = measured_footer(&host.state, 120);
+        assert!(public.contains("2 shells active"), "{public}");
+        for private in [
+            first.id(),
+            second.id(),
+            other.id(),
+            "PRIVATE_",
+            "sensitiveFlag",
+        ] {
+            assert!(!public.contains(private));
+        }
+        if list {
+            host.runtime
+                .permission_engine
+                .add_rule(opencode_core::PermissionRule {
+                    action: opencode_core::PermissionAction::Shell,
+                    pattern: "bash_output list".into(),
+                    scope: opencode_core::PermissionScope::Project,
+                    effect: opencode_core::PermissionEffect::Deny,
+                })
+                .unwrap();
+        } else {
+            deny(&mut host, &second);
+        }
+        assert!(host.sync_shell_activity());
+        assert!(host.state.running_shells().is_none());
+        assert!(!measured_footer(&host.state, 120).contains("shell"));
+        assert!(host.state.pending_permission.is_none() && host.job_review.is_none());
+        assert!(first.kill_reason().is_none() && second.kill_reason().is_none());
+        for entry in [&first, &second, &other] {
+            finish(entry);
+        }
+        host.runtime.shutdown().await;
+    }
+    assert!(server.turn_requests().is_empty());
+    server.shutdown();
+}
