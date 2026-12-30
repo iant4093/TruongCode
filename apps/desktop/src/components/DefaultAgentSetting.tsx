@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { ModelDto, NewChatAgentSettings } from '../contract';
 import type { DefaultAgentControl, DefaultAgentFailure } from '../lib/settings';
-import { modelDisplayLabel } from '../lib/view';
+import { agentModelLabel } from '../lib/agents';
 import { Spinner } from './ui';
 
 const failures: Record<DefaultAgentFailure, string> = {
@@ -31,8 +31,7 @@ export function DefaultAgentSetting({ control, models, onRetry }: {
   const id = active?.id ?? review?.selected ?? '';
   const choice = review?.choices.find(entry => entry.id === id);
   const model = choice?.model_id;
-  const route = model && models.some(entry => entry.id === model)
-    ? modelDisplayLabel(models, model) : model;
+  const route = model ? agentModelLabel(models, model) ?? model : model;
   const error = active?.error;
   const refresh = !review || error === 'changed' || error === 'failed';
   const disabled = pending || locked || busy;

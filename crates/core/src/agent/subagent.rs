@@ -582,14 +582,11 @@ impl SubagentTool {
                 .system_prompt(agent_name, &selection.model)
         });
         let system_prompt = optimized.as_deref().unwrap_or(system_prompt);
-        let (provider, model, effort) = match &task.model {
-            Some(selection) => (
-                &selection.provider,
-                &selection.model,
-                selection.reasoning_effort,
-            ),
-            None => (provider, model, runtime.reasoning_effort),
+        let (provider, model) = match &task.model {
+            Some(selection) => (&selection.provider, &selection.model),
+            None => (provider, model),
         };
+        let effort = task.effort;
         // T85: a custom child applies its own agent permission map (not the
         // parent's) when the runtime wired a per-agent requester for it.
         // Explore/General keep the parent's requester (current behavior).
@@ -935,6 +932,7 @@ struct ChildTask {
     agent: AgentTarget,
     prompt: String,
     model: Option<super::ChildModel>,
+    effort: Option<ReasoningEffort>,
     requested: Option<String>,
 }
 
@@ -1296,7 +1294,15 @@ impl Tool for SubagentTool {
                     .resolve(id)
             })
             .transpose()?;
+        let effort = match (&model, self.runtime.models.as_ref()) {
+            (Some(selection), _) => selection.reasoning_effort,
+            (None, Some(resolver)) => {
+                resolver.configured_effort(agent.name(), self.runtime.reasoning_effort)?
+            }
+            (None, None) => self.runtime.reasoning_effort,
+        };
         let task = ChildTask {
+            effort,
             writer,
             description: args.description,
             agent,
@@ -1705,12 +1711,8 @@ impl SubagentTool {
                 )
             }
         };
-        let (model, effort) = task
-            .model
-            .as_ref()
-            .map_or((base, runtime.reasoning_effort), |selected| {
-                (&selected.model, selected.reasoning_effort)
-            });
+        let model = task.model.as_ref().map_or(base, |selected| &selected.model);
+        let effort = task.effort;
         let endpoint = runtime
             .models
             .as_ref()

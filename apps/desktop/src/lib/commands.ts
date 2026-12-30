@@ -323,21 +323,36 @@ interface CommandSelection<T> {
   variant: ReasoningVariant | null;
 }
 
-/** Match the native command selector. A complete literal ID wins even when it
- * contains a slash or hash. A bare name must still identify one catalog row. */
+// A literal ID wins even when it contains a slash or hash. Keep all rows
+// for the matched ID so a provider prefix cannot hide duplicate routes.
+export function commandModelRows<T extends CommandModelRow>(
+  value: string, models: readonly T[] | ReadonlyMap<string, readonly T[]>,
+): readonly T[] {
+  const rows = (id: string) => 'get' in models ? models.get(id) ?? [] : models.filter(model => model.id === id);
+  const literal = rows(value);
+  if (literal.length) return literal;
+  const split = value.indexOf('#');
+  const route = split < 0 ? value : value.slice(0, split);
+  if (split >= 0) {
+    const bare = rows(route);
+    if (bare.length) return bare;
+  }
+  const prefix = route.indexOf('/');
+  if (prefix <= 0) return [];
+  const qualified = rows(route.slice(prefix + 1));
+  return qualified.some(model => model.provider === route.slice(0, prefix)) ? qualified : [];
+}
+
+/** Match the native command selector. A bare name must identify one catalog row. */
 export function commandModelSelection<T extends CommandModelRow>(
   value: string,
   models: readonly T[],
 ): CommandSelection<T> | null {
-  const literal = models.find((entry) => entry.id === value);
-  const split = literal ? -1 : value.indexOf('#');
+  const candidates = commandModelRows(value, models);
+  if (candidates.length !== 1) return null;
+  const model = candidates[0]!;
+  const split = model.id === value ? -1 : value.indexOf('#');
   const route = split < 0 ? value : value.slice(0, split);
-  const prefix = route.indexOf('/');
-  const model = literal ?? models.find((entry) => entry.id === route) ??
-    (prefix > 0 ? models.find((entry) =>
-      entry.provider === route.slice(0, prefix) && entry.id === route.slice(prefix + 1),
-    ) : undefined);
-  if (!model || models.filter((entry) => entry.id === model.id).length !== 1) return null;
   if (split < 0) return { model, route, variant: null };
   const suffix = value.slice(split + 1);
   if (suffix === 'default') return { model, route, variant: { id: 'default', label: 'Default' } };

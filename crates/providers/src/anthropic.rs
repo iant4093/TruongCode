@@ -359,6 +359,10 @@ impl Provider for AnthropicProvider {
             && !matches!(self.config.api_key.trim(), "" | "public")
     }
 
+    fn preferred_compaction_window(&self, model: &str) -> Option<u32> {
+        crate::context_window::preferred(model)
+    }
+
     fn uses_direct_pricing(&self, provider: &str) -> bool {
         provider == "anthropic" && self.is_direct()
     }

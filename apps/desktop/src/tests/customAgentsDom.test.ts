@@ -60,6 +60,7 @@ const NOTICES = [
 
 function renderPanel(options?: {
   customAgents?: CustomAgentSetting[];
+  models?: ModelDto[];
   notices?: string[];
 }): { container: HTMLDivElement; root: Root } {
   const container = document.createElement('div');
@@ -68,7 +69,7 @@ function renderPanel(options?: {
   act(() => {
     root.render(
       createElement(ModelsPanel, {
-        models: MODELS,
+        models: options?.models ?? MODELS,
         preferences: DEFAULT_PREFERENCES,
         onToggleModel: vi.fn(),
         onShowAllModels: vi.fn(),
@@ -111,6 +112,26 @@ describe('Settings → Models — Custom agents list (T52/T65)', () => {
       mounted.container.remove();
       mounted = null;
     }
+  });
+
+  it('resolves gateway routes and effort labels, with explicit warnings for duplicate catalog IDs', () => {
+    const gateway = {
+      ...MODELS[0], id: 'vendor/deep/logic', provider: 'gateway',
+      release: { name: 'Logic', released: '2025-06-01' },
+      reasoning_variants: [{ id: 'high', label: 'High' }],
+    } satisfies ModelDto;
+    mounted = renderPanel({
+      models: [...MODELS, gateway, { ...MODELS[0], provider: 'different' }],
+      customAgents: [
+        { ...CUSTOM_AGENTS[0], model: 'gateway/' + gateway.id + '#high' },
+        { ...CUSTOM_AGENTS[1], model: gateway.id + '#retired' },
+        CUSTOM_AGENTS[2],
+      ],
+    });
+    const text = (name: string) => mounted?.container.querySelector('[data-custom-agent="' + name + '"]')?.textContent;
+    expect(text('coach')).toContain('Model: Logic · vendor/deep/logic · High');
+    expect(text('reviewer')).toContain('Unsupported effort');
+    expect(text('writer')).toContain('Duplicate model ID, unavailable to run');
   });
 
   it('lists loaded agents with description, scope, model and tools summary and shows notices', () => {

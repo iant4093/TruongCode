@@ -2661,7 +2661,7 @@ fn custom_agent_model_warnings(runtime: &Runtime, labels: &agent_labels::Labels)
         .iter()
         .filter_map(|custom| {
             let requested = custom.definition.model.as_deref()?;
-            if custom.model.id == requested {
+            if runtime.agent_model_matches(requested, &custom.model) {
                 return None;
             }
             if !labels.public_choice(&custom.definition.name, Some(requested))
@@ -2670,6 +2670,12 @@ fn custom_agent_model_warnings(runtime: &Runtime, labels: &agent_labels::Labels)
                 return Some(
                     "A custom agent model is unavailable. Its details are hidden.".to_owned(),
                 );
+            }
+            if runtime.invalid_agent_model(requested) {
+                return Some(format!(
+                    "Custom agent {} has an invalid or ambiguous model or reasoning effort. Check its settings before use.",
+                    custom.definition.name
+                ));
             }
             Some(format!(
                 "Custom agent `{}` model `{requested}` is unavailable; using Automatic (`{}`).",

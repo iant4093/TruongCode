@@ -453,15 +453,9 @@ impl AppState {
             .position(|&c| c == self.view.colors)
             .unwrap_or_default();
         let mut menu = Menu::new(selected, true, self);
-        let mut automatic = self.colors;
-        automatic.choice = None;
         menu.themes = Some(Themes {
             launch: self.colors.choice,
-            automatic: if automatic.monochrome(ColorMode::Auto) {
-                ColorMode::Never
-            } else {
-                ColorMode::Always
-            },
+            automatic: self.colors.automatic(),
         });
         menu.edit(Some(query.trim()));
         self.overlay = Overlay::Settings(Box::new(menu));

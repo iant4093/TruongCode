@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { GitFork, Paperclip, Search, X } from 'lucide-react';
+import { CircleX, GitFork, Paperclip, Search, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
 import type { EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
@@ -32,6 +32,8 @@ interface SavedView {
   end: number;
   direction: HTMLInputElement['selectionDirection'];
 }
+
+const EMPTY_VIEW: SavedView = { query: '', selected: null, top: 0, start: 0, end: 0, direction: null };
 
 function attachmentRow(row: PromptRow): row is AttachmentPrompt {
   return 'count' in row && typeof row.count === 'number';
@@ -68,7 +70,8 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
-  const close = useRef<HTMLButtonElement>(null);
+  const searchAction = useRef<HTMLButtonElement>(null);
+  const actionPressed = useRef(false);
   const modes = useRef<HTMLDivElement>(null);
   const [attachments, setAttachments] = useState(false);
   const showModes = !fork && !loaded && (!!media?.length || attachments);
@@ -92,6 +95,10 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
   const index = selected === null ? 0 : position < 0 ? -1 : position + offset;
   const current = matches[index - offset]?.row;
   const reviewing = fork?.reviewing === true;
+  const actionLabel = !query ? 'Close message picker'
+    : attachments ? 'Clear attachment search' : fork ? 'Clear prompt search' : 'Clear message search';
+  // A press on Clear must never close the picker or erase a replacement filter.
+  useLayoutEffect(() => { actionPressed.current = false; }, [query, attachments, rows, media, reviewing]);
   // Anchor even the default selection. A freshly delivered steer can
   // prepend a row between typing a search and pressing Enter.
   useLayoutEffect(() => {
@@ -102,6 +109,13 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
 
   const list = useRef<HTMLDivElement>(null);
 
+  function restoreView(saved: SavedView) {
+    restore.current = saved;
+    pressed.current = null;
+    setQuery(saved.query);
+    setSelected(saved.selected);
+  }
+
   function switchView(next: boolean) {
     const field = input.current;
     if (!field || !showModes || composing.current) return;
@@ -109,16 +123,13 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
       field.focus({ preventScroll: true });
       return;
     }
-    const saved = inactive.current ?? { query: '', selected: null, top: 0, start: 0, end: 0, direction: null };
+    const saved = inactive.current ?? EMPTY_VIEW;
     inactive.current = {
       query, selected, top: list.current?.scrollTop ?? 0,
       start: field.selectionStart ?? 0, end: field.selectionEnd ?? 0, direction: field.selectionDirection,
     };
-    restore.current = saved;
-    pressed.current = null;
     setAttachments(next);
-    setQuery(saved.query);
-    setSelected(saved.selected);
+    restoreView(saved);
   }
 
   function choose(row: PromptRow) {
@@ -259,10 +270,10 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
             onDismiss();
           } else if (e.key === 'Tab') {
             e.preventDefault();
-            const controls = [input.current, close.current, ...Array.from(modes.current?.querySelectorAll('button') ?? [])];
+            const controls = [input.current, searchAction.current, ...Array.from(modes.current?.querySelectorAll('button') ?? [])];
             const at = controls.findIndex(el => el === e.target);
             controls[(at + (e.shiftKey ? -1 : 1) + controls.length) % controls.length]?.focus();
-          } else if (modes.current?.contains(e.target as Node)) {
+          } else if (e.target === searchAction.current || modes.current?.contains(e.target as Node)) {
             if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault();
           } else if (e.target === input.current && count) {
             const alias = pickerStep(e.nativeEvent, { keymap: pickerKeymap, anchor: input.current });
@@ -297,15 +308,26 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, media, onPick, onD
           <input type="text" role="combobox" aria-label={attachments ? 'Search attachment names' : 'Search user messages'} aria-expanded="true"
             aria-autocomplete="list" aria-controls={id} spellCheck={false} autoComplete="off"
             aria-keyshortcuts={count ? pickerAliases(pickerKeymap) : undefined}
-            onCompositionStart={() => { composing.current = true; }}
+            onCompositionStart={() => { composing.current = true; actionPressed.current = false; }}
             onCompositionEnd={() => { composing.current = false; }}
             onBlur={() => { composing.current = false; }}
             aria-activedescendant={count && index >= 0 ? `${id}-${index}` : undefined}
             ref={input} className="palette-search-input" maxLength={attachments ? 240 : undefined}
             placeholder={fork ? 'Search prompts…' : attachments ? 'Search attachment names…' : 'Jump to message…'}
             value={query} onChange={(e) => { setQuery(e.target.value); setSelected(null); }} />
-          <button type="button" className="palette-clear" aria-label="Close message picker" ref={close} onClick={onDismiss}>
-            <X size={15} aria-hidden="true" />
+          <button key={actionLabel} type="button" className="palette-clear" ref={searchAction}
+            aria-label={actionLabel} title={actionLabel} disabled={reviewing}
+            onPointerDown={e => { actionPressed.current = e.button === 0 && !composing.current && !reviewing; }}
+            onPointerCancel={() => { actionPressed.current = false; }}
+            onMouseDown={e => e.preventDefault()}
+            onClick={e => {
+              const valid = e.detail === 0 || actionPressed.current;
+              actionPressed.current = false;
+              if (!valid || reviewing || composing.current) return;
+              if (query) restoreView(EMPTY_VIEW);
+              else onDismiss();
+            }}>
+            {query ? <CircleX size={15} aria-hidden="true" /> : <X size={15} aria-hidden="true" />}
           </button>
         </div>
         {showModes && <div className="message-nav-modes">

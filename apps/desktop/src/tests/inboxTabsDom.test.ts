@@ -150,6 +150,7 @@ it('uses existing tab actions and restores a closed duplicate without changing s
   await click(button());
   expect(item('reopen').disabled).toBe(false);
   await click(item('reopen'));
+  expect(loadPreferences().openTabs.map(tab => tab.id)).toEqual(tabs.map(tab => tab.id));
   expect(open).toHaveBeenCalledExactlyOnceWith({
     sessionId: first.id, expectedWorkspace: initial.workspace_path, expectedCreatedAt: first.created_at,
   });

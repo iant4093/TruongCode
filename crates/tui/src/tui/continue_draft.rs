@@ -11,17 +11,17 @@ use ratatui::{
 };
 
 use super::{
-    app::agent_choices,
+    completions::SlashCommand,
     display::TranscriptDisplay,
     fork_picker::unsafe_character,
     leader::NextKey,
     render,
-    state::{AppState, Composer, Effect, NoticeKind, Overlay},
-    terminal::TuiTerminal,
+    state::{AgentChoice, AppState, Composer, Effect, NoticeKind, Overlay},
+    terminal::{ExitSignals, TuiTerminal},
     theme::{colors::ColorOverride, Theme},
     TuiOptions,
 };
-use crate::runtime::Runtime;
+use crate::runtime::{PreparedRuntime, PrimaryModels, Runtime, RuntimeError};
 
 enum Step {
     Edit,
@@ -29,100 +29,116 @@ enum Step {
     Commit,
 }
 
-pub(crate) async fn review(
-    terminal: &mut TuiTerminal,
-    runtime: &Runtime,
-    options: &TuiOptions,
-    agent: Option<&str>,
-    prompt: Option<&str>,
-) -> io::Result<Option<Composer>> {
-    let mut state = AppState::new(&runtime.workspace_root)
-        .with_mode(options.mode)
-        .with_commands(super::completions::collect_tui_commands(
-            &runtime.loaded.commands,
-        ))
-        .with_model(&runtime.model.id);
-    state.install_agent_choices(agent_choices(runtime), &runtime.loaded.paths);
-    review_editor(terminal, options, state, agent, prompt, false).await
+/// Own terminal closure from the first editable frame through startup.
+/// No input reader or service is started by installing this guard.
+pub(crate) struct Review {
+    signals: ExitSignals,
+    missing_fork: bool,
+}
+
+impl Review {
+    pub(crate) fn listen(missing_fork: bool) -> io::Result<Self> {
+        Ok(Self {
+            signals: ExitSignals::listen()?,
+            missing_fork,
+        })
+    }
+
+    pub(crate) fn interrupted(&self) -> Option<i32> {
+        self.signals.received().map(|signal| 128 + signal)
+    }
+
+    pub(crate) async fn read(
+        &self,
+        terminal: &mut TuiTerminal,
+        options: &TuiOptions,
+        models: PrimaryModels<'_>,
+        agent: Option<&str>,
+        commands: Vec<SlashCommand>,
+        prompt: Option<&str>,
+    ) -> io::Result<Option<Composer>> {
+        let paths = options
+            .paths
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Missing startup configuration"))?;
+        let mut state = AppState::new(&options.workspace_root)
+            .with_mode(options.mode)
+            .with_commands(commands)
+            .with_model(&models.selected.id);
+        // No picker or runner here. Install only the displayed base and
+        // selected labels through the live host's protected label check.
+        let labels = std::iter::once("build")
+            .chain(agent)
+            .map(|id| AgentChoice {
+                id: id.to_owned(),
+                model: models.effective_model_for_agent(id).id.clone(),
+                description: String::new(),
+                tools: String::new(),
+                primary: true,
+            })
+            .collect();
+        state.install_agent_choices(labels, paths);
+        state.set_active_agent(agent.map(str::to_owned));
+        state.workspace_name = label(&state.workspace_name);
+        state.session_title = "Unsent draft".into();
+        state.colors = options.colors;
+        state.auto_approve = options.auto_approve;
+        state.mini_replay = options.mini_replay;
+        state.view = TranscriptDisplay::load(&paths.data_dir);
+        if let Some(wide) = options.wide_emoji {
+            state.view.wide_emoji = wide;
+        }
+        state.view.prompt_hints = true;
+        state.push_notice(
+            NoticeKind::Info,
+            if self.missing_fork {
+                "No active chat to fork. Review your unsent draft before starting a new chat."
+            } else {
+                "No active chat to continue. Review this unsent draft before starting a new chat."
+            },
+        );
+        if let Some(text) = prompt {
+            state.composer.set_external_prompt(text);
+            state.discard_inline_credentials();
+        }
+        let mut colors = ColorOverride::default();
+        colors.apply(state.colors, state.view.colors);
+
+        let result = tokio::select! {
+            biased;
+            _ = self.signals.wait() => Ok(None),
+            result = review_editor(terminal, state, self.missing_fork) => result,
+        };
+        // Recheck after dropping the reader. A ready Enter or an I/O error
+        // may have won the poll just before the signal timer woke.
+        if self.interrupted().is_some() {
+            Ok(None)
+        } else {
+            result
+        }
+    }
+
+    pub(crate) async fn start(
+        &self,
+        prepared: PreparedRuntime,
+    ) -> Result<Option<Runtime>, RuntimeError> {
+        tokio::select! {
+            biased;
+            _ = self.signals.wait() => Ok(None),
+            result = Runtime::build_prepared(prepared) => result.map(Some),
+        }
+    }
 }
 
 fn label(text: &str) -> String {
     text.replace(|c: char| c.is_control() || unsafe_character(c), " ")
 }
 
-pub(crate) async fn review_missing_fork(
-    terminal: &mut TuiTerminal,
-    options: &TuiOptions,
-    model: &str,
-    agent: Option<&str>,
-    prompt: &str,
-) -> io::Result<Option<String>> {
-    // There is no live agent picker yet. Keep only checked display
-    // strings here. The exact route stays in the prepared runtime.
-    let (model, agent) = {
-        let allowed = options
-            .paths
-            .as_ref()
-            .and_then(super::state::agent_label_check);
-        let public = |text: &str| {
-            if allowed.as_ref().is_some_and(|check| check(text)) {
-                text.to_owned()
-            } else {
-                "(hidden)".to_owned()
-            }
-        };
-        (public(model), agent.map(public))
-    };
-    let state = AppState::new(&options.workspace_root)
-        .with_mode(options.mode)
-        .with_model(model);
-    Ok(review_editor(
-        terminal,
-        options,
-        state,
-        agent.as_deref(),
-        Some(prompt),
-        true,
-    )
-    .await?
-    .map(|draft| draft.text()))
-}
-
 async fn review_editor(
     terminal: &mut TuiTerminal,
-    options: &TuiOptions,
     mut state: AppState,
-    agent: Option<&str>,
-    prompt: Option<&str>,
     missing_fork: bool,
 ) -> io::Result<Option<Composer>> {
-    state.set_active_agent(agent.map(str::to_owned));
-    state.workspace_name = label(&state.workspace_name);
-    state.session_title = "Unsent draft".into();
-    state.colors = options.colors;
-    state.auto_approve = options.auto_approve;
-    state.mini_replay = options.mini_replay;
-    if let Some(paths) = &options.paths {
-        state.view = TranscriptDisplay::load(&paths.data_dir);
-    }
-    if let Some(wide) = options.wide_emoji {
-        state.view.wide_emoji = wide;
-    }
-    state.view.prompt_hints = true;
-    state.push_notice(
-        NoticeKind::Info,
-        if missing_fork {
-            "No active chat to fork. Review your unsent draft before starting a new chat."
-        } else {
-            "No active chat to continue. Review this unsent draft before starting a new chat."
-        },
-    );
-    if let Some(text) = prompt {
-        state.composer.set_external_prompt(text);
-        state.discard_inline_credentials();
-    }
-    let mut colors = ColorOverride::default();
-    colors.apply(state.colors, state.view.colors);
     let mut input = Input::new()?;
     loop {
         // A queued Enter must not authorize unseen startup text, a paste or a

@@ -101,3 +101,60 @@ it.each([true, false])('targets displayed dock paths and retires stale file shor
     away.remove();
   }
 });
+
+it.each([true, false])('reveals an offscreen path first and rejects a stale close owner (Mac %s)', isMac => {
+  const holder = document.createElement('section');
+  holder.id = 'dock-panel-files';
+  document.body.append(holder);
+  const root = createRoot(holder);
+  const shortcut = { current: null as DockFileShortcut | null };
+  const keymap = effectiveKeymap({}, isMac);
+  const close = vi.fn();
+  const preview = vi.fn();
+  let live = true;
+  const render = () => act(() => root.render(createElement(DockFileTabs, {
+    current: null, compact: false, preview, close, keymap, shortcut, available: () => live,
+    tabs: { workspace: '/demo', root: 'chat', active: 'a.ts', paths: ['a.ts', '../ignored', 'b.ts'], closed: [] },
+  })));
+  try {
+    render();
+    const labels = holder.querySelectorAll<HTMLButtonElement>('.dock-file-label');
+    const button = labels[1];
+    const cell = button.parentElement!;
+    const strip = cell.parentElement!;
+    const reveal = vi.fn();
+    cell.scrollIntoView = reveal;
+    strip.getBoundingClientRect = () => new DOMRect(80, 0, 180, 24);
+    cell.getBoundingClientRect = () => new DOMRect(230, 0, 110, 24);
+    act(() => button.focus());
+    function press(route = shortcut.current!) {
+      const event = new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', metaKey: isMac, ctrlKey: !isMac,
+        bubbles: true, cancelable: true });
+      button.dispatchEvent(event);
+      act(() => { expect(route(event, resolveKeymapAction(event, keymap))).toBe(true); });
+      expect(event.defaultPrevented).toBe(true);
+    }
+    const stale = shortcut.current!;
+    render();
+    press(stale);
+    live = false;
+    press();
+    live = true;
+    holder.setAttribute('inert', '');
+    press();
+    holder.removeAttribute('inert');
+    expect(reveal).not.toHaveBeenCalled();
+    press();
+    expect(reveal).toHaveBeenCalledExactlyOnceWith({ block: 'nearest', inline: 'nearest' });
+    expect(close).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(button);
+    cell.getBoundingClientRect = () => new DOMRect(150, 0, 110, 24);
+    press();
+    expect(close).toHaveBeenCalledExactlyOnceWith('b.ts');
+    expect(document.activeElement).toBe(labels[0]);
+    expect(preview).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    holder.remove();
+  }
+});

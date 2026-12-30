@@ -115,6 +115,7 @@ pub mod aside;
 pub(crate) mod cd;
 pub mod goal;
 pub use cd::ReviewedDirectory;
+mod agent_selectors;
 mod chat_models;
 use chat_models::ChatModels;
 mod child_models;
@@ -155,7 +156,10 @@ pub fn catalog_route_current(
 pub(crate) enum PrimaryOverride<'a> {
     Automatic,
     Unavailable(&'a str),
-    Selected(opencode_integrations::config::ResolvedModel<'a>),
+    Selected(
+        opencode_integrations::config::ResolvedModel<'a>,
+        Option<model_choice::Variant>,
+    ),
 }
 
 /// Verify only the selected agent's declaration, before relying on its wiring.
@@ -169,12 +173,13 @@ pub(crate) fn primary_override<'a>(
         .and_then(|name| loaded.custom_agents.get(name))
         .filter(|agent| agent.mode.is_primary_selectable())
         .and_then(|agent| agent.model.as_deref());
-    declared_override(loaded, declared)
+    declared_override(loaded, declared, true)
 }
 
 fn declared_override<'a>(
     loaded: &'a LoadedConfig,
     id: Option<&'a str>,
+    custom: bool,
 ) -> Result<PrimaryOverride<'a>, &'static str> {
     use ConfigError::{AmbiguousModel, AmbiguousProvider, UnknownModel, UnknownProvider};
     const CHANGED: &str = "The agent model or provider changed. Reload the project and retry.";
@@ -183,11 +188,14 @@ fn declared_override<'a>(
         return Ok(PrimaryOverride::Automatic);
     };
     let fresh = offline_catalog(&loaded.paths).ok_or(CHANGED)?;
+    if custom {
+        return agent_selectors::review(&loaded.catalog, &fresh, id);
+    }
     match (
         loaded.resolve_model(id),
         opencode_integrations::config::resolve_model(&fresh, id),
     ) {
-        (Ok(route), Ok(now)) if route == now => Ok(PrimaryOverride::Selected(route)),
+        (Ok(route), Ok(now)) if route == now => Ok(PrimaryOverride::Selected(route, None)),
         (Err(UnknownModel { .. }), Err(UnknownModel { .. })) => {
             if model_choice::conflicting_reference(&loaded.catalog, id)
                 || model_choice::conflicting_reference(&fresh, id)
@@ -205,6 +213,16 @@ fn declared_override<'a>(
         | (_, Err(AmbiguousModel | AmbiguousProvider)) => Err(CONFLICT),
         _ => Err(CHANGED),
     }
+}
+
+/// Recheck the entire custom selector, including a newly shadowing literal
+/// ID, just before committing the reviewed submission.
+pub(crate) fn agent_route_matches(
+    original: &opencode_core::ModelCatalog,
+    live: &opencode_core::ModelCatalog,
+    id: &str,
+) -> bool {
+    agent_selectors::review(original, live, id).is_ok()
 }
 
 /// Only previously unavailable, unambiguous settings can stay on the
@@ -798,7 +816,7 @@ impl<'a> PrimaryModels<'a> {
         }
         let custom = self.custom_primary_agent(agent)?;
         if let Some(declared) = &custom.definition.model {
-            let requested = self.loaded.resolve_model(declared).ok()?;
+            let (requested, _) = model_choice::select(&self.loaded.catalog, declared).ok()?;
             if requested.model.id != custom.model.id
                 || requested.provider.id != custom.model.provider
             {
@@ -1840,6 +1858,9 @@ impl Runtime {
                             Some(None)
                         })
                 })
+                // A per-chat choice wins over the agent default, which in
+                // turn overrides the global preference. #default is explicit.
+                .or_else(|| self.agent_variant(agent, model).map(|v| v.0))
                 .unwrap_or(fallback)
         };
         selected.filter(|effort| model.reasoning_efforts().contains(effort))
@@ -1930,19 +1951,21 @@ impl Runtime {
                 (definition.model.as_deref(), &custom.model, Some(definition))
             }
         };
-        let (route, fallback) = match declared_override(&self.loaded, declared)? {
-            PrimaryOverride::Automatic => (None, false),
-            PrimaryOverride::Unavailable(_) => (None, true),
-            PrimaryOverride::Selected(route) => {
-                // Wired models can carry extra capabilities. Compare the
-                // route here and retain the authoritative catalog entry.
-                let fallback = wired.id != route.model.id || wired.provider != route.provider.id;
-                (
-                    Some(Box::new((route.model.clone(), route.provider.clone()))),
-                    fallback,
-                )
-            }
-        };
+        let (route, fallback) =
+            match declared_override(&self.loaded, declared, definition.is_some())? {
+                PrimaryOverride::Automatic => (None, false),
+                PrimaryOverride::Unavailable(_) => (None, true),
+                PrimaryOverride::Selected(route, _) => {
+                    // Wired models can carry extra capabilities. Compare the
+                    // route here and retain the authoritative catalog entry.
+                    let fallback =
+                        wired.id != route.model.id || wired.provider != route.provider.id;
+                    (
+                        Some(Box::new((route.model.clone(), route.provider.clone()))),
+                        fallback,
+                    )
+                }
+            };
         if (route.is_none() || fallback)
             && (wired.id != self.model.id || wired.provider != self.model.provider)
         {
@@ -2310,6 +2333,11 @@ impl Runtime {
             .map(str::to_owned)
             .collect();
         let primary_chat = runtime_override.is_none().then_some(session);
+        let effort_owner = if runtime_override.is_some() {
+            "build"
+        } else {
+            agent.unwrap_or("build")
+        };
         let active = runtime_override
             .as_ref()
             .map(|(_, model)| model)
@@ -2445,7 +2473,7 @@ impl Runtime {
         // A reasoning variant selected for the chat model must not leak to a
         // custom primary whose model override does not support it.
         let reasoning_effort = self
-            .chat_effort(primary_chat, agent.unwrap_or("build"), &model)
+            .chat_effort(primary_chat, effort_owner, &model)
             .filter(|effort| *effort != ReasoningEffort::Persistent || session.parent_id.is_none());
         // Follow-through belongs to the user's primary session. A worker's
         // scope and budget are set by its own task.
@@ -2985,12 +3013,17 @@ impl Runtime {
         // A reasoning variant selected for the chat model must not leak to a
         // child whose effective model does not support it (including a command
         // `model:` override on another catalog model).
-        let reasoning_effort = self
-            .reasoning_effort
-            .or(self.loaded.config.reasoning_effort)
-            .filter(|effort| {
-                *effort != ReasoningEffort::Persistent && model.reasoning_efforts().contains(effort)
-            });
+        let variant = if runtime_override.is_none() {
+            self.agent_variant(agent, &model)
+        } else {
+            None
+        };
+        let reasoning_effort = agent_selectors::worker_effort(
+            variant,
+            self.reasoning_effort
+                .or(self.loaded.config.reasoning_effort),
+            &model,
+        );
         // Revalidate at construction too. The child has its own directory
         // sidecar and read tracker. Its initial directory is fixed at launch.
         let parent = session.parent_id.unwrap_or(session.id);

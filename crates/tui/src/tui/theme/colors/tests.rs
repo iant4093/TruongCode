@@ -271,20 +271,6 @@ fn automatic_mono_reflows_prompts_only_in_the_live_terminal() {
 
 #[test]
 fn contrast_improves_the_ink_muted_code_diff_and_selection_pairs() {
-    fn luminance(color: Color) -> f64 {
-        let Color::Rgb(r, g, b) = color else {
-            panic!("expected RGB")
-        };
-        let linear = |c: u8| {
-            let x = f64::from(c) / 255.;
-            if x <= 0.04045 {
-                x / 12.92
-            } else {
-                ((x + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
-    }
     let ratio = |a, b| {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
@@ -380,4 +366,143 @@ fn contrast_changes_cached_code_and_menu_colors_without_moving_text_cursor_or_ch
     assert!(selection > 0);
     assert_eq!(state.composer.cursor(), cursor);
     assert_eq!(state.composer.text(), "draft with 文");
+}
+
+fn luminance(color: Color) -> f64 {
+    let Color::Rgb(r, g, b) = color else {
+        panic!("expected RGB")
+    };
+    let linear = |c: u8| {
+        let x = f64::from(c) / 255.;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+#[test]
+fn light_auto_requires_an_unambiguous_terminal_hint_and_preserves_explicit_overrides() {
+    use ColorMode::*;
+    for input in ["0;15", "0;7", "8;default;15", "0;255", "232;231", "0; 250 "] {
+        assert!(light::background_hint(Some(input)), "{input}");
+    }
+    for input in [
+        "15",
+        "0;0;15",
+        "0;default",
+        "7;0",
+        "7;8",
+        "15;15",
+        "0;256",
+        "15;234",
+        "15;0;15;0",
+        "x;7",
+        "0;\x1b]10;15",
+        "0;9999999999999999999999999999999",
+    ] {
+        assert!(!light::background_hint(Some(input)), "{input:?}");
+    }
+    assert!(!light::background_hint(None));
+    let mut launch = LaunchColors {
+        light_background: true,
+        ..Default::default()
+    };
+    assert_eq!(launch.active(Auto), Light);
+    assert_eq!(launch.active(Always), Always);
+    launch.no_color = true;
+    assert_eq!(launch.active(Auto), Never);
+    assert_eq!(launch.active(Light), Light);
+    launch.choice = Some(Auto);
+    assert_eq!(launch.active(Light), Never);
+    launch.choice = Some(Light);
+    assert_eq!(launch.active(Never), Light);
+    assert!(!launch.compact_chrome(Never));
+}
+
+#[test]
+fn copper_tide_light_keeps_text_readable_on_canvas_selection_and_diff_surfaces() {
+    let t = Theme::default();
+    let labels = [
+        t.text,
+        t.muted,
+        t.user,
+        t.accent,
+        t.accent_soft,
+        t.secondary,
+        t.warning,
+        t.success,
+        t.error,
+        t.explore,
+        t.reasoning,
+        t.code_fg,
+        t.diff_remove,
+    ];
+    let surfaces = [
+        t.ink,
+        t.surface,
+        t.surface_alt,
+        t.selection_bg,
+        t.diff_add_bg,
+        t.diff_remove_bg,
+        t.diff_hunk_bg,
+        t.code_bg,
+        t.inline_code_bg,
+    ];
+    let mut terminal =
+        Terminal::new(TestBackend::new(labels.len() as u16, surfaces.len() as u16)).unwrap();
+    terminal
+        .draw(|frame| {
+            for (cell, (fg, bg)) in frame.buffer_mut().content.iter_mut().zip(
+                surfaces
+                    .into_iter()
+                    .flat_map(|bg| labels.into_iter().map(move |fg| (fg, bg))),
+            ) {
+                cell.set_symbol("L").set_fg(fg).set_bg(bg);
+            }
+            light::finish(frame);
+        })
+        .unwrap();
+    for cell in terminal.backend().buffer().content() {
+        let contrast = (luminance(cell.bg) + 0.05) / (luminance(cell.fg) + 0.05);
+        assert!(contrast >= 4.5, "{cell:?} ratio {contrast}");
+    }
+}
+
+#[test]
+fn copper_tide_light_preserves_the_draft_and_cached_syntax_through_a_preview_and_cancel() {
+    use crate::tui::display::Setting;
+    let mut state = AppState::new(".");
+    state.composer.set_text("draft 文");
+    let cursor = state.composer.cursor();
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "```rust\nlet answer = 42; // note λ\n```\n".into(),
+    });
+    for interactive in [false, true] {
+        state.view.colors = ColorMode::Contrast;
+        let before = draw(&mut state, interactive);
+        state.change_view(Setting::Colors, true);
+        assert_eq!(state.view.colors, ColorMode::Light);
+        let after = draw(&mut state, interactive);
+        let mut syntax = std::collections::HashSet::new();
+        for (previous, cell) in before.content().iter().zip(after.content()) {
+            assert_eq!(previous.symbol(), cell.symbol());
+            if cell.bg == Color::Rgb(239, 241, 246) && !cell.symbol().trim().is_empty() {
+                assert!((luminance(cell.bg) + 0.05) / (luminance(cell.fg) + 0.05) >= 4.5);
+                syntax.insert(cell.fg);
+            }
+        }
+        assert!(syntax.len() >= 3, "{syntax:?}");
+        state.view.colors = ColorMode::Always;
+        state.open_themes("light");
+        assert_eq!(state.frame_colors(), ColorMode::Light);
+        assert_eq!(state.view.colors, ColorMode::Always);
+        state.overlay = Overlay::None;
+        assert_eq!(state.frame_colors(), ColorMode::Always);
+        assert_eq!(state.composer.cursor(), cursor);
+        assert_eq!(state.composer.text(), "draft 文");
+    }
 }

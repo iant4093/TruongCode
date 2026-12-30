@@ -695,6 +695,13 @@ impl Provider for OpenAiCompatProvider {
         )
     }
 
+    fn preferred_compaction_window(&self, model: &str) -> Option<u32> {
+        self.model_aliases
+            .get(model)
+            .and_then(|id| crate::context_window::preferred(id))
+            .or_else(|| crate::context_window::preferred(model))
+    }
+
     fn uses_direct_pricing(&self, provider: &str) -> bool {
         self.provider_id == provider && usage::direct(provider, &self.config.base_url)
     }

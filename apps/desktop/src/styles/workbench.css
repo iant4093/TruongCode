@@ -14984,9 +14984,14 @@ html[data-zoom] .app-window-frame {
   zoom: var(--ui-zoom, 1);
 }
 
+/* Keep all elements covered. Matching both pseudo-elements on every node
+   slows down WebKit when a modal makes a long transcript inert. */
 html[data-reduce-motion='on'] *,
-html[data-reduce-motion='on'] *::before,
-html[data-reduce-motion='on'] *::after {
+html[data-reduce-motion='on'] .toggle-switch::after,
+html[data-reduce-motion='on'] .brand-wordmark-text::after,
+html[data-reduce-motion='on'] .terminal-resize-handle::after,
+html[data-reduce-motion='on'] .sidebar-resizer::after,
+html[data-reduce-motion='on'] .workspace-dock-resizer::before {
   animation: none !important;
   transition: none !important;
   scroll-behavior: auto !important;
@@ -14994,8 +14999,11 @@ html[data-reduce-motion='on'] *::after {
 
 @media (prefers-reduced-motion: reduce) {
   html[data-reduce-motion='system'] *,
-  html[data-reduce-motion='system'] *::before,
-  html[data-reduce-motion='system'] *::after {
+  html[data-reduce-motion='system'] .toggle-switch::after,
+  html[data-reduce-motion='system'] .brand-wordmark-text::after,
+  html[data-reduce-motion='system'] .terminal-resize-handle::after,
+  html[data-reduce-motion='system'] .sidebar-resizer::after,
+  html[data-reduce-motion='system'] .workspace-dock-resizer::before {
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;

@@ -153,7 +153,7 @@ pub(crate) fn catalog_match<'c, 'r>(
     )
 }
 
-/// Check the CLI interpretation of a non-literal agent declaration without
+/// Check the CLI interpretation of a non-literal saved model ID without
 /// enabling that spelling as an override. A literal ID still takes priority.
 pub(super) fn conflicting_reference(catalog: &ModelCatalog, requested: &str) -> bool {
     catalog_match(&catalog.models, requested).is_ok_and(|(model, _)| {
@@ -206,6 +206,32 @@ fn variant_for(model: &ModelSpec, suffix: Option<&str>) -> Result<Option<Variant
     })
 }
 
+/// Shared by custom agent defaults, one-turn commands and handoffs. Resolve
+/// the literal ID before interpreting any provider prefix or effort suffix.
+pub(super) fn select<'a>(
+    catalog: &'a ModelCatalog,
+    requested: &str,
+) -> Result<
+    (
+        opencode_integrations::config::ResolvedModel<'a>,
+        Option<Variant>,
+    ),
+    CommandModelError,
+> {
+    let (model, suffix) = catalog_match(&catalog.models, requested)?;
+    let route = opencode_integrations::config::resolve_model(catalog, &model.id)?;
+    if let Some(message) = model.retirement_notice() {
+        return Err(CommandModelError::Invalid(message));
+    }
+    let variant = variant_for(model, suffix).map_err(CommandModelError::Invalid)?;
+    if matches!(variant, Some(Variant(Some(ReasoningEffort::Persistent)))) {
+        return Err(CommandModelError::Invalid(
+            "Select persistent follow-through in the chat.".into(),
+        ));
+    }
+    Ok((route, variant))
+}
+
 /// Reviewed command selector. A literal containing a slash or hash can shadow
 /// a qualified name. Keep both the exact route and the meaning of the suffix
 /// until the runtime has been rebuilt.
@@ -247,29 +273,6 @@ impl Runtime {
     /// Resolve a custom command just as for `--model` and verify the full
     /// selector against the live catalog before consulting credentials.
     pub fn command_model(&self, requested: &str) -> Result<CommandModel, CommandModelError> {
-        fn select<'a>(
-            catalog: &'a ModelCatalog,
-            requested: &str,
-        ) -> Result<
-            (
-                opencode_integrations::config::ResolvedModel<'a>,
-                Option<Variant>,
-            ),
-            CommandModelError,
-        > {
-            let (model, suffix) = catalog_match(&catalog.models, requested)?;
-            let route = opencode_integrations::config::resolve_model(catalog, &model.id)?;
-            if let Some(message) = model.retirement_notice() {
-                return Err(CommandModelError::Invalid(message));
-            }
-            let variant = variant_for(model, suffix).map_err(CommandModelError::Invalid)?;
-            if matches!(variant, Some(Variant(Some(ReasoningEffort::Persistent)))) {
-                return Err(CommandModelError::Invalid(
-                    "Persistent follow-through must be selected in the chat, not a command.".into(),
-                ));
-            }
-            Ok((route, variant))
-        }
         let requested = requested.trim();
         let (route, variant) = select(&self.loaded.catalog, requested)?;
         let live = super::offline_catalog(&self.loaded.paths).ok_or(CommandModelError::Changed)?;
@@ -314,16 +317,10 @@ impl Runtime {
                 .model
                 .as_deref()
         };
-        let model_id = declared.unwrap_or(&stored);
-        // A custom agent definition stores a literal ID. Never let a
-        // duplicate or an unsupported variant select another provider.
-        if declared.is_some()
-            && !resolve(&self.loaded.catalog, model_id)
-                .is_ok_and(|(id, v)| id == model_id && v.is_none())
-        {
-            return Err(invalid());
-        }
-        let selected = self.loaded.resolve_model(model_id).map_err(|_| invalid())?;
+        let selected = match declared {
+            Some(raw) => select(&self.loaded.catalog, raw).map_err(|_| invalid())?.0,
+            None => self.loaded.resolve_model(&stored).map_err(|_| invalid())?,
+        };
         let default_effort = self.chat_effort(None, agent, selected.model);
         let effort = if let Some(Variant(effort)) = variant {
             if selected.model.id != stored

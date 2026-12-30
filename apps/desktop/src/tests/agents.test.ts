@@ -9,6 +9,7 @@ import {
   agentAvailable,
   offeredAgents,
   agentModelBadge,
+  agentModelIndex,
   agentPickerIds,
   nextAgentId,
 } from '../lib/agents';
@@ -82,6 +83,28 @@ describe('agent helpers (T65)', () => {
     expect(nextAgentId('build', [AGENTS[0]!])).toBe('coach');
     expect(nextAgentId('coach', [AGENTS[0]!])).toBe('build');
     expect(nextAgentId('build', [AGENTS[0]!], true)).toBe('coach');
+  });
+
+  it('shows resolved route and effort badges while respecting literal hash IDs', () => {
+    const route = 'anthropic/claude-sonnet-4-5';
+    expect(agentModelBadge({ model: route + '#X_HIGH' }, [model()])).toBe('Anthropic / Claude Sonnet 4.5 · XHigh');
+    expect(agentModelBadge({ model: route + '#default' }, [model()])).toBe('Anthropic / Claude Sonnet 4.5 · Provider default');
+    expect(agentModelBadge({ model: route + '#persistent' }, [model()])).toContain('Unsupported effort');
+    const literal = model({ id: route + '#high', release: { name: 'Literal', released: '2025-06-01' } });
+    expect(agentModelBadge({ model: literal.id }, [model(), literal])).toBe('Anthropic / Literal');
+  });
+
+  it('indexes catalog routes once for repeated gateway labels', () => {
+    let reads = 0;
+    const models = Array.from({ length: 300 }, (_, i) => ({
+      ...model(), get id() { reads++; return 'vendor/route-' + i; },
+    }));
+    const catalog = agentModelIndex(models);
+    for (let i = 0; i < models.length; i++) {
+      const agent = { model: 'anthropic/vendor/route-' + i + '#high' };
+      expect(agentModelBadge(agent, catalog, 'compact')).toContain('· High');
+    }
+    expect(reads).toBeLessThan(models.length * 20);
   });
 
   it('builds model badges: Automatic for null overrides, friendly catalog labels otherwise', () => {

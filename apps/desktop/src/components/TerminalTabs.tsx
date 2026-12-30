@@ -15,7 +15,12 @@ interface TerminalTabsProps {
   newTabAria?: string;
   side: (key: number) => 'left' | 'right' | undefined;
   activate: (key: number) => void;
-  navigation?: { keymap: EffectiveKeymap; select: (tab: TerminalTab) => boolean };
+  navigation?: {
+    keymap: EffectiveKeymap;
+    select: (tab: TerminalTab) => boolean;
+    /** The panel can select a tab without giving keyboard focus to its shell. */
+    rovingFocus?: boolean;
+  };
   close: (key: number) => void;
   create: () => void;
   move: (key: number, destination: number) => void;
@@ -165,34 +170,37 @@ export function TerminalTabs({
       event.stopPropagation();
       return;
     }
-    const arrow = !event.ctrlKey && !event.metaKey && !event.shiftKey &&
-      (event.key === 'ArrowLeft' || event.key === 'ArrowRight');
-    if (!arrow) {
-      if (!navigation) return;
-      const selected = tabs.findIndex(tab => tab.key === active);
-      const next = terminalTabIndex(event.nativeEvent, navigation.keymap, selected, tabs.length);
-      if (next === null) return;
+    const plain = !event.ctrlKey && !event.metaKey && !event.shiftKey;
+    const arrow = plain && (event.key === 'ArrowLeft' || event.key === 'ArrowRight');
+    const adjacent = index + (event.key === 'ArrowRight' ? 1 : -1);
+    if (arrow && (event.altKey || !navigation?.rovingFocus)) {
       event.preventDefault();
       event.stopPropagation();
-      const origin = event.currentTarget;
-      const target = tabs[next];
-      if (!shown || selected < 0 || !target || event.repeat || editing !== null || drag.current ||
-          origin !== event.target || origin !== document.activeElement || !origin.isConnected || document.hidden ||
-          origin.closest('[hidden],[inert],[aria-hidden="true"]') || document.querySelector(blockedOverlay + ',dialog[open]')) return;
-      const button = strip.current?.querySelector<HTMLButtonElement>('#terminal-tab-' + target.key);
-      if (button && navigation.select(target) && document.activeElement === origin) button.focus({ preventScroll: true });
+      if (event.altKey) {
+        if (!tabs[adjacent]) return;
+        refocus.current = event.currentTarget;
+        move(tabs[index].key, tabs[adjacent].key);
+      } else {
+        activate(tabs[(adjacent + tabs.length) % tabs.length].key);
+      }
       return;
     }
+    if (!navigation) return;
+    const selected = tabs.findIndex(tab => tab.key === active);
+    const edge = navigation.rovingFocus && plain && !event.altKey && (event.key === 'Home' || event.key === 'End');
+    const next = arrow ? (adjacent + tabs.length) % tabs.length
+      : edge ? (event.key === 'Home' ? 0 : tabs.length - 1)
+      : terminalTabIndex(event.nativeEvent, navigation.keymap, selected, tabs.length);
+    if (next === null) return;
     event.preventDefault();
     event.stopPropagation();
-    const next = index + (event.key === 'ArrowRight' ? 1 : -1);
-    if (event.altKey) {
-      if (!tabs[next]) return;
-      refocus.current = event.currentTarget;
-      move(tabs[index].key, tabs[next].key);
-    } else {
-      activate(tabs[(next + tabs.length) % tabs.length].key);
-    }
+    const origin = event.currentTarget;
+    const target = tabs[next];
+    if (!shown || selected < 0 || !target || event.repeat || editing !== null || drag.current ||
+        origin !== event.target || origin !== document.activeElement || !origin.isConnected || document.hidden ||
+        origin.closest('[hidden],[inert],[aria-hidden="true"]') || document.querySelector(blockedOverlay + ',dialog[open]')) return;
+    const button = strip.current?.querySelector<HTMLButtonElement>('#terminal-tab-' + target.key);
+    if (button && navigation.select(target) && document.activeElement === origin) button.focus({ preventScroll: true });
   }
 
   function destination(event: PointerEvent<HTMLButtonElement>) {

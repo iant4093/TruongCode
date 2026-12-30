@@ -89,24 +89,29 @@ export function fileNumberShortcuts(index: number, count: number, isMac: boolean
 }
 
 /** Horizontal scrolling can leave focus on an invisible label or close
- * button. Reveal that exact tab and wait for a new gesture. Zero-detail
- * clicks include Space released after scrolling and assistive activation. */
+ * button. Reveal that exact tab and wait for a new gesture. */
+export function fileTabVisible(button: HTMLElement, strip: HTMLElement): boolean {
+  const cell = button.parentElement;
+  if (cell?.parentElement !== strip || !strip.isConnected || document.hidden || button.closest('[hidden],[inert]')) {
+    return false;
+  }
+  const view = strip.getBoundingClientRect();
+  const tab = cell.getBoundingClientRect();
+  // Compare in the same coordinate space even under fractional zoom.
+  if (tab.left >= Math.max(0, view.left) - 1 && tab.right <= Math.min(window.innerWidth, view.right) + 1) return true;
+  cell.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  return false;
+}
+
+/** Zero-detail clicks include Space released after scrolling and assistive activation. */
 export function guardFileTabAction(event: KeyboardEvent<HTMLDivElement> | MouseEvent<HTMLDivElement>) {
   const button = event.target;
   if (!(button instanceof HTMLButtonElement) || event.defaultPrevented) return;
   const keyboard = 'key' in event;
   if (keyboard ? !['Enter', ' ', 'Delete', 'ContextMenu'].includes(event.key) &&
       !(event.shiftKey && event.key === 'F10') : event.detail !== 0) return;
-  const strip = event.currentTarget;
-  const cell = button.parentElement;
-  if (cell?.parentElement === strip && strip.isConnected && !document.hidden &&
-      !button.closest('[hidden],[inert]') && (!keyboard || (!event.repeat && document.activeElement === button))) {
-    const view = strip.getBoundingClientRect();
-    const tab = cell.getBoundingClientRect();
-    // Compare in the same coordinate space even under fractional zoom.
-    if (tab.left >= Math.max(0, view.left) - 1 && tab.right <= Math.min(window.innerWidth, view.right) + 1) return;
-    cell.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }
+  if ((!keyboard || (!event.repeat && document.activeElement === button)) &&
+      fileTabVisible(button, event.currentTarget)) return;
   event.preventDefault();
   event.stopPropagation();
 }

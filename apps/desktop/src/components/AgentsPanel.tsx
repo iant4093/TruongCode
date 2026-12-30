@@ -35,6 +35,9 @@ import {
   AGENT_PERMISSION_ACTIONS,
   AGENT_PERMISSION_POLICY_OPTIONS,
   PROJECT_AGENT_PERMISSION_HINT,
+  agentModelBadge,
+  agentModelChoice,
+  agentModelIndex,
   agentNameFormatError,
   agentPromptByteLength,
   customAgentDeletable,
@@ -62,7 +65,8 @@ import {
 } from '../lib/agents';
 import { describeError } from '../lib/format';
 import { permissionActionLabel } from '../lib/permission';
-import { modelDisplayLabel, providerLabel } from '../lib/view';
+import { providerLabel } from '../lib/view';
+import { commandEffortOptions } from '../lib/commands';
 import { modelName, modelRoutes } from '../lib/modelLabel';
 import type { ShellPhase } from './Sidebar';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
@@ -134,6 +138,8 @@ export function CustomAgentModal({
   const formRef = useRef<HTMLFormElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const descriptionRef = useRef<HTMLInputElement>(null);
+  const modelRef = useRef<HTMLSelectElement>(null);
+  const effortRef = useRef<HTMLSelectElement>(null);
   const toolsRef = useRef<HTMLInputElement>(null);
   const temperatureRef = useRef<HTMLInputElement>(null);
   const stepsRef = useRef<HTMLInputElement>(null);
@@ -187,12 +193,13 @@ export function CustomAgentModal({
 
   async function save() {
     if (savingRef.current || disabled) return;
-    const nextErrors = validateCustomAgentForm(form, originalName);
+    const nextErrors = validateCustomAgentForm(form, originalName, models);
     if (customAgentFormHasErrors(nextErrors)) {
       setErrors(nextErrors);
       setServerError(null);
       if (nextErrors.name !== undefined) nameRef.current?.focus();
       else if (nextErrors.description !== undefined) descriptionRef.current?.focus();
+      else if (nextErrors.model !== undefined) (effortRef.current ?? modelRef.current)?.focus();
       else if (nextErrors.tools !== undefined) toolsRef.current?.focus();
       else if (nextErrors.temperature !== undefined) temperatureRef.current?.focus();
       else if (nextErrors.steps !== undefined) stepsRef.current?.focus();
@@ -230,7 +237,8 @@ export function CustomAgentModal({
   const descriptionCount = form.description.trim().length;
   const routes = useMemo(() => modelRoutes(models), [models]);
   const modelOptions = useMemo(() => Array.from(routes.values(), (model) => {
-    const issue = validateAgentModel(model.id);
+    const issue = model.id.trim() !== model.id
+      ? 'Model ids cannot start or end with spaces.' : validateAgentModel(model.id);
     return (
       <option key={model.id} title={issue ?? model.id} value={model.id} disabled={!!issue}>
         {providerLabel(model.provider)} / {modelName(model, 'route')}{issue && ' — ' + issue}
@@ -238,10 +246,21 @@ export function CustomAgentModal({
     );
   }), [routes]);
   const id = form.model.trim();
-  const unknownModel = id && !routes.has(id) ? id : null;
+  const { selection, unsupported, ambiguous } = useMemo(() => agentModelChoice(id, models), [id, models]);
+  const efforts = useMemo(() => {
+    if (!selection) return [];
+    const choices = commandEffortOptions(selection, models, id).filter(({ value }) => !validateAgentModel(value));
+    if (unsupported && !choices.length && !validateAgentModel(selection.route)) {
+      return [{ value: selection.route, label: 'Inherit' }];
+    }
+    return choices;
+  }, [id, models, selection, unsupported]);
+  const unknownModel = id && !selection && !routes.has(id) ? id : null;
   // Only the unavailable option has a synthetic value. A remote route may
   // itself start with "__custom__:" or even match that synthetic value.
-  const selectedValue = unknownModel && !routes.has('__custom__:' + id) ? '__custom__:' + id : id;
+  const selectedValue = selection?.model.id ??
+    (unknownModel && !routes.has('__custom__:' + id) ? '__custom__:' + id : id);
+  const modelError = errors?.model ?? (unsupported ? validateAgentModel(id, models) : null);
   const promptBytes = agentPromptByteLength(form.prompt);
   const promptOver = promptBytes > AGENT_BODY_MAX_BYTES;
   const toolsActive = form.toolsMode !== 'inherit';
@@ -468,36 +487,62 @@ export function CustomAgentModal({
               <span className="muted commands-count">{AGENT_MODEL_MAX_CHARS} max</span>
             </span>
             <select
+              ref={modelRef}
               id="agent-model"
               className="text-input agents-select"
               value={selectedValue}
               title={id || undefined}
               onChange={(event) => {
                 const value = event.target.value;
-                patch({ model: unknownModel !== null && value === selectedValue ? unknownModel : value });
+                if (value !== selectedValue) patch({ model: value });
               }}
               disabled={saving || disabled}
-              aria-invalid={errors?.model ? 'true' : undefined}
+              aria-invalid={modelError ? 'true' : undefined}
               aria-describedby="agent-model-hint agent-model-error"
             >
               <option value="">Automatic — follow the chat model</option>
               {modelOptions}
               {unknownModel !== null && (
                 <option value={selectedValue}>
-                  {unknownModel} — not in catalog, falls back to Automatic
+                  {unknownModel} — {ambiguous ? 'duplicate model ID, unavailable to run' : 'not in catalog, falls back to Automatic'}
                 </option>
               )}
             </select>
             <span id="agent-model-hint" className="muted commands-hint">
-              Automatic uses the chat model. A catalog model override is used for this agent&apos;s turns
-              (and its subagent children); an unavailable model falls back to Automatic with a warning.
-              {unknownModel !== null && (
+              Automatic follows the chat model.
+              {!ambiguous && !unsupported && <> A missing model falls back to Automatic with a warning.</>}
+              {selection && <> Selected route <code>{id}</code>.</>}
+              {ambiguous && <> Duplicate model ID. This agent cannot run until you choose a unique model.</>}
+              {unknownModel !== null && !ambiguous && (
                 <> The saved id <code>{unknownModel}</code> is not in the current catalog — keep it or pick
                   Automatic.</>
               )}
             </span>
-            <FieldError id="agent-model-error" message={errors?.model} />
+            <FieldError id="agent-model-error" message={modelError} />
           </label>
+
+          {efforts.length > 0 && (
+            <label className="settings-field commands-field" htmlFor="agent-effort">
+              <span className="commands-label-row">Reasoning effort</span>
+              <select
+                ref={effortRef}
+                id="agent-effort"
+                className="text-input agents-select"
+                value={id}
+                onChange={(event) => patch({ model: event.target.value })}
+                disabled={saving || disabled}
+                aria-invalid={unsupported ? 'true' : undefined}
+                aria-describedby="agent-effort-hint agent-model-error"
+              >
+                {unsupported && <option value={id} disabled>{id} — unsupported effort</option>}
+                {efforts.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+              </select>
+              <span id="agent-effort-hint" className="muted commands-hint">
+                Inherit uses the configured effort. Provider default lets the model decide.
+                A project or chat choice takes priority over this agent default.
+              </span>
+            </label>
+          )}
 
           <div className="settings-field commands-field">
             <label htmlFor="agent-tools-mode">
@@ -1013,6 +1058,7 @@ export function AgentsPanel({
 
   const rows = overview?.custom_agent_rows ?? [];
   const notices = overview?.custom_agent_notices ?? [];
+  const catalog = useMemo(() => rows.length ? agentModelIndex(models) : models, [models, rows.length]);
   const effectiveCount = rows.filter((row) => !row.shadowed && !row.hidden).length;
   const projectCount = rows.filter((row) => row.scope === 'project').length;
   const globalCount = rows.filter((row) => row.scope === 'global').length;
@@ -1275,7 +1321,7 @@ export function AgentsPanel({
                       <div className="commands-row-meta muted agents-row-meta">
                         <span>{row.path}</span>
                         <span>
-                          Model: <strong>{row.model === null ? 'Automatic' : modelDisplayLabel(models, row.model, 'route')}</strong>
+                          Model: <strong>{agentModelBadge(row, catalog, 'route')}</strong>
                         </span>
                         <span>Tools: {row.tools}</span>
                         {permissionSummary.length > 0 && (

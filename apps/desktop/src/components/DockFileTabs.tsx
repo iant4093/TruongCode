@@ -2,7 +2,9 @@ import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent,
 import { Eye, FolderTree, Pin, X } from 'lucide-react';
 import { canPreviewSource, type DockRead } from '../lib/fileSnapshot';
 import { filePaths } from '../lib/filePathCopy';
-import { FILE_TAB_LIMIT, fileNumberShortcuts, fileTabFocus, fileTabNavigation, guardFileTabAction, type FileTabs } from '../lib/fileTabs';
+import {
+  FILE_TAB_LIMIT, fileNumberShortcuts, fileTabFocus, fileTabNavigation, fileTabVisible, guardFileTabAction, type FileTabs,
+} from '../lib/fileTabs';
 import type { TreePosition } from '../lib/fileTree';
 import type { EffectiveKeymap, KeymapActionId } from '../lib/keymap';
 
@@ -17,6 +19,7 @@ export interface DockFiles {
   keep?: () => void;
   keymap?: EffectiveKeymap;
   shortcut?: RefObject<DockFileShortcut | null>;
+  available?: () => boolean;
 }
 
 function activate(event: MouseEvent<HTMLButtonElement>) {
@@ -27,7 +30,7 @@ function activate(event: MouseEvent<HTMLButtonElement>) {
 
 /** Manual activation. Focusing and moving among labels never load a file.
  * The one italic path belongs to the displayed source, never to history. */
-export function DockFileTabs({ tabs, compact, current, preview, close, keep, keymap, shortcut }: DockFiles) {
+export function DockFileTabs({ tabs, compact, current, preview, close, keep, keymap, shortcut, available }: DockFiles) {
   const strip = useRef<HTMLDivElement>(null);
   const [focus, setFocus] = useState<string | null>(null);
   const paths = tabs.paths.filter(path => filePaths(tabs.workspace, path));
@@ -59,6 +62,20 @@ export function DockFileTabs({ tabs, compact, current, preview, close, keep, key
       if (!panel || !(target instanceof HTMLElement) ||
           !(root.contains(target) || (panel.matches('[data-source-snapshot], .dock-read-panel') &&
             panel.contains(target)))) return false;
+      if (action === 'closeTab') {
+        // The strip uses manual activation, so the focused path may differ
+        // from the preview. Source code itself always owns the displayed path.
+        const label = root.contains(target) && target.matches('.dock-file-label, .dock-file-close');
+        const code = panel.hasAttribute('data-source-snapshot') && target.matches('.file-viewer-code');
+        if (!label && !code) return false;
+        event.preventDefault();
+        if (shortcut.current !== handle || !fileTabFocus(target, panel) || (available && !available()) ||
+            event.repeat || event.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph')) return true;
+        if (label && !fileTabVisible(target, root)) return true;
+        const at = label ? Array.from(root.children).indexOf(target.parentElement!) : paths.indexOf(current ?? '');
+        if (at >= 0 && paths[at]) remove(at);
+        return true;
+      }
       const navigation = fileTabNavigation(event, keymap, action, paths.length);
       if (!navigation) return false;
       if (shortcut.current !== handle || !fileTabFocus(target, panel)) return true;

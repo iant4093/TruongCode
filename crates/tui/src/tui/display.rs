@@ -501,7 +501,7 @@ impl Setting {
             Self::SessionImages => "Preview sent images and expanded tool images in an idle color chat. Off in Mini.",
             Self::ImagePreviews => "Show staged images in a full-screen prompt when space and color allow.",
             Self::Sidebar => "Usage, task progress and MCP connections on wide primary chats (over 120 columns). Click a section heading to save its fold. Hidden in Mini.",
-            Self::Colors => "Auto follows NO_COLOR. Launch flags --mono and --color override this setting.",
+            Self::Colors => "Auto follows NO_COLOR and COLORFGBG. Launch flags --mono and --color override this setting.",
             Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X or the optional F11.",
             Self::ExtraLeader => "Also start Ctrl+X shortcuts with F11 if your terminal passes it through. F11 then ? shows the guide.",
             Self::LeaderDigits => "Ctrl+X then 1…9 opens a tab or pinned chat. 0 stays tab 10. Ctrl+digits and Alt+digits stay independent.",
@@ -972,6 +972,7 @@ impl TranscriptDisplay {
                 [
                     ColorMode::Auto,
                     ColorMode::Never,
+                    ColorMode::Light,
                     ColorMode::Contrast,
                     ColorMode::Always,
                 ],

@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
 import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { CLOSED_TABS_KEY, CLOSED_TAB_AGE, loadClosedTabs } from '../lib/closedTabHistory';
@@ -240,6 +240,60 @@ it('blocks switching away with local-only files while leaving the prompt intact'
 });
 
 const reopen = () => key('t', window, { ctrlKey: true, shiftKey: true, code: 'KeyT' });
+
+const slots = () => loadPreferences().openTabs.map(tab => tab.id);
+
+it.each(['side', 'top'])('restores duplicate positions after Close others in the %s layout', async interfaceLayout => {
+  const openTabs = [main, local, main, recent].map((row, i) => ({ id: 'v' + i, sessionId: row.id }));
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ openTabs, activeTabId: 'v0', interfaceLayout }));
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ pinned: [local.id] }));
+  await mount();
+  await act(async () => {
+    tab('v0').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  });
+  await click(document.querySelector<HTMLElement>('[data-menu-item="tab-close-others"]')!);
+  expect(slots()).toEqual(['v0']);
+  await reopen();
+  expect(slots()).toEqual(['v0', 'v3']);
+  await reopen();
+  expect(slots()).toEqual(['v0', 'v2', 'v3']);
+  expect(loadPreferences().activeTabId).toBe('v2');
+  await reopen();
+  expect(slots()).toEqual(['v0', 'v1', 'v2', 'v3']);
+  expect(loadPreferences().activeTabId).toBe('v1');
+  expect(JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!).pinned).toEqual([local.id]);
+  expect(bridge.open.mock.calls.map(([id]) => id)).toEqual([recent.id, main.id, local.id]);
+});
+
+it('does not bring obsolete neighbors back when the destination no longer lists them', async () => {
+  await mount();
+  await close('other');
+  await reopen();
+  expect(slots()).toEqual(['other', 'root']);
+  expect(bridge.open).toHaveBeenCalledExactlyOnceWith(other.id);
+});
+
+it('appends an explicit Recently closed choice while the shortcut recovers the original cross-project slot', async () => {
+  const invoke = bridge.invoke;
+  bridge.invoke = async (name, args) => {
+    if (name !== 'get_home_overview') return invoke(name, args);
+    // The foreign board lists only its own project. The original project’s
+    // other live views must also be known to the existing stale-tab check.
+    return { workspace_path: workspace, projects: [], sessions: [
+      { ...other, workspace_path: remote }, ...[local, worker, main].map(row => ({ ...row, workspace_path: workspace })),
+    ] };
+  };
+  await mount();
+  await close('other');
+  await reopen();
+  expect(slots()).toEqual(['local-1', 'local-2', 'other', 'worker', 'root']);
+  expect(bridge.open).toHaveBeenCalledExactlyOnceWith(other.id);
+  await close('local-1');
+  await history();
+  await click(closed()[0]!);
+  expect(slots()).toEqual(['local-2', 'other', 'worker', 'root', 'local-1']);
+  expect(loadPreferences().activeTabId).toBe('local-1');
+});
 
 it.each(['archived', 'empty'])('skips a newly %s live chat until the next confirmed restore', async change => {
   const call = bridge.invoke;

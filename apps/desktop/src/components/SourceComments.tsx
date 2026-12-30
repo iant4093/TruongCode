@@ -23,7 +23,15 @@ export function useSourceFingerprint(file: WorkspaceFileContent, enabled: boolea
   return confirmed?.file === file ? confirmed.value : null;
 }
 
-type Editor = { note: SourceComment; creating: boolean; original: SourceComment };
+type Editor = {
+  note: SourceComment;
+  creating: boolean;
+  original: SourceComment;
+  file: WorkspaceFileContent;
+  owner?: object;
+};
+type Caret = Parameters<HTMLTextAreaElement['setSelectionRange']>;
+type Discarded = { editor: Editor; caret: Caret };
 
 function sameComment(note: SourceComment, original: SourceComment) {
   return note.id === original.id && note.body === original.body && note.fingerprint === original.fingerprint &&
@@ -50,6 +58,8 @@ export function SourceComments({
   const [open, setOpen] = useState(() => !!reveal && !suspended && currentSourceComment(reveal, fingerprint, file, lines) &&
     actions.items.some(note => sameComment(note, reveal)));
   const [editor, setEditor] = useState<Editor | null>(null);
+  const [discarded, setDiscarded] = useState<Discarded | null>(null);
+  const restoreCaret = useRef<Caret | null>(null);
   const [removed, setRemoved] = useState<{ note: SourceComment; index: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -67,6 +77,21 @@ export function SourceComments({
   const count = reviewCommentBodyLength(draft?.body);
   const over = count > MAX_REVIEW_COMMENT_BODY;
   const editing = !!editor;
+
+  // The project owner changes with the active chat, tab and file revision.
+  // A discarded edit must also still refer to its original saved comment.
+  function recoverable(edit: Editor) {
+    return !!edit.owner && edit.owner === actions.project?.owner && edit.file === file && current(edit.note) &&
+      (edit.creating ? !notes.some(note => note.id === edit.note.id)
+        : notes.some(note => sameComment(note, edit.original)));
+  }
+  const canRestore = discarded && recoverable(discarded.editor);
+  useLayoutEffect(() => {
+    if (discarded && !canRestore) {
+      setDiscarded(null);
+      if (!editor && !removed && !notes.length) setOpen(false);
+    }
+  }, [discarded, canRestore, editor, removed, notes.length]);
 
   // Initial focus lands on the safe line button, never Edit, Delete or
   // Add to chat. Opening the list again or refreshing must not replay it.
@@ -91,24 +116,46 @@ export function SourceComments({
     if (!key || suspended) return;
     focusAfter.current = null;
     if (key === 'editor' && draft && current(draft)) onLocate(draft, false);
-    controls.current?.querySelector<HTMLElement>('[data-source-focus="' + key + '"]')?.focus();
+    const target = controls.current?.querySelector<HTMLElement>('[data-source-focus="' + key + '"]');
+    target?.focus();
+    if (key === 'editor' && target instanceof HTMLTextAreaElement && restoreCaret.current) {
+      target.setSelectionRange(...restoreCaret.current);
+      restoreCaret.current = null;
+    }
   });
 
   function edit(note: SourceComment, creating = false) {
     if (suspended || !ready()) return;
     setOpen(true);
     setError(null);
-    setEditor({ note, creating, original: editor?.original ?? note });
+    setDiscarded(null);
+    setEditor({ note, creating, original: editor?.original ?? note, file, owner: actions.project?.owner });
     focusAfter.current = 'editor';
   }
 
   function closeEditor() {
-    if (pending.current) return;
-    const target = notes.find(note => note.id === editor?.note.id);
+    if (!editor || pending.current) return;
+    const input = controls.current?.querySelector<HTMLTextAreaElement>('[data-source-focus="editor"]');
+    const dirty = editor.creating ? !!editor.note.body.trim() : !sameComment(editor.note, editor.original);
+    const keep = input && dirty && !busy && ready() && recoverable(editor) && actions.project?.current();
+    if (keep) {
+      setDiscarded({ editor, caret: [input.selectionStart, input.selectionEnd, input.selectionDirection] });
+    }
+    const target = notes.find(note => note.id === editor.note.id);
     focusAfter.current = target?.id ?? (notes.length ? 'list' : 'new');
     setEditor(null);
     setError(null);
-    if (!notes.length && !removed) setOpen(false);
+    if (!keep && !notes.length && !removed) setOpen(false);
+  }
+
+  function restoreEditor() {
+    if (!discarded || !canRestore || busy || pending.current || !controls.current?.isConnected ||
+        !ready() || !actions.project?.current()) return;
+    setEditor(discarded.editor);
+    setDiscarded(null);
+    setError(null);
+    restoreCaret.current = discarded.caret;
+    focusAfter.current = 'editor';
   }
 
   async function commit(save: () => string | null | Promise<string | null>, done: () => void) {
@@ -246,6 +293,14 @@ export function SourceComments({
             </div>
           ) : (
             <>
+              {canRestore && (
+                <div className="source-comment-controls">
+                  <span role="status">{discarded.editor.creating ? 'Comment discarded.' : 'Edits discarded.'}</span>
+                  <button className="button button-quiet" type="button" disabled={busy} onClick={restoreEditor}>
+                    <Undo2 size={14} aria-hidden /> Undo discard
+                  </button>
+                </div>
+              )}
               {removed && (
                 <div className="source-comment-controls">
                   <span role="status">Comment deleted.</span>

@@ -411,7 +411,7 @@ import {
   type SourceQuoteChecks,
 } from './lib/sourceCommentQuotes';
 import {
-  adoptDraftFiles, changeFileTabs, filesForBoard, loadFileTabs, putFileTabs,
+  adoptDraftFiles, changeFileTabs, filesForBoard, fileTabFocus, loadFileTabs, putFileTabs,
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
@@ -420,7 +420,7 @@ import { canPreviewSource, sourceFromRead, type DockRead, type DockTreePosition,
 import { fileWrapPreference } from './lib/fileWrap';
 import type { TreePosition } from './lib/fileTree';
 import type { CommentProject } from './lib/commentFiles';
-import { filePaths } from './lib/filePathCopy';
+import { filePaths, matchesFileLabel } from './lib/filePathCopy';
 import { visibleWorkspacePath } from './lib/visiblePath';
 import { DockReadPanel, type DockFiles, type DockFileShortcut } from './components/DockFileTabs';
 import { diagnosticLocation, diagnosticSource, type DiagnosticTarget } from './lib/lspDiagnostic';
@@ -4560,6 +4560,7 @@ export function App() {
   const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
+  const reopeningFile = useRef<FileTabs | null>(null);
   const pendingViewerJump = useRef<AbortController | null>(null);
   const changedSources = useRef(new WeakSet<WorkspaceFileContent>());
   const launchingProject = useRef(false);
@@ -15904,8 +15905,9 @@ export function App() {
     // Capture the original board. Closing the active tab may have already
     // crossed workspaces by the time the neighbour finished opening.
     const closedAt = Date.now();
+    const originalOrder = source.preferences.openTabs.map(({ id, sessionId }) => ({ id, sessionId }));
     const additions = records.map((tab) => ({
-      ...tab, closedAt, owner: closedOwner(source, tab.sessionId) ?? undefined,
+      ...tab, closedAt, originalOrder, owner: closedOwner(source, tab.sessionId) ?? undefined,
       worker: workerParentId(source.board, tab.sessionId) !== null,
     }));
     update((s) => ({ ...s, closedTabs: [...s.closedTabs, ...additions].slice(-MAX_CLOSED_TABS) }));
@@ -16341,11 +16343,11 @@ export function App() {
       return;
     }
     closePalette(false);
-    if (hit.tab) void reopenClosedTab(hit.tab);
+    if (hit.tab) void reopenClosedTab(hit.tab, 'append');
     else void handleOpenSession(hit.sessionId, { fromHistory: true });
   }
 
-  async function reopenClosedTab(chosen?: ClosedTab) {
+  async function reopenClosedTab(chosen?: ClosedTab, placement: 'restore' | 'append' = 'restore') {
     if (ref.current.navigating) return;
     const cur = ref.current;
     if (
@@ -16384,7 +16386,7 @@ export function App() {
         after.preferences.openTabs,
         after.preferences.activeTabId,
         last,
-        tabAutoOptions(after),
+        { ...tabAutoOptions(after), originalOrder: placement === 'restore' ? last.originalOrder : undefined },
       );
       if (reopened.restored === null) return;
       updatePreferences({ openTabs: reopened.tabs, activeTabId: reopened.activeTabId });
@@ -17762,10 +17764,69 @@ export function App() {
       state.fileViewerPath === cur.fileViewerPath && state.fileTabs === cur.fileTabs && sameFileOwner(state, cur);
   }
 
+  // A saved path is only a hint. Keep both the visible file and its history
+  // intact until a deliberate reopen reads that path in the same live owner.
+  async function reopenFileTab(tabs: FileTabs, dockTarget?: HTMLElement) {
+    const path = tabs.closed[0];
+    const workspace = tabs.workspace;
+    const viewerRequest = fileViewerRequestRef.current;
+    const anchor = document.activeElement;
+    const current = () => {
+      const cur = ref.current;
+      if (viewerRequest !== fileViewerRequestRef.current || !windowVisible() || getContextMenuRequest() ||
+          cur.preferences.keymapOverrides !== state.preferences.keymapOverrides ||
+          cur.filesWatchTick !== state.filesWatchTick || filesForBoard(cur.fileTabs, cur.board) !== tabs ||
+          document.querySelector('[data-source-editor]')) return false;
+      if (!dockTarget) return fileTabsCurrent(cur) && !cur.fileViewerLoading && !displayTransitionLocked(cur) &&
+        (!anchor?.isConnected || document.activeElement === anchor);
+      const panel = document.getElementById('dock-panel-files');
+      return panel && !panel.closest('[hidden],[inert]') && activeFileDock() && cur.sourceRead?.phase !== 'loading' &&
+        dockTabOpen(cur.workspaceDock, 'files') && coveredWorkbench === dockCoversWorkbench(cur.workspaceDock) &&
+        fileTabFocus(dockTarget, dockTarget.id === 'dock-tab-files' ? dockTarget : panel);
+    };
+    if (!validTabPath(path) || !filePaths(workspace, path) || !current() || reopeningFile.current === tabs) return;
+    reopeningFile.current = tabs;
+    try {
+      const file = await readViewerSnapshot(path, workspace);
+      if (reopeningFile.current !== tabs || !current()) return;
+      if (file?.path !== path || (dockTarget && !matchesFileLabel(file))) {
+        pushToast('warning', 'Could not reopen that file. Try again.');
+        return;
+      }
+      const next = changeFileTabs(tabs, { type: 'reopen' });
+      const snapshot = dockTarget && !coveredWorkbench && sourceFromRead(workspace, path, file);
+      if (snapshot) {
+        update(s => ({
+          ...s, fileTabs: putFileTabs(s.fileTabs, next), sourceRead: undefined, sourceSnapshot: snapshot,
+          treePosition: { path, expanded: s.treePosition?.expanded ?? [], offset: null, beside: s.treePosition?.beside },
+        }));
+        return;
+      }
+      // Compact layouts and media use the ordinary viewer, reusing this
+      // exact native response instead of issuing another read.
+      if (dockTarget) {
+        fileViewerReturnFocusRef.current = dockTarget;
+        fileFindMemory?.clear();
+        if (ref.current.treePosition?.beside) {
+          update(s => ({ ...s, sourceRead: undefined, sourceSnapshot: undefined, treePosition: undefined }));
+        }
+      } else fileFindMemory?.retain(next);
+      void loadFileViewer(path, undefined, next, { preview: file });
+    } catch {
+      if (reopeningFile.current === tabs && current()) pushToast('warning', 'Could not reopen that file. Try again.');
+    } finally {
+      if (reopeningFile.current === tabs) reopeningFile.current = null;
+    }
+  }
+
   function handleFileTabAction(action: FileTabAction) {
     const cur = ref.current;
     if (!fileTabsCurrent(cur)) return;
     const before = filesForBoard(cur.fileTabs, cur.board);
+    if (action.type === 'reopen') {
+      if (!editingSourceComment()) void reopenFileTab(before);
+      return;
+    }
     const after = changeFileTabs(before, action);
     if (before === after || (after.active !== before.active && editingSourceComment())) return;
     fileFindMemory?.retain(after);
@@ -21653,7 +21714,15 @@ export function App() {
       return;
     }
 
-    if (dockFileShortcut.current?.(event, action)) return;
+    if (action === 'reopenClosedTab' && event.target instanceof HTMLElement && openFiles.closed.length &&
+        dockTabOpen(cur.workspaceDock, 'files') &&
+        (event.target.closest('#dock-panel-files .dock-file-tabs, #dock-panel-files.dock-read-panel, ' +
+          '#dock-panel-files[data-source-snapshot]') || event.target.id === 'dock-tab-files')) {
+      event.preventDefault();
+      if (!event.repeat) void reopenFileTab(openFiles, event.target);
+      return;
+    }
+    if (action !== 'closeTab' && dockFileShortcut.current?.(event, action)) return;
 
     // The source owns its own Find. The active Files tab and multi-key
     // shortcuts arrive here, outside the snapshot's local key handler.
@@ -21785,6 +21854,12 @@ export function App() {
           cur.worktreeBusy || cur.permissionPending || cur.sessionMenu || cur.projectMenuAnchor ||
           cur.worktreeMenuAnchor || getContextMenuRequest() ||
           document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [aria-modal="true"]')) return;
+      if (action === 'closeTab' && dockFileShortcut.current?.(event, action)) {
+        const after = ref.current;
+        if (after !== cur && !after.sourceSnapshot && !after.sourceRead?.path &&
+            !filesForBoard(after.fileTabs, after.board).paths.length) panelClosedAt.current = performance.now();
+        return;
+      }
       if (action === 'closeTab' && terminalChrome) {
         onCloseTerminalPanelStable();
         if (cur.terminalOpen) panelClosedAt.current = performance.now();
@@ -23466,12 +23541,12 @@ export function App() {
     const available = () => {
       const cur = ref.current;
       const panel = document.getElementById('dock-panel-files');
-      return panel && !panel.closest('[hidden],[inert]') && activeFileDock() &&
+      return !!panel && !panel.closest('[hidden],[inert]') && activeFileDock() &&
         cur.fileTabs === state.fileTabs && cur.filesWatchTick === state.filesWatchTick &&
         coveredWorkbench === dockCoversWorkbench(cur.workspaceDock) && cur.board.workspacePath === workspace;
     };
     return {
-      tabs: openFiles, compact: coveredWorkbench, current, keymap: currentKeymap, shortcut: dockFileShortcut,
+      tabs: openFiles, compact: coveredWorkbench, current, keymap: currentKeymap, shortcut: dockFileShortcut, available,
       preview(path, origin?: DockTreePosition) {
         if (!available() || !validTabPath(path) || !filePaths(workspace, path)) return;
         if (path === current) {

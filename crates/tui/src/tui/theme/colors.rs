@@ -2,6 +2,7 @@
 //! The final frame pass handles overlays, highlighted code and individual
 //! widget overrides without changing text, cursor positions or hit targets.
 mod contrast;
+mod light;
 
 use super::Theme;
 use crate::tui::state::AppState;
@@ -16,7 +17,7 @@ use std::ffi::OsStr;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorMode {
-    /// Use monochrome when NO_COLOR is nonempty, otherwise Copper Tide.
+    /// Respect NO_COLOR and the terminal's COLORFGBG background hint.
     #[default]
     Auto,
     /// Always use the Copper Tide palette, including with NO_COLOR set.
@@ -25,16 +26,24 @@ pub enum ColorMode {
     Never,
     /// Use Copper Tide with brighter labels, syntax and accents on darker backgrounds.
     Contrast,
+    /// Use Copper Tide on a light canvas.
+    Light,
 }
 
 impl ColorMode {
-    pub(in crate::tui) const THEMES: [Self; 4] =
-        [Self::Auto, Self::Always, Self::Contrast, Self::Never];
+    pub(in crate::tui) const THEMES: [Self; 5] = [
+        Self::Auto,
+        Self::Always,
+        Self::Contrast,
+        Self::Never,
+        Self::Light,
+    ];
 
     pub(in crate::tui) fn matches(self, query: &str) -> bool {
         let names = match self {
             Self::Auto => "auto default system terminal no_color no-color",
-            Self::Always => "copper tide always",
+            Self::Always => "copper tide always dark",
+            Self::Light => "copper tide light",
             Self::Never => "monochrome mono never no color",
             Self::Contrast => "high contrast bright",
         };
@@ -45,6 +54,7 @@ impl ColorMode {
         match self {
             Self::Auto => "Auto",
             Self::Always => "Copper Tide",
+            Self::Light => "Copper Tide Light",
             Self::Never => "Monochrome",
             Self::Contrast => "High contrast",
         }
@@ -55,18 +65,23 @@ impl ColorMode {
 pub(crate) struct LaunchColors {
     pub(crate) choice: Option<ColorMode>,
     no_color: bool,
+    light_background: bool,
     pub(in crate::tui) interactive: bool,
 }
 
 impl LaunchColors {
     pub(in crate::tui) fn detect() -> Self {
-        Self::from_env(std::env::var_os("NO_COLOR").as_deref())
+        Self {
+            light_background: light::background_hint(std::env::var("COLORFGBG").ok().as_deref()),
+            ..Self::from_env(std::env::var_os("NO_COLOR").as_deref())
+        }
     }
 
     fn from_env(value: Option<&OsStr>) -> Self {
         Self {
             choice: None,
             no_color: value.is_some_and(|v| !v.is_empty()),
+            light_background: false,
             interactive: false,
         }
     }
@@ -79,19 +94,33 @@ impl LaunchColors {
             && (self.interactive || self.choice.unwrap_or(saved) == ColorMode::Never)
     }
 
-    pub(in crate::tui) fn monochrome(self, saved: ColorMode) -> bool {
-        match self.choice.unwrap_or(saved) {
-            ColorMode::Auto => self.no_color,
-            ColorMode::Always | ColorMode::Contrast => false,
-            ColorMode::Never => true,
+    pub(in crate::tui) fn automatic(self) -> ColorMode {
+        if self.no_color {
+            ColorMode::Never
+        } else if self.light_background {
+            ColorMode::Light
+        } else {
+            ColorMode::Always
         }
     }
 
+    fn active(self, saved: ColorMode) -> ColorMode {
+        match self.choice.unwrap_or(saved) {
+            ColorMode::Auto => self.automatic(),
+            explicit => explicit,
+        }
+    }
+
+    pub(in crate::tui) fn monochrome(self, saved: ColorMode) -> bool {
+        self.active(saved) == ColorMode::Never
+    }
+
     pub(in crate::tui) fn finish(self, frame: &mut Frame, saved: ColorMode) {
-        if self.monochrome(saved) {
-            monochrome(frame);
-        } else if self.choice.unwrap_or(saved) == ColorMode::Contrast {
-            contrast::finish(frame);
+        match self.active(saved) {
+            ColorMode::Never => monochrome(frame),
+            ColorMode::Contrast => contrast::finish(frame),
+            ColorMode::Light => light::finish(frame),
+            ColorMode::Auto | ColorMode::Always => {}
         }
     }
 }
@@ -139,7 +168,7 @@ impl ColorOverride {
     pub(in crate::tui) fn apply(&mut self, launch: LaunchColors, saved: ColorMode) {
         if !matches!(
             launch.choice.unwrap_or(saved),
-            ColorMode::Always | ColorMode::Contrast
+            ColorMode::Always | ColorMode::Contrast | ColorMode::Light
         ) {
             self.restore();
         } else if !self.forced && crossterm::style::Colored::ansi_color_disabled_memoized() {

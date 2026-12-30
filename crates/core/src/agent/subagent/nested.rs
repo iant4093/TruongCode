@@ -155,6 +155,7 @@ impl NestedExplore {
             }),
         };
         let task = ChildTask {
+            effort: self.runtime.reasoning_effort,
             writer: None,
             agent: AgentTarget::Explore,
             description: None,

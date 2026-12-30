@@ -171,7 +171,10 @@ fn content(
                 mode.label()
             )
         } else if menu.theme_choice() == Some(ColorMode::Auto) {
-            format!("Auto follows NO_COLOR · {}", choices.automatic.label())
+            format!(
+                "Auto follows NO_COLOR and COLORFGBG · {}",
+                choices.automatic.label()
+            )
         } else {
             "Preview · Enter saves this theme. Esc cancels.".to_owned()
         };

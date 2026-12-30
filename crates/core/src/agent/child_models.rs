@@ -37,6 +37,15 @@ pub trait ChildModelResolver: Send + Sync {
     fn describe(&self, _id: &str) -> Option<String> {
         None
     }
+    /// Resolve an agent's configured effort once for both worker approval
+    /// and the actual request. An explicit per-call model uses `resolve`.
+    fn configured_effort(
+        &self,
+        _agent: &str,
+        inherited: Option<ReasoningEffort>,
+    ) -> Result<Option<ReasoningEffort>, ToolError> {
+        Ok(inherited)
+    }
     fn resolve(&self, id: &str) -> Result<ChildModel, ToolError>;
     fn system_prompt(&self, _agent: &str, _model: &ModelSpec) -> Option<String> {
         None

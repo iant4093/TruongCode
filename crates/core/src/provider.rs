@@ -288,6 +288,13 @@ pub trait Provider: Send + Sync {
         })
     }
 
+    /// Optional recommended input window for automatic summaries on this
+    /// route, including model aliases known only to the adapter. This is
+    /// independent of prices and must not change hard request limits.
+    fn preferred_compaction_window(&self, _model: &str) -> Option<u32> {
+        None
+    }
+
     /// Whether this route uses the named provider's public, direct pricing.
     /// A compatible protocol or model name alone cannot establish billing.
     /// Unknown routes use their configured catalog estimates.

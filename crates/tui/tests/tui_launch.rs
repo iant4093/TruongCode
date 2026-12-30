@@ -540,6 +540,7 @@ fn color_flags_apply_only_to_interactive_launches() {
             ("--color=always", false, Some(ColorMode::Always)),
             ("--color=never", false, Some(ColorMode::Never)),
             ("--color=auto", false, Some(ColorMode::Auto)),
+            ("--color=light", false, Some(ColorMode::Light)),
         ] {
             let cli = Cli::try_parse_from(prefix.iter().copied().chain([flag, "."])).unwrap();
             let options = match cli.command {

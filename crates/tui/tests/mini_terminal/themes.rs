@@ -201,3 +201,68 @@ async fn live_fence(mode: &str, picker: bool) {
     }
     server.shutdown().await;
 }
+
+#[test]
+fn automatic_light_canvas_obeys_launch_overrides_and_saves_only_an_explicit_pick() {
+    for mode in ["tui", "mini"] {
+        for (hint, flag, no_color, expected) in [
+            ("0;15", None, None, Some("48;2;250;249;246")),
+            ("0;15", Some("--color=always"), None, Some("48;2;15;18;24")),
+            (
+                "15;0",
+                Some("--color=light"),
+                Some("1"),
+                Some("48;2;250;249;246"),
+            ),
+            ("0;15", None, Some("1"), None),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let (mut command, id) = Pty::session_fixture(
+                root,
+                "http://127.0.0.1:1",
+                &[mode],
+                no_color,
+                None,
+                None,
+                None,
+            );
+            if let Some(flag) = flag {
+                command.arg(flag);
+            }
+            command.env("COLORFGBG", hint).args(["-s", &id.to_string()]);
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("data"),
+                root.join("project"),
+            );
+            let prefs = paths.data_dir.join("tui-view.json");
+            let mut term = Pty::attach(command, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            let initial = String::from_utf8_lossy(&term.bytes);
+            if let Some(canvas) = expected {
+                assert!(initial.contains(canvas), "{mode}, {flag:?}, {canvas}");
+            } else {
+                assert!(!initial.contains("48;2;") && !initial.contains("38;2;"));
+            }
+            assert!(!initial.contains("\x1b]11;?"));
+            assert!(!prefs.exists());
+            if flag.is_none() && no_color.is_none() {
+                term.send(b"/themes light\r");
+                screen.wait(
+                    &mut term,
+                    &["Search themes", "Copper Tide Light", "Preview"],
+                );
+                term.send(b"\r");
+                screen.check(&mut term, &["RECENT_REPLY"], &["Search themes"]);
+                term.send(b"still editing");
+                screen.wait(&mut term, &["still editing"]);
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&fs::read(prefs).unwrap()).unwrap();
+                assert_eq!(saved["colors"], "light");
+            }
+            term.shutdown();
+        }
+    }
+}

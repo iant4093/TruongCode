@@ -73,6 +73,13 @@ pub(super) struct CatalogModels {
     main: (String, Arc<dyn Provider>),
     effort: Option<ReasoningEffort>,
     worker_prompts: WorkerPrompts,
+    agents: BTreeMap<
+        String,
+        (
+            opencode_integrations::config::CustomAgentDefinition,
+            ModelSpec,
+        ),
+    >,
     // None marks a collision. For example, meta/muse-ember-1.1 is both
     // an OpenRouter model ID and a qualified ID on the direct provider.
     routes: BTreeMap<String, Option<usize>>,
@@ -164,6 +171,19 @@ impl CatalogModels {
                 .reasoning_effort
                 .or(runtime.loaded.config.reasoning_effort),
             worker_prompts,
+            agents: runtime
+                .custom_agents
+                .iter()
+                .filter(|custom| {
+                    custom.is_subagent_selectable() && custom.definition.model.is_some()
+                })
+                .map(|custom| {
+                    (
+                        custom.definition.name.clone(),
+                        (custom.definition.clone(), custom.model.clone()),
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -218,6 +238,43 @@ fn media_summary(model: &ModelSpec) -> Option<String> {
 }
 
 impl ChildModelResolver for CatalogModels {
+    fn configured_effort(
+        &self,
+        agent: &str,
+        inherited: Option<ReasoningEffort>,
+    ) -> Result<Option<ReasoningEffort>, ToolError> {
+        let Some((definition, model)) = self.agents.get(agent) else {
+            return Ok(inherited);
+        };
+        let changed = || {
+            ToolError::InvalidInput(
+            "The worker's configured model or agent changed. Reload the project before retrying.".into()
+        )
+        };
+        let name = definition.model.as_deref().ok_or_else(changed)?;
+        if !opencode_integrations::config::load_custom_agents(&self.paths)
+            .is_ok_and(|current| current.agents.get(agent) == Some(definition))
+        {
+            return Err(changed());
+        }
+        let live = super::offline_catalog(&self.paths).ok_or_else(changed)?;
+        let variant = match super::agent_selectors::review(&self.catalog, &live, name)
+            .map_err(|reason| ToolError::InvalidInput(reason.into()))?
+        {
+            super::PrimaryOverride::Selected(route, effort)
+                if route.model.id == model.id && route.provider.id == model.provider =>
+            {
+                effort
+            }
+            // An unavailable declared model uses the existing fallback. Its
+            // variant must not affect a request to another destination.
+            _ => None,
+        };
+        Ok(super::agent_selectors::worker_effort(
+            variant, inherited, model,
+        ))
+    }
+
     fn review_description(
         &self,
         route: &opencode_core::agent::ChildRoute,

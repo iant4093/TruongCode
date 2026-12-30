@@ -25,6 +25,7 @@ const list = () => container.querySelector<HTMLElement>('[role=listbox]')!;
 const field = () => container.querySelector<HTMLInputElement>('[role=combobox]')!;
 const options = () => [...list().querySelectorAll<HTMLElement>('[role=option]')];
 const selected = () => document.getElementById(field().getAttribute('aria-activedescendant') ?? '');
+const action = () => container.querySelector<HTMLButtonElement>('.message-nav .palette-clear')!;
 const key = (key: string, extra: KeyboardEventInit = {}) => {
   const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra });
   act(() => { field().dispatchEvent(event); });
@@ -330,4 +331,108 @@ it('keeps attachment navigation out of the existing fork and detached pickers', 
   expect(container.querySelector('.message-nav-modes')).toBeNull();
   showFiles([]);
   expect(container.querySelector('.message-nav-modes')).toBeNull();
+});
+
+it.each(['jump', 'detached', 'fork'])('clears %s in place without accepting the first option', mode => {
+  const fork = mode === 'fork';
+  if (mode === 'detached') {
+    act(() => root.render(createElement(MessageNav, {
+      rows: source, onPick, onDismiss, loaded: { partial: true },
+    })));
+  } else show(300, { fork });
+  const initial = selected()?.textContent;
+  expect(initial).toContain(fork ? 'Full session' : 'Prompt ');
+  expect(action().getAttribute('aria-label')).toBe('Close message picker');
+  query('initial');
+  scroll(100 * PROMPT_HEIGHT);
+  key('Tab');
+  const clear = action();
+  expect(clear.getAttribute('aria-label')).toBe(fork ? 'Clear prompt search' : 'Clear message search');
+  expect(document.activeElement).toBe(clear);
+  const repeat = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+  act(() => { clear.dispatchEvent(repeat); });
+  expect(repeat.defaultPrevented).toBe(true);
+  expect(field().value).toBe('initial');
+  act(() => clear.click());
+  expect(field().value).toBe('');
+  expect(list().scrollTop).toBe(0);
+  expect(selected()?.textContent).toBe(initial);
+  expect(document.activeElement).toBe(field());
+  key('Enter', { repeat: true });
+  query('no matches');
+  expect(selected()).toBeNull();
+  act(() => action().click());
+  expect(selected()?.textContent).toBe(initial);
+  expect(onPick).not.toHaveBeenCalled();
+  expect(onFull).not.toHaveBeenCalled();
+  expect(onDismiss).not.toHaveBeenCalled();
+  expect(action().getAttribute('aria-label')).toBe('Close message picker');
+  act(() => action().click());
+  expect(onDismiss).toHaveBeenCalledOnce();
+});
+
+it('clears only attachment search and restores the untouched prompt filter, caret and scroll', () => {
+  showFiles();
+  query('request');
+  key('ArrowDown');
+  field().setSelectionRange(1, 5, 'backward');
+  scroll(128);
+  switchView(1);
+  query('Label-31.');
+  expect(selected()?.title).toContain('Label-31.pdf');
+  expect(action().getAttribute('aria-label')).toBe('Clear attachment search');
+  act(() => action().click());
+  expect(document.activeElement).toBe(field());
+  expect(field().value).toBe('');
+  expect(selected()?.title).toContain('Label-510.pdf');
+  switchView(0);
+  expect(field().value).toBe('request');
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([1, 5, 'backward']);
+  expect(list().scrollTop).toBe(128);
+  expect(selected()?.textContent).toContain('Request 509');
+  expect(onPick).not.toHaveBeenCalled();
+  expect(onDismiss).not.toHaveBeenCalled();
+});
+
+it('rejects cancelled or stale presses, composition and a covered fork search', () => {
+  show(50, { fork: true });
+  const pointer = (type: string) => act(() => {
+    action().dispatchEvent(new MouseEvent(type, { bubbles: true, detail: 1 }));
+  });
+  query('request');
+  pointer('pointerdown');
+  query('initial');
+  pointer('click');
+  pointer('pointerdown');
+  pointer('pointercancel');
+  pointer('click');
+  pointer('pointerdown');
+  show(49, { fork: true });
+  pointer('click');
+  expect(field().value).toBe('initial');
+  pointer('pointerdown');
+  act(() => {
+    field().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    field().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+  });
+  pointer('click');
+  expect(field().value).toBe('initial');
+  act(() => { field().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  pointer('pointerdown');
+  act(() => action().click());
+  act(() => { field().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  pointer('click');
+  expect(field().value).toBe('initial');
+  pointer('pointerdown');
+  show(49, { fork: true, reviewing: true });
+  act(() => action().click());
+  show(49, { fork: true });
+  pointer('click');
+  expect(field().value).toBe('initial');
+  pointer('pointerdown');
+  pointer('click');
+  expect(field().value).toBe('');
+  expect(onPick).not.toHaveBeenCalled();
+  expect(onDismiss).not.toHaveBeenCalled();
+  expect(onFull).not.toHaveBeenCalled();
 });

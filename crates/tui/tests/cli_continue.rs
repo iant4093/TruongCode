@@ -5075,13 +5075,22 @@ async fn agent_launch_keeps_literal_gateway_ids_ahead_of_an_ambiguous_qualified_
 
 #[tokio::test]
 async fn agent_fallback_warns_privately_before_a_response_and_keeps_the_selected_model() {
+    check_qualified_agent_notice("anthropic/missing-model", false).await;
+}
+
+#[tokio::test]
+async fn qualified_agent_notice_precedes_the_first_reply_and_uses_the_declared_wire_model() {
+    check_qualified_agent_notice("anthropic/test-cheap", true).await;
+}
+
+async fn check_qualified_agent_notice(declaration: &str, available: bool) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let env = TestEnv::new();
     env.write_project_config("ask");
     env.write_project_agent(
         "coach",
-        "---\nmode: primary\nmodel: anthropic/test-cheap\n---\nPRIVATE COACH PROMPT\n",
+        &format!("---\nmode: primary\nmodel: {declaration}\n---\nPRIVATE COACH PROMPT\n"),
     );
     let (arrived, wait) = tokio::sync::oneshot::channel();
     let (release, gate) = tokio::sync::oneshot::channel();
@@ -5112,18 +5121,25 @@ async fn agent_fallback_warns_privately_before_a_response_and_keeps_the_selected
     let mut notice = String::new();
     tokio::time::timeout(Duration::from_secs(5), stderr.read_line(&mut notice))
         .await
-        .expect("an unavailable agent model must be disclosed before the first reply")
+        .expect("a model override or fallback must be disclosed before the first reply")
         .unwrap();
-    assert_eq!(
-        notice.trim_end(),
-        "warning: Agent model unavailable. Using the selected chat model."
-    );
+    if available {
+        assert_eq!(
+            notice.trim_end(),
+            "warning: agent `coach` defines model `test-cheap`, which takes precedence over --model `test-model` for this turn"
+        );
+    } else {
+        assert_eq!(
+            notice.trim_end(),
+            "warning: Agent model unavailable. Using the selected chat model."
+        );
+    }
     release.send(()).unwrap();
     let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
         .await
         .unwrap()
         .unwrap();
-    assert_exit(&output, 0, "intentional Automatic fallback");
+    assert_exit(&output, 0, "qualified primary agent declaration");
     let mut rest = String::new();
     stderr.read_to_string(&mut rest).await.unwrap();
     assert!(rest.is_empty(), "{rest}");
@@ -5143,7 +5159,13 @@ async fn agent_fallback_warns_privately_before_a_response_and_keeps_the_selected
     );
     let requests = server.recorded_requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].json()["model"], TEST_MODEL);
+    if available {
+        assert_eq!(requests[0].json()["model"], CHEAP_MODEL);
+        assert!(!stdout.contains("takes precedence over"));
+    } else {
+        assert_eq!(requests[0].json()["model"], TEST_MODEL);
+        assert!(!stdout.contains("missing-model"));
+    }
     assert!(system_text(&requests[0].json()).contains("PRIVATE COACH PROMPT"));
     server.shutdown().await;
 }

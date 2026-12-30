@@ -14,6 +14,7 @@
 import { act, createElement, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FILE_TABS_KEY, loadFileTabs } from '../lib/fileTabs';
 import { App } from '../App';
 import { getContextMenuRequest } from '../components/ContextMenu';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
@@ -1120,6 +1121,244 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await act(async () => { target.dispatchEvent(event); });
     return event;
   }
+
+  async function fileHistory(paths = ['alpha.ts', 'beta.ts', 'gamma.ts'], keymap?: Record<string, string[]>) {
+    localStorage.setItem(FILE_TABS_KEY, JSON.stringify([
+      { workspace: '/different', root: SESSION_ID, paths: [], active: null, closed: ['secret.ts'] },
+      { workspace, root: SESSION_ID_2, paths: [], active: null, closed: ['other.ts'] },
+      { workspace, root: SESSION_ID, paths, active: paths[0], closed: [] },
+    ]));
+    await mount(false, SESSION_ID, workspace, keymap);
+    const normal = native.invoke.getMockImplementation()!;
+    const reads: string[] = [];
+    let respond: ((path: string) => Promise<string>) | undefined;
+    native.invoke.mockImplementation(async (name, args) => {
+      if (name !== 'read_workspace_file') return normal(name, args);
+      expect(args.viewerWorkspace).toBe(workspace);
+      reads.push(args.path);
+      const path = respond ? await respond(args.path) : args.path;
+      return { path, name: path, dir: '', content: 'live ' + path, size: 5 + path.length, extension: 'ts',
+        language: 'TypeScript', binary: false, truncated: false, mtime_ms: 1,
+        copy_ticket: '88888888-1111-4111-8111-111111111111' };
+    });
+    await choose(SESSION_ID_2);
+    await closeKey(true);
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    const label = (path: string) => element('.dock-file-label[title$="' + path + '"]');
+    const remove = (path: string) => {
+      const button = label(path);
+      act(() => button.focus());
+      press(button, 'Delete');
+    };
+    return { label, remove, reads, reply(fn?: typeof respond) { respond = fn; },
+      saved: () => loadFileTabs().find(item => item.root === SESSION_ID && item.workspace === workspace)! };
+  }
+
+  async function reopenKey(target: Element, changes: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', {
+      key: 't', code: 'KeyT', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true, ...changes,
+    });
+    await act(async () => { target.dispatchEvent(event); });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    return event;
+  }
+
+  it.each([1440, 840])('closes the focused file only and reopens it immediately at %ipx', async width => {
+    const resize = responsiveDock();
+    await resize(width);
+    const { label, reads, saved } = await fileHistory();
+    const beta = label('beta.ts');
+    act(() => beta.focus());
+    await closeKey(false, {}, label('alpha.ts'));
+    await closeKey(false, { repeat: true }, beta);
+    await closeKey(false, { isComposing: true }, beta);
+    expect(saved().closed).toEqual([]);
+    expect((await closeKey(false, {}, beta)).defaultPrevented).toBe(true);
+    expect(state()[0]).toBe('open');
+    expect(document.activeElement).toBe(label('gamma.ts'));
+    expect(saved()).toMatchObject({ active: 'alpha.ts', paths: ['alpha.ts', 'gamma.ts'], closed: ['beta.ts'] });
+    expect(reads).toEqual([]);
+    await reopenKey(document.activeElement!);
+    expect(saved()).toMatchObject({ active: 'beta.ts', paths: ['alpha.ts', 'gamma.ts', 'beta.ts'], closed: [] });
+    expect(reads).toEqual(['beta.ts']);
+    expect(activeChat()).toBe(SESSION_ID);
+    if (width <= 1100) {
+      expect(element('.file-tab-label[aria-selected=true]').getAttribute('aria-label')).toBe('beta.ts');
+    } else {
+      expect(element('.source-snapshot .file-viewer-code').textContent).toContain('live beta.ts');
+    }
+  });
+
+  it('closes the label under focus independently of a displayed source and closes that source from code', async () => {
+    const { label, reads, saved } = await fileHistory();
+    await act(async () => label('beta.ts').click());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const code = element('.source-snapshot .file-viewer-code');
+    const close = element('.dock-file-close[aria-label="Close gamma.ts"]');
+    act(() => close.focus());
+    await closeKey(false, {}, close);
+    expect(saved()).toMatchObject({ active: 'beta.ts', paths: ['alpha.ts', 'beta.ts'], closed: ['gamma.ts'] });
+    expect(element('.source-snapshot .file-viewer-code')).toBe(code);
+    act(() => code.focus());
+    await closeKey(false, {}, code);
+    expect(saved()).toMatchObject({ active: 'alpha.ts', paths: ['alpha.ts'], closed: ['beta.ts', 'gamma.ts'] });
+    expect(reads).toEqual(['beta.ts']);
+    expect(state()[0]).toBe('open');
+    await reopenKey(document.activeElement!);
+    expect(saved()).toMatchObject({ active: 'beta.ts', paths: ['alpha.ts', 'beta.ts'], closed: ['gamma.ts'] });
+    expect(reads).toEqual(['beta.ts', 'beta.ts']);
+    expect(activeChat()).toBe(SESSION_ID);
+  });
+
+  it('honors a remapped close, keeps the empty Files panel and guards against another immediate close', async () => {
+    const { label, reads, saved } = await fileHistory(['alpha.ts'], { closeTab: ['Mod+Shift+Y'] });
+    const first = label('alpha.ts');
+    act(() => first.focus());
+    await closeKey(false, {}, first);
+    expect(saved().paths).toEqual(['alpha.ts']);
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    const close = () => closeKey(false, { key: 'y', code: 'KeyY', shiftKey: true }, document.activeElement!);
+    try {
+      await close();
+      expect(document.activeElement).toBe(tabButton('files'));
+      expect(saved()).toMatchObject({ active: null, paths: [], closed: ['alpha.ts'] });
+      now.mockReturnValue(1300);
+      await close();
+      expect(state()[0]).toBe('open');
+      now.mockReturnValue(1850);
+      await close();
+      expect(state()[0]).toBe('closed');
+      expect(activeChat()).toBe(SESSION_ID);
+      expect(reads).toEqual([]);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('respects a disabled file close and retains direct session close on the same focused label', async () => {
+    const { label, saved } = await fileHistory(['alpha.ts'], { closeTab: [] });
+    const first = label('alpha.ts');
+    act(() => first.focus());
+    await closeKey(false, {}, first);
+    expect(saved().paths).toEqual(['alpha.ts']);
+    expect(state()[0]).toBe('open');
+    await closeKey(true, {}, first);
+    expect(element('[role=tab][data-tab-id]')).toBeNull();
+    expect(saved().paths).toEqual(['alpha.ts']);
+  });
+
+  it('dismisses a temporary source without saving it or recording a closed file', async () => {
+    const { reads } = await previewTree();
+    const code = element('.source-snapshot .file-viewer-code');
+    act(() => code.focus());
+    await closeKey(false, {}, code);
+    expect(element('.source-snapshot')).toBeNull();
+    expect(state()[0]).toBe('open');
+    expect(loadFileTabs()).toEqual([]);
+    expect(reads).toEqual(['src/app.tsx']);
+    expect(document.activeElement).toBe(tabButton('files'));
+  });
+
+  it('reopens only the focused file history and leaves the closed chat available from the composer', async () => {
+    const { label, remove, reads, saved } = await fileHistory();
+    remove('beta.ts');
+    const next = label('gamma.ts');
+    expect(document.activeElement).toBe(next);
+    expect(saved()).toMatchObject({ paths: ['alpha.ts', 'gamma.ts'], closed: ['beta.ts'] });
+    await reopenKey(label('alpha.ts'));
+    await reopenKey(next, { repeat: true });
+    await reopenKey(next, { isComposing: true });
+    expect(reads).toEqual([]);
+    expect((await reopenKey(next)).defaultPrevented).toBe(true);
+    expect(reads).toEqual(['beta.ts']);
+    expect(saved()).toMatchObject({ paths: ['alpha.ts', 'gamma.ts', 'beta.ts'], active: 'beta.ts', closed: [] });
+    expect(element('.source-snapshot .file-viewer-code').textContent).toContain('live beta.ts');
+    expect(activeChat()).toBe(SESSION_ID);
+    remove('alpha.ts');
+    const code = element('.source-snapshot .file-viewer-code');
+    act(() => code.focus());
+    await reopenKey(code);
+    expect(reads).toEqual(['beta.ts', 'alpha.ts']);
+    expect(activeChat()).toBe(SESSION_ID);
+    remove('gamma.ts');
+    const composer = element('.composer-input');
+    act(() => composer.focus());
+    await reopenKey(composer);
+    expect(activeChat()).toBe(SESSION_ID_2);
+    expect(saved().closed).toEqual(['gamma.ts']);
+    expect(reads).toEqual(['beta.ts', 'alpha.ts']);
+  });
+
+  it('retries failed or mismatched responses, drops stale focus and honors rebindings with an empty strip', async () => {
+    const { remove, reads, saved, reply } = await fileHistory(['beta.ts'], { reopenClosedTab: ['Mod+Shift+Y'] });
+    remove('beta.ts');
+    const trigger = tabButton('files');
+    expect(document.activeElement).toBe(trigger);
+    const reopen = () => reopenKey(trigger, { key: 'y', code: 'KeyY' });
+    await reopenKey(trigger);
+    expect(reads).toEqual([]);
+    reply(async () => { throw new Error('private file details'); });
+    await reopen();
+    expect(container.textContent).not.toContain('private file details');
+    expect(saved().closed).toEqual(['beta.ts']);
+    reply(async () => 'unexpected.ts');
+    await reopen();
+    expect(saved().closed).toEqual(['beta.ts']);
+    let release!: (path: string) => void;
+    reply(() => new Promise(resolve => { release = resolve; }));
+    await reopen();
+    await reopen();
+    const composer = element('.composer-input');
+    await act(async () => { composer.focus(); release('beta.ts'); });
+    expect(document.activeElement).toBe(composer);
+    expect(saved().closed).toEqual(['beta.ts']);
+    expect(reads).toEqual(['beta.ts', 'beta.ts', 'beta.ts']);
+    reply();
+    act(() => trigger.focus());
+    await reopen();
+    expect(saved()).toMatchObject({ active: 'beta.ts', paths: ['beta.ts'], closed: [] });
+    expect(activeChat()).toBe(SESSION_ID);
+  });
+
+  it('discards a reopen that finishes in a different chat without changing either history', async () => {
+    const { remove, reads, reply, saved } = await fileHistory();
+    remove('beta.ts');
+    let release!: (path: string) => void;
+    reply(() => new Promise(resolve => { release = resolve; }));
+    await reopenKey(document.activeElement!);
+    expect(reads).toEqual(['beta.ts']);
+    await choose(SESSION_ID_2);
+    await act(async () => release('beta.ts'));
+    expect(activeChat()).toBe(SESSION_ID_2);
+    expect(element('.source-snapshot')).toBeNull();
+    expect(element('.file-viewer-panel')).toBeNull();
+    expect(saved().closed).toEqual(['beta.ts']);
+    expect(loadFileTabs().find(row => row.root === SESSION_ID_2)?.closed).toEqual(['other.ts']);
+  });
+
+  it('uses one live read per compact reopen and keeps the viewer on its existing file after failure', async () => {
+    const resize = responsiveDock();
+    await resize(840);
+    const { remove, reads, saved, reply } = await fileHistory();
+    remove('alpha.ts');
+    remove('beta.ts');
+    await reopenKey(document.activeElement!);
+    const active = () => element('.file-tab-label[aria-selected=true]');
+    expect(active().getAttribute('aria-label')).toBe('beta.ts');
+    expect(saved().closed).toEqual(['alpha.ts']);
+    reply(async () => { throw new Error('missing'); });
+    await reopenKey(active());
+    expect(saved().closed).toEqual(['alpha.ts']);
+    expect(active().getAttribute('aria-label')).toBe('beta.ts');
+    reply();
+    await reopenKey(active());
+    expect(reads).toEqual(['beta.ts', 'alpha.ts', 'alpha.ts']);
+    expect(saved().closed).toEqual([]);
+    expect(active().getAttribute('aria-label')).toBe('alpha.ts');
+    expect(activeChat()).toBe(SESSION_ID);
+  });
 
   it('closes the side panel first, or the session directly, and reopens the original chat', async () => {
     await mount(false);

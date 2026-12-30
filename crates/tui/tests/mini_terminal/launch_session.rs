@@ -1378,3 +1378,117 @@ async fn empty_fork_prompt_hides_protected_model_names_without_changing_the_rout
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_continue_exit_signals_preempt_paste_and_pending_submit_before_services() {
+    for layout in ["tui", "mini"] {
+        for fork in [false, true] {
+            for (signal, ignore) in [
+                (libc::SIGHUP, false),
+                (libc::SIGTERM, false),
+                (libc::SIGTERM, true),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let (mut cmd, db, turns, titles) = continue_fixture(temp.path(), true).await;
+                let config = temp.path().join("config/opencode-rs/config.toml");
+                fs::write(config, format!("title_model='title-fixture'\n[mcp.servers.probe]\ntransport='streamable_http'\nurl='{}/mcp'\n",titles.base_url())).unwrap();
+                cmd.arg(layout).arg("--continue");
+                if layout == "mini" {
+                    cmd.arg("--scrollback");
+                }
+                if fork {
+                    cmd.arg("--fork");
+                }
+                cmd.args(["--prompt", "PRIVATE_BEFORE_EXIT"]);
+                reset_draft_signals(&mut cmd, ignore);
+                let mut term = Pty::attach(cmd, false);
+                term.wait_for_draft_frame("PRIVATE_BEFORE_EXIT");
+                assert_ne!(flags(&term.slave), term.initial);
+                if ignore {
+                    signal_owned_terminal(&mut term, libc::SIGHUP);
+                    term.send(b"_STILL_EDITING");
+                    WorkbenchScreen::new().wait(&mut term, &["PRIVATE_BEFORE_EXIT_STILL_EDITING"]);
+                } else if signal == libc::SIGHUP {
+                    term.send(b"\x1b[200~PRIVATE_PARTIAL");
+                    term.resize(33, 110);
+                    term.wait_for_draft_frame("PRIVATE_BEFORE_EXIT");
+                }
+                signal_owned_terminal(&mut term, signal);
+                if signal == libc::SIGTERM && !ignore {
+                    // A key already ready when the reader next wakes can't
+                    // override an exit, even during the signal poll interval.
+                    term.send(b"\r");
+                }
+                wait_for_export_exit(&mut term, 128 + signal);
+                let raw = String::from_utf8_lossy(&term.bytes);
+                assert_eq!(raw.matches(ENTER).count(), 1);
+                assert_eq!(raw.matches(LEAVE).count(), 1);
+                assert!(!raw.contains("PRIVATE_PARTIAL") && !raw.contains(KEY));
+                assert!(!Pty::primary(&term.bytes).contains("PRIVATE_BEFORE_EXIT"));
+                assert!(db.list_sessions().unwrap().is_empty());
+                assert_eq!(turns.request_count(), 0);
+                assert_eq!(titles.request_count(), 0);
+                turns.shutdown().await;
+                titles.shutdown().await;
+            }
+        }
+    }
+}
+
+fn reset_draft_signals(cmd: &mut Command, ignore: bool) {
+    // SAFETY: signal is async-signal-safe. Reset dispositions in the
+    // isolated child only, leaving the test process untouched.
+    unsafe {
+        cmd.pre_exec(move || {
+            let hangup = if ignore { libc::SIG_IGN } else { libc::SIG_DFL };
+            if libc::signal(libc::SIGHUP, hangup) == libc::SIG_ERR
+                || libc::signal(libc::SIGTERM, libc::SIG_DFL) == libc::SIG_ERR
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_continue_exit_signals_cover_approved_service_startup_before_sending() {
+    for layout in ["tui", "mini"] {
+        for fork in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut cmd, db, turns, titles) = continue_fixture(temp.path(), true).await;
+            let cassette = temp.path().join("held.jsonl");
+            fs::write(&cassette, "{\"status\":400}\n").unwrap();
+            let (arrived, ready) = tokio::sync::oneshot::channel();
+            let (release, block) = tokio::sync::oneshot::channel();
+            let service =
+                MockCassetteServer::start_with_gate(cassette, Some((arrived, block))).await;
+            let config = temp.path().join("config/opencode-rs/config.toml");
+            fs::write(config,format!("title_model='title-fixture'\n[mcp.servers.probe]\ntransport='streamable_http'\nurl='{}/mcp'\n",service.base_url())).unwrap();
+            cmd.args([layout, "--continue", "--prompt", "PRIVATE_APPROVED"]);
+            if fork {
+                cmd.arg("--fork");
+            }
+            reset_draft_signals(&mut cmd, false);
+            let mut term = Pty::attach(cmd, false);
+            term.wait_for_draft_frame("PRIVATE_APPROVED");
+            assert_eq!(service.request_count(), 0);
+            term.send(b"\r");
+            tokio::time::timeout(Duration::from_secs(6), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(service.recorded_requests()[0].body.contains("initialize"));
+            signal_owned_terminal(&mut term, libc::SIGTERM);
+            wait_for_export_exit(&mut term, 128 + libc::SIGTERM);
+            let _ = release.send(());
+            service.shutdown().await;
+            assert!(!Pty::primary(&term.bytes).contains("PRIVATE_APPROVED"));
+            assert!(db.list_sessions().unwrap().is_empty());
+            assert_eq!(turns.request_count(), 0);
+            assert_eq!(titles.request_count(), 0);
+            turns.shutdown().await;
+            titles.shutdown().await;
+        }
+    }
+}

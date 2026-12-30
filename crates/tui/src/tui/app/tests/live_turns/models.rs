@@ -451,6 +451,134 @@ async fn a_missing_destination_key_never_falls_back_to_the_active_provider() {
 const COACH: &str = "---\nmode: primary\nmodel: other-chat\ntools: read, edit, question\npermission:\n  edit: deny\n---\nPRIVATE COACH INSTRUCTIONS";
 
 #[tokio::test]
+async fn agent_selectors_choose_the_same_effort_for_handoff_primary_and_command_worker() {
+    use opencode_core::ReasoningEffort::{High, Low, Medium};
+    let provider = MockAnthropic::start().await;
+    let fixture = variant_fixture(&provider.base_url);
+    fixture.write_project_agent(
+        "coach",
+        &COACH
+            .replace("primary", "all")
+            .replace("other-chat", "anthropic/test-cheap#medium"),
+    );
+    for (name, child, model) in [
+        ("reviewmain", false, None),
+        ("reviewchild", true, None),
+        ("reviewfast", true, Some("test-model#default")),
+        ("reviewstrong", false, Some("test-cheap#high")),
+    ] {
+        command_route(&fixture, name, "coach", child, model);
+    }
+    let mut host = test_host(&fixture).await;
+    let owner = host.session_id;
+    let handoff = host
+        .runtime
+        .handoff_model("coach", "anthropic/test-model")
+        .unwrap();
+    assert_eq!(handoff.effective.id, "test-cheap");
+    assert_eq!(handoff.effort, Some(Medium));
+    assert_eq!(
+        host.runtime
+            .handoff_model("coach", "test-cheap#default")
+            .unwrap()
+            .effort,
+        None
+    );
+    assert!(host
+        .runtime
+        .handoff_model("coach", "test-model#low")
+        .is_err());
+    for (prompt, model, budget, worker) in [
+        ("/reviewmain subject", "test-cheap", Some(4096), false),
+        ("/reviewchild subject", "test-cheap", Some(4096), true),
+        ("/reviewfast subject", "test-model", None, true),
+        // High requests 8192. The Anthropic fixture reserves at least one
+        // output token for the visible answer within its 8192 token limit.
+        ("/reviewstrong subject", "test-cheap", Some(8191), false),
+    ] {
+        provider.queue(text_sse("done"));
+        submit_draft(&mut host, prompt).await;
+        assert!(host.state.busy, "{prompt} {:?}", host.state.last_error);
+        if worker {
+            let id = next_subtask(&mut host).await;
+            let child = host.runtime.repository.get_session(id).unwrap().unwrap();
+            assert_eq!(child.parent_id, Some(owner));
+            assert_eq!(child.model_id, model);
+        } else {
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        }
+        assert_eq!(host.session_id, owner);
+        assert_eq!(host.runner.config().reasoning_effort, Some(Low));
+        let body = request_json(provider.turn_requests().last().unwrap());
+        assert_eq!(request_model(&body), model, "{prompt}");
+        assert_eq!(
+            body["thinking"]["budget_tokens"].as_u64(),
+            budget,
+            "{prompt}"
+        );
+        if prompt.starts_with("/reviewstrong") {
+            assert_eq!(body["max_tokens"], 8192);
+        }
+    }
+    submit_draft(&mut host, "/agent coach").await;
+    assert_eq!(host.active_agent.as_deref(), Some("coach"));
+    assert_eq!(host.runner.config().model.id, "test-cheap");
+    assert_eq!(host.runner.config().reasoning_effort, Some(Medium));
+    submit_draft(&mut host, "/effort high").await;
+    assert_eq!(host.runner.config().reasoning_effort, Some(High));
+    submit_draft(&mut host, "/agent build").await;
+    submit_draft(&mut host, "/agent coach").await;
+    assert_eq!(host.runner.config().reasoning_effort, Some(High));
+    assert_eq!(provider.turn_requests().len(), 4);
+}
+
+#[tokio::test]
+async fn agent_selectors_keep_invalid_variants_and_live_literal_collisions_out_of_chats() {
+    let provider = MockAnthropic::start().await;
+    let fixture = variant_fixture(&provider.base_url);
+    let selector = "anthropic/test-model#high";
+    for (name, model) in [
+        ("literal", selector),
+        ("empty", "test-model#"),
+        ("unbounded", "test-model#persistent"),
+        ("invalid", "test-model#bogus"),
+    ] {
+        fixture.write_project_agent(name, &COACH.replace("other-chat", model));
+    }
+    let mut host = test_host(&fixture).await;
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let original = std::fs::read_to_string(path).unwrap();
+    let literal = "\n[[models]]\nid='anthropic/test-model#high'\nprovider='anthropic'\ncontext_window=8192\nmax_output=2048\n";
+    std::fs::write(path, format!("{original}{literal}")).unwrap();
+    let before = host.runtime.repository.list_sessions().unwrap();
+    for name in ["literal", "empty", "unbounded", "invalid"] {
+        for effect in host.state.switch_agent(name) {
+            host.execute_effect(effect).await;
+        }
+        assert!(host.active_agent.is_none(), "{name}");
+        assert_eq!(host.runtime.repository.list_sessions().unwrap(), before);
+        assert!(host
+            .runtime
+            .repository
+            .get_session_agent(host.session_id)
+            .unwrap()
+            .is_none());
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+    }
+    let mut fresh = test_host(&fixture).await;
+    submit_draft(&mut fresh, "/agent literal").await;
+    assert_eq!(fresh.active_agent.as_deref(), Some("literal"));
+    assert_eq!(fresh.runner.config().model.id, selector);
+    assert_eq!(fresh.runner.config().reasoning_effort, None);
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
 async fn command_selectors_apply_effort_to_the_actual_primary_or_worker_then_restore_the_chat() {
     let provider = MockAnthropic::start().await;
     let fixture = variant_fixture(&provider.base_url);

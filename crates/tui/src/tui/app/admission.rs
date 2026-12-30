@@ -248,7 +248,10 @@ impl Host {
             effective.iter().all(|id| matches(id, false))
                 && matches(&stored, true)
                 && definition.as_ref().is_none_or(|agent| {
-                    agent.model.as_ref().is_none_or(|id| matches(id, true))
+                    agent
+                        .model
+                        .as_ref()
+                        .is_none_or(|id| crate::runtime::agent_route_matches(&catalog, &live, id))
                         && config::load_custom_agents(&paths)
                             .is_ok_and(|live| live.agents.get(&agent.name) == Some(agent))
                 })

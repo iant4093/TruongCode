@@ -50,7 +50,7 @@ pub struct InteractiveArgs {
     /// Mini shows usage in the displayed history only. Neither target stops a turn.
     #[arg(long, value_name="TOKENS", value_parser=clap::value_parser!(u64).range(1..=9_007_199_254_740_991))]
     pub token_target: Option<u64>,
-    /// Override saved terminal colors. Auto follows NO_COLOR. Bare --color forces Copper Tide.
+    /// Override saved terminal colors. Auto follows NO_COLOR and COLORFGBG. Bare --color forces dark Copper Tide.
     #[arg(long, value_enum, num_args=0..=1, require_equals=true, default_missing_value="always", value_name="WHEN")]
     pub color: Option<tui::theme::ColorMode>,
     /// Existing project directory. Defaults to the current working directory.
@@ -418,6 +418,9 @@ async fn launch_with_layout(
         && !args.fork
         && !options.mini_scrollback
         && loaded.config.enabled_mcp_servers().next().is_some();
+    let continuation = review_draft
+        .then(|| tui::continue_draft::Review::listen(args.fork))
+        .transpose()?;
     // Ask once on the alternate screen before starting the foreground
     // input reader, including the optional editor during MCP startup.
     if args.detect_emoji_width && interactive && _keys.is_none() && !options.mini_scrollback {
@@ -426,38 +429,43 @@ async fn launch_with_layout(
     }
     let runtime_options = runtime_options.with_model(ready.model);
     let mut startup = None;
-    let mut fresh_prompt = None;
-    let mut runtime = if let Some(prompt) =
-        args.prompt.as_deref().filter(|_| review_draft && args.fork)
-    {
-        // A new chat is a different destination from the requested fork.
-        // Resolve the actual agent and model, but do not start MCP or open
-        // a new history store before the user chooses that destination.
+    let mut draft = None;
+    let mut runtime = if let Some(review) = &continuation {
+        // Review the actual route and literal prompt before starting local
+        // services or creating a history store for the new destination.
         let changed = || CliError::Message("The workspace changed. No message was sent.".into());
         let owner = crate::worktrees::WorkspaceDirectory::open(&options.workspace_root)
             .map_err(|_| changed())?;
+        let commands = tui::completions::collect_tui_commands(&loaded.commands);
         let prepared = runtime::PreparedRuntime::new(runtime_options, loaded)?;
-        let agent = reviewed_agent.selected.as_deref();
-        let model = prepared
-            .primary_models()
-            .effective_model_for_agent(agent.unwrap_or("build"));
         let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
-        let Some(text) = Box::pin(tui::continue_draft::review_missing_fork(
+        let Some(approved) = Box::pin(review.read(
             &mut pair.1,
             &options,
-            &model.id,
-            agent,
-            prompt,
+            prepared.primary_models(),
+            reviewed_agent.selected.as_deref(),
+            commands,
+            args.prompt.as_deref(),
         ))
         .await?
         else {
-            return Ok(0);
+            drop(ready.terminal);
+            return Ok(review.interrupted().unwrap_or_default());
         };
         if !owner.is_current() {
             return Err(changed());
         }
-        fresh_prompt = Some(text);
-        Runtime::build_prepared(prepared).await?
+        let Some(runtime) = Box::pin(review.start(prepared)).await? else {
+            drop(ready.terminal);
+            return Ok(review.interrupted().unwrap_or_default());
+        };
+        if !owner.is_current() || review.interrupted().is_some() {
+            drop(ready.terminal);
+            runtime.shutdown().await;
+            return review.interrupted().ok_or_else(changed);
+        }
+        draft = Some(approved);
+        runtime
     } else {
         let building = Runtime::build_loaded(runtime_options, loaded);
         if compose {
@@ -486,7 +494,7 @@ async fn launch_with_layout(
         mode,
         requested_agent,
         &reviewed_agent,
-        args.fork && fresh_prompt.is_none(),
+        args.fork && draft.is_none(),
         &mut display,
     );
     let (session, agent) = match selected {
@@ -504,7 +512,7 @@ async fn launch_with_layout(
         &mut display,
     );
     drop(display);
-    let (guard, mut terminal) = match ready
+    let (guard, terminal) = match ready
         .terminal
         .map_or_else(tui::terminal::enter_terminal, Ok)
     {
@@ -514,28 +522,12 @@ async fn launch_with_layout(
             return Err(error.into());
         }
     };
-    // Host::open creates the first persistent row. Keep the empty-history
-    // draft outside the host until the user has explicitly committed it.
-    let draft = if review_draft && fresh_prompt.is_none() {
-        match Box::pin(tui::continue_draft::review(
-            &mut terminal,
-            &runtime,
-            &options,
-            agent.as_deref(),
-            args.prompt.as_deref(),
-        ))
-        .await
-        {
-            Ok(Some(draft)) => Some(draft),
-            result => {
-                drop(guard);
-                runtime.shutdown().await;
-                return result.map(|_| 0).map_err(CliError::from);
-            }
-        }
-    } else {
-        None
-    };
+    // Release the startup listener before the host installs its own.
+    if let Some(code) = continuation.and_then(|review| review.interrupted()) {
+        drop(guard);
+        runtime.shutdown().await;
+        return Ok(code);
+    }
     let mut host = tui::app::Host::open(runtime, options, session, agent)?;
     for notice in notices {
         use tui::state::NoticeKind;
@@ -550,29 +542,26 @@ async fn launch_with_layout(
     if let Some((effort, config)) = variant_defaults {
         host.remember_launch_variant(effort, config);
     }
-    if let Some(text) = fresh_prompt {
-        // The user approved literal text, never a command or an implicit
-        // skill invocation. No byte of a launch argument is a keystroke.
-        let occupied = text.len();
-        Box::pin(host.submit_piped(text, occupied)).await;
-    } else if piped_bytes > 0 {
-        // Editing an empty-history continuation invalidates the old byte
-        // offsets. Keep the reviewed text literal in that case as well.
-        if let Some(draft) = draft {
+    if let Some(draft) = draft {
+        if args.fork || piped_bytes > 0 {
+            // A missing fork can only start a chat with literal text. An
+            // edited pipe also loses its original launch argument offsets.
             let text = draft.text();
-            let occupied = if args.prompt.as_deref() == Some(&text) {
+            let occupied = if !args.fork && args.prompt.as_deref() == Some(&text) {
                 piped_bytes
             } else {
                 text.len()
             };
             Box::pin(host.submit_piped(text, occupied)).await;
-        } else if let Some(text) = args.prompt {
-            Box::pin(host.submit_piped(text, piped_bytes)).await;
+        } else {
+            Box::pin(host.submit_reviewed(draft)).await;
         }
-    } else if let Some(draft) = draft {
-        Box::pin(host.submit_reviewed(draft)).await;
     } else if let Some(text) = args.prompt {
-        Box::pin(host.submit_initial(&text)).await;
+        if piped_bytes > 0 {
+            Box::pin(host.submit_piped(text, piped_bytes)).await;
+        } else {
+            Box::pin(host.submit_initial(&text)).await;
+        }
     }
     let result = Box::pin(host.run_after_connect(terminal, startup)).await;
     drop(guard);

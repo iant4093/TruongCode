@@ -438,6 +438,49 @@ describe('T22/T73 activate, close, reopen, duplicate', () => {
     expect(reopenedClash.tabs).toHaveLength(2);
   });
 
+  it('restores exact duplicate slots for every surviving view and every close-all priority', () => {
+    const originalOrder = [t('a'), t('b'), t('a', 'tab:a~2'), t('c')];
+    for (const current of originalOrder) {
+      const others = closeOtherTabs(originalOrder, current.id, current.id);
+      const all = closeAllTabs(originalOrder);
+      for (const [live, stack] of [
+        [others.state.tabs, others.closed],
+        [all.state.tabs, [...all.closed.filter(tab => tab.id !== current.id), current]],
+      ] as const) {
+        let tabs = live;
+        for (const closed of [...stack].reverse()) {
+          const result = reopenTab(tabs, tabs[0]?.id ?? null, closed, { originalOrder });
+          expect(result.activeTabId).toBe(closed.id);
+          tabs = result.tabs;
+          const ids = tabs.map(tab => tab.id);
+          expect(ids).toEqual(originalOrder.map(tab => tab.id).filter(id => ids.includes(id)));
+        }
+        expect(tabs.map(tab => tab.id)).toEqual(originalOrder.map(tab => tab.id));
+      }
+    }
+  });
+
+  it('uses exact surviving neighbors, ignores reused IDs and keeps later moves and LRU protection', () => {
+    const a = t('a', 'first', 1);
+    const b = t('b', 'middle', 2);
+    const duplicate = t('a', 'duplicate', 3);
+    const c = t('c', 'last', 4);
+    const x = t('x', 'duplicate', 5);
+    const originalOrder = [a, b, duplicate, c];
+    const order = (tabs: typeof originalOrder) => reopenTab(tabs, 'first', b, { originalOrder }).tabs.map(tab => tab.id);
+    expect(order([x, a, c])).toEqual(['duplicate', 'first', 'middle', 'last']);
+    expect(order([duplicate, a, c])).toEqual(['duplicate', 'middle', 'first', 'last']);
+    expect(order([c, x])).toEqual(['middle', 'last', 'duplicate']);
+    expect(order([t('y'), x])).toEqual(['tab:y', 'middle', 'duplicate']);
+    expect(order([c, b, a])).toEqual(['last', 'middle', 'first']);
+    const capped = reopenTab([a, duplicate, c], 'first', b, {
+      originalOrder, now: 10, maxTabs: 3, pinnedSessionIds: new Set(['a']),
+    });
+    expect(capped.tabs).toEqual([a, { ...b, lastUsedAt: 10 }, duplicate]);
+    expect(capped.evicted).toEqual([c]);
+    expect(capped.tabs[1]).not.toHaveProperty('originalOrder');
+  });
+
   it('reopen applies the auto caps: LRU unprotected evicted, protected overflow, hard ceiling, tiny caps', () => {
     const full = Array.from({ length: MAX_OPEN_TABS }, (_, i) =>
       t(`s${i}`, `tab:s${i}`, (i + 1) * 100),

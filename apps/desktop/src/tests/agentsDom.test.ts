@@ -733,6 +733,144 @@ describe('AgentsPanel — custom agents list (T82)', () => {
     expect(container.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  const gateway = {
+    ...MODELS[0], provider: 'gateway', id: 'vendor/deep/logic',
+    release: { name: 'Logic', released: '2025-06-01' },
+    reasoning_variants: [
+      { id: 'default', label: 'Default' }, { id: 'medium', label: 'Medium' },
+      { id: 'xhigh', label: 'Extra high' }, { id: 'persistent', label: 'Persistent' },
+    ],
+  } satisfies ModelDto;
+  const route = 'gateway/' + gateway.id;
+  const options = (field: HTMLSelectElement) => Array.from(field.options, option => option.value);
+  const edit = () => act(() => container.querySelector<HTMLButtonElement>('button.agents-edit')!.click());
+  const save = () => act(async () => container.querySelector<HTMLButtonElement>('button.agents-save')!.click());
+
+  it('shows qualified model names and preserves the saved nested route and effort alias during other edits', async () => {
+    const model = route + '#X_HIGH';
+    const { onSave } = renderPanel({ models: [gateway], overview: overview([agent({ model })]) });
+    expect(container.textContent).toContain('Logic · ' + gateway.id + ' · Extra high');
+    edit();
+    expect(select(container, 'agent-model').value).toBe(gateway.id);
+    expect(select(container, 'agent-model').title).toBe(model);
+    expect(container.querySelector('#agent-model-hint')?.textContent).not.toContain('not in the current catalog');
+    const effort = select(container, 'agent-effort');
+    expect(effort.value).toBe(model);
+    expect(options(effort)).toEqual([route, route + '#default', route + '#medium', model]);
+    act(() => type(container, 'agent-description', 'Different instructions'));
+    await save();
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model, description: 'Different instructions' }));
+  });
+
+  it.each(['', '#default', '#medium'])('saves the qualified agent choice separately for effort %s', async suffix => {
+    const { onSave } = renderPanel({ models: [gateway], overview: overview([agent({ model: route + '#xhigh' })]) });
+    edit();
+    act(() => choose(container, 'agent-effort', route + suffix));
+    expect(select(container, 'agent-model').title).toBe(route + suffix);
+    expect(select(container, 'agent-effort').value).toBe(route + suffix);
+    await save();
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: route + suffix }));
+  });
+
+  it('resets effort when switching models and omits unsupported and shadowed choices', async () => {
+    const shadow = { ...MODELS[0], id: gateway.id + '#medium' };
+    const { onSave } = renderPanel({ models: [gateway, shadow, MODELS[1]] });
+    edit();
+    expect(container.querySelector('#agent-effort')).toBeNull();
+    act(() => choose(container, 'agent-model', gateway.id));
+    expect(options(select(container, 'agent-effort'))).toEqual([gateway.id, gateway.id + '#default', gateway.id + '#xhigh']);
+    act(() => choose(container, 'agent-effort', gateway.id + '#xhigh'));
+    act(() => choose(container, 'agent-model', MODELS[1].id));
+    expect(container.querySelector('#agent-effort')).toBeNull();
+    act(() => choose(container, 'agent-model', gateway.id));
+    expect(select(container, 'agent-effort').value).toBe(gateway.id);
+    act(() => choose(container, 'agent-model', shadow.id));
+    expect(select(container, 'agent-model').value).toBe(shadow.id);
+    expect(container.querySelector('#agent-effort')).toBeNull();
+    await save();
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: shadow.id }));
+  });
+
+  it.each(['#persistent', '#retired', '#high#medium'])('preserves unsupported %s until a valid effort is chosen', async suffix => {
+    const model = route + suffix;
+    const { onSave } = renderPanel({ models: [gateway], overview: overview([agent({ model })]) });
+    edit();
+    const effort = select(container, 'agent-effort');
+    expect(effort.value).toBe(model);
+    expect(effort.selectedOptions[0].disabled).toBe(true);
+    expect(effort.getAttribute('aria-invalid')).toBe('true');
+    expect(container.querySelector('#agent-model-error')?.textContent).toContain('Unsupported reasoning effort');
+    act(() => type(container, 'agent-description', 'Keep my changes'));
+    await save();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(effort);
+    expect(effort.value).toBe(model);
+    act(() => choose(container, 'agent-effort', route + '#medium'));
+    expect(container.querySelector('#agent-model-error')).toBeNull();
+    await save();
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      description: 'Keep my changes', model: route + '#medium',
+    }));
+  });
+
+  it.each([gateway.id, route + '#medium'])('keeps an ambiguous %s intact while warning that it cannot run', async model => {
+    const { onSave } = renderPanel({
+      models: [gateway, { ...gateway, provider: 'different' }], overview: overview([agent({ model })]),
+    });
+    expect(container.textContent).toContain('Duplicate model ID, unavailable to run');
+    edit();
+    expect(select(container, 'agent-model').title).toBe(model);
+    expect(container.querySelector('#agent-model-hint')?.textContent).toContain('cannot run');
+    expect(container.querySelector('#agent-model-hint')?.textContent).not.toContain('not in the current catalog');
+    expect(container.querySelector('#agent-effort')).toBeNull();
+    await save();
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model }));
+  });
+
+  it('rechecks a stale route after a catalog refresh and keeps the qualified draft until correction', async () => {
+    const model = route + '#medium';
+    const { onSave, props } = renderPanel({ models: [gateway], overview: overview([agent({ model })]) });
+    edit();
+    act(() => type(container, 'agent-description', 'Still editing'));
+    const withoutEffort = { ...gateway, reasoning_variants: MODELS[1].reasoning_variants };
+    act(() => root.render(createElement(AgentsPanel, { ...props, models: [withoutEffort] })));
+    expect(select(container, 'agent-effort').value).toBe(model);
+    expect(options(select(container, 'agent-effort'))).toEqual([model, route]);
+    await save();
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => choose(container, 'agent-effort', route));
+    expect(container.querySelector('#agent-effort')).toBeNull();
+    await save();
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      model: route, description: 'Still editing',
+    }));
+  });
+
+  it('disables routes that would change identity when trimmed or contain unsafe controls', () => {
+    const models = [' padded', 'trailing ', 'nested/\u0080control'].map(id => ({ ...gateway, id }));
+    renderPanel({ models });
+    edit();
+    expect(Array.from(select(container, 'agent-model').options, item => item.disabled)).toEqual([false, true, true, true]);
+  });
+
+  it('limits complete effort routes using the agent model character cap', () => {
+    const id = 'a'.repeat(AGENT_MODEL_MAX_CHARS - '#xhigh'.length);
+    renderPanel({ models: [{ ...gateway, id }], overview: overview([agent({ model: id })]) });
+    edit();
+    expect(options(select(container, 'agent-effort'))).toEqual([id, id + '#xhigh']);
+  });
+
+  it('keeps a missing provider route available with the existing fallback warning', async () => {
+    const model = 'retired/' + gateway.id + '#medium';
+    const { onSave } = renderPanel({ models: [gateway], overview: overview([agent({ model })]) });
+    edit();
+    expect(select(container, 'agent-model').title).toBe(model);
+    expect(container.querySelector('#agent-model-hint')?.textContent).toContain('not in the current catalog');
+    expect(container.querySelector('#agent-effort')).toBeNull();
+    await save();
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model }));
+  });
+
   it('validates agent choices without trimming an ID or re-reading every route for each option', () => {
     const limit = 'x'.repeat(AGENT_MODEL_MAX_CHARS);
     let reads = 0;

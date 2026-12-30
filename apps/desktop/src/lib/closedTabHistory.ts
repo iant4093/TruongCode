@@ -1,6 +1,6 @@
 import { historyKey } from './historyNamespace';
 import type { HomeOverview, SessionDto, WorkspaceSnapshot } from '../contract';
-import { HARD_MAX_OPEN_TABS, type OpenTab } from './tabs';
+import { HARD_MAX_OPEN_TABS, type OpenTab, type TabOrder } from './tabs';
 import { validAccessWorkspace } from './workspaceAccess';
 
 export const CLOSED_TABS_KEY = historyKey('truongcode.closed-tabs.v1');
@@ -28,6 +28,7 @@ export type { Owner as ClosedOwner, Receipt as ClosedReceipt };
 /** The same-launch stack also accepts workers and portable tab identifiers.
  * Only owner-checked, canonical top-level views survive a relaunch. */
 export interface ClosedTab extends OpenTab {
+  originalOrder?: TabOrder;
   worker?: boolean;
   closedAt?: number;
   owner?: Owner;

@@ -117,15 +117,17 @@ impl ChatModels {
             .values()
             .map(|definition| {
                 let (provider, model) = match definition.model.as_deref() {
-                    Some(model_id) => match resolve_agent_model_wiring(
-                        loaded,
-                        workspace_root,
-                        model_id,
-                        &provider_spec,
-                        &provider,
-                        &explore_provider_spec,
-                        &explore_provider,
-                    ) {
+                    Some(model_id) => match super::model_choice::select(&loaded.catalog, model_id)
+                        .map_err(|error| error.to_string())
+                        .and_then(|(route, _)| resolve_agent_model_wiring(
+                            loaded,
+                            workspace_root,
+                            &route.model.id,
+                            &provider_spec,
+                            &provider,
+                            &explore_provider_spec,
+                            &explore_provider,
+                        )) {
                         Ok(wiring) => (wiring.provider, wiring.model),
                         Err(reason) => {
                             tracing::warn!(

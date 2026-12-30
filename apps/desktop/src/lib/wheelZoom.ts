@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { detectMacPlatform, fixedZoomStep } from './keymap';
 import { ZOOM_OPTIONS, type ZoomPercent } from './preferences';
 
@@ -76,12 +76,16 @@ function wantsZoom(event: WheelEvent) {
     !event.getModifierState('AltGraph') && event.deltaY !== 0;
 }
 
-// The listeners outlive a chat. Isolate the changing callback from their
-// closure, including the callback passed when zoom was first enabled.
-function useZoomAction(change: (step: ZoomStep) => void) {
-  const action = useRef(change);
-  useLayoutEffect(() => { action.current = change; });
-  return action;
+// Only committed changes own input. A fresh callback can continue a pixel
+// gesture, but a disabled phase or keyboard ownership change breaks it.
+function useZoomAction(change: (step: ZoomStep) => void, enabled: boolean, keyboard: boolean) {
+  const [gesture] = useState(zoomGesture);
+  const action = useRef({ change, enabled, keyboard });
+  useLayoutEffect(() => {
+    if (action.current.enabled !== enabled || action.current.keyboard !== keyboard) gesture.reset();
+    action.current = { change, enabled, keyboard };
+  }, [change, enabled, keyboard, gesture]);
+  return { action, gesture };
 }
 
 /** The main window already dispatches its fixed zoom chords. A detached
@@ -89,30 +93,35 @@ function useZoomAction(change: (step: ZoomStep) => void) {
 export function useWheelZoom(change: (step: ZoomStep) => void, {
   enabled, keyboard = false,
 }: { enabled: boolean; keyboard?: boolean }) {
-  const action = useZoomAction(change);
+  const { action, gesture } = useZoomAction(change, enabled, keyboard);
+  // Reinstalling window wheel listeners as the chat becomes ready makes
+  // WebKit lay out the entire transcript twice. Keep one pair per mount.
   useLayoutEffect(() => {
     const lifetime = new AbortController();
     const { signal } = lifetime;
-    const gesture = zoomGesture();
-    const guarded = new WeakSet<WheelEvent>();
-    // A menu can dismiss on capture. Remember who owned that gesture,
-    // then let inner image and diagram handlers consume their zoom first.
+    const approved = new WeakMap<WheelEvent, typeof action.current>();
+    // A menu can dismiss or the window can change modes during dispatch.
+    // Accept only the same owner at capture and after inner handlers run.
     window.addEventListener('wheel', event => {
       if (!wantsZoom(event)) return gesture.reset();
-      if (!enabled || blocked(event.target)) {
-        guarded.add(event);
-        gesture.reset();
+      const owner = action.current;
+      if (!owner.enabled || blocked(event.target)) {
+        approved.delete(event);
+        return gesture.reset();
       }
+      approved.set(event, owner);
     }, { capture: true, passive: true, signal });
     window.addEventListener('wheel', event => {
+      const owner = approved.get(event);
+      approved.delete(event);
       if (!wantsZoom(event) || !event.cancelable || event.defaultPrevented) return gesture.reset();
       // Also consume deadzone and limit ticks. Browser zoom would scale the
       // entire WebView again, including the native caption area.
       event.preventDefault();
-      if (!enabled || guarded.has(event) || blocked(event.target) ||
+      if (!owner || owner !== action.current || blocked(event.target) ||
           !Number.isFinite(event.deltaX) || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return gesture.reset();
       const direction = gesture.step(event.deltaMode, event.deltaY, performance.now());
-      if (direction) action.current(direction);
+      if (direction) owner.change(direction);
     }, { passive: false, signal });
     window.addEventListener('blur', gesture.reset, { signal });
     document.addEventListener('visibilitychange', gesture.reset, { signal });
@@ -122,12 +131,16 @@ export function useWheelZoom(change: (step: ZoomStep) => void, {
     }, { signal });
     window.addEventListener('keydown', event => {
       gesture.reset();
-      if (!keyboard || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      const owner = action.current;
+      if (!owner.keyboard || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const step = fixedZoomStep(event, detectMacPlatform());
       if (step === null) return;
       event.preventDefault();
-      if (enabled && !blocked(event.target)) action.current(step);
+      if (owner.enabled && !blocked(event.target)) owner.change(step);
     }, { signal });
-    return () => lifetime.abort();
-  }, [enabled, keyboard]);
+    return () => {
+      lifetime.abort();
+      gesture.reset();
+    };
+  }, [action, gesture]);
 }

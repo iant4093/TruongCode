@@ -45,6 +45,13 @@ it('persists only a canonical tab ID, opaque chat/workspace IDs and timestamps',
   expect(loadClosedTabs(NOW)).toEqual([{ ...restored, restored: { ...receipt, workspaceId } }]);
 });
 
+it('keeps the original neighbors in memory only, leaving receipts and legacy reads unchanged', () => {
+  const originalOrder = [{ id: 'neighbor', sessionId: SESSION_ID_2 }, live];
+  saveClosedTabs(scope([{ ...live, originalOrder }]), NOW);
+  expect(JSON.parse(read()!)).toEqual([receipt]);
+  expect(loadClosedTabs(NOW)).toEqual([restored]);
+});
+
 it('retains the latest ten distinct views in close order, including duplicate chat tabs', () => {
   const views = Array.from({ length: 13 }, (_, i) => ({ ...receipt, closedAt: NOW - i, id: id + '~' + (i + 2) }));
   store([...views, { ...views[0], closedAt: NOW - 100 }, { ...views[1], draft: 'ignore' }]);

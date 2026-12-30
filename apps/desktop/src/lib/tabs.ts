@@ -497,6 +497,32 @@ export function excludeSessionTabs(tabs: readonly OpenTab[], removed: ReadonlySe
   return tabs.filter((tab) => !removed.has(tab.sessionId));
 }
 
+/** A bounded, in-memory snapshot shared by every view in a batch close. */
+export type TabOrder = readonly Pick<OpenTab, 'id' | 'sessionId'>[];
+
+// A close can remove several adjacent views at once. Find the nearest
+// surviving views on each side, including duplicates of the same chat.
+// If the user reversed them, preserve their order and use the old index.
+function reopenIndex(tabs: TabOrder, closed: OpenTab, order?: TabOrder): number {
+  if (!order) return tabs.length;
+  const index = order.findIndex(tab => tab.id === closed.id && tab.sessionId === closed.sessionId);
+  if (index < 0) return tabs.length;
+  const neighbor = (step: 1 | -1) => {
+    for (let i = index + step; i >= 0 && i < order.length; i += step) {
+      const old = order[i]!;
+      const live = tabs.findIndex(tab => tab.id === old.id && tab.sessionId === old.sessionId);
+      if (live >= 0) return live;
+    }
+    return -1;
+  };
+  const left = neighbor(-1);
+  const right = neighbor(1);
+  if (left < 0 && right >= 0) return right;
+  if (left >= 0 && right < 0) return left + 1;
+  if (left >= 0 && right > left) return Math.max(left + 1, Math.min(index, right));
+  return Math.min(index, tabs.length);
+}
+
 export interface ReopenTabResult extends TabsState {
   restored: OpenTab | null;
   /** LRU tabs auto-closed to fit the caps when the reopened tab was added. */
@@ -506,14 +532,15 @@ export interface ReopenTabResult extends TabsState {
 /**
  * Reopen a user-closed tab record (⇧⌘T). Unknown/empty input is a no-op.
  * Reuses the same tab id when free, else mints a new one; the reopened tab is
- * appended as most-recently-used and made active, and the T73 auto caps apply
+ * placed in its former slot when known, otherwise appended. It becomes
+ * active and most recently used. The usual auto caps apply
  * (LRU unprotected tabs are evicted; protected ones are not).
  */
 export function reopenTab(
   tabs: readonly OpenTab[],
   activeTabId: string | null,
   closed: OpenTab | null,
-  options: AutoTabOptions = {},
+  options: AutoTabOptions & { originalOrder?: TabOrder } = {},
 ): ReopenTabResult {
   if (closed === null) {
     return { tabs: [...tabs], activeTabId, restored: null, evicted: [] };
@@ -529,7 +556,9 @@ export function reopenTab(
   }
   const id = !existing && closed.id.length > 0 ? closed.id : makeTabId(closed.sessionId, tabs);
   const record: OpenTab = { id, sessionId: closed.sessionId, lastUsedAt: recency };
-  const capped = enforceTabCap([...tabs, record], record.id, options);
+  const ordered = [...tabs];
+  ordered.splice(reopenIndex(tabs, closed, options.originalOrder), 0, record);
+  const capped = enforceTabCap(ordered, record.id, options);
   if (!capped.tabs.some((tab) => tab.id === record.id)) {
     return { tabs: [...tabs], activeTabId, restored: null, evicted: [] };
   }

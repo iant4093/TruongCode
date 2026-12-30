@@ -2584,7 +2584,7 @@ function TerminalPanelImpl({
       <div className="terminal-tabstrip">
         <TerminalTabs key={workspacePath} tabs={tabs} ringing={ringing} active={activeKey} shown={shown} width={width}
           newTabShortcut={newTabShortcut} newTabAria={newTabAria}
-          navigation={map && { keymap: map, select: selectFromStrip }}
+          navigation={map && { keymap: map, select: selectFromStrip, rovingFocus: true }}
           side={tabSide} activate={activateTab} close={closeTab} create={createTab} move={moveTab} rename={renameTab} notice={setNotice} />
         <div className="terminal-panel-actions">
           {shown && active && (

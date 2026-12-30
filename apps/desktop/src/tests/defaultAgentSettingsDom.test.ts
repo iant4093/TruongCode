@@ -91,6 +91,16 @@ afterEach(() => {
       'save_custom_agent', 'delete_custom_agent'].includes(cmd))).toEqual([]);
 });
 
+it('shows a qualified agent route and effort without changing the new-chat choice', async () => {
+  settings = overview({ ...review, choices: [
+    ...review.choices, { id: 'qualified', model_id: 'anthropic/claude-sonnet-4-5#X_HIGH' },
+  ] });
+  await open();
+  await choose('qualified');
+  expect(status()).toContain('Anthropic / Claude Sonnet 4.5 · XHigh');
+  expect(save).not.toHaveBeenCalled();
+});
+
 it('saves a single exact choice without replacing the live Plan draft', async () => {
   await open(true);
   const label = 'Default agent for new chats';

@@ -496,6 +496,19 @@ describe('undo and redo tab section changes', () => {
     return node('.palette-command-row[aria-label="' + label + '"]');
   }
 
+  it('keeps a newer saved section order when reopening a closed member', async () => {
+    await mount({ grouped: true });
+    await click(tab('Gamma'), { button: 1 }, 'auxclick');
+    expect(names()).toEqual(['Alpha', 'Beta', 'Delta']);
+    await reorder();
+    const moved = loadTabSections();
+    await key(window, 't', { code: 'KeyT', ctrlKey: true, shiftKey: true });
+    expect(names()).toEqual(['Alpha', 'Gamma', 'Beta', 'Delta']);
+    expect(tab('Gamma').getAttribute('aria-selected')).toBe('true');
+    expect(loadTabSections()).toEqual(moved);
+    expect(forbidden()).toEqual([]);
+  });
+
   it.each([false, true])('routes undo from focused tabs and redo from the section menu (top=%s)', async (top) => {
     await mount({ grouped: true, top, duplicate: true, running: 2 });
     const before = names();

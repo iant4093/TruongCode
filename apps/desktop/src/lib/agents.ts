@@ -12,8 +12,10 @@ import type {
   PermissionAction,
   PermissionEffect,
 } from '../contract';
+import { commandModelRows, commandModelSelection } from './commands';
 import { permissionActionLabel } from './permission';
-import { modelDisplayLabel } from './view';
+import { modelName } from './modelLabel';
+import { providerLabel } from './view';
 
 /** Built-in default agentic primary: always present, implicit in `agents`. */
 export const BUILD_AGENT_ID = 'build';
@@ -73,16 +75,47 @@ export function nextAgentId(
   return order[(from + delta + order.length) % order.length] ?? null;
 }
 
-/**
- * Model badge for a custom primary option: the configured override resolved
- * through the catalog's friendly label, or `Automatic` when the agent follows
- * the chat model.
- */
+type AgentModels = readonly ModelDto[] | ReadonlyMap<string, readonly ModelDto[]>;
+
+/** Index the catalog once for long agent lists, retaining ambiguous IDs. */
+export function agentModelIndex(models: readonly ModelDto[]) {
+  const rows = new Map<string, ModelDto[]>();
+  for (const model of models) {
+    const group = rows.get(model.id);
+    if (group) group.push(model);
+    else rows.set(model.id, [model]);
+  }
+  return rows;
+}
+
+// Keep an unsupported effort editable without claiming the model is missing.
+export function agentModelChoice(value: string, models: AgentModels) {
+  const rows = value ? commandModelRows(value, models) : [];
+  const selection = commandModelSelection(value, rows);
+  const hash = value.indexOf('#');
+  const base = !selection && hash > 0 && rows.length === 1
+    ? commandModelSelection(value.slice(0, hash), rows) : null;
+  return { selection: selection ?? base, unsupported: !!base, ambiguous: rows.length > 1 };
+}
+
+export function agentModelLabel(models: AgentModels, value: string, style: 'brief' | 'route' | 'compact' = 'brief') {
+  const { selection, unsupported, ambiguous } = agentModelChoice(value, models);
+  if (ambiguous) return value + ' · Duplicate model ID, unavailable to run';
+  if (unsupported) return value + ' · Unsupported effort';
+  if (!selection) return null;
+  const { model, variant } = selection;
+  const name = modelName(model, style === 'brief' ? 'brief' : 'route');
+  const label = style === 'compact' ? name : providerLabel(model.provider) + ' / ' + name;
+  return variant ? label + ' · ' + (variant.id === 'default' ? 'Provider default' : variant.label) : label;
+}
+
+/** Automatic follows the chat. Preserve readable labels for retired IDs. */
 export function agentModelBadge(
   agent: Pick<AgentOption, 'model'>,
-  models: readonly ModelDto[],
+  models: AgentModels,
+  style: 'brief' | 'route' | 'compact' = 'brief',
 ): string {
-  return agent.model === null ? 'Automatic' : modelDisplayLabel(models, agent.model);
+  return agent.model === null ? 'Automatic' : agentModelLabel(models, agent.model, style) ?? modelName(agent.model);
 }
 
 // ---------------------------------------------------------------------------
@@ -497,15 +530,18 @@ export function validateAgentDescription(description: string): string | null {
 }
 
 /** Optional model id: trimmed, ≤128 characters, no spaces/control characters. */
-export function validateAgentModel(raw: string): string | null {
+export function validateAgentModel(raw: string, models?: readonly ModelDto[]): string | null {
   const model = raw.trim();
   if (model.length === 0) return null;
-  if (model.length > AGENT_MODEL_MAX_CHARS) {
+  if (Array.from(model).length > AGENT_MODEL_MAX_CHARS) {
     return `Model ids must be ${AGENT_MODEL_MAX_CHARS} characters or fewer.`;
   }
   // eslint-disable-next-line no-control-regex
-  if (/[\s\u0000-\u001f\u007f]/.test(model)) {
+  if (/[\s\u0000-\u001f\u007f-\u009f]/.test(model)) {
     return 'Model ids cannot contain spaces or control characters.';
+  }
+  if (models && agentModelChoice(model, models).unsupported) {
+    return 'Unsupported reasoning effort for this model. Choose an available effort or Inherit.';
   }
   return null;
 }
@@ -582,6 +618,7 @@ function validateAgentTools(mode: CustomAgentToolsMode, text: string): string | 
 export function validateCustomAgentForm(
   form: CustomAgentFormState,
   originalName: string | null = null,
+  models?: readonly ModelDto[],
 ): CustomAgentFormErrors {
   const errors: CustomAgentFormErrors = {};
   if (originalName === null) {
@@ -590,7 +627,7 @@ export function validateCustomAgentForm(
   }
   const description = validateAgentDescription(form.description);
   if (description !== null) errors.description = description;
-  const model = validateAgentModel(form.model);
+  const model = validateAgentModel(form.model, models);
   if (model !== null) errors.model = model;
   const tools = validateAgentTools(form.toolsMode, form.toolsText);
   if (tools !== null) errors.tools = tools;

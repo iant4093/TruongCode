@@ -262,10 +262,14 @@ impl Route {
                     .clone(),
             )
         };
-        let effective = definition
+        let declared = definition.as_ref().and_then(|d| d.model.as_deref());
+        let reviewed = declared
+            .map(|id| runtime.command_model(id))
+            .transpose()
+            .map_err(|_| changed())?;
+        let effective = reviewed
             .as_ref()
-            .and_then(|d| d.model.as_deref())
-            .unwrap_or(model_id);
+            .map_or(model_id, |choice| &choice.model.id);
         let selected = runtime
             .loaded
             .resolve_model(effective)

@@ -34,7 +34,8 @@ import type { EditorPreference } from '../lib/editorPreference';
 import { automaticEditor, editorLabel, EDITOR_NAMES, isExternalEditor, SYSTEM_EDITOR_ID } from '../lib/openIn';
 import { versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
-import { modelName, modelRoutes } from '../lib/modelLabel';
+import { modelName } from '../lib/modelLabel';
+import { agentModelBadge, agentModelIndex } from '../lib/agents';
 import { modelCost } from '../lib/modelPicker';
 import { modelDisplayLabel, providerLabel } from '../lib/view';
 import { sameProjectPath } from '../lib/projects';
@@ -1729,11 +1730,7 @@ function CustomAgentsCard({
   /** T82: deep-link to the full Settings → Agents manager. */
   onManageAgents?: () => void;
 }) {
-  const routes = useMemo(() => customAgents.length ? modelRoutes(models) : null, [models, customAgents.length]);
-  function agentModel(id: string | null): string {
-    if (id === null) return 'Automatic';
-    return modelName(routes?.get(id) ?? id, 'route');
-  }
+  const routes = useMemo(() => customAgents.length ? agentModelIndex(models) : models, [models, customAgents.length]);
   return (
     <section
       className="card settings-custom-agents"
@@ -1791,7 +1788,7 @@ function CustomAgentsCard({
               <p className="settings-custom-agent-description">{agent.description}</p>
               <div className="settings-custom-agent-meta muted">
                 <span>
-                  Model: {agentModel(agent.model)}
+                  Model: {agentModelBadge(agent, routes, 'compact')}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>Tools: {agent.tools}</span>

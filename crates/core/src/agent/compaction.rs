@@ -69,7 +69,7 @@ pub const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.80;
 /// and the threshold, then evaluates its own provider and model.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum AutoCompaction {
-    /// Use a smaller window for known, metered direct routes when appropriate.
+    /// Honor a model recommendation, otherwise use known direct pricing tiers.
     #[default]
     Metered,
     /// Measure the configured threshold against the full model input window.
@@ -138,11 +138,16 @@ impl CompactionBudget {
         }
         let window = match policy {
             AutoCompaction::Manual => return None,
-            AutoCompaction::Metered
-                if threshold == DEFAULT_COMPACTION_THRESHOLD
-                    && provider.uses_direct_pricing(&model.provider) =>
-            {
-                super::pricing::metered_window(model)
+            AutoCompaction::Metered if threshold == DEFAULT_COMPACTION_THRESHOLD => {
+                // A recommended window can cross a price tier. It must never
+                // increase a smaller model or user-declared input limit.
+                match provider.preferred_compaction_window(&model.id) {
+                    Some(window) if window > 0 => window.min(model.input_window()),
+                    _ if provider.uses_direct_pricing(&model.provider) => {
+                        super::pricing::metered_window(model)
+                    }
+                    _ => model.input_window(),
+                }
             }
             _ => model.input_window(),
         };

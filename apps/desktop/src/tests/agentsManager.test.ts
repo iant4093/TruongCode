@@ -246,6 +246,12 @@ describe('custom agent validation mirrors the Rust host (T82)', () => {
     expect(validateAgentPrompt('é'.repeat(AGENT_BODY_MAX_BYTES / 2 + 1))).toContain('32 KiB');
   });
 
+  it('counts Unicode characters and rejects C1 controls as the agent store does', () => {
+    expect(validateAgentModel('🧭'.repeat(AGENT_MODEL_MAX_CHARS))).toBeNull();
+    expect(validateAgentModel('🧭'.repeat(AGENT_MODEL_MAX_CHARS + 1))).toContain('128');
+    expect(validateAgentModel('route/abc\u0080def')).toContain('control');
+  });
+
   it('validates the optional model id', () => {
     expect(validateAgentModel('')).toBeNull();
     expect(validateAgentModel('  ')).toBeNull();

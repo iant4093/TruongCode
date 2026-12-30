@@ -3600,6 +3600,133 @@ describe('Session file tabs', () => {
     expectNoSubmissions();
   });
 
+  const undoDiscard = () => Array.from(container.querySelectorAll<HTMLButtonElement>('.source-comments button'))
+    .find(button => button.textContent?.trim() === 'Undo discard');
+
+  it.each(['Cancel', 'Escape'])('recovers a discarded range comment only on request after %s', async dismissal => {
+    await mountReader(false, dismissal === 'Cancel');
+    await open('src/a.ts');
+    await commentsReady();
+    await click('[aria-label="Select line 3"]');
+    await act(async () => {
+      container.querySelector('[aria-label="Select line 2"]')!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, shiftKey: true }));
+    });
+    await commentAction('Comment');
+    const body = 'Check the parser 🧭\n  and this range  ';
+    await writeComment(body);
+    const field = commentEditor()!;
+    field.setSelectionRange(3, 20, 'backward');
+    if (dismissal === 'Escape') await key('Escape', { ctrlKey: false }, field);
+    else await commentAction('Cancel');
+    expect(commentEditor()).toBeNull();
+    expect(document.activeElement).toBe(container.querySelector('[data-source-focus="new"]'));
+    expect(container.textContent).not.toContain('Check the parser');
+    expect(notes()).toHaveLength(0);
+    await click('[aria-label="Select line 1"]');
+    await commentAction('Undo discard');
+    const restored = commentEditor()!;
+    expect(document.activeElement).toBe(restored);
+    expect(restored.value).toBe(body);
+    expect([restored.selectionStart, restored.selectionEnd, restored.selectionDirection]).toEqual([3, 20, 'backward']);
+    expect(container.querySelector('.source-comment-label')?.textContent).toContain('lines 2–3');
+    expect(Array.from(container.querySelectorAll<HTMLElement>('.file-viewer-line[data-selected]'),
+      row => row.dataset.line)).toEqual(['2', '3']);
+    expect(undoDiscard()).toBeUndefined();
+    expect(loadSourceComments()).toEqual([]);
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expect(read).toHaveBeenCalledOnce();
+    await commentAction('Save comment');
+    expect(notes()).toHaveLength(1);
+    expect(undoDiscard()).toBeUndefined();
+    expectNoSubmissions();
+  });
+
+  it('recovers a moved edit with its original id and keeps Undo delete independent', async () => {
+    await mountReader();
+    await open('src/a.ts');
+    await comment('First', 1);
+    await comment('Second', 2);
+    const [first, second] = loadSourceComments();
+    await commentAction('Delete', notes()[0]);
+    await commentAction('Edit', notes()[0]);
+    await click('[aria-label="Select line 3"]');
+    await commentAction('Use line 3');
+    await writeComment('Revised');
+    commentEditor()!.setSelectionRange(4, 4);
+    await commentAction('Cancel');
+    expect(loadSourceComments()).toEqual([second]);
+    expect(document.activeElement).toBe(notes()[0].querySelector('[data-source-focus]'));
+    await commentAction('Undo delete');
+    expect(loadSourceComments()).toEqual([first, second]);
+    await commentAction('Undo discard');
+    expect(commentEditor()?.value).toBe('Revised');
+    expect(commentEditor()?.selectionStart).toBe(4);
+    expect(container.querySelector('.source-comment-label')?.textContent).toContain('Edit comment on line 3');
+    expect(loadSourceComments()).toEqual([first, second]);
+    await commentAction('Save comment');
+    expect(loadSourceComments()).toEqual([first, { ...second, body: 'Revised', first: 3, last: 3 }]);
+    expectNoSubmissions();
+  });
+
+  it('skips blank or unchanged canceled comments and forgets discarded text across file tabs', async () => {
+    await mountReader();
+    await open('src/a.ts');
+    await comment('Keep this');
+    await commentAction('Edit', notes()[0]);
+    await commentAction('Cancel');
+    expect(undoDiscard()).toBeUndefined();
+    await commentAction('Comment');
+    await writeComment('  \n ');
+    await commentAction('Cancel');
+    expect(undoDiscard()).toBeUndefined();
+    await commentAction('Comment');
+    await writeComment('Private draft');
+    await commentAction('Cancel');
+    const old = undoDiscard()!;
+    expect(old).toBeTruthy();
+    await open('src/b.ts');
+    expect(old.isConnected).toBe(false);
+    await act(async () => old.click());
+    await open('src/a.ts');
+    await commentsReady();
+    await commentAction('Comments (1)');
+    expect(undoDiscard()).toBeUndefined();
+    expect(commentEditor()).toBeNull();
+    expect(loadSourceComments().map(note => note.body)).toEqual(['Keep this']);
+    expectNoSubmissions();
+  });
+
+  it.each(['revision', 'other window'])('rejects a discarded edit after a change to its %s', async reason => {
+    await mountReader();
+    const path = 'src/a.ts';
+    await open(path);
+    await comment('Original');
+    const [before] = loadSourceComments();
+    await commentAction('Edit', notes()[0]);
+    await writeComment('Private draft');
+    await commentAction('Cancel');
+    const old = undoDiscard()!;
+    expect(old).toBeTruthy();
+    if (reason === 'revision') {
+      read.mockResolvedValueOnce(text(path, 'changed\nprivate text\nlast'));
+      await click('[data-refresh-file]');
+      await commentsReady();
+    } else {
+      const newValue = JSON.stringify({ version: 2, comments: [{ ...before, body: 'Other edit' }] });
+      await act(async () => {
+        localStorage.setItem(SOURCE_COMMENTS_KEY, newValue);
+        window.dispatchEvent(new StorageEvent('storage', { key: SOURCE_COMMENTS_KEY, newValue }));
+      });
+    }
+    expect(old.isConnected).toBe(false);
+    await act(async () => old.click());
+    expect(commentEditor()).toBeNull();
+    expect(undoDiscard()).toBeUndefined();
+    expect(loadSourceComments()[0].body).toBe(reason === 'revision' ? 'Original' : 'Other edit');
+    expectNoSubmissions();
+  });
+
   it('keeps the old anchor through delete and undo across refresh, then permits explicit reattachment', async () => {
     await mountReader();
     const path = 'src/a.ts';
