@@ -281,6 +281,14 @@ jobs:
           stage('target/release/bundle', 'release-assets', platformKey(), process.env.VERSION, process.env.SIGNED === 'true');
           NODE
 
+      - name: Mac installer window
+        # Replaces Tauri's plain disk image with the designed one, around the same signed app.
+        if: runner.os == 'macOS'
+        uses: iant4093/TruongTemplate/.github/actions/mac-dmg@22b3e57903af12bf95220ca626a59cd6793047b1 # 2026-12-31
+        with:
+          app: target/release/bundle/macos/TruongCode.app
+          out: release-assets/TruongCode-macOS.dmg
+
       - name: Verify the macOS installer and updater match
         if: runner.os == 'macOS'
         timeout-minutes: 5
