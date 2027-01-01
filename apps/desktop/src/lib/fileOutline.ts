@@ -8,11 +8,13 @@ const kinds = new Set([
   'null', 'enum_member', 'struct', 'event', 'operator', 'type_parameter',
 ]);
 const changed = 'The source or chat changed. Refresh the file to see its symbols.';
+const unavailable = 'The configured language server is unavailable.';
+const retryStartup = (action: string) =>
+  `${unavailable} Check that it’s installed, then choose “${action}” to try starting it again.`;
 const failures = new Set([
   changed,
   'Reading this file for a symbol lookup was not approved.',
   'No configured language server supports this operation for the file.',
-  'The configured language server is unavailable.',
   'The file changed during the lookup. Retry using the latest contents.',
   'The language server did not respond in time.',
   'The language server could not complete the lookup.',
@@ -20,6 +22,7 @@ const failures = new Set([
 ]);
 
 export function outlineError(reason: unknown): string {
+  if (reason === unavailable) return retryStartup('Load file symbols');
   return typeof reason === 'string' && failures.has(reason)
     ? reason : 'Could not load file symbols. Refresh this file and try again.';
 }
@@ -37,6 +40,7 @@ const definitionErrors = new Set([
 
 export function definitionError(reason: unknown, kind: LookupKind = 'definition'): string {
   const operation = kind === 'references' ? 'reference' : kind;
+  if (reason === unavailable) return retryStartup('Find ' + operation + 's');
   if (reason === changed) return 'The source or chat changed. Refresh the file before finding ' + operation + 's.';
   if (reason === 'Use a readable UTF-8 workspace file of at most 2 MiB.') return 'The source is unavailable.';
   return typeof reason === 'string' && (definitionErrors.has(reason) || failures.has(reason))

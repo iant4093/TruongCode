@@ -20,6 +20,7 @@ import type { TerminalPanelProps } from '../components/TerminalPanel';
 import { terminalQuoteDraft } from '../lib/messageQuotes';
 import { getContextMenuRequest } from '../components/ContextMenu';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { PROJECT_NAMES_KEY } from '../lib/projectNames';
 import { paletteSettings } from '../lib/settingsSearch';
 import {
@@ -45,19 +46,24 @@ import {
   type WorkspaceDockState,
   type WorkspaceDockTab,
 } from '../lib/workspaceDock';
-import type { PendingQuestion, ProjectDto, SessionReview } from '../contract';
+import type { AgentEvent, PendingQuestion, ProjectDto, SessionReview } from '../contract';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn(),
   terminalQuote: undefined as TerminalPanelProps['onQuote'],
   question: null as null | ((event: { payload: PendingQuestion }) => void),
+  agent: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: native.invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: async (name: string, receive: typeof native.question) => {
+  listen: async (name: string, receive: (event: { payload: AgentEvent | PendingQuestion }) => void) => {
     if (name === 'question-asked') native.question = receive;
-    return () => { if (name === 'question-asked' && native.question === receive) native.question = null; };
+    if (name === 'agent-event') native.agent = receive;
+    return () => {
+      if (name === 'question-asked' && native.question === receive) native.question = null;
+      if (name === 'agent-event' && native.agent === receive) native.agent = null;
+    };
   },
 }));
 vi.mock('../components/TerminalPanel', () => ({
@@ -2409,6 +2415,115 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     },
   );
 
+  async function interruptPanelReader(reader: boolean, running = false) {
+    const resize = responsiveDock();
+    await resize(1440);
+    await mount(false, SESSION_ID, workspace, overlayKeys, [], undefined, running);
+    await promptCommand('Full panel');
+    await flushTimer();
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, 'Keep this draft');
+    if (reader) await activate(chatToggle);
+    await widthFrame();
+    const target = element(reader ? '.workbench-scroll' : '.files-filter input');
+    act(() => target.focus());
+    expect(document.activeElement).toBe(target);
+    const ask = (id: string) => native.agent!({ payload: {
+      type: 'permission_requested', request: { id, session_id: SESSION_ID, action: 'read', target: 'src/app.tsx' },
+    } });
+    const resolve = (id: string) => native.agent!({ payload: { type: 'permission_resolved', request_id: id, decision: 'deny' } });
+    await act(async () => {
+      ask('first');
+      // WebKit blurs the old control when the app frame becomes inert.
+      // jsdom does not model that transition.
+      target.blur();
+    });
+    expect(document.activeElement?.closest('[role="alertdialog"]')).not.toBeNull();
+    return { field, target, resolve, ask, resize };
+  }
+
+  it.each(['reader', 'filter'])('restores the live Full panel %s after the last external approval', async mode => {
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      const { field, target, ask, resolve } = await interruptPanelReader(mode === 'reader');
+      await act(async () => ask('second'));
+      await act(async () => resolve('first'));
+      expect(document.activeElement?.closest('[role="alertdialog"]')).not.toBeNull();
+      await act(async () => resolve('second'));
+      await widthFrame();
+      expect(document.activeElement).toBe(target);
+      expect(field.value).toBe('Keep this draft');
+      expect(native.invoke.mock.calls.some(([cmd]) => ['reply_permission', 'send_prompt', 'cancel_turn'].includes(cmd))).toBe(false);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it.each(['focus', 'selection', 'question', 'compact', 'background'])(
+    'does not reclaim the Full panel reader after an approval is superseded by %s', async mode => {
+      const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      try {
+        const { field, target, resolve, resize } = await interruptPanelReader(true);
+        if (mode === 'compact') await resize(920);
+        if (mode === 'background') {
+          focus.mockReturnValue(false);
+          act(() => { window.dispatchEvent(new Event('blur')); });
+        }
+        if (mode === 'question') await act(async () => native.question!({ payload: {
+          id: 'q1', call_id: 'c1', session_id: SESSION_ID, created_at: 3,
+          questions: [{ question: 'Continue?', options: [{ label: 'Proceed' }], multiple: false, custom: true }],
+        } }));
+        await act(async () => {
+          resolve('first');
+          if (mode === 'focus') field.focus();
+          if (mode === 'selection') {
+            const range = document.createRange();
+            range.selectNodeContents(target);
+            document.getSelection()!.removeAllRanges();
+            document.getSelection()!.addRange(range);
+          }
+        });
+        await widthFrame();
+        expect(document.activeElement).not.toBe(target);
+        if (mode === 'focus') expect(document.activeElement).toBe(field);
+        if (mode === 'compact') expect(element(chatToggle)).toBeNull();
+        if (mode === 'question') expect(element('[data-question-dock]')).not.toBeNull();
+        if (mode === 'selection') expect(document.getSelection()!.toString()).toContain('Inspect this file');
+        expect(field.value).toBe('Keep this draft');
+      } finally {
+        document.getSelection()!.removeAllRanges();
+        focus.mockRestore();
+        if (mode === 'background') act(() => { window.dispatchEvent(new Event('focus')); });
+      }
+    },
+  );
+
+  it.each(['replacement', 'switch'])('does not restore the Files filter into a different chat after %s', async mode => {
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      const { target, resolve } = await interruptPanelReader(false, true);
+      const normal = native.invoke.getMockImplementation()!;
+      const current = mode === 'replacement' ? session({ created_at: session().created_at + 5, title: 'Other owner' }) : roots[1]!;
+      native.invoke.mockImplementation(async (name, args) => name === 'bootstrap' ? snapshot({
+        session: current, sessions: mode === 'replacement' ? [current, roots[1]!] : roots, workspace_path: workspace,
+        messages: [userMessage('other', 'An unrelated request', 1, current.id)],
+      }) : normal(name, args));
+      await act(async () => native.agent!({ payload: {
+        type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1,
+      } }));
+      await flushTimer();
+      await act(async () => resolve('first'));
+      await widthFrame();
+      expect(element(chatToggle)).toBeNull();
+      expect(element('[role="alertdialog"]')).toBeNull();
+      expect(element('.workbench-scroll').textContent).toContain('An unrelated request');
+      expect(document.activeElement).not.toBe(target);
+      expect(native.invoke.mock.calls.some(([cmd]) => ['reply_permission', 'send_prompt'].includes(cmd))).toBe(false);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
   it('keeps the chat editor and Review note intact across Full panel chat shortcuts and palette commands', async () => {
     await responsiveDock()(1440);
     await mount(false, SESSION_ID, workspace, overlayKeys);
@@ -2478,6 +2593,167 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await promptCommand('Full panel');
     expect(element(chatToggle).getAttribute('aria-expanded')).toBe('false');
   });
+
+  it.each(['full', 'compact', 'expanded', 'split', 'shown', 'deferred', 'rejection'])(
+    'acknowledges a completion only after the panel reveals a verified chat (%s)', async mode => {
+      const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      try {
+        const resize = responsiveDock();
+        await resize(1440);
+        await mount(false, SESSION_ID, workspace, overlayKeys, [], undefined, true);
+        const ordinary = mode === 'split' || mode === 'shown';
+        if (mode === 'expanded') {
+          await activate('[data-dock-trigger="review"]');
+          await act(async () => { await vi.dynamicImportSettled(); });
+          await activate('[data-testid="review-expand-action"]');
+        } else if (mode === 'split' || mode === 'compact' || mode === 'deferred') {
+          await activate('[data-dock-toggle]');
+          if (mode !== 'split') await resize(920);
+        } else {
+          await promptCommand('Full panel');
+          if (mode === 'shown') await activate(chatToggle);
+        }
+        const normal = native.invoke.getMockImplementation()!;
+        let release!: () => void;
+        let reject!: (reason: Error) => void;
+        native.invoke.mockImplementation(async (name, args) => {
+          if (mode === 'rejection' && name === 'send_prompt') return new Promise((_, refuse) => { reject = refuse; });
+          if (name !== 'bootstrap') return normal(name, args);
+          if (mode === 'deferred') await new Promise<void>(resolve => { release = resolve; });
+          return snapshot({
+            session: roots[0], sessions: roots, workspace_path: workspace,
+            messages: [userMessage('request', 'Inspect this file', 1, SESSION_ID),
+              assistantMessage('result', [{ type: 'text', text: 'Completed the inspection' }], 2, SESSION_ID)],
+          });
+        });
+        const unread = () => JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY) ?? '{}').unread ?? [];
+        await act(async () => native.agent!({ payload: {
+          type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1,
+        } }));
+        await flushTimer();
+        expect(unread()).toEqual(ordinary ? [] : [SESSION_ID]);
+        if (mode === 'expanded') await activate('[data-testid="review-expand-action"]');
+        if (mode === 'compact') await resize(1440);
+        if (mode === 'deferred') {
+          await resize(1440);
+          expect(unread()).toEqual([SESSION_ID]);
+          await act(async () => release());
+        }
+        if (mode === 'rejection') {
+          const field = element('.composer-input') as HTMLTextAreaElement;
+          await typeDraft(field, 'A second request');
+          await act(async () => press(field, 'Enter'));
+          expect(field.value).toBe('');
+          await activate(chatToggle);
+          expect(element('.has-panel-chat')).not.toBeNull();
+          await act(async () => reject(new Error('Host rejected the follow-up')));
+          expect(field.value).toBe('A second request');
+        }
+        if (mode === 'full') {
+          await resize(920);
+          expect(unread()).toEqual([SESSION_ID]);
+          await resize(1440);
+        }
+        await widthFrame();
+        expect(unread()).toEqual([]);
+        expect(element('.workbench-scroll').textContent).toContain('Completed the inspection');
+      } finally {
+        focus.mockRestore();
+      }
+    },
+  );
+
+  it.each(['completed', 'error', 'max_steps', 'cancelled', 'muted', 'manual', 'background', 'palette', 'peer', 'delayed'])(
+    'limits the Show chat indicator to the unread reply in this foreground panel (%s)', async mode => {
+      const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      try {
+        await responsiveDock()(1440);
+        if (mode === 'muted') localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ muted: [SESSION_ID] }));
+        await mount(false, SESSION_ID, workspace, overlayKeys, [], undefined, true);
+        if (mode === 'manual') {
+          await activate('.session-header-actions');
+          await act(async () => document.querySelector<HTMLButtonElement>('[data-session-action="unread"]')!.click());
+        }
+        await promptCommand('Full panel');
+        await widthFrame();
+        const button = element(chatToggle);
+        expect(button.dataset.panelReply).toBeUndefined();
+        const normal = native.invoke.getMockImplementation()!;
+        let release!: () => void;
+        native.invoke.mockImplementation(async (name, args) => {
+          if (name !== 'bootstrap') return normal(name, args);
+          if (mode === 'delayed') await new Promise<void>(resolve => { release = resolve; });
+          return snapshot({
+            session: roots[0], sessions: roots, workspace_path: workspace,
+            messages: [userMessage('request', 'Inspect this file', 1, SESSION_ID),
+              assistantMessage('result', [{ type: 'text', text: 'PRIVATE_REPLY' }], 2, SESSION_ID)],
+          });
+        });
+        if (mode === 'background') {
+          focus.mockReturnValue(false);
+          act(() => { window.dispatchEvent(new Event('blur')); });
+        }
+        const reason = mode === 'error' || mode === 'max_steps' || mode === 'cancelled' ? mode : 'completed';
+        await act(async () => native.agent!({ payload: {
+          type: 'turn_finished', session_id: SESSION_ID, reason, steps: 1,
+        } }));
+        await widthFrame();
+        if (mode === 'background') {
+          expect(button.dataset.panelReply).toBeUndefined();
+          focus.mockReturnValue(true);
+          await act(async () => { window.dispatchEvent(new Event('focus')); });
+        }
+        if (mode === 'delayed') {
+          expect(button.dataset.panelReply).toBeUndefined();
+          await act(async () => release());
+        }
+        if (mode === 'peer') {
+          expect(button.dataset.panelReply).toBe('unread');
+          const key = SESSION_STATE_STORAGE_KEY;
+          const raw = localStorage.getItem(key)!;
+          act(() => {
+            for (const newValue of ['{"unread":[]}', raw]) {
+              const oldValue = localStorage.getItem(key);
+              localStorage.setItem(key, newValue);
+              window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue, storageArea: localStorage }));
+            }
+          });
+        }
+        if (mode === 'palette') {
+          await shortcut('k', 'KeyK');
+          expect(button.dataset.panelReply).toBeUndefined();
+          press(element('.palette-panel input'), 'Escape');
+          await widthFrame();
+        }
+        const failed = reason === 'error' || reason === 'max_steps';
+        const silent = mode === 'peer' || mode === 'manual' || mode === 'muted' || mode === 'cancelled';
+        const note = failed ? 'Turn failed · Unread' : 'Unread response';
+        expect(element(chatToggle)).toBe(button);
+        expect(button.getAttribute('aria-label')).toBe('Show chat');
+        expect(button.dataset.panelReply).toBe(silent ? undefined : failed ? 'failed' : 'unread');
+        expect(button.getAttribute('aria-description')).toBe(silent ? null : note);
+        expect(button.getAttribute('aria-keyshortcuts')).toBe('F4');
+        if (!silent) expect(button.title).toContain(note);
+        expect(button.outerHTML).not.toContain('PRIVATE_REPLY');
+        expect(button.outerHTML).not.toContain(SESSION_ID);
+        expect(button.outerHTML).not.toContain('Inspect this file');
+        const field = element('.composer-input');
+        act(() => field.focus());
+        press(field, 'F4');
+        await widthFrame();
+        expect(button.getAttribute('aria-expanded')).toBe('true');
+        expect(button.dataset.panelReply).toBeUndefined();
+        expect(button.hasAttribute('aria-description')).toBe(false);
+        expect(document.activeElement).toBe(field);
+        press(field, 'F4');
+        await widthFrame();
+        expect(button.dataset.panelReply).toBeUndefined();
+        expect(native.invoke.mock.calls.some(([cmd]) => ['send_prompt', 'reply_permission', 'cancel_turn'].includes(cmd))).toBe(false);
+      } finally {
+        focus.mockRestore();
+      }
+    },
+  );
 
   it('limits Full panel activity to the current foreground chat outside modal UI', async () => {
     await responsiveDock()(1440);
@@ -3199,6 +3475,244 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     expect(state()[1]).toBe('review');
     expect(native.invoke.mock.calls.some(([name]) => ['send_prompt', 'delete_session', 'cancel_turn'].includes(name))).toBe(false);
   });
+
+  it.each([
+    ['files', false], ['review', false], ['files', true], ['review', true],
+  ] as const)('reveals a selected session under a compact %s drawer (memory %s)', async (tab, memory) => {
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      const resize = responsiveDock();
+      await resize(1100);
+      localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ unread: [SESSION_ID_2] }));
+      const remembered = { workspace, session: SESSION_ID_2, tab, open: true };
+      if (memory) writeChatDocks([remembered]);
+      await mount(memory);
+      const first = element('.composer-input') as HTMLTextAreaElement;
+      await typeDraft(first, 'Keep the original draft');
+      if (!memory) {
+        await activate('[data-dock-trigger="' + tab + '"]');
+        await act(async () => { await vi.dynamicImportSettled(); });
+        expect(first.closest('[inert]')).not.toBeNull();
+      }
+      await choose(SESSION_ID_2);
+      await flushTimer();
+      expect(activeChat()).toBe(SESSION_ID_2);
+      expect(state()).toEqual(['closed', tab, 'false']);
+      expect(element('.workbench-scroll').closest('[inert]')).toBeNull();
+      const second = element('.composer-input') as HTMLTextAreaElement;
+      expect(second.value).toBe('');
+      expect(document.activeElement).toBe(second);
+      expect(JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY) ?? '{}').unread ?? []).toEqual([]);
+      if (memory) expect(readChatDocks()).toEqual([remembered]);
+      await shortcut('[', 'BracketLeft');
+      await flushTimer();
+      expect(activeChat()).toBe(SESSION_ID);
+      expect((element('.composer-input') as HTMLTextAreaElement).value).toBe('Keep the original draft');
+      await resize(1101);
+      await shortcut(']', 'BracketRight');
+      await flushTimer();
+      expect(activeChat()).toBe(SESSION_ID_2);
+      expect(state()).toEqual([memory ? 'open' : 'closed', tab, 'false']);
+      expect(element('.workbench-scroll').closest('[inert]')).toBeNull();
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it.each(['files', 'review', 'browser', 'inspector'] as const)('hands focus from a compact %s tab to the selected chat by key', async tab => {
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      const resize = responsiveDock();
+      await resize(1000);
+      await mount(false);
+      await choose(SESSION_ID_2);
+      await choose(SESSION_ID);
+      await activate('[data-dock-trigger="' + tab + '"]');
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await flushTimer();
+      act(() => tabButton(tab).focus());
+      expect(document.activeElement).toBe(tabButton(tab));
+      await shortcut('2', 'Digit2');
+      await flushTimer();
+      expect(activeChat()).toBe(SESSION_ID_2);
+      expect(state()).toEqual(['closed', tab, 'false']);
+      expect(document.activeElement).toBe(element('.composer-input'));
+      await typeDraft(element('.composer-input') as HTMLTextAreaElement, 'A different draft');
+      await shortcut('1', 'Digit1');
+      await flushTimer();
+      expect(activeChat()).toBe(SESSION_ID);
+      expect((element('.composer-input') as HTMLTextAreaElement).value).toBe('');
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it.each(['browser', 'inspector'] as const)('reveals a reselected chat under compact %s without loading it again', async tab => {
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      const resize = responsiveDock();
+      await resize(990);
+      const unread = () => JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY) ?? '{}').unread;
+      localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ unread: [SESSION_ID_2] }));
+      await mount(false);
+      const field = element('.composer-input') as HTMLTextAreaElement;
+      await typeDraft(field, 'Do not send this');
+      await activate('.session-row-wrap[data-session-id="' + SESSION_ID + '"] .session-row-actions');
+      await act(async () => document.querySelector<HTMLButtonElement>('[data-session-action="unread"]')!.click());
+      await activate('[data-dock-trigger="' + tab + '"]');
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await flushTimer();
+      expect(field.closest('[inert]')).not.toBeNull();
+      expect(unread()).toContain(SESSION_ID);
+      const start = native.invoke.mock.calls.length;
+      await choose(SESSION_ID);
+      await flushTimer();
+      expect(activeChat()).toBe(SESSION_ID);
+      expect(state()).toEqual(['closed', tab, 'false']);
+      expect(field.closest('[inert]')).toBeNull();
+      expect(document.activeElement).toBe(field);
+      expect(field.value).toBe('Do not send this');
+      expect(unread()).toEqual([SESSION_ID_2]);
+      expect(native.invoke.mock.calls.slice(start).some(([name]) =>
+        ['load_session', 'open_session_anywhere', 'browser_close_all', 'browser_navigate', 'send_prompt'].includes(name))).toBe(false);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it.each(['reject', 'replacement', 'new focus', 'switch drawer', 'blur', 'browser edit'])(
+    'leaves a compact drawer and unread mark intact on a superseded chat entry (%s)', async mode => {
+      const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      try {
+        const resize = responsiveDock();
+        await resize(950);
+        localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ unread: [SESSION_ID_2] }));
+        await mount(false);
+        const tab = mode === 'browser edit' ? 'browser' : 'files';
+        await activate('[data-dock-trigger="' + tab + '"]');
+        await act(async () => { await vi.dynamicImportSettled(); });
+        await flushTimer();
+        const normal = native.invoke.getMockImplementation()!;
+        let release!: () => void;
+        native.invoke.mockImplementation(async (name, args) => {
+          if (name !== 'load_session') return normal(name, args);
+          await new Promise<void>(resolve => { release = resolve; });
+          if (mode === 'reject') throw new Error('Could not load this session.');
+          if (mode === 'replacement') {
+            const replaced = { ...roots[1]!, created_at: roots[1]!.created_at + 1 };
+            return snapshot({ session: replaced, sessions: [roots[0]!, replaced], workspace_path: workspace,
+              messages: [userMessage('replacement', 'Another session', 1, SESSION_ID_2)] });
+          }
+          return normal(name, args);
+        });
+        await choose(SESSION_ID_2);
+        expect(release).toBeTypeOf('function');
+        expect(state()).toEqual(['open', tab, 'false']);
+        const address = element('[data-browser-url]') as HTMLInputElement;
+        if (mode === 'browser edit') act(() => {
+          address.focus();
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(address, 'another.local');
+          address.dispatchEvent(new Event('input', { bubbles: true }));
+          address.setSelectionRange(1, 5);
+        });
+        if (mode === 'new focus') act(() => element('.files-filter input').focus());
+        if (mode === 'switch drawer') await activate('#dock-tab-review');
+        if (mode === 'blur') act(() => { window.dispatchEvent(new Event('blur')); });
+        await act(async () => { release(); });
+        await flushTimer();
+        expect(activeChat()).toBe(mode === 'reject' ? SESSION_ID : SESSION_ID_2);
+        expect(state()).toEqual(['open', mode === 'switch drawer' ? 'review' : tab, 'false']);
+        if (mode === 'browser edit') {
+          expect(document.activeElement).toBe(address);
+          expect([address.value, address.selectionStart, address.selectionEnd]).toEqual(['another.local', 1, 5]);
+        }
+        expect(element('.workbench-scroll').closest('[inert]')).not.toBeNull();
+        expect(JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY) ?? '{}').unread).toEqual([SESSION_ID_2]);
+      } finally {
+        focus.mockRestore();
+      }
+    });
+
+  it.each(['close', 'widen', 'refocus', 'peer', 'manual', 'sidebar', 'pointer', 'number', 'pending note'])(
+    'keeps the opening read behind a remembered compact drawer until a real visit (%s)', async mode => {
+      const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      try {
+        const resize = responsiveDock();
+        await resize(995);
+        const key = SESSION_STATE_STORAGE_KEY;
+        const unread = () => JSON.parse(localStorage.getItem(key) ?? '{}').unread ?? [];
+        const original = JSON.stringify({ unread: [SESSION_ID, SESSION_ID_2] });
+        localStorage.setItem(key, original);
+        const tab = mode === 'pending note' || mode === 'number' || mode === 'widen' ? 'review' : 'files';
+        const remembered = { workspace, session: SESSION_ID, tab, open: true } as const;
+        writeChatDocks([remembered]);
+        await mount(true);
+        await flushTimer();
+        expect(activeChat()).toBe(SESSION_ID);
+        expect(state()).toEqual(['open', tab, 'false']);
+        expect(element('.workbench-scroll').closest('[inert]')).not.toBeNull();
+        expect(unread()).toEqual([SESSION_ID, SESSION_ID_2]);
+        if (mode === 'peer') {
+          for (const newValue of [JSON.stringify({ unread: [SESSION_ID_2] }), original]) {
+            const oldValue = localStorage.getItem(key);
+            localStorage.setItem(key, newValue);
+            await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue })); });
+          }
+        } else if (mode === 'manual') {
+          const item = '.session-row-wrap[data-session-id="' + SESSION_ID + '"] .session-row-actions';
+          for (let index = 0; index < 2; index++) {
+            await activate(item);
+            await act(async () => document.querySelector<HTMLButtonElement>('[data-session-action="unread"]')!.click());
+          }
+        }
+        if (mode === 'refocus') act(() => { window.dispatchEvent(new Event('blur')); });
+        const deliberate = mode === 'sidebar' || mode === 'pointer' || mode === 'number';
+        if (mode === 'pending note') {
+          await activate('[data-review-comment-button]');
+          const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+          await typeDraft(note, 'This is still being drafted');
+          note.setSelectionRange(2, 7);
+          act(() => element('.session-row[data-session-id="' + SESSION_ID + '"]').focus());
+          await choose(SESSION_ID);
+          expect(document.activeElement).toBe(note);
+          expect([note.selectionStart, note.selectionEnd]).toEqual([2, 7]);
+          await shortcut('1', 'Digit1');
+          await flushTimer();
+          expect(state()).toEqual(['open', 'review', 'false']);
+          expect(element('[data-review-comment-input]')).toBe(note);
+          expect(note.value).toBe('This is still being drafted');
+          expect(unread()).toEqual([SESSION_ID, SESSION_ID_2]);
+          return;
+        }
+        if (mode === 'sidebar') await choose(SESSION_ID);
+        else if (mode === 'pointer') await act(async () => {
+          const row = element('.session-row[data-session-id="' + SESSION_ID + '"]');
+          row.focus();
+          row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+        });
+        else if (mode === 'number') await shortcut('1', 'Digit1');
+        else if (mode === 'widen') await resize(1101);
+        else await activate('[data-dock-close]');
+        await flushTimer();
+        expect(element('.workbench-scroll').closest('[inert]')).toBeNull();
+        expect(state()).toEqual([mode === 'widen' ? 'open' : 'closed', tab, 'false']);
+        if (deliberate) {
+          expect(document.activeElement).toBe(element('.composer-input'));
+          expect(readChatDocks()).toEqual([remembered]);
+        }
+        if (mode === 'refocus') {
+          expect(unread()).toEqual([SESSION_ID, SESSION_ID_2]);
+          await act(async () => { window.dispatchEvent(new Event('focus')); });
+          await flushTimer();
+        }
+        expect(unread().includes(SESSION_ID_2)).toBe(true);
+        expect(unread().includes(SESSION_ID)).toBe(mode === 'peer' || mode === 'manual');
+        expect(native.invoke.mock.calls.some(([name]) =>
+          ['load_session', 'open_session_anywhere', 'send_prompt', 'delete_session', 'cancel_turn'].includes(name))).toBe(false);
+      } finally {
+        focus.mockRestore();
+      }
+    });
 
   it('keeps the shared Files tab and ignores old per-chat preferences by default', async () => {
     writeChatDocks([{ workspace, session: SESSION_ID_2, tab: 'review', open: true }]);

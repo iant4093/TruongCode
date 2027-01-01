@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import type { FileSymbols, PermissionRequest, WorkspaceFileContent } from '../contract';
-import { fileOutline, outlineError, outlineReadApproval, validOutlineTicket } from '../lib/fileOutline';
+import { definitionError, fileOutline, outlineError, outlineReadApproval, validOutlineTicket } from '../lib/fileOutline';
 
 const content = 'class Example {\r\nα🕊z\r\nlast\n';
 const file: WorkspaceFileContent = {
@@ -66,4 +66,18 @@ it('validates opaque tickets and allowlists only fixed native errors', () => {
   for (const reason of [refused + ' PRIVATE', new Error('PRIVATE'), { toString: () => 'PRIVATE' }]) {
     expect(outlineError(reason)).toBe('Could not load file symbols. Refresh this file and try again.');
   }
+});
+
+it('offers manual startup recovery only for a recognized language server failure', () => {
+  const reason = 'The configured language server is unavailable.';
+  expect(outlineError(reason)).toContain('“Load file symbols”');
+  for (const [kind, action] of [
+    ['definition', 'Find definitions'], ['references', 'Find references'], ['implementation', 'Find implementations'],
+  ] as const) {
+    expect(definitionError(reason, kind)).toContain('“' + action + '”');
+    expect(definitionError(reason + '/private', kind)).not.toMatch(/private|installed/);
+    expect(definitionError('The language server did not respond in time.', kind)).not.toContain('installed');
+  }
+  expect(outlineError(reason + '/private')).not.toMatch(/private|installed/);
+  expect(outlineError('Reading this file for a symbol lookup was not approved.')).not.toContain('installed');
 });

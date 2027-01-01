@@ -404,3 +404,72 @@ fn named_lineage_uses_one_local_snapshot_and_never_reads_transcript_text() {
         read_session_lineage(&path, src.id, HERE).unwrap().unwrap()
     );
 }
+
+#[test]
+fn prompt_cache_group_uses_only_the_immediate_local_source_or_worker_parent() {
+    let db = SqliteRepository::open_in_memory().unwrap();
+    let (root, _) = source(&db, None);
+    let (other, _) = source(&db, None);
+    let copy = db
+        .fork_session_copy(&root, "copy", None, false)
+        .unwrap()
+        .session;
+    let leaf = db
+        .fork_session_copy(&copy, "leaf", None, false)
+        .unwrap()
+        .session;
+    let (child, _) = source(&db, Some(copy.id));
+    let (worker, _) = source(&db, Some(child.id));
+    for (id, owner) in [
+        (root.id, root.id),
+        (other.id, other.id),
+        (copy.id, root.id),
+        (leaf.id, copy.id),
+        (child.id, copy.id),
+        (worker.id, child.id),
+    ] {
+        assert_eq!(db.prompt_cache_group(id, HERE), Some(owner));
+        assert_eq!(db.prompt_cache_group(id, OTHER), None);
+        assert_eq!(db.prompt_cache_group(id, " "), None);
+    }
+    assert_eq!(db.prompt_cache_group(Uuid::nil(), HERE), None);
+    assert_eq!(db.prompt_cache_group(Uuid::new_v4(), HERE), None);
+    db.move_session_to_workspace(root.id, OTHER).unwrap();
+    assert_eq!(db.prompt_cache_group(copy.id, HERE), Some(copy.id));
+    assert_eq!(db.prompt_cache_group(root.id, HERE), None);
+    assert_eq!(db.prompt_cache_group(root.id, OTHER), Some(root.id));
+    db.move_session_to_workspace(root.id, HERE).unwrap();
+    assert_eq!(db.prompt_cache_group(copy.id, HERE), Some(root.id));
+    db.delete_workspace_session_tree(root.id, HERE).unwrap();
+    assert_eq!(db.prompt_cache_group(copy.id, HERE), Some(copy.id));
+    assert_eq!(db.prompt_cache_group(leaf.id, HERE), Some(copy.id));
+}
+
+#[test]
+fn prompt_cache_group_refuses_missing_and_invalid_worker_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = SqliteRepository::open(&path).unwrap();
+    let (root, _) = source(&db, None);
+    let (child, _) = source(&db, Some(root.id));
+    let sql = Connection::open(&path).unwrap();
+    sql.execute(
+        "UPDATE sessions SET workspace_path=?1 WHERE id=?2",
+        [OTHER, &root.id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(db.prompt_cache_group(child.id, HERE), None);
+    sql.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for value in [
+        child.id.to_string(),
+        Uuid::new_v4().to_string(),
+        "invalid".into(),
+    ] {
+        sql.execute(
+            "UPDATE sessions SET parent_id=?1 WHERE id=?2",
+            [value, child.id.to_string()],
+        )
+        .unwrap();
+        assert_eq!(db.prompt_cache_group(child.id, HERE), None);
+    }
+}

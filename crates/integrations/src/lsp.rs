@@ -9,15 +9,12 @@
 //!
 //! ## Behaviour
 //!
-//! * **Lazy start** — nothing is spawned until the first diagnostics request for
-//!   a language; that language's server is initialized once (`initialize`
-//!   request with `rootUri` and client capabilities, then the `initialized`
-//!   notification). A server is never restarted after it fails or exits.
-//! * **Missing binary** — if the server command cannot be spawned, or
-//!   initialization fails/times out, that language is silently disabled for the
-//!   lifetime of the manager and `diagnostics` returns an empty vector. The
-//!   failure is logged through `tracing` at `debug` level; nothing is printed to
-//!   stdout and nothing panics.
+//! * **Lazy start** — start one server on first use of a language. Diagnostics
+//!   and tool requests never restart a failed process. A user who confirms
+//!   a fresh preview can retry startup for that language once per action.
+//! * **Missing binary** — a failed start, exit or initialization timeout
+//!   returns empty diagnostics. Only an explicit preview may recover it.
+//!   Failures are logged through `tracing` at `debug` level.
 //! * **Document sync** — only regular UTF-8 documents up to 2 MiB inside the
 //!   pinned workspace are shared (the starting directory for a rootless
 //!   session). The current file content is read from disk on every
@@ -442,8 +439,8 @@ enum Slot {
     Idle,
     /// A live, initialized server session.
     Running(Arc<ServerSession>),
-    /// The language is permanently disabled (spawn/init failure, server exit,
-    /// or shutdown).
+    /// Disabled after startup failure or exit until a new user-approved
+    /// preview. Shutdown permanently closes every slot.
     Unavailable,
 }
 
@@ -563,6 +560,7 @@ impl LspManager {
     /// different revision even if it changed during server initialization.
     /// The path must be canonical. Preview text is only a comparison target,
     /// never a replacement for the bytes read from the guarded file.
+    /// Only call on a manual request. This may retry a failed server.
     pub async fn preview_symbols(
         &self,
         path: &Path,
@@ -597,7 +595,8 @@ impl LspManager {
     }
 
     /// Look up definitions, implementations or references for an approved
-    /// preview. Recheck the exact revision before synchronizing the document,
+    /// preview. A fresh manual request may retry a failed server.
+    /// Recheck the exact revision before synchronizing the document,
     /// even if the server starts while the file changes. Destinations still
     /// require separate authorization via [`PendingLocations::approved`].
     pub async fn preview_locations(
@@ -669,10 +668,7 @@ impl LspManager {
                 return Err(NavigationError::Changed);
             }
         }
-        let session = self
-            .session(language, &document)
-            .await
-            .ok_or(NavigationError::Unavailable)?;
+        let session = self.session(language, &document, expected).await?;
         let result = session
             .navigate(&document, language_id, expected, query, root)
             .await;
@@ -687,11 +683,23 @@ impl LspManager {
         &self,
         language: Language,
         document: &document::Document,
-    ) -> Option<Arc<ServerSession>> {
-        let slot_mutex = self.slots.get(&language)?;
-        let mut guard = slot_mutex.lock().await;
+        approved_preview: Option<&str>,
+    ) -> Result<Arc<ServerSession>, NavigationError> {
+        let slot_mutex = self
+            .slots
+            .get(&language)
+            .ok_or(NavigationError::Unsupported)?;
+        // A concurrent caller can share a successful start. Never let
+        // queued requests immediately repeat a failed initialization.
+        let (mut guard, may_retry) = match slot_mutex.try_lock() {
+            Ok(slot) => (
+                slot,
+                approved_preview.is_some() && self.config.navigation_enabled,
+            ),
+            Err(_) => (slot_mutex.lock().await, false),
+        };
         if self.closed.load(Ordering::Acquire) {
-            return None;
+            return Err(NavigationError::Unavailable);
         }
         enum SlotAction {
             Reuse(Arc<ServerSession>),
@@ -702,31 +710,38 @@ impl LspManager {
         let action = match &*guard {
             Slot::Running(session) if session.is_alive() => SlotAction::Reuse(session.clone()),
             Slot::Running(session) => SlotAction::Retire(session.clone()),
+            Slot::Unavailable if may_retry => SlotAction::Start,
             Slot::Unavailable => SlotAction::Disabled,
             Slot::Idle => SlotAction::Start,
         };
         match action {
-            SlotAction::Reuse(session) => return Some(session),
-            SlotAction::Disabled => return None,
+            SlotAction::Reuse(session) => return Ok(session),
+            SlotAction::Disabled => return Err(NavigationError::Unavailable),
             SlotAction::Retire(session) => {
                 *guard = Slot::Unavailable;
-                drop(guard);
-                tracing::debug!(language = %language, "language server is no longer alive; disabling diagnostics");
+                tracing::debug!(language = %language, "retiring stopped language server");
                 session.abort().await;
-                return None;
+                if !may_retry {
+                    return Err(NavigationError::Unavailable);
+                }
             }
             SlotAction::Start => {}
         }
 
         let Some(server) = self.config.servers.get(&language) else {
             *guard = Slot::Unavailable;
-            return None;
+            return Err(NavigationError::Unavailable);
         };
         // Only a cold server needs a preflight read. An invalid first
         // document must not start the server or permanently disable it.
-        document.read().await?;
+        {
+            let text = document.read().await.ok_or(NavigationError::Document)?;
+            if approved_preview.is_some_and(|expected| text != expected) {
+                return Err(NavigationError::Changed);
+            }
+        }
         if self.is_closed() {
-            return None;
+            return Err(NavigationError::Unavailable);
         }
         match ServerSession::start(language, server, &self.config, &self.transport).await {
             Ok(session) => {
@@ -736,14 +751,14 @@ impl LspManager {
                 // we return; diagnostics on the new session then observe
                 // `alive == false` and return empty.
                 if self.closed.load(Ordering::Acquire) {
-                    return None;
+                    return Err(NavigationError::Unavailable);
                 }
-                Some(session)
+                Ok(session)
             }
             Err(error) => {
                 tracing::debug!(language = %language, error = %error, "language server unavailable; disabling diagnostics for this language");
                 *guard = Slot::Unavailable;
-                None
+                Err(NavigationError::Unavailable)
             }
         }
     }
@@ -803,7 +818,7 @@ impl LspClient for LspManager {
         let Some(document) = document::Document::resolve(root, path).await else {
             return Vec::new();
         };
-        let Some(session) = self.session(language, &document).await else {
+        let Ok(session) = self.session(language, &document, None).await else {
             return Vec::new();
         };
         let diagnostics = session.diagnostics(&document, language_id).await;
@@ -811,5 +826,51 @@ impl LspClient for LspManager {
             self.retire(language, &session).await;
         }
         diagnostics
+    }
+}
+
+#[cfg(test)]
+mod preview_gate_tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    struct NoStart;
+    impl LspTransport for NoStart {
+        fn connect(&self, _: Language, _: &LspServerConfig) -> std::io::Result<LspConnection> {
+            panic!("no second attempt was authorized")
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_preview_observes_failed_start_and_rechecks_disk_before_an_explicit_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("lib.rs");
+        let original = "fn original() {}";
+        std::fs::write(&file, original).unwrap();
+        let mut config = LspConfig::default().with_root(&root);
+        config.navigation_enabled = true;
+        let manager = LspManager::with_transport(config, Arc::new(NoStart));
+        let document = document::Document::resolve(&root, &file).await.unwrap();
+        let mut start = manager.slots[&Language::Rust].lock().await;
+        let mut queued = std::pin::pin!(manager.session(Language::Rust, &document, Some(original)));
+        // Poll to the contended slot instead of depending on task scheduling.
+        assert!(queued
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        *start = Slot::Unavailable;
+        drop(start);
+        assert!(matches!(queued.await, Err(NavigationError::Unavailable)));
+        std::fs::write(&file, "fn replacement() {}").unwrap();
+        assert!(matches!(
+            manager
+                .session(Language::Rust, &document, Some(original))
+                .await,
+            Err(NavigationError::Changed)
+        ));
+        assert!(manager.diagnostics(&file).await.is_empty());
+        manager.shutdown().await;
     }
 }

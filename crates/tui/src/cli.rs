@@ -68,7 +68,8 @@
 //!
 //! Exit codes for `run`: `0` success (`Completed` / `MaxSteps`), `1` runtime /
 //! provider / config / auth errors or unanswered MCP forms, `2` permission denied,
-//! `130` cancelled by Ctrl+C, `143` cancelled by SIGTERM on Unix.
+//! `124` cancelled by the run timeout, `130` cancelled by Ctrl+C,
+//! `143` cancelled by SIGTERM on Unix.
 //! With `--on-denial continue` a completed reply can exit `0` after a
 //! denial. The action remains blocked and the warning goes to stderr.
 //!
@@ -100,7 +101,7 @@ use tokio::sync::broadcast;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use opencode_core::agent::{TaskTextCheck, TurnOutcome, UserAttachment};
+use opencode_core::agent::{AuxiliaryTotals, TaskTextCheck, TurnOutcome, UserAttachment};
 use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::{ModelCatalog, ModelSpec, ProviderSpec};
@@ -320,7 +321,7 @@ pub enum Command {
     /// Inspect local paths, configuration sources and agents without starting a server.
     #[command(subcommand)]
     Debug(debug::DebugCommand),
-    /// Check workspace, config, model/provider, storage and MCP configuration (offline).
+    /// Check workspace, model, storage, language routes and MCP configuration offline.
     Doctor(DoctorArgs),
     /// Check for or install a signed standalone CLI release.
     Upgrade(distribution::UpgradeArgs),
@@ -500,6 +501,15 @@ pub struct RunArgs {
     /// provider retries and auxiliary requests such as titles and summaries.
     #[arg(long, visible_alias = "steps", value_name = "N")]
     pub max_steps: Option<std::num::NonZeroU32>,
+    /// Cancel this turn after 1–86400 seconds (exit 124).
+    ///
+    /// Starts after reading the prompt and opening the session. Includes
+    /// model requests, retries, approvals, tools and --wait-for-jobs waits.
+    /// Cancellation is cooperative. Cleanup may take longer, and completed
+    /// edits and provider charges remain. A finished reply is kept even if
+    /// its optional title request times out. Omit for no turn deadline.
+    #[arg(long, value_name="SECONDS",value_parser=clap::value_parser!(u32).range(1..=86400))]
+    pub timeout: Option<u32>,
     /// Keep this run open for its own background jobs.
     ///
     /// Allow follow-up model calls within --max-steps to use completed
@@ -1590,6 +1600,15 @@ impl RunArgs {
     }
 
     fn validate_launch(&self) -> Result<Option<CliMode>, FlagError> {
+        if self
+            .timeout
+            .is_some_and(|seconds| !(1..=86400).contains(&seconds))
+        {
+            return Err(FlagError::new(
+                "timeout",
+                "--timeout must be between 1 and 86400 seconds.",
+            ));
+        }
         if self.retry_interrupted
             && (self.format != Some(RunFormat::Final) || self.output_schema.is_some() || self.json)
         {
@@ -2668,13 +2687,35 @@ async fn execute_run(
     );
     let turn = async {
         let prompt = args.prompt.join(" ");
-        let result = if args.fast {
-            Box::pin(runner.run_turn_with_fast_mode(&prompt, attachments)).await
-        } else {
-            Box::pin(runner.run_turn_with_attachments(&prompt, attachments)).await
+        let run = async {
+            if args.fast {
+                Box::pin(runner.run_turn_with_fast_mode(&prompt, attachments)).await
+            } else {
+                Box::pin(runner.run_turn_with_attachments(&prompt, attachments)).await
+            }
+        };
+        // Time only the active turn. A slow reader draining the final
+        // events must not turn a completed answer into a timeout.
+        tokio::pin!(run);
+        let (result, expired) = match args.timeout {
+            Some(seconds) => {
+                let limit = std::time::Duration::from_secs(u64::from(seconds));
+                match tokio::time::timeout(limit, &mut run).await {
+                    Ok(result) => (result, None),
+                    Err(_) => {
+                        // Keep the pinned future alive to record interrupted
+                        // tools, usage and the ordinary terminal event. A
+                        // signal that arrived first keeps its exit status.
+                        let expired = (!runner.is_cancelled()).then_some(seconds);
+                        runner.cancel();
+                        (run.await, expired)
+                    }
+                }
+            }
+            None => (run.await, None),
         };
         turn_done.notify_one();
-        result
+        (result, expired)
     };
     let execution = async { tokio::join!(turn, printer) };
     #[cfg(unix)]
@@ -2692,6 +2733,7 @@ async fn execute_run(
     };
     #[cfg(not(unix))]
     let ((turn_result, print_result), terminated) = (execution.await, false);
+    let (turn_result, expired) = turn_result;
     // Even a failed launch without a terminal event must leave a clean line.
     renderer.waiting = None;
     ctrl_c.abort();
@@ -2755,6 +2797,9 @@ async fn execute_run(
 
     let denied = runtime.permission_tracker.is_denied();
     let code = runtime::exit_code_for(&outcome, denied);
+    let timeout = expired
+        .filter(|_| code == runtime::EXIT_CANCELLED)
+        .map(|seconds| format!("Run timed out after {seconds}s."));
     // This changes only the final status. Keep the actual denial in tool
     // receipts, human summaries and any success-only delivery decisions.
     let continued = code == EXIT_PERMISSION_DENIED
@@ -2769,6 +2814,12 @@ async fn execute_run(
     // A model may recover from the tool error and complete its turn. Keep
     // the genuine events, but do not deliver a successful final answer.
     let input_failed = code == EXIT_SUCCESS && unanswered;
+    if !json {
+        // Each CLI invocation owns a fresh runner. Its store also receives
+        // usage from bound turns and worker requests, including the optional
+        // title after TurnFinished. Do not infer totals from session dates.
+        renderer.coverage.additional = runner.config().store.auxiliary_totals();
+    }
     progress(renderer.finish(&outcome, denied, input_failed))?;
     if code == EXIT_SUCCESS && !unanswered && output.requested() {
         if let Err(error) = output.deliver(&runtime.repository, &outcome, json) {
@@ -2783,11 +2834,15 @@ async fn execute_run(
         renderer.summary(io::stderr().lock(), &outcome, denied, input_failed)?;
     }
     if let Some(stream) = &mut renderer.opencode {
-        progress(stream.finish(
-            &mut io::stdout().lock(),
-            outcome.reason,
-            denied && !continued,
-        ))?;
+        if let Some(message) = &timeout {
+            progress(stream.fail(&mut io::stdout().lock(), "interrupted", message))?;
+        } else {
+            progress(stream.finish(
+                &mut io::stdout().lock(),
+                outcome.reason,
+                denied && !continued,
+            ))?;
+        }
     }
     if input_failed {
         if let Some(stream) = &renderer.opencode {
@@ -2795,6 +2850,10 @@ async fn execute_run(
         }
         eprintln!("error: {}", mcp_input::MESSAGE);
         return Ok(EXIT_ERROR);
+    }
+    if let Some(message) = timeout {
+        eprintln!("{message}");
+        return Ok(124);
     }
     if terminated && code == runtime::EXIT_CANCELLED {
         return Ok(143);
@@ -2988,6 +3047,9 @@ impl ReasoningOutput {
 /// on the same bus, so their receipts cannot close a gap in the parent turn.
 #[derive(Default)]
 struct RunCoverage {
+    additional: AuxiliaryTotals,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
     parent_receipts: u64,
     workers: bool,
     unpriced: bool,
@@ -3237,6 +3299,14 @@ impl EventRenderer {
                 self.output_tokens = self
                     .output_tokens
                     .saturating_add(u64::from(usage.output_tokens));
+                self.coverage.cache_read_tokens = self
+                    .coverage
+                    .cache_read_tokens
+                    .saturating_add(u64::from(usage.cache_read_tokens));
+                self.coverage.cache_write_tokens = self
+                    .coverage
+                    .cache_write_tokens
+                    .saturating_add(u64::from(usage.cache_write_tokens));
                 self.coverage.missing_tokens |= *usage == opencode_core::TokenUsage::default();
                 if cost_usd.is_finite() && *cost_usd > 0.0 {
                     self.cost_usd += *cost_usd;
@@ -3304,37 +3374,68 @@ impl EventRenderer {
         } else {
             stop_reason_label(outcome.reason)
         };
-        let incomplete =
-            self.coverage.lagged || self.coverage.parent_receipts != u64::from(outcome.steps);
-        let mut amount = if !self.cost_usd.is_finite() {
+        let extra = &self.coverage.additional;
+        let input = self.input_tokens.saturating_add(extra.input_tokens);
+        let output = self.output_tokens.saturating_add(extra.output_tokens);
+        let cost = self.cost_usd + extra.cost_usd;
+        let unpriced = self.coverage.unpriced || extra.unpriced;
+        let incomplete = extra.incomplete
+            || self.coverage.lagged
+            || self.coverage.parent_receipts != u64::from(outcome.steps);
+        let mut amount = if !cost.is_finite() {
             "cost unavailable".into()
-        } else if self.cost_usd == 0.0 {
+        } else if cost == 0.0 {
             "cost unreported".into()
         } else {
-            stats::recorded_amount(self.cost_usd)
+            stats::recorded_amount(cost)
         };
-        if self.cost_usd.is_finite()
-            && self.cost_usd > 0.0
-            && (incomplete || self.coverage.unpriced)
-        {
+        if cost.is_finite() && cost > 0.0 && (incomplete || unpriced) {
             amount.push_str(" (partial)");
         }
-        if self.coverage.unpriced {
+        if unpriced {
             amount.push_str(" | pricing unconfirmed");
         }
         if incomplete {
             amount.push_str(" | usage incomplete");
-        } else if self.coverage.missing_tokens {
+        } else if self.coverage.missing_tokens || extra.missing_tokens {
             amount.push_str(" | token counts incomplete");
         }
-        if self.coverage.workers {
+        if self.coverage.workers || extra.workers {
             amount.push_str(" | tokens and cost include workers");
+        }
+        let read = self
+            .coverage
+            .cache_read_tokens
+            .saturating_add(extra.cache_read_tokens);
+        let written = self
+            .coverage
+            .cache_write_tokens
+            .saturating_add(extra.cache_write_tokens);
+        // These are separate counters. Some adapters include cache hits
+        // in input and others report only uncached input.
+        if read > 0 || written > 0 {
+            amount.push_str(&format!(" | cache tokens {read} read / {written} written"));
+        }
+        let mut link = " | includes ";
+        for (count, one, many) in [
+            (extra.titles, "title request", "title requests"),
+            (extra.summaries, "summary", "summaries"),
+            (extra.asides, "side question", "side questions"),
+            (extra.goal_checks, "goal check", "goal checks"),
+        ] {
+            if count > 0 {
+                amount.push_str(&format!(
+                    "{link}{count} {}",
+                    if count == 1 { one } else { many }
+                ));
+                link = ", ";
+            }
         }
         let permission = if denied { " | permission denied" } else { "" };
         writeln!(
             out,
             "session {} | {reason} | {} steps | {} in / {} out tokens | {amount}{permission}",
-            outcome.session_id, outcome.steps, self.input_tokens, self.output_tokens
+            outcome.session_id, outcome.steps, input, output
         )?;
         out.flush()
     }
@@ -5351,6 +5452,49 @@ mod event_tests {
         let line = String::from_utf8(out).unwrap();
         assert!(!line.contains("hidden-model") && !line.contains("$123"));
         line
+    }
+
+    #[test]
+    fn run_summary_includes_extra_requests_without_filling_a_missing_parent_step() {
+        let id = Uuid::new_v4();
+        let mut report = EventRenderer::new(false);
+        let mut first = summary_step(id, 7, 0.125);
+        if let AgentEvent::StepFinished { usage, .. } = &mut first {
+            usage.cache_read_tokens = 5;
+            usage.cache_write_tokens = 3;
+        }
+        report.handle_for_turn(&first, id).unwrap();
+        report.coverage.additional = AuxiliaryTotals {
+            titles: 1,
+            summaries: 2,
+            goal_checks: 1,
+            asides: 1,
+            input_tokens: 15,
+            output_tokens: 3,
+            cache_read_tokens: 10,
+            cache_write_tokens: 4,
+            cost_usd: 0.25,
+            workers: true,
+            ..Default::default()
+        };
+        let line = summary_line(&report, id, 2);
+        assert!(line.contains("2 steps | 22 in / 10 out tokens | $0.375000 (partial)"));
+        assert!(
+            line.contains("usage incomplete") && line.contains("tokens and cost include workers")
+        );
+        assert!(line.contains("cache tokens 15 read / 7 written"));
+        assert!(
+            line.contains("includes 1 title request, 2 summaries, 1 side question, 1 goal check")
+        );
+        let complete = summary_line(&report, id, 1);
+        assert!(!complete.contains("partial") && !complete.contains("incomplete"));
+        report.coverage.additional.incomplete = true;
+        assert!(summary_line(&report, id, 1).contains("usage incomplete"));
+        report.coverage.additional.incomplete = false;
+        report.coverage.additional.missing_tokens = true;
+        report.coverage.additional.unpriced = true;
+        let uncertain = summary_line(&report, id, 1);
+        assert!(uncertain.contains("(partial) | pricing unconfirmed | token counts incomplete"));
     }
 
     #[test]

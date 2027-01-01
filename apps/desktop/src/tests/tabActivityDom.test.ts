@@ -257,6 +257,125 @@ describe('completion while the displayed chat is inactive', () => {
   const unread = () => JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY) ?? '{}').unread ?? [];
   const boots = () => host.invoke.mock.calls.filter(([name]) => name === 'bootstrap').length;
 
+  const fullPanel = async () => {
+    await act(async () => {
+      document.querySelector('[data-dock-toggle]')!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, altKey: true }),
+      );
+    });
+    expect(document.querySelector('.has-full-panel')).not.toBeNull();
+  };
+  const showTranscript = () => act(async () => document.querySelector<HTMLButtonElement>('.dock-chat-toggle')!.click());
+
+  it.each(['completed', 'error', 'max_steps', 'cancelled'])(
+    'keeps a covered %s receipt through foreground return until Show chat', async reason => {
+      running = [first.id];
+      await mount();
+      await fullPanel();
+      await windowFocus(false);
+      running = [];
+      await finish(reason, first.id);
+      await windowFocus(true);
+      await act(async () => { vi.advanceTimersByTime(8100); });
+      const cancelled = reason === 'cancelled';
+      expect(unread()).toEqual(cancelled ? [] : [first.id]);
+      expect(current().dataset.unread).toBe(cancelled ? undefined : 'true');
+      expect(current().getAttribute('aria-label')).toBe(cancelled ? 'Current' :
+        reason === 'completed' ? 'Current · Unread' : 'Current · Turn failed · Unread');
+      expect(marker('first')?.dataset.tabStatus).toBe(cancelled || reason === 'completed' ? undefined : 'failed');
+      await showTranscript();
+      expect(document.querySelector('.has-panel-chat')).not.toBeNull();
+      expect(unread()).toEqual([]);
+      expect(marker('first')).toBeNull();
+      expect(composer().value).toBe('Keep this draft');
+    },
+  );
+
+  it.each(['manual', 'peer', 'replacement'])('does not claim a %s mark when exposing covered chat', async mode => {
+    running = [first.id];
+    await mount();
+    if (mode === 'manual') {
+      act(() => document.querySelector<HTMLButtonElement>('.session-header-actions')!.click());
+      act(() => document.querySelector<HTMLButtonElement>('[data-session-action="unread"]')!.click());
+    }
+    await fullPanel();
+    if (mode === 'replacement') {
+      displayed = { ...first, created_at: first.created_at + 10 };
+      sessions = [displayed, task, second];
+    }
+    running = [];
+    await finish('error', first.id);
+    expect(unread()).toEqual([first.id]);
+    if (mode === 'peer') {
+      const key = SESSION_STATE_STORAGE_KEY;
+      const raw = localStorage.getItem(key)!;
+      act(() => {
+        for (const newValue of ['{"unread":[]}', raw]) {
+          const oldValue = localStorage.getItem(key);
+          localStorage.setItem(key, newValue);
+          window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue, storageArea: localStorage }));
+        }
+      });
+    }
+    if (mode === 'replacement') expect(document.querySelector('.has-full-panel')).toBeNull();
+    else await showTranscript();
+    expect(unread()).toEqual([first.id]);
+  });
+
+  it('retains a covered failure on a different tab until its own chat opens', async () => {
+    running = [first.id];
+    await mount();
+    await fullPanel();
+    running = [];
+    await finish('error', first.id);
+    await act(async () => tab('task').click());
+    expect(tab('task').getAttribute('aria-selected')).toBe('true');
+    expect(unread()).toEqual([first.id]);
+    expect(marker('first')?.dataset.tabStatus).toBe('failed');
+    await act(async () => current().click());
+    expect(unread()).toEqual([]);
+    expect(marker('first')).toBeNull();
+  });
+
+  it('releases a covered mark after the next confirmed turn on the same hidden chat', async () => {
+    running = [first.id];
+    await mount();
+    await fullPanel();
+    running = [];
+    await finish('completed', first.id);
+    expect(unread()).toEqual([first.id]);
+    running = [first.id];
+    await emit({
+      type: 'external_prompt', session_id: first.id, workspace_path: '/work/demo',
+      message_id: '77777777-1111-4010-8010-888888888888', text: 'Another request',
+    });
+    expect(current().dataset.busy).toBe('true');
+    running = [];
+    await finish('error', first.id);
+    expect(unread()).toEqual([first.id]);
+    expect(marker('first')?.dataset.tabStatus).toBe('failed');
+    await showTranscript();
+    expect(unread()).toEqual([]);
+  });
+
+  it.each(['reselect', 'background'])('waits for a visible foreground transcript after %s', async mode => {
+    running = [first.id];
+    await mount();
+    await fullPanel();
+    running = [];
+    await finish('completed', first.id);
+    if (mode === 'reselect') await act(async () => current().click());
+    else await windowFocus(false);
+    expect(unread()).toEqual([first.id]);
+    await showTranscript();
+    expect(document.querySelector('.has-panel-chat')).not.toBeNull();
+    if (mode === 'background') {
+      expect(unread()).toEqual([first.id]);
+      await windowFocus(true);
+    }
+    expect(unread()).toEqual([]);
+  });
+
   it.each(['late blur', 'stale focus', 'hidden without blur'])(
     'keeps an active reply unread after %s until the page is actually in front', async cause => {
       const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);

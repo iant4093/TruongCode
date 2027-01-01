@@ -18,7 +18,10 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { FileDiff, FolderTree, Globe2, MessageSquare, Minimize2, Rows2, Wrench, X } from 'lucide-react';
+import {
+  FileDiff, FolderTree, Globe2, MessageSquare, MessageSquareDot, MessageSquareExclamationPoint, Minimize2, Rows2, Wrench, X,
+} from 'lucide-react';
+import { watchVisibility, windowVisible } from '../lib/visibility';
 import {
   DEFAULT_WORKSPACE_DOCK_WIDTH,
   MIN_WORKSPACE_DOCK_WIDTH,
@@ -61,7 +64,10 @@ export interface WorkspaceDockProps {
     shortcut: string;
     aria?: string;
     activity: ReactNode;
-    chat?: { label: string; shown: boolean; disabled: boolean; onToggle: () => void; shortcut: string; aria?: string };
+    chat?: {
+      label: string; shown: boolean; disabled: boolean; onToggle: () => void;
+      shortcut: string; aria?: string; reply?: 'unread' | 'failed';
+    };
   };
   /** A recalled panel must not take focus from the destination chat. */
   chatScope?: string;
@@ -118,6 +124,27 @@ function useResizeCleanup(open: boolean, expanded: boolean, viewport: number, ro
   return cleanup;
 }
 
+// A completion can remain unread through a blur. Unlike a transient
+// activity label, its indicator returns when the window is visible again.
+function usePanelForeground(active: boolean) {
+  const [foreground, setForeground] = useState(false);
+  useLayoutEffect(() => {
+    if (!active) return;
+    const refresh = () => setForeground(windowVisible() && document.hasFocus());
+    const blur = () => setForeground(false);
+    refresh();
+    const stop = watchVisibility(refresh);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('blur', blur);
+    return () => {
+      stop();
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('blur', blur);
+    };
+  }, [active]);
+  return foreground;
+}
+
 export function WorkspaceDock({
   open,
   tab,
@@ -148,6 +175,10 @@ export function WorkspaceDock({
   // re-renders while the user resizes. The value is persisted on commit.
   const [width, setWidth] = useState<number>(() => readWorkspaceDockWidth());
   const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const foreground = usePanelForeground(!!fullPanel);
+  const reply = foreground && !fullPanel?.chat?.shown ? fullPanel?.chat?.reply : undefined;
+  const note = reply === 'failed' ? 'Turn failed · Unread' : reply === 'unread' ? 'Unread response' : undefined;
+  const ChatIcon = reply === 'failed' ? MessageSquareExclamationPoint : reply === 'unread' ? MessageSquareDot : MessageSquare;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const { viewport, room, scale, height } = useWorkspaceDockLayout(rootRef, 'dock', open);
   const effectiveWidth = clampWorkspaceDockWidth(dragWidth ?? width, viewport, room);
@@ -484,14 +515,16 @@ export function WorkspaceDock({
                 <button type="button" className="button button-quiet dock-chat-toggle"
                   aria-label={fullPanel.chat.label} aria-expanded={fullPanel.chat.shown} aria-controls="workspace-transcript"
                   aria-keyshortcuts={fullPanel.chat.aria} disabled={fullPanel.chat.disabled}
-                  title={fullPanel.chat.label + (fullPanel.chat.shortcut ? ' (' + fullPanel.chat.shortcut + ')' : '')}
+                  aria-description={note} data-panel-reply={reply}
+                  title={fullPanel.chat.label + (note ? ' · ' + note : '') +
+                    (fullPanel.chat.shortcut ? ' (' + fullPanel.chat.shortcut + ')' : '')}
                   onClick={event => {
                     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
                         !event.currentTarget.isConnected || event.currentTarget.closest('[hidden], [inert]')) return;
                     event.currentTarget.focus({ preventScroll: true });
                     fullPanel.chat?.onToggle();
                   }}>
-                  <MessageSquare size={14} aria-hidden="true" />
+                  <ChatIcon size={14} aria-hidden="true" />
                   <span>{fullPanel.chat.label}</span>
                 </button>
               )}

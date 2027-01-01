@@ -6899,3 +6899,473 @@ it('retires the tab to source shortcut while a new read, Find or a nested file p
   expect(document.activeElement).toBe(fileTabCursor().row(1));
   expect(bridge.read.mock.calls).toEqual([[saved.active], ['2']]);
 });
+
+async function fileSearchDraft() {
+  const original = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((cmd, args) => cmd === 'search_workspace_files' ?
+    Promise.resolve(treeListing([snapPath, otherSource]).files) : original(cmd, args));
+  await mount('Files');
+  const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  act(() => field.focus());
+  typeDraft(field, 'Keep the draft');
+  field.setSelectionRange(1, 9, 'backward');
+  return field;
+}
+
+async function cancelFileSearch(field: HTMLTextAreaElement, target: HTMLInputElement) {
+  expect(document.activeElement).toBe(target);
+  expect(await localKey(target, 'Escape')).toBe(true);
+  await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+  expect(target.isConnected).toBe(false);
+  expect(document.activeElement).toBe(field);
+  expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+    .toEqual(['Keep the draft', 1, 9, 'backward']);
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(bridge.invoke.mock.calls.some(([name]) => /send_prompt|steer|queue/.test(name))).toBe(false);
+}
+
+it.each(['palette', 'commands', 'switcher'] as const)(
+  'transfers the original draft from the %s to Quick Open and back without an incidental read', async origin => {
+    const field = await fileSearchDraft();
+    await pickerKey(origin === 'switcher' ? 'o' : 'k', { shiftKey: origin === 'commands' });
+    const input = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+    expect(document.activeElement).toBe(input);
+    expect(input.getAttribute('aria-keyshortcuts')).toContain('Control+P');
+    await localInput(input, 'notes');
+    input.setSelectionRange(1, 3, 'backward');
+    const mod = { ctrlKey: true, code: 'KeyP' };
+    expect(await localKey(input, 'p', { ...mod, repeat: true })).toBe(true);
+    expect(document.activeElement).toBe(input);
+    expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+      .toEqual(['notes', 1, 3, 'backward']);
+    expect(await localKey(input, 'p', mod)).toBe(true);
+    expect(input.isConnected).toBe(false);
+    const files = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+    expect(files.value).toBe('');
+    expect(container.querySelectorAll('[aria-modal="true"]')).toHaveLength(1);
+    expect(await localKey(files, 'p', { ...mod, repeat: true })).toBe(true);
+    await cancelFileSearch(field, files);
+  },
+);
+
+it('honors reassigned file shortcuts only in the focused root palette, including a cancelled sequence', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: {
+    quickOpen: ['F2 F3', 'F8'], commandPalette: ['Mod+K', 'F2 F4'],
+  } }));
+  const field = await fileSearchDraft();
+  for (const route of [['F2', 'F3'], ['F8']]) {
+    await pickerKey('k');
+    const input = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+    expect(document.activeElement).toBe(input);
+    expect(await localKey(input, 'p', { ctrlKey: true, code: 'KeyP' })).toBe(false);
+    expect(await localKey(input, 'F2')).toBe(true);
+    const hint = () => container.querySelector('.shortcut-sequence-hint')?.textContent;
+    expect(hint()).toContain('F3');
+    expect(hint()).not.toContain('F4');
+    expect(await localKey(input, 'F4')).toBe(false);
+    expect(await localKey(input, 'F2')).toBe(true);
+    expect(await localKey(input, 'Escape')).toBe(true);
+    expect(hint()).toBeUndefined();
+    expect(document.activeElement).toBe(input);
+    for (const key of route) expect(await localKey(input, key)).toBe(true);
+    expect(input.isConnected).toBe(false);
+    await cancelFileSearch(field, container.querySelector<HTMLInputElement>('.quick-open-input')!);
+  }
+});
+
+it('does not transfer a pending file sequence to a project filter or another modal', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { quickOpen: ['F2 F3', 'F8'] } }));
+  await fileSearchDraft();
+  await pickerKey('o');
+  const input = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+  expect(await localKey(input, 'F2')).toBe(true);
+  expect(await localKey(input, 'o', { code: 'KeyO', ctrlKey: true })).toBe(true);
+  expect(input.getAttribute('aria-label')).toBe('Filter by project name or folder');
+  expect(await localKey(input, 'F3')).toBe(false);
+  expect(await localKey(input, 'F8')).toBe(false);
+  expect(document.activeElement).toBe(input);
+  expect(await localKey(input, 'Escape')).toBe(true);
+  expect(await localKey(input, 'F2')).toBe(true);
+  const request = { id: 'prompt', action: 'read', target: snapPath, session_id: SESSION_ID } as const;
+  await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request } }));
+  await localKey(input, 'F3');
+  await localKey(input, 'F8');
+  expect(container.querySelector('.quick-open-input, .file-viewer-layer')).toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+});
+
+it.each([
+  ['k', false, 'Command palette'], ['p', true, 'Command palette'], ['k', true, 'Commands'],
+  ['o', false, 'Quick switcher'], ['o', true, 'Projects'],
+] as const)('transfers workspace file search to %s (shift %s) and restores the original editor from %s',
+  async (letter, shiftKey, title) => {
+    const field = await fileSearchDraft();
+    await pickerKey('p');
+    const input = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+    await localInput(input, 'notes');
+    input.setSelectionRange(1, 3, 'backward');
+    const route = { ctrlKey: true, shiftKey, code: 'Key' + letter.toUpperCase() };
+    expect(await localKey(input, letter, { ...route, repeat: true })).toBe(true);
+    expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+      .toEqual(['notes', 1, 3, 'backward']);
+    expect(await localKey(input, letter, route)).toBe(true);
+    expect(input.isConnected).toBe(false);
+    const search = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+    expect(search.value).toBe('');
+    expect(search.closest('[role=dialog]')?.getAttribute('aria-label')).toBe(title);
+    expect(container.querySelectorAll('[aria-modal=true]')).toHaveLength(1);
+    expect(await localKey(search, letter, { ...route, repeat: true })).toBe(true);
+    await cancelFileSearch(field, search);
+  },
+);
+
+it('preserves one original focus target across repeated search mode switches and independent custom prefixes', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: {
+    quickOpen: ['F2 F3', 'F8'], commandPalette: ['F2 F4', 'F7 F9'], searchCommands: ['F1'],
+  } }));
+  const field = await fileSearchDraft();
+  const query = () => container.querySelector<HTMLInputElement>('.palette-search-input')!;
+  const press = (key: string) => localKey(query(), key);
+  expect(await localKey(field, 'F8')).toBe(true);
+  const first = query();
+  expect(first.matches('.quick-open-input')).toBe(true);
+  expect(await press('F2')).toBe(true);
+  expect(container.querySelector('.shortcut-sequence-hint')?.textContent).not.toContain('F4');
+  expect(await press('F4')).toBe(false);
+  expect(await press('F6')).toBe(false);
+  expect(document.activeElement).toBe(first);
+  expect(await press('F7')).toBe(true);
+  expect(await press('Escape')).toBe(true);
+  expect(document.activeElement).toBe(first);
+  for (const [route, label] of [
+    [['F7', 'F9'], 'Command palette'], [['F8'], 'Quick open file'],
+    [['F1'], 'Commands'], [['F2', 'F3'], 'Quick open file'],
+  ] as const) {
+    const origin = query();
+    for (const key of route) expect(await press(key), key).toBe(true);
+    expect(origin.isConnected).toBe(false);
+    expect(document.activeElement).toBe(query());
+    expect(query().closest('[role=dialog]')?.getAttribute('aria-label')).toBe(label);
+  }
+  await cancelFileSearch(field, query());
+});
+
+it('blocks global search through a suspended viewer, its file histories or an incomplete key sequence', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { searchCommands: ['F7 F9'] } }));
+  const saved = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const source = container.querySelector('.file-viewer-code')!;
+  const origin = container.querySelector<HTMLButtonElement>('[aria-label="Open another file"]')!;
+  act(() => origin.focus());
+  await activate('[aria-label="Open another file"]');
+  const input = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+  for (const scope of ['workspace', 'open', 'closed']) {
+    expect(container.querySelector<HTMLElement>('[data-file-scope]')!.dataset.fileScope).toBe(scope);
+    expect(await localKey(input, 'k', { ctrlKey: true, code: 'KeyK' })).toBe(false);
+    expect(await localKey(input, 'F7')).toBe(false);
+    expect(await localKey(input, 'F9')).toBe(false);
+    expect(container.querySelector('.shortcut-sequence-hint')).toBeNull();
+    expect(document.activeElement).toBe(input);
+    expect(await localKey(input, 'Tab', { ctrlKey: true })).toBe(true);
+  }
+  expect(await localKey(input, 'Escape')).toBe(true);
+  await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+  expect(document.activeElement).toBe(origin);
+  expect(container.querySelector('.file-viewer-code')).toBe(source);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(saved.active);
+});
+
+it.each([
+  ['p', false, 'Quick open file', 'k', true], ['k', true, 'Commands', 'p', false],
+  ['o', true, 'Projects', 'k', false], ['o', false, 'Quick switcher', 'p', false],
+  ['k', false, 'Command palette', 'o', false],
+] as const)('dismisses the edit menu inside %s (shift %s) before switching away from %s',
+  async (letter, shiftKey, title, shortcut, shifted) => {
+    const field = await fileSearchDraft();
+    await pickerKey(letter, { shiftKey });
+    const bar = () => container.querySelector<HTMLInputElement>('.palette-search-input')!;
+    const input = bar();
+    const mode = () => bar().closest('[role=dialog]')?.getAttribute('aria-label');
+    expect(mode()).toBe(title);
+    await localInput(input, 'notes');
+    input.setSelectionRange(1, 3, 'backward');
+    await act(async () => {
+      input.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const item = document.activeElement as HTMLElement;
+    expect(item.closest('#edit-context-menu')).not.toBeNull();
+    const chord = { ctrlKey: true, code: 'Key' + shortcut.toUpperCase(), shiftKey: shifted };
+    expect(await localKey(item, 'Control', { ctrlKey: true })).toBe(false);
+    if (shifted) expect(await localKey(item, 'Shift', { ctrlKey: true, shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(item);
+    expect(await localKey(item, shortcut, chord)).toBe(true);
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.activeElement).toBe(input);
+    expect(bar()).toBe(input);
+    expect(mode()).toBe(title);
+    expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+      .toEqual(['notes', 1, 3, 'backward']);
+    await localKey(input, shortcut, { ...chord, repeat: true });
+    expect(mode()).toBe(title);
+    expect(document.activeElement).toBe(input);
+    expect(await localKey(input, shortcut, chord)).toBe(true);
+    expect(mode()).toBe(shortcut === 'p' ? 'Quick open file' : shortcut === 'o' ? 'Quick switcher' :
+      shifted ? 'Commands' : 'Command palette');
+    await cancelFileSearch(field, bar());
+  },
+);
+
+it.each(['palette', 'switcher'] as const)('continues the %s file query in Quick Open without reading a file on arrival', async mode => {
+  const field = await fileSearchDraft();
+  const paths = Array.from({ length: 14 }, (_, i) => 'src/atlas' + i + '.rs');
+  let compact = true;
+  const { searches, filterTurn } = watchFilterSearch(() => compact ? paths.slice(0, 8) : paths);
+  await pickerKey(mode === 'palette' ? 'k' : 'o');
+  const input = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+  await filterTurn(() => localInput(input, 'atlas:2:3'));
+  expect(container.querySelectorAll('.palette-file-row')).toHaveLength(8);
+  const more = container.querySelector<HTMLButtonElement>('[data-search-files]')!;
+  expect(more.textContent).toBe('Search in Quick Open');
+  expect(await localKey(input, 'Tab', { shiftKey: true })).toBe(true);
+  expect(document.activeElement).toBe(more);
+  expect(await localKey(more, 'Enter', { repeat: true })).toBe(true);
+  expect(await localKey(more, ' ', { isComposing: true })).toBe(true);
+  expect(document.activeElement).toBe(more);
+  compact = false;
+  await filterTurn(() => activate('[data-search-files]'));
+  const target = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+  expect(target.value).toBe('atlas:2:3');
+  expect(document.activeElement).toBe(target);
+  expect(container.querySelectorAll('.quick-open-row')).toHaveLength(14);
+  expect(searches).toEqual(['atlas', 'atlas']);
+  const calls = bridge.invoke.mock.calls.filter(([name]) => name === 'search_workspace_files').map(([, args]) => args);
+  expect(calls.map(({ limit }) => limit)).toEqual([8, 50]);
+  expect(calls[1].request.consumer).not.toBe(calls[0].request.consumer);
+  expect(calls[1].expectedWorkspace).toBe('/work/demo');
+  expect(bridge.read).not.toHaveBeenCalled();
+  if (mode === 'palette') return cancelFileSearch(field, target);
+  const last = '.quick-open-row[data-path="src/atlas13.rs"]';
+  expect(container.querySelector(last)?.getAttribute('aria-description')).toBe('Line 2, column 3');
+  await activate(last);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(paths[13]);
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Select line 2');
+  await localKey(document.activeElement as HTMLElement, 'Escape');
+  await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+  expect(document.activeElement).toBe(field);
+  expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+    .toEqual(['Keep the draft', 1, 9, 'backward']);
+});
+it.each([true, false])('retires file expansion during a watch refresh, returning only owned focus (%s)', async owned => {
+  let field!: HTMLTextAreaElement;
+  const scheduled = await holdWatchDuring(async () => { field = await fileSearchDraft(); });
+  const paths = Array.from({ length: 8 }, (_, i) => 'src/atlas' + i + '.rs');
+  const { filterTurn, searches } = watchFilterSearch(() => paths);
+  await pickerKey('k');
+  const input = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+  await filterTurn(() => localInput(input, 'atlas:3'));
+  input.setSelectionRange(1, 4, 'backward');
+  const action = container.querySelector<HTMLButtonElement>('[data-search-files]')!;
+  const clear = container.querySelector<HTMLButtonElement>('.palette-clear')!;
+  act(() => {
+    action.focus();
+    action.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    if (!owned) clear.focus();
+  });
+  paths.pop();
+  await changeSource('src/atlas7.rs');
+  expect(scheduled.size).toBeGreaterThan(0);
+  await filterTurn(async () => {
+    await act(async () => { for (const timer of [...scheduled.values()]) timer.run(); });
+  });
+  expect(action.isConnected).toBe(false);
+  act(() => action.click());
+  expect(container.querySelector('.quick-open-input')).toBeNull();
+  expect(document.activeElement).toBe(owned ? input : clear);
+  expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+    .toEqual(['atlas:3', 1, 4, 'backward']);
+  expect(searches).toEqual(['atlas', 'atlas']);
+  act(() => input.focus());
+  await cancelFileSearch(field, input);
+});
+
+it.each(['open', 'dismiss', 'clear'])('keeps Quick Open usable during a pending retry and respects %s', async next => {
+  const field = await fileSearchDraft();
+  await pickerKey('p');
+  const original = bridge.invoke.getMockImplementation()!;
+  let failed!: () => void;
+  let retried!: () => void;
+  let resolve!: (files: ReturnType<typeof treeListing>['files']) => void;
+  const first = new Promise<void>(ack => { failed = ack; });
+  const second = new Promise<void>(ack => { retried = ack; });
+  const pending = new Promise<ReturnType<typeof treeListing>['files']>(finish => { resolve = finish; });
+  let attempts = 0;
+  bridge.invoke.mockImplementation((name, args) => {
+    if (name !== 'search_workspace_files' || args.query !== 'lines') return original(name, args);
+    if (++attempts === 1) {
+      failed();
+      return Promise.reject(new Error('Index unavailable'));
+    }
+    retried();
+    return pending;
+  });
+  const input = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+  await localInput(input, 'lines:2:3');
+  await act(async () => { await first; });
+  input.setSelectionRange(1, 4, 'backward');
+  const button = container.querySelector<HTMLButtonElement>('.quick-open-error button')!;
+  expect(await localKey(input, 'Tab', { shiftKey: true })).toBe(true);
+  expect(document.activeElement).toBe(button);
+  expect(await localKey(button, 'Enter', { repeat: true })).toBe(true);
+  expect(await localKey(button, 'Enter')).toBe(false);
+  act(() => { button.click(); });
+  expect(document.activeElement).toBe(input);
+  expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+    .toEqual(['lines:2:3', 1, 4, 'backward']);
+  await act(async () => { await second; });
+  expect(await localKey(input, 'Enter')).toBe(true);
+  expect(bridge.read).not.toHaveBeenCalled();
+  const clear = container.querySelector<HTMLButtonElement>('.quick-open-clear')!;
+  if (next === 'dismiss') await cancelFileSearch(field, input);
+  if (next === 'clear') act(() => { clear.focus(); });
+  await act(async () => resolve(treeListing([snapPath]).files));
+  const calls = bridge.invoke.mock.calls.filter(([name, args]) =>
+    name === 'search_workspace_files' && args.query === 'lines').map(([, args]) => args);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toMatchObject({
+    expectedWorkspace: '/work/demo', limit: 50,
+    request: { consumer: calls[0].request.consumer, sequence: calls[0].request.sequence + 1 },
+  });
+  expect(bridge.read).not.toHaveBeenCalled();
+  if (next === 'dismiss') {
+    expect(document.activeElement).toBe(field);
+    expect(container.querySelector('.quick-open-panel')).toBeNull();
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'cancel_workspace_file_search')).toBe(true);
+    return;
+  }
+  expect(document.activeElement).toBe(next === 'clear' ? clear : input);
+  if (next === 'clear') {
+    act(() => { input.focus(); });
+    return cancelFileSearch(field, input);
+  }
+  expect(await localKey(input, 'Enter', { repeat: true })).toBe(true);
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(await localKey(input, 'Enter')).toBe(true);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Select line 2');
+  await localKey(document.activeElement as HTMLElement, 'Escape');
+  await act(async () => { await new Promise<void>(done => requestAnimationFrame(() => done())); });
+  expect(document.activeElement).toBe(field);
+  expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+    .toEqual(['Keep the draft', 1, 9, 'backward']);
+});
+
+it.each([
+  ['p', false, 'Quick open file'], ['k', false, 'Command palette'], ['k', true, 'Commands'],
+  ['o', false, 'Quick switcher'], ['o', true, 'Projects'], ['F8', false, 'Quick open file'],
+  ['d', false, 'Quick open file'],
+] as const)('routes %s (shift %s) through a live Files edit menu and restores its range from %s',
+  async (key, shiftKey, title) => {
+    if (key === 'F8' || key === 'd') {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { quickOpen: ['F8', 'Mod+D'] } }));
+    }
+    await openDockFiles();
+    const { filterTurn } = watchFilterSearch(() => [snapPath]);
+    const field = container.querySelector<HTMLInputElement>('.files-filter input')!;
+    act(() => { field.focus(); });
+    await filterTurn(() => localInput(field, 'lines'));
+    field.setSelectionRange(1, 4, 'backward');
+    await activate('.files-filter input', 'contextmenu');
+    const item = document.activeElement as HTMLElement;
+    expect(item.closest('#edit-context-menu')).not.toBeNull();
+    const ctrlKey = key !== 'F8';
+    if (ctrlKey) await localKey(item, 'Control', { ctrlKey });
+    if (shiftKey) await localKey(item, 'Shift', { ctrlKey, shiftKey });
+    expect(document.activeElement).toBe(item);
+    expect(await localKey(item, key, { ctrlKey, shiftKey })).toBe(true);
+    expect(getContextMenuRequest()).toBeNull();
+    const bar = () => container.querySelector<HTMLInputElement>('.palette-search-input')!;
+    expect(document.activeElement).toBe(bar());
+    expect(bar().closest('[role=dialog]')?.getAttribute('aria-label')).toBe(title);
+    if (key === 'p') {
+      expect(await localKey(bar(), 'k', { ctrlKey })).toBe(true);
+      expect(bar().closest('[role=dialog]')?.getAttribute('aria-label')).toBe('Command palette');
+      expect(await localKey(bar(), 'p', { ctrlKey })).toBe(true);
+      expect(bar().closest('[role=dialog]')?.getAttribute('aria-label')).toBe(title);
+    }
+    expect(await localKey(bar(), 'Escape')).toBe(true);
+    await act(async () => { await new Promise<void>(done => requestAnimationFrame(() => done())); });
+    expect(document.activeElement).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+      .toEqual(['lines', 1, 4, 'backward']);
+    expect(bridge.read).not.toHaveBeenCalled();
+    expect(bridge.invoke.mock.calls.some(([name]) => /send_prompt|steer|queue/.test(name))).toBe(false);
+  },
+);
+
+it('keeps the Files filter when dismissing a held or unbound menu key and ignores a retired menu', async () => {
+  await openDockFiles();
+  const field = container.querySelector<HTMLInputElement>('.files-filter input')!;
+  act(() => { field.focus(); });
+  for (const key of ['d', 'k', 'p']) {
+    await activate('.files-filter input', 'contextmenu');
+    const item = document.activeElement as HTMLElement;
+    expect(item.closest('#edit-context-menu')).not.toBeNull();
+    if (key === 'p') act(() => { field.dispatchEvent(new Event('input', { bubbles: true })); });
+    expect(await localKey(item, key, { ctrlKey: true, repeat: key === 'k' })).toBe(key !== 'd');
+    expect(getContextMenuRequest()).toBeNull();
+    expect(container.querySelector('.palette-search-input')).toBeNull();
+    if (key === 'p') expect(document.activeElement).not.toBe(field);
+    else expect(document.activeElement).toBe(field);
+    expect(bridge.read).not.toHaveBeenCalled();
+  }
+});
+
+it('cycles public switcher scopes within a search and returns to the original draft through Quick Open', async () => {
+  const field = await fileSearchDraft();
+  await pickerKey('o');
+  const input = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+  const selection = () => container.querySelector('.quick-switch-tabs [aria-selected=true]')?.id;
+  await localInput(input, 'lines');
+  input.setSelectionRange(1, 4, 'backward');
+  const calls = bridge.invoke.mock.calls.length;
+  for (const [shiftKey, id] of [
+    [false, 'sessions'], [false, 'projects'], [false, 'commands'], [false, 'quick'],
+    [true, 'commands'], [true, 'projects'], [true, 'sessions'], [true, 'quick'],
+  ] as const) {
+    for (const repeat of [false, true]) {
+      expect(await localKey(input, 'Tab', { ctrlKey: true, shiftKey, repeat })).toBe(true);
+      expect(selection()).toBe('quick-switch-' + id);
+      expect(document.activeElement).toBe(input);
+      expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+        .toEqual(['lines', 1, 4, 'backward']);
+    }
+  }
+  expect(bridge.invoke.mock.calls.slice(calls).some(([name]) =>
+    /open_workspace|load_session|new_session|archive_session|send_prompt/.test(name))).toBe(false);
+  expect(await localKey(input, 'p', { ctrlKey: true })).toBe(true);
+  const files = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+  expect(await localKey(files, 'Tab', { ctrlKey: true })).toBe(true);
+  expect(container.querySelector('.quick-open-panel')?.getAttribute('data-file-scope')).toBe('open');
+  await cancelFileSearch(field, files);
+});
+
+it('uses the reassigned Ctrl+Tab route instead of changing a quick switcher scope', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: {
+    nextTab: [], prevTab: [], quickOpen: ['Ctrl+Tab'],
+  } }));
+  const field = await fileSearchDraft();
+  await pickerKey('o');
+  const input = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+  await localInput(input, 'lines');
+  expect(container.querySelector('.quick-switch-tabs')?.getAttribute('aria-keyshortcuts')).toBeNull();
+  expect(input.getAttribute('aria-description')).not.toContain('Ctrl+Tab');
+  expect(await localKey(input, 'Tab', { ctrlKey: true, repeat: true })).toBe(true);
+  expect(document.activeElement).toBe(input);
+  expect(await localKey(input, 'Tab', { ctrlKey: true })).toBe(true);
+  const files = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+  expect(files.value).toBe('');
+  await cancelFileSearch(field, files);
+});

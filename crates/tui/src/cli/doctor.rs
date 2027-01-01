@@ -28,6 +28,9 @@ use opencode_storage::repository::SqliteRepository;
 use super::display::label;
 use crate::runtime::database_path;
 
+mod languages;
+pub use languages::DoctorLanguages;
+
 /// Level of one doctor check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +153,9 @@ pub struct DoctorReport {
     pub model: DoctorModel,
     /// Local state counts.
     pub counts: DoctorCounts,
+    /// Effective offline language settings, omitted if config could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub languages: Option<DoctorLanguages>,
     /// Configured MCP servers (not connected).
     pub mcp: Vec<DoctorMcpServer>,
     /// All checks, in a deterministic order.
@@ -226,6 +232,7 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
             api_key: "unknown".to_owned(),
         },
         counts: DoctorCounts::default(),
+        languages: None,
         mcp: Vec::new(),
         checks: Vec::new(),
     };
@@ -310,6 +317,7 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
 
     // --- MCP from config only (never connected here) -----------------------
     if let Some(config) = &config {
+        report.languages = Some(DoctorLanguages::read(&config.lsp, paths));
         report.mcp = config
             .mcp_servers
             .values()
@@ -654,6 +662,9 @@ pub fn format_report(report: &DoctorReport) -> String {
             })
             .collect();
         output.push_str(&format!("MCP: {}\n", servers.join(", ")));
+    }
+    if let Some(languages) = &report.languages {
+        languages.write(&mut output);
     }
     output.push_str("\nChecks:\n");
     for check in &report.checks {

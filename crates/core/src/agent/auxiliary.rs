@@ -38,6 +38,71 @@ pub struct AuxiliaryUsage {
     pub created_at: i64,
 }
 
+/// Counters recorded by a single runner and its children. No chat IDs,
+/// message data or provider names are retained. These are reported totals,
+/// not a limit or a guarantee that the provider reported every request.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AuxiliaryTotals {
+    /// Generated titles.
+    pub titles: u64,
+    /// Text and native summaries.
+    pub summaries: u64,
+    /// One-off side questions.
+    pub asides: u64,
+    /// Goal checks.
+    pub goal_checks: u64,
+    /// Reported input, using each adapter's native cache convention.
+    pub input_tokens: u64,
+    /// Reported output.
+    pub output_tokens: u64,
+    /// Input read from a provider cache.
+    pub cache_read_tokens: u64,
+    /// Input written to a provider cache.
+    pub cache_write_tokens: u64,
+    /// Sum of known charges or catalog estimates.
+    pub cost_usd: f64,
+    /// Includes requests made on behalf of child sessions.
+    pub workers: bool,
+    /// At least one additional request did not report token counts.
+    pub missing_tokens: bool,
+    /// At least one additional request lacks a confirmed positive price.
+    pub unpriced: bool,
+    /// The store could not confirm at least one accounting write.
+    pub incomplete: bool,
+}
+
+impl AuxiliaryTotals {
+    /// Add a newly committed record exactly once.
+    pub fn include(&mut self, owner: Uuid, row: &AuxiliaryUsage) {
+        let count = match row.kind {
+            AuxiliaryKind::Title => &mut self.titles,
+            AuxiliaryKind::Compaction => &mut self.summaries,
+            AuxiliaryKind::Aside => &mut self.asides,
+            AuxiliaryKind::Goal => &mut self.goal_checks,
+        };
+        *count = count.saturating_add(1);
+        self.workers |= row.session_id != owner;
+        self.missing_tokens |= row.usage == TokenUsage::default();
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(u64::from(row.usage.input_tokens));
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(u64::from(row.usage.output_tokens));
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(u64::from(row.usage.cache_read_tokens));
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(u64::from(row.usage.cache_write_tokens));
+        if row.cost_usd.is_finite() && row.cost_usd > 0.0 {
+            self.cost_usd += row.cost_usd;
+        } else {
+            self.unpriced = true;
+        }
+    }
+}
+
 /// Owned by the stream consumer. Finalize once on every exit, including
 /// timeouts, interrupted streams and discarded background summaries.
 pub struct Meter<'a> {

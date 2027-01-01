@@ -72,6 +72,12 @@ pub(crate) fn ensure_table(db: &mut Connection) -> Result<(), StorageError> {
 }
 
 pub(crate) fn record(db: &Connection, row: &AuxiliaryUsage) -> Result<(), StorageError> {
+    record_new(db, row).map(|_| ())
+}
+
+/// Return true only for a newly inserted request. Do not infer ownership
+/// from the session's time range: another terminal may use it concurrently.
+pub(crate) fn record_new(db: &Connection, row: &AuxiliaryUsage) -> Result<bool, StorageError> {
     if !row.cost_usd.is_finite() || row.cost_usd < 0.0 {
         return Err(StorageError::InvalidData {
             column: "cost_usd",
@@ -86,7 +92,7 @@ pub(crate) fn record(db: &Connection, row: &AuxiliaryUsage) -> Result<(), Storag
     };
     // A detached request may outlive deletion. Never recreate the session,
     // update its recency, or write orphaned counts.
-    db.execute(
+    let inserted = db.execute(
         "INSERT INTO session_auxiliary_usage
             (id,session_id,created_at,kind,model_id,input_tokens,output_tokens,
              cache_read_tokens,cache_write_tokens,cost_usd)
@@ -105,7 +111,7 @@ pub(crate) fn record(db: &Connection, row: &AuxiliaryUsage) -> Result<(), Storag
             row.cost_usd
         ],
     )?;
-    Ok(())
+    Ok(inserted == 1)
 }
 
 #[cfg(test)]

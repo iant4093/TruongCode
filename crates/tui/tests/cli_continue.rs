@@ -52,6 +52,10 @@ mod owner;
 mod plan_agent;
 #[path = "cli_continue/pressure.rs"]
 mod pressure;
+#[path = "cli_continue/run_timeout.rs"]
+mod run_timeout;
+#[path = "cli_continue/run_usage.rs"]
+mod run_usage;
 mod support;
 #[path = "cli_continue/text.rs"]
 mod text;

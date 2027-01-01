@@ -560,6 +560,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             mode: Some(CliMode::Plan),
             agent: None,
             max_steps: None,
+            timeout: None,
             wait_for_jobs: None,
             yes: true,
             on_denial: OnDenial::Fail,
@@ -595,6 +596,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             mode: None,
             agent: None,
             max_steps: None,
+            timeout: None,
             wait_for_jobs: None,
             yes: false,
             on_denial: OnDenial::Fail,
@@ -639,6 +641,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             mode: None,
             agent: Some("coach".to_owned()),
             max_steps: None,
+            timeout: None,
             wait_for_jobs: None,
             yes: false,
             on_denial: OnDenial::Fail,
@@ -673,6 +676,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             mode: None,
             agent: None,
             max_steps: None,
+            timeout: None,
             wait_for_jobs: None,
             yes: false,
             on_denial: OnDenial::Fail,
@@ -717,6 +721,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             mode: Some(CliMode::Build),
             agent: None,
             max_steps: None,
+            timeout: None,
             wait_for_jobs: None,
             yes: false,
             on_denial: OnDenial::Fail,
@@ -5862,5 +5867,43 @@ fn emoji_detection_is_opt_in_and_incompatible_with_forced_wide_cells() {
         assert!(Cli::try_parse_from(&args).is_ok());
         args.push("--wide-emoji");
         assert!(Cli::try_parse_from(&args).is_err());
+    }
+}
+
+#[test]
+fn run_timeout_limits_only_the_current_turn_and_accepts_whole_seconds() {
+    let parse = |flags: &[&str]| {
+        Cli::try_parse_from(
+            ["opencode-rs", "run", "prompt"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+    };
+    for (flags, expected) in [
+        (&[][..], None),
+        (&["--timeout", "1", "--max-steps", "2"][..], Some(1)),
+        (&["--wait-for-jobs=2", "--timeout=86400"][..], Some(86400)),
+    ] {
+        let Some(CliCommand::Run(args)) = parse(flags).unwrap().command else {
+            panic!("expected run")
+        };
+        assert_eq!(args.timeout, expected);
+        assert_eq!(args.prompt, ["prompt"]);
+    }
+    for value in ["", "0", "-1", "0.5", "86401", "4294967296", "none"] {
+        assert!(parse(&[&format!("--timeout={value}")]).is_err());
+    }
+    assert!(parse(&["--timeout"]).is_err());
+    assert!(parse(&["--timeout=1", "--timeout=2"]).is_err());
+    let help = parse(&["--help"]).unwrap_err().to_string();
+    for token in [
+        "--timeout",
+        "SECONDS",
+        "124",
+        "Cleanup",
+        "charges",
+        "--wait-for-jobs",
+    ] {
+        assert!(help.contains(token), "{help}");
     }
 }

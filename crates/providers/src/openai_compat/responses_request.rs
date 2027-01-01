@@ -219,8 +219,17 @@ pub(super) fn private_error(
         429 if private == PrivateHistory::Mistral => "Mistral Chat rate limit reached.",
         429 if private == PrivateHistory::OpenRouter => "OpenRouter rate limit reached.",
         429 if private == PrivateHistory::DeepSeek => "DeepSeek Chat rate limit reached.",
-        429 if private == PrivateHistory::Structured => "Provider rate limit reached.",
+        429 if matches!(
+            private,
+            PrivateHistory::Structured | PrivateHistory::Routing
+        ) =>
+        {
+            "Provider rate limit reached."
+        }
         429 => "Responses rate limit reached.",
+        _ if private == PrivateHistory::Routing => {
+            "OpenAI request failed. Error details omitted to protect routing data."
+        }
         _ if private == PrivateHistory::Structured => {
             "Provider rejected the structured request. Check model support and the schema."
         }

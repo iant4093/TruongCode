@@ -462,7 +462,7 @@ impl AgentRunner {
         }
         let session_id = self.config().session_id;
         let commit = self.config().store.begin_compaction(session_id)?;
-        let mut history = self.config().store.load_messages(session_id)?;
+        let mut history = self.generation_history()?;
         if !current() {
             return Err(AgentError::Compaction(STALE_REVIEW.into()));
         }

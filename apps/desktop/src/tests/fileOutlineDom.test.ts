@@ -295,6 +295,25 @@ it('drops a canceled answer after retry and does not expose host error strings o
   expect(get('[role=option]')).not.toBeNull();
 });
 
+it('keeps the outline retry deliberate and focused after a stopped server', async () => {
+  lookup.mockRejectedValueOnce('The configured language server is unavailable.')
+    .mockRejectedValueOnce('The configured language server is unavailable.');
+  await draw();
+  await click(toggle);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await click(load);
+    expect(get(panel + ' [role="alert"]')?.textContent).toContain('“Load file symbols”');
+    expect(document.activeElement).toBe(get(load));
+    expect(await key('Enter', { repeat: true })).toBe(true);
+    expect(lookup).toHaveBeenCalledTimes(attempt);
+  }
+  await click(load);
+  expect(get(panel + ' [role="alert"]')).toBeNull();
+  expect(lookup.mock.calls.map(call => call[3].sequence)).toEqual([1, 2, 3]);
+  expect(get(panel + ' [role=option]')).not.toBeNull();
+  expect(document.activeElement).toBe(filter());
+});
+
 describe('Go to definition', () => {
   const show = '.file-definition-toggle';
   const action = '.file-definition .button-primary';
@@ -565,6 +584,23 @@ describe('Go to definition', () => {
     expect(open).toHaveBeenCalledExactlyOnceWith(file.outline_ticket, path, workspace, other.id,
       { consumer: expect.any(String), sequence: 2 });
     expect(enter).toHaveBeenCalledExactlyOnceWith(opened);
+  });
+
+  it('keeps the reviewed point for a manual server retry and drops it on owner change', async () => {
+    await draw(props);
+    find.mockRejectedValueOnce('The configured language server is unavailable.');
+    await begin();
+    expect(get('.file-definition [role=alert]')?.textContent).toContain('“Find definitions”');
+    expect(input().value).toBe('2:4');
+    expect(find).toHaveBeenCalledOnce();
+    await click(action);
+    expect(find).toHaveBeenCalledTimes(2);
+    expect(get(selected)).not.toBeNull();
+    expect(get('.file-definition [role=alert]')).toBeNull();
+    current = false;
+    await draw(props);
+    expect(get(option)).toBeNull();
+    expect(find).toHaveBeenCalledTimes(2);
   });
 
   it('refuses malformed or expired results, clears a changed position and retries only on demand', async () => {

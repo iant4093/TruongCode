@@ -3,6 +3,8 @@
 //! source or a user's title/archive choice cancels the suggestion. Billing
 //! belongs to the same session even if its suggestion is discarded.
 
+use crate::repository::{decode_message_rows, StorageError};
+use opencode_core::Message;
 use rusqlite::{params, types::ValueRef, Connection, Result};
 use uuid::Uuid;
 
@@ -62,7 +64,7 @@ impl Receipt {
 // Match the runner's first nonblank user text or attachment, skipping
 // compaction markers. Walk in sequence order and stop at the first hit.
 // Borrow text only to check whitespace. Never load attachment bodies.
-fn source_seq(db: &Connection, session: &str) -> Result<Option<i64>> {
+pub(super) fn source_seq(db: &Connection, session: &str) -> Result<Option<i64>> {
     let mut stmt = db.prepare(
         "SELECT m.seq, CASE WHEN p.kind='text' THEN coalesce(json_extract(p.payload_json,'$.text'),'') END
          FROM messages m CROSS JOIN message_parts p ON p.message_id=m.id
@@ -81,6 +83,25 @@ fn source_seq(db: &Connection, session: &str) -> Result<Option<i64>> {
         }
     }
     Ok(None)
+}
+
+/// The source search is an upper bound only. Read the full user prefix
+/// under the same ownership transaction, so a stale part kind or an
+/// undecodable earlier request cannot select a later private message.
+/// Keep unknown roles in the decode path so they still fail closed.
+pub(super) fn preview_rows(
+    db: &Connection,
+    id: Uuid,
+) -> std::result::Result<Vec<Message>, StorageError> {
+    let session = id.to_string();
+    let through = source_seq(db, &session)?.unwrap_or(i64::MAX);
+    let mut query = db.prepare(
+        "SELECT m.id,m.role,m.created_at,p.kind,p.payload_json
+         FROM messages m LEFT JOIN message_parts p ON p.message_id=m.id
+         WHERE m.session_id=?1 AND m.seq<=?2 AND m.role NOT IN ('assistant','tool','system')
+         ORDER BY m.seq,p.seq",
+    )?;
+    decode_message_rows(id, &mut query, params![session, through])
 }
 
 fn ensure_table(db: &Connection) -> Result<()> {

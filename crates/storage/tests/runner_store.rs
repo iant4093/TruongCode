@@ -1071,3 +1071,410 @@ fn a_child_claim_that_expires_its_parent_rolls_back_the_whole_claim() {
     let current = bind_turn(&parent, &assignment);
     current.save_message(&answer(child)).unwrap();
 }
+
+fn saved_summary(session: Uuid, cutoff: Uuid) -> Message {
+    Message::new(
+        session,
+        Role::User,
+        vec![opencode_core::MessagePart::compaction("summary", cutoff)],
+        9,
+    )
+}
+
+#[test]
+fn generation_history_skips_large_covered_bodies_and_retains_exact_active_rows() {
+    use opencode_core::MessagePart;
+    let f = Fixture::new();
+    let id = f.row.id;
+    let blank = Message::text(id, Role::User, "  \u{2003} ", 1);
+    let source = Message::new(
+        id,
+        Role::User,
+        vec![MessagePart::image(
+            "image/png",
+            "AA==",
+            Some("logo.png".into()),
+        )],
+        2,
+    );
+    let old = Message::new(
+        id,
+        Role::User,
+        vec![
+            MessagePart::text("already summarized"),
+            MessagePart::image("image/png", "x".repeat(1024 * 1024), None),
+        ],
+        3,
+    );
+    let body = Message::new(
+        id,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            "read",
+            "read",
+            "y".repeat(1024 * 1024),
+            false,
+            false,
+        )],
+        4,
+    );
+    let kept = Message::text(id, Role::User, "keep this user turn", 5);
+    let reply = answer(id);
+    let summary = saved_summary(id, body.id);
+    let latest = Message::text(id, Role::User, "new prompt", 10);
+    for m in [
+        &blank, &source, &old, &body, &kept, &reply, &summary, &latest,
+    ] {
+        f.store.save_message(m).unwrap();
+    }
+    let all = f.store.load_messages(id).unwrap();
+    let window = f.store.load_generation_history(id).unwrap();
+    assert_eq!(all.len(), window.len());
+    for (a, b) in all.iter().zip(&window) {
+        assert_eq!(
+            (a.id, a.role, a.session_id, a.created_at),
+            (b.id, b.role, b.session_id, b.created_at)
+        );
+    }
+    assert_eq!(window[1], source);
+    assert_eq!(window[4..], [kept.clone(), reply, summary, latest]);
+    assert!(window[2].parts.is_empty() && window[3].parts.is_empty());
+    assert!(serde_json::to_vec(&window).unwrap().len() < 4096);
+    assert_eq!(f.store.load_messages(id).unwrap(), all);
+    // A covered attachment must never be decoded, even transiently.
+    let break_part = |message: &Message| {
+        f.sql.execute(
+        "UPDATE message_parts SET payload_json='not-json PRIVATE_TEST_VALUE' WHERE message_id=?1 AND seq=(SELECT max(seq) FROM message_parts WHERE message_id=?1)",
+        [message.id.to_string()]).unwrap()
+    };
+    assert_eq!(break_part(&old), 1);
+    assert!(f.store.load_messages(id).is_err());
+    assert_eq!(f.store.load_generation_history(id).unwrap(), window);
+    assert_eq!(break_part(&kept), 1);
+    let error = f.store.load_generation_history(id).unwrap_err();
+    assert!(matches!(error, AgentError::Storage(ref s) if !s.contains("PRIVATE_TEST_VALUE")));
+}
+
+#[test]
+fn generation_history_keeps_task_pairing_without_assuming_dense_sequence_numbers() {
+    use opencode_core::{agent::latest_todo_arguments, MessagePart};
+    let f = Fixture::new();
+    let id = f.row.id;
+    let task = |key: &str, value: &str| {
+        Message::new(
+            id,
+            Role::Assistant,
+            vec![
+                MessagePart::tool_call(key, "todowrite", json!({"value":value})),
+                MessagePart::tool_call("other", "read", json!({"path":"test"})),
+            ],
+            3,
+        )
+    };
+    let result = |key: &str| {
+        Message::new(
+            id,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                key,
+                "todowrite",
+                "saved",
+                false,
+                false,
+            )],
+            4,
+        )
+    };
+    let start = Message::text(id, Role::User, "original title", 1);
+    let success = task("first", "stable");
+    let receipt = result("first");
+    let duplicate = task("other", "ambiguous");
+    let failed = result("other");
+    let unmatched = task("last", "must not pair");
+    let gap = answer(id);
+    let unpaired = result("last");
+    let summary = saved_summary(id, unpaired.id);
+    for row in [
+        &start, &success, &receipt, &duplicate, &failed, &unmatched, &gap, &unpaired, &summary,
+    ] {
+        f.store.save_message(row).unwrap();
+    }
+    f.sql.execute("UPDATE messages SET seq=seq+100 WHERE session_id=?1 AND seq>=(SELECT seq FROM messages WHERE id=?2)",params![id.to_string(),receipt.id.to_string()]).unwrap();
+    let all = f.store.load_messages(id).unwrap();
+    let window = f.store.load_generation_history(id).unwrap();
+    assert_eq!(window[0], start);
+    assert_eq!(&window[1..=4], &all[1..=4]);
+    assert!(window[6].parts.is_empty());
+    assert_eq!(
+        latest_todo_arguments(&window, id),
+        Some(&json!({"value":"stable"}))
+    );
+    assert_eq!(
+        latest_todo_arguments(&window, id),
+        latest_todo_arguments(&all, id)
+    );
+}
+
+#[test]
+fn generation_history_requires_a_complete_local_checkpoint_and_live_owner() {
+    use opencode_core::MessagePart;
+    let f = Fixture::new();
+    let id = f.row.id;
+    let source = Message::text(id, Role::User, "original", 1);
+    let body = answer(id);
+    for m in [&source, &body] {
+        f.store.save_message(m).unwrap();
+    }
+    let exact = || {
+        assert_eq!(
+            f.store.load_generation_history(id).unwrap(),
+            f.store.load_messages(id).unwrap()
+        )
+    };
+    exact();
+    let child = f.child(id);
+    let other = answer(child);
+    f.store.save_message(&other).unwrap();
+    let mut marker = saved_summary(id, other.id);
+    f.store.save_message(&marker).unwrap();
+    exact();
+    marker.parts = vec![
+        MessagePart::compaction("summary", body.id),
+        MessagePart::text("extra"),
+    ];
+    f.store.save_message(&marker).unwrap();
+    exact();
+    let future = answer(id);
+    marker.parts = vec![MessagePart::compaction("summary", future.id)];
+    f.store.save_message(&marker).unwrap();
+    f.store.save_message(&future).unwrap();
+    exact();
+    marker.parts = vec![MessagePart::compaction("summary", body.id)];
+    f.store.save_message(&marker).unwrap();
+    assert!(f.store.load_generation_history(id).unwrap()[1]
+        .parts
+        .is_empty());
+    let newer = saved_summary(id, Uuid::new_v4());
+    f.store.save_message(&newer).unwrap();
+    exact();
+    f.sql
+        .execute(
+            "UPDATE sessions SET workspace_path=?1 WHERE id=?2",
+            params![THERE, id.to_string()],
+        )
+        .unwrap();
+    check_changed(f.store.load_generation_history(id));
+}
+
+#[test]
+fn generation_history_does_not_use_an_earlier_summary_under_a_newer_wrong_role() {
+    let f = Fixture::new();
+    let id = f.row.id;
+    let first = Message::text(id, Role::User, "first", 1);
+    let answer = answer(id);
+    let earlier = saved_summary(id, answer.id);
+    for row in [&first, &answer, &earlier] {
+        f.store.save_message(row).unwrap();
+    }
+    assert!(f.store.load_generation_history(id).unwrap()[1]
+        .parts
+        .is_empty());
+    let mut later = saved_summary(id, Uuid::new_v4());
+    later.role = Role::Assistant;
+    f.store.save_message(&later).unwrap();
+    let all = f.store.load_messages(id).unwrap();
+    assert_eq!(f.store.load_generation_history(id).unwrap(), all);
+    let valid = saved_summary(id, answer.id);
+    f.store.save_message(&valid).unwrap();
+    let scoped = f.store.load_generation_history(id).unwrap();
+    assert!(scoped[1].parts.is_empty());
+    assert_eq!(scoped[2..], [earlier, later, valid]);
+}
+
+#[test]
+fn title_preview_reads_the_complete_first_source_including_attachment_order() {
+    use opencode_core::MessagePart;
+    for part in [
+        MessagePart::text("first"),
+        MessagePart::image("image/png", "AA==", Some("image.png".into())),
+        MessagePart::document("application/pdf", "AQ==", Some("paper.pdf".into())),
+        MessagePart::recording("audio/wav", "Ag==", Some("private.wav".into())),
+    ] {
+        let f = Fixture::new();
+        let id = f.row.id;
+        assert!(f.store.load_title_history(id).unwrap().is_empty());
+        let blank = Message::text(id, Role::User, " \n\u{2003}", 13);
+        let system = Message::text(id, Role::System, "not a user", 12);
+        let assistant = answer(id);
+        let summary = saved_summary(id, assistant.id);
+        for row in [&system, &blank, &assistant, &summary] {
+            f.store.save_message(row).unwrap();
+        }
+        assert_eq!(
+            f.store.load_title_history(id).unwrap(),
+            [blank.clone(), summary.clone()]
+        );
+        let mut source = Message::text(id, Role::User, "", 2);
+        source.parts.extend([part, MessagePart::text("\n")]);
+        let later = Message::text(id, Role::User, "later", 1);
+        let large = Message::text(id, Role::Tool, "x".repeat(512 * 1024), 0);
+        for row in [&source, &large, &later] {
+            f.store.save_message(row).unwrap();
+        }
+        let expected = [blank, summary, source];
+        assert_eq!(f.store.load_title_history(id).unwrap(), expected);
+        assert_eq!(f.store.load_messages(id).unwrap().len(), 7);
+        f.sql
+            .execute(
+                "UPDATE message_parts SET payload_json='unread tail' WHERE message_id=?1",
+                [later.id.to_string()],
+            )
+            .unwrap();
+        assert_eq!(f.store.load_title_history(id).unwrap(), expected);
+        assert!(f.store.load_messages(id).is_err());
+    }
+}
+
+#[test]
+fn title_preview_never_skips_an_earlier_invalid_or_mixed_prompt() {
+    use opencode_core::MessagePart;
+    let f = Fixture::new();
+    let id = f.row.id;
+    let mut first = Message::text(id, Role::User, "check me", 1);
+    first
+        .parts
+        .push(MessagePart::compaction("hidden", Uuid::new_v4()));
+    f.store.save_message(&first).unwrap();
+    f.store
+        .save_message(&Message::text(id, Role::User, "later private prompt", 2))
+        .unwrap();
+    assert_eq!(
+        f.store.load_title_history(id).unwrap().as_slice(),
+        std::slice::from_ref(&first)
+    );
+    // Force the kind-only source search to point at the second message.
+    // A full decode of the prefix still detects the inconsistent first row.
+    f.sql
+        .execute(
+            "UPDATE message_parts SET kind='compaction' WHERE message_id=?1 AND kind='text'",
+            [first.id.to_string()],
+        )
+        .unwrap();
+    assert!(
+        matches!(f.store.load_title_history(id),Err(AgentError::Storage(reason)) if reason=="Cannot read local chat history. Check the database and its SQLite files.")
+    );
+}
+
+#[test]
+fn title_preview_follows_saved_rewrites_and_rejects_a_moved_chat() {
+    let f = Fixture::new();
+    let id = f.row.id;
+    let mut first = Message::text(id, Role::User, "  ", 2);
+    let second = Message::text(id, Role::User, "second", 1);
+    f.store.save_message(&first).unwrap();
+    f.store.save_message(&second).unwrap();
+    assert_eq!(
+        f.store.load_title_history(id).unwrap(),
+        [first.clone(), second]
+    );
+    first.parts = vec![opencode_core::MessagePart::text("new first")];
+    f.store.save_message(&first).unwrap();
+    assert_eq!(f.store.load_title_history(id).unwrap(), [first]);
+    f.sql
+        .execute(
+            "UPDATE sessions SET workspace_path=?1 WHERE id=?2",
+            params![THERE, id.to_string()],
+        )
+        .unwrap();
+    check_changed(f.store.load_title_history(id));
+}
+
+#[test]
+fn auxiliary_totals_count_only_fresh_commits_from_this_run_and_its_bound_workers() {
+    use opencode_core::agent::AuxiliaryTotals;
+    let f = Fixture::new();
+    let id = f.row.id;
+    let peer = f.other.runner_store(&f.row, HERE);
+    let child = f.child(id);
+    let prompt = title_request(&f);
+    let bound = bind_turn(&f.store, &prompt);
+    let worker = bound.bind_background_turn(child).unwrap().unwrap();
+    let mut title = title_charge(id);
+    title.cost_usd = 0.25;
+    title.usage = TokenUsage {
+        input_tokens: u32::MAX,
+        output_tokens: 3,
+        cache_read_tokens: 2,
+        cache_write_tokens: 1,
+    };
+    f.store.record_auxiliary_usage(&title).unwrap();
+    bound.record_auxiliary_usage(&title).unwrap();
+    peer.record_auxiliary_usage(&title).unwrap();
+    assert_eq!(peer.auxiliary_totals(), AuxiliaryTotals::default());
+    let mut other = title_charge(id);
+    other.cost_usd = 5.0;
+    peer.record_auxiliary_usage(&other).unwrap();
+    assert_eq!(peer.auxiliary_totals().cost_usd, 5.0);
+    let mut charge = title_charge(child);
+    charge.kind = AuxiliaryKind::Compaction;
+    charge.usage = title.usage;
+    charge.cost_usd = 0.5;
+    worker.record_auxiliary_usage(&charge).unwrap();
+    let expected = AuxiliaryTotals {
+        titles: 1,
+        summaries: 1,
+        input_tokens: u64::from(u32::MAX) * 2,
+        output_tokens: 6,
+        cache_read_tokens: 4,
+        cache_write_tokens: 2,
+        cost_usd: 0.75,
+        workers: true,
+        ..Default::default()
+    };
+    for view in [&f.store, &bound, &worker] {
+        assert_eq!(view.auxiliary_totals(), expected);
+    }
+    assert_eq!(f.charges(), 3);
+    assert_eq!(
+        f.first.runner_store(&f.row, HERE).auxiliary_totals(),
+        AuxiliaryTotals::default()
+    );
+}
+
+#[test]
+fn auxiliary_totals_keep_missing_pricing_and_stale_owner_errors_separate() {
+    let f = Fixture::new();
+    let id = f.row.id;
+    let mut question = title_charge(id);
+    question.kind = AuxiliaryKind::Aside;
+    question.cost_usd = 0.5;
+    f.store.record_auxiliary_usage(&question).unwrap();
+    let mut check = title_charge(id);
+    check.kind = AuxiliaryKind::Goal;
+    check.usage.output_tokens = 50;
+    check.cost_usd = 0.;
+    f.store.record_auxiliary_usage(&check).unwrap();
+    let totals = f.store.auxiliary_totals();
+    assert_eq!((totals.asides, totals.goal_checks), (1, 1));
+    assert_eq!(totals.cost_usd, 0.5);
+    assert_eq!(totals.output_tokens, 50);
+    assert!(totals.missing_tokens && totals.unpriced);
+    assert!(!totals.incomplete);
+    assert!(!totals.workers);
+    f.sql
+        .execute(
+            "UPDATE sessions SET workspace_path=?1 WHERE id=?2",
+            params![THERE, id.to_string()],
+        )
+        .unwrap();
+    check_changed(f.store.record_auxiliary_usage(&title_charge(id)));
+    let after = f.store.auxiliary_totals();
+    assert_eq!(
+        after,
+        opencode_core::agent::AuxiliaryTotals {
+            incomplete: true,
+            ..totals
+        }
+    );
+    assert_eq!(f.charges(), 2);
+}

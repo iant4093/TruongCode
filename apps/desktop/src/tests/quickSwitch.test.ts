@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { edgeScope, type QuickScope } from '../lib/quickSwitch';
+import { effectiveKeymap } from '../lib/keymap';
+import { defaultScopeKeys, edgeScope, stepScope, type QuickScope } from '../lib/quickSwitch';
 
 function move(scope: QuickScope, key: string, value = '', start = value.length, end = start, rtl = false, repeat = false) {
   return edgeScope(scope, key, { selectionStart: start, selectionEnd: end, value }, rtl, repeat);
@@ -28,5 +29,24 @@ describe('Quick switcher caret edges', () => {
     expect(move('sessions', 'ArrowLeft', 'مرحبا', 5, 5, true)).toBe('projects');
     expect(move('sessions', 'ArrowRight', 'אבג', 0, 0, true)).toBe('quick');
     expect(move('sessions', 'Home')).toBeNull();
+  });
+});
+
+describe('Quick switcher Ctrl+Tab', () => {
+  it('wraps the four public scopes in either direction and only leaves Archived', () => {
+    const scopes = ['quick', 'sessions', 'projects', 'commands', 'archived'] as const;
+    expect(scopes.map(scope => stepScope(scope, false))).toEqual(['sessions', 'projects', 'commands', 'quick', 'quick']);
+    expect(scopes.map(scope => stepScope(scope, true))).toEqual(['commands', 'quick', 'sessions', 'projects', 'commands']);
+  });
+
+  it.each([false, true])('uses only the intact tab pair, independent of unrelated bindings (Mac %s)', mac => {
+    const map = effectiveKeymap({}, mac);
+    expect(defaultScopeKeys(map)).toBe(true);
+    expect(defaultScopeKeys(effectiveKeymap({ quickOpen: ['F8'] }, mac))).toBe(true);
+    expect(defaultScopeKeys(effectiveKeymap({ prevTab: [] }, mac))).toBe(false);
+    expect(defaultScopeKeys(effectiveKeymap({ nextTab: ['F8'] }, mac))).toBe(false);
+    expect(defaultScopeKeys(effectiveKeymap({ nextTab: ['Ctrl+Tab'] }, mac))).toBe(false);
+    const key = mac ? 'Ctrl+Shift+Tab' : 'Mod+Shift+Tab';
+    expect(defaultScopeKeys({ ...map, byChord: { ...map.byChord, [key]: 'commandPalette' } })).toBe(false);
   });
 });

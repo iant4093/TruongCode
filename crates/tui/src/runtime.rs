@@ -116,6 +116,8 @@ pub(crate) mod cd;
 pub mod goal;
 pub use cd::ReviewedDirectory;
 mod agent_selectors;
+mod cache_workspace;
+use cache_workspace::ProviderWorkspace;
 mod chat_models;
 use chat_models::ChatModels;
 mod child_models;
@@ -1201,6 +1203,7 @@ impl Runtime {
         let workspace_root = options.workspace_root;
         let workspace_key = opencode_core::normalize_path(&workspace_root);
         let ChatModels {
+            provider_workspace,
             provider,
             model,
             reasoning_effort,
@@ -1241,6 +1244,7 @@ impl Runtime {
                 let approvals = repository.list_approvals(&workspace_key)?;
                 (None, db_path, repository, snapshot_manager, approvals)
             };
+        provider_workspace.bind(&repository);
         // T90: background shells write full logs under the same explicit (or
         // environment-derived) state root as snapshots. `None` (no XDG/HOME)
         // simply disables full logs; shells still run.
@@ -2240,7 +2244,7 @@ impl Runtime {
             build_provider(
                 resolved.provider,
                 &key,
-                &self.workspace_root,
+                &ProviderWorkspace::active(&self.workspace_root, &self.repository),
                 ProviderPreferences::from_loaded(&self.loaded),
             )
         };
@@ -3682,7 +3686,7 @@ struct ExploreModelWiring {
 /// startup.
 fn resolve_agent_model_wiring(
     loaded: &LoadedConfig,
-    workspace_root: &Path,
+    workspace: &ProviderWorkspace,
     model_id: &str,
     main_provider_spec: &ProviderSpec,
     main_provider: &Arc<dyn Provider>,
@@ -3703,7 +3707,7 @@ fn resolve_agent_model_wiring(
         build_provider(
             resolved.provider,
             &key,
-            workspace_root,
+            workspace,
             ProviderPreferences::from_loaded(loaded),
         )
     };
@@ -3726,7 +3730,7 @@ fn resolve_agent_model_wiring(
 /// failing startup.
 fn resolve_explore_model(
     loaded: &LoadedConfig,
-    workspace_root: &Path,
+    workspace: &ProviderWorkspace,
     main_provider_spec: &ProviderSpec,
     main_provider: &Arc<dyn Provider>,
 ) -> Result<Option<ExploreModelWiring>, String> {
@@ -3735,7 +3739,7 @@ fn resolve_explore_model(
     };
     resolve_agent_model_wiring(
         loaded,
-        workspace_root,
+        workspace,
         model_id,
         main_provider_spec,
         main_provider,
@@ -3757,7 +3761,7 @@ fn resolve_explore_model(
 /// titling or Explore.
 fn resolve_general_model(
     loaded: &LoadedConfig,
-    workspace_root: &Path,
+    workspace: &ProviderWorkspace,
     main_provider_spec: &ProviderSpec,
     main_provider: &Arc<dyn Provider>,
     explore_provider_spec: &ProviderSpec,
@@ -3768,7 +3772,7 @@ fn resolve_general_model(
     };
     resolve_agent_model_wiring(
         loaded,
-        workspace_root,
+        workspace,
         model_id,
         main_provider_spec,
         main_provider,
@@ -3786,7 +3790,7 @@ fn resolve_general_model(
 /// missing key) is a clean error so the caller can apply its own fallback.
 fn resolve_auxiliary_model(
     loaded: &LoadedConfig,
-    workspace_root: &Path,
+    workspace: &ProviderWorkspace,
     model_id: &str,
     main_provider_spec: &ProviderSpec,
     main_provider: &Arc<dyn Provider>,
@@ -3807,7 +3811,7 @@ fn resolve_auxiliary_model(
         build_provider(
             resolved.provider,
             &key,
-            workspace_root,
+            workspace,
             ProviderPreferences::from_loaded(loaded),
         )
     };
@@ -3895,9 +3899,10 @@ impl ProviderPreferences {
 fn build_provider(
     provider: &ProviderSpec,
     api_key: &str,
-    workspace_root: &Path,
+    workspace: &ProviderWorkspace,
     preferences: ProviderPreferences,
 ) -> Arc<dyn Provider> {
+    let workspace_root = workspace.root();
     let roots = opencode_integrations::config::provider_roots::for_provider(
         &provider.base_url,
         Some(workspace_root),
@@ -3930,7 +3935,8 @@ fn build_provider(
             .with_pdf_preflight()
             .with_concise_responses(preferences.openai_concise_responses)
             .with_model_aliases(&provider.model_aliases)
-            .with_cache_workspace(workspace_root),
+            .with_cache_workspace(workspace_root)
+            .with_cache_group(workspace.lookup()),
         ),
     }
 }

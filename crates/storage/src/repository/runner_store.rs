@@ -1,6 +1,7 @@
 //! A live runner can outlast its tab, a project move and even deletion.
 //! Bind every operation to the reviewed chat, not just its reusable UUID.
 
+mod generation;
 mod title_review;
 mod turn_review;
 
@@ -11,8 +12,8 @@ use super::{
 use crate::{auxiliary, native_compaction};
 use opencode_core::{
     agent::{
-        AgentError, AuxiliaryKind, AuxiliaryUsage, CompactionCommit, CompactionWrite, MessageStore,
-        NativeCheckpoint, SessionInfo, SessionSpec,
+        AgentError, AuxiliaryKind, AuxiliaryTotals, AuxiliaryUsage, CompactionCommit,
+        CompactionWrite, MessageStore, NativeCheckpoint, SessionInfo, SessionSpec,
     },
     AgentMode, Message,
 };
@@ -56,6 +57,7 @@ struct RunnerStore {
     owners: Arc<Mutex<HashMap<Uuid, Owner>>>,
     turn: Option<Arc<turn_review::Review>>,
     title_reviews: Mutex<HashMap<Uuid, title_review::Receipt>>,
+    auxiliary_totals: Arc<Mutex<AuxiliaryTotals>>,
 }
 
 const CHAT_CHANGED: &str = "The chat changed. Open it again.";
@@ -113,6 +115,7 @@ impl SqliteRepository {
             owners: Arc::new(Mutex::new(owners)),
             turn: None,
             title_reviews: Mutex::new(HashMap::new()),
+            auxiliary_totals: Arc::default(),
         })
     }
 
@@ -303,6 +306,7 @@ impl RunnerStore {
             owners: Arc::clone(&self.owners),
             change_guard: self.change_guard.clone(),
             turn: Some(Arc::new(turn)),
+            auxiliary_totals: Arc::clone(&self.auxiliary_totals),
             title_reviews: Mutex::new(HashMap::new()),
         })))
     }
@@ -335,6 +339,19 @@ impl MessageStore for RunnerStore {
             // The runner publishes this diagnostic verbatim on the event
             // bus. Keep malformed row values out of every renderer.
             load_messages_on(tx, id).map_err(|_| AgentError::Storage(HISTORY_UNREADABLE.into()))
+        })
+    }
+
+    fn load_generation_history(&self, id: Uuid) -> Result<Vec<Message>, AgentError> {
+        self.with_session(id, Access::History, |tx, _| {
+            generation::load(tx, id).map_err(|_| AgentError::Storage(HISTORY_UNREADABLE.into()))
+        })
+    }
+
+    fn load_title_history(&self, id: Uuid) -> Result<Vec<Message>, AgentError> {
+        self.with_session(id, Access::History, |tx, _| {
+            title_review::preview_rows(tx, id)
+                .map_err(|_| AgentError::Storage(HISTORY_UNREADABLE.into()))
         })
     }
 
@@ -501,7 +518,7 @@ impl MessageStore for RunnerStore {
         } else {
             Access::Write
         };
-        self.with_session(row.session_id, access, |tx, _| {
+        let result = self.with_session(row.session_id, access, |tx, _| {
             if row.kind == AuxiliaryKind::Title {
                 if let Some(review) = self
                     .title_reviews
@@ -514,8 +531,28 @@ impl MessageStore for RunnerStore {
                     }
                 }
             }
-            auxiliary::record(tx, row).map_err(storage)
-        })
+            auxiliary::record_new(tx, row).map_err(storage)
+        });
+        // Count after commit, outside the repository lock. Failed writes
+        // leave the known charges intact and the total visibly incomplete.
+        if let Ok(mut totals) = self.auxiliary_totals.lock() {
+            match &result {
+                Ok(true) => totals.include(self.anchor, row),
+                Ok(false) => {}
+                Err(_) => totals.incomplete = true,
+            }
+        }
+        result.map(|_| ())
+    }
+
+    fn auxiliary_totals(&self) -> AuxiliaryTotals {
+        self.auxiliary_totals
+            .lock()
+            .map(|t| *t)
+            .unwrap_or_else(|_| AuxiliaryTotals {
+                incomplete: true,
+                ..Default::default()
+            })
     }
 
     fn supports_native_compaction(&self) -> bool {

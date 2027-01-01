@@ -1,5 +1,6 @@
 import type { HomeSession } from '../contract';
 import { quickCandidates } from './homeQuick';
+import { defaultBindings, type EffectiveKeymap } from './keymap';
 import { normalizeSessionId } from './sessionMentions';
 import type { ReferenceInventory } from './sessionReference';
 import type { SearchTarget } from './search';
@@ -55,11 +56,26 @@ export function edgeScope(
     const reversed = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u.test(char);
     if (rtl !== reversed) return null;
   }
-  const last = QUICK_SCOPES.indexOf('archived');
-  const next = QUICK_SCOPES.indexOf(scope) + step;
-  if (next >= 0 && next < last) return QUICK_SCOPES[next]!;
-  if (repeat) return null;
-  return step === 1 ? 'quick' : 'commands';
+  return stepScope(scope, step === -1, !repeat);
+}
+
+export function stepScope(scope: QuickScope, backward: boolean, wrap = true): QuickScope | null {
+  const next = QUICK_SCOPES.indexOf(scope) + (backward ? -1 : 1);
+  if (next >= 0 && next < QUICK_SCOPES.indexOf('archived')) return QUICK_SCOPES[next]!;
+  if (!wrap) return null;
+  return backward ? 'commands' : 'quick';
+}
+
+/** The switcher borrows the standard tab pair only when neither direction
+ * has been customized. A reassigned chord belongs to its new action. */
+export function defaultScopeKeys(keymap?: EffectiveKeymap): boolean {
+  if (!keymap) return true;
+  return (['nextTab', 'prevTab'] as const).every(action => {
+    const expected = defaultBindings(action, keymap.isMac);
+    const keys = keymap.bindings[action];
+    return keys.length === expected.length &&
+      expected.every((key, i) => key === keys[i] && keymap.byChord[key] === action);
+  });
 }
 
 /** Recent global and project-specific rows can have overlapping IDs. The

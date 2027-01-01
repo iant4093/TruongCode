@@ -17,6 +17,7 @@ import {
   type PaletteCommandId,
 } from '../lib/palette';
 import { shortcutHints } from '../lib/view';
+import { effectiveKeymap, type EffectiveKeymap } from '../lib/keymap';
 import type { SettingHit } from '../lib/settingsSearch';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -88,6 +89,9 @@ function renderPalette(
   overrides: PaletteScope & {
     onOpenSetting?: (hit: SettingHit) => void;
     commands?: PaletteCommand[];
+    pickerKeymap?: EffectiveKeymap;
+    fileShortcutOwner?: () => string | null;
+    workspacePath?: string;
     sessions?: HomeSession[];
     searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
   } = {},
@@ -115,6 +119,10 @@ function renderPalette(
         projectBlocked: overrides.projectBlocked,
         onOpenProject,
         commands: overrides.commands ?? COMMANDS,
+        pickerKeymap: overrides.pickerKeymap,
+        fileShortcutOwner: overrides.fileShortcutOwner,
+        workspacePath: overrides.workspacePath,
+        inventory: overrides.inventory,
         sessions: overrides.sessions ?? [SESSION],
         pinnedIds: [],
         onDismiss,
@@ -767,5 +775,216 @@ describe('Palette viewport selection', () => {
     h.type('settings');
     h.key('Enter');
     expect(h.onCommand).toHaveBeenCalledExactlyOnceWith('settings');
+  });
+});
+
+describe('Switching from the palette to Quick Open', () => {
+  const command: PaletteCommand = {
+    id: 'open-file', label: 'Open file…', description: 'Quick open a file', keywords: ['file'],
+  };
+  function press(h: Harness, key: string, options: KeyboardEventInit = {}, target: Element = h.input()) {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+    act(() => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+  const workspacePath = '/work/demo';
+  const inventory = {
+    board: { workspacePath, sessions: [], activeSession: null },
+    loading: false, error: false, hidden: [], archived: [], pending: [],
+  };
+  const matches = Array.from({ length: PALETTE_FILE_LIMIT }, (_, i) => file('src/search' + i + '.ts'));
+  const more = (h: Harness) => h.container.querySelector<HTMLButtonElement>('[data-search-files]');
+  const expanded = (owner: () => string | null = () => 'chat', options: Parameters<typeof renderPalette>[0] = {}) =>
+    renderPalette({ workspacePath, inventory, commands: [command], pickerKeymap: effectiveKeymap({}, false),
+      fileShortcutOwner: owner, searchFiles: async () => matches, ...options });
+
+  it.each(['all', 'quick'] as const)('continues a capped or failed %s query only on an explicit request', async mode => {
+    const h = expanded(undefined, {
+      mode, pickerKeymap: effectiveKeymap({ quickOpen: [] }, false),
+      searchFiles: async query => {
+        if (query === 'failed') throw new Error('Lookup unavailable');
+        return query === 'short' ? matches.slice(0, 7) : matches;
+      },
+    });
+    for (const query of ['search:12:5', 'failed#L9']) {
+      h.type(query);
+      expect(more(h)).toBeNull();
+      await h.advance();
+      const button = more(h)!;
+      expect(button.textContent).toBe('Search in Quick Open');
+      expect(fileRows(h.container)).toHaveLength(query.startsWith('failed') ? 0 : 8);
+      act(() => button.focus());
+      for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { modifierAltGraph: true },
+        { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { metaKey: true }]) {
+        expect(press(h, 'Enter', init, button)).toBe(true);
+        expect(press(h, ' ', init, button)).toBe(true);
+      }
+      expect(h.onCommand).not.toHaveBeenCalled();
+      act(() => button.click());
+      expect(h.onCommand).toHaveBeenCalledExactlyOnceWith('open-file', query);
+      h.onCommand.mockClear();
+      act(() => h.input().focus());
+    }
+    h.type('short');
+    await h.advance();
+    expect(more(h)).toBeNull();
+    expect(fileRows(h.container)).toHaveLength(7);
+    expect(h.onOpenFile).not.toHaveBeenCalled();
+    expect(h.onOpenSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps project, session, command and outside-workspace queries out of the expansion action', async () => {
+    const h = expanded(undefined, { mode: 'quick' });
+    for (const query of [
+      '>search', 'project:unknown', '@session:10000000-1000-4000-8000-000000000001', '/other/folder/a.ts',
+      '/work/demo/src/search0.ts', 'https://localhost/', 'file:///work/demo/src/search.ts', '/review',
+    ]) {
+      h.type(query);
+      await h.advance();
+      expect(more(h), query).toBeNull();
+    }
+    expect(h.onCommand).not.toHaveBeenCalled();
+    expect(h.onOpenFile).not.toHaveBeenCalled();
+  });
+
+  it('rejects stale expansion presses across edits, new owners, hidden controls and competing menus', async () => {
+    let owner: string | null = 'chat';
+    const h = expanded(() => owner);
+    h.type('search:4');
+    await h.advance();
+    const button = more(h)!;
+    const pointer = (type: string, options: MouseEventInit = {}) => act(() => {
+      button.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1, ...options }));
+    });
+    pointer('pointerdown');
+    h.type('search:8');
+    h.type('search:4');
+    expect(more(h)).toBe(button);
+    pointer('click');
+    pointer('pointerdown');
+    owner = 'next';
+    pointer('click');
+    pointer('pointerdown');
+    pointer('pointercancel');
+    pointer('click');
+    for (const init of [{ detail: 2 }, { button: 1 }, { metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }]) {
+      pointer('pointerdown');
+      pointer('click', init);
+    }
+    owner = null;
+    act(() => button.click());
+    owner = 'chat';
+    const menu = h.container.appendChild(document.createElement('div'));
+    menu.setAttribute('role', 'menu');
+    act(() => button.click());
+    menu.remove();
+    h.container.setAttribute('aria-hidden', 'true');
+    act(() => button.click());
+    h.container.removeAttribute('aria-hidden');
+    expect(h.onCommand).not.toHaveBeenCalled();
+    pointer('pointerdown');
+    pointer('click');
+    expect(h.onCommand).toHaveBeenCalledExactlyOnceWith('open-file', 'search:4');
+    expect(h.onOpenFile).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('invokes the live file command once from the focused root field (Mac %s)', mac => {
+    const map = effectiveKeymap({}, mac);
+    const owner = vi.fn((): string | null => 'chat');
+    const h = renderPalette({ pickerKeymap: map, commands: [command], fileShortcutOwner: owner });
+    const mod = { code: 'KeyP', ctrlKey: !mac, metaKey: mac };
+    const input = h.input();
+    h.type('notes');
+    input.setSelectionRange(1, 3, 'backward');
+    expect(input.getAttribute('aria-keyshortcuts')).toContain(mac ? 'Meta+P' : 'Control+P');
+    expect(press(h, 'p', { ...mod, repeat: true })).toBe(true);
+    for (const init of [{ isComposing: true }, { keyCode: 229 }, { modifierAltGraph: true }]) {
+      expect(press(h, 'p', { ...mod, ...init })).toBe(false);
+    }
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    h.container.append(menu);
+    expect(press(h, 'p', mod)).toBe(false);
+    menu.remove();
+    h.container.setAttribute('inert', '');
+    expect(press(h, 'p', mod)).toBe(false);
+    h.container.removeAttribute('inert');
+    const lost = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    expect(press(h, 'p', mod)).toBe(false);
+    lost.mockRestore();
+    expect(press(h, 'p', mod, h.container)).toBe(false);
+    act(() => input.blur());
+    expect(press(h, 'p', mod)).toBe(false);
+    act(() => input.focus());
+    owner.mockReturnValueOnce(null);
+    expect(press(h, 'p', mod)).toBe(false);
+    expect(h.onCommand).not.toHaveBeenCalled();
+    expect(press(h, 'p', mod)).toBe(true);
+    expect(h.onCommand).toHaveBeenCalledExactlyOnceWith('open-file');
+    expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+      .toEqual(['notes', 1, 3, 'backward']);
+    expect(h.onOpenFile).not.toHaveBeenCalled();
+    expect(h.onDismiss).not.toHaveBeenCalled();
+  });
+
+  it.each(['projects', 'archived', 'workers', 'sessions', 'closed', 'filter', 'drill', 'absent', 'disabled', 'unbound'] as const)(
+    'never takes over an unavailable action or a nested search (%s)', reason => {
+      const mode = reason === 'filter' || reason === 'drill' ? 'quick'
+        : reason === 'absent' || reason === 'disabled' || reason === 'unbound' ? 'all' : reason;
+      const h = renderPalette({
+        mode, pickerKeymap: effectiveKeymap(reason === 'unbound' ? { quickOpen: [] } : {}, false),
+        fileShortcutOwner: () => 'chat',
+        commands: reason === 'absent' ? [] : [{ ...command, disabled: reason === 'disabled' }],
+      });
+      if (reason === 'filter') h.type('project:notes');
+      if (reason === 'drill') {
+        expect(press(h, 'o', { code: 'KeyO', ctrlKey: true })).toBe(true);
+        expect(h.input().getAttribute('aria-label')).toBe('Filter by project name or folder');
+      }
+      expect(h.input().getAttribute('aria-keyshortcuts') ?? '').not.toContain('Control+P');
+      expect(press(h, 'p', { ctrlKey: true, code: 'KeyP' })).toBe(false);
+      expect(document.activeElement).toBe(h.input());
+      expect(h.onCommand).not.toHaveBeenCalled();
+      expect(h.onOpenFile).not.toHaveBeenCalled();
+      expect(h.onDismiss).not.toHaveBeenCalled();
+    },
+  );
+
+  it('cancels an incomplete scoped sequence on a change of owner, query, composition, focus or menu', () => {
+    let owner = 'first';
+    const map = effectiveKeymap({ quickOpen: ['F2 F3 F4', 'F7'], commandPalette: ['F2 F8'] }, false);
+    const h = renderPalette({ mode: 'commands', pickerKeymap: map, commands: [command],
+      fileShortcutOwner: () => owner });
+    const hint = () => h.container.querySelector('.shortcut-sequence-hint');
+    expect(h.input().getAttribute('aria-keyshortcuts')).toContain('F7');
+    expect(h.input().getAttribute('aria-keyshortcuts')).not.toContain('Control+P');
+    expect(press(h, 'p', { ctrlKey: true, code: 'KeyP' })).toBe(false);
+    for (const cancel of [
+      () => { owner = 'next'; },
+      () => h.type('notes'),
+      () => press(h, 'F3', { isComposing: true }),
+      () => press(h, 'Escape'),
+      () => act(() => h.input().blur()),
+      () => press(h, 'F8'),
+      () => { h.container.setAttribute('hidden', ''); },
+    ]) {
+      act(() => h.input().focus());
+      expect(press(h, 'F2')).toBe(true);
+      expect(hint()?.textContent).toContain('F3');
+      expect(hint()?.textContent).not.toContain('F8');
+      cancel();
+      expect(press(h, 'F3')).toBe(false);
+      expect(press(h, 'F4')).toBe(false);
+      expect(hint()).toBeNull();
+      expect(h.onCommand).not.toHaveBeenCalled();
+      expect(h.onDismiss).not.toHaveBeenCalled();
+      h.container.removeAttribute('hidden');
+    }
+    for (const key of ['F2', 'F3', 'Backspace', 'F3', 'F4']) expect(press(h, key), key).toBe(true);
+    expect(hint()).toBeNull();
+    expect(h.onCommand).toHaveBeenCalledExactlyOnceWith('open-file');
+    expect(press(h, 'F7')).toBe(true);
+    expect(h.onCommand.mock.calls).toEqual([['open-file'], ['open-file']]);
+    expect(h.onOpenFile).not.toHaveBeenCalled();
   });
 });

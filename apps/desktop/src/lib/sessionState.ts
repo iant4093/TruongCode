@@ -551,18 +551,19 @@ export function isSessionSilenced(
  * Whether a finished turn should raise an unread mark when the user is not
  * looking at it (OpenCode's server viewed watermark: a run completing while
  * the thread is open and focused is seen; one completing on Home/Search/
- * Settings or while the window is hidden stays unread). Cancelled turns never
- * mark unread. Muting does not stop the mark itself — the muted row simply
- * hides the indicator (OpenCode's recent-status mapping).
+ * Settings, behind a covering panel or while the window is hidden stays unread).
+ * Cancellation stays quiet. Muting hides the indicator but preserves the mark.
  */
 export function shouldMarkUnreadOnTurnFinish(options: {
   reason: string;
   view: string;
   documentHidden: boolean;
   windowFocused?: boolean;
+  transcriptCovered?: boolean;
 }): boolean {
   if (options.reason === 'cancelled') return false;
-  return options.documentHidden || options.windowFocused === false || options.view !== 'workbench';
+  return options.documentHidden || options.windowFocused === false ||
+    options.transcriptCovered === true || options.view !== 'workbench';
 }
 
 /**

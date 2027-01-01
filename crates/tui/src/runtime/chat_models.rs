@@ -4,11 +4,13 @@
 use super::{
     build_provider, resolve_agent_model_wiring, resolve_auxiliary_model, resolve_explore_model,
     resolve_general_model, AgentMode, CompactionRoute, LoadedConfig, ModelSpec, Provider,
-    ProviderPreferences, ReasoningEffort, ResolvedCustomAgent, Runtime, RuntimeError,
+    ProviderPreferences, ProviderWorkspace, ReasoningEffort, ResolvedCustomAgent, Runtime,
+    RuntimeError,
 };
 use std::{path::Path, sync::Arc};
 
 pub(super) struct ChatModels {
+    pub(super) provider_workspace: ProviderWorkspace,
     pub(super) provider: Arc<dyn Provider>,
     pub(super) model: ModelSpec,
     pub(super) reasoning_effort: Option<ReasoningEffort>,
@@ -47,11 +49,12 @@ impl ChatModels {
         let reasoning_effort = effort
             .or(loaded.config.reasoning_effort)
             .filter(|effort| model.reasoning_efforts().contains(effort));
+        let provider_workspace = ProviderWorkspace::new(workspace_root);
         let api_key = loaded.resolve_api_key_for_provider(&provider_spec.id)?;
         let provider = build_provider(
             &provider_spec,
             &api_key,
-            workspace_root,
+            &provider_workspace,
             ProviderPreferences::from_loaded(loaded),
         );
 
@@ -63,7 +66,7 @@ impl ChatModels {
         // the selected chat model, exactly like an unavailable `title_model`.
         let (explore_provider_spec, explore_provider, explore_model) = match resolve_explore_model(
             loaded,
-            workspace_root,
+            &provider_workspace,
             &provider_spec,
             &provider,
         ) {
@@ -87,7 +90,7 @@ impl ChatModels {
         // back to the selected chat model, exactly like `[agents.explore]`.
         let (general_provider, general_model) = match resolve_general_model(
             loaded,
-            workspace_root,
+            &provider_workspace,
             &provider_spec,
             &provider,
             &explore_provider_spec,
@@ -121,7 +124,7 @@ impl ChatModels {
                         .map_err(|error| error.to_string())
                         .and_then(|(route, _)| resolve_agent_model_wiring(
                             loaded,
-                            workspace_root,
+                            &provider_workspace,
                             &route.model.id,
                             &provider_spec,
                             &provider,
@@ -156,7 +159,7 @@ impl ChatModels {
         let title_generation = match loaded.config.title_model.as_deref() {
             Some(model_id) => match resolve_auxiliary_model(
                 loaded,
-                workspace_root,
+                &provider_workspace,
                 model_id,
                 &provider_spec,
                 &provider,
@@ -183,7 +186,7 @@ impl ChatModels {
             None => CompactionRoute::Automatic,
             Some(id) => match resolve_auxiliary_model(
                 loaded,
-                workspace_root,
+                &provider_workspace,
                 id,
                 &provider_spec,
                 &provider,
@@ -204,6 +207,7 @@ impl ChatModels {
         };
 
         Ok(Self {
+            provider_workspace,
             provider,
             model,
             reasoning_effort,
@@ -248,6 +252,7 @@ impl Runtime {
         if !self.handoff_settings_current() || models.model.id != id {
             return Err(STALE);
         }
+        models.provider_workspace.bind(&self.repository);
         let section = self.mcp_instructions_for(&models.model);
         self.system_prompt = self.main_system_prompt_for_model(section.as_deref(), &models.model);
         self.provider = models.provider;

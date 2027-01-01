@@ -185,6 +185,26 @@ pub trait MessageStore: Send + Sync {
     /// vector; storage failures are reported as [`AgentError::Storage`].
     fn load_messages(&self, session_id: Uuid) -> Result<Vec<Message>, AgentError>;
 
+    /// Load the history for text generation or summarization. For a
+    /// verified text checkpoint a store may omit already summarized parts,
+    /// retaining row identities, order, the initial title source, task
+    /// call/result pairs, and every message beyond the cutoff. Without
+    /// that proof this must be equivalent to loading the full history.
+    /// Native checkpoints and transcript readers always
+    /// use [Self::load_messages] directly.
+    fn load_generation_history(&self, session_id: Uuid) -> Result<Vec<Message>, AgentError> {
+        self.load_messages(session_id)
+    }
+
+    /// Load the source of an explicit title preview. A store may return
+    /// only the ordered user prefix through the first message containing
+    /// nonblank text, an image, a document or a recording. Preserve complete
+    /// user rows and their original order, including blank or mixed rows.
+    /// The runner still selects and reviews the actual source.
+    fn load_title_history(&self, session_id: Uuid) -> Result<Vec<Message>, AgentError> {
+        self.load_messages(session_id)
+    }
+
     /// Insert or rewrite `message` (keyed by [`Message::id`]).
     ///
     /// Rewriting an existing message preserves its position in the history.
@@ -282,6 +302,13 @@ pub trait MessageStore: Send + Sync {
     /// messages, resurrect deleted sessions or duplicate repeated writes.
     fn record_auxiliary_usage(&self, _row: &super::AuxiliaryUsage) -> Result<(), AgentError> {
         Ok(())
+    }
+
+    /// Additional requests recorded by this runner and its bound views
+    /// since construction. Never include activity from other runners,
+    /// even if they continued the same session.
+    fn auxiliary_totals(&self) -> super::AuxiliaryTotals {
+        super::AuxiliaryTotals::default()
     }
 
     /// Rename the session (used by detached async titling).

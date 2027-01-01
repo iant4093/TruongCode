@@ -408,6 +408,21 @@ impl SqliteRepository {
         read_user_version(&connection)
     }
 
+    /// Local grouping for a provider cache hint, never for permissions,
+    /// transcript lookup or private replay. A busy or unavailable history
+    /// store simply disables the optional hint for this request.
+    pub fn prompt_cache_group(&self, id: Uuid, workspace: &str) -> Option<Uuid> {
+        if id.is_nil() || workspace.trim().is_empty() {
+            return None;
+        }
+        let mut db = self.connection.try_lock().ok()?;
+        self.verify_approval_source().ok()?;
+        let tx = db.transaction().ok()?;
+        let group = crate::fork_origin::prompt_group(&tx, id, workspace).ok()??;
+        tx.commit().ok()?;
+        (!group.is_nil()).then_some(group)
+    }
+
     pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
         let db = self
             .connection
@@ -2594,6 +2609,34 @@ mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use super::*;
+
+    #[test]
+    fn prompt_cache_group_never_waits_for_a_busy_chat_or_installs_fork_tables() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("old.db");
+        let store = SqliteRepository::open(&path).unwrap();
+        let session = store
+            .create_session(&NewSession::new("/work", "test"))
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE session_fork_origins")
+            .unwrap();
+        drop(store);
+        let repo = SqliteRepository::from_connection(
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap(),
+        )
+        .unwrap();
+        let guard = repo.lock().unwrap();
+        assert_eq!(repo.prompt_cache_group(session.id, "/work"), None);
+        drop(guard);
+        assert_eq!(
+            repo.prompt_cache_group(session.id, "/work"),
+            Some(session.id)
+        );
+        assert!(!crate::fork_origin::available(&repo.lock().unwrap()).unwrap());
+    }
 
     #[test]
     fn open_existing_requires_native_history_before_upgrades_and_never_recreates_it() {

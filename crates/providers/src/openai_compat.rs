@@ -8,6 +8,7 @@
 
 use crate::replay_key;
 
+mod affinity;
 mod charge;
 mod chat_calls;
 mod chat_history;
@@ -88,6 +89,7 @@ enum PrivateHistory {
     OpenRouter,
     Patch,
     Responses,
+    Routing,
     Structured,
     ToolUpdate,
 }
@@ -272,6 +274,7 @@ pub struct OpenAiCompatProvider {
     api: Option<opencode_core::model::ProviderApi>,
     model_aliases: BTreeMap<String, String>,
     cache_workspace: Option<blake3::Hash>,
+    cache_lookup: Option<affinity::Lookup>,
     retry: RetryPolicy,
 }
 
@@ -314,6 +317,7 @@ impl OpenAiCompatProvider {
             api: None,
             model_aliases: BTreeMap::new(),
             cache_workspace: None,
+            cache_lookup: None,
             retry: RetryPolicy::default(),
         }
     }
@@ -353,11 +357,11 @@ impl OpenAiCompatProvider {
         self
     }
 
-    /// Partition OpenRouter Chat routing hints by canonical workspace.
+    /// Partition supported OpenAI and OpenRouter routing hints by workspace.
     /// Other endpoints ignore this scope. Without an absolute root the
     /// adapter sends no routing key, even for a recognized session.
     pub fn with_cache_workspace(mut self, root: &std::path::Path) -> Self {
-        self.cache_workspace = openrouter::cache_workspace(&self.config.base_url, root);
+        self.cache_workspace = affinity::workspace(&self.config.base_url, root);
         self
     }
 
@@ -379,6 +383,11 @@ impl OpenAiCompatProvider {
             .base_url
             .trim_end_matches('/')
             .ends_with("/responses")
+    }
+
+    fn routing_privacy(&self, body: &Value) -> Option<PrivateHistory> {
+        (self.provider_id == "openai" && body["prompt_cache_key"].is_string())
+            .then_some(PrivateHistory::Routing)
     }
 
     fn endpoint(&self) -> String {
@@ -822,6 +831,9 @@ impl OpenAiCompatProvider {
         let (url, protocol, mut body) = self.prepare_at(request, fast, url)?;
         // Only generation is eligible. Native compaction calls prepare_at
         // directly and accepts a much smaller set of fields.
+        if let Some(key) = self.direct_cache_key(request, &url) {
+            body["prompt_cache_key"] = Value::String(key);
+        }
         if self.concise_responses
             && self.provider_id == "openai"
             && url == responses_socket::ENDPOINT
@@ -919,11 +931,7 @@ impl OpenAiCompatProvider {
             protocol.encode(request, &url)?
         };
         if let Protocol::OpenRouter(scope) = &protocol {
-            if let Some(key) = scope.cache_key(
-                self.cache_workspace.as_ref(),
-                &request.model_id,
-                &self.config.api_key,
-            ) {
+            if let Some(key) = scope.cache_key(self, &request.model_id) {
                 body["prompt_cache_key"] = Value::String(key);
             }
         }
@@ -1015,7 +1023,8 @@ impl OpenAiCompatProvider {
             .or((media != Media::None).then_some(PrivateHistory::Media))
             .or(schema.is_some().then_some(PrivateHistory::Structured))
             .or(inline.then_some(PrivateHistory::ToolUpdate))
-            .or_else(|| self.mistral_privacy());
+            .or_else(|| self.mistral_privacy())
+            .or_else(|| self.routing_privacy(&body));
         let post = self.build_post(client, &url, &body)?;
         drop(body);
         let mut attempt: u32 = 0;
@@ -1026,12 +1035,8 @@ impl OpenAiCompatProvider {
                 .await
             {
                 Ok(Ok(response)) if response.status().is_success() => {
-                    let stream = self.response_stream(
-                        response,
-                        protocol,
-                        media != Media::None || schema.is_some() || inline,
-                        has_tools,
-                    );
+                    let stream =
+                        self.response_stream(response, protocol, private.is_some(), has_tools);
                     return Ok(self
                         .tool_history
                         .watch(self.timeouts.guard_stream(stream), tool_plan));

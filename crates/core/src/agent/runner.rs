@@ -2070,6 +2070,17 @@ impl AgentRunner {
             .await
     }
 
+    pub(super) fn generation_history(&self) -> Result<Vec<Message>, AgentError> {
+        let config = self.config();
+        // A native checkpoint authenticates all covered rows and may need
+        // the originals again after rejection. Never project those rows.
+        if self.compaction.native_models.contains(&config.model.id) {
+            config.store.load_messages(config.session_id)
+        } else {
+            config.store.load_generation_history(config.session_id)
+        }
+    }
+
     async fn run_validated_turn(
         &mut self,
         prompt: Option<&str>,
@@ -2099,7 +2110,7 @@ impl AgentRunner {
             },
             &config.cancel,
         );
-        let mut history = match config.store.load_messages(session_id) {
+        let mut history = match self.generation_history() {
             Ok(messages) => messages,
             Err(error) => return Err(self.abort_turn(0, error)),
         };
@@ -3347,7 +3358,7 @@ impl AgentRunner {
         let Some((source, prompt)) = self
             .config
             .store
-            .load_messages(id)?
+            .load_title_history(id)?
             .into_iter()
             .find_map(|row| title_prompt(&row).map(|prompt| (row, prompt)))
         else {

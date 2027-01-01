@@ -2098,6 +2098,18 @@ function sameFileOwner(a: AppState, b: AppState) {
       filesForBoard(a.fileTabs, a.board).root === filesForBoard(b.fileTabs, b.board).root);
 }
 
+// Full panel keeps the prompt visible even when it hides the entire reply.
+// Compact and expanded docks cover the workbench, including the transcript.
+function panelCoversTranscript(s: AppState, covered = dockCoversWorkbench(s.workspaceDock)) {
+  return covered || (!!s.panelReturn && !s.panelOverlay);
+}
+
+function compactChatDrawer(dock: WorkspaceDockState) {
+  // Every narrow dock tab covers the transcript, including Browser and
+  // Inspector. A deliberately expanded Review on a wide screen is separate.
+  return dock.open && dockCoversWorkbench({ ...dock, expanded: false });
+}
+
 function snapshotAllowed(s: AppState) {
   const session = s.board.activeSession;
   return !!session && session.id === s.board.activeSessionId && session.parent_id === null &&
@@ -2898,11 +2910,13 @@ export function App() {
   }, [displayReviews, permissionReplies, questionReplies, questionDrafts, secretReplies]);
   const pinRevision = useRef(0);
   const homeReadRevision = useRef(0);
-  // Only an automatic mark this window just added may be cleared on
-  // refocus. Never infer its origin from an existing unread bit.
-  const unseenCompletion = useRef<{
+  // The first visit can be covered by a restored drawer. Its ordinary read
+  // is distinct from a new automatic mark written by this window.
+  const firstVisit = useRef(true);
+  const pendingChatRead = useRef<{
+    kind: 'opening' | 'completion';
     id: string; createdAt: number; owner: number; tab: string | null;
-    settled: boolean;
+    settled: boolean; preserveDisplay: boolean;
   } | null>(null);
   const [sectionHistory] = useState(() => new TabSectionHistory());
   const [archiveHistory] = useState(() => new ArchiveHistory());
@@ -3010,7 +3024,9 @@ export function App() {
   const projectDraft = useRef<ProjectEditDraft | null>(null);
   const switchingSnooze = useRef<SnoozeTarget | null>(null);
   const [composerUndo] = useState(() => new ComposerUndo());
-  const update = useCallback((updater: (current: AppState) => AppState, adoptedDraftOwner?: number) => {
+  const update = useCallback((updater: (current: AppState) => AppState, options?: {
+    adoptedDraftOwner?: number; revealChat?: boolean;
+  }) => {
     let next = updater(ref.current);
     if (next === ref.current) return;
     // A partial refresh or hidden-board cache cannot downgrade a current host.
@@ -3573,7 +3589,7 @@ export function App() {
       // Native undo can replay an earlier chat's edits into a reused textarea,
       // even when the drafts have identical text. Only the confirmed creation
       // receipt below can continue editing in the same field across owners.
-      const adopting = adoptedDraftOwner === previous.composerOwner && previous.board.activeSessionId === null &&
+      const adopting = options?.adoptedDraftOwner === previous.composerOwner && previous.board.activeSessionId === null &&
         previous.board.workspacePath === next.board.workspacePath && next.board.activeSession?.parent_id === null &&
         next.board.activeSessionId === next.board.activeSession.id;
       if (!adopting) next = { ...next, composerEditor: previous.composerEditor + 1 };
@@ -3939,12 +3955,18 @@ export function App() {
       // under its own owner and has no automatic authority on restore.
       next = { ...next, queuedFiles: undefined };
     }
-    const unseen = unseenCompletion.current;
+    const unseen = pendingChatRead.current;
     if (unseen && (changedOwner || next.preferences.activeTabId !== unseen.tab ||
         next.view !== 'workbench' || next.pendingSessionId || next.navigating || next.workspaceBusy ||
-        next.pendingDelete?.hiddenIds.includes(unseen.id) || !next.sessionUi.unread.includes(unseen.id) ||
-        (next.board.streamingTurnId && next.board.streamingTurnId !== previous.board.streamingTurnId))) {
-      unseenCompletion.current = null;
+        next.pendingDelete?.hiddenIds.includes(unseen.id) || !next.sessionUi.unread.includes(unseen.id))) {
+      pendingChatRead.current = null;
+    } else if (unseen && next.board.streamingTurnId && next.board.streamingTurnId !== previous.board.streamingTurnId) {
+      // An explicitly started follow-up can finish behind the same panel
+      // before the previous reply is read. Retain only our settled mark,
+      // never one inferred from a new request discovered during a refresh.
+      const turn = next.board.streamingTurnId;
+      if (!unseen.settled || previous.board.busy || !panelCoversTranscript(previous) ||
+          !(turn.startsWith('optimistic-') || turn.startsWith('handoff-'))) pendingChatRead.current = null;
     }
     if (next.tabFailures.length && (next.tabFailures !== previous.tabFailures ||
         next.sessionUi !== previous.sessionUi || next.pendingDelete !== previous.pendingDelete ||
@@ -4007,6 +4029,11 @@ export function App() {
     }
     if (next.panelOverlay && (!next.panelReturn || !next.board.turns.length)) next = { ...next, panelOverlay: undefined };
     next = reconcileChatDock(previous, next);
+    // A narrow window can show the drawer or the conversation. Show the
+    // selected chat without rewriting its saved wide-screen panel layout.
+    if (options?.revealChat && compactChatDrawer(next.workspaceDock)) {
+      next = { ...next, workspaceDock: closeWorkspaceDock(next.workspaceDock) };
+    }
     // A transient blocker or edit can disappear before the native reply.
     // Once interrupted, the queued keyboard switch must stay cancelled.
     const pending = keyboardTab.current;
@@ -4019,6 +4046,9 @@ export function App() {
     }
     if (changedOwner) lastAllowed.current = null;
     if (previous.board.permissions !== next.board.permissions) {
+      if (!previous.board.permissions.length && next.board.permissions.length) {
+        permissionPanel.current = panelBeforeApproval(previous);
+      }
       for (const item of previous.board.permissions) {
         if (!next.board.permissions.includes(item)) {
           permissionReplies.retire(item.id);
@@ -5055,7 +5085,7 @@ export function App() {
           : adoptSentSession(s.board, id, createdAt),
         chatDocks: adoptDraftDock(s.chatDocks, first.workspace, id),
         sourceComments: adoptSourceComments(s.sourceComments, first.workspace, id),
-      }), draftOwner);
+      }), { adoptedDraftOwner: draftOwner });
       if (createdAt === undefined && ref.current.board.activeSessionId === id) {
         provisionalChat.current = displayedQueueTarget(ref.current.board);
       }
@@ -5256,6 +5286,7 @@ export function App() {
   const heldRevision = useRef(0);
   const [heldVersion, setHeldVersion] = useState(0);
   const lastPermissionIdRef = useRef<string | null>(null);
+  const permissionPanel = useRef<ReturnType<typeof panelBeforeApproval>>(null);
   const toastStackRef = useRef<HTMLDivElement>(null);
   const toastSeqRef = useRef(0);
   const effortNoticeRef = useRef<number | null>(null);
@@ -5491,7 +5522,7 @@ export function App() {
     resyncInFlightRef.current = true;
     const beforeHandoff = handoffRevision.current;
     const beforeRefresh = ref.current;
-    const completion = unseenCompletion.current;
+    const completion = pendingChatRead.current;
     const origin = beforeRefresh.board;
     const field = document.activeElement;
     const keepPromptFocus = field?.matches('textarea.composer-input') === true;
@@ -5617,9 +5648,9 @@ export function App() {
     // against a half-updated snapshot. If the refresh failed, the queue stays
     // visible for the user to resume rather than sending blind.
     if (resyncOk) {
-      if (completion && completion === unseenCompletion.current && applied && !ref.current.board.busy) {
+      if (completion && completion === pendingChatRead.current && applied && !ref.current.board.busy) {
         completion.settled = true;
-        observeCompletion();
+        observeChatRead();
       }
       if (!applied && pendingDrainRef.current?.files) keepForReview(pendingDrainRef.current.files);
       settleAutoDrain();
@@ -9975,10 +10006,10 @@ export function App() {
       return;
     }
     if (cur.unverifiedDraft?.sessionId !== cur.board.activeSessionId && Date.now() - lastResyncAtRef.current < 1500) {
-      observeCompletion();
+      observeChatRead();
       return;
     }
-    const refresh = syncWorkspace(!!unseenCompletion.current, 'focus');
+    const refresh = syncWorkspace(!!pendingChatRead.current?.preserveDisplay, 'focus');
     focusRefresh.current = refresh;
     void refresh.finally(() => {
       if (focusRefresh.current === refresh) focusRefresh.current = null;
@@ -11243,6 +11274,7 @@ export function App() {
             reason: event.reason,
             view: cur.view,
             documentHidden: streamDocumentHidden(),
+            transcriptCovered: panelCoversTranscript(cur),
             // A provider reply can beat the queued blur event. Confirm
             // current DOM focus as well as the last native focus receipt.
             windowFocused: windowFocusedRef.current && document.hasFocus(),
@@ -11285,7 +11317,7 @@ export function App() {
         const ending = finishedOwnsBoard && runningIdsAtEvent.includes(event.session_id);
         const settling = ending && failure && ref.current.tabFailures.includes(failure) ? failure : null;
         if (settling) settlingFailures.current.add(settling);
-        const settled = resync(!!unseenCompletion.current || cur.board.streamingTurnId?.startsWith('handoff-'));
+        const settled = resync(!!pendingChatRead.current?.preserveDisplay || cur.board.streamingTurnId?.startsWith('handoff-'));
         if (settling) void settled.finally(() => settlingFailures.current.delete(settling));
         if (ending || (finishedOwnsBoard && event.reason === 'completed' && !cur.board.activeSessionId)) {
           const sessionId = event.session_id;
@@ -12873,6 +12905,7 @@ export function App() {
         view: 'workbench',
         ...returningTabFocus(s),
       }));
+      if (options.revealTab !== undefined && focusComposer()) revealCurrentChat(sessionId);
       return;
     }
     // T64: tabs / Go to running / session links may point at a session in
@@ -12891,6 +12924,7 @@ export function App() {
     captureHiddenRunningView();
     update((s) => ({ ...s, pendingSessionId: sessionId }));
     const entryFocus = sessionEntryFocus();
+    const revealChat = pendingChatEntry(sessionId);
     const releaseStaleLink = () => {
       const now = ref.current;
       if ((!fork && !worker && !options.localTab) ||
@@ -12974,6 +13008,11 @@ export function App() {
         detail.busy === true,
         detail.running_session_id ?? null,
       );
+      const showChat = revealChat(nextBoard);
+      // A keyboard shortcut normally leaves a panel's focused control in
+      // place. When it is about to disappear, hand focus to the chat.
+      const leavingDrawer = showChat && compactChatDrawer(ref.current.workspaceDock) &&
+        document.activeElement?.closest('.workspace-dock');
       update((s) => ({
         ...s,
         board: nextBoard,
@@ -12985,8 +13024,8 @@ export function App() {
         workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
         followLatest: true,
         showJump: false,
-        ...(focusComposer() ? entryFocus(s, nextBoard.activeSessionId) : null),
-      }));
+        ...(focusComposer() || leavingDrawer ? entryFocus(s, nextBoard.activeSessionId) : null),
+      }), { revealChat: showChat });
       // T31: opening a session marks it read.
       clearSessionUnread(sessionId);
       clearSessionUnread(detail.session.id);
@@ -13633,7 +13672,7 @@ export function App() {
       }
       return null;
     }
-    if (key === 'unread' && unseenCompletion.current?.id === id) unseenCompletion.current = null;
+    if (key === 'unread' && pendingChatRead.current?.id === id) pendingChatRead.current = null;
     update(s => ({ ...s, sessionUi: next }));
     return next;
   }
@@ -13899,14 +13938,20 @@ export function App() {
     // A new completion can arrive for an already unread row during verification.
     homeReadRevision.current++;
     const cur = ref.current;
+    // Only an away completion pins the displayed session during refresh.
+    // A covering panel must not block a foreground host display change.
+    const preserveDisplay = streamDocumentHidden() || !windowFocusedRef.current || !document.hasFocus();
     const saved = saveCompletionMark(cur.sessionUi, sessionId, 'finish');
     const sessionUi = saved ?? markSessionUnread(cur.sessionUi, sessionId);
     if (saved && cur.view === 'workbench' && cur.board.activeSession?.id === sessionId &&
         cur.board.activeSessionId === sessionId && !cur.pendingSessionId && !cur.navigating) {
-      unseenCompletion.current = {
-        id: sessionId, createdAt: cur.board.activeSession.created_at, owner: cur.composerOwner,
-        tab: cur.preferences.activeTabId, settled: false,
+      pendingChatRead.current = {
+        kind: 'completion', id: sessionId, createdAt: cur.board.activeSession.created_at, owner: cur.composerOwner,
+        tab: cur.preferences.activeTabId, settled: false, preserveDisplay,
       };
+    } else if (pendingChatRead.current?.id === sessionId) {
+      // A second completion must settle on its own host snapshot.
+      pendingChatRead.current = { ...pendingChatRead.current, settled: false, preserveDisplay };
     }
     if (sessionUi !== cur.sessionUi) update((s) => ({ ...s, sessionUi }));
     if (failure) {
@@ -13916,22 +13961,37 @@ export function App() {
     }
   }
 
-  function observeCompletion() {
-    const stamp = unseenCompletion.current;
+  function ownsChatRead(cur: AppState, stamp: NonNullable<typeof pendingChatRead.current>) {
+    return cur.composerOwner === stamp.owner && cur.preferences.activeTabId === stamp.tab &&
+      cur.board.activeSessionId === stamp.id && cur.board.activeSession?.id === stamp.id &&
+      cur.board.activeSession.created_at === stamp.createdAt && cur.sessionUi.unread.includes(stamp.id);
+  }
+
+  function panelReply(cur: AppState): 'unread' | 'failed' | undefined {
+    const stamp = pendingChatRead.current;
+    if (stamp?.kind !== 'completion' || !stamp.settled || !ownsChatRead(cur, stamp) || cur.panelOverlay || cur.board.busy ||
+        cur.resyncing || cur.navigating || isSessionMuted(cur.sessionUi, stamp.id)) return;
+    return cur.tabFailures.some(failure => failure.sessionId === stamp.id &&
+      failure.workspace === cur.board.workspacePath && failure.createdAt === stamp.createdAt) ? 'failed' : 'unread';
+  }
+
+  function observeChatRead() {
+    const stamp = pendingChatRead.current;
     if (!stamp?.settled) return;
     const cur = ref.current;
-    if (cur.composerOwner !== stamp.owner || cur.preferences.activeTabId !== stamp.tab ||
-        cur.board.activeSessionId !== stamp.id || cur.board.activeSession?.id !== stamp.id ||
-        cur.board.activeSession.created_at !== stamp.createdAt || !cur.sessionUi.unread.includes(stamp.id)) {
-      unseenCompletion.current = null;
+    if (!ownsChatRead(cur, stamp)) {
+      pendingChatRead.current = null;
       return;
     }
     if (!windowFocusedRef.current || streamDocumentHidden() || !document.hasFocus() ||
         cur.phase !== 'ready' || cur.view !== 'workbench' || cur.setupReconfigure ||
         cur.board.busy || cur.resyncing || cur.pendingSessionId || cur.navigating ||
         cur.workspaceBusy || cur.pendingDelete?.hiddenIds.includes(stamp.id) ||
+        panelCoversTranscript(cur) || !scrollerRef.current?.isConnected ||
+        scrollerRef.current.closest('[hidden], [inert], .has-full-panel:not(.has-panel-chat)') ||
         document.querySelector('[aria-modal="true"]')) return;
-    unseenCompletion.current = null;
+    pendingChatRead.current = null;
+    if (stamp.kind === 'opening') return clearSessionUnread(stamp.id);
     const sessionUi = saveCompletionMark(cur.sessionUi, stamp.id, 'view');
     if (sessionUi) update((s) => ({ ...s, sessionUi }));
   }
@@ -13946,7 +14006,9 @@ export function App() {
     // focus, become hidden, or display a different owner during that wait.
     const cur = ref.current;
     if (!windowFocusedRef.current || !windowVisible() || !document.hasFocus() ||
-        cur.board.activeSessionId !== sessionId || cur.board.activeSession?.id !== sessionId) return;
+        cur.board.activeSessionId !== sessionId || cur.board.activeSession?.id !== sessionId ||
+        compactChatDrawer(cur.workspaceDock) ||
+        (pendingChatRead.current?.id === sessionId && panelCoversTranscript(cur))) return;
     if (isSessionUnread(cur.sessionUi, sessionId)) commitSessionPreference(sessionId, 'unread', true);
   }
 
@@ -16162,6 +16224,7 @@ export function App() {
       ? pickerFocusReturn(source) : undefined;
     const archiveTicket = focusReturnTicket.current;
     const entryFocus = sessionEntryFocus(source);
+    const revealChat = pendingChatEntry(sessionId);
     const archiveStart = ref.current;
     const currentArchiveDisplay = () => {
       const s = ref.current;
@@ -16351,7 +16414,7 @@ export function App() {
         projectMenuAnchor: null,
         sessionMenu: null,
         worktreeMenuAnchor: null,
-      }));
+      }), { revealChat: !excluded && revealChat(nextBoard) });
       if (jump && ref.current.board === nextBoard && !ref.current.workspaceDock.expanded) {
         openFind(jump, search?.fromSwitcher);
       } else if (search?.fromSwitcher) {
@@ -16575,8 +16638,13 @@ export function App() {
     if (mode === 'quick' || mode === 'projects') void refreshProjects(true);
   }
 
-  function openPalette(mode: PaletteMode = 'all', anchor?: HTMLElement) {
-    const cur = ref.current;
+  function openPalette(mode: PaletteMode = 'all', anchor?: HTMLElement, fromFiles = false) {
+    const incoming = ref.current;
+    // Validate the destination before retiring Quick Open. Switching is
+    // one commit so neither the workbench nor a native panel takes focus.
+    const cur = fromFiles ? { ...incoming, quickOpenOpen: false } : incoming;
+    if (incoming.quickOpenOpen !== fromFiles || (fromFiles && (incoming.quickOpenScope !== 'workspace' ||
+        !quickOpenCurrent() || !workbenchInputAvailable(cur) || !windowVisible() || getContextMenuRequest()))) return;
     if (
       cur.fast?.status === 'confirming' ||
       cur.workspaceStats !== null ||
@@ -16603,12 +16671,13 @@ export function App() {
     ) {
       return;
     }
-    const active = anchor ?? document.activeElement;
-    paletteReturnFocusRef.current =
-      active instanceof HTMLElement && active !== document.body ? active : null;
+    const active = fromFiles ? quickOpenReturnFocusRef.current : anchor ?? document.activeElement;
     const transcriptAvailable = !usageBlocked(cur) && !streamDocumentHidden() && !dockCoversWorkbench(cur.workspaceDock);
     if (transcriptAvailable) transcriptTurns.current?.finish();
-    if (ref.current !== cur) return;
+    if (ref.current !== incoming) return;
+    if (fromFiles) quickOpenReturnFocusRef.current = null;
+    paletteReturnFocusRef.current =
+      active instanceof HTMLElement && active !== document.body ? active : null;
     const reader = paletteReturnFocusRef.current;
     paletteSelectionRef.current = reader === scrollerRef.current && transcriptAvailable
       ? captureTranscriptPaletteSelection(reader) : captureReviewPaletteSelection(reader);
@@ -16619,6 +16688,7 @@ export function App() {
     update((s) => ({
       ...s,
       paletteOpen: true,
+      quickOpenOpen: false,
       paletteQueue: queued.length && cur.board.activeSessionId && cur.view === 'workbench' ? {
         items: queued, revision: queueClient.current.revision, turn: activeSteer(cur.board),
       } : undefined,
@@ -16714,6 +16784,31 @@ export function App() {
     requestAnimationFrame(() => {
       if (allowed()) restore();
     });
+  }
+
+  // Capture before React marks the workbench inert. By the time the
+  // permission dialog mounts, WebKit may have already blurred this control.
+  function panelBeforeApproval(cur: AppState) {
+    const target = document.activeElement;
+    if (!cur.panelReturn || !(target instanceof HTMLElement) || !workbenchInputAvailable(cur) ||
+        !windowVisible() || !document.hasFocus() || getContextMenuRequest() ||
+        (!(cur.panelOverlay && target === scrollerRef.current) &&
+          !target.matches('.workspace-dock .files-filter input'))) return null;
+    return {
+      owner: workspacePanelOwner(cur), target: new WeakRef(target), dock: cur.workspaceDock,
+      overlay: cur.panelOverlay, ticket: focusReturnTicket.current, signal: cur.focusSignal,
+    };
+  }
+
+  function resumePanelReader(place: NonNullable<ReturnType<typeof panelBeforeApproval>>) {
+    const cur = ref.current;
+    const target = panelTarget(place);
+    if (!target || !cur.panelReturn || place.owner !== workspacePanelOwner(cur) ||
+        cur.workspaceDock !== place.dock || cur.panelOverlay !== place.overlay ||
+        place.ticket !== focusReturnTicket.current || place.signal !== cur.focusSignal ||
+        !workbenchInputAvailable(cur) || !document.hasFocus() || getContextMenuRequest() ||
+        !shellFocusGuard(target)()) return;
+    target.focus({ preventScroll: true });
   }
 
   // A modal blurs the live textarea without discarding its native selection.
@@ -17459,8 +17554,9 @@ export function App() {
    *  another workspace (cross-workspace tabs delegate to the cross-workspace
    *  opener); the running turn keeps running. */
   async function activateTabRecord(
-    tabId: string, localFocus?: false | (() => boolean), destination?: TabDestination, resume = false,
+    tabId: string, localFocus?: false | (() => boolean), destination?: TabDestination, visit?: 'resume' | 'select',
   ) {
+    const resume = visit === 'resume';
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || cur.retainedSubmission) return;
     const prefs = cur.preferences;
@@ -17498,6 +17594,7 @@ export function App() {
         sessionMenu: null,
         searchInitialQuery: '',
       }));
+      if (visit === 'select') revealCurrentChat(tab.sessionId);
       return;
     }
     if (
@@ -17702,6 +17799,51 @@ export function App() {
   const readingKeys = useReadingKeys(state.preferences.screenReader);
   const readingNow = useRef(readingKeys);
   useLayoutEffect(() => { readingNow.current = readingKeys; }, [readingKeys]);
+
+  // A click or numbered shortcut can select a chat that is already
+  // mounted behind a narrow panel. Keep the editor and the saved layout.
+  function revealCurrentChat(id: string) {
+    const cur = ref.current;
+    if (!compactChatDrawer(cur.workspaceDock) || cur.panelReturn || cur.tabSelection ||
+        !workbenchInputAvailable(cur) || !windowFocusedRef.current || !windowVisible() || !document.hasFocus() ||
+        cur.board.activeSessionId !== id || cur.board.activeSession?.id !== id || !closedOwner(cur, id) ||
+        editingSourceComment()) return;
+    if (reviewCommentBlocksNavigation()) {
+      // The row can take focus on pointer-down. Keep typing in the active
+      // note and let the toast avoid its bounds.
+      const note = document.querySelector<HTMLTextAreaElement>('#dock-panel-review [data-review-comment-input]');
+      if (note && !note.closest('[inert], [hidden]')) note.focus({ preventScroll: true });
+      return;
+    }
+    const focus = sessionEntryFocus();
+    update(s => ({ ...s, ...focus(s, id) }), { revealChat: true });
+    if (pendingChatRead.current?.id !== id) clearSessionUnread(id);
+  }
+
+  // Capture a deliberate chat visit after admitting the load. A drawer
+  // opened or edited in the meantime takes precedence over a late reply.
+  function pendingChatEntry(id: string) {
+    const start = ref.current;
+    const ticket = focusReturnTicket.current;
+    const target = closedOwner(start, id);
+    const source = document.activeElement;
+    const editor = (source instanceof HTMLInputElement || source instanceof HTMLTextAreaElement) &&
+      source.closest('.workspace-dock') ? source : null;
+    const value = editor?.value;
+    return (board: AppState['board']) => {
+      const cur = ref.current;
+      const current = document.activeElement;
+      const key = keyboardTab.current?.load;
+      return (!key || (key.current && !key.hasFollowUp)) &&
+        target != null && start.board.activeSessionId !== id &&
+        board.activeSessionId === id && board.activeSession?.id === id && board.activeSession.parent_id === null &&
+        board.workspacePath === target.workspace && board.activeSession.created_at === target.createdAt &&
+        cur.pendingSessionId === id && cur.composerOwner === start.composerOwner &&
+        cur.workspaceDock === start.workspaceDock && cur.preferences.activeTabId === start.preferences.activeTabId &&
+        ticket === focusReturnTicket.current && windowFocusedRef.current && windowVisible() && document.hasFocus() &&
+        (!current || current === source || current === document.body) && editor?.value === value;
+    };
+  }
 
   // A tab can take time to load. Consult the latest reader setting, but only
   // transfer focus from the original control, never a later edit or window.
@@ -18482,7 +18624,7 @@ export function App() {
     if (inbox && !destination) return;
     if (!destination || destination.workspace !== cur.board.workspacePath ||
         keyboardRouteBlocked(cur) || destination.sessionId === cur.board.activeSessionId) {
-      return activateTabRecord(id, undefined, inbox ? destination : undefined);
+      return activateTabRecord(id, undefined, inbox ? destination : undefined, 'index' in pick ? 'select' : undefined);
     }
 
     while (destination) {
@@ -20125,10 +20267,10 @@ export function App() {
       return;
     }
     if (fromPalette) closePalette(false);
-    void activateTabRecord(saved.id, undefined, destination, true);
+    void activateTabRecord(saved.id, undefined, destination, 'resume');
   }
 
-  function runPaletteCommand(id: PaletteCommandId) {
+  function runPaletteCommand(id: PaletteCommandId, fileQuery?: string) {
     const cur = ref.current;
     // A palette choice may focus an action in a newly loaded dialog. It is
     // never a slash command and cannot submit or consume the composer draft.
@@ -20445,7 +20587,7 @@ export function App() {
       }
       case 'open-file': {
         quickOpenReturnFocusRef.current = paletteAnchor;
-        update((s) => ({ ...s, view: 'workbench', quickOpenOpen: true, quickOpenScope: 'workspace', quickOpenQuery: undefined }));
+        update((s) => ({ ...s, view: 'workbench', quickOpenOpen: true, quickOpenScope: 'workspace', quickOpenQuery: fileQuery }));
         return;
       }
       case 'new-session':
@@ -27164,7 +27306,7 @@ export function App() {
         return parkedAttachments === s.parkedAttachments && rejected === s.rejected ? s : { ...s, parkedAttachments, rejected };
       });
       if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY) {
-        unseenCompletion.current = null;
+        pendingChatRead.current = null;
         homeReadRevision.current++;
         syncPinLayout();
         syncSessionPreferences(event.key === null ? undefined : event);
@@ -27883,6 +28025,19 @@ export function App() {
   // "Mark as unread" on the active thread stays visible until it is reopened.
   useEffect(() => {
     if (state.phase !== 'ready' || state.setupReconfigure) return;
+    if (firstVisit.current) {
+      firstVisit.current = false;
+      const cur = ref.current;
+      const id = cur.board.activeSessionId;
+      if (cur.view === 'workbench' && id && cur.board.activeSession?.id === id && !cur.pendingSessionId &&
+          !pendingChatRead.current && !homeReadRevision.current && compactChatDrawer(cur.workspaceDock) &&
+          isSessionUnread(cur.sessionUi, id) && closedOwner(cur, id)) {
+        pendingChatRead.current = {
+          kind: 'opening', id, createdAt: cur.board.activeSession.created_at, owner: cur.composerOwner,
+          tab: cur.preferences.activeTabId, settled: true, preserveDisplay: false,
+        };
+      }
+    }
     if (state.view !== 'workbench' || !windowFocusedRef.current || streamDocumentHidden()) return;
     const activeId = state.board.activeSessionId;
     if (activeId === null) return;
@@ -27891,9 +28046,12 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.phase, state.view, state.board.activeSessionId, state.setupReconfigure]);
 
+  // Only acknowledge the original opening or settled completion on
+  // exposure. New manual and peer marks retire this pending read.
+  const chatCovered = panelCoversTranscript(state, coveredWorkbench);
   useEffect(() => {
-    if (!modalOpen) observeCompletion();
-  }, [modalOpen]);
+    if (!modalOpen && !chatCovered) observeChatRead();
+  }, [modalOpen, chatCovered]);
 
   // T31: leaving the app (unmount/reload) only cancels the undo timer — nothing
   // was sent to the backend, so the pending thread is still there next launch.
@@ -28490,7 +28648,10 @@ export function App() {
   // and can restore its own active control when the dialog closes.
   useEffect(() => {
     if (lastPermissionIdRef.current !== null && permissionId === null && !ref.current.sessionJobs) {
-      if (!ref.current.fileViewerOpen) resumePrompt('dismissed');
+      const place = permissionPanel.current;
+      permissionPanel.current = null;
+      if (place && !ref.current.fileViewerOpen) resumePanelReader(place);
+      else if (!ref.current.fileViewerOpen) resumePrompt('dismissed');
       else if (document.activeElement === document.body) {
         const viewer = document.querySelector('.file-viewer-layer:not([inert])');
         (viewer?.querySelector<HTMLElement>('[data-source-editor] textarea') ??
@@ -28649,7 +28810,7 @@ export function App() {
       deltaCoalescerRef.current?.setHidden(hidden);
       if (!hidden && document.hasFocus()) {
         windowFocusedRef.current = true;
-        if (unseenCompletion.current) actionsRef.current.handleWindowFocus();
+        if (pendingChatRead.current) actionsRef.current.handleWindowFocus();
       }
       taskbar?.focus(windowFocusedRef.current && !hidden);
       refreshMcpForm();
@@ -28936,7 +29097,7 @@ export function App() {
           ? () => !getContextMenuRequest() && windowFocusedRef.current &&
             (document.activeElement === document.body || document.activeElement === anchor)
           : undefined;
-        void activateTabRecord(target.id, focus, target);
+        void activateTabRecord(target.id, focus, target, 'select');
       },
       actions(id) {
         const prefs = before.preferences;
@@ -30622,6 +30783,7 @@ export function App() {
             label: state.panelOverlay ? 'Hide chat' : 'Show chat', shown: !!state.panelOverlay,
             disabled: !panelChatAvailable(state), onToggle: () => togglePanelChat(),
             shortcut: actionShortcut('panelOverlay'), aria: shortcutAriaMap.panelOverlay,
+            reply: panelTurn ? panelReply(state) : undefined,
           } : undefined,
           activity: <PanelActivity
             owner={panelTurn ? JSON.stringify([panelScope, panelTurn.renderKey ?? panelTurn.id]) : null}
@@ -31367,6 +31529,7 @@ export function App() {
         <PermissionModal
           key={sessionReview(permissionRequest) ? permissionRequest.id + ':' + state.composerOwner : permissionRequest.id}
           request={permissionRequest}
+          restoreFocus={permissionPanel.current === null}
           originLabel={permissionOriginLabel(permissionSource, permissionRequest.session_id, activeAccessRootId)}
           progress={permissionProgress?.request === permissionRequest
             ? permissionProgress : automaticProgress.get(permissionRequest.id)}
@@ -31530,6 +31693,9 @@ export function App() {
           onInsertPath={quickMention.current ? insertQuickPath : undefined}
           initialScope={state.quickOpenScope}
           initialQuery={state.quickOpenQuery}
+          palette={!state.fileViewerOpen && state.quickOpenScope === 'workspace' ? {
+            owner: workspacePanelOwner(state), open: mode => openPalette(mode, undefined, true),
+          } : undefined}
           recentFiles={recentFiles}
           getKeymap={() => keymapFor(ref.current)}
           matchesReopen={(event) => resolveKeymapAction(event, keymapFor(ref.current)) === 'reopenClosedTab'}
@@ -31762,6 +31928,13 @@ export function App() {
           mode={state.paletteMode}
           watchTick={state.paletteWatchTick}
           commands={paletteCommandList}
+          fileShortcutOwner={workbenchInputAvailable(state, true) ? () => {
+            const cur = ref.current;
+            if (!cur.paletteOpen || cur.paletteMode !== state.paletteMode || !sameFileOwner(state, cur) ||
+                !workbenchInputAvailable(cur, true) || cur.paletteWatchTick !== state.paletteWatchTick ||
+                keymapFor(cur) !== currentKeymap || !windowVisible()) return null;
+            return workspacePanelOwner(cur);
+          } : undefined}
           sessions={closedHistory?.sessions ?? paletteSessions.visible}
           workers={family.rows}
           workerBlocked={workerBlocked}

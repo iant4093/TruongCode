@@ -292,6 +292,25 @@ struct Lines {
 
 impl Lines {
     fn feed(&mut self, text: &str, page: &mut Page) -> Result<(), ToolError> {
+        // Validation and hashing cover the full source. Outside the requested
+        // rows we only need a line count, including whether an unfinished row
+        // continues into the next buffer. A trailing fragment may already be
+        // part of the requested first row even if its newline has not arrived.
+        let next = self.complete + 1;
+        let past = if self.column.is_some() {
+            next > page.offset
+        } else {
+            next >= page.offset && !page.wants(next)
+        };
+        if !text.is_empty() && (past || next < page.offset) {
+            let endings = text.as_bytes().iter().filter(|&&b| b == b'\n').count();
+            let partial = !text.ends_with('\n');
+            if past || self.complete + endings + usize::from(partial) < page.offset {
+                self.complete += endings;
+                self.unfinished = partial;
+                return Ok(());
+            }
+        }
         for part in text.split_inclusive('\n') {
             let slice = part.strip_suffix('\n');
             if let Some(column) = &mut self.column {
@@ -414,6 +433,105 @@ pub(super) async fn text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_pages_cover_exact_rows_at_every_slice_boundary() {
+        let body = "α\r\n\n短😀\nx\r\r\nfinal\r";
+        let rows = body.lines().collect::<Vec<_>>();
+        let cuts = body
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([body.len()])
+            .collect::<Vec<_>>();
+        for first in &cuts {
+            for &last in cuts.iter().filter(|n| *n >= first) {
+                for offset in 1..=rows.len() + 2 {
+                    let mut page = Page::new(offset, 2, true);
+                    let mut lines = Lines::default();
+                    for chunk in [&body[..*first], &body[*first..last], &body[last..]] {
+                        lines.feed(chunk, &mut page).unwrap();
+                    }
+                    if lines.unfinished {
+                        lines.end_line(&mut page, false);
+                    }
+                    let expected = rows
+                        .iter()
+                        .enumerate()
+                        .skip(offset - 1)
+                        .take(2)
+                        .map(|(i, row)| format!("{}: {row}\n", i + 1))
+                        .collect::<String>();
+                    assert_eq!(
+                        page.content, expected,
+                        "chunks {first} {last}, row {offset}"
+                    );
+                    assert_eq!(lines.complete, rows.len());
+                    let result = page.finish("log", lines.complete, false);
+                    assert_eq!(result.metadata["total_lines"], rows.len());
+                    assert_eq!(
+                        result.metadata["next_offset"].as_u64(),
+                        (offset + 2 <= rows.len()).then_some((offset + 2) as u64)
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn skipped_buffers_preserve_tail_hash_and_column_and_reject_late_invalid_bytes() {
+        use super::super::columns::Window;
+        use opencode_core::secret_redaction::Redactor;
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("log");
+        let token = CancellationToken::new();
+        // Put a UTF-8 sequence across a buffer boundary and a final row
+        // without LF behind several full chunks of short lines.
+        let long = format!(
+            "{}a😀Ω\r\n{}tail",
+            "\n".repeat(BUFFER * 2 - 2),
+            "\n".repeat(BUFFER * 3)
+        );
+        let row = BUFFER * 2 - 1;
+        let total = row + BUFFER * 3 + 1;
+        std::fs::write(&path, &long).unwrap();
+        let window = || View::Column(Window::new(2, &Redactor::new(["test-secret"])));
+        for offset in [row as i64, -((total - row + 1) as i64)] {
+            let (page, hash) = text(
+                (File::open(&path).await.unwrap(), long.len() as u64),
+                vec![],
+                ("log", None),
+                offset,
+                1,
+                window(),
+                &token,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                page.content,
+                format!("{row}: 😀Ω\n[End of line {row} from column 2. {total} lines total.]\n")
+            );
+            assert_eq!(hash, blake3::hash(long.as_bytes()).to_hex().to_string());
+        }
+        for invalid in [0, 0xff, 0xc3] {
+            let mut bytes = long.as_bytes().to_vec();
+            bytes.push(invalid);
+            std::fs::write(&path, &bytes).unwrap();
+            for view in [View::Agent, window()] {
+                let result = text(
+                    (File::open(&path).await.unwrap(), bytes.len() as u64),
+                    vec![],
+                    ("log", None),
+                    row as i64,
+                    1,
+                    view,
+                    &token,
+                )
+                .await;
+                assert!(matches!(result, Err(ToolError::InvalidInput(_))));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn paged_and_tail_reads_bound_a_growing_source_and_reject_early_eof() {

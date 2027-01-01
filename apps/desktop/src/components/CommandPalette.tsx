@@ -82,10 +82,14 @@ import {
 import { focusFilterField } from '../lib/filterField';
 import { optionInView, SCROLLED_AWAY } from '../lib/optionVisibility';
 import {
-  chordFromEvent, detectMacPlatform, PROJECT_HOME_CHORD, projectHomeShortcutAvailable,
+  ariaKeyshortcuts, chordFromEvent, detectMacPlatform, effectiveKeymap, producesLayoutText,
+  PROJECT_HOME_CHORD, projectHomeShortcutAvailable,
   projectFolderShortcut, resolveKeymapAction, type EffectiveKeymap,
 } from '../lib/keymap';
 import { pickerAliases } from '../lib/pickerNavigation';
+import { blockedOverlay } from '../lib/shortcutSequence';
+import { getContextMenuRequest } from './ContextMenu';
+import { useShortcutSequence } from './ShortcutSequence';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
 import type { HomeOverview, HomeSession, WorkspaceFileMatch } from '../contract';
 import { partialArchiveHistory, useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
@@ -94,11 +98,13 @@ import { PaletteWorktrees } from './PaletteWorktrees';
 import { projectChoices, projectInput, projectOptions, projectToken, type ProjectInput } from '../lib/quickProject';
 import { projectRoot } from '../lib/projectQuery';
 import type { SidebarProject } from '../lib/sidebarProjects';
-import { edgeScope, quickArchiveOwner, quickMessageKey, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
+import {
+  defaultScopeKeys, edgeScope, quickArchiveOwner, quickMessageKey, SCOPE_LABELS, stepScope, type QuickScope,
+} from '../lib/quickSwitch';
 import { useQuickMessages } from '../lib/quickSwitchMessages';
 import type { SearchTarget } from '../lib/search';
 import { quickSessionLabels, usePaletteSessions, useQuickSwitchRows } from '../lib/quickSwitchRows';
-import { QUICK_RESULTS, quickScopeId, QuickSwitchTabs } from './QuickSwitchTabs';
+import { QUICK_RESULTS, quickScopeId, QuickSwitchTabs, SCOPE_KEYS } from './QuickSwitchTabs';
 import {
   PALETTE_FILE_DEBOUNCE_MS,
   PALETTE_FILE_LIMIT,
@@ -342,6 +348,7 @@ export function CommandPalette({
   onRefreshProjects,
   commands,
   pickerKeymap,
+  fileShortcutOwner,
   sessions,
   pinnedIds = [],
   onDismiss,
@@ -375,12 +382,14 @@ export function CommandPalette({
   workspacePath?: string;
   commands: readonly PaletteCommand[];
   pickerKeymap?: EffectiveKeymap;
+  /** Only the workbench palette may transfer its focus anchor to Quick Open. */
+  fileShortcutOwner?: () => string | null;
   sessions: readonly HomeSession[];
   /** Pinned session ids (T20): pinned recent sessions sort first. */
   pinnedIds?: readonly string[];
   /** Escape / click-away / close button: App restores the previous focus. */
   onDismiss: () => void;
-  onCommand: (id: PaletteCommandId) => void;
+  onCommand: (id: PaletteCommandId, fileQuery?: string) => void;
   onOpenSession: (sessionId: string) => void;
   /** T69: open a workspace-relative file from the Files section in the read-only viewer. */
   onOpenFile: (path: string, line?: number, column?: number) => void;
@@ -439,6 +448,8 @@ export function CommandPalette({
   const searchFilesRef = useRef(searchFiles);
   searchFilesRef.current = searchFiles;
   const inputRef = useRef<HTMLInputElement>(null);
+  const fileButton = useRef<HTMLButtonElement>(null);
+  const filePress = useRef<{ search: object; owner: string | null } | null>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -468,6 +479,8 @@ export function CommandPalette({
   const inline = reserved && !pick ? projectToken(query, caret, text =>
     (heldRoot?.scope === 'filter' && heldRoot.text === text) || projectRoot(text, filterProjects) !== undefined) : null;
   const picker = pick || inline;
+  const standardTabs = useMemo(() => defaultScopeKeys(pickerKeymap), [pickerKeymap]);
+  const cycleScopes = switcher && !picker && standardTabs;
   const needle = pick ? query : inline?.needle;
   const options = useMemo(() => needle === undefined ? null : projectOptions(choices, needle), [choices, needle]);
   const selectedProject = canFilter && !picker ? filter : null;
@@ -523,7 +536,6 @@ export function CommandPalette({
     ? { path: browsePath, source: inventory.source, query, owner, restoreChat } : null,
     [browsePath, inventory?.source, query, owner, restoreChat]);
   const browsePress = useRef<typeof browseHistory>(null);
-  const cycleControls = canBrowse || !!drill || switcher || !!browseHistory;
   const display = picker ? {
     title: 'Filter by project', hint: 'Filter by project name or folder', empty: 'Type a folder path to distinguish projects.',
   } : project ? {
@@ -577,6 +589,13 @@ export function CommandPalette({
   // T69: ask the host only when there is a query; debounce typing and ignore
   // responses that arrive after the query changed or the dialog closed.
   useLayoutEffect(() => {
+    // A file watch refresh can remove the focused expansion button even
+    // when the query is unchanged. Do not return focus after an intentional move.
+    filePress.current = null;
+    const button = fileButton.current;
+    if (button && document.activeElement === button && fileOwnerKey()) {
+      pickerAnchor(undefined, button)?.focus({ preventScroll: true });
+    }
     setFileResults([]);
     setFilesError(null);
     if (fileQuery.length === 0) {
@@ -832,6 +851,18 @@ export function CommandPalette({
   function panelKey(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.defaultPrevented || !cycleControls || composing.current || event.nativeEvent.isComposing ||
         event.keyCode === 229) return;
+    if (cycleScopes && event.key === 'Tab' && event.ctrlKey && !event.metaKey && !event.altKey &&
+        !event.getModifierState('AltGraph')) {
+      const tab = event.target instanceof HTMLButtonElement && event.target.matches('.quick-switch-tabs [role=tab]')
+        ? event.target : undefined;
+      if (!tab && event.target !== inputRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat || event.target !== document.activeElement || !pickerAnchor(undefined, tab)) return;
+      const next = stepScope(selected, event.shiftKey);
+      if (next) chooseScope(next);
+      return;
+    }
     if (canFilter && (pickerKeymap ? resolveKeymapAction(event, pickerKeymap) === 'openProject'
       : chordFromEvent(event, mac) === 'Mod+O')) {
       event.preventDefault();
@@ -973,11 +1004,63 @@ export function CommandPalette({
     (!pickerKeymap || projectHomeShortcutAvailable(pickerKeymap)) &&
     entries.some(row => row.kind === 'command' && row.command.id === 'open-home' && !row.command.disabled);
 
+  // This is the same Open file command as a row activation. A nested
+  // project picker, local command menu or history scope keeps its own keys.
+  const fileRoute = pickerKeymap && fileShortcutOwner && globalQuery && !trees &&
+    (ordinary || currentMode === 'commands') && commands.some(row => row.id === 'open-file' && !row.disabled);
+  const fileKeys = useMemo(() => {
+    const map = pickerKeymap ?? effectiveKeymap({}, false);
+    const entries = Object.entries(map.byChord).filter(([, action]) => action === 'quickOpen');
+    return { ...map, byChord: Object.fromEntries(entries) };
+  }, [pickerKeymap]);
+
+  // The mixed palette intentionally stops at eight rows. Only a deliberate
+  // action carries this query to Quick Open. Its normal shortcut starts fresh.
+  const moreFiles = !!(fileRoute && ordinary && fileOwner && typedBy === fileOwner && fileQuery && !filesLoading &&
+    (filesError || (fileResults.length === PALETTE_FILE_LIMIT && validFileResults(fileResults, PALETTE_FILE_LIMIT))) &&
+    !directFile && !/^(?:@|>|[\\/])|(?:^|\s)project:/i.test(trimmedQuery) &&
+    fullFileQuery(workspacePath, query) === undefined);
+  const cycleControls = canBrowse || !!drill || switcher || !!browseHistory || moreFiles;
+
+  function pickerAnchor(event?: KeyboardEvent, button?: HTMLButtonElement) {
+    const field = inputRef.current;
+    const panel = field?.closest('.palette-panel');
+    if (!field || !panel || !field.isConnected || field.value !== query ||
+        button?.closest('[hidden],[inert],[aria-hidden="true"],:disabled') ||
+        (field !== document.activeElement && (!button || button !== document.activeElement || !panel.contains(button))) ||
+        (event && event.target !== field) || !document.hasFocus() || document.hidden || composing.current ||
+        field.closest('[inert],[hidden],[aria-hidden="true"],:disabled,[readonly]') || getContextMenuRequest()) return null;
+    return [...document.querySelectorAll(blockedOverlay + ',dialog[open]')].some(node =>
+      node !== panel && !node.closest('[inert],[hidden],[aria-hidden="true"]')) ? null : field;
+  }
+
+  function fileOwnerKey() {
+    const live = fileRoute && fileShortcutOwner?.();
+    return live ? JSON.stringify([live, workspacePath, mode, currentMode, watchTick, query]) : null;
+  }
+
+  const fileSequence = useShortcutSequence(fileKeys, fileOwnerKey, (event, action) => {
+    if (!event.repeat && action === 'quickOpen') onCommand('open-file');
+  }, pickerAnchor);
+
   function handleInputKeydown(event: ReactKeyboardEvent<HTMLInputElement>) {
     if (event.defaultPrevented) return;
     if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
       event.stopPropagation();
       return;
+    }
+    if (fileRoute && pickerKeymap && !event.getModifierState('AltGraph') &&
+        !/^(Dead|Process|Unidentified|Compose|AltGraph)$/.test(event.key) && !producesLayoutText(event, mac)) {
+      if (resolveKeymapAction(event, pickerKeymap) === 'quickOpen' && pickerAnchor(event.nativeEvent) && fileOwnerKey()) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) onCommand('open-file');
+        return;
+      }
+      if (fileSequence.begin(event.nativeEvent, fileKeys)) {
+        event.stopPropagation();
+        return;
+      }
     }
     if (switcher && !picker && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.getModifierState('AltGraph')) return;
@@ -1408,6 +1491,9 @@ export function CommandPalette({
             aria-label={drill ? hint + ' in ' + drill.path : hint}
             aria-keyshortcuts={[
               canFilter && !pick && filterShortcut,
+              cycleScopes && SCOPE_KEYS,
+              fileRoute && ariaKeyshortcuts(fileKeys.bindings.quickOpen.filter(chord =>
+                fileKeys.byChord[chord] === 'quickOpen' && !chord.includes(' ')), mac),
               addFolder?.aria,
               homeShortcut && (mac ? 'Meta+Alt+N' : 'Control+Alt+N'),
               projectChoice && 'Alt+Enter',
@@ -1423,7 +1509,9 @@ export function CommandPalette({
               picker && 'Choose a project to filter sessions. Escape returns to the previous search.',
               switcher && !picker && SCOPE_LABELS[selected] + (restoreChat
                 ? '. Choose a session with the arrow keys. Enter restores and opens it.'
-                : '. Use Tab to change search scope.'),
+                : cycleScopes
+                  ? '. Ctrl+Tab and Ctrl+Shift+Tab switch search scopes. Select Archived separately.'
+                  : '. Tab to the search tabs, then use arrow keys and Enter to choose a scope.'),
               canFilter && !picker && 'Type project: to filter sessions by project.',
               selectedProject && 'Filtering sessions in ' + selectedProject.path + '. Backspace in an empty search clears the filter.',
               !requestedId && globalQuery && switcher && selected === 'quick' && onOpenMessage && !projectBlocked &&
@@ -1507,7 +1595,7 @@ export function CommandPalette({
           )}
         </div>
 
-        {switcher && <QuickSwitchTabs selected={selected} choose={chooseScope} />}
+        {switcher && <QuickSwitchTabs selected={selected} choose={chooseScope} cycle={cycleScopes} />}
         {project && <div className="palette-project-path" title={project.path}>{project.path}</div>}
         <div className="palette-results" role={switcher ? 'tabpanel' : undefined}
           id={switcher ? QUICK_RESULTS : undefined} aria-labelledby={switcher ? quickScopeId(selected) : undefined}>
@@ -1592,6 +1680,43 @@ export function CommandPalette({
         </div>
         </div>
 
+        {moreFiles && (
+          <div className="palette-footer palette-steps palette-file-actions">
+            <span role="status">{filesError ? 'File search failed' : 'Showing the first ' + PALETTE_FILE_LIMIT + ' files'}</span>
+            <button type="button" className="button" ref={fileButton} data-search-files=""
+              aria-description="Continue the current search in the workspace file picker"
+              onPointerDown={event => {
+                const plain = !event.button && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+                filePress.current = { search, owner: plain && !composing.current ? fileOwnerKey() : null };
+              }}
+              onPointerCancel={() => { filePress.current = null; }}
+              onMouseDown={event => {
+                if (event.button) return;
+                event.preventDefault();
+                if (filePress.current?.owner) event.currentTarget.focus({ preventScroll: true });
+              }}
+              onKeyDown={event => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+                    event.getModifierState('AltGraph') || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+                  event.preventDefault();
+                  return;
+                }
+                filePress.current = { search, owner: fileOwnerKey() };
+              }}
+              onClick={event => {
+                const down = filePress.current;
+                filePress.current = null;
+                const owner = fileOwnerKey();
+                if (!owner || event.button || event.detail > 1 || event.altKey || event.ctrlKey || event.metaKey ||
+                    event.shiftKey || ((down || event.detail) && (down?.search !== search || down.owner !== owner)) ||
+                    !pickerAnchor(undefined, event.currentTarget)) return;
+                onCommand('open-file', query);
+              }}>
+              Search in Quick Open
+            </button>
+          </div>
+        )}
         {browseHistory && (
           <div className="palette-footer palette-steps palette-archive-actions">
             <span role="status">{partialArchive ? 'Older chats may be missing. Use Show archived in Search.'
@@ -1672,6 +1797,9 @@ export function CommandPalette({
             <kbd>esc</kbd>
             {picker || drill ? 'back' : 'close'}
           </span>
+          {cycleScopes && (
+            <span className="palette-footer-keys"><kbd>Ctrl+Tab</kbd> scope</span>
+          )}
           {!picker && !drill && (currentMode === 'all' || currentMode === 'quick') && (
             <span className="palette-footer-keys"><kbd>&gt;</kbd> commands</span>
           )}
@@ -1680,6 +1808,7 @@ export function CommandPalette({
           </span>
         </div>}
       </div>
+      {fileSequence.hint}
     </div>
   );
 }

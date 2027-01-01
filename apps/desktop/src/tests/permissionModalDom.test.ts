@@ -74,6 +74,26 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     return { onDecide, onAcceptAllInChat };
   }
 
+  it.each([true, false])('keeps the permission trap while the modal owns focus return = %s', modalReturn => {
+    const anchor = document.body.appendChild(document.createElement('input'));
+    const onDecide = vi.fn(async () => ({ ok: true }));
+    try {
+      anchor.focus();
+      act(() => root.render(createElement(PermissionModal, {
+        request: REQUEST, onDecide, restoreFocus: modalReturn ? undefined : false,
+      })));
+      const dialog = container.querySelector('[role="alertdialog"]')!;
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      key('Tab');
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      act(() => root.render(null));
+      expect(document.activeElement).toBe(modalReturn ? anchor : document.body);
+      expect(onDecide).not.toHaveBeenCalled();
+    } finally {
+      anchor.remove();
+    }
+  });
+
   it('keeps step denial in the tab order and blocks hidden, repeated or modified activation', async () => {
     const onDecide = vi.fn(async () => ({ ok: true }));
     const deny = vi.fn(async () => ({ ok: true }));

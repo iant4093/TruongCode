@@ -77,6 +77,8 @@ import { keyboardMessageMenuTrigger } from '../lib/messageQuotesDom';
 import { guardStopKey } from '../lib/sessionStop';
 import { openExternalUrl } from '../lib/tauri';
 import { emitToast } from '../lib/toastBus';
+import { validSequenceStroke } from '../lib/keymap';
+import { shortcutStroke } from '../lib/shortcutSequence';
 import { windowVisible } from '../lib/visibility';
 
 // ---------------------------------------------------------------------------
@@ -141,6 +143,8 @@ export interface ContextMenuRequest {
     selectAll: string;
     copy: string;
     nativeCopy: () => string | undefined;
+    /** A shortcut must not follow a field that changed during focus. */
+    currentField?: () => boolean;
   };
   /** A pending formula decision must not fall through to page selection. */
   suppressTextActions?: boolean;
@@ -373,6 +377,34 @@ export function captureMenuSelection(region: HTMLElement | null, preview?: {
   };
 }
 
+// The two search pickers own their shortcuts. Files is part of the
+// workbench, so its shortcuts still belong to the shell after dismissal.
+function searchMenuOwner(request: ContextMenuRequest) {
+  const field = request.anchor;
+  if (request.menuId !== 'edit-context-menu' || !(field instanceof HTMLInputElement)) return null;
+  const list = field.getAttribute('aria-controls');
+  const filter = '.files-filter > input.search-field-input[type="search"][role="combobox"]';
+  const files = field.matches(filter);
+  if (!files && list !== 'quick-open-list' && list !== 'command-palette-listbox') return null;
+  const region = files ? '[data-files-panel="open"][data-files-workspace]'
+    : '.palette-panel[role="dialog"][aria-modal="true"]';
+  const panel = field.closest<HTMLElement>(region);
+  if (!panel) return null;
+  const workspace = panel.dataset.filesWorkspace;
+  const parent = field.parentElement;
+  const label = field.getAttribute('aria-label');
+  const direction = field.selectionDirection;
+  // The edit request itself rechecks the exact node, owner, range, value
+  // and visibility synchronously. Also reject a covered or repurposed panel.
+  const current = () => document.hasFocus() && !field.readOnly && field.closest(region) === panel &&
+    (!files || (field.parentElement === parent && field.matches(filter) && panel.dataset.filesWorkspace === workspace)) &&
+    field.getAttribute('aria-controls') === list && field.getAttribute('aria-label') === label &&
+    field.selectionDirection === direction &&
+    ![...document.querySelectorAll('[aria-modal="true"],dialog[open]')].some(node =>
+      node !== panel && !node.closest('[inert],[hidden],[aria-hidden="true"]'));
+  return { field, files, current };
+}
+
 /** The visual menu: portal, pointer placement, roving focus + dismissals. */
 export function ContextMenu({
   request,
@@ -500,6 +532,7 @@ export function ContextMenu({
     const onFocusIn = (event: FocusEvent) => {
       if (!isInside(event.target)) dismiss(false);
     };
+    const search = searchMenuOwner(request);
     const ownsText = request.textActions || request.suppressTextActions;
     const textMenu = () => ownsText && getContextMenuRequest() === request &&
       menuRef.current?.contains(document.activeElement);
@@ -530,6 +563,29 @@ export function ContextMenu({
     const onKeyDown = (event: KeyboardEvent) => {
       if (textMenu() && event.target === document.activeElement) {
         if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+        if (search) {
+          if (event.getModifierState('AltGraph') || /^(AltGraph|Compose|Dead|Process|Unidentified)$/.test(event.key)) return;
+          if (!event.altKey && (event.ctrlKey !== event.metaKey ||
+              (search.files && !event.ctrlKey && /^F\d+$/.test(event.key)))) {
+            // Keep ownership through the modifier presses in Mod+Shift+K.
+            if (event.key === 'Meta' || event.key === 'Control' || event.key === 'Shift') return;
+            const mac = isMacPlatform();
+            const stroke = shortcutStroke(event, mac);
+            // Use the existing allowlist to leave native editing and system
+            // shortcuts alone. A fresh press can switch modes after dismissal.
+            if (stroke && validSequenceStroke(stroke, mac) && !/^[acvxyz]$/i.test(event.key)) {
+              const restore = search.current();
+              dismiss(restore);
+              // Shell shortcuts capture document.activeElement as their return
+              // target. Bubble the original key only after a verified handoff.
+              if (search.files && restore && document.activeElement === search.field &&
+                  search.current() && request.textActions?.currentField?.() && !getContextMenuRequest()) return;
+              event.preventDefault();
+              event.stopPropagation();
+              return;
+            }
+          }
+        }
         if (!event.shiftKey && !event.altKey && !event.getModifierState('AltGraph') &&
             event.metaKey !== event.ctrlKey) {
           // The bare modifier precedes the letter. Dismissing here gives
@@ -954,7 +1010,7 @@ function buildEditRequest(
     label: `${fieldLabel(field)} actions`,
     menuId: 'edit-context-menu',
     testId: 'context-menu-edit',
-    textActions: { selectAll: 'select-all', copy: 'copy', nativeCopy: () => selectField(true) },
+    textActions: { selectAll: 'select-all', copy: 'copy', nativeCopy: () => selectField(true), currentField },
     width: plainPaste || selectMatch ? 284 : 228,
     estimatedHeight: (masked ? 88 : history ? 255 : plainPaste ? 180 : 150) + (selectMatch ? 40 : 0),
     anchor: field,

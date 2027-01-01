@@ -515,3 +515,162 @@ async fn damaged_message_row_is_private_in_fork_and_both_live_error_streams() {
     }
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn resumed_checkpoint_sends_the_latest_summary_and_kept_turns_once() {
+    let (env, server, db, raw) = fixture().await;
+    let id = Uuid::parse_str(&raw).unwrap();
+    set_title(&env, id, "Reviewed title");
+    let early = Message::text(id, Role::Assistant, "PRIVATE_ANSWER", 2);
+    let covered = Message::new(
+        id,
+        Role::User,
+        vec![
+            MessagePart::text("PRIVATE_EXCHANGE"),
+            MessagePart::image("image/png", "A".repeat(512 * 1024), None),
+        ],
+        3,
+    );
+    let args = serde_json::json!({"todos":[{"content":"Verify the build","status":"in_progress","priority":"high"}]});
+    let call = Message::new(
+        id,
+        Role::Assistant,
+        vec![MessagePart::tool_call("tasks", "todowrite", args.clone())],
+        4,
+    );
+    let done = Message::new(
+        id,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            "tasks",
+            "todowrite",
+            "done",
+            false,
+            false,
+        )],
+        5,
+    );
+    let request = Message::text(id, Role::User, "retain request A", 6);
+    let response = Message::text(id, Role::Assistant, "retain response A", 7);
+    // Both summaries were appended after turns which the latest summary
+    // still retains. The old marker itself must never enter the new request.
+    let old = Message::new(
+        id,
+        Role::User,
+        vec![MessagePart::compaction("PRIVATE_PREVIOUS", early.id)],
+        8,
+    );
+    let recent = Message::text(id, Role::User, "retain request B", 9);
+    let answer = Message::text(id, Role::Assistant, "retain response B", 10);
+    let summary = Message::new(
+        id,
+        Role::User,
+        vec![MessagePart::compaction("newest checkpoint", done.id)],
+        11,
+    );
+    for row in [
+        &early, &covered, &call, &done, &request, &response, &old, &recent, &answer, &summary,
+    ] {
+        db.append_message(row).unwrap();
+    }
+    let before = db.load_messages(id).unwrap();
+    let result = env
+        .run_cli(
+            &["run", "--session", &raw, "--json", "continue from here"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&result, 0, "resume two checkpoints");
+    assert_eq!(first_session_id(&parse_events(&stdout_of(&result))), id);
+    assert_eq!(server.request_count(), 1);
+    let body = server.recorded_requests()[0].json();
+    let sent = body["messages"].to_string();
+    assert!(!sent.contains("PRIVATE_") && !sent.contains("base64") && sent.len() < 16384);
+    let mut rest = sent.as_str();
+    for snippet in [
+        "newest checkpoint",
+        "retain request A",
+        "retain response A",
+        "retain request B",
+        "retain response B",
+        "continue from here",
+    ] {
+        assert_eq!(sent.matches(snippet).count(), 1, "{snippet}");
+        rest = rest.split_once(snippet).unwrap().1;
+    }
+    let full = db.load_messages(id).unwrap();
+    assert_eq!(full.len(), before.len() + 2);
+    assert_eq!(&full[..before.len()], before.as_slice());
+    assert_eq!(
+        opencode_core::agent::latest_todo_arguments(&full, id),
+        Some(&args)
+    );
+    assert_eq!(db.get_session(id).unwrap().unwrap().title, "Reviewed title");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn resumed_checkpoint_skips_covered_payloads_but_rejects_a_damaged_retained_turn() {
+    for hidden in [false, true] {
+        let (env, server, db, raw) = fixture().await;
+        let id = Uuid::parse_str(&raw).unwrap();
+        set_title(&env, id, "Original");
+        let old = Message::text(id, Role::Assistant, "covered", 2);
+        let tail = Message::text(id, Role::User, "kept", 3);
+        let reply = Message::text(id, Role::Assistant, "kept answer", 4);
+        let marker = Message::new(
+            id,
+            Role::User,
+            vec![MessagePart::compaction("summary for this chat", old.id)],
+            5,
+        );
+        for row in [&old, &tail, &reply, &marker] {
+            db.append_message(row).unwrap();
+        }
+        let broken = if hidden { old.id } else { reply.id };
+        let sql = rusqlite::Connection::open(env.db_path()).unwrap();
+        assert_eq!(
+            sql.execute(
+                "UPDATE message_parts SET payload_json='PRIVATE_DAMAGED' WHERE message_id=?1",
+                [broken.to_string()]
+            )
+            .unwrap(),
+            1
+        );
+        let out = env
+            .run_cli(
+                &["run", "-s", &raw, "--json", "resume"],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert!(!stdout_of(&out).contains("PRIVATE") && !stderr_of(&out).contains("PRIVATE"));
+        if hidden {
+            assert_exit(&out, 0, "resume without loading a covered body");
+            assert_eq!(server.request_count(), 1);
+            let body = server.recorded_requests()[0].json();
+            let sent = body["messages"].to_string();
+            assert!(
+                sent.contains("summary for this chat")
+                    && sent.contains("kept answer")
+                    && !sent.contains("PRIVATE")
+            );
+        } else {
+            assert_exit(&out, 1, "refuse partial live history");
+            assert_eq!(server.request_count(), 0);
+            assert!(stderr_of(&out).contains(DECODE));
+        }
+        assert!(db.load_messages(id).is_err());
+        assert_eq!(
+            sql.query_row(
+                "SELECT count(*) FROM messages WHERE session_id=?1",
+                [raw],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            if hidden { 7 } else { 5 }
+        );
+        server.shutdown().await;
+    }
+}

@@ -11,22 +11,8 @@ use super::{
 use serde::Serialize;
 use serde_json::{json, Value};
 
-const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
+pub(super) const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 const PROVIDER: &str = "openrouter_chat";
-
-pub(super) fn cache_workspace(base: &str, root: &std::path::Path) -> Option<blake3::Hash> {
-    let base = base.strip_suffix('/').unwrap_or(base);
-    if !matches!(base, "https://openrouter.ai/api/v1" | ENDPOINT)
-        || !root.is_absolute()
-        || root
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-    {
-        return None;
-    }
-    // Preserve distinct native paths, including non-UTF-8 workspace names.
-    Some(blake3::hash(root.as_os_str().as_encoded_bytes()))
-}
 
 fn fixed_slug(value: &str) -> bool {
     value.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -66,6 +52,10 @@ impl Scope {
         })
     }
 
+    pub(super) fn bound_session(&self) -> Option<uuid::Uuid> {
+        self.binding.as_ref()?.session()
+    }
+
     pub(super) fn bind(&mut self, request: &CompletionRequest) {
         if let Some(binding) = &mut self.binding {
             binding.bind(request);
@@ -85,12 +75,12 @@ impl Scope {
     /// <https://openrouter.ai/docs/guides/best-practices/prompt-caching>
     pub(super) fn cache_key(
         &self,
-        workspace: Option<&blake3::Hash>,
+        client: &super::OpenAiCompatProvider,
         model: &str,
-        credential: &str,
     ) -> Option<String> {
-        let workspace = workspace?;
-        let session = self.binding.as_ref()?.session()?;
+        let workspace = client.cache_workspace.as_ref()?;
+        let credential = &client.config.api_key;
+        let session = self.bound_session()?;
         let (owner, slug) = model.split_once('/')?;
         let slug = slug.strip_suffix(":free").unwrap_or(slug);
         if credential.trim().is_empty()
@@ -115,7 +105,7 @@ impl Scope {
         ));
         let mut hash = blake3::Hasher::new_keyed(&key);
         hash.update(workspace.as_bytes());
-        hash.update(session.as_bytes());
+        hash.update(client.cache_group(session)?.as_bytes());
         Some(hash.finalize().to_hex().to_string())
     }
 

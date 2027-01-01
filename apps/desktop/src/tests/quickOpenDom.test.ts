@@ -33,10 +33,11 @@ const tick = (time = 0) => act(async () => { await vi.advanceTimersByTimeAsync(t
 const render = (
   initialScope: QuickOpenScope = 'workspace', watchTick = 0, files = tabs, recentFiles: WorkspaceFileMatch[] = [],
   getKeymap?: () => EffectiveKeymap,
+  palette?: { owner: string; open: (mode: string) => void },
 ) =>
   act(async () => root.render(createElement(QuickOpen, {
     initialScope, watchTick, tabs: files, onChoose: choose, onReopen: reopen,
-    recentFiles, getKeymap, onInsertPath: insert,
+    recentFiles, getKeymap, palette, onInsertPath: insert,
     matchesReopen: (e) => e.ctrlKey && e.shiftKey && e.key === 'T',
     reopenPath: files.closed[0], onDismiss: dismiss, editors: [], revealLabel: 'Reveal',
     onOpenInEditor: open, onReveal: reveal,
@@ -657,4 +658,238 @@ it('limits sequence continuations to the original Quick Open field, query, scope
     .toEqual(['app.ts', 0, 2, 'backward']);
   expect(choose).not.toHaveBeenCalled();
   expect(reopen).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('offers search switching only in a focused standalone workspace picker (Mac %s)', async mac => {
+  const change = vi.fn();
+  const palette = { owner: 'chat', open: change };
+  let current = effectiveKeymap({}, mac);
+  await render('workspace', 0, tabs, [], () => current, palette);
+  await type('app');
+  input().setSelectionRange(0, 2, 'backward');
+  const mod = { ctrlKey: !mac, metaKey: mac, code: 'KeyK' };
+  const hint = mac ? 'Meta+K' : 'Control+K';
+  expect(input().getAttribute('aria-keyshortcuts')).toContain(hint);
+  expect(await key('k', { ...mod, repeat: true })).toBe(true);
+  for (const extra of [{ isComposing: true }, { keyCode: 229 }, { modifierAltGraph: true }]) {
+    expect(await key('k', { ...mod, ...extra })).toBe(false);
+  }
+  expect(await key('f', { ...mod, shiftKey: true, code: 'KeyF' })).toBe(false);
+  const competing = document.createElement('div');
+  competing.setAttribute('aria-modal', 'true');
+  host.append(competing);
+  expect(await key('k', mod)).toBe(false);
+  competing.remove();
+  const stale = current;
+  current = effectiveKeymap({ commandPalette: ['F1'] }, mac);
+  expect(await key('k', mod)).toBe(false);
+  expect(await key('F1')).toBe(false);
+  current = stale;
+  await key('Tab');
+  expect(document.activeElement).not.toBe(input());
+  expect(await key('k', mod)).toBe(false);
+  act(() => input().focus());
+  for (const destination of ['open', 'closed']) {
+    expect(await key('Tab', { ctrlKey: true })).toBe(true);
+    expect(scope()).toBe(destination);
+    expect(input().getAttribute('aria-keyshortcuts') || '').not.toContain(hint);
+    expect(await key('k', mod)).toBe(false);
+  }
+  await key('Tab', { ctrlKey: true });
+  expect(scope()).toBe('workspace');
+  expect(change).not.toHaveBeenCalled();
+  for (const [letter, shiftKey, to] of [
+    ['k', false, 'all'], ['p', true, 'all'], ['k', true, 'commands'], ['o', false, 'quick'], ['o', true, 'projects'],
+  ] as const) {
+    expect(await key(letter, { ...mod, shiftKey, code: 'Key' + letter.toUpperCase() })).toBe(true);
+    expect(change).toHaveBeenLastCalledWith(to);
+  }
+  expect(change).toHaveBeenCalledTimes(5);
+  expect(dismiss).not.toHaveBeenCalled();
+  expect(choose).not.toHaveBeenCalled();
+  expect(reopen).not.toHaveBeenCalled();
+});
+
+it.each(['open', 'closed'] as const)('does not promote a %s file history picker into a global search', async origin => {
+  const change = vi.fn();
+  const map = effectiveKeymap({ searchCommands: ['F2 F4'] }, false);
+  await render(origin, 0, tabs, [], () => map, { owner: 'chat', open: change });
+  for (let i = 0; i < 3 && scope() !== 'workspace'; i++) await key('Tab', { ctrlKey: true });
+  expect(scope()).toBe('workspace');
+  expect(await key('k', { ctrlKey: true, code: 'KeyK' })).toBe(false);
+  expect(await key('F2')).toBe(false);
+  expect(host.querySelector('.shortcut-sequence-hint')).toBeNull();
+  expect(change).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(input());
+});
+
+it('keeps local dismissal prefixes exclusive and cancels a pending palette transfer on ownership change', async () => {
+  const map = effectiveKeymap({
+    quickOpen: ['F2 F3'], commandPalette: ['F2 F4', 'F7 F8'], searchCommands: ['F1'],
+  }, false);
+  const transfer = vi.fn();
+  const show = (owner: string) => render('workspace', 0, tabs, [], () => map, { owner, open: transfer });
+  const hint = () => host.querySelector('.shortcut-sequence-hint');
+  await show('chat');
+  expect(await key('F2')).toBe(true);
+  expect(hint()?.textContent).toContain('F3');
+  expect(hint()?.textContent).not.toContain('F4');
+  expect(await key('F4')).toBe(false);
+  expect(await key('F7')).toBe(true);
+  expect(hint()?.textContent).toContain('F8');
+  await show('another');
+  expect(hint()).toBeNull();
+  expect(await key('F8')).toBe(false);
+  expect(await key('F7')).toBe(true);
+  await type('other');
+  expect(await key('F8')).toBe(false);
+  expect(await key('F7')).toBe(true);
+  expect(await key('Escape')).toBe(true);
+  expect(hint()).toBeNull();
+  expect(transfer).not.toHaveBeenCalled();
+  expect(dismiss).not.toHaveBeenCalled();
+  expect(await key('F7')).toBe(true);
+  expect(await key('F8')).toBe(true);
+  expect(await key('F1')).toBe(true);
+  expect(transfer.mock.calls).toEqual([['all'], ['commands']]);
+  expect(await key('F2')).toBe(true);
+  expect(await key('F3')).toBe(true);
+  expect(dismiss).toHaveBeenCalledOnce();
+  expect(choose).not.toHaveBeenCalled();
+});
+
+const retryButton = () => host.querySelector<HTMLButtonElement>('.quick-open-error button')!;
+async function failLookup() {
+  search.mockRejectedValueOnce(new Error('Unavailable'));
+  await render();
+  await type('workspace.ts:12:5');
+  await tick(120);
+  input().setSelectionRange(1, 9, 'backward');
+  expect(retryButton()?.textContent).toBe('Retry');
+}
+
+it.each(['Enter', ' ', 'pointer'])('returns to the exact search selection when retrying with %s', async trigger => {
+  await failLookup();
+  const button = retryButton();
+  if (trigger !== 'pointer') {
+    expect(await key('Tab', { shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(button);
+    expect(await key(trigger)).toBe(false);
+  } else {
+    act(() => { button.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+  }
+  act(() => {
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: trigger === 'pointer' ? 1 : 0 }));
+  });
+  expect(button.isConnected).toBe(false);
+  expect(document.activeElement).toBe(input());
+  expect([input().value, input().selectionStart, input().selectionEnd, input().selectionDirection])
+    .toEqual(['workspace.ts:12:5', 1, 9, 'backward']);
+  expect(await key('Enter')).toBe(true);
+  expect(choose).not.toHaveBeenCalled();
+  await tick(120);
+  expect(search.mock.calls.map(([query, limit]) => [query, limit])).toEqual([['workspace.ts', 50], ['workspace.ts', 50]]);
+  expect(input().getAttribute('aria-activedescendant')).toBe(selected().id);
+  expect(selected().getAttribute('aria-description')).toBe('Line 12, column 5');
+  expect(await key('Enter', { repeat: true })).toBe(true);
+  expect(choose).not.toHaveBeenCalled();
+  expect(await key('Enter')).toBe(true);
+  expect(choose).toHaveBeenCalledExactlyOnceWith(workspaceRow, 12, undefined, 5);
+});
+
+it('retries another failure only after a new activation and honors a later focus change', async () => {
+  await failLookup();
+  search.mockRejectedValueOnce(new Error('Still unavailable'));
+  act(() => { retryButton().focus(); });
+  for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { ctrlKey: true },
+    { altKey: true }, { metaKey: true }, { shiftKey: true }]) {
+    for (const stroke of ['Enter', ' ']) expect(await key(stroke, init)).toBe(true);
+  }
+  await tick(150);
+  expect(search).toHaveBeenCalledOnce();
+  act(() => { retryButton().click(); });
+  await tick(120);
+  expect(document.activeElement).toBe(input());
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('Still unavailable');
+  expect(await key('Enter', { repeat: true })).toBe(true);
+  expect(search).toHaveBeenCalledTimes(2);
+  act(() => { retryButton().click(); });
+  const clear = host.querySelector<HTMLButtonElement>('.quick-open-clear')!;
+  act(() => { clear.focus(); });
+  await tick(120);
+  expect(document.activeElement).toBe(clear);
+  expect(search).toHaveBeenCalledTimes(3);
+  expect(rows()).toEqual(['workspace.ts']);
+  expect(choose).not.toHaveBeenCalled();
+});
+
+it('ignores retired retry presses even when a line or scope returns to its original value', async () => {
+  await failLookup();
+  const button = retryButton();
+  const press = () => act(() => { button.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+  const release = () => act(() => { button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+  press();
+  await type('workspace.ts:7:2');
+  await type('workspace.ts:12:5');
+  expect(retryButton()).toBe(button);
+  release();
+  expect(retryButton()).toBe(button);
+  press();
+  const clear = host.querySelector<HTMLButtonElement>('.quick-open-clear')!;
+  act(() => { clear.focus(); });
+  release();
+  expect(document.activeElement).toBe(clear);
+  act(() => { input().focus(); });
+  for (const attribute of ['inert', 'hidden', 'aria-hidden']) {
+    button.setAttribute(attribute, 'true');
+    act(() => button.click());
+    button.removeAttribute(attribute);
+  }
+  const modal = document.createElement('div');
+  modal.setAttribute('aria-modal', 'true');
+  host.append(modal);
+  act(() => button.click());
+  modal.remove();
+  input().readOnly = true;
+  act(() => button.click());
+  input().readOnly = false;
+  await tick(160);
+  expect(search).toHaveBeenCalledOnce();
+  press();
+  search.mockRejectedValueOnce(new Error('Another failure'));
+  await key('Tab', { ctrlKey: true });
+  await key('Tab', { ctrlKey: true, shiftKey: true });
+  await tick(120);
+  expect(button.isConnected).toBe(false);
+  release();
+  await tick(120);
+  expect(search).toHaveBeenCalledTimes(2);
+  expect(retryButton()).not.toBe(button);
+  expect(choose).not.toHaveBeenCalled();
+});
+
+it('ignores a late retry after a query change or an owner change', async () => {
+  await failLookup();
+  let finish!: (rows: WorkspaceFileMatch[]) => void;
+  const pause = () => search.mockReturnValueOnce(new Promise<WorkspaceFileMatch[]>(resolve => { finish = resolve; }));
+  pause();
+  act(() => { retryButton().click(); });
+  await tick(120);
+  expect(document.activeElement).toBe(input());
+  search.mockRejectedValueOnce(new Error('New failure'));
+  await type('another');
+  await tick(120);
+  await act(async () => finish([workspaceRow]));
+  expect(rows()).toEqual([]);
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('New failure');
+  pause();
+  act(() => { retryButton().click(); });
+  await tick(120);
+  search.mockResolvedValueOnce([{ path: 'next.ts', name: 'next.ts', dir: '' }]);
+  await render('workspace', 0, { ...tabs, workspace: '/new', root: 'next' });
+  await tick();
+  await act(async () => finish([workspaceRow]));
+  expect(input().value).toBe('');
+  expect(rows()).toEqual(['next.ts']);
+  expect(choose).not.toHaveBeenCalled();
 });

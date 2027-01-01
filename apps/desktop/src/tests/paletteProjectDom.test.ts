@@ -344,6 +344,86 @@ describe('New session inside a project filter', () => {
 });
 
 describe('Quick switcher tabs', () => {
+  it.each([false, true])('moves the whole search and backward selection through public scopes (Mac %s)', async mac => {
+    const restore = vi.fn();
+    await render({ pickerKeymap: effectiveKeymap({}, mac), onPickArchived: restore });
+    await type('Local שלום');
+    input().setSelectionRange(1, 4, 'backward');
+    const pair = 'Control+Tab Control+Shift+Tab';
+    expect(input().getAttribute('aria-keyshortcuts')).toContain(pair);
+    expect(host.querySelector('[role=tablist]')?.getAttribute('aria-keyshortcuts')).toBe(pair);
+    expect(input().getAttribute('aria-description')).toContain('Ctrl+Tab and Ctrl+Shift+Tab');
+    expect(host.querySelector('.palette-footer')?.textContent).toContain('Ctrl+Tab');
+    for (const shiftKey of [false, true]) {
+      for (const label of shiftKey ? ['Commands', 'Projects', 'Sessions', 'All'] : ['Sessions', 'Projects', 'Commands', 'All']) {
+        await key('Tab', { ctrlKey: true, shiftKey });
+        expect(selectedScope()).toBe(label);
+        expect(document.activeElement).toBe(input());
+        expect([input().value, input().selectionStart, input().selectionEnd, input().selectionDirection])
+          .toEqual(['Local שלום', 1, 4, 'backward']);
+        await key('Tab', { ctrlKey: true, shiftKey, repeat: true });
+        expect(selectedScope()).toBe(label);
+        expect(titles()).not.toContain('Archived');
+      }
+    }
+    await key('Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(scopeTab('quick'));
+    await key('End', {}, scopeTab('quick'));
+    expect(document.activeElement).toBe(scopeTab('archived'));
+    await key('Tab', { ctrlKey: true }, scopeTab('archived'));
+    expect(selectedScope()).toBe('Sessions');
+    expect(document.activeElement).toBe(input());
+    expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([1, 4, 'backward']);
+    await chooseScope('archived');
+    expect(selectedScope()).toBe('Archived');
+    await key('Tab', { ctrlKey: true, shiftKey: true });
+    expect(selectedScope()).toBe('Commands');
+    expect(restore).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('retains normal Tab and does not borrow customized shortcuts or move through composition and project controls', async () => {
+    await render({ pickerKeymap: effectiveKeymap({ nextTab: ['F8'] }, false) });
+    await type('Local');
+    input().setSelectionRange(1, 4, 'backward');
+    expect(input().getAttribute('aria-keyshortcuts')).not.toContain('Control+Tab');
+    expect(input().getAttribute('aria-description')).toContain('arrow keys and Enter');
+    expect(host.querySelector('[role=tablist]')?.getAttribute('aria-keyshortcuts')).toBeNull();
+    expect(host.querySelector('.palette-footer')?.textContent).not.toContain('Ctrl+Tab');
+    await key('Tab', { ctrlKey: true });
+    await key('Tab', { ctrlKey: true, shiftKey: true });
+    expect(selectedScope()).toBe('All');
+    await key('Tab');
+    expect(document.activeElement).toBe(host.querySelector('.palette-project-filter'));
+    await key('Tab', { shiftKey: true }, document.activeElement!);
+    expect(document.activeElement).toBe(input());
+    await render({ pickerKeymap: effectiveKeymap({}, false) });
+    for (const init of [{ isComposing: true }, { keyCode: 229 }, { altKey: true }, { metaKey: true }, { repeat: true }]) {
+      await key('Tab', { ctrlKey: true, ...init });
+      expect(selectedScope()).toBe('All');
+    }
+    const overlay = host.appendChild(document.createElement('div'));
+    overlay.setAttribute('aria-modal', 'true');
+    await key('Tab', { ctrlKey: true });
+    expect(selectedScope()).toBe('All');
+    overlay.remove();
+    act(() => scopeTab('projects').focus());
+    await key('Tab', { ctrlKey: true });
+    expect(document.activeElement).toBe(scopeTab('projects'));
+    expect(selectedScope()).toBe('All');
+    act(() => input().focus());
+    await key('o', { ctrlKey: true });
+    expect(host.querySelector('[role=dialog]')?.getAttribute('aria-label')).toBe('Filter by project');
+    await key('Tab', { ctrlKey: true });
+    expect(selectedScope()).toBe('All');
+    expect(input().getAttribute('aria-keyshortcuts') ?? '').not.toContain('Control+Tab');
+    await key('Escape');
+    expect(input().value).toBe('Local');
+    expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([1, 4, 'backward']);
+    expect(close).not.toHaveBeenCalled();
+  });
+
   it('turns bug project:river into a scoped query and keeps it through Archived without starting a new thread', async () => {
     const restore = vi.fn();
     const first = { ...local, title: 'bug in local project' };

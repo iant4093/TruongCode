@@ -336,6 +336,185 @@ describe('selection while the edit menu has focus', () => {
     return { field, open, fire };
   }
 
+  function pickerMenu(controls = 'command-palette-listbox') {
+    const { field, open, fire } = searchMenu();
+    const panel = document.body.appendChild(document.createElement('div'));
+    panel.className = 'palette-panel';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    field.className = 'palette-search-input';
+    field.setAttribute('aria-controls', controls);
+    field.setAttribute('aria-label', 'Search commands');
+    panel.append(field);
+    return { field, panel, open, fire };
+  }
+
+  it.each([false, true])('returns a search shortcut to its exact selection after the edit menu (Mac %s)', async mac => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue(mac ? 'MacIntel' : 'Win32');
+    const clipboard = installClipboard('unused');
+    const { field, open, fire } = pickerMenu(mac ? 'quick-open-list' : 'command-palette-listbox');
+    const mod = { metaKey: mac, ctrlKey: !mac };
+    const press = (key: string, extra: Partial<KeyboardEvent> = {}) => fire('keydown', { ...mod, key, ...extra });
+    open();
+    const menu = getContextMenuRequest();
+    await press(mac ? 'Meta' : 'Control');
+    await press('Shift', { shiftKey: true });
+    await press('K', { isComposing: true });
+    await press('K', { keyCode: 229 });
+    await press('K', { getModifierState: key => key === 'AltGraph' });
+    await press('K', { defaultPrevented: true });
+    await press('Dead', { code: 'KeyK' });
+    expect(getContextMenuRequest()).toBe(menu);
+    expect((await press('K', { code: 'KeyK', shiftKey: true })).preventDefault).toHaveBeenCalledOnce();
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.activeElement).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+      .toEqual(['Review file', 1, 4, 'backward']);
+    for (const key of ['x', 'v', 'y', 'z', 'Backspace', 'ArrowLeft']) {
+      open();
+      expect((await press(key)).preventDefault).not.toHaveBeenCalled();
+      expect(getContextMenuRequest()).toBeNull();
+      expect(document.activeElement).not.toBe(field);
+    }
+    open();
+    expect((await press('a')).preventDefault).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(field);
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, field.value.length]);
+    open();
+    expect((await press('c')).preventDefault).toHaveBeenCalledOnce();
+    expect(clipboard.writeText).toHaveBeenCalledExactlyOnceWith('evi');
+    expect(clipboard.readText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'hidden', 'covered', 'inert', 'readonly', 'replacement', 'reparented', 'other search',
+    'other list', 'new direction', 'changed selection', 'changed owner', 'revision', 'background',
+  ])('rejects stale picker focus on edit-menu dismissal after %s', async reason => {
+    const { field, panel, open, fire } = pickerMenu();
+    const other = document.body.appendChild(document.createElement('div'));
+    const replacement = field.cloneNode() as HTMLInputElement;
+    open();
+    switch (reason) {
+      case 'hidden': panel.hidden = true; break;
+      case 'covered': other.setAttribute('aria-modal', 'true'); break;
+      case 'inert': panel.setAttribute('inert', ''); break;
+      case 'readonly': field.readOnly = true; break;
+      case 'replacement': field.replaceWith(replacement); break;
+      case 'reparented': {
+        const copy = panel.cloneNode();
+        copy.appendChild(field);
+        panel.replaceWith(copy);
+        break;
+      }
+      case 'other search': field.setAttribute('aria-label', 'Search projects'); break;
+      case 'other list': field.setAttribute('aria-controls', 'quick-open-list'); break;
+      case 'new direction': field.setSelectionRange(1, 4, 'forward'); break;
+      case 'changed selection': field.setSelectionRange(0, 2, 'backward'); break;
+      case 'changed owner': bindFieldPaste(field, { owner: {} }); break;
+      case 'revision': field.dispatchEvent(new Event('input')); break;
+      case 'background': vi.spyOn(document, 'hasFocus').mockReturnValue(false); break;
+    }
+    const range = [field.selectionStart, field.selectionEnd, field.selectionDirection];
+    expect((await fire('keydown', { key: 'p', ctrlKey: true })).preventDefault).toHaveBeenCalledOnce();
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.activeElement).not.toBe(field);
+    expect(document.activeElement).not.toBe(replacement);
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual(range);
+  });
+
+  it('excludes other palette-styled dialogs from search-specific menu shortcuts', async () => {
+    const { field, open, fire } = pickerMenu('queue-list');
+    open();
+    expect((await fire('keydown', { key: 'p', ctrlKey: true })).preventDefault).not.toHaveBeenCalled();
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.activeElement).not.toBe(field);
+  });
+
+  function filterMenu() {
+    const { field, open, fire } = searchMenu();
+    const panel = document.body.appendChild(document.createElement('div'));
+    panel.dataset.filesPanel = 'open';
+    panel.dataset.filesWorkspace = '/sample';
+    const frame = panel.appendChild(document.createElement('div'));
+    frame.className = 'search-field files-filter';
+    field.className = 'search-field-input';
+    field.setAttribute('role', 'combobox');
+    field.setAttribute('aria-controls', 'matching-files');
+    field.setAttribute('aria-label', 'Filter workspace files');
+    frame.append(field);
+    return { field, panel, frame, open, fire };
+  }
+
+  it.each([false, true])('returns the live Files filter before a workbench shortcut (Mac %s)', async mac => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue(mac ? 'MacIntel' : 'Win32');
+    const clipboard = installClipboard('untouched');
+    const { field, open, fire } = filterMenu();
+    const press = (key: string, extra = {}) => fire('keydown', { key, metaKey: mac, ctrlKey: !mac, ...extra });
+    open();
+    const request = getContextMenuRequest();
+    await press(mac ? 'Meta' : 'Control');
+    await press('Shift', { shiftKey: true });
+    await press('p', { isComposing: true });
+    await press('p', { keyCode: 229 });
+    await press('Dead', { code: 'KeyP' });
+    await press('p', { getModifierState: () => true });
+    expect(getContextMenuRequest()).toBe(request);
+    expect((await press('K', { code: 'KeyK', shiftKey: true })).preventDefault).not.toHaveBeenCalled();
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.activeElement).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+      .toEqual(['Review file', 1, 4, 'backward']);
+    field.removeAttribute('aria-controls');
+    open();
+    expect((await fire('keydown', { key: 'F8' })).preventDefault).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(field);
+    for (const key of ['x', 'v', 'y', 'z', 'Backspace', 'ArrowLeft']) {
+      open();
+      expect((await press(key)).preventDefault).not.toHaveBeenCalled();
+      expect(document.activeElement).not.toBe(field);
+    }
+    open();
+    expect((await press('c')).preventDefault).toHaveBeenCalledOnce();
+    expect(clipboard.writeText).toHaveBeenCalledExactlyOnceWith('evi');
+    expect(clipboard.readText).not.toHaveBeenCalled();
+    open();
+    expect((await press('a')).preventDefault).toHaveBeenCalledOnce();
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, field.value.length]);
+  });
+
+  it.each(['hidden', 'parked', 'modal', 'workspace', 'list', 'frame', 'replacement', 'direction', 'revision',
+    'owner', 'redirect', 'edit on focus'])('blocks a stale Files menu key after %s', async reason => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32');
+    const { field, panel, frame, open, fire } = filterMenu();
+    const other = document.body.appendChild(document.createElement('button'));
+    open();
+    switch (reason) {
+      case 'hidden': panel.hidden = true; break;
+      case 'parked': panel.dataset.filesPanel = 'closed'; break;
+      case 'modal': other.setAttribute('aria-modal', 'true'); break;
+      case 'workspace': panel.dataset.filesWorkspace = '/next'; break;
+      case 'list': field.setAttribute('aria-controls', 'other-files'); break;
+      case 'frame': {
+        const copy = frame.cloneNode();
+        copy.appendChild(field);
+        frame.replaceWith(copy);
+        break;
+      }
+      case 'replacement': field.replaceWith(field.cloneNode()); break;
+      case 'direction': field.setSelectionRange(1, 4, 'forward'); break;
+      case 'revision': field.dispatchEvent(new Event('input')); break;
+      case 'owner': bindFieldPaste(field, { owner: {} }); break;
+      case 'redirect': field.addEventListener('focus', () => { other.focus(); }, { once: true }); break;
+      case 'edit on focus':
+        field.addEventListener('focus', () => { field.dispatchEvent(new Event('input')); }, { once: true });
+        break;
+    }
+    expect((await fire('keydown', { key: 'p', ctrlKey: true })).preventDefault).toHaveBeenCalledOnce();
+    expect(getContextMenuRequest()).toBeNull();
+    if (reason === 'redirect') expect(document.activeElement).toBe(other);
+    if (reason !== 'edit on focus') expect(document.activeElement).not.toBe(field);
+  });
+
   it.each([false, true])('keeps the edit range when React repeats the search type (observer delivered %s)', async delivered => {
     const clipboard = installClipboard('untouched');
     const { field, open, fire } = searchMenu();

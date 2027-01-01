@@ -222,6 +222,38 @@ fn origins(
     Ok(result)
 }
 
+/// Match the direct parent or fork source. Resolve the owner and its
+/// link in one read transaction without looking at prompts or credentials.
+/// A detached fork is independent. A worker without its parent is invalid.
+pub(crate) fn prompt_group(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    workspace: &str,
+) -> Result<Option<Uuid>, StorageError> {
+    use rusqlite::OptionalExtension;
+    let parent = tx
+        .query_row(
+            "SELECT child.parent_id FROM sessions child
+         WHERE child.id=?1 AND child.workspace_path=?2 AND (
+             child.parent_id IS NULL OR EXISTS (
+               SELECT 1 FROM sessions parent WHERE parent.id=child.parent_id
+                 AND parent.id<>child.id AND parent.workspace_path=?2
+             )
+         )",
+            params![session.to_string(), workspace],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+    match parent {
+        None => Ok(None),
+        Some(Some(raw)) => parse_uuid("sessions.parent_id", &raw).map(Some),
+        Some(None) => {
+            let source = origins(tx, workspace, Selection::Origin(session))?.remove(&session);
+            Ok(Some(source.map_or(session, |origin| origin.session_id)))
+        }
+    }
+}
+
 impl SqliteRepository {
     /// Whether a current root chat starts with inherited context. Forks copy
     /// a prefix and rewinds remove a suffix, so an indexed first-row lookup

@@ -2,7 +2,6 @@
 //! provider. No user-supplied endpoint or credential enters the resolver.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::live_provider;
@@ -16,7 +15,8 @@ use opencode_core::{PermissionRule, ToolError};
 use opencode_integrations::config::{AuthStore, ConfigPaths};
 
 use super::{
-    build_provider, compose_system_prompt, optimize_system_prompt, ProviderPreferences, Runtime,
+    build_provider, compose_system_prompt, optimize_system_prompt, ProviderPreferences,
+    ProviderWorkspace, Runtime,
 };
 
 /// Keep guidance separate from authored text. A per-call model override
@@ -69,7 +69,7 @@ pub(super) struct CatalogModels {
     paths: ConfigPaths,
     permissions: Vec<PermissionRule>,
     review_check: Box<dyn Fn() -> Option<opencode_core::agent::TaskTextCheck> + Send + Sync>,
-    workspace: PathBuf,
+    workspace: ProviderWorkspace,
     preferences: ProviderPreferences,
     main: (String, Arc<dyn Provider>),
     effort: Option<ReasoningEffort>,
@@ -177,7 +177,7 @@ impl CatalogModels {
             paths: runtime.loaded.paths.clone(),
             permissions: runtime.loaded.config.permission_rules().to_vec(),
             review_check: Box::new(runtime.task_guard()),
-            workspace: runtime.workspace_root.clone(),
+            workspace: ProviderWorkspace::active(&runtime.workspace_root, &runtime.repository),
             preferences: ProviderPreferences::from_loaded(&runtime.loaded),
             main: (parent.model.provider.clone(), parent.provider.clone()),
             effort: runtime

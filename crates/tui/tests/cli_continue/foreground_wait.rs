@@ -20,6 +20,15 @@ async fn fixture(
     wait: &str,
     format: &str,
 ) -> (TestEnv, MockCassetteServer, tokio::process::Child) {
+    fixture_with_timeout(limit, wait, format, None).await
+}
+
+async fn fixture_with_timeout(
+    limit: u32,
+    wait: &str,
+    format: &str,
+    timeout: Option<u32>,
+) -> (TestEnv, MockCassetteServer, tokio::process::Child) {
     let env = TestEnv::new();
     env.write_project_config("allow");
     let mut lines = vec![tool_use_turn(
@@ -57,6 +66,9 @@ async fn fixture(
         "human" => (),
         _ => panic!("unexpected format"),
     };
+    if let Some(seconds) = timeout {
+        cmd.arg(format!("--timeout={seconds}"));
+    }
     let child = cmd
         .env("TRUONGCODE_SHELL", SHELL)
         .stdout(Stdio::piped())
@@ -355,8 +367,20 @@ async fn wait_timeout_emits_one_failure_and_keeps_provisional_text_out_of_answer
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_interrupt_drains_events_and_shuts_down_the_supervised_shell() {
+    verify_interrupt(None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_timeout_preserves_an_earlier_interrupt_during_job_wait() {
+    verify_interrupt(Some(60)).await;
+}
+
+#[cfg(unix)]
+async fn verify_interrupt(timeout: Option<u32>) {
     for (signal, status) in [("-INT", 130), ("-TERM", 143)] {
-        let (env, server, mut child) = fixture(3, "--wait-for-jobs", "json").await;
+        let (env, server, mut child) =
+            fixture_with_timeout(3, "--wait-for-jobs", "json", timeout).await;
         let prefix = through_wait(child.stdout.as_mut().unwrap(), false).await;
         let pid = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -392,6 +416,7 @@ async fn wait_interrupt_drains_events_and_shuts_down_the_supervised_shell() {
             .unwrap();
         out.stdout.splice(..0, prefix);
         assert_exit(&out, status, "interrupted foreground wait");
+        assert!(!stderr_of(&out).contains("Run timed out"));
         assert_eq!(server.request_count(), 2);
         let events = parse_events(&stdout_of(&out));
         assert_eq!(
@@ -414,4 +439,54 @@ async fn wait_interrupt_drains_events_and_shuts_down_the_supervised_shell() {
         no_run_scratch(&env);
         server.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_timeout_during_job_wait_drains_the_terminal_event_and_reaps_the_job() {
+    let seconds = if cfg!(windows) { 8 } else { 3 };
+    let (env, server, child) =
+        fixture_with_timeout(3, "--wait-for-jobs=60", "json", Some(seconds)).await;
+    let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_exit(&out, 124, "turn deadline is shorter than the job wait");
+    let events = parse_events(&stdout_of(&out));
+    assert!(stdout_of(&out)
+        .lines()
+        .any(|line| serde_json::from_str::<Value>(line).unwrap()["type"] == "background_wait"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::TurnFinished { .. }))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnFinished {
+            steps: 2,
+            reason: TurnStopReason::Cancelled,
+            ..
+        })
+    ));
+    assert_eq!(server.request_count(), 2);
+    assert!(!env.workspace.join("answer.txt").exists());
+    #[cfg(unix)]
+    {
+        let pid = env
+            .read_workspace_file("job.pid")
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(pid > 1);
+        assert!(!std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    no_run_scratch(&env);
+    server.shutdown().await;
 }

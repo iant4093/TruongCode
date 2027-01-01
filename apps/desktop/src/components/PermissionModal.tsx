@@ -60,6 +60,7 @@ function reviewKey(event: React.KeyboardEvent<HTMLElement>) {
 export function PermissionModal({
   request,
   originLabel,
+  restoreFocus = true,
   progress,
   onDecide,
   previewRule,
@@ -76,6 +77,8 @@ export function PermissionModal({
   request: PermissionRequest;
   /** Display only. The host verifies the request's chat and project again at decision time. */
   originLabel?: string;
+  /** The workbench can own a guarded return to a specific panel control. */
+  restoreFocus?: boolean;
   progress?: ReplyStatus;
   /** Cancels the exact requesting turn without publishing a decision. */
   onStop?: () => Promise<boolean>;
@@ -352,7 +355,7 @@ export function PermissionModal({
   useEffect(() => {
     destroyed.current = false;
     previousFocus.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      restoreFocus && document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (targetRef.current?.tabIndex === 0) targetRef.current.focus();
     else (reviewFile ? proposalRef : manualReview ? panelRef : allowRef).current?.focus();
     return () => {
@@ -362,7 +365,7 @@ export function PermissionModal({
         previous.focus();
       }
     };
-  }, [request.id, reviewFile, manualReview]);
+  }, [request.id, reviewFile, manualReview, restoreFocus]);
 
   // Keyboard shortcuts + tab trap. Re-armed when the pending state changes so
   // Enter/choices cannot race an in-flight decision.

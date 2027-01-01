@@ -2812,3 +2812,6 @@ async fn cancelling_a_workspace_symbol_search_sends_the_original_request_id() {
         1
     );
 }
+
+#[path = "lsp/recovery.rs"]
+mod recovery;

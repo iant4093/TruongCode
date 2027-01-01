@@ -31,8 +31,10 @@ import { filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
 import { exactFileRows, fullFileQuery } from '../lib/fileQueryPath';
 import { fileActionKeys, fileActionsKey } from '../lib/fileTreeGit';
 import { matchFileTabs, nextQuickOpenScope, quickMentionPath, type QuickOpenScope, type TabScope } from '../lib/quickOpen';
-import { effectiveKeymap, producesLayoutText, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
-import { blockedOverlay } from '../lib/shortcutSequence';
+import {
+  ariaKeyshortcuts, effectiveKeymap, producesLayoutText, resolveKeymapAction, type EffectiveKeymap, type KeymapActionId,
+} from '../lib/keymap';
+import { blockedOverlay, shortcutStroke } from '../lib/shortcutSequence';
 import { useShortcutSequence } from './ShortcutSequence';
 import { SegmentedControl } from './ui';
 import { quickOpenMenuSections, terminalMenuHandlers } from '../lib/openIn';
@@ -55,6 +57,11 @@ function errorText(reason: unknown): string {
   return 'Could not search workspace files.';
 }
 
+type PaletteTarget = 'all' | 'commands' | 'quick' | 'projects';
+const PALETTE_TARGETS: Partial<Record<KeymapActionId, PaletteTarget>> = {
+  commandPalette: 'all', searchCommands: 'commands', openProject: 'quick', selectProject: 'projects',
+};
+
 export function QuickOpen({
   watchTick = 0,
   tabs,
@@ -66,6 +73,7 @@ export function QuickOpen({
   reopenPath,
   onReopen,
   getKeymap,
+  palette,
   matchesReopen,
   onDismiss,
   onChoose,
@@ -90,6 +98,8 @@ export function QuickOpen({
   reopenPath?: string;
   onReopen?: () => void;
   getKeymap?: () => EffectiveKeymap;
+  /** The standalone workspace picker can switch search modes without losing its origin. */
+  palette?: { owner: string; open: (mode: PaletteTarget) => void };
   matchesReopen?: (event: KeyboardEvent) => boolean;
   /** Installed editors for the row context menu's Open in editor action. */
   editors: readonly OpenInEditor[];
@@ -141,6 +151,7 @@ export function QuickOpen({
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const press = useRef<object | null>(null);
+  const retryPress = useRef<{ action: object; anchor: HTMLElement | null } | null>(null);
   const composing = useRef(false);
   const mention = ready && onInsertPath ? quickMentionPath(tabs?.workspace, scope, results[activeIndex], matches) : null;
 
@@ -164,14 +175,20 @@ export function QuickOpen({
     inputRef.current?.focus({ preventScroll: true });
   }
 
-  // The shell deliberately yields to dialogs. Arm only Quick Open's own
-  // routes here, using the same prefix, cancellation and repeat handling.
+  // Prefixes already owned by Quick Open remain exclusive to dismissal.
+  // History lists and a picker above the viewer never arm shell routes.
   const keymap = getKeymap?.();
+  const paletteTarget = scope === 'workspace' && initialScope === 'workspace' ? palette : undefined;
+  const canSwitch = !!paletteTarget;
   const shortcuts = useMemo(() => {
     const map = keymap ?? effectiveKeymap({}, false);
-    const entries = Object.entries(map.byChord).filter(([, action]) => action === 'quickOpen');
-    return { ...map, byChord: Object.fromEntries(entries) };
-  }, [keymap]);
+    const entries = Object.entries(map.byChord);
+    const dismiss = new Set(entries.filter(([, action]) => action === 'quickOpen').map(([key]) => key.split(' ')[0]));
+    const routes = entries.filter(([key, action]) => action === 'quickOpen' ||
+      (canSwitch && PALETTE_TARGETS[action] && !dismiss.has(key.split(' ')[0])));
+    const hints = routes.filter(([key, action]) => action !== 'quickOpen' && !key.includes(' ')).map(([key]) => key);
+    return { ...map, byChord: Object.fromEntries(routes), dismiss, hints: ariaKeyshortcuts(hints, map.isMac) };
+  }, [keymap, canSwitch]);
 
   function shortcutAnchor(event?: KeyboardEvent) {
     const focus = document.activeElement;
@@ -188,23 +205,35 @@ export function QuickOpen({
 
   function shortcutOwner() {
     return keymap && keymap === getKeymap?.() && canAct()
-      ? JSON.stringify([tabs?.workspace, tabs?.root, scope, watchTick, query]) : null;
+      ? JSON.stringify([tabs?.workspace, tabs?.root, scope, watchTick, query, paletteTarget?.owner]) : null;
   }
 
-  const sequence = useShortcutSequence(shortcuts, shortcutOwner, (event, action) => {
-    if (action === 'quickOpen' && !event.repeat) onDismiss();
-  }, shortcutAnchor);
+  function searchField(event: KeyboardEvent) {
+    return event.target === inputRef.current && document.activeElement === inputRef.current && document.hasFocus();
+  }
 
-  function dismissShortcut(event: KeyboardEvent): boolean {
+  function runShortcut(event: KeyboardEvent, action: KeymapActionId) {
+    if (event.repeat || !canAct()) return;
+    if (action === 'quickOpen') return onDismiss();
+    const mode = PALETTE_TARGETS[action];
+    if (paletteTarget && mode && searchField(event)) paletteTarget.open(mode);
+  }
+
+  const sequence = useShortcutSequence(shortcuts, shortcutOwner, runShortcut, shortcutAnchor);
+
+  function handleShortcut(event: KeyboardEvent): boolean {
     const live = getKeymap?.();
     if (!live || event.getModifierState?.('AltGraph') || /^(Dead|Process|Unidentified|Compose|AltGraph)$/.test(event.key) ||
         producesLayoutText(event, live.isMac)) return false;
-    if (resolveKeymapAction(event, live) === 'quickOpen' && shortcutAnchor(event)) {
+    const action = resolveKeymapAction(event, live);
+    const field = paletteTarget && live === keymap && searchField(event);
+    if (action && (action === 'quickOpen' || (field && PALETTE_TARGETS[action])) && shortcutAnchor(event)) {
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat && canAct()) onDismiss();
+      runShortcut(event, action);
       return true;
     }
+    if (!field && !shortcuts.dismiss.has(shortcutStroke(event, live.isMac) ?? '')) return false;
     if (live !== keymap || !sequence.begin(event, shortcuts)) return false;
     event.stopPropagation();
     return true;
@@ -213,7 +242,7 @@ export function QuickOpen({
   // The capture handler and menu callbacks must use the last committed
   // rows. A stale render cannot transfer Enter to an unrelated file.
   const view = { action, navigation, choose, canAct, results, ready, onDismiss, mention, onInsertPath,
-    scope: tabs ? scope : null, reopenPath, onReopen, matchesReopen, dismissShortcut };
+    scope: tabs ? scope : null, reopenPath, onReopen, matchesReopen, handleShortcut };
   const latest = useRef(view);
   useLayoutEffect(() => { latest.current = view; });
 
@@ -238,7 +267,7 @@ export function QuickOpen({
       if (getContextMenuRequest() !== null) return;
       const live = latest.current;
       if (document.activeElement !== document.body && !panelRef.current?.contains(document.activeElement)) return;
-      if (live.dismissShortcut(event)) return;
+      if (live.handleShortcut(event)) return;
       if (live.reopenPath && live.matchesReopen?.(event)) {
         event.stopPropagation();
         event.preventDefault();
@@ -319,6 +348,29 @@ export function QuickOpen({
   const activeDescendant =
     !loading && !error && results[activeIndex] ? quickOpenOptionId(activeIndex) : undefined;
 
+  function retryAnchor(button: HTMLButtonElement) {
+    const field = inputRef.current;
+    const unavailable = '[hidden],[inert],[aria-hidden="true"],:disabled,[readonly]';
+    if (!error || !field?.isConnected || field.closest(unavailable) || button.closest(unavailable) ||
+        !panelRef.current?.contains(button) || !document.hasFocus() ||
+        latest.current.action !== action || !latest.current.canAct()) return null;
+    return shortcutAnchor();
+  }
+
+  function retrySearch(event: ReactMouseEvent<HTMLButtonElement>) {
+    const press = retryPress.current;
+    retryPress.current = null;
+    if (event.button || event.detail > 1 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const field = inputRef.current;
+    const anchor = retryAnchor(event.currentTarget);
+    if (!field || !anchor || ((press || event.detail) && (press?.action !== action || press.anchor !== anchor))) return;
+    if (!press && anchor !== field && anchor !== event.currentTarget) return;
+    // The loading state removes Retry. Hand off now, while its owner and
+    // selection are still live. A late response must never steal focus.
+    field.focus({ preventScroll: true });
+    if (retryAnchor(event.currentTarget) === field) setRetryTick((tick) => tick + 1);
+  }
+
   function openRowMenu(
     event: ReactMouseEvent<HTMLDivElement> | ReactKeyboardEvent<HTMLInputElement>,
     match: WorkspaceFileMatch,
@@ -374,6 +426,7 @@ export function QuickOpen({
     });
   }
 
+  const actionKeys = fileActionKeys(!!mention, false, !!activeDescendant);
   return (
     <div
       className="palette-backdrop quick-open-backdrop"
@@ -401,7 +454,8 @@ export function QuickOpen({
             aria-expanded="true"
             aria-autocomplete="list"
             aria-activedescendant={activeDescendant}
-            {...fileActionKeys(!!mention, false, !!activeDescendant)}
+            {...actionKeys}
+            aria-keyshortcuts={[actionKeys['aria-keyshortcuts'], shortcuts.hints].filter(Boolean).join(' ') || undefined}
             placeholder={local ? 'Search ' + label.toLowerCase() + ' or jump to a line…'
               : 'Search files or jump to a line (path:24:5 or path#L24)…'}
             value={query}
@@ -491,7 +545,22 @@ export function QuickOpen({
               <button
                 type="button"
                 className="button palette-empty-clear"
-                onClick={() => setRetryTick((tick) => tick + 1)}
+                onPointerDown={event => {
+                  const plain = !event.button && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+                  retryPress.current = { action, anchor: plain ? retryAnchor(event.currentTarget) : null };
+                }}
+                onPointerCancel={() => { retryPress.current = null; }}
+                onMouseDown={event => { if (!event.button) event.preventDefault(); }}
+                onKeyDown={event => {
+                  if (event.key !== 'Enter' && event.key !== ' ') return;
+                  if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+                      event.getModifierState('AltGraph') || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+                    event.preventDefault();
+                    return;
+                  }
+                  retryPress.current = { action, anchor: retryAnchor(event.currentTarget) };
+                }}
+                onClick={retrySearch}
               >
                 Retry
               </button>

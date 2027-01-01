@@ -493,6 +493,15 @@ describe('automatic completion marks', () => {
 });
 
 describe('shouldMarkUnreadOnTurnFinish', () => {
+  it('keeps covered replies unread until the transcript is actually visible', () => {
+    const route = { view: 'workbench', documentHidden: false, windowFocused: true, transcriptCovered: true };
+    for (const reason of ['completed', 'error', 'max_steps']) {
+      expect(shouldMarkUnreadOnTurnFinish({ ...route, reason })).toBe(true);
+      expect(shouldMarkUnreadOnTurnFinish({ ...route, reason, transcriptCovered: false })).toBe(false);
+    }
+    expect(shouldMarkUnreadOnTurnFinish({ ...route, reason: 'cancelled' })).toBe(false);
+  });
+
   it('treats a visible window behind another app as inactive, except on cancellation', () => {
     const route = { view: 'workbench', documentHidden: false, windowFocused: false };
     expect(shouldMarkUnreadOnTurnFinish({ ...route, reason: 'error' })).toBe(true);

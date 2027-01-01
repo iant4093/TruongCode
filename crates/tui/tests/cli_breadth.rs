@@ -6524,3 +6524,6 @@ async fn review_path_rejects_rooted_or_broadening_inputs_before_opening_a_projec
         assert!(!message.contains("PRIVATE_PATH"));
     }
 }
+
+#[path = "cli_breadth/doctor_languages.rs"]
+mod doctor_languages;

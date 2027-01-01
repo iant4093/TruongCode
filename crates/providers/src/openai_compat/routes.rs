@@ -1370,6 +1370,191 @@ mod tests {
     }
 
     #[test]
+    fn openai_affinity_is_stable_only_for_one_private_generation_scope() {
+        let path = cache_root();
+        let request_a = request("gpt-5.4-mini");
+        let make = |url: &str, credential: &str| {
+            client("openai", url, credential).with_cache_workspace(path)
+        };
+        let mut seen = std::collections::HashSet::new();
+        for base in [
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1/responses",
+        ] {
+            let provider = make(base, KEY);
+            let (url, _, mut body) = provider.prepare(&request_a, false).unwrap();
+            assert!(matches!(
+                provider.routing_privacy(&body),
+                Some(PrivateHistory::Routing)
+            ));
+            let key = body
+                .as_object_mut()
+                .unwrap()
+                .remove("prompt_cache_key")
+                .unwrap();
+            let code = key.as_str().unwrap();
+            assert_eq!(code.len(), 64);
+            assert!(code.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(!code.contains(&request_a.messages[0].session_id.simple().to_string()));
+            assert!(seen.insert(key.clone()));
+            let (_, _, plain) = client("openai", base, KEY)
+                .prepare(&request_a, false)
+                .unwrap();
+            assert_eq!(
+                body, plain,
+                "no retention, TTL, account, metadata or extra headers in the body"
+            );
+            let (_, _, compact) = provider.prepare_at(&request_a, false, url.clone()).unwrap();
+            assert!(compact.get("prompt_cache_key").is_none());
+            let key_for = |provider: &OpenAiCompatProvider, request: &CompletionRequest| {
+                provider.prepare(request, false).unwrap().2["prompt_cache_key"].clone()
+            };
+            let mut later = request_a.clone();
+            later
+                .messages
+                .push(message(2, Role::Assistant, vec![MessagePart::text("done")]));
+            later
+                .messages
+                .push(message(3, Role::User, vec![MessagePart::text("continue")]));
+            for reopened in [base.to_owned(), format!("{base}/"), format!("{url}/")] {
+                assert_eq!(key_for(&make(&reopened, KEY), &later), key);
+            }
+            assert_ne!(key_for(&make(base, "another"), &request_a), key);
+            assert_ne!(
+                key_for(
+                    &client("openai", base, KEY).with_cache_workspace(&path.join("two")),
+                    &request_a
+                ),
+                key
+            );
+            let other = key_for(&provider, &request("gpt-4.1"));
+            assert!(other.is_string() && other != key);
+            later.messages[0].session_id = Uuid::new_v4();
+            assert!(key_for(&provider, &later).is_null());
+            later.messages.truncate(1);
+            assert_ne!(key_for(&provider, &later), key);
+            later.messages[0].session_id = Uuid::nil();
+            assert!(key_for(&provider, &later).is_null());
+            later.messages.clear();
+            assert!(key_for(&provider, &later).is_null());
+            let diagnostic = crate::openai_compat::responses_request::private_error(
+                PrivateHistory::Routing,
+                400,
+                &format!("bad cache {code}"),
+                true,
+            );
+            assert!(!diagnostic.contains(code));
+        }
+    }
+
+    #[test]
+    fn openai_affinity_omits_unverified_and_automatic_routes() {
+        let direct = "https://api.openai.com/v1";
+        let path = cache_root();
+        let absent = |provider: OpenAiCompatProvider, model: &str| {
+            let (_, _, body) = provider.prepare(&request(model), false).unwrap();
+            assert!(body.get("prompt_cache_key").is_none(), "{model}");
+        };
+        for (provider, base) in [
+            ("custom", direct),
+            ("openai", "http://api.openai.com/v1"),
+            ("openai", "https://api.openai.com.invalid/v1"),
+            ("openai", "https://api.openai.com:443/v1"),
+            ("openai", "https://api.openai.com/v1//"),
+            ("openai", "https://api.openai.com/v1/proxy/responses"),
+            ("openai", "https://api.openai.com/v1?debug"),
+            ("openai", "https://api.openai.com/v1/responses//"),
+            ("openai", ROUTER),
+            ("openai", OPENCODE),
+        ] {
+            absent(
+                client(provider, base, KEY).with_cache_workspace(path),
+                "gpt-4.1",
+            );
+        }
+        for key in ["", "  ", " PUBLIC ", "local-no-key"] {
+            absent(
+                client("openai", direct, key).with_cache_workspace(path),
+                "gpt-4.1",
+            );
+        }
+        for root in [std::path::Path::new("relative"), &path.join("../different")] {
+            absent(
+                client("openai", direct, KEY).with_cache_workspace(root),
+                "gpt-4.1",
+            );
+        }
+        let native = || client("openai", direct, KEY).with_cache_workspace(path);
+        for model in [
+            "openai/gpt-4.1",
+            "gpt-4.1-latest",
+            "gpt-4.1-test",
+            "gpt-5.4-mini\n",
+            "gpt-5.6",
+            "gpt-6-sol",
+            "gateway/alias",
+            "custom",
+        ] {
+            absent(native(), model);
+        }
+        absent(
+            native().with_model_aliases(&std::collections::BTreeMap::from([(
+                "gpt-4.1".into(),
+                "custom".into(),
+            )])),
+            "gpt-4.1",
+        );
+    }
+
+    #[test]
+    fn prompt_group_never_changes_request_or_private_session_ownership() {
+        for (id, base, model) in [
+            (
+                "openai",
+                "https://api.openai.com/v1/responses",
+                "gpt-5.4-mini",
+            ),
+            ("openai", "https://api.openai.com/v1", "gpt-4.1"),
+            ("openrouter", ROUTER, MODEL),
+        ] {
+            let root = request(model);
+            let mut fork = root.clone();
+            let parent = root.messages[0].session_id;
+            let child = Uuid::from_u128(91);
+            fork.messages[0].session_id = child;
+            let provider = || client(id, base, KEY).with_cache_workspace(cache_root());
+            let body = |provider: &OpenAiCompatProvider, request: &CompletionRequest| {
+                provider.prepare(request, false).unwrap().2
+            };
+            let primary = body(&provider(), &root);
+            assert!(primary["prompt_cache_key"].is_string());
+            let independent = body(&provider(), &fork);
+            assert_ne!(primary["prompt_cache_key"], independent["prompt_cache_key"]);
+            let scoped =
+                provider().with_cache_group(move |session| (session == child).then_some(parent));
+            let (_, protocol, mut grouped) = scoped.prepare(&fork, false).unwrap();
+            assert_eq!(grouped["prompt_cache_key"], primary["prompt_cache_key"]);
+            grouped["prompt_cache_key"] = independent["prompt_cache_key"].clone();
+            assert_eq!(grouped, independent);
+            assert_eq!(fork.messages[0].session_id, child);
+            if let Protocol::OpenRouter(scope) = protocol {
+                assert_eq!(scope.bound_session(), Some(child));
+            }
+            assert!(body(&scoped, &root).get("prompt_cache_key").is_none());
+            let missing = provider().with_cache_group(|_| Some(Uuid::nil()));
+            assert!(body(&missing, &fork).get("prompt_cache_key").is_none());
+            let mut mixed = fork.clone();
+            mixed.messages.push(root.messages[0].clone());
+            let never = provider().with_cache_group(|_| panic!("invalid session reached lookup"));
+            assert!(body(&never, &mixed).get("prompt_cache_key").is_none());
+            let untrusted = client("custom", base, KEY)
+                .with_cache_workspace(cache_root())
+                .with_cache_group(|_| panic!("unverified endpoint reached lookup"));
+            assert!(body(&untrusted, &fork).get("prompt_cache_key").is_none());
+        }
+    }
+
+    #[test]
     fn openrouter_affinity_adds_only_an_opaque_hint_and_masks_error_echoes() {
         let req = request(MODEL);
         let original = client("openrouter", ROUTER, KEY)

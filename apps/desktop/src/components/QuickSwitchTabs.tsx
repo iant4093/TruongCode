@@ -4,8 +4,11 @@ import { QUICK_SCOPES, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch'
 export const QUICK_RESULTS = 'quick-switch-results';
 export const quickScopeId = (scope: QuickScope) => 'quick-switch-' + scope;
 
-export function QuickSwitchTabs({ selected, choose }: {
+export const SCOPE_KEYS = 'Control+Tab Control+Shift+Tab';
+
+export function QuickSwitchTabs({ selected, choose, cycle }: {
   selected: QuickScope;
+  cycle: boolean;
   choose: (scope: QuickScope) => void;
 }) {
   const list = useRef<HTMLDivElement>(null);
@@ -39,7 +42,9 @@ export function QuickSwitchTabs({ selected, choose }: {
   }
 
   return (
-    <div ref={list} role="tablist" aria-label="Search in" className="quick-switch-tabs">
+    <div ref={list} role="tablist" aria-label="Search in" className="quick-switch-tabs"
+      aria-keyshortcuts={cycle ? SCOPE_KEYS : undefined}
+      title={cycle ? 'Ctrl+Tab and Ctrl+Shift+Tab switch search scopes. Select Archived separately.' : undefined}>
       {QUICK_SCOPES.map((scope, i) => (
         <button key={scope} type="button" role="tab" id={quickScopeId(scope)} aria-controls={QUICK_RESULTS}
           aria-selected={selected === scope} tabIndex={selected === scope ? 0 : -1}
