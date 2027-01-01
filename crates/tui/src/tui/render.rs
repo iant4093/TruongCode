@@ -78,6 +78,7 @@ mod models;
 mod move_session;
 mod palette;
 mod permission_feedback;
+mod permission_rule;
 mod prompt_parts;
 mod proposal;
 mod reference;
@@ -4604,6 +4605,11 @@ fn footer_with_hint(
         return Line::from(spans);
     }
     if let Some(modal) = &state.pending_permission {
+        if state.previewing_rule() {
+            add_key_hint(&mut spans, "Esc", "back to permission", theme);
+            add_key_hint(&mut spans, "PgUp/Dn", "review rule", theme);
+            return Line::from(spans);
+        }
         if matches!(state.overlay, Overlay::Jobs(_)) {
             // The footer is drawn before the modal. Keep the approval hint
             // with the current frame's full target, never a prior viewport.
@@ -10199,7 +10205,9 @@ fn render_permission_modal(
     let too_small = area.width < 26 || area.height < 8;
     if !state.permission_current() || (too_small && !jobs) {
         frame.render_widget(Clear, area);
-        let hint = if too_small {
+        let hint = if state.previewing_rule() {
+            "Esc Back"
+        } else if too_small {
             "Resize to review · Esc denies"
         } else {
             "Permission changed · Esc denies"
@@ -10220,6 +10228,17 @@ fn render_permission_modal(
     };
     let width = bounds.width;
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
+    if state.previewing_rule() {
+        return Some(permission_rule::draw(
+            frame,
+            area,
+            bounds,
+            state,
+            &modal.request,
+            theme,
+            chrome,
+        ));
+    }
     let content = permission_content(
         &modal.request,
         modal.answered,
@@ -10339,6 +10358,9 @@ fn render_permission_modal(
         } else {
             permission_shortcuts(rect.width, expanded, offset, max, fullscreen_key.as_deref())
         };
+        if confirm && state.offers_rule_preview() && shortcuts.width() + 17 <= inner_width {
+            shortcuts.push_span("· P Preview rule ");
+        }
         if !confirm && state.offers_note() {
             for hint in ["· R Deny with note ", "· R Note "] {
                 if shortcuts.width() + hint.len() <= usize::from(rect.width.saturating_sub(2)) {
@@ -10363,6 +10385,18 @@ fn render_permission_modal(
     frame.render_widget(block, rect);
     let mut lines = content;
     let mut controls = lines.split_off(split);
+    if buttons == 3 && state.offers_rule_preview() {
+        let detail = if inner_width >= 50 {
+            "in this project | P Preview rule"
+        } else if inner_width >= 32 {
+            "P Preview rule"
+        } else {
+            "P Rule"
+        };
+        if let Some(span) = controls.get_mut(1).and_then(|line| line.spans.last_mut()) {
+            span.content = detail.into();
+        }
+    }
     // Scrolling to the end can skip a page. Count contiguous painted rows,
     // never a requested offset or an obscured/old layout.
     let mut reviewed = previous.map_or(0, |v| v.reviewed);

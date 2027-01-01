@@ -669,6 +669,28 @@ describe('Listed choices in the current local question', () => {
     return view;
   }
 
+  it('visits Select all only while every listed choice fits', () => {
+    const view = layout();
+    const { container, onSubmit, onSkip } = renderDock({ pending: group() });
+    const first = optionInput(container, 'Auth');
+    const all = action(container)!;
+    const minimize = container.querySelector<HTMLButtonElement>('.question-toggle')!;
+    expect(pressKey(first, 'Tab', { shiftKey: true }).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(all);
+    pressKey(all, 'Tab');
+    expect(document.activeElement).toBe(first);
+    view.height = 190;
+    act(() => { container.querySelector('.question-panes')!.dispatchEvent(new Event('scroll')); });
+    expect(all.disabled).toBe(true);
+    pressKey(first, 'Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(minimize);
+    pressKey(minimize, 'Tab');
+    expect(document.activeElement).toBe(first);
+    expect(selected(container)).toEqual([]);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
   it('edits by mouse and keyboard, preserves the custom text and still requires review and submission', () => {
     layout();
     const { container, onSubmit, onSkip } = renderDock();
@@ -782,10 +804,329 @@ describe('Listed choices in the current local question', () => {
   });
 });
 
+describe('Question pane keyboard visibility', () => {
+  function layout(first: number) {
+    const view = { height: 120 };
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.matches('.question-panes')) return new DOMRect(0, 10, 480, view.height);
+      const item = this.closest<HTMLElement>('.question-option, .question-edit, textarea');
+      const pane = this.closest<HTMLElement>('.question-panes');
+      if (!item || !pane) return new DOMRect();
+      const index = item.matches('textarea') ? 3 : [...pane.querySelectorAll('.question-option, .question-edit')].indexOf(item);
+      const top = 10 + first + index * 90 - pane.scrollTop * 1.2;
+      return new DOMRect(0, top, 460, item.matches('.question-edit') ? 150 : 80);
+    });
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(400);
+    return view;
+  }
+
+  it('starts a long prompt at its beginning and reveals a choice before activation', () => {
+    layout(230);
+    const { container, onSubmit, onSkip } = renderDock({ saved: {
+      drafts: [{ selected: [], other: false, custom: '' }, { selected: [], other: false, custom: '' }], index: 0,
+    } });
+    const pane = container.querySelector<HTMLElement>('.question-panes')!;
+    expect(document.activeElement).toBe(pane);
+    expect(pane.getAttribute('aria-label')).toBe('Which framework should we use?');
+    expect(pane.scrollTop).toBe(0);
+    expect(pressKey(pane, 'Enter').defaultPrevented).toBe(true);
+    pressKey(pane, '2', { isComposing: true });
+    pressKey(pane, '2', { repeat: true });
+    expect(document.activeElement).toBe(pane);
+    expect(pane.scrollTop).toBe(0);
+    pressKey(pane, '2');
+    const next = optionInput(container, 'Svelte');
+    expect(document.activeElement).toBe(next);
+    expect(next.checked).toBe(false);
+    expect(next.getBoundingClientRect().bottom).toBeLessThanOrEqual(130);
+    expect(next.getBoundingClientRect().top).toBeGreaterThanOrEqual(10);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
+  it('reveals a full label, textarea and the top of an oversized review row inside only the pane', () => {
+    layout(20);
+    const { container, onSubmit, onSkip } = renderDock();
+    const field = customInput(container, 'Which framework');
+    const pane = container.querySelector<HTMLElement>('.question-panes')!;
+    const first = optionInput(container, 'React');
+    const second = optionInput(container, 'Svelte');
+    container.scrollTop = 71;
+    expect(document.activeElement).toBe(first);
+    expect(pane.scrollTop).toBe(0);
+    pressKey(first, 'ArrowDown');
+    expect(second.checked).toBe(true);
+    expect(second.getBoundingClientRect().bottom).toBeLessThanOrEqual(130);
+    expect(second.getBoundingClientRect().top).toBeGreaterThanOrEqual(10);
+    pressKey(second, 'Tab');
+    expect(document.activeElement).toBe(field);
+    expect(field.getBoundingClientRect().bottom).toBeLessThanOrEqual(130);
+    pressKey(field, 'Tab', { shiftKey: true });
+    expect(second.getBoundingClientRect().top).toBeGreaterThanOrEqual(10);
+    const review = container.querySelector<HTMLButtonElement>('[aria-label="Review answers"]')!;
+    click(review);
+    pressKey(review, 'Tab');
+    const row = container.querySelector<HTMLElement>('.question-edit')!;
+    expect(document.activeElement).toBe(row);
+    expect(row.getBoundingClientRect().top).toBeGreaterThanOrEqual(10);
+    expect(row.getBoundingClientRect().top).toBeLessThan(15);
+    expect(container.scrollTop).toBe(71);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
+  it('shares fractional spare space between the edges of a just-fitting label', () => {
+    layout(1.8).height = 80.4;
+    const { container } = renderDock();
+    const pane = container.querySelector<HTMLElement>('.question-panes')!;
+    pressKey(pane, 'Tab');
+    const answer = optionInput(container, 'React');
+    expect(document.activeElement).toBe(answer);
+    const box = answer.getBoundingClientRect();
+    expect(box.top).toBeGreaterThanOrEqual(9.4);
+    expect(box.bottom).toBeLessThanOrEqual(91);
+  });
+
+  it.each([true, false])('returns to a readable MCP question after Edit and Next (multiple %s)', (multiple) => {
+    layout(230);
+    const request: PendingQuestion = {
+      ...pending([
+        { question: 'Read this carefully. '.repeat(24).slice(0, 499), multiple, custom: false, options: [{ label: 'North' }, { label: 'West' }] },
+        { question: 'Describe the area. '.repeat(24), multiple: false, custom: true, options: [] },
+        { question: 'Confirm', multiple: false, custom: false, options: [{ label: 'Decline' }, { label: 'Send to docs' }] },
+      ]),
+      mcp: { server: 'docs', tool: 'read', transport: 'stdio' },
+    };
+    const { container, onSubmit, onSkip } = renderDock({ pending: request });
+    const pane = container.querySelector<HTMLElement>('.question-panes')!;
+    const steps = container.querySelectorAll<HTMLButtonElement>('.question-step');
+    expect(document.activeElement).toBe(container.querySelector('.mcp-form-source'));
+    click(steps[3]);
+    click(container.querySelector<HTMLElement>('.question-edit')!);
+    expect(document.activeElement).toBe(steps[0]);
+    expect(pane.scrollTop).toBe(0);
+    pressKey(steps[0], 'Tab');
+    const first = optionInput(container, 'North');
+    expect(document.activeElement).toBe(first);
+    expect(first.getBoundingClientRect().bottom).toBeLessThanOrEqual(130);
+    expect(first.checked).toBe(false);
+    click(first);
+    click(button(container, 'Next'));
+    expect(document.activeElement).toBe(steps[1]);
+    expect(pane.scrollTop).toBe(0);
+    pressKey(steps[1], 'Tab');
+    const field = customInput(container, 'Describe the area');
+    expect(document.activeElement).toBe(field);
+    expect(field.getBoundingClientRect().bottom).toBeLessThanOrEqual(130);
+    typeInto(field, 'An existing answer');
+    click(button(container, 'Back'));
+    const saved = optionInput(container, 'North');
+    expect(document.activeElement).toBe(saved);
+    expect(saved.checked).toBe(true);
+    expect(saved.getBoundingClientRect().bottom).toBeLessThanOrEqual(130);
+    click(button(container, 'Next'));
+    const edited = customInput(container, 'Describe the area');
+    expect(document.activeElement).toBe(edited);
+    expect(edited.value).toBe('An existing answer');
+    expect(edited.getBoundingClientRect().bottom).toBeLessThanOrEqual(130);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
+  it('keeps a long freeform question readable, then reveals only its textarea on Tab and resize', () => {
+    const view = layout(10);
+    const resized: (() => void)[] = [];
+    const disconnected = vi.fn();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { resized.push(callback); }
+      observe() {}
+      disconnect = disconnected;
+    });
+    try {
+      const request = pending([{ question: 'Describe the change', options: [], multiple: false, custom: true }]);
+      const { container, rerender, onSubmit } = renderDock({ pending: request });
+      const pane = container.querySelector<HTMLElement>('.question-panes')!;
+      const field = customInput(container, 'Describe the change');
+      expect(document.activeElement).toBe(pane);
+      expect(pane.scrollTop).toBe(0);
+      pressKey(pane, '1');
+      expect(document.activeElement).toBe(pane);
+      pressKey(pane, 'Tab');
+      expect(document.activeElement).toBe(field);
+      expect(field.getBoundingClientRect().bottom).toBeLessThanOrEqual(130);
+      typeInto(field, 'Keep this exact answer');
+      field.setSelectionRange(2, 7, 'backward');
+      view.height = 90;
+      act(() => resized[0]());
+      expect(field.getBoundingClientRect().bottom).toBeLessThanOrEqual(100);
+      expect(field.getBoundingClientRect().top).toBeGreaterThanOrEqual(10);
+      expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([2, 7, 'backward']);
+      const before = pane.scrollTop;
+      rerender({ pending: { ...request, id: 'next-request' } });
+      expect(disconnected).toHaveBeenCalledOnce();
+      act(() => resized[0]());
+      expect(pane.scrollTop).toBe(before);
+      expect(container.querySelector('.question-panes')!.scrollTop).toBe(0);
+      expect(customInput(container, 'Describe the change').value).toBe('');
+      expect(onSubmit).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe('Question navigation and review', () => {
   const tabs = (container: HTMLElement) => Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
   const visible = (container: HTMLElement) => container.querySelectorAll('[role="tabpanel"]:not([hidden])');
   const active = (container: HTMLElement) => container.querySelector<HTMLButtonElement>('[aria-selected="true"]')!;
+
+  function checkTabOrder(order: HTMLElement[]) {
+    for (const shiftKey of [false, true]) {
+      const [first, ...rest] = shiftKey ? [...order].reverse() : order;
+      act(() => first.focus());
+      for (const next of rest) {
+        expect(pressKey(document.activeElement as HTMLElement, 'Tab', { shiftKey }).defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(next);
+      }
+      // This dock is part of the page. Tab can still leave it at either end.
+      expect(pressKey(document.activeElement as HTMLElement, 'Tab', { shiftKey }).defaultPrevented).toBe(false);
+    }
+  }
+
+  it('reaches every enabled answer and action with Tab, treating radios as one stop', () => {
+    const onStop = vi.fn();
+    const { container, onSubmit, onSkip } = renderDock({ onStop });
+    const toggle = container.querySelector<HTMLElement>('.question-toggle')!;
+    const text = customInput(container, 'Which framework');
+    const next = container.querySelector<HTMLElement>('.question-next')!;
+    const skip = button(container, 'Skip');
+    const stop = container.querySelector<HTMLElement>('.question-stop')!;
+    const first = optionInput(container, 'React');
+    const second = optionInput(container, 'Svelte');
+    checkTabOrder([toggle, active(container), first, text, next, skip, stop]);
+    expect(first.checked || second.checked).toBe(false);
+    click(second);
+    checkTabOrder([toggle, active(container), second, text, next, skip, stop]);
+    expect(second.checked).toBe(true);
+    click(next);
+    const field = customInput(container, 'Which features');
+    typeInto(field, 'Other feature\nSystem menu');
+    field.setSelectionRange(2, 6, 'backward');
+    const review = container.querySelector<HTMLButtonElement>('.question-next')!;
+    expect(review.textContent).toBe('Review');
+    checkTabOrder([toggle, active(container), ...Array.from(questions(container)[1].querySelectorAll('input')),
+      field, button(container, 'Back'), review, skip, stop]);
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([2, 6, 'backward']);
+    click(review);
+    const edits = Array.from(container.querySelectorAll<HTMLElement>('.question-edit'));
+    expect(edits).toHaveLength(2);
+    expect(document.activeElement).toBe(visible(container)[0]);
+    expect(pressKey(document.activeElement as HTMLElement, 'Tab').defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(edits[0]);
+    checkTabOrder([toggle, active(container), ...edits, button(container, 'Back'),
+      button(container, 'Submit'), skip, stop]);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+    expect(onStop).not.toHaveBeenCalled();
+  });
+
+  const mcpRequest = (): PendingQuestion => ({
+    ...pending([
+      { question: 'Pick areas', multiple: true, custom: false, options: [{ label: 'North' }, { label: 'West' }] },
+      { question: 'More detail', multiple: false, custom: true, options: [] },
+      { question: 'Confirm', multiple: false, custom: false, options: [{ label: 'Decline' }, { label: 'Send to docs' }] },
+    ]),
+    mcp: { server: 'docs', tool: 'read', transport: 'stdio' },
+  });
+
+  it('steps through the MCP origin, fields, decision group and review without activating any control', () => {
+    const onStop = vi.fn();
+    const { container, onSubmit, onSkip } = renderDock({ pending: mcpRequest(), onStop });
+    const toggle = container.querySelector<HTMLElement>('.question-toggle')!;
+    const source = container.querySelector<HTMLElement>('.mcp-form-source')!;
+    const stop = container.querySelector<HTMLElement>('.question-stop')!;
+    const skip = button(container, 'Skip');
+    const next = button(container, 'Next');
+    const back = button(container, 'Back');
+    const first = optionInput(container, 'North');
+    const second = optionInput(container, 'West');
+    expect(document.activeElement).toBe(source);
+    expect(pressKey(source, 'Tab').defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(active(container));
+    checkTabOrder([toggle, source, active(container), first, second, next, skip, stop]);
+    expect(first.checked || second.checked).toBe(false);
+    click(tabs(container)[1]);
+    const text = customInput(container, 'More detail');
+    typeInto(text, 'Local form draft');
+    text.setSelectionRange(2, 6, 'backward');
+    checkTabOrder([toggle, source, active(container), text, back, next, skip, stop]);
+    expect([text.value, text.selectionStart, text.selectionEnd, text.selectionDirection])
+      .toEqual(['Local form draft', 2, 6, 'backward']);
+    click(tabs(container)[2]);
+    const decline = optionInput(container, 'Decline');
+    const send = optionInput(container, 'Send to docs');
+    checkTabOrder([toggle, source, active(container), decline, back, next, skip, stop]);
+    expect(decline.checked || send.checked).toBe(false);
+    click(tabs(container)[3]);
+    const edits = Array.from(container.querySelectorAll<HTMLElement>('.question-edit'));
+    expect(edits).toHaveLength(3);
+    expect(container.querySelector<HTMLButtonElement>('.question-submit')!.disabled).toBe(true);
+    checkTabOrder([toggle, source, active(container), ...edits, back, skip, stop]);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+    expect(onStop).not.toHaveBeenCalled();
+  });
+
+  it('keeps MCP Tab local to fresh visible controls and leaves modified and composing keys alone', () => {
+    const request = mcpRequest();
+    const { container, rerender, onSubmit, onSkip } = renderDock({ pending: request });
+    const source = container.querySelector<HTMLElement>('.mcp-form-source')!;
+    for (const flags of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+      expect(pressKey(source, 'Tab', flags).defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(source);
+    }
+    rerender({ error: 'Check your answer.' });
+    const alert = container.querySelector<HTMLElement>('.question-dock-error')!;
+    expect(document.activeElement).toBe(alert);
+    expect(pressKey(alert, 'Tab').defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(optionInput(container, 'North'));
+    rerender({ obscured: true });
+    expect(pressKey(alert, 'Tab').defaultPrevented).toBe(false);
+    rerender({ obscured: false, error: null, pending: { ...request, id: 'replacement' } });
+    const fresh = container.querySelector<HTMLElement>('.mcp-form-source')!;
+    expect(document.activeElement).toBe(fresh);
+    expect(pressKey(source, 'Tab').defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(fresh);
+    rerender({ conflicted: true });
+    expect(pressKey(fresh, 'Tab').defaultPrevented).toBe(false);
+    expect(container.querySelector('input, textarea, button')).toBeNull();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
+  it('keeps native Tab chords, composition, inactive questions and stale controls untouched', () => {
+    const request = pending([{ question: 'Anything else?', options: [], multiple: false, custom: true }]);
+    const { container, onSubmit, onSkip, rerender } = renderDock({ pending: request });
+    const text = customInput(container, 'Anything else');
+    const toggle = container.querySelector<HTMLButtonElement>('.question-toggle')!;
+    checkTabOrder([toggle, text, button(container, 'Submit'), button(container, 'Skip')]);
+    act(() => text.focus());
+    for (const flags of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+      expect(pressKey(text, 'Tab', flags).defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(text);
+    }
+    expect(pressKey(toggle, 'Tab').defaultPrevented).toBe(false);
+    rerender({ obscured: true });
+    expect(pressKey(text, 'Tab').defaultPrevented).toBe(false);
+    rerender({ obscured: false });
+    click(toggle);
+    act(() => toggle.focus());
+    expect(pressKey(toggle, 'Tab').defaultPrevented).toBe(false);
+    rerender({ pending: { ...request, id: 'another-question' } });
+    expect(pressKey(text, 'Tab').defaultPrevented).toBe(false);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
 
   it.each([false, true])('steps back within a focused local form without navigating or sending (mac %s)', isMac => {
     const control = isMac ? { metaKey: true } : { ctrlKey: true };

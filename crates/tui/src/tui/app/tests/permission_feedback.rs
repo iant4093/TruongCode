@@ -620,3 +620,165 @@ async fn permission_note_never_offered_to_standalone_permission_requests() {
     assert_eq!(finish(reply).await, (PermissionDecision::Deny, None));
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn rule_preview_matches_the_installed_literal_and_never_answers_for_you() {
+    let (provider, _fixture, mut host) = fixture().await;
+    host.turn_runner = Some(host.runner.clone());
+    host.state.turn_finished_seen = false;
+    let engine = host.runtime.permission_engine.clone();
+    let initial = engine.rules().len();
+    let target = "src\\a  b*[x]?\t\n\u{202e} ";
+    let reply = ask(&mut host, true, PermissionAction::Read, target, None).await;
+    key(&mut host, KeyCode::Char('p')).await;
+    assert!(!host.state.previewing_rule());
+    assert!(draw(&mut host).contains("P Preview rule"));
+    key(&mut host, KeyCode::Right).await;
+    draw(&mut host);
+    key(&mut host, KeyCode::Enter).await;
+    let confirmation = draw(&mut host);
+    assert!(
+        confirmation.contains("P Preview rule") && confirmation.contains("S Save and run"),
+        "{confirmation}"
+    );
+    key(&mut host, KeyCode::Char('p')).await;
+    key(&mut host, KeyCode::Char('s')).await;
+    let preview = draw(&mut host);
+    assert!(
+        preview.contains("Project rule")
+            && preview.contains("Pattern (escaped)")
+            && preview.contains("Esc Back"),
+        "{preview}"
+    );
+    assert!(
+        !preview.contains("allow once") && !preview.contains("Save and run"),
+        "{preview}"
+    );
+    assert!(
+        preview.contains(r#""src/a  b[*][[]x[]][?]\t\n\u{202e} ""#),
+        "{preview}"
+    );
+    let view = host.state.permission_view.unwrap();
+    assert!(view.menu.is_none() && view.choices.is_none() && !view.review_complete);
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Right,
+        KeyCode::Char('s'),
+        KeyCode::Char('r'),
+        KeyCode::Char('y'),
+        KeyCode::Char('a'),
+        KeyCode::Char('n'),
+    ] {
+        key(&mut host, code).await;
+        assert!(host.state.previewing_rule());
+        assert!(!reply.is_finished());
+        assert!(host.state.permission_note.is_none());
+    }
+    assert_eq!(engine.rules().len(), initial);
+    key(&mut host, KeyCode::Esc).await;
+    assert!(!host.state.previewing_rule());
+    for code in ['s', 'a', 'y'] {
+        key(&mut host, KeyCode::Char(code)).await;
+    }
+    assert!(!reply.is_finished());
+    assert!(host.state.permission_selection.is_none());
+    assert!(draw(&mut host).contains("P Preview rule"));
+    key(&mut host, KeyCode::Char('a')).await;
+    assert_eq!(finish(reply).await, (PermissionDecision::AllowAlways, None));
+    let rules = engine.rules();
+    assert_eq!(rules.len(), initial + 1);
+    assert!(preview.contains(&format!("{:?}", rules.last().unwrap().pattern)));
+    assert_eq!(host.state.composer.text(), "unsent draft");
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn rule_preview_can_scroll_the_entire_pattern_and_does_not_review_the_original() {
+    use crossterm::event::{KeyEventKind, MouseEventKind};
+    let (provider, _fixture, mut host) = fixture().await;
+    host.turn_runner = Some(host.runner.clone());
+    host.state.turn_finished_seen = false;
+    let path = format!("BEGIN/{}/END", "unicode 文 * /".repeat(160));
+    let reply = ask(&mut host, true, PermissionAction::Glob, &path, None).await;
+    let page = fork_picker::draw(&mut host, 48, 12);
+    assert!(page.contains("P Preview rule"), "{page}");
+    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('p'),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    )))
+    .await;
+    assert!(!host.state.previewing_rule());
+    key(&mut host, KeyCode::Char('p')).await;
+    let page = fork_picker::draw(&mut host, 48, 12);
+    assert!(
+        page.contains("BEGIN") && !page.contains("END") && page.contains("PgUp/Dn"),
+        "{page}"
+    );
+    host.state.scroll_permission(MouseEventKind::ScrollDown);
+    assert!(host.state.permission_view.unwrap().offset > 0);
+    let _ = fork_picker::draw(&mut host, 48, 12);
+    key(&mut host, KeyCode::End).await;
+    let last = fork_picker::draw(&mut host, 48, 12);
+    assert!(last.contains("END") && !last.contains("BEGIN"), "{last}");
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    assert!(host.state.permission_fullscreen());
+    assert!(fork_picker::draw(&mut host, 40, 10).contains("END"));
+    key(&mut host, KeyCode::Home).await;
+    let _ = draw(&mut host);
+    assert_eq!(host.state.permission_view.unwrap().offset, 0);
+    let tiny = fork_picker::draw(&mut host, 22, 6);
+    assert!(tiny.contains("Esc Back"), "{tiny}");
+    key(&mut host, KeyCode::Esc).await;
+    assert!(!host.state.previewing_rule());
+    assert!(host.state.permission_view.is_none());
+    key(&mut host, KeyCode::Char('a')).await;
+    assert!(!reply.is_finished());
+    let page = draw(&mut host);
+    assert!(page.contains("BEGIN") && !page.contains("END"), "{page}");
+    assert_eq!(host.state.permission_view.unwrap().offset, 0);
+    key(&mut host, KeyCode::Char('n')).await;
+    assert_eq!(finish(reply).await, (PermissionDecision::Deny, None));
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn rule_preview_excludes_standalone_delegated_one_time_and_stale_requests() {
+    for which in ["standalone", "child", "once", "stale", "note"] {
+        let (provider, _fixture, mut host) = fixture().await;
+        host.turn_runner = Some(host.runner.clone());
+        host.state.turn_finished_seen = false;
+        let child = (which == "child").then(Uuid::new_v4);
+        if let Some(id) = child {
+            host.turn_children.insert(id);
+        }
+        let path = if which == "once" {
+            "history://earlier"
+        } else {
+            "file.txt"
+        };
+        let reply = ask(
+            &mut host,
+            which != "standalone",
+            PermissionAction::Read,
+            path,
+            child,
+        )
+        .await;
+        let first = draw(&mut host);
+        if which == "note" {
+            key(&mut host, KeyCode::Char('r')).await;
+            assert!(draw(&mut host).contains("Deny with note"));
+        } else if which == "stale" {
+            host.active_job = Some(45);
+        } else {
+            assert!(!first.contains("P Preview rule"), "{which}: {first}");
+        }
+        key(&mut host, KeyCode::Char('p')).await;
+        assert!(!host.state.previewing_rule(), "{which}");
+        assert!(!reply.is_finished());
+        reply.abort();
+        assert!(reply.await.unwrap_err().is_cancelled());
+        provider.shutdown();
+    }
+}

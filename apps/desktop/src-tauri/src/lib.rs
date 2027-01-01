@@ -518,6 +518,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             steer_session_prompt,
             reply_permission,
             commands::check_permission_pending,
+            commands::preview_permission_rule,
             commands::can_deny_permission_with_feedback,
             commands::deny_permission_with_feedback,
             pending_questions,

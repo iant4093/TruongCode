@@ -45,7 +45,8 @@
 //!
 //! # Honest limits
 //!
-//! No device-code flow (browser/loopback or `--no-browser` URL copy only); no
+//! The browser uses a loopback redirect, with an optional private manual
+//! return path for remote terminals. No device-code flow. There is no
 //! dynamic scope UI (set `scope` in config); the loopback redirect must be
 //! `http://127.0.0.1:<port>/…` / `localhost`; no RFC 8707 resource-indicator
 //! variant other than the MCP server URL; token refresh is serialized inside
@@ -412,7 +413,9 @@ impl StoredServerAuth {
 }
 
 mod browser;
+mod paste;
 mod store;
+pub use paste::RedirectPrompt;
 #[cfg(test)]
 mod store_tests;
 pub use store::{default_store_path, OAuthTokenStore};
@@ -2917,6 +2920,27 @@ impl McpOAuthFlow {
 
     /// Run the full sign-in and return the credentials; does not persist them.
     pub async fn run(self) -> Result<StoredServerAuth, OAuthError> {
+        self.authorize(None).await?.ok_or_else(|| {
+            OAuthError::new(OAuthErrorKind::Authorization, "The sign-in was cancelled.")
+        })
+    }
+
+    /// Receive the current browser redirect on a private interactive terminal.
+    /// The synchronous prompt owns terminal input until it has submitted the
+    /// redirect or cancelled. It replaces both the opener and the listener's
+    /// receive loop so neither can complete behind the user's edit.
+    /// Cancellation returns None. This does not write to the token store.
+    pub async fn run_with_redirect_prompt(
+        self,
+        prompt: impl Fn(&mut RedirectPrompt<'_>) -> std::io::Result<()> + Sync,
+    ) -> Result<Option<StoredServerAuth>, OAuthError> {
+        self.authorize(Some(&prompt)).await
+    }
+
+    async fn authorize(
+        self,
+        prompt: Option<&paste::Reader<'_>>,
+    ) -> Result<Option<StoredServerAuth>, OAuthError> {
         let server_label = self.server.trim();
         if server_label.is_empty() {
             return Err(OAuthError::new(
@@ -3002,21 +3026,37 @@ impl McpOAuthFlow {
             &state,
             &challenge,
         )?;
-        (self.opener)(authorization_url.as_str()).map_err(|error| {
-            OAuthError::new(
-                OAuthErrorKind::Browser,
-                if error.message().is_empty() {
-                    "Could not open the system browser for OAuth sign-in.".to_owned()
-                } else {
-                    error.message().to_owned()
-                },
-            )
-        })?;
         let issuer = CallbackIssuer {
             expected: discovery.issuer.as_deref(),
             required: discovery.response_issuer_required,
         };
-        let code = listener.wait_for_code(&state, issuer, self.timeout).await?;
+        let code = if let Some(read) = prompt {
+            let Some(code) = paste::receive(
+                read,
+                authorization_url.as_str(),
+                &redirect_uri,
+                &state,
+                issuer,
+                self.timeout,
+            )?
+            else {
+                return Ok(None);
+            };
+            drop(listener);
+            code
+        } else {
+            (self.opener)(authorization_url.as_str()).map_err(|error| {
+                OAuthError::new(
+                    OAuthErrorKind::Browser,
+                    if error.message().is_empty() {
+                        "Could not open the system browser for OAuth sign-in.".to_owned()
+                    } else {
+                        error.message().to_owned()
+                    },
+                )
+            })?;
+            zeroize::Zeroizing::new(listener.wait_for_code(&state, issuer, self.timeout).await?)
+        };
         let tokens = exchange_code(
             &discovery,
             &client,
@@ -3027,14 +3067,14 @@ impl McpOAuthFlow {
             &http,
         )
         .await?;
-        Ok(StoredServerAuth {
+        Ok(Some(StoredServerAuth {
             server_url: server_url.clone(),
             resource: Some(discovery.resource.clone()),
             tokens,
             client: Some(client),
             discovery: Some(discovery.to_stored()),
             updated_at: now_millis(),
-        })
+        }))
     }
 
     /// Run the sign-in and persist the `0600` token file. Returns the

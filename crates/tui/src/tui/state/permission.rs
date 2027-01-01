@@ -26,6 +26,7 @@ pub(super) struct Layout {
     workspace: PathBuf,
     stop: Option<StopSource>,
     expanded: bool,
+    preview: bool,
     needs_frame: bool,
     // An ordinary long target can keep its end in view after reflow. This
     // is an offset only. A one-time chat review always restarts at the top.
@@ -59,6 +60,7 @@ impl AppState {
             workspace: self.workspace_root.clone(),
             stop: None,
             expanded: false,
+            preview: false,
             needs_frame: false,
             anchor: None,
         });
@@ -213,6 +215,29 @@ impl AppState {
         self.permission_view = None;
         if let Overlay::Excerpt(review) = &mut self.overlay {
             review.grant_visible = None;
+        }
+    }
+
+    pub(in crate::tui) fn offers_rule_preview(&self) -> bool {
+        self.ordinary_permission()
+            && self.feedback_request().is_some()
+            && self.permission_note.is_none()
+            && !self.turn_finished_seen
+    }
+
+    pub(in crate::tui) fn previewing_rule(&self) -> bool {
+        self.permission_layout
+            .as_ref()
+            .is_some_and(|layout| layout.preview)
+    }
+
+    pub(in crate::tui) fn set_rule_preview(&mut self, preview: bool) {
+        // A painted pattern is never a painted request. Re-enter both
+        // views at the beginning, without the prior selection or press.
+        self.invalidate_permission_frame();
+        if let Some(layout) = &mut self.permission_layout {
+            layout.preview = preview;
+            layout.anchor = None;
         }
     }
 

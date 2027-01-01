@@ -1293,7 +1293,7 @@ function ComposerImpl({
     [projects, catalog, trigger]);
 
   const items = useMemo<PopupItem[]>(() => {
-    if (trigger === null) return [];
+    if (trigger === null || fileSearch.needsResult) return [];
     if (trigger.kind === 'directory') {
       return filterWorkspaceFiles(directories, trigger.query.replaceAll('\\', '/'))
         .map((path) => ({ kind: 'directory' as const, path }));
@@ -1321,7 +1321,8 @@ function ComposerImpl({
       fileSearch.query ?? trigger.query,
       openPaths,
     ), ...catalogRows];
-  }, [trigger, commands, mentionFiles, fileSearch.query, openPaths, directories, choices, mentionSkills, mentionAgents, mentionSessions, exactSession, catalogRows]);
+  }, [trigger, commands, mentionFiles, fileSearch.query, fileSearch.needsResult, openPaths,
+    directories, choices, mentionSkills, mentionAgents, mentionSessions, exactSession, catalogRows]);
 
   // A file-only popup keeps its original flat list and label.
   const showMentionSections =
@@ -1419,16 +1420,21 @@ function ComposerImpl({
     trigger.query.length <= 528 && !workspaceMention(trigger.query) &&
     !!composerFileQuery(workspacePath, trigger.query.slice(0, hash));
   const missingSession = !!exactSession && !items.length;
-  const checkingSkills = mcpSkills.loading && items.length === 0;
+  const skillHint = items.length ? null : mcpSkills.paused
+    ? 'Skill search paused. Edit the mention or click after it to search again. Press Esc to keep it as text.'
+    : mcpSkills.loading ? 'Checking available skills…' : null;
   const mentionEmpty = !missingSession && !invalidRange && !changedChoice && !fileSearch.hint &&
-    !checkingSkills && mentioning && items.length === 0;
+    !skillHint && mentioning && items.length === 0;
   // An empty scoped lookup still owns the completion keys. A plain @
   // without a search and a dismissed list keep normal submission behavior.
   const noFileMatches = mentionEmpty && fileSearch.paths !== undefined;
-  const unresolvedMention = missingSession || invalidRange || noFileMatches ||
-    (!items.length && (fileSearch.incomplete || mcpSkills.loading));
+  const unresolvedMention = missingSession || invalidRange || noFileMatches || !!skillHint ||
+    (!items.length && fileSearch.incomplete);
   const popupOpen = trigger !== null && (items.length > 0 || mentioning || changedChoice);
   const choice = items[active];
+  function leaveFileSearch() {
+    fileSearch.clear(!choice || choice.kind === 'file' ? 'blur' : undefined);
+  }
   const reviewPath = choice?.kind === 'file' && !choice.path.includes('#') && fileSearch.review &&
     fileSearch.paths?.includes(choice.path) && onBeginWorkspaceContext && contextEnabled &&
     historyCursor === null && !busy && !cancelling && !dragActive && !dictation.status &&
@@ -1436,12 +1442,13 @@ function ComposerImpl({
     !attachments.some(file => file.mentions?.some(mark => mark.start === trigger.start))
     ? choice.path : null;
   const reviewShortcut = !!reviewPath && !Object.keys(keymap.byChord).some(chord => chord === 'F4' || chord.startsWith('F4 '));
-  const changeHint = changedChoice && !checkingChoice && !scrolled
+  const changeHint = fileSearch.needsResult ? fileSearch.hint
+    : changedChoice && !checkingChoice && !scrolled
     ? items.length ? 'Suggestions changed. Choose again or press Esc to dismiss.'
       : 'Suggestion unavailable. Edit the prompt or press Esc to dismiss.'
     : missingSession ? 'Session unavailable. Press Esc to keep the token as text.'
     : invalidRange ? 'Use #7, #7-12 or #7- for up to 200 lines. Press Esc to keep plain text.'
-    : fileSearch.hint ?? (checkingSkills ? 'Checking available skills…' : null);
+    : fileSearch.hint ?? skillHint;
   const [historySearch, setHistorySearch] = useState<{
     source: PromptHistorySource; entries: string[]; signal: number;
   } | null>(null);
@@ -3766,7 +3773,7 @@ function ComposerImpl({
                 ? { request: fileSearch.review, path: reviewPath } : null;
             }}
             onMouseDown={event => event.preventDefault()}
-            onBlur={event => { if (event.relatedTarget !== textareaRef.current) fileSearch.clear(); }}
+            onBlur={event => { if (event.relatedTarget !== textareaRef.current) leaveFileSearch(); }}
             onClick={event => {
               const pressed = reviewPress.current;
               reviewPress.current = null;
@@ -3947,8 +3954,8 @@ function ComposerImpl({
           onBlur={event => {
             pathEnter.current = false;
             mentionMove.current = null;
-            mcpSkills.clear();
-            if (!reviewButton.current || event.relatedTarget !== reviewButton.current) fileSearch.clear();
+            mcpSkills.clear('blur');
+            if (!reviewButton.current || event.relatedTarget !== reviewButton.current) leaveFileSearch();
           }}
           disabled={locked && !keepFocusWhileLocked}
           readOnly={locked && keepFocusWhileLocked && !typingOnly}

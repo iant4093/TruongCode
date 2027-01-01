@@ -68,6 +68,64 @@ impl SqliteRepository {
         Ok((rows.next()?.is_none()).then_some(output))
     }
 
+    /// Look up only the author's own bounded write, paired with the next
+    /// complete successful result for that exact call. The caller must also
+    /// match a live receipt and the committed bytes before using the text.
+    /// Skip the batch if a call or result is too large to rule out duplicates.
+    pub fn previous_write_input(
+        &self,
+        workspace: &str,
+        session: Uuid,
+        assistant: Uuid,
+        call: &str,
+        path: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let db = self.lock()?;
+        let mut statement = db.prepare_cached(
+            "SELECT CASE WHEN json_extract(c.payload_json,'$.name')='write'
+                      AND json_extract(c.payload_json,'$.type')='tool_call'
+                      AND json_extract(c.payload_json,'$.arguments.path')=?5
+                      AND json_type(c.payload_json,'$.arguments.content')='text'
+                      AND json_extract(p.payload_json,'$.type')='tool_result'
+                      AND json_extract(p.payload_json,'$.name')='write'
+                      AND json_extract(p.payload_json,'$.is_error')=0
+                      AND json_extract(p.payload_json,'$.truncated')=0
+                      AND coalesce(json_extract(p.payload_json,'$.cancelled'),0)=0
+                    THEN json_extract(c.payload_json,'$.arguments.content') END
+               FROM messages a JOIN sessions s ON s.id=a.session_id
+               JOIN message_parts c ON c.message_id=a.id
+               JOIN messages r ON r.session_id=a.session_id AND r.seq=a.seq+1
+               JOIN message_parts p ON p.message_id=r.id
+              WHERE s.workspace_path=?1 AND s.id=?2 AND a.id=?3
+                AND a.role='assistant' AND r.role='tool'
+                AND c.kind='tool_call' AND p.kind='tool_result'
+                AND NOT EXISTS (
+                    SELECT 1 FROM message_parts other
+                     WHERE other.message_id IN (a.id,r.id)
+                       AND other.kind IN ('tool_call','tool_result')
+                       AND length(CAST(other.payload_json AS BLOB))>524288
+                )
+                AND json_extract(c.payload_json,'$.call_id')=?4
+                AND json_extract(p.payload_json,'$.call_id')=?4
+              LIMIT 2",
+        )?;
+        let mut rows = statement.query(params![
+            workspace,
+            session.to_string(),
+            assistant.to_string(),
+            call,
+            path
+        ])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let source: Option<String> = row.get(0)?;
+        if rows.next()?.is_some() {
+            return Ok(None);
+        }
+        Ok(source.filter(|value| value.len() <= opencode_core::agent::MAX_TOOL_OUTPUT_BYTES))
+    }
+
     /// Cache an already-redacted tool result against its persisted assistant.
     pub fn cache_output(
         &self,

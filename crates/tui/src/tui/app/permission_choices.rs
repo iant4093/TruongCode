@@ -5,6 +5,35 @@ use crate::tui::state::permission::Choice;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 impl Host {
+    pub(super) fn permission_rule_key(&mut self, key: KeyEvent) -> bool {
+        let preview = self.state.previewing_rule();
+        let toggle = matches!(key.code, KeyCode::Char('p' | 'P'))
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty();
+        let back = preview && key.code == KeyCode::Esc && key.modifiers.is_empty();
+        if self.state.pending_secret.is_some()
+            || self.state.pending_question.is_some()
+            || !(toggle || back)
+            || self.state.keymap.permission_shortcut(key)
+            || (!preview && !self.state.offers_rule_preview())
+        {
+            return false;
+        }
+        if key.kind == KeyEventKind::Press
+            && (preview
+                || (self.can_grant_tool()
+                    && self.state.feedback_request().is_some_and(|id| {
+                        self.state.feedback_offer == self.active_job.map(|job| (id, job))
+                            && self
+                                .runtime
+                                .permission_engine
+                                .can_deny_with_feedback(id, self.session_id)
+                    })))
+        {
+            self.state.set_rule_preview(!preview);
+        }
+        true
+    }
+
     pub(super) async fn permission_choice_key(&mut self, key: KeyEvent) -> bool {
         let Some(view) = self.state.permission_view else {
             return false;

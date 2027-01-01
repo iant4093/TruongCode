@@ -8,7 +8,7 @@
 // allow-once and flips the root chat's access mode to `acceptAll`, so later
 // `ask` requests in that chat are auto-approved without another modal. Deny
 // rules stay absolute in the Rust permission engine.
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Maximize2, MessageSquare, Minimize2, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { PermissionDecision, PermissionRequest } from '../contract';
 import {
@@ -20,6 +20,7 @@ import {
   choiceForKey,
   classificationRoute,
   isAcceptAllInChatKey,
+  isProjectRulePattern,
   permissionActionLabel,
   type PermissionTone,
 } from '../lib/permission';
@@ -40,10 +41,21 @@ function choiceClass(tone: PermissionTone): string {
   }
 }
 
+function reviewKey(event: React.KeyboardEvent<HTMLElement>) {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+      event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+  if (event.key !== 'Home' && event.key !== 'End') return;
+  event.preventDefault();
+  event.stopPropagation();
+  event.currentTarget.scrollTop = event.key === 'Home' ? 0 : event.currentTarget.scrollHeight;
+}
+
 export function PermissionModal({
   request,
+  originLabel,
   progress,
   onDecide,
+  previewRule,
   reviewedDecline,
   onStop,
   stopping = false,
@@ -55,6 +67,8 @@ export function PermissionModal({
   onAcceptAllInChat: acceptAll,
 }: {
   request: PermissionRequest;
+  /** Display only. The host verifies the request's chat and project again at decision time. */
+  originLabel?: string;
   progress?: ReplyStatus;
   /** Cancels the exact requesting turn without publishing a decision. */
   onStop?: () => Promise<boolean>;
@@ -68,6 +82,8 @@ export function PermissionModal({
   onDecide: (
     decision: PermissionDecision,
   ) => Promise<{ ok: boolean; message?: string }>;
+  /** Main window only. Reads the pattern without sending a decision. */
+  previewRule?: () => Promise<string | null>;
   reviewedDecline?: {
     check: () => Promise<boolean>;
     deny: () => Promise<{ ok: boolean; message?: string }>;
@@ -111,6 +127,7 @@ export function PermissionModal({
   const composing = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const allowRef = useRef<HTMLButtonElement>(null);
+  const targetRef = useRef<HTMLElement>(null);
   const proposalRef = useRef<HTMLPreElement>(null);
   const [reading, setReading] = useState<PermissionRequest | null>(null);
   const expanded = reviewFile && reading === request && !editing;
@@ -118,10 +135,88 @@ export function PermissionModal({
   // both surfaces until the new layout and its focus target are in place.
   const resizing = useRef(false);
   const anchor = useRef<{ line: Element; offset: number } | null>(null);
+  const ruleTrigger = useRef<HTMLButtonElement>(null);
+  const patternRef = useRef<HTMLPreElement>(null);
+  const returnKey = useRef<string | null>(null);
+  const eligible = !onceOnly && !approvalDisabled && !submitting && !awaiting &&
+    !expanded && !editing && token && previewRule;
+  const ruleKey = useMemo(() => eligible ? Symbol() : null, [eligible, token]);
+  const [rule, setRule] = useState<{ key: symbol | null; pattern?: string | null } | null>(null);
+  const previewing = rule !== null;
+  const pattern = ruleKey && rule?.key === ruleKey ? rule.pattern : null;
+
+  async function inspectRule() {
+    const button = ruleTrigger.current;
+    if (!ruleKey || !previewRule || previewing || returnKey.current || opening.current || composing.current || claimed.current ||
+        resizing.current || document.hidden || !button?.isConnected || button.disabled ||
+        button.closest('[hidden], [inert], [aria-hidden="true"]') || !document.getSelection()?.isCollapsed) return;
+    opening.current = true;
+    setError(null);
+    const visit = { key: ruleKey };
+    setRule(visit);
+    let value: string | null = null;
+    try {
+      const response = await previewRule();
+      if (isProjectRulePattern(response)) value = response;
+    } catch {
+      // A host error can include a target. Keep this review read-only.
+    }
+    if (!destroyed.current) setRule(previous => previous === visit ? { key: ruleKey, pattern: value } : previous);
+  }
+
+  function leaveRule(key?: string) {
+    if (!previewing || opening.current || composing.current || document.hidden) return;
+    opening.current = true;
+    returnKey.current = key ?? null;
+    setRule(null);
+  }
+
+  useLayoutEffect(() => {
+    if (!previewing) return;
+    const expire = () => setRule(current => current?.key ? { key: null, pattern: null } : current);
+    if (rule.key !== ruleKey) expire();
+    window.addEventListener('blur', expire);
+    return () => window.removeEventListener('blur', expire);
+  }, [previewing, rule?.key, ruleKey]);
+
+  useLayoutEffect(() => {
+    // A held Escape or P must not commit a choice as focus returns.
+    const release = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() === returnKey.current) returnKey.current = null;
+    };
+    const reset = () => { returnKey.current = null; };
+    window.addEventListener('keyup', release, true);
+    window.addEventListener('blur', reset);
+    return () => {
+      window.removeEventListener('keyup', release, true);
+      window.removeEventListener('blur', reset);
+    };
+  }, []);
+
+  // Wrapped commands and paths can grow or shrink with the viewport.
+  // Update the tab order without moving focus away from a choice or note.
+  useLayoutEffect(() => {
+    const target = targetRef.current;
+    if (!target) return;
+    const measure = () => {
+      if (target.scrollHeight > target.clientHeight) target.tabIndex = 0;
+      // Removing tabindex from the focused reader moves focus to the page.
+      else if (target === document.activeElement) target.tabIndex = -1;
+      else target.removeAttribute('tabindex');
+    };
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    observer?.observe(target);
+    if (!observer) window.addEventListener('resize', measure);
+    return () => {
+      observer?.disconnect();
+      if (!observer) window.removeEventListener('resize', measure);
+    };
+  }, [request.id, request.target, previewing]);
 
   function toggleReview() {
     const body = proposalRef.current;
-    if (!body?.isConnected || !reviewFile || resizing.current || document.hidden ||
+    if (!body?.isConnected || !reviewFile || resizing.current || document.hidden || previewing ||
         composing.current || editing || opening.current || claimed.current || awaiting || submitting) return;
     const top = body.getBoundingClientRect().top;
     if (body.scrollTop > 0) {
@@ -161,7 +256,7 @@ export function PermissionModal({
     const panel = panelRef.current;
     if (!panel) return [];
     return Array.from(panel.querySelectorAll<HTMLElement>(
-      'pre[tabindex="0"], textarea:not([disabled]), button:not([disabled])'));
+      '.permission-target[tabindex="0"], pre[tabindex="0"], textarea:not([disabled]), button:not([disabled])'));
   }
 
   function back() {
@@ -172,11 +267,16 @@ export function PermissionModal({
   }
 
   useLayoutEffect(() => {
+    const transition = opening.current;
     opening.current = false;
+    if (transition && !editing) {
+      if (previewing) patternRef.current?.focus();
+      else (ruleTrigger.current ?? panelRef.current)?.focus();
+    }
     if (editing || !returnToChoice.current) return;
     returnToChoice.current = false;
     (noteTrigger.current ?? panelRef.current?.querySelector<HTMLButtonElement>('[data-decision="deny"]'))?.focus();
-  }, [editing]);
+  }, [editing, previewing]);
 
   useLayoutEffect(() => {
     if (editing !== token) composing.current = false;
@@ -184,7 +284,7 @@ export function PermissionModal({
 
   async function decide(decision: PermissionDecision | 'accept-all', note?: string) {
     // Both keyboard and pointer events can arrive before React re-renders.
-    if (expanded || resizing.current || opening.current || claimed.current || submitting || awaiting ||
+    if (previewing || returnKey.current || expanded || resizing.current || opening.current || claimed.current || submitting || awaiting ||
         (note === undefined ? !!editing : (!editing || editing !== token || !feedback ||
           composing.current || document.hidden || decision !== 'deny')) ||
         (approvalDisabled && decision !== 'deny') ||
@@ -219,7 +319,7 @@ export function PermissionModal({
   }
 
   async function stop() {
-    if (!onStop || editing || opening.current || resizing.current || claimed.current || composing.current ||
+    if (!onStop || editing || previewing || opening.current || resizing.current || claimed.current || composing.current ||
         submitting || awaiting || document.hidden || !stopTrigger.current?.isConnected ||
         stopTrigger.current.closest('[inert], [hidden], [aria-hidden="true"]')) return;
     claimed.current = true;
@@ -240,7 +340,8 @@ export function PermissionModal({
     destroyed.current = false;
     previousFocus.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    (reviewFile ? proposalRef : manualReview ? panelRef : allowRef).current?.focus();
+    if (targetRef.current?.tabIndex === 0) targetRef.current.focus();
+    else (reviewFile ? proposalRef : manualReview ? panelRef : allowRef).current?.focus();
     return () => {
       destroyed.current = true;
       const previous = previousFocus.current;
@@ -248,7 +349,7 @@ export function PermissionModal({
         previous.focus();
       }
     };
-  }, [reviewFile, manualReview]);
+  }, [request.id, reviewFile, manualReview]);
 
   // Keyboard shortcuts + tab trap. Re-armed when the pending state changes so
   // Enter/choices cannot race an in-flight decision.
@@ -289,6 +390,23 @@ export function PermissionModal({
         return;
       }
       const plain = !event.altKey && !event.metaKey && !event.shiftKey && !event.getModifierState?.('AltGraph');
+      const toggleRule = plain && !event.ctrlKey && event.key.toLowerCase() === 'p';
+      if (previewing) {
+        if (toggleRule || (plain && !event.ctrlKey && (event.key === 'Escape' || event.key === 'Esc'))) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat) leaveRule(event.key.toLowerCase());
+        } else if ((event.key === 'Enter' || event.key === ' ') && (event.repeat || !plain || event.ctrlKey)) {
+          event.preventDefault();
+        }
+        return;
+      }
+      if (toggleRule && ruleKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat && !returnKey.current) void inspectRule();
+        return;
+      }
       if (reviewFile && plain && ((event.ctrlKey && event.key.toLowerCase() === 'f') ||
           (expanded && !event.ctrlKey && (event.key === 'Escape' || event.key === 'Esc')))) {
         event.preventDefault();
@@ -328,7 +446,8 @@ export function PermissionModal({
     // `decide` closes over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide, onAcceptAllInChat, batch, reviewedDeny, onStop, onceOnly, manualReview, approvalDisabled, editing, token, request, reviewFile, expanded]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat, batch, reviewedDeny, onStop, onceOnly, manualReview,
+    approvalDisabled, editing, token, request, reviewFile, expanded, ruleKey, previewRule, previewing]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime. Failed handoffs need another explicit decision.
@@ -348,6 +467,37 @@ export function PermissionModal({
       }
     }
   }, [error, reviewFile, manualReview, editing]);
+
+  if (previewing) return (
+    <div key="rule" className="modal-backdrop">
+      <div ref={panelRef} className="panel confirm-dialog permission-dialog permission-rule"
+        role="alertdialog" aria-modal="true" aria-labelledby="permission-title"
+        aria-describedby="permission-desc" tabIndex={-1}>
+        <div className="permission-head">
+          <span className="permission-shield" aria-hidden><ShieldAlert size={18} /></span>
+          <div>
+            <h3 id="permission-title">Project rule · {permissionActionLabel(request.action)}</h3>
+            <p id="permission-desc">
+              {originLabel && <><strong>{originLabel}</strong><br /></>}
+              Always allow would apply to this action across chats in this project.
+            </p>
+          </div>
+        </div>
+        <div id="permission-rule-status" role="status">
+          {pattern === undefined ? 'Checking the current rule…' : pattern === null
+            ? 'Rule preview unavailable.' : 'Pattern (escaped)'}
+        </div>
+        <pre className="permission-rule-pattern permission-file-body" ref={patternRef} dir="ltr"
+          tabIndex={0} role="region" aria-labelledby="permission-rule-status" onKeyDown={reviewKey}>
+          {pattern ?? 'Go back to review the current request.'}
+        </pre>
+        <button type="button" className="button permission-rule-back" aria-keyshortcuts="Escape P" onKeyDown={guardStopKey}
+          onClick={event => {
+            if (event.detail < 2 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) leaveRule();
+          }}>Back to request <kbd className="keycap" aria-hidden>Esc</kbd></button>
+      </div>
+    </div>
+  );
 
   return (
     <div className="modal-backdrop">
@@ -374,6 +524,7 @@ export function PermissionModal({
                 reviewFile ? 'Review file change' : mcp ? 'Allow this MCP action?' : 'Permission required')}
             </h3>
             <p id="permission-desc">
+              {originLabel && <><strong id="permission-origin">{originLabel}</strong><br /></>}
               {manualAfterAuto && 'Automatic approval failed. '}
               {approvalBlocked ?? review?.description ?? (classification ?
                 `${classification.provider} will receive the agent’s text or JSON for ${classification.model} and may bill separately.` :
@@ -387,29 +538,29 @@ export function PermissionModal({
         </div>
 
         <div className="permission-detail">
-          <div className="permission-row">
+          <div className="permission-row permission-action">
             <span className="permission-label">Action</span>
             <span className="permission-value">
               <Badge tone="warn">{review?.label ?? (handoff ? 'Chat handoff' : permissionActionLabel(request.action))}</Badge>
             </span>
+            {ruleKey && (
+              <button type="button" ref={ruleTrigger} className="button button-quiet permission-rule-trigger"
+                aria-keyshortcuts="P" onKeyDown={guardStopKey} onClick={event => {
+                  if (event.detail < 2 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) void inspectRule();
+                }}>Preview rule <kbd className="keycap" aria-hidden>P</kbd></button>
+            )}
           </div>
           <div className="permission-row">
-            <span className="permission-label">Target</span>
-            <code className="permission-target mono">{request.target}</code>
+            <span className="permission-label">Target<span className="permission-scroll-hint" aria-hidden>Scroll</span></span>
+            <code key={request.id} ref={targetRef} className="permission-target mono"
+              role="region" aria-label="Permission target" onKeyDown={reviewKey}>{request.target}</code>
           </div>
           {proposal && (
             <div className="permission-file-preview">
               <div className="permission-file-summary" id="permission-preview">{proposal[0]}</div>
               <pre id="permission-file-body" aria-labelledby="permission-preview" ref={proposalRef} tabIndex={0}
                 className="permission-file-body diff-view" dir="ltr" role="region"
-                onKeyDown={(event) => {
-                  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.nativeEvent.isComposing) return;
-                  if (event.key === 'Home' || event.key === 'End') {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    event.currentTarget.scrollTop = event.key === 'Home' ? 0 : event.currentTarget.scrollHeight;
-                  }
-                }}>
+                onKeyDown={reviewKey}>
                 {proposal.length === 1 ? 'Empty file' : proposal.slice(1).map((line, index) => (
                   <span key={index} className={line.startsWith('+ ') ? 'diff-line-add'
                     : line.startsWith('- ') ? 'diff-line-remove'
@@ -481,7 +632,7 @@ export function PermissionModal({
                         Accept all in this chat
                       </span>
                       <span className="choice-desc">
-                        Allow once and auto-approve eligible actions in this chat. Paid classifications and
+                        Allow once and auto-approve eligible actions in the requesting chat. Paid classifications and
                         one-time requests still ask. Deny rules still apply.
                       </span>
                     </span>

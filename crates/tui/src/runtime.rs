@@ -1325,6 +1325,14 @@ impl Runtime {
                     .ok()
                     .flatten()
             }
+        })
+        .with_writes({
+            let repo = repository.clone();
+            move |workspace, owner, message, call, path| {
+                repo.previous_write_input(workspace, owner, message, call, path)
+                    .ok()
+                    .flatten()
+            }
         });
         let mut reader =
             workspace_read::WorkspaceRead::new(repository.clone(), env_secret_provider.clone())
@@ -1335,7 +1343,11 @@ impl Runtime {
         let mut tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(reader),
             cd::tool(repository.clone()),
-            Arc::new(WriteTool::new().with_formatters(formatters.clone())),
+            Arc::new(
+                WriteTool::new()
+                    .with_read_pages(read_pages.clone())
+                    .with_formatters(formatters.clone()),
+            ),
             Arc::new(
                 EditTool::new()
                     .with_read_pages(read_pages.clone())

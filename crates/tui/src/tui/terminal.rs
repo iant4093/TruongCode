@@ -265,6 +265,27 @@ impl Prompt {
         Ok(())
     }
 
+    /// Read within the remaining budget of an interactive CLI prompt.
+    /// Stay on the thread owning raw mode, including on timeout and signals.
+    pub(crate) fn read_for(
+        &self,
+        remaining: std::time::Duration,
+    ) -> io::Result<crossterm::event::Event> {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(signals) = &self.signals {
+                signals.check_prompt_exit()?;
+            }
+            let left = remaining.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if crossterm::event::poll(left.min(std::time::Duration::from_millis(100)))? {
+                return crossterm::event::read();
+            }
+        }
+    }
+
     pub(crate) fn read(&self) -> io::Result<crossterm::event::Event> {
         #[cfg(unix)]
         if let Some(signals) = &self.signals {

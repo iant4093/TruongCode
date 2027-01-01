@@ -664,6 +664,24 @@ pub async fn reply_permission<R: tauri::Runtime>(
         .await
 }
 
+/// Preview the quoted literal pattern for an exact, already visible request.
+#[tauri::command]
+pub(crate) async fn preview_permission_rule<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: String,
+    session_id: String,
+    action: opencode_core::permission::PermissionAction,
+    target: String,
+) -> Result<Option<String>, String> {
+    Ok(state
+        .inner()
+        .preview_permission_rule(&request_id, &session_id, action, &target, || {
+            visible_main_document(&webview)
+        })
+        .await)
+}
+
 /// Probe only a displayed tool request. No prompt data leaves the host.
 #[tauri::command]
 pub async fn can_deny_permission_with_feedback<R: tauri::Runtime>(

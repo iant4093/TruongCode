@@ -321,6 +321,60 @@ it.each(['send', 'steer', 'queue'])('holds %s shortcuts on a visible empty works
   }
 });
 
+it.each(['send', 'steer', 'queue'])('holds %s after an interrupted skill lookup until explicit dismissal', async action => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    keymapOverrides: { composerSend: ['F2'], composerQueue: ['F3'] },
+  }));
+  await mount(action !== 'send', false, 'build', false, [], '');
+  const host = bridge.invoke.getMockImplementation()!;
+  let finish!: () => void;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'list_mcp_skill_mentions') return new Promise(resolve => {
+      finish = () => resolve({
+        workspace_path: '/work/demo', revision: '10000000-1000-4000-8000-000000000001',
+        items: [{ server: 'docs', id: 'docs:release' }],
+      });
+    });
+    if (name === 'send_prompt' || name === 'steer_prompt') return { session_id: owner.id, message_id: 'accepted' };
+    return host(name, args);
+  });
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  const input = await typeDraft('Check ');
+  await act(async () => input.focus());
+  const draft = 'Check @docs:rel';
+  await typeDraft('Check @docs:');
+  await typeDraft(draft);
+  const popup = () => container.querySelector('.composer-popup')?.textContent;
+  expect(popup()).toContain('Checking available skills');
+  await act(async () => input.blur());
+  await act(async () => input.focus());
+  expect(popup()).toContain('Skill search paused');
+  await act(async () => finish());
+  expect(popup()).toContain('Skill search paused');
+  const press = async (key: string) => act(async () => {
+    for (const event of ['keydown', 'keyup']) {
+      input.dispatchEvent(new KeyboardEvent(event, { key, code: key, bubbles: true, cancelable: true }));
+    }
+  });
+  const shortcut = action === 'queue' ? 'F3' : 'F2';
+  await press(shortcut);
+  await enterDraft(action === 'queue');
+  expectNoSubmissions();
+  expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+  expect(input.value).toBe(draft);
+  expect(bridge.invoke.mock.calls.filter(([name]) => name === 'list_mcp_skill_mentions'))
+    .toEqual([['list_mcp_skill_mentions', { expectedWorkspace: '/work/demo' }]]);
+  await press('Escape');
+  await press(shortcut);
+  if (action === 'queue') {
+    expect(queueForSession(loadQueueStore(), owner.id).map(entry => entry.text)).toEqual([draft]);
+    expectNoSubmissions();
+  } else {
+    expect(bridge.invoke).toHaveBeenCalledWith(action === 'send' ? 'send_prompt' : 'steer_prompt',
+      expect.objectContaining({ prompt: draft }));
+  }
+});
+
 describe('workspace commands before the first menu', () => {
   const command: ComposerCommand = {
     name: 'inspect', description: 'Inspect', hint: null, template: 'Check $ARGUMENTS',
@@ -6508,6 +6562,84 @@ describe('Configuration reload in the current chat', () => {
   });
 });
 
+describe('project rule ownership', () => {
+  const request = { id: '30000000-1000-4000-8000-100000000001', session_id: owner.id,
+    action: 'shell' as const, target: 'src\\a  *[unit]?\t\n\u202e ' };
+  const calls = (command: string) => bridge.invoke.mock.calls.filter(([name]) => name === command);
+  const trigger = () => container.querySelector<HTMLButtonElement>('.permission-rule-trigger');
+  const emit = (payload: AgentEvent) => act(async () => { bridge.agentEvent?.({ payload }); });
+  const inspect = () => act(async () => { trigger()!.click(); });
+  beforeEach(() => {
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    return () => focus.mockRestore();
+  });
+
+  async function start(kind = 'direct') {
+    await mount(kind !== 'idle', false, 'build');
+    const metadata = { currentWindow: { label: 'main' }, currentWebview: { label: kind === 'detached' ? 'settings' : 'main' } };
+    vi.stubGlobal('__TAURI_INTERNALS__', { metadata });
+    const invoke = bridge.invoke.getMockImplementation()!;
+    let finish!: (value: string) => void;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'can_deny_permission_with_feedback') return kind !== 'unverified';
+      if (name === 'preview_permission_rule') return new Promise<string>(done => { finish = done; });
+      return invoke(name, args);
+    });
+    const item = kind === 'child' ? { ...request, session_id: worker.id }
+      : kind === 'history' ? { ...request, action: 'read' as const, target: 'history://earlier' }
+      : kind === 'attachment' ? { ...request, action: 'read' as const, description: 'Preview the selected workspace file for a chat attachment.' }
+      : kind === 'masked' ? { ...request, target: 'echo [Hidden] suffix' } : request;
+    await emit({ type: 'permission_requested', request: item });
+    return { metadata, resolve: (pattern: string) => act(async () => finish(pattern)) };
+  }
+
+  it('reads only on demand and discards a late result after the displayed prompt changes', async () => {
+    const { resolve } = await start();
+    expect(trigger()).not.toBeNull();
+    expect(calls('preview_permission_rule')).toEqual([]);
+    await inspect();
+    expect(calls('preview_permission_rule')).toEqual([['preview_permission_rule', {
+      requestId: request.id, sessionId: owner.id, action: request.action, target: request.target,
+    }]]);
+    const second = { ...request, id: '30000000-1000-4000-8000-100000000002', target: 'new command' };
+    await emit({ type: 'permission_requested', request: second });
+    expect(container.querySelector('.permission-rule')).not.toBeNull();
+    await emit({ type: 'permission_resolved', request_id: request.id, decision: 'deny' });
+    await resolve('"retired pattern"');
+    expect(container.querySelector('.permission-target')?.textContent).toBe(second.target);
+    expect(container.textContent).not.toContain('retired pattern');
+    expect(JSON.stringify(localStorage)).not.toContain('retired pattern');
+    expect(calls('reply_permission')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it.each(['before', 'during'])('rechecks the main window %s a read', async phase => {
+    const { metadata, resolve } = await start();
+    if (phase === 'before') metadata.currentWindow.label = 'settings';
+    await inspect();
+    if (phase === 'during') {
+      metadata.currentWebview.label = 'settings';
+      await resolve('"wrong view"');
+    }
+    expect(calls('preview_permission_rule')).toHaveLength(phase === 'before' ? 0 : 1);
+    expect(container.textContent).toContain('Rule preview unavailable');
+    expect(container.textContent).not.toContain('wrong view');
+    expect(container.querySelector('[data-decision]')).toBeNull();
+    expect(calls('reply_permission')).toEqual([]);
+  });
+
+  it.each(['idle', 'child', 'history', 'attachment', 'masked', 'unverified', 'detached'])(
+    'keeps %s requests outside the project rule reader', async kind => {
+      await start(kind);
+      expect(container.querySelector('.permission-dialog')).not.toBeNull();
+      expect(trigger()).toBeNull();
+      await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true })); });
+      expect(calls('preview_permission_rule')).toEqual([]);
+      expect(calls('reply_permission')).toEqual([]);
+    },
+  );
+});
+
 describe('nested worker navigation', () => {
   const originalScroll = Element.prototype.scrollIntoView;
   beforeEach(() => { Element.prototype.scrollIntoView = vi.fn(); });
@@ -6661,6 +6793,7 @@ describe('nested worker navigation', () => {
     expect(calls('load_session')).toHaveLength(0);
     await ask(leaf.id);
     const modal = element('.permission-dialog');
+    expect(element('#permission-origin').textContent).toBe('Chat and project unverified');
     expect(modal.textContent).not.toMatch(/Accept all in this chat|Always allow|Allow always/i);
     expect(calls('reply_permission')).toHaveLength(0);
     expectNoSubmissions();
@@ -6673,10 +6806,35 @@ describe('nested worker navigation', () => {
     await ask(leaf.id);
     expect(document.querySelector('.palette-panel')).toBeNull();
     expect(element('.permission-dialog').textContent).toContain('Accept all in this chat');
+    expect(element('#permission-origin').textContent).toBe('Current chat · Worker #1000…000051 · Current project');
     expect(calls('reply_permission')).toHaveLength(0);
     await press(element(row(owner.id)), 'ArrowDown', { ctrlKey: true, altKey: true, code: 'ArrowDown' });
     expect(document.querySelector('.palette-panel')).toBeNull();
     expect(calls('load_session')).toHaveLength(0);
+    expectNoSubmissions();
+  });
+
+  it('identifies the root behind each queued check without revealing hidden titles or paths', async () => {
+    const twin = { ...separate, title: owner.title };
+    const agent = { ...leaf, parent_id: twin.id, title: 'Hidden child title' };
+    await start(owner, [owner, twin, agent], twin);
+    const request = { id: 'one', session_id: agent.id, action: 'shell' as const, target: 'echo shared' };
+    const emit = (payload: AgentEvent) => act(async () => bridge.agentEvent?.({ payload }));
+    await emit({ type: 'permission_requested', request });
+    const first = element('[data-decision="allow"]');
+    expect(document.activeElement).toBe(first);
+    expect(element('#permission-origin').textContent)
+      .toBe('Background chat #1000…000053 · Worker #1000…000051 · Current project');
+    expect(element('.permission-dialog').textContent).not.toMatch(/Main conversation|Hidden child title|\/work\/|10000000-/);
+    await emit({ type: 'permission_requested', request: { ...request, id: 'two', session_id: owner.id } });
+    expect(document.activeElement).toBe(first);
+    expect(element('#permission-origin').textContent).toContain('#1000…000053');
+    await emit({ type: 'permission_resolved', request_id: request.id, decision: 'deny' });
+    expect(first.isConnected).toBe(false);
+    expect(element('#permission-origin').textContent).toBe('Current chat · Current project');
+    expect(element('.permission-target').textContent).toBe(request.target);
+    expect(document.activeElement).toBe(element('[data-decision="allow"]'));
+    expect(calls('reply_permission')).toEqual([]);
     expectNoSubmissions();
   });
 });

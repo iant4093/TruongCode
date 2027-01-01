@@ -9,8 +9,8 @@
 // same rules again; the dock validates first so a user never sends a round trip
 // for an empty answer.
 //
-// Focus: when a question appears the first option (or the first "Other…" input
-// for a custom-only question) is focused. Escape is owned by App's global
+// Focus: start on the first choice or custom input when it fits with the
+// prompt. Otherwise start on the scrollable prompt. Escape is owned by App's global
 // keydown handler: while a question is pending Escape never stops the turn;
 // the explicit Skip button is the only way to decline (Stop still cancels).
 // The dock is not modal: the terminal, permission modal, find bar, model
@@ -29,6 +29,7 @@ import type { QuestionPage } from '../lib/questionDrafts';
 import { chordFromEvent } from '../lib/keymap';
 import { guardStopKey } from '../lib/sessionStop';
 import { unconfirmed } from '../lib/mcpForm';
+import { getContextMenuRequest, hideContextMenu } from './ContextMenu';
 import { McpFormNotice, McpFormSource } from './McpForm';
 import { QuestionReview, QuestionSteps } from './QuestionReview';
 import type { PendingQuestion, QuestionAnswerInput, QuestionPrompt } from '../contract';
@@ -108,6 +109,114 @@ function keepExternalFocus(root: HTMLElement | null) {
   return active instanceof HTMLTextAreaElement && (active.value.length > 0 || active.dataset.composing === 'true');
 }
 
+// Scroll only the question pane. Revealing the native checkbox alone can
+// leave the label or description cut off. Start oversized rows at the top.
+function revealQuestionAnswer(target: HTMLElement) {
+  const pane = target.closest<HTMLElement>('.question-panes');
+  if (!pane || !target.isConnected || target !== document.activeElement ||
+      target.closest('[hidden], [inert], [aria-hidden="true"]')) return;
+  const item = target.closest('.question-option, .question-edit, .question-other-input');
+  if (!item) return;
+  const view = pane.getBoundingClientRect();
+  const row = item.getBoundingClientRect();
+  if (!view.height || !row.height) return;
+  const zoom = (pane.offsetWidth && view.width / pane.offsetWidth) || 1;
+  const room = view.height - row.height;
+  if (room >= 0 && room < 4) {
+    // At fractional zoom a full inset at either edge clips a just-fitting row.
+    pane.scrollTop += Math.round((row.top - view.top - room / 2) / zoom);
+  } else if (room < 0 || row.top < view.top + 2) {
+    pane.scrollTop += Math.floor((row.top - view.top - 2) / zoom);
+  } else if (row.bottom > view.bottom - 2) {
+    pane.scrollTop += Math.ceil((row.bottom - view.bottom + 2) / zoom);
+  }
+}
+
+function focusQuestionAnswer(target: HTMLElement) {
+  if (!target.closest('.question-panes')) return target.focus();
+  target.focus({ preventScroll: true });
+  revealQuestionAnswer(target);
+}
+
+// A tall MCP form shares a scroll container with the chat input. A request
+// can push the focused input out of view without a new focus event. When
+// returning to the form, keep the trusted route and warning above the fields.
+function watchFormFocus(root: HTMLElement) {
+  const holder = root.closest<HTMLElement>('.composer-dock');
+  if (!holder) return;
+  let disposed = false;
+  const reveal = () => {
+    const active = document.activeElement;
+    if (disposed || document.hidden || !root.isConnected || !holder.contains(root) ||
+        !(active instanceof HTMLElement) || active.closest('.composer-dock') !== holder ||
+        active.closest('[inert], [hidden], [aria-hidden="true"]')) return;
+    const inForm = root.contains(active);
+    if (!inForm && !active.matches('textarea.composer-input')) return;
+    const view = holder.getBoundingClientRect();
+    const box = (inForm ? root : active).getBoundingClientRect();
+    if (!view.height || !box.height) return;
+    let { top, bottom } = box;
+    if (inForm && box.height > view.height) {
+      const control = active.getBoundingClientRect();
+      const source = root.querySelector('.mcp-form-source')?.getBoundingClientRect();
+      top = control.top;
+      bottom = control.bottom;
+      if (source && Math.max(bottom, source.bottom) - Math.min(top, source.top) <= view.height) {
+        top = Math.min(top, source.top);
+        bottom = Math.max(bottom, source.bottom);
+      }
+    }
+    const pad = Math.min(2, Math.max(0, (view.height - (bottom - top)) / 2));
+    const delta = top < view.top + pad ? top - view.top - pad : Math.max(0, bottom - view.bottom + pad);
+    const zoom = (holder.offsetWidth && view.width / holder.offsetWidth) || 1;
+    if (delta) holder.scrollTop += Math.round(delta / zoom);
+  };
+  const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(reveal);
+  resize?.observe(holder);
+  resize?.observe(root);
+  // A multiline draft may grow without resizing either the form or its holder.
+  const composer = holder.querySelector('textarea.composer-input');
+  if (composer) resize?.observe(composer);
+  holder.addEventListener('focusin', reveal);
+  window.addEventListener('resize', reveal);
+  reveal();
+  return () => {
+    disposed = true;
+    resize?.disconnect();
+    holder.removeEventListener('focusin', reveal);
+    window.removeEventListener('resize', reveal);
+  };
+}
+
+// WebKit can skip all the buttons and checkboxes on native Tab. Move only
+// between visible controls in this dock. The two ends still lead to the page.
+function stepQuestionFocus(event: ReactKeyboardEvent<HTMLElement>) {
+  const { currentTarget: root, target, nativeEvent: key } = event;
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || key.getModifierState('AltGraph') ||
+      key.isComposing || key.keyCode === 229 || document.hidden || !root.isConnected ||
+      !(target instanceof HTMLElement) || target !== document.activeElement || !root.contains(target)) return;
+  // The trusted route can also be revisited from the active tab. An error
+  // or review panel is a starting point only when it already has focus.
+  const controls = Array.from(root.querySelectorAll<HTMLElement>(
+    'button:enabled, input:enabled, textarea:enabled, .question-review-panel, .question-panes, ' +
+      '.mcp-form-source, .question-dock-error',
+  )).filter(item => (item === target || item.tabIndex >= 0 || item.matches('.mcp-form-source')) &&
+    !item.closest('[hidden], [inert], [aria-hidden="true"], .question-other:only-of-type') &&
+    item.checkVisibility?.({ visibilityProperty: true }) !== false);
+  // Only the active question is visible. Its radio group takes one stop,
+  // including when the user hasn't made a choice yet.
+  const radios = controls.filter((item): item is HTMLInputElement =>
+    item instanceof HTMLInputElement && item.type === 'radio');
+  const radio = radios.find(item => item === target) ?? radios.find(item => item.checked) ?? radios[0];
+  const stops = controls.filter(item => !(item instanceof HTMLInputElement) || item.type !== 'radio' || item === radio);
+  const at = stops.indexOf(target);
+  if (at < 0) return;
+  const next = stops[at + (event.shiftKey ? -1 : 1)];
+  if (!next) return;
+  event.preventDefault();
+  focusQuestionAnswer(next);
+}
+
 export function QuestionDock(props: QuestionDockProps) {
   if (props.conflicted) return <McpFormNotice conflict />;
   if ('mcp' in props.pending) {
@@ -170,6 +279,10 @@ function QuestionEditor({
     const previous = document.activeElement;
     const root = rootRef.current;
     return () => {
+      // The edit menu lives in a portal and otherwise outlasts a withdrawn
+      // question. A menu on the neighboring chat input has a different owner.
+      const menu = getContextMenuRequest();
+      if (menu?.menuId === 'edit-context-menu' && menu.anchor && root?.contains(menu.anchor)) hideContextMenu();
       if (previous instanceof HTMLElement && previous.isConnected &&
           (root?.contains(document.activeElement) || document.activeElement === document.body)) {
         previous.focus({ preventScroll: true });
@@ -182,17 +295,30 @@ function QuestionEditor({
     if (!root) return;
     const strip = root.querySelector<HTMLElement>('[aria-selected="true"]');
     strip?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-    const pane = root.querySelector('.question-panes');
+    const pane = root.querySelector<HTMLElement>('.question-panes');
     if (pane) pane.scrollTop = 0;
     const field = root.querySelector('[data-question-index="' + at + '"]');
     const text = field?.querySelector('textarea');
     const input = field?.querySelector<HTMLInputElement>('input:checked') ?? field?.querySelector('input');
     const control = !pending.questions[at]?.options.length || drafts[at]?.other ? text ?? input : input;
     const target = tab ? strip : control ?? root.querySelector<HTMLElement>('.question-review-panel');
-    target?.focus({ preventScroll: true });
-    if (control && !tab && (control === text || drafts[at]?.selected.length)) {
-      control.scrollIntoView?.({ block: 'nearest' });
+    if (!tab && pane && control) {
+      // Don't focus an option beneath a long prompt or scroll past the
+      // question before the user can read it. Return to saved answers directly.
+      if (!drafts[at]?.selected.length && !drafts[at]?.custom && !drafts[at]?.other) {
+        const view = pane.getBoundingClientRect();
+        const item = control.closest('.question-option') ?? control;
+        if (view.height && item.getBoundingClientRect().bottom > view.bottom + 1) {
+          // After Edit or a page change the selected MCP tab precedes
+          // the first answer. Leave the trusted source available above it.
+          const reader = mcp ? strip : pane;
+          reader?.focus({ preventScroll: true });
+          return;
+        }
+      }
+      return focusQuestionAnswer(control);
     }
+    target?.focus({ preventScroll: true });
   }
 
   useLayoutEffect(() => {
@@ -204,6 +330,22 @@ function QuestionEditor({
     }
     focusTab.current = false;
   }, [index, minimized, obscured, background]);
+
+  useLayoutEffect(() => {
+    if (mcp && !minimized && !obscured && rootRef.current) return watchFormFocus(rootRef.current);
+  }, [mcp, minimized, obscured]);
+
+  useLayoutEffect(() => {
+    if (mcp || minimized || obscured || typeof ResizeObserver === 'undefined') return;
+    const pane = rootRef.current?.querySelector('.question-panes');
+    if (!pane) return;
+    const resize = new ResizeObserver(() => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && pane.contains(active)) revealQuestionAnswer(active);
+    });
+    resize.observe(pane);
+    return () => resize.disconnect();
+  }, [mcp, minimized, obscured]);
 
   useLayoutEffect(() => {
     if (mcp && error && !obscured && !minimized && !keepExternalFocus(rootRef.current)) {
@@ -324,6 +466,22 @@ function QuestionEditor({
     }
     if (event.key === 'Tab') readyAt.current = 0;
     const shortcut = !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+    if (!mcp && target.classList.contains('question-panes')) {
+      // Reading the question is not consent to choose an unseen answer.
+      // A number or Down first reveals the option without activating it.
+      if (event.key === 'Enter') event.preventDefault();
+      const numeric = /^[1-9]$/.test(event.key);
+      if (!shortcut || (!numeric && event.key !== 'ArrowDown') || busy || target !== document.activeElement) return;
+      const field = target.querySelector('[data-question-index="' + index + '"]');
+      const option = pending.questions[index]?.options.length
+        ? field?.querySelectorAll<HTMLInputElement>('input:enabled')[numeric ? Number(event.key) - 1 : 0]
+        : !numeric && field?.querySelector<HTMLTextAreaElement>('textarea:enabled');
+      if (!option) return;
+      event.preventDefault();
+      if (event.repeat || (numeric && performance.now() < readyAt.current)) return;
+      readyAt.current = 0;
+      return focusQuestionAnswer(option);
+    }
     const tab = target.getAttribute('role') === 'tab';
     if (shortcut && event.key === 'a' && target instanceof HTMLInputElement &&
         target.type === 'checkbox' && target.value !== 'other' && document.activeElement === target) {
@@ -349,7 +507,8 @@ function QuestionEditor({
         if (numeric && performance.now() < readyAt.current) return;
         readyAt.current = 0;
         const option = controls[next];
-        option.focus();
+        if (mcp) option.focus();
+        else focusQuestionAnswer(option);
         if (numeric || (option.type === 'radio' && next !== at)) option.click();
         return;
       }
@@ -386,7 +545,8 @@ function QuestionEditor({
   // the matching history shortcut cannot move away from the question.
   const ownsBack = multi && !obscured && !minimized && canGoBack;
   const localBack = !mcp && !background && ownsBack;
-  function handleBack(event: ReactKeyboardEvent<HTMLElement>) {
+  function handleDockKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
+    if (event.key === 'Tab' && !obscured && !minimized) return stepQuestionFocus(event);
     const key = event.nativeEvent;
     const target = event.target;
     if (!ownsBack || event.defaultPrevented || !(target instanceof HTMLElement) ||
@@ -411,7 +571,7 @@ function QuestionEditor({
     <section
       ref={rootRef}
       inert={obscured}
-      onKeyDown={handleBack}
+      onKeyDown={handleDockKeyDown}
       className={`question-dock${busy ? ' is-busy' : ''}`}
       data-question-dock
       data-question-multi={multi || undefined}
@@ -473,7 +633,9 @@ function QuestionEditor({
           baseId={baseId} pending={pending} drafts={drafts} index={index} busy={busy}
           onChoose={(at) => choose(at, true)}
         />}
-        <div className="question-panes">
+        <div className="question-panes" tabIndex={!mcp && !review ? -1 : undefined}
+          role={!mcp && !review ? 'group' : undefined}
+          aria-label={!mcp && !review ? pending.questions[index]?.question : undefined}>
           {mcp && alert}
           {pending.questions.map((prompt, index) => (
             <div key={index} hidden={index !== page.index}

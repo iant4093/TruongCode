@@ -3749,3 +3749,32 @@ async fn public_gateway_actions_refuse_external_catalogs_and_piped_confirmation_
     assert_eq!(std::fs::read(&env.models_path).unwrap(), original);
     assert!(!env.auth_path().exists());
 }
+
+#[tokio::test]
+async fn manual_mcp_redirect_requires_a_private_terminal_before_any_account_access() {
+    let env = TestEnv::new();
+    env.write_global_config("private-global-invalid [");
+    for args in [
+        &["mcp", "auth", "--paste-redirect"][..],
+        &[
+            "mcp",
+            "auth",
+            "protected",
+            "--no-browser",
+            "--paste-redirect",
+        ],
+    ] {
+        let out = env
+            .run_cli(args, Some("synthetic-private-url\n"), &[])
+            .await;
+        assert_exit(&out, 1, "refuse piped redirects");
+        assert!(out.stdout.is_empty());
+        assert!(stderr_of(&out).contains("needs an interactive terminal"));
+        assert_no_secret(
+            &out,
+            &["private-global-invalid", "synthetic-private-url"],
+            "piped redirect",
+        );
+        assert!(!env.oauth_store_path().exists());
+    }
+}

@@ -18,7 +18,8 @@ export function McpFormNotice({ conflict, onReturn }: { conflict?: boolean; onRe
       {conflict
         ? 'The request changed. Stop the turn to dismiss it safely.'
         : 'An MCP form is waiting in the requesting chat.'}
-      {!conflict && onReturn && <button type="button" className="button button-quiet" onClick={onReturn}>
+      {/* WebKit can skip native buttons unless their Tab stop is explicit. */}
+      {!conflict && onReturn && <button type="button" className="button button-quiet" tabIndex={0} onClick={onReturn}>
         Open chat
       </button>}
     </div>

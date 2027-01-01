@@ -61,6 +61,7 @@ import {
   cancelTurn,
   cancelReceivedTurn,
   canDenyPermissionWithFeedback,
+  previewPermissionRule,
   checkPermissionPending,
   denyPermissionWithFeedback,
   closeAllBrowserTabs,
@@ -799,7 +800,7 @@ import {
   type SettingsTabId,
 } from './lib/settings';
 import { movedFamily, type MoveReview } from './lib/moveReview';
-import { isBatchQuery, permissionActionLabel } from './lib/permission';
+import { isBatchQuery, isProjectRuleTarget, permissionActionLabel } from './lib/permission';
 import { permissionFeedback, visibleFeedbackRequest, type FeedbackOption } from './lib/permissionFeedback';
 import type { ProjectApprovalControls } from './lib/projectApprovals';
 import {
@@ -10079,8 +10080,17 @@ export function App() {
     return first && scope && !first.known.has(scope.root) ? null : scope;
   }
 
-  function permissionOwner(board: WorkbenchState, sessionId: string) {
-    return permissionScope(board, sessionId)?.root ?? null;
+  function permissionOriginLabel(
+    scope: ReturnType<typeof permissionScope>, sessionId: string, displayedRoot: string | null,
+  ) {
+    if (!scope) return 'Chat and project unverified';
+    // The request can belong to a hidden project. Never pull titles or paths
+    // into this view. Show both ends so chats sharing a UUID prefix differ.
+    const marker = (id: string) => normalizeSessionId(id) === id ? ` #${id.slice(0, 4)}…${id.slice(-6)}` : '';
+    const local = scope.workspace === board.workspacePath;
+    const chat = local && scope.root === displayedRoot ? 'Current chat' : 'Background chat' + marker(scope.root);
+    const worker = sessionId === scope.root ? '' : ' · Worker' + marker(sessionId);
+    return chat + worker + (local ? ' · Current project' : ' · Another project');
   }
 
   // Access settings belong to the root chat. Cancellation belongs to the
@@ -20721,10 +20731,8 @@ export function App() {
     return JSON.stringify([s.composerOwner, owner.workspace, session.id, session.created_at]);
   }
 
-  // The ordinary feedback capability also covers non-query tools. Require a
-  // separate positive probe for this exact visible model-tool review.
-  function reviewedDeclineOwner(s: AppState, request: PermissionRequest): string | null {
-    if (!isBatchQuery(request) || requiresOneTimeConsent(request) ||
+  function reviewedToolOwner(s: AppState, request: PermissionRequest): string | null {
+    if (requiresOneTimeConsent(request) ||
         manualGoals.current.has(request.session_id) || permissionStopTarget(s, request) !== request.session_id) return null;
     const owner = feedbackOwner(s, request);
     if (!owner) return null;
@@ -20734,6 +20742,11 @@ export function App() {
     } catch {
       return null;
     }
+  }
+
+  // Batch denial additionally needs a separate positive probe for this query.
+  function reviewedDeclineOwner(s: AppState, request: PermissionRequest): string | null {
+    return isBatchQuery(request) ? reviewedToolOwner(s, request) : null;
   }
 
   async function handlePermissionDecision(
@@ -25783,6 +25796,20 @@ export function App() {
   const permissionRequest = currentPermission(board.permissions);
   const permissionRunner = permissionRequest && permissionStopTarget(state, permissionRequest);
   const noteOwner = permissionRequest ? feedbackOwner(state, permissionRequest) : null;
+  const ruleTarget = useMemo(() => permissionRequest && isProjectRuleTarget(permissionRequest), [permissionRequest]);
+  const ruleOwner = permissionRequest && noteOwner && ruleTarget ? reviewedToolOwner(state, permissionRequest) : null;
+  const previewRule = useMemo(() => {
+    if (!permissionRequest || !ruleOwner) return;
+    const mount = replyMount.current;
+    const current = () => replyMount.current === mount && windowFocusedRef.current && !streamDocumentHidden() &&
+      !getContextMenuRequest() && ref.current.preferences.activeTabId === state.preferences.activeTabId &&
+      reviewedToolOwner(ref.current, permissionRequest) === ruleOwner;
+    return async () => {
+      if (!current()) return null;
+      const pattern = await previewPermissionRule(permissionRequest);
+      return current() ? pattern : null;
+    };
+  }, [permissionRequest, ruleOwner, state.preferences.activeTabId]);
   const declineOwner = permissionRequest && noteOwner ? reviewedDeclineOwner(state, permissionRequest) : null;
   const reviewedDecline = useMemo(() => {
     if (!permissionRequest || !declineOwner) return;
@@ -25834,7 +25861,8 @@ export function App() {
     activeAccessRootId,
     fallbackAutoAccept,
   );
-  const permissionRoot = permissionRequest ? permissionOwner(board, permissionRequest.session_id) : null;
+  const permissionSource = permissionRequest ? permissionScope(board, permissionRequest.session_id) : null;
+  const permissionRoot = permissionSource?.root ?? null;
   const permissionAccessMode = permissionRequest ? requestAccessMode(state, permissionRequest, permissionRoot) : 'ask';
   const activeQuestion = state.displayedQuestion;
   const questionForm = activeQuestion && questionDrafts.get(activeQuestion);
@@ -29913,6 +29941,7 @@ export function App() {
         <PermissionModal
           key={sessionReview(permissionRequest) ? permissionRequest.id + ':' + state.composerOwner : permissionRequest.id}
           request={permissionRequest}
+          originLabel={permissionOriginLabel(permissionSource, permissionRequest.session_id, activeAccessRootId)}
           progress={permissionProgress?.request === permissionRequest
             ? permissionProgress : automaticProgress.get(permissionRequest.id)}
           accessMode={permissionAccessMode}
@@ -29921,6 +29950,7 @@ export function App() {
           stopping={stoppingRun(state, permissionRunner)}
           onStop={permissionRunner ? () => stopPermissionTurn(permissionRequest, permissionRunner) : undefined}
           feedback={feedbackOption}
+          previewRule={previewRule}
           reviewedDecline={reviewedDecline}
           onceOnly={localShellRequest || permissionRoot === null}
           onAcceptAllInChat={localShellRequest || permissionRoot === null ? undefined : () => handlePermissionDecision(permissionRequest, 'accept-all')}

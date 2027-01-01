@@ -22,6 +22,7 @@
 //! --require-revocation, only HTTP 200 permits local deletion. A newer sign-in
 //! survives. Output never contains tokens or client secrets.
 
+mod paste;
 mod progress;
 
 use std::collections::BTreeMap;
@@ -228,10 +229,15 @@ fn verify_registration(paths: &ConfigPaths, server: &McpServerConfig) -> Result<
     Ok(())
 }
 
-/// `opencode-rs mcp auth [server] [--no-browser] [--timeout <seconds>]`.
+/// `opencode-rs mcp auth [server] [--no-browser] [--paste-redirect] [--timeout <seconds>]`.
 pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
     let interactive =
         io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
+    if args.paste_redirect && !interactive {
+        return Err(CliError::Message(
+            "--paste-redirect needs an interactive terminal for private input.".into(),
+        ));
+    }
     let requested = args.server.as_deref();
     if requested.is_none() && !interactive {
         return Err(CliError::Message(
@@ -318,6 +324,7 @@ pub(super) async fn from_picker(
     let args = McpAuthArgs {
         server: Some(server.name.clone()),
         no_browser,
+        paste_redirect: false,
         timeout: 300,
     };
     authorize(
@@ -353,6 +360,7 @@ pub(super) async fn from_group(
     let args = McpAuthArgs {
         server: Some(server.name.clone()),
         no_browser,
+        paste_redirect: false,
         timeout: 300,
     };
     authorize(
@@ -450,9 +458,8 @@ async fn authorize(
     .with_timeout(Duration::from_secs(args.timeout));
     // On a manual sign-in the URL must occupy a complete, stationary
     // line. Only start the delayed progress line after the URL is printed.
-    let printed = args
-        .no_browser
-        .then(|| Arc::new(tokio::sync::Notify::new()));
+    let printed =
+        (args.no_browser && !args.paste_redirect).then(|| Arc::new(tokio::sync::Notify::new()));
     if let Some(ready) = printed.clone() {
         let label = label.to_string();
         let opener: OAuthBrowserOpener = Arc::new(move |url: &str| {
@@ -468,13 +475,27 @@ async fn authorize(
         "Starting OAuth sign-in for MCP server `{label}` (waiting up to {}s for the callback; Ctrl-C cancels)...",
         args.timeout
     );
+    let receive = async {
+        if args.paste_redirect {
+            flow.run_with_redirect_prompt(paste::read).await
+        } else {
+            flow.run().await.map(Some)
+        }
+    };
     let sign_in = async {
         tokio::select! {
-            result = flow.run() => Some(result),
+            result = receive => result.transpose(),
             Ok(()) = crate::runtime::interrupt::wait() => None,
         }
     };
-    let Some(auth) = progress::during(sign_in, printed, interactive, &paths.data_dir).await else {
+    let Some(auth) = progress::during(
+        sign_in,
+        printed,
+        interactive && !args.paste_redirect,
+        &paths.data_dir,
+    )
+    .await
+    else {
         eprintln!("OAuth sign-in cancelled; no tokens were stored.");
         return Ok(EXIT_CANCELLED);
     };

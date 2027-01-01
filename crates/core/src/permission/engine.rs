@@ -647,6 +647,45 @@ impl PermissionEngine {
         self.respond_checked(request_id, decision, false).await
     }
 
+    /// Inspect a project pattern for the exact tool prompt that the caller
+    /// already displays. This never takes a reply or installs a rule.
+    pub fn preview_project_pattern(
+        &self,
+        request_id: Uuid,
+        session_id: Uuid,
+        action: PermissionAction,
+        target: &str,
+    ) -> Option<String> {
+        if self.is_cancelled()
+            || !matches!(
+                action,
+                PermissionAction::Read
+                    | PermissionAction::Glob
+                    | PermissionAction::Grep
+                    | PermissionAction::Edit
+                    | PermissionAction::Shell
+                    | PermissionAction::Webfetch
+            )
+            || requires_one_time_consent(action, target)
+            || is_paid_classification(action, target)
+        {
+            return None;
+        }
+        let queue = self.state.lock_queue();
+        let active = queue.active.as_ref()?;
+        (active.for_tool
+            && !active.claimed
+            && active.request.id == request_id
+            && active.request.session_id == session_id
+            && active.request.action == action
+            && active.request.target == target
+            && active
+                .sender
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed()))
+        .then(|| allow_always_pattern(target))
+    }
+
     /// Whether this presented tool query supports a reviewed batch denial.
     /// This does not inspect the waiting queue or imply any siblings exist.
     pub fn can_decline_reviewed(&self, request_id: Uuid, session_id: Uuid) -> bool {
@@ -862,10 +901,9 @@ impl PermissionEngine {
 
     /// Append a project `Allow` rule that matches exactly the normalized target.
     fn install_allow_always_rule(&self, request: &PermissionRequest) -> Option<PermissionRule> {
-        let normalized = normalize_target(&request.target);
         let rule = PermissionRule {
             action: request.action,
-            pattern: escape_glob_literal(&normalized),
+            pattern: allow_always_pattern(&request.target),
             effect: PermissionEffect::Allow,
             scope: PermissionScope::Project,
         };
@@ -1060,6 +1098,12 @@ fn normalize_target(target: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Literal project pattern constructed for an eligible "allow always"
+/// answer. This is presentation data, not a check of consent or eligibility.
+pub fn allow_always_pattern(target: &str) -> String {
+    escape_glob_literal(&normalize_target(target))
+}
+
 /// Whether a prompt must be answered explicitly for this operation alone.
 /// UI clients must also exclude these requests from bulk auto-approval.
 pub fn requires_one_time_consent(action: PermissionAction, target: &str) -> bool {
@@ -1240,6 +1284,53 @@ mod pending_tests {
             action: PermissionAction::Edit,
             target: "src/example.rs".into(),
             description: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn project_pattern_preview_excludes_queued_standalone_and_one_time_requests() {
+        let engine =
+            PermissionEngine::new(EventBus::new(16), [], PermissionMode::Interactive).unwrap();
+        let preview = |r: &PermissionRequest| {
+            engine.preview_project_pattern(r.id, r.session_id, r.action, &r.target)
+        };
+        let mut first = review(Uuid::new_v4());
+        first.target = r"src\a  b*[x]?.md".into();
+        let next = review(Uuid::new_v4());
+        let mut active = Box::pin(engine.enqueue_and_wait(first.clone(), true, None));
+        let mut queued = Box::pin(engine.enqueue_and_wait(next.clone(), true, None));
+        assert!(futures::poll!(&mut active).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert_eq!(preview(&first).as_deref(), Some("src/a  b[*][[]x[]][?].md"));
+        assert_eq!(preview(&next), None);
+        assert!(engine.rules().is_empty());
+        assert!(
+            engine
+                .respond(first.id, PermissionDecision::AllowAlways)
+                .await
+        );
+        assert_eq!(active.await.unwrap().0, PermissionDecision::AllowAlways);
+        assert_eq!(engine.rules()[0].pattern, "src/a  b[*][[]x[]][?].md");
+        assert_eq!(preview(&first), None);
+        assert_eq!(preview(&next).as_deref(), Some("src/example.rs"));
+        drop(queued);
+        assert_eq!(preview(&next), None);
+        for (tool, action, target) in [
+            (false, PermissionAction::Edit, "draft.txt"),
+            (true, PermissionAction::Read, "history://earlier"),
+            (true, PermissionAction::Read, "mcp-skill://resolve/one"),
+            (true, PermissionAction::Mcp, "example_tool"),
+            (true, PermissionAction::Subagent, "private"),
+        ] {
+            let req = PermissionRequest {
+                action,
+                target: target.into(),
+                ..review(Uuid::new_v4())
+            };
+            let mut wait = Box::pin(engine.enqueue_and_wait(req.clone(), tool, None));
+            assert!(futures::poll!(&mut wait).is_pending());
+            assert!(engine.is_prompt_pending(req.id));
+            assert_eq!(preview(&req), None);
         }
     }
 

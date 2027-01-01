@@ -44,9 +44,21 @@ export function useMcpSkillMentions({ field, owner, workspace, current, signal, 
   const enabled = !!current && !!workspace && signal !== undefined && start !== undefined &&
     armed?.owner === owner && armed.end === caret && armed.token === value.slice(start + 1, caret);
   const menu = useMemo(() => enabled ? {} : null, [enabled, owner, workspace, agent, model, start, signal]);
+  // A single metadata request can span many keystrokes. Pause only the
+  // token visible when focus left, never a later edit or restored draft.
+  const token = useMemo(() => start === undefined ? null : {},
+    [owner, workspace, agent, model, start, value, caret]);
+  const [interrupted, setInterrupted] = useState<object | null>(null);
+  const loading = !!menu && answer?.menu !== menu;
+  const paused = !!token && interrupted === token;
+  const pauseToken = useRef<object | null>(null);
   const live = useRef(current);
   function cancel() { pending.current = null; }
-  function clear() { cancel(); setArmed(null); }
+  function clear(reason?: 'blur') {
+    cancel();
+    setArmed(null);
+    setInterrupted(reason === 'blur' ? pauseToken.current : null);
+  }
   function focused(editor: HTMLTextAreaElement) {
     const doc = editor.ownerDocument;
     return field.current === editor && editor.isConnected && !doc.hidden && doc.activeElement === editor &&
@@ -57,6 +69,9 @@ export function useMcpSkillMentions({ field, owner, workspace, current, signal, 
     live.current = current;
     return cancel;
   }, [menu, value, caret, current]);
+  useLayoutEffect(() => {
+    pauseToken.current = loading || paused ? token : null;
+  }, [loading, paused, token]);
   useLayoutEffect(() => {
     if (!menu) {
       setAnswer(null);
@@ -71,7 +86,7 @@ export function useMcpSkillMentions({ field, owner, workspace, current, signal, 
     let active = true;
     const doc = editor.ownerDocument;
     const win = doc.defaultView;
-    const close = () => { active = false; clear(); };
+    const close = () => { active = false; clear('blur'); };
     const finish = (rows: RemoteSkill[]) => {
       if (active) setAnswer({ menu, rows: focused(editor) && live.current?.() ? rows : empty });
     };
@@ -111,9 +126,10 @@ export function useMcpSkillMentions({ field, owner, workspace, current, signal, 
     }
   }
   return {
-    rows, loading: !!menu && answer?.menu !== menu, confirm, cancel, clear,
+    rows, loading, paused, confirm, cancel, clear,
     arm: () => {
       cancel();
+      setInterrupted(null);
       const editor = field.current;
       if (signal === undefined || !editor || !current) return clear();
       const end = editor.selectionEnd;

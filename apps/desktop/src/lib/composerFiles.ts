@@ -130,6 +130,11 @@ export function useComposerFiles({ workspace, owner, current, lookupCurrent, fie
   const typed = useRef<TypedToken | null>(null);
   const [armed, setArmed] = useState<FileGesture | null>(null);
   const [answer, setAnswer] = useState<Answer | null>(null);
+  // A blur cancels the lookup, but returning to its still-visible token must
+  // not turn Enter into a send or substitute an older menu sample. Retain only
+  // an opaque identity, invalidated by an edit, caret move or owner change.
+  const tokenScope = useMemo(() => ({}), [owner, workspace, trigger]);
+  const [interrupted, setInterrupted] = useState<object | null>(null);
   // Local gates still retire this gesture. Only the metadata lookup can
   // survive an unrelated command refresh, never a pending click or preview.
   const lookup = current && (lookupCurrent ?? current);
@@ -172,13 +177,17 @@ export function useComposerFiles({ workspace, owner, current, lookupCurrent, fie
   const pending = !!request && !active;
   const rows = active?.rows;
   const failed = active?.rows === null;
-  const hint = pending ? 'Searching workspace files…'
+  // An explicit retry of that token also needs fresh rows before selection.
+  const needsResult = interrupted === tokenScope && !rows;
+  const hint = needsResult && !request
+    ? 'File search paused. Edit the mention or click after it to search again. Press Esc to keep it as text.'
+    : pending ? 'Searching workspace files…'
     : failed ? 'Workspace search unavailable. Press Esc to dismiss.'
     : rows?.partial ? 'Some workspace files were omitted.'
     : rows && rows.paths.length > MAX_COMPOSER_ITEMS ? 'Showing the top ' + MAX_COMPOSER_ITEMS + ' files.'
     : null;
   return {
-    query, paths: rows?.paths, pending, incomplete: pending || failed || !!rows?.partial, hint,
+    query, paths: rows?.paths, pending, needsResult, incomplete: needsResult || pending || failed || !!rows?.partial, hint,
     lines: query ? armed?.lines ?? null : null,
     action, review: rows && armed?.typed ? action : null,
     arm: (edit?: DirectoryEdit | 'composition') => {
@@ -191,6 +200,10 @@ export function useComposerFiles({ workspace, owner, current, lookupCurrent, fie
         owner, end: span.end, token: span.token, query, lines: mention.lines, typed: !!typed.current,
       } : null);
     },
-    clear: () => { typed.current = null; setArmed(null); },
+    clear: (reason?: 'blur') => {
+      typed.current = null;
+      setArmed(null);
+      setInterrupted(reason === 'blur' && (request || needsResult) ? tokenScope : null);
+    },
   };
 }

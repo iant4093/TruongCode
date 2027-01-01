@@ -2161,6 +2161,13 @@ export function checkPermissionPending(requestId: string): Promise<boolean> {
   return invoke<boolean>('check_permission_pending', { requestId });
 }
 
+/** The main window can inspect the quoted project pattern for the displayed
+ * request. Only the permission engine knows how to construct that pattern. */
+export function previewPermissionRule(request: PermissionRequest): Promise<string | null> {
+  const { id: requestId, session_id: sessionId, action, target } = request;
+  return invoke<string | null>('preview_permission_rule', { requestId, sessionId, action, target });
+}
+
 /** Probe one active tool call without submitting a decision or its preview. */
 export function canDenyPermissionWithFeedback(requestId: string, sessionId: string, reviewedBatch = false): Promise<boolean> {
   return invoke<boolean>('can_deny_permission_with_feedback', {

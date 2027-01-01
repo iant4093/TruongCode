@@ -4965,6 +4965,7 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   user-select: text;
 }
 
+.permission-target:focus-visible,
 .permission-file-body:focus-visible {
   outline: 1px solid var(--text-muted);
   outline-offset: 2px;
@@ -4978,6 +4979,29 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
 
 .permission-file-body .permission-hunk {
   color: var(--text-muted);
+}
+
+.permission-rule .permission-rule-pattern {
+  margin: 6px 0 12px;
+  padding: 8px;
+  max-height: clamp(72px, calc(100vh - 240px), 360px);
+  white-space: break-spaces;
+}
+
+.permission-action:has(.permission-rule-trigger) {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.permission-action .permission-rule-trigger {
+  min-height: 22px;
+  margin-left: auto;
+  padding: 2px 6px;
+  font-size: 11.5px;
+}
+
+.permission-rule-back {
+  margin-left: auto;
 }
 
 .permission-head {
@@ -5040,9 +5064,19 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   min-width: 0;
 }
 
+.permission-scroll-hint { display: none; }
+.permission-label:has(+ .permission-target[tabindex="0"]) .permission-scroll-hint {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-secondary);
+}
+
 .permission-target {
   flex: 1;
   min-width: 0;
+  max-height: clamp(82px, 17vh, 200px);
+  overflow: auto;
+  user-select: text;
   padding: 3px 7px;
   border: 1px solid var(--border-subtle);
   border-radius: 5px;
@@ -28522,6 +28556,11 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
   margin-inline: -2px;
 }
 
+.question-panes[role='group']:focus {
+  outline: 2px solid var(--text-secondary);
+  outline-offset: -2px;
+}
+
 .question-steps,
 .question-tabs,
 .question-step,
@@ -28612,6 +28651,11 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
 .question-review-index {
   align-self: flex-start;
   min-width: 16px;
+}
+
+/* Keep Edit beside the number even if the answer is taller than the pane. */
+.question-dock:not([data-mcp-form]) .question-edit > :is(.question-review-action, svg) {
+  align-self: flex-start;
 }
 
 .question-review-details {

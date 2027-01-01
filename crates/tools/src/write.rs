@@ -151,12 +151,19 @@ pub(crate) async fn commit_text(
 #[derive(Debug, Clone, Default)]
 pub struct WriteTool {
     formatters: crate::formatter::Formatters,
+    pages: Option<crate::edit::ReadPages>,
 }
 
 impl WriteTool {
     /// Create the `write` tool.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Share a bounded receipt with the edit tool, never file contents.
+    pub fn with_read_pages(mut self, pages: crate::edit::ReadPages) -> Self {
+        self.pages = Some(pages);
+        self
     }
 
     /// Install trusted formatter commands for this runtime.
@@ -259,6 +266,11 @@ impl Tool for WriteTool {
         self.formatters
             .apply(ctx, &guarded, &mut proposal, &mut report)
             .await?;
+        let receipt = self
+            .pages
+            .as_ref()
+            .filter(|_| proposal.len() <= opencode_core::agent::MAX_TOOL_OUTPUT_BYTES)
+            .map(|pages| (pages, guarded.clone()));
         let (content, existing) = commit_text(ctx, guarded, existing, proposal).await?;
 
         let existed = existing.is_some();
@@ -276,6 +288,11 @@ impl Tool for WriteTool {
 
         let hash = blake3_hex(content.as_bytes());
         ctx.file_tracker.record(&resolved, &hash);
+        if let Some((pages, guarded)) = receipt {
+            pages
+                .record_write(ctx, guarded, hash, &args.path, content.len())
+                .await;
+        }
         publish_diagnostics(ctx, &resolved).await;
 
         let bytes_written = content.len();

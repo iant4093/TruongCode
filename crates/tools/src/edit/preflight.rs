@@ -1,7 +1,9 @@
-//! A failed match on the exact version last read cannot become a valid
+//! A failed match on the exact version last read or written cannot become a valid
 //! edit. If it changed on disk, the tracker would require a reread anyway.
 //! Never open a file here and never use a previous result to write a file.
-use super::{DenyFilter, GuardedPath, PermissionAction, ReadPages, ToolContext, ToolError};
+use super::{
+    DenyFilter, GuardedPath, PermissionAction, ReadPages, Receipt, ToolContext, ToolError,
+};
 use crate::edit::{matching, EditArgs};
 use crate::file_tracker::blake3_hex;
 use opencode_core::{agent::MAX_TOOL_OUTPUT_BYTES, normalize_path};
@@ -46,16 +48,13 @@ impl ReadPages {
         args: &EditArgs,
         display: &str,
     ) -> Result<(), ToolError> {
-        let Some(lookup) = self.lookup.clone() else {
-            return Ok(());
-        };
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
         let Some(record) = ctx.file_tracker.get(&target.logical) else {
             return Ok(());
         };
-        let Some((request, call, version)) = self.pages.lock().ok().and_then(|pages| {
+        let Some(receipt) = self.pages.lock().ok().and_then(|pages| {
             pages
                 .iter()
                 .rev()
@@ -88,21 +87,39 @@ impl ReadPages {
         let all = args.replace_all.unwrap_or(false);
         let shown = display.to_owned();
         let canonical = target.canonical.clone();
+        let (checked, version) = match &receipt {
+            Receipt::Read(_, _, version) => ("last complete read", *version),
+            Receipt::Write(_, _, _, version) => ("last successful write", *version),
+        };
+        let read = self.lookup.clone();
+        let written = self.written.clone();
         let failed = tokio::task::spawn_blocking(move || {
-            let output = lookup(&workspace, owner, request, &call)?;
-            let source = verified_source(&output, hints.page.len(), &hash)?;
+            let source = match receipt {
+                Receipt::Read(request, call, _) => {
+                    let output = read?(&workspace, owner, request, &call)?;
+                    verified_source(&output, hints.page.len(), &hash)?
+                }
+                Receipt::Write(request, call, path, _) => {
+                    let source = written?(&workspace, owner, request, &call, &path)?;
+                    if source.len() > MAX_TOOL_OUTPUT_BYTES || blake3_hex(source.as_bytes()) != hash
+                    {
+                        return None;
+                    }
+                    source
+                }
+            };
             let error =
                 matching::replace_in_source(&source, &old, &new, all, &shown, &cancel, &mut hints)
                     .err()?;
             // A worker may have changed the file while the parent still
-            // has its own valid read receipt. Yield to the approved stale
+            // has its own valid receipt. Fall back to the approved stale
             // check instead of reporting a mismatch against older text.
             version
                 .matches_hint_metadata(&canonical)
                 .then(|| hints.explain(error, &cancel))
         })
         .await
-        .map_err(|_| ToolError::Other("Could not check the last read.".into()))?;
+        .map_err(|_| ToolError::Other("Could not check the last file version.".into()))?;
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -115,7 +132,7 @@ impl ReadPages {
                     .is_some_and(|now| now.hash == record.hash)
             {
                 return Err(ToolError::InvalidInput(format!(
-                    "{message} Checked the last complete read. Re-read the file if it has changed."
+                    "{message} Checked the {checked}. Re-read the file if it has changed."
                 )));
             }
         }

@@ -62,6 +62,60 @@ impl AppRuntime {
         Some(turn)
     }
 
+    /// Only a current foreground tool with an exact on-screen match may
+    /// disclose its pattern. Never reveal a hidden target by looking up an ID.
+    pub(crate) async fn preview_permission_rule(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        action: PermissionAction,
+        target: &str,
+        visible: impl Fn() -> bool,
+    ) -> Option<String> {
+        let request = Uuid::parse_str(request_id).ok()?;
+        let session = Uuid::parse_str(session_id).ok()?;
+        if request.is_nil()
+            || session.is_nil()
+            || request.to_string() != request_id
+            || session.to_string() != session_id
+            || !visible()
+            || target.len() > 64 * 1024
+            || target
+                .chars()
+                .all(|c| c.is_whitespace() || matches!(c, '*' | '•'))
+        {
+            return None;
+        }
+        let label = target.to_ascii_lowercase();
+        if ["[redacted]", "<redacted>", "[hidden]", "<hidden>"]
+            .iter()
+            .any(|hidden| label.contains(hidden))
+        {
+            return None;
+        }
+        let state = self.inner.lock().await;
+        let turn = self.reviewed_tool_turn(&state, request, session, |r| {
+            r.action == action && r.target == target
+        })?;
+        if !turn.runtime.can_forward_verbatim(target) {
+            return None;
+        }
+        let pattern = turn
+            .runtime
+            .permission_engine
+            .preview_project_pattern(request, session, action, target)?;
+        let display = format!("{pattern:?}");
+        (turn.runtime.can_forward_verbatim(&display)
+            && visible()
+            && !turn.runner.is_cancelled()
+            && turn.document == self.review_window.load(Ordering::Acquire)
+            && turn
+                .runtime
+                .permission_engine
+                .can_deny_with_feedback(request, session))
+        .then_some(display)
+    }
+
     pub(crate) async fn reviewed_decline(
         &self,
         request_id: &str,

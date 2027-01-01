@@ -152,30 +152,47 @@ pub(crate) fn open_source(root: &Path, canonical: &Path) -> io::Result<(File, So
     Ok((file, version))
 }
 
-impl SourceVersion {
-    /// A cheap reason to discard a cached hint. This does not open the
-    /// target for reading. Matching metadata can never authorize content,
-    /// a write or a snapshot. The approved edit must check the real hash.
-    pub(crate) fn matches_hint_metadata(self, canonical: &Path) -> bool {
-        let Ok(meta) = fs::symlink_metadata(canonical) else {
-            return false;
-        };
-        if linked(&meta)
-            || !meta.is_file()
-            || meta.len() != self.len
-            || self.modified.is_none()
-            || meta.modified().ok() != self.modified
-        {
-            return false;
-        }
+/// Metadata can disqualify a cached edit hint. It can never authorize a
+/// read, replacement or snapshot. Approved edits always compare the hash.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HintVersion {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl HintVersion {
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if self.id.volume != meta.dev() || self.id.index != meta.ino() {
-                return false;
-            }
+        use std::os::unix::fs::MetadataExt;
+        if linked(meta) || !meta.is_file() {
+            return None;
         }
-        true
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino()),
+        })
+    }
+
+    pub(crate) fn matches_hint_metadata(self, canonical: &Path) -> bool {
+        fs::symlink_metadata(canonical)
+            .ok()
+            .and_then(|meta| Self::from_metadata(&meta))
+            == Some(self)
+    }
+}
+
+impl SourceVersion {
+    pub(crate) fn hint_version(self) -> Option<HintVersion> {
+        Some(HintVersion {
+            len: self.len,
+            modified: self.modified?,
+            #[cfg(unix)]
+            identity: (self.id.volume, self.id.index),
+        })
     }
 
     /// Discard output from a file that disappeared, changed or was replaced.

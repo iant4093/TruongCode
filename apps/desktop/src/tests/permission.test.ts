@@ -5,12 +5,38 @@ import {
   choiceForKey,
   classificationRoute,
   isAcceptAllInChatKey,
+  isProjectRulePattern,
+  isProjectRuleTarget,
   permissionActionLabel,
   permissionDecisionLabel,
   permissionDecisionTone,
 } from '../lib/permission';
 
 describe('permission choices', () => {
+  it('limits project rule previews to ordinary unmasked targets within the native UTF-8 limit', () => {
+    const request = { id: 'r', session_id: 's', target: 'src/a  *[unit]?\t\n\u202e ' };
+    for (const action of ['read', 'glob', 'grep', 'shell', 'edit', 'webfetch'] as const) {
+      expect(isProjectRuleTarget({ ...request, action })).toBe(true);
+    }
+    for (const action of ['subagent', 'mcp', 'browser'] as const) {
+      expect(isProjectRuleTarget({ ...request, action })).toBe(false);
+    }
+    const full = 'Ω'.repeat(32768);
+    expect(isProjectRuleTarget({ ...request, action: 'read', target: full })).toBe(true);
+    for (const target of ['', ' *\t • * \n', '[hidden]', 'src/<HIDDEN>/test', 'a [Redacted]', '<redacted>…', full + 'a']) {
+      expect(isProjectRuleTarget({ ...request, action: 'read', target })).toBe(false);
+    }
+  });
+
+  it('accepts quoted host display text with Rust escapes and rejects missing, raw or malformed replies', () => {
+    expect(isProjectRulePattern('"src/a  [*][[]unit[]][?]\\t\\n\\u{202e} 資料 "')).toBe(true);
+    for (const reply of [null, undefined, false, {}, ['foo'], '', '""', '"foo', 'raw', '"raw\n"', '"raw\u202e"']) {
+      expect(isProjectRulePattern(reply)).toBe(false);
+    }
+    expect(choiceForKey('p')).toBeNull();
+    expect(choiceForKey('P')).toBeNull();
+  });
+
   it('offers exactly the three wire decisions in order', () => {
     expect(PERMISSION_CHOICES.map((choice) => choice.decision)).toEqual([
       'allow',
@@ -27,6 +53,7 @@ describe('permission choices', () => {
       'secondary',
       'danger',
     ]);
+    expect(PERMISSION_CHOICES[1]?.description).toContain('across chats in the requesting project');
   });
 
   it('maps keyboard shortcuts: y → allow, a → allow_always, n/Esc → deny', () => {

@@ -7,6 +7,20 @@
 
 import type { PermissionAction, PermissionDecision, PermissionRequest } from '../contract';
 
+/** The host separately verifies an active tool and an exact unmasked target. */
+export function isProjectRuleTarget({ action, target }: PermissionRequest): boolean {
+  return ['read', 'glob', 'grep', 'shell', 'edit', 'webfetch'].includes(action) &&
+    typeof target === 'string' && target.length <= 65536 && /[^\s*•]/u.test(target) &&
+    !/\[(?:hidden|redacted)\]|<(?:hidden|redacted)>/i.test(target) &&
+    new TextEncoder().encode(target).length <= 65536;
+}
+
+/** The host sends quoted display text, including Rust escapes such as \u{202e}. */
+export function isProjectRulePattern(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 2 && value.startsWith('"') &&
+    value.endsWith('"') && !/[\p{C}\p{Zl}\p{Zp}]/u.test(value);
+}
+
 /** Only limits the offer. The engine alone can identify queued siblings. */
 export function isBatchQuery(request: PermissionRequest): boolean {
   if (request.action !== 'read' && request.action !== 'glob' && request.action !== 'grep') return false;
@@ -41,7 +55,7 @@ export const PERMISSION_CHOICES: readonly PermissionChoice[] = [
     label: 'Always allow',
     hint: 'A',
     tone: 'secondary',
-    description: 'Always allow for this target.',
+    description: 'Always allow for this target. Applies to this action across chats in the requesting project.',
   },
   {
     decision: 'deny',

@@ -874,10 +874,38 @@ fn clap_parses_every_subcommand_and_run_flags() {
             command: McpCommand::Auth(McpAuthArgs {
                 server: Some("protected".to_owned()),
                 no_browser: true,
+                paste_redirect: false,
                 timeout: 12,
             })
         }))
     );
+    let manual = Cli::try_parse_from([
+        "opencode-rs",
+        "mcp",
+        "auth",
+        "protected",
+        "--paste-redirect",
+    ])
+    .unwrap();
+    assert_eq!(
+        manual.command,
+        Some(CliCommand::Mcp(McpArgs {
+            command: McpCommand::Auth(McpAuthArgs {
+                server: Some("protected".into()),
+                no_browser: false,
+                paste_redirect: true,
+                timeout: 300
+            }),
+        }))
+    );
+    assert!(Cli::try_parse_from([
+        "opencode-rs",
+        "mcp",
+        "auth",
+        "protected",
+        "--paste-redirect=wrong"
+    ])
+    .is_err());
     let mcp_auth_defaults = Cli::try_parse_from(["opencode-rs", "mcp", "auth", "protected"])
         .expect("mcp auth defaults parse");
     assert_eq!(
@@ -886,6 +914,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             command: McpCommand::Auth(McpAuthArgs {
                 server: Some("protected".to_owned()),
                 no_browser: false,
+                paste_redirect: false,
                 timeout: 300,
             })
         }))
@@ -898,6 +927,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             command: McpCommand::Auth(McpAuthArgs {
                 server: None,
                 no_browser: false,
+                paste_redirect: false,
                 timeout: 300,
             })
         }))

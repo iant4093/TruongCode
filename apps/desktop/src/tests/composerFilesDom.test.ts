@@ -442,6 +442,90 @@ it('shows only safe errors, never retries unbound and keeps the draft intact', a
   expect(field().value).toBe('@privatepath');
 });
 
+it.each(['pending', 'empty', 'failed', 'found'])('keeps a %s lookup guarded across keyboard refocus', async state => {
+  const draft = 'Check @file9999#7-12';
+  await type(draft);
+  await advance();
+  if (state === 'empty') await finish(0);
+  if (state === 'failed') await act(async () => pending[0].reject('private error'));
+  if (state === 'found') {
+    await finish(0, 'src/file9999.ts');
+    expect(selected()).toBe('src/file9999.ts');
+    await key('Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(host.querySelector('.composer-workspace-review button'));
+  }
+  await act(async () => (document.activeElement as HTMLElement).blur());
+  if (state === 'pending') {
+    expect(calls(cancel)).toEqual([{ request: calls(search)[0].request }]);
+    await finish(0, 'src/file9999-stale.ts');
+  }
+  await act(async () => field().focus());
+  await advance();
+  expect(calls(search)).toHaveLength(1);
+  const hint = popup()!.querySelector('.composer-popup-empty')!;
+  expect(hint.textContent).toContain('File search paused');
+  expect(hint.textContent).toContain('Press Esc');
+  expect(field().getAttribute('aria-describedby')?.split(' ')).toContain(hint.id);
+  expect(popup()?.textContent).not.toMatch(/src\/|private error/);
+  expect(selected()).toBeUndefined();
+  for (const name of ['Tab', 'Enter', 'F4']) await key(name);
+  await key('Enter', { altKey: true });
+  await key('Enter', { ctrlKey: true, shiftKey: true });
+  expect(calls('send_prompt')).toEqual([]);
+  expect(calls('preview_workspace_context')).toEqual([]);
+  expect(field().value).toBe(draft);
+  await key('Escape');
+  await key('Enter');
+  expect(calls('send_prompt')).toEqual([]);
+  expect(popup()).toBeNull();
+  await act(async () => {
+    for (const key of ['Enter', 'Escape']) field().dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+  });
+  await key('Enter');
+  expect(calls('send_prompt')).toEqual([{ displayTarget, prompt: draft }]);
+  expect(calls(search)).toHaveLength(1);
+});
+
+it.each(['click', 'edit', 'chat'])('requires a fresh result after rearming a paused lookup by %s', async intent => {
+  await type('@src/1');
+  await advance();
+  await finish(0, 'src/1-reviewed.ts');
+  expect(selected()).toBe('src/1-reviewed.ts');
+  await act(async () => field().blur());
+  await act(async () => field().focus());
+  await advance();
+  expect(popup()?.textContent).toContain('File search paused');
+  expect(popup()?.textContent).not.toContain('src/1');
+  await key('Tab');
+  expect(field().value).toBe('@src/1');
+  if (intent === 'chat') {
+    await act(async () => host.querySelector<HTMLElement>('.session-row[data-session-id="' + SESSION_ID_2 + '"]')!.click());
+    expect(field().value).toBe('');
+    await type('@src/1');
+  } else if (intent === 'click') {
+    await act(async () => field().click());
+    await advance();
+    expect(calls(search)).toHaveLength(2);
+    expect(popup()?.textContent).toContain('Searching workspace files');
+    expect(selected()).toBeUndefined();
+    await key('Enter');
+    await act(async () => pending[1].reject('private failure'));
+    expect(popup()?.textContent).toContain('Workspace search unavailable');
+    expect(selected()).toBeUndefined();
+    await key('Tab');
+    expect(field().value).toBe('@src/1');
+    await act(async () => field().click());
+  } else await type('@src/1-new');
+  await advance();
+  const index = intent === 'click' ? 2 : 1;
+  expect(calls(search)).toHaveLength(index + 1);
+  await finish(index, 'src/1-new.ts');
+  expect(selected()).toBe('src/1-new.ts');
+  await key('Tab');
+  expect(field().value).toBe('@src/1-new.ts ');
+  expect(calls('send_prompt')).toEqual([]);
+});
+
 it('does not dispatch idle, secret, session or provisional IME text, or apply a reply after blur', async () => {
   for (const token of ['@', '@session:' + SESSION_ID_2, '@.env', '@sk-example-only', '@../outside', '/btw @query']) {
     await type(token);

@@ -4444,8 +4444,10 @@ impl Host {
                     && !clipboard
                     && permission_press.is_none()
                     && (self.stop_permission_turn(key)
-                        || Box::pin(self.permission_choice_key(key)).await
-                        || self.open_permission_note(key))
+                        || self.permission_rule_key(key)
+                        || (!self.state.previewing_rule()
+                            && (Box::pin(self.permission_choice_key(key)).await
+                                || self.open_permission_note(key))))
                 {
                     return true;
                 }

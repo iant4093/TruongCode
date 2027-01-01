@@ -50,6 +50,7 @@ describe('PermissionModal — T60 accept all in this chat', () => {
 
   function render(options: {
     request?: PermissionRequest;
+    originLabel?: string;
     accessMode?: 'ask' | 'acceptEdits' | 'acceptAll';
     onceOnly?: boolean;
     onDecide?: (decision: string) => Promise<DecisionResult>;
@@ -61,6 +62,7 @@ describe('PermissionModal — T60 accept all in this chat', () => {
       root.render(
         createElement(PermissionModal, {
           request: options.request ?? REQUEST,
+          originLabel: options.originLabel,
           accessMode: options.accessMode,
           onceOnly: options.onceOnly,
           onAcceptAllInChat:
@@ -202,6 +204,212 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     return Array.from(container.querySelectorAll<HTMLButtonElement>('button[data-decision]'));
   }
 
+  describe('project rule preview', () => {
+    const button = () => container.querySelector<HTMLButtonElement>('.permission-rule-trigger')!;
+    const back = () => container.querySelector<HTMLButtonElement>('.permission-rule-back')!;
+    const body = () => container.querySelector<HTMLPreElement>('.permission-rule-pattern')!;
+    const displayed = '"src/a  [*][[]unit[]][?]\\t\\n\\u{202e} <img src=x> "';
+    async function mountPreview(read: () => Promise<string | null>, onceOnly = false) {
+      const onDecide = vi.fn(async () => ({ ok: true }));
+      const onAcceptAllInChat = vi.fn(async () => ({ ok: true }));
+      const onStop = vi.fn(async () => true);
+      const previewRule = vi.fn(read);
+      const feedback = { check: async () => true, deny: vi.fn(async () => ({ ok: true })) };
+      await act(async () => root.render(createElement(PermissionModal, {
+        request: REQUEST, feedback, onceOnly, previewRule, onDecide, onAcceptAllInChat, onStop,
+      })));
+      return { previewRule, onDecide, onAcceptAllInChat, onStop, feedback };
+    }
+    function press(key: string, options: KeyboardEventInit = {}) {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+      act(() => { document.activeElement!.dispatchEvent(event); });
+      return event.defaultPrevented;
+    }
+    function release(key: string) {
+      act(() => { window.dispatchEvent(new KeyboardEvent('keyup', { key })); });
+    }
+
+    it('opens only on intent, reads the complete quoted rule and keeps every decision out of the reader', async () => {
+      let resolve!: (value: string) => void;
+      const { previewRule, onDecide, onAcceptAllInChat, onStop, feedback } =
+        await mountPreview(() => new Promise<string>(done => { resolve = done; }));
+      expect(button().getAttribute('aria-keyshortcuts')).toBe('P');
+      for (const options of [{ repeat: true }, { isComposing: true }, { keyCode: 229 },
+        { ctrlKey: true }, { altKey: true }, { shiftKey: true }, { metaKey: true }]) press('p', options);
+      act(() => {
+        button().dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+        button().dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true }));
+      });
+      const selection = document.getSelection()!;
+      selection.selectAllChildren(container.querySelector('.permission-target')!);
+      press('p');
+      selection.removeAllRanges();
+      expect(previewRule).not.toHaveBeenCalled();
+      expect(press('p')).toBe(true);
+      release('p');
+      expect(container.textContent).toContain('Checking the current rule');
+      expect(document.activeElement).toBe(body());
+      expect(decisionButtons()).toEqual([]);
+      for (const key of ['a', 'c', 'y', 'n', 'Enter', ' ']) press(key);
+      press('g', { ctrlKey: true });
+      press('Escape', { repeat: true });
+      press('p', { repeat: true });
+      expect(press('Tab')).toBe(true);
+      expect(document.activeElement).toBe(back());
+      await act(async () => resolve(displayed));
+      expect(document.activeElement).toBe(back());
+      expect(previewRule).toHaveBeenCalledTimes(1);
+      expect(body().textContent).toBe(displayed);
+      expect(body().getAttribute('role')).toBe('region');
+      expect(container.querySelector('img')).toBeNull();
+      expect(container.textContent).not.toContain(REQUEST.target);
+      press('Tab', { shiftKey: true });
+      expect(document.activeElement).toBe(body());
+      Object.defineProperty(body(), 'scrollHeight', { value: 700 });
+      expect(press('End')).toBe(true);
+      expect(body().scrollTop).toBe(700);
+      expect(press('Home')).toBe(true);
+      expect(body().scrollTop).toBe(0);
+      for (const key of ['y', 'n', 'a', 'c', 'Enter', ' ']) press(key);
+      press('f', { ctrlKey: true });
+      expect(body().textContent).toBe(displayed);
+      expect(press('Escape')).toBe(true);
+      expect(document.activeElement).toBe(button());
+      expect(body()).toBeNull();
+      expect(container.textContent).not.toContain(displayed);
+      for (const key of ['a', 'c', 'y', 'n']) press(key);
+      release('Escape');
+      expect(onDecide).not.toHaveBeenCalled();
+      expect(onAcceptAllInChat).not.toHaveBeenCalled();
+      expect(onStop).not.toHaveBeenCalled();
+      expect(feedback.deny).not.toHaveBeenCalled();
+    });
+
+    it('retires a cancelled read before a second visit and clears its pattern on blur', async () => {
+      const pending: ((value: string) => void)[] = [];
+      const { onDecide } = await mountPreview(() => new Promise<string>(resolve => pending.push(resolve)));
+      act(() => button().click());
+      act(() => back().click());
+      expect(document.activeElement).toBe(button());
+      act(() => button().click());
+      await act(async () => pending[0]('"old"'));
+      expect(container.textContent).not.toContain('"old"');
+      await act(async () => pending[1](displayed));
+      expect(body().textContent).toBe(displayed);
+      act(() => { window.dispatchEvent(new Event('blur')); });
+      expect(container.textContent).not.toContain(displayed);
+      expect(container.textContent).toContain('Rule preview unavailable');
+      expect(decisionButtons()).toEqual([]);
+      press('p');
+      release('p');
+      expect(document.activeElement).toBe(button());
+      expect(onDecide).not.toHaveBeenCalled();
+    });
+
+    it.each(['failure', 'missing', 'malformed'])('offers only Back after a %s and never shows raw errors', async state => {
+      const { onDecide } = await mountPreview(async () => {
+        if (state === 'failure') throw Error('private host details');
+        return state === 'missing' ? null : 'private host details';
+      });
+      await act(async () => button().click());
+      expect(container.textContent).toContain('Rule preview unavailable');
+      expect(container.textContent).not.toContain('private host details');
+      expect(Array.from(container.querySelectorAll('button'))).toEqual([back()]);
+      press('a');
+      act(() => back().click());
+      expect(document.activeElement).toBe(button());
+      expect(onDecide).not.toHaveBeenCalled();
+    });
+
+    it('never previews a one-time request even if the host can offer feedback', async () => {
+      const { previewRule } = await mountPreview(async () => displayed, true);
+      expect(button()).toBeNull();
+      press('p');
+      expect(previewRule).not.toHaveBeenCalled();
+    });
+  });
+
+  it('starts at an overflowing target and tabs through the decisions without answering', () => {
+    const request: PermissionRequest = {
+      ...REQUEST, action: 'shell', target: "printf '  資料 🔎  '\n".repeat(90) + '[workdir: C:/project/dir]',
+    };
+    const height = vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
+      return this.classList.contains('permission-target') ? 1700 : 0;
+    });
+    try {
+      const { onDecide, onAcceptAllInChat } = render({ request });
+      const target = container.querySelector<HTMLElement>('.permission-target')!;
+      const press = (key: string, options: KeyboardEventInit = {}) => {
+        const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+        act(() => { document.activeElement!.dispatchEvent(event); });
+        return event.defaultPrevented;
+      };
+      expect(document.activeElement).toBe(target);
+      expect(target.textContent).toBe(request.target);
+      expect(target.getAttribute('aria-label')).toBe('Permission target');
+      expect(target.getAttribute('role')).toBe('region');
+      expect(target.tabIndex).toBe(0);
+      for (const modifier of [{ isComposing: true }, { keyCode: 229 }, { ctrlKey: true }, { shiftKey: true },
+        { altKey: true }, { metaKey: true }]) expect(press('End', modifier)).toBe(false);
+      expect(target.scrollTop).toBe(0);
+      expect(press('End')).toBe(true);
+      expect(target.scrollTop).toBeGreaterThan(0);
+      expect(press('Home')).toBe(true);
+      expect(target.scrollTop).toBe(0);
+      for (const key of ['Enter', ' ', 'a', 'y', 'c', 'Escape']) press(key, { repeat: true });
+      press('Tab', { shiftKey: true });
+      expect(document.activeElement).toBe(decisionButtons().at(-1));
+      press('Tab');
+      expect(document.activeElement).toBe(target);
+      press('Tab');
+      expect(document.activeElement).toBe(decisionButtons()[0]);
+      press('Tab', { shiftKey: true });
+      expect(document.activeElement).toBe(target);
+      press('End');
+      render({ request: { ...request, id: 'next' } });
+      expect(target.isConnected).toBe(false);
+      expect(document.activeElement).toBe(container.querySelector('.permission-target'));
+      expect(document.activeElement?.scrollTop).toBe(0);
+      expect(onDecide).not.toHaveBeenCalled();
+      expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    } finally {
+      height.mockRestore();
+    }
+  });
+
+  it('adds the wrapped path before a file proposal and leaves resize focus with the reader', () => {
+    let clipped = false;
+    const height = vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
+      return clipped && this.classList.contains('permission-target') ? 420 : 0;
+    });
+    try {
+      const request = { ...REQUEST, description: 'Proposed file change · Write file\n+ content' };
+      const { onDecide } = render({ request });
+      const target = container.querySelector<HTMLElement>('.permission-target')!;
+      const body = container.querySelector('pre')!;
+      expect(target.hasAttribute('tabindex')).toBe(false);
+      expect(document.activeElement).toBe(body);
+      clipped = true;
+      act(() => { window.dispatchEvent(new Event('resize')); });
+      expect(document.activeElement).toBe(body);
+      expect(target.tabIndex).toBe(0);
+      act(() => { body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, shiftKey: true })); });
+      expect(document.activeElement).toBe(target);
+      clipped = false;
+      act(() => { window.dispatchEvent(new Event('resize')); });
+      expect(target.getAttribute('tabindex')).toBe('-1');
+      expect(document.activeElement).toBe(target);
+      key('Tab');
+      expect(document.activeElement).toBe(body);
+      act(() => { window.dispatchEvent(new Event('resize')); });
+      expect(target.hasAttribute('tabindex')).toBe(false);
+      expect(document.activeElement).toBe(body);
+      expect(onDecide).not.toHaveBeenCalled();
+    } finally {
+      height.mockRestore();
+    }
+  });
+
   it('describes an MCP action and its preview without changing the policy target or decisions', () => {
     const request: PermissionRequest = {
       ...REQUEST, action: 'mcp', target: 'Docs_search',
@@ -294,6 +502,26 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     expect(container.querySelector('#permission-preview')?.textContent).toBe('Ordinary details');
     expect(container.textContent).not.toContain('bill separately');
     expect(container.textContent).toContain('Always allow for this target.');
+  });
+
+  it('announces the requesting chat and project even with a one-time review pending', async () => {
+    const originLabel = 'Background chat #abcd…000002 · Another project';
+    const request: PermissionRequest = {
+      ...REQUEST, action: 'read', target: 'history://calls/previous', description: 'Review the requested text',
+    };
+    const { onDecide, onAcceptAllInChat } = render({ originLabel, request });
+    const panel = container.querySelector('[role="alertdialog"]')!;
+    expect(panel.getAttribute('aria-describedby')).toContain('permission-desc');
+    expect(panel.querySelector('#permission-desc #permission-origin')?.textContent).toBe(originLabel);
+    expect(decisionButtons().map(b => b.dataset.decision)).toEqual(['allow', 'deny']);
+    expect(document.activeElement).toBe(decisionButtons()[0]);
+    await act(async () => { key('a'); key('c'); });
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    expect(onDecide).not.toHaveBeenCalled();
+    await act(async () => key('Escape'));
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
+    expect(panel.querySelector('#permission-origin')?.textContent).toBe(originLabel);
+    expect(decisionButtons().every(b => b.disabled)).toBe(true);
   });
 
   it('renders Deny / Allow once / Always allow / Accept all in a sensible order with access context', () => {

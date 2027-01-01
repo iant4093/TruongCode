@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import type { PendingQuestion } from '../contract';
 import { CHILD_SESSION_ID, MESSAGE_ID, NOW, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
@@ -118,6 +119,187 @@ afterEach(() => {
   expect(JSON.stringify(localStorage)).not.toMatch(/North|UNTRUSTED|locations\.find/);
   expect(host.invoke.mock.calls.some(([name]) => ['cancel_turn', 'stop_session_turn', 'send_prompt'].includes(name))).toBe(false);
   localStorage.clear();
+});
+
+describe('MCP form and composer visibility', () => {
+  function layout() {
+    const holder = get('.composer-dock');
+    const field = container.querySelector<HTMLTextAreaElement>('textarea.composer-input')!;
+    const transcript = get('.workbench-scroll');
+    const view = { height: 450, inputHeight: 42, resized: () => {}, inputResized: () => {} };
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: () => void) {}
+      observe(node: HTMLElement) {
+        if (node === holder) view.resized = this.callback;
+        if (node === field) view.inputResized = this.callback;
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    vi.spyOn(holder, 'offsetWidth', 'get').mockReturnValue(500);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === holder) return new DOMRect(0, 140, 600, view.height);
+      const top = 140 - holder.scrollTop * 1.2;
+      if (this === field) return new DOMRect(2, top + 476, 580, view.inputHeight);
+      if (this.matches('.question-dock')) return new DOMRect(2, top + 10, 580, 430);
+      if (this.matches('.mcp-form-source')) return new DOMRect(6, top + 44, 540, 60);
+      if (this.matches('.question-step')) return new DOMRect(6, top + 140, 36, 30);
+      return new DOMRect();
+    });
+    transcript.scrollTop = 122;
+    return { holder, field, transcript, view };
+  }
+
+  it('keeps an active draft visible, then restores the trusted source when focus returns to the form', async () => {
+    const { holder, field, transcript } = layout();
+    await act(async () => {
+      field.focus();
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'An unrelated draft');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.setSelectionRange(3, 8, 'backward');
+    });
+    await ask();
+    expect(document.activeElement).toBe(field);
+    expect(field.getBoundingClientRect().bottom).toBeLessThanOrEqual(590);
+    const pane = get('.question-panes');
+    pane.scrollTop = 83;
+    holder.scrollTop = 120;
+    const tab = get('.question-step');
+    await act(async () => tab.focus());
+    expect(document.activeElement).toBe(tab);
+    expect(get('.question-dock').getBoundingClientRect().top).toBeGreaterThanOrEqual(140);
+    expect(get('.mcp-form-source').getBoundingClientRect().top).toBeGreaterThanOrEqual(140);
+    expect(get('.question-dock').getBoundingClientRect().bottom).toBeLessThanOrEqual(590);
+    await act(async () => field.focus());
+    expect(field.getBoundingClientRect().bottom).toBeLessThanOrEqual(590);
+    expect(field.value).toBe('An unrelated draft');
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([3, 8, 'backward']);
+    expect(pane.scrollTop).toBe(83);
+    expect(transcript.scrollTop).toBe(122);
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+  });
+
+  it('resizes only for the focused owner and retires its measurements after replacement', async () => {
+    const { holder, field, view, transcript } = layout();
+    view.height = 650;
+    await ask();
+    await act(async () => field.focus());
+    expect(holder.scrollTop).toBe(0);
+    view.height = 450;
+    await act(async () => view.resized());
+    expect(field.getBoundingClientRect().bottom).toBeLessThanOrEqual(590);
+    const stale = view.resized;
+    await ask({ ...form, mcp: { ...form.mcp!, tool: 'changed' } });
+    expect(get('.mcp-form-notice').textContent).toContain('changed');
+    holder.scrollTop = 0;
+    await act(async () => { field.focus(); stale(); });
+    expect(holder.scrollTop).toBe(0);
+    expect(transcript.scrollTop).toBe(122);
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+  });
+
+  it('tracks a growing input and the warning at a height where only part of the form fits', async () => {
+    const { holder, field, view } = layout();
+    await ask();
+    await act(async () => field.focus());
+    view.inputHeight = 211;
+    await act(async () => view.inputResized());
+    expect(field.getBoundingClientRect().bottom).toBeLessThanOrEqual(590);
+    expect(field.getBoundingClientRect().top).toBeGreaterThanOrEqual(140);
+    view.height = 210;
+    holder.scrollTop = 160;
+    const tab = get('.question-step');
+    await act(async () => tab.focus());
+    expect(document.activeElement).toBe(tab);
+    expect(get('.mcp-form-source').getBoundingClientRect().top).toBeGreaterThanOrEqual(140);
+    expect(tab.getBoundingClientRect().bottom).toBeLessThanOrEqual(350);
+    expect(get('.question-dock input:checked')).toBeNull();
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+  });
+});
+
+describe('Question field menu ownership', () => {
+  afterEach(() => act(() => hideContextMenu()));
+
+  async function open(field: HTMLTextAreaElement) {
+    await act(async () => {
+      field.focus();
+      field.setSelectionRange(1, 4, 'backward');
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    const menu = getContextMenuRequest()!;
+    expect(menu.anchor).toBe(field);
+    expect(menu.menuId).toBe('edit-context-menu');
+    expect(document.getElementById('edit-context-menu')).not.toBeNull();
+    return menu;
+  }
+
+  it.each(['local', 'MCP', 'conflict'])('closes the retired %s menu but keeps it on exact replay', async (kind) => {
+    const { mcp, ...question } = form;
+    const request = kind === 'local' ? question : form;
+    await ask(request);
+    await type('North');
+    const field = input();
+    const current = await open(field);
+    await ask({ ...request });
+    expect(getContextMenuRequest()?.id).toBe(current.id);
+    expect(input()).toBe(field);
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 4, 'backward']);
+    if (kind === 'conflict') {
+      await ask({ ...form, mcp: { ...mcp!, tool: 'other' } });
+      expect(get('.mcp-form-notice').textContent).toContain('changed');
+    } else {
+      await emit({ id: form.id, status: 'cancelled' }, 'question-resolved');
+    }
+    expect(field.isConnected).toBe(false);
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.getElementById('edit-context-menu')).toBeNull();
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+  });
+
+  it('does not close a composer menu when the pending question disappears', async () => {
+    await ask();
+    const field = container.querySelector<HTMLTextAreaElement>('textarea.composer-input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Unrelated draft');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const current = await open(field);
+    await emit({ id: form.id, status: 'cancelled' }, 'question-resolved');
+    expect(getContextMenuRequest()?.id).toBe(current.id);
+    expect(getContextMenuRequest()?.anchor).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+      .toEqual(['Unrelated draft', 1, 4, 'backward']);
+  });
+
+  it('ignores a retired Select All even when a replacement has the same value and selection', async () => {
+    await ask();
+    await type('North');
+    const old = input();
+    const previous = await open(old);
+    const stale = previous.sections.flatMap(section => section.items)
+      .find(item => item.id === previous.textActions?.selectAll)!;
+    await ask({ ...form, id: 'replacement', call_id: 'another-call' });
+    await emit({ id: form.id, status: 'cancelled' }, 'question-resolved');
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.activeElement).toBe(get('.mcp-form-source'));
+    expect(input()).not.toBe(old);
+    expect(input().value).toBe('');
+    await type('North');
+    const current = await open(input());
+    const focus = document.activeElement;
+    await act(async () => { await stale.onSelect(); previous.restoreFocus?.(); });
+    expect(getContextMenuRequest()?.id).toBe(current.id);
+    expect(document.activeElement).toBe(focus);
+    expect([input().value, input().selectionStart, input().selectionEnd, input().selectionDirection])
+      .toEqual(['North', 1, 4, 'backward']);
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+  });
 });
 
 describe('MCP form disclosure and sharing', () => {
@@ -287,6 +469,27 @@ describe('MCP owner transitions', () => {
     expect(get('.question-dock input:checked')).toBeNull();
     await click('.question-back');
     expect(input().value).toBe('  North  ');
+  });
+
+  it('exposes Open chat as an explicit native Tab stop without intercepting either direction', async () => {
+    await ask({ ...form, session_id: child.id });
+    await switchTo(other.id);
+    privateSurface();
+    const back = get('.mcp-form-notice button');
+    expect(back.getAttribute('tabindex')).toBe('0');
+    host.invoke.mockClear();
+    await act(async () => {
+      back.focus();
+      expect(document.activeElement).toBe(back);
+      for (const shiftKey of [false, true]) {
+        const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+        back.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(false);
+      }
+    });
+    expect(host.invoke.mock.calls.some(([name]) => ['open_session_anywhere', 'load_session'].includes(name))).toBe(false);
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
   });
 
   it('allows the verified active child and never shows its answers on a different chat', async () => {

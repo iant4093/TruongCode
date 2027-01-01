@@ -741,7 +741,7 @@ pub struct McpArgs {
     pub command: McpCommand,
 }
 
-/// `opencode-rs mcp auth [server] [--no-browser] [--timeout <seconds>]`.
+/// `opencode-rs mcp auth [server] [--no-browser] [--paste-redirect] [--timeout <seconds>]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct McpAuthArgs {
     /// Global Streamable HTTP server name. Omit on a terminal to choose one.
@@ -749,6 +749,9 @@ pub struct McpAuthArgs {
     /// Print the authorization URL and wait instead of opening the system browser.
     #[arg(long)]
     pub no_browser: bool,
+    /// Open the link on another device and paste the resulting loopback URL privately here (terminal only).
+    #[arg(long)]
+    pub paste_redirect: bool,
     /// Seconds to wait for the browser callback before timing out (default 300).
     #[arg(long, value_name = "SECONDS", default_value_t = 300)]
     pub timeout: u64,

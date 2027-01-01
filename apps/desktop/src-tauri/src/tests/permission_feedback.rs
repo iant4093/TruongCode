@@ -359,3 +359,80 @@ async fn plain_read_denial_keeps_the_next_request_for_review() {
     deny_pair("read", false).await;
     deny_pair("list", false).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_rule_preview_requires_the_exact_live_tool_and_never_replies_to_it() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(write_tool_turn(
+        "draft.txt",
+        "must not run",
+    ))])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&runtime));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let settings = WebviewWindowBuilder::new(&app, "settings", Default::default())
+        .build()
+        .unwrap();
+    let session = runtime.send_prompt("test review").await.unwrap().session_id;
+    let owner = session.to_string();
+    let id = requested(&sink).await;
+    let displayed = runtime.pending_permissions().await.pop().unwrap();
+    let command = "preview_permission_rule";
+    let args = json!({"requestId":id,"sessionId":session,"action":displayed.action,"target":displayed.target});
+    let pattern = opencode_core::permission::engine::allow_always_pattern(&displayed.target);
+    let expected = Ok(json!(format!("{pattern:?}")));
+    assert!(invoke_ipc(&settings, command, args.clone()).is_err());
+    for _ in 0..2 {
+        assert_eq!(invoke_ipc(&main, command, args.clone()), expected);
+        assert!(runtime.check_permission_pending(&id).await.unwrap());
+    }
+    for (key, value) in [
+        ("requestId", json!(Uuid::new_v4())),
+        ("requestId", json!("missing")),
+        ("sessionId", json!(Uuid::new_v4())),
+        ("sessionId", json!(session.simple().to_string())),
+        ("action", json!("read")),
+        ("target", json!("ignored")),
+        ("target", json!("[hidden]")),
+    ] {
+        let mut other = args.clone();
+        other[key] = value;
+        assert_eq!(invoke_ipc(&main, command, other), Ok(Value::Null));
+    }
+    let visible = std::cell::Cell::new(true);
+    assert!(runtime
+        .preview_permission_rule(&id, &owner, displayed.action, &displayed.target, || visible
+            .replace(false))
+        .await
+        .is_none());
+    runtime.new_session().await.unwrap();
+    assert_eq!(invoke_ipc(&main, command, args.clone()), Ok(Value::Null));
+    runtime.load_session(&owner).await.unwrap();
+    assert_eq!(invoke_ipc(&main, command, args.clone()), expected);
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("unused", "draft.txt")
+        .unwrap();
+    assert_eq!(invoke_ipc(&main, command, args.clone()), Ok(Value::Null));
+    assert!(runtime.check_permission_pending(&id).await.unwrap());
+    assert!(runtime.cancel_turn().await.unwrap());
+    assert_eq!(invoke_ipc(&main, command, args), Ok(Value::Null));
+    assert!(matches!(
+        wait_for_turn_finished(&sink, session, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Cancelled,
+            ..
+        }
+    ));
+    assert!(!fixture.workspace.join("draft.txt").exists());
+    assert_eq!(non_title_requests(&provider).len(), 1);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

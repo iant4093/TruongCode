@@ -1,7 +1,7 @@
 //! Optional navigation hints for failed workspace edits. Receipts contain
 //! line ranges, never a copy of the file. No read or extra prompt is made.
 use super::matching::normalize_for_match;
-use crate::file_io::SourceVersion;
+use crate::file_io::{HintVersion, SourceVersion};
 use crate::path_guard::{protected_component, DenyFilter, GuardedPath};
 use opencode_core::{PermissionAction, ToolContext, ToolError, ToolOutput};
 use std::collections::VecDeque;
@@ -15,11 +15,20 @@ mod preflight;
 
 type Lookup = dyn Fn(&str, Uuid, Uuid, &str) -> Option<String> + Send + Sync;
 
-/// The most recent complete page per file, scoped to one runtime.
+type WriteLookup = dyn Fn(&str, Uuid, Uuid, &str, &str) -> Option<String> + Send + Sync;
+
+#[derive(Clone)]
+enum Receipt {
+    Read(Uuid, String, HintVersion),
+    Write(Uuid, String, String, HintVersion),
+}
+
+/// The most recent visible page or verified write per file, scoped to one runtime.
 #[derive(Clone, Default)]
 pub struct ReadPages {
     pages: Arc<Mutex<VecDeque<Page>>>,
     lookup: Option<Arc<Lookup>>,
+    written: Option<Arc<WriteLookup>>,
 }
 
 impl std::fmt::Debug for ReadPages {
@@ -33,7 +42,7 @@ struct Page {
     target: GuardedPath,
     hash: String,
     lines: Range<usize>,
-    receipt: Option<(Uuid, String, SourceVersion)>,
+    receipt: Option<Receipt>,
 }
 
 impl ReadPages {
@@ -46,6 +55,54 @@ impl ReadPages {
             lookup: Some(Arc::new(lookup)),
             ..Self::default()
         }
+    }
+
+    /// Resolve a previously approved write in this same conversation.
+    pub fn with_writes(
+        mut self,
+        lookup: impl Fn(&str, Uuid, Uuid, &str, &str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.written = Some(Arc::new(lookup));
+        self
+    }
+
+    pub(crate) async fn record_write(
+        &self,
+        ctx: &ToolContext,
+        target: GuardedPath,
+        hash: String,
+        path: &str,
+        len: usize,
+    ) {
+        if self.written.is_none()
+            || ctx.call_id.is_empty()
+            || ctx.call_id.len() > 512
+            || path.len() > 4096
+        {
+            return;
+        }
+        let Some(version) = tokio::fs::symlink_metadata(&target.canonical)
+            .await
+            .ok()
+            .filter(|meta| meta.len() == len as u64)
+            .and_then(|meta| HintVersion::from_metadata(&meta))
+        else {
+            return;
+        };
+        // A write is not a read page. Never suggest snippets or line numbers
+        // from the write, even after an ordinary edit approval.
+        self.remember(
+            ctx,
+            target,
+            hash,
+            0..0,
+            Some(Receipt::Write(
+                ctx.message_id,
+                ctx.call_id.clone(),
+                path.to_owned(),
+                version,
+            )),
+        );
     }
 
     pub(crate) fn record(
@@ -68,13 +125,41 @@ impl ReadPages {
         ) else {
             return;
         };
-        if first == 0
-            || count == 0
-            || [&target.logical, &target.canonical].iter().any(|path| {
-                path.iter()
-                    .any(|p| p.to_str().is_none_or(protected_component))
+        if first == 0 || count == 0 {
+            return;
+        }
+        let receipt = version
+            .hint_version()
+            .filter(|_| {
+                first == 1
+                    && number("total_lines") == Some(count)
+                    && !output.truncated
+                    && self.lookup.is_some()
+                    && !ctx.call_id.is_empty()
+                    && ctx.call_id.len() <= 512
             })
-        {
+            .map(|version| Receipt::Read(ctx.message_id, ctx.call_id.clone(), version));
+        self.remember(
+            ctx,
+            target,
+            hash,
+            first..first.saturating_add(count),
+            receipt,
+        );
+    }
+
+    fn remember(
+        &self,
+        ctx: &ToolContext,
+        target: GuardedPath,
+        hash: String,
+        lines: Range<usize>,
+        receipt: Option<Receipt>,
+    ) {
+        if [&target.logical, &target.canonical].iter().any(|path| {
+            path.iter()
+                .any(|p| p.to_str().is_none_or(protected_component))
+        }) {
             return;
         }
         if let Ok(mut pages) = self.pages.lock() {
@@ -86,14 +171,8 @@ impl ReadPages {
                 owner: ctx.session_id,
                 target,
                 hash,
-                lines: first..first.saturating_add(count),
-                receipt: (first == 1
-                    && number("total_lines") == Some(count)
-                    && !output.truncated
-                    && self.lookup.is_some()
-                    && !ctx.call_id.is_empty()
-                    && ctx.call_id.len() <= 512)
-                    .then(|| (ctx.message_id, ctx.call_id.clone(), version)),
+                lines,
+                receipt,
             });
         }
     }

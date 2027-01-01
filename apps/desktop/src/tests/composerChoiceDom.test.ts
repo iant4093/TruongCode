@@ -856,6 +856,75 @@ describe('verified MCP skill mentions', () => {
     unchanged();
   });
 
+  it.each(['field', 'window', 'visibility'])('keeps an interrupted skill lookup paused on %s blur until a deliberate retry', async reason => {
+    let resolve!: (value: typeof listing) => void;
+    const list = mock().mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    const { input, key, host, focusEnd, selected, unchanged, onChange } = mount(options);
+    const popup = () => host.querySelector('.composer-popup')?.textContent;
+    expect(popup()).toContain('Checking available skills');
+    act(() => {
+      if (reason === 'field') input.blur();
+      if (reason === 'window') window.dispatchEvent(new Event('blur'));
+      if (reason === 'visibility') document.dispatchEvent(new Event('visibilitychange'));
+    });
+    act(() => input.focus());
+    expect(popup()).toContain('Skill search paused');
+    await act(async () => resolve(listing));
+    act(() => input.blur());
+    act(() => input.focus());
+    expect(list).toHaveBeenCalledExactlyOnceWith('/work');
+    expect(popup()).toContain('Press Esc to keep it as text');
+    expect(selected()).toBeNull();
+    expect(key('Tab')).toBe(true);
+    expect(key('Enter')).toBe(true);
+    expect(key('Enter', { repeat: true })).toBe(true);
+    expect(key('Enter', { isComposing: true })).toBe(false);
+    expect(key('Enter', { shiftKey: true })).toBe(false);
+    unchanged();
+    focusEnd();
+    await settle();
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(selected()?.dataset.skillId).toBe(item.id);
+    expect(key('Enter')).toBe(true);
+    await settle();
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(onChange.mock.calls[0][0]).toBe('Check @docs:release ');
+  });
+
+  it.each(['editor', 'caret', 'edit'])('drops a paused skill lookup after a change in %s', reason => {
+    const list = mock().mockReturnValue(new Promise(() => {}));
+    const { input, field, host, refresh, key, onSend } = mount(options);
+    act(() => input.blur());
+    expect(host.textContent).toContain('Skill search paused');
+    if (reason === 'editor') refresh({ fileMentionOwner: 'other' });
+    if (reason === 'edit') refresh({ value: 'Plain text' });
+    act(() => field().focus());
+    if (reason === 'caret') {
+      key('Home');
+      act(() => {
+        field().setSelectionRange(0, 0);
+        field().dispatchEvent(new KeyboardEvent('keyup', { key: 'Home', bubbles: true }));
+      });
+    }
+    expect(host.textContent).not.toContain('Skill search paused');
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(key('Enter')).toBe(true);
+    expect(onSend).toHaveBeenCalledOnce();
+  });
+
+  it('leaves completed empty skill lookups available for literal input after focus returns', async () => {
+    const list = mock().mockResolvedValue({ ...listing, items: [] });
+    const { input, host, key, onSend } = mount(options);
+    await settle();
+    act(() => window.dispatchEvent(new Event('blur')));
+    act(() => input.blur());
+    act(() => input.focus());
+    expect(list).toHaveBeenCalledExactlyOnceWith('/work');
+    expect(host.textContent).not.toContain('Skill search paused');
+    expect(key('Enter')).toBe(true);
+    expect(onSend).toHaveBeenCalledOnce();
+  });
+
   it('only reopens remote suggestions after a paired caret movement in the active editor', async () => {
     const list = mock();
     const prefix = 'Check @docs:rel';

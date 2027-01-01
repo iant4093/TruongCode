@@ -2203,6 +2203,9 @@ impl AppState {
         decision: opencode_core::permission::PermissionDecision,
     ) -> Vec<Effect> {
         use opencode_core::permission::{engine::requires_one_time_consent, PermissionDecision};
+        if self.previewing_rule() {
+            return Vec::new();
+        }
         let Some(modal) = self
             .pending_permission
             .as_ref()
