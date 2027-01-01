@@ -560,6 +560,9 @@ import { SessionChipPreview } from './components/SessionChipPreview';
 import { timelineFamily, TimelineDisclosures } from './lib/timelineDisclosure';
 import { DETAIL_KEYS, timelineDetail } from './lib/timelineDetail';
 import { useMcpAppViews } from './lib/mcpAppViews';
+import { attachAppContext, useMcpAppReview } from './lib/mcpAppReview';
+import { McpAppReview } from './components/McpAppReview';
+import { resolveMcpAppRequest, type McpAppDetails } from './contract';
 import {
   WindowsCaptionButtons,
   runCaptionKey,
@@ -27557,7 +27560,49 @@ export function App() {
   const previewTurn = !board.busy && !workerParent && !state.workspaceBusy &&
     state.settingsOverview?.mcp_app_views !== false && !state.settingsOverview?.mcp_app_views_blocked
     ? turns.at(-1) : undefined;
-  const appViews = useMcpAppViews(board.workspacePath, board.activeSessionId, previewTurn);
+  const offeredViews = useMcpAppViews(board.workspacePath, board.activeSessionId, previewTurn);
+  const { views: appViews, requests: appRequests } = useMcpAppReview(offeredViews,
+    JSON.stringify([state.composerOwner, state.preferences.activeTabId, board.activeSession?.created_at,
+      board.mode, board.agent, board.modelId]));
+  function appReviewAvailable(s: AppState) {
+    return primaryComposerAvailable(s) && !displayTransitionLocked(s) && !s.shellMode && !s.sendingTurnId &&
+      !s.resyncing && !s.board.busy && !s.forkRequest && s.historyCursor === null &&
+      !s.fast && !s.mcpBinding && !s.secretReview && !s.secretEditor && !s.setupFromComposer &&
+      !s.workspaceBusy && !s.pendingSessionId && !isUpdateInFlight(s.update.phase);
+  }
+  function appReviewMatches(details: McpAppDetails) {
+    const cur = ref.current;
+    return appReviewAvailable(cur) && sameDraftEditor(state) &&
+      details.session_id === cur.board.activeSessionId && details.agent === cur.board.agent &&
+      details.mode === cur.board.mode && details.model === cur.board.modelId;
+  }
+  async function approveAppRequest(details: McpAppDetails, include?: McpAppDetails) {
+    if (!appReviewMatches(details) || !canSendWithAgent(ref.current)) return;
+    const clearToReview = () => visibleHoldEditor(ref.current) && !pendingDraft.current &&
+      !sendInFlightRef.current && !mcpPromptBusyRef.current &&
+      !document.querySelector('.followup-queue-edit-input, .dictation-status');
+    if (!clearToReview()) {
+      pushToast('error', 'Finish the current edit and return to this chat to review the app request.');
+      return;
+    }
+    if (!details.context) {
+      if (include && (!include.context || include.view_id !== details.view_id || !appReviewMatches(include))) return;
+      await resolveMcpAppRequest(details.id, 'send', include?.id);
+      return;
+    }
+    const start = ref.current;
+    const staged = attachAppContext(start.pendingAttachments, details);
+    if (staged.errors.length) {
+      pushToast('error', staged.errors[0]);
+      return;
+    }
+    await resolveMcpAppRequest(details.id, 'attach');
+    if (!appReviewMatches(details) || !clearToReview() || !sameSubmission(start, ref.current)) {
+      pushToast('error', 'The draft changed. App context was not added.');
+      return;
+    }
+    handleAttachmentsChange(staged.attachments);
+  }
   const telemetry = useMemo(() => totalUsage(turns), [turns]);
   const diagnosticsCount = useMemo(() => countDiagnostics(board.diagnostics), [board.diagnostics]);
   const permissionRequest = currentPermission(board.permissions);
@@ -30784,6 +30829,12 @@ export function App() {
                 transfer={transferSavedDraft}
               />
             )}
+            {appRequests.map((request) => (
+              <McpAppReview key={request.id} request={request}
+                related={request.context ? undefined : appRequests.find(other => other.context)}
+                available={appReviewAvailable(state)} canApprove={appReviewMatches}
+                approve={approveAppRequest} onError={onAttachErrorStable} />
+            ))}
             {state.shellMode && board.activeSessionId ? (
               <ShellComposer
                 key={JSON.stringify([board.workspacePath, board.activeSessionId, board.activeSession?.created_at,

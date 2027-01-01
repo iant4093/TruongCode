@@ -17,6 +17,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod requests;
+pub(crate) mod review;
+
 const LIFETIME: Duration = Duration::from_secs(10 * 60);
 const EXPIRED: &str = "This MCP App preview is no longer available. Run the tool again.";
 
@@ -321,6 +324,16 @@ impl AppRuntime {
         session: Uuid,
         id: Uuid,
     ) -> Result<(), String> {
+        self.open_app_preview(app, session, id, None).await
+    }
+
+    pub(crate) async fn open_app_preview<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        session: Uuid,
+        id: Uuid,
+        notices: Option<tauri::ipc::Channel<review::Notice>>,
+    ) -> Result<(), String> {
         let owner = self.preview_owner(session).await.ok_or(EXPIRED)?;
         let _flight = owner
             .opening
@@ -355,7 +368,8 @@ impl AppRuntime {
         {
             return Err(EXPIRED.into());
         }
-        let label = mcp_view::show(
+        let review = notices.map(|channel| review::Review::new(self, &owner, link, channel));
+        let label = mcp_view::open(
             app,
             mcp_view::Payload {
                 html: document.html,
@@ -363,6 +377,7 @@ impl AppRuntime {
                 result: document.result,
             },
             &|| owner.current(self),
+            review,
         )?;
         let mut state = self.inner.lock().await;
         let handle = app.clone();

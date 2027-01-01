@@ -26,7 +26,7 @@ import type {
 import {
   CANCELLED_TOOL_OUTCOME,
   countDiagnostics,
-  UNKNOWN_TOOL_OUTCOME,
+  unknownToolOutcome,
   todoProgress,
   type ToolStepView,
 } from '../lib/ledger';
@@ -231,7 +231,8 @@ function InspectorImpl({
     ? readRequestLabel(tool, textActions.workspace, timelineTargets(tool, textActions.workspace).file) : undefined;
   const workspace = open && showReadRequests ? textActions?.workspace : undefined;
   const patch = useMemo(() => tool && patchCallSummary(tool, workspace), [tool, workspace]);
-  const summary = request?.label ?? patch?.label ?? (tool ? summarizeToolCall(tool.name, tool.arguments) : '');
+  const summary = tool && !tool.conflictingResults
+    ? request?.label ?? patch?.label ?? summarizeToolCall(tool.name, tool.arguments) : '';
   const durationLabel = tool
     ? tool.durationMs !== null
       ? formatDuration(tool.durationMs)
@@ -241,7 +242,7 @@ function InspectorImpl({
     : '';
   const plan = todoSummary ?? todoProgress(todos);
   const planPercent = plan.total > 0 ? Math.round((plan.done / plan.total) * 100) : 0;
-  const effectiveTab: InspectorPane = tab === 'diff' && !hasDiff ? 'output' : tab;
+  const effectiveTab: InspectorPane = tool?.conflictingResults || (tab === 'diff' && !hasDiff) ? 'output' : tab;
   const files = useInspectorFiles(tool, open ? textActions : undefined, body, effectiveTab, setTab, diffJump);
 
   // Pick a sensible default tab for the selected step; switch to Diff as soon
@@ -308,7 +309,7 @@ function InspectorImpl({
                 )}
               </div>
 
-              <div
+              {!tool.conflictingResults && <div
                 className="segmented-control inspector-tabs"
                 role="group"
                 aria-label="Inspector view"
@@ -339,9 +340,9 @@ function InspectorImpl({
                 >
                   Arguments
                 </button>
-              </div>
+              </div>}
 
-              {open && textActions && <InspectorFind actions={textActions} tool={tool}
+              {open && !tool.conflictingResults && textActions && <InspectorFind actions={textActions} tool={tool}
                 pane={effectiveTab} body={body} keys={toolKeys} />}
               {effectiveTab === 'diff' && files.patch && files.count > 1 && (
                 <div className="inspector-patch-nav" data-inspector-files role="group" aria-label="Files in this patch"
@@ -373,7 +374,7 @@ function InspectorImpl({
                 ) : effectiveTab === 'arguments' ? (
                   <pre className="inspector-code mono">{tool.argumentsText}</pre>
                 ) : tool.status === 'unknown' ? (
-                  <div className="inspector-state">{UNKNOWN_TOOL_OUTCOME}</div>
+                  <div className="inspector-state">{unknownToolOutcome(tool)}</div>
                 ) : cancelled ? (
                   <div className="inspector-state">{CANCELLED_TOOL_OUTCOME}</div>
                 ) : tool.status === 'running' ? (

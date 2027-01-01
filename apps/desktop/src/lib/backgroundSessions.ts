@@ -409,7 +409,9 @@ function mergeTurn(
       const tool = persisted.tools[i];
       if (tool.changeChecked) checked.add(tool.callId);
       const current = liveTools.get(calls.key(tool));
-      if (!current || current.name !== tool.name ||
+      // A prior live diff or cancellation cannot resolve competing
+      // receipts for a single ID in the saved batch.
+      if (tool.conflictingResults || !current || current.conflictingResults || current.name !== tool.name ||
           (current.resultId && (current.resultId !== tool.resultId || current.messageId !== tool.messageId)) ||
           (live.request?.id && persisted.request?.id && live.request.id !== persisted.request.id)) continue;
       // Never lend an old diff or cancellation to a rekeyed call. The

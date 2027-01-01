@@ -3503,6 +3503,7 @@ fn render_tool_card(
             }
             None => " · running".to_owned(),
         },
+        ToolStatus::Unknown if card.conflicting_call => " · Shared ID, outcome unknown".to_owned(),
         ToolStatus::Unknown => " · Outcome unknown".to_owned(),
         ToolStatus::Cancelled => {
             let mut label = " · cancelled".to_owned();
@@ -3720,7 +3721,11 @@ fn render_tool_card(
     if card.status == ToolStatus::Unknown {
         out.push(Line::styled(
             clip_tool_label(
-                "    No result is available. Check the current state before retrying.",
+                if card.conflicting_call {
+                    "    Different calls shared an ID. Check the current state before retrying."
+                } else {
+                    "    No result is available. Check the current state before retrying."
+                },
                 width,
                 ascii,
             ),

@@ -14,7 +14,7 @@ import { readRequestLabel } from '../lib/toolRead';
 import { patchCallSummary } from '../lib/toolPatchSummary';
 import { fileTargetLabel, type FileNavigation } from '../lib/fileNavigation';
 import { useTimelineDisclosure, type DisclosureControls } from '../lib/timelineDisclosure';
-import { CANCELLED_TOOL_OUTCOME, UNKNOWN_TOOL_OUTCOME, visibleToolRows, type TurnView, type ToolStepView } from '../lib/ledger';
+import { CANCELLED_TOOL_OUTCOME, unknownToolOutcome, visibleToolRows, type TurnView, type ToolStepView } from '../lib/ledger';
 import type { Placement } from '../lib/timelineDetail';
 import { newestDiffTool, summarizeTools } from '../lib/toolSummary';
 import { pinnedToolHeading, revealFocusedTool } from '../lib/toolTimelinePosition';
@@ -81,6 +81,7 @@ export function ToolTimeline({
     if (!appViews?.length || !navigation?.sessionId) return undefined;
     const matches = new Map<ToolStepView, McpAppLink>();
     for (const tool of tools) {
+      if (tool.conflictingResults) continue;
       const link = matchingView(appViews, navigation.sessionId, tool, allTools);
       if (link) matches.set(tool, link);
     }
@@ -126,6 +127,7 @@ export function ToolTimeline({
     // A collapsed group exposes only the source of the selected diff.
     // Never substitute an earlier file if that change is unavailable.
     for (const tool of open ? tools : latest ? [latest] : []) {
+      if (tool.conflictingResults) continue;
       const workspace = navigation?.sessionId && tool.callId && !repeated.has(tool.callId)
         ? navigation.workspace : undefined;
       // An ambiguous row or inactive transcript gets a generic patch
@@ -228,7 +230,7 @@ export function ToolTimeline({
             const { file, change, choices, patch } = targets.get(tool) ?? {};
             const request = patch ?? (navigation?.showReadRequests && file
               ? readRequestLabel(tool, navigation.workspace, file) : undefined);
-            const callSummary = request?.label ?? summarizeToolCall(tool.name, tool.arguments);
+            const callSummary = tool.conflictingResults ? '' : request?.label ?? summarizeToolCall(tool.name, tool.arguments);
             const selected = selectedTool ? selectedTool === tool : selectedCallId === tool.callId;
             const cancelled = tool.status === 'cancelled';
             const workerRunning = tool.status === 'completed' && activeLaunches?.has(tool);
@@ -307,7 +309,7 @@ export function ToolTimeline({
                       </span>
                     )}
                     {tool.status === 'unknown' ? (
-                      <span className="tool-duration tool-status-unknown" title={UNKNOWN_TOOL_OUTCOME}>Outcome unknown</span>
+                      <span className="tool-duration tool-status-unknown" title={unknownToolOutcome(tool)}>Outcome unknown</span>
                     ) : cancelled ? (
                       <span className="tool-duration tool-status-cancelled" title={CANCELLED_TOOL_OUTCOME}>Cancelled</span>
                     ) : tool.status === 'running' ? <ToolElapsed start={tool.startedAt} /> : !workerRunning && (
@@ -348,12 +350,14 @@ export function ToolTimeline({
                       aria-expanded={previewOpen}
                       aria-label={
                         tool.status === 'unknown'
-                          ? (previewOpen ? 'Hide' : 'Show') + ' details about the missing result for ' + tool.name
+                          ? (previewOpen ? 'Hide' : 'Show') + (tool.conflictingResults
+                            ? ' details about unmatched results for ' : ' details about the missing result for ') + tool.name
                           : previewOpen
                           ? `Hide ${tool.name} output preview`
                           : `Show ${tool.name} output preview`
                       }
-                      title={tool.status === 'unknown' ? 'Missing result details'
+                      title={tool.conflictingResults ? 'Unmatched result details'
+                        : tool.status === 'unknown' ? 'Missing result details'
                         : previewOpen ? 'Hide output preview' : 'Preview output'}
                       onClick={() => setChoice({
                         ...choice, previews: { ...choice.previews, [previewId]: !previewOpen },
@@ -387,7 +391,7 @@ export function ToolTimeline({
                 {previewOpen && (
                   <div className="tool-preview">
                     {tool.status === 'unknown' ? (
-                      <div className="tool-preview-empty">{UNKNOWN_TOOL_OUTCOME}</div>
+                      <div className="tool-preview-empty">{unknownToolOutcome(tool)}</div>
                     ) : cancelled ? (
                       <div className="tool-preview-empty">{CANCELLED_TOOL_OUTCOME}</div>
                     ) : tool.status === 'running' && tool.output.length === 0 ? (

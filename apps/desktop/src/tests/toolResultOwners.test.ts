@@ -1,9 +1,10 @@
 import type { MessageDto } from '../contract';
 import { expect, it } from 'vitest';
 import { buildTurnsFromMessages, collectToolExtras, visibleToolRows } from '../lib/ledger';
-import { stateFromSnapshot } from '../lib/workbench';
+import { restoreCachedSession } from '../lib/backgroundSessions';
+import { applyAgentEvent, stateFromSnapshot } from '../lib/workbench';
 import {
-  SESSION_ID_2, assistantMessage, snapshot, textPart, toolCallPart, toolMessage, toolResultPart, userMessage,
+  SESSION_ID, SESSION_ID_2, assistantMessage, snapshot, textPart, toolCallPart, toolMessage, toolResultPart, userMessage,
 } from './fixtures';
 
 const user = userMessage('u', 'Look here');
@@ -95,4 +96,87 @@ it('keeps the first exact result instead of letting a later duplicate change his
   const [turn] = buildTurnsFromMessages([user, read, done, duplicate]);
   expect(turn.tools).toHaveLength(1);
   expect(turn.tools[0]).toMatchObject({ resultId: 'result', output: 'got it', status: 'completed', isError: false });
+});
+
+it.each(['together', 'reverse', 'split', 'inline', 'mixed', 'alias'])(
+  'withholds an ambiguous call group, its metadata and previous live extras (%s)', mode => {
+    const names = mode === 'mixed' ? 'write' : 'read';
+    const next = toolCallPart('call', names, { path: 'second-secret.rs' });
+    const good: MessageDto['parts'][number] = {
+      type: 'tool_result', call_id: 'call', name: 'read', output: 'private result', is_error: false, truncated: true,
+      images: [{ media_type: 'image/png', data: 'private pixels' }],
+    };
+    const bad = toolResultPart('call', names, 'private failure', true);
+    const combined = assistantMessage('a', [...read.parts, next]);
+    const messages = mode === 'split' ? [combined, toolMessage('first', [good]), toolMessage('next', [bad])]
+      : mode === 'inline' ? [assistantMessage('a', [...combined.parts, good, bad])]
+        : mode === 'alias' ? [read, toolMessage('first', [good]), assistantMessage('a', [next]), toolMessage('next', [bad])]
+          : [combined, toolMessage('result', mode === 'reverse' ? [bad, good] : [good, bad])];
+    const previous = buildTurnsFromMessages([user, read]);
+    Object.assign(previous[0].tools[0], {
+      status: 'completed', output: 'prior output', diff: 'stale diff', images: good.images, durationMs: 90,
+    });
+    const [turn] = buildTurnsFromMessages([user, ...messages], collectToolExtras(previous));
+    expect(turn.tools).toHaveLength(1);
+    const [tool] = turn.tools;
+    expect(tool).toMatchObject({
+      messageId: 'a', callId: 'call', status: 'unknown', conflictingResults: true, arguments: null,
+      argumentsText: 'null', output: '', images: [], diff: null, progress: '', durationMs: null,
+      isError: false, truncated: false,
+    });
+    expect(tool.resultId).toBeUndefined();
+    expect(tool.exitCode).toBeUndefined();
+    expect(JSON.stringify(turn)).not.toMatch(/secret|real\.rs|private|prior output|stale diff/);
+    const [restored] = buildTurnsFromMessages([user, read, done], collectToolExtras([turn]));
+    expect(restored.tools[0]).toMatchObject({ status: 'completed', output: 'got it', resultId: 'result' });
+    expect(restored.tools[0].conflictingResults).toBeUndefined();
+  },
+);
+
+it('keeps independent owners and reordered parallel calls around an ambiguous call group', () => {
+  const items = [
+    user, read, done,
+    assistantMessage('later', [
+      toolCallPart('call', 'bash', { command: 'first' }),
+      toolCallPart('peer', 'read', { path: 'left' }),
+      toolCallPart('call', 'bash', { command: 'second' }),
+      toolCallPart('tail', 'read', { path: 'right' }),
+    ]),
+    toolMessage('batch', [
+      toolResultPart('tail', 'read', 'right reply'), toolResultPart('call', 'bash', 'first'),
+      toolResultPart('peer', 'read', 'left reply'), toolResultPart('call', 'bash', 'second', true),
+    ]),
+    assistantMessage('after', read.parts), toolMessage('after-result', done.parts),
+  ];
+  const [turn] = buildTurnsFromMessages(items, undefined, [['later', 'call']]);
+  expect(turn.tools.map(tool => [tool.messageId, tool.status, tool.output, tool.resultId])).toEqual([
+    ['a', 'completed', 'got it', 'result'], ['later', 'unknown', '', undefined],
+    ['later', 'completed', 'left reply', 'batch'], ['later', 'completed', 'right reply', 'batch'],
+    ['after', 'completed', 'got it', 'after-result'],
+  ]);
+  expect(turn.tools[1].progress).toBe('');
+  expect(turn.tools[1].foregroundAt).toBeUndefined();
+});
+
+it.each([false, true])('keeps an ambiguous call free of cached receipts on tab return (cancelled %s)', cancelled => {
+  const initial = stateFromSnapshot(snapshot({ messages: [user, read], busy: true, running_session_ids: [SESSION_ID] }));
+  const live = applyAgentEvent(initial, {
+    type: 'tool_call_completed', session_id: SESSION_ID, message_id: read.id,
+    call_id: 'call', name: 'read', output: 'cached-output-marker', truncated: false, is_error: cancelled, cancelled,
+    ...(!cancelled && { diff: 'cached-patch-marker' }),
+  });
+  expect(live.turns[0].tools[0].status).toBe(cancelled ? 'cancelled' : 'completed');
+  const messages = [
+    user, assistantMessage(read.id, [...read.parts, toolCallPart('call', 'read', { path: 'changed.rs' })]),
+    toolMessage('both', [...done.parts, toolResultPart('call', 'read', 'other', true)]),
+  ];
+  const restored = stateFromSnapshot(snapshot({ messages, busy: true, running_session_ids: [SESSION_ID] }));
+  const merged = restoreCachedSession(restored, messages, live);
+  expect(merged.turns[0].tools).toHaveLength(1);
+  expect(merged.turns[0].tools[0]).toMatchObject({
+    status: 'unknown', conflictingResults: true, arguments: null, output: '', isError: false, images: [], diff: null,
+    durationMs: null, startedAt: null, finishedAt: null,
+  });
+  expect(JSON.stringify(merged.turns)).not.toMatch(/cached-(output|patch)-marker/);
+  expect(JSON.stringify(merged.turns[0].tools)).not.toContain('cached');
 });

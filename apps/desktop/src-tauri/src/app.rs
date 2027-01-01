@@ -305,6 +305,7 @@ enum DisplayedPrompt {
     Goal(Box<goal::Permit>),
     Fast(crate::dto::FastTarget),
     Paired(EffortTarget, AgentMode),
+    AppMessage(Box<mcp_apps::review::Permit>),
 }
 
 /// Non-displayed turns for which the submitter saw one exact destination.
@@ -3498,7 +3499,13 @@ impl AppRuntime {
                 )
             );
         let mut files = None;
+        let mut proposal = None;
         let (fast, paired, goal, destination) = match displayed {
+            Some(DisplayedPrompt::AppMessage(permit)) => {
+                let route = permit.route();
+                proposal = Some(permit);
+                (None, Some(route), None, None)
+            }
             Some(DisplayedPrompt::QueuedFiles(permit)) => {
                 files = Some(permit);
                 (None, None, None, None)
@@ -3527,7 +3534,10 @@ impl AppRuntime {
             return Err(goal::STALE.into());
         }
         if (matches!(explicit, Some(ExplicitPrompt::Window(_))) || paired.is_some())
-            && prompt.is_none_or(|text| !chat_window::external_text(text))
+            && prompt.is_none_or(|text| {
+                !(chat_window::external_text(text)
+                    || (proposal.is_some() && text.is_empty() && !attachments.is_empty()))
+            })
         {
             return Err(
                 "Enter a text prompt. Open provider or secret settings in the workbench.".into(),
@@ -3768,6 +3778,12 @@ impl AppRuntime {
                         existing: Some(session.clone()),
                         command: command.clone(),
                     };
+                    // Consume a reviewed app message at the same boundary as
+                    // the reservation. Retiring this lease earlier would
+                    // invalidate the caller's own authorization.
+                    if let Some(permit) = &proposal {
+                        permit.commit(self, &state, session.id)?;
+                    }
                     state.pending_turns.insert(session.id);
                     plan
                 }

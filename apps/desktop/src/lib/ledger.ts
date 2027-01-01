@@ -124,12 +124,16 @@ export interface ToolStepView {
   messageId: string | null;
   /** Exact persisted tool message, once the result has been delivered. */
   resultId?: string;
-  /** The latest native snapshot supplied an authoritative display policy. */
+  /** A saved display policy or contradictory live diff forbids a fallback target. */
   changeChecked?: boolean;
   name: string;
   arguments: unknown;
   argumentsText: string;
   status: ToolStatus;
+  /** Several calls and results share one assistant-scoped ID. */
+  conflictingResults?: true;
+  /** One pending live call received different arguments for the same ID. */
+  revisedStart?: true;
   /** Foreground launch time excludes any prior wait for approval. */
   foregroundAt?: number;
   /** Latest partial `tool_call_progress` text while running. */
@@ -153,6 +157,22 @@ export interface ToolStepView {
   finishedAt: number | null;
   /** Ordering key within the turn so the feed can interleave prose and steps. */
   seq: number;
+}
+
+export function conflictingTool(
+  messageId: string, callId: string, name: string, seq: number,
+): ToolStepView {
+  return {
+    callId, messageId, name, seq, status: 'unknown', conflictingResults: true,
+    arguments: null, argumentsText: 'null', progress: '', output: '', isError: false,
+    truncated: false, images: [], diff: null, durationMs: null, startedAt: null, finishedAt: null,
+  };
+}
+
+export function unknownToolOutcome(tool: ToolStepView): string {
+  return tool.conflictingResults
+    ? 'Multiple calls share an ID. Their results could not be matched to individual calls.'
+    : UNKNOWN_TOOL_OUTCOME;
 }
 
 export interface TurnRequest {
@@ -539,24 +559,31 @@ function appendToolDraft(turn: TurnView, index: DraftTools, tool: ToolStepView):
   return tool;
 }
 
+type SavedResult = ToolResultInfo | 'conflict';
+
 function upsertToolCallDraft(
   turn: TurnView,
   index: DraftTools,
   messageId: string,
   part: Extract<MessageDto['parts'][number], { type: 'tool_call' }>,
-  results: ReadonlyMap<string, ToolResultInfo>,
+  results: ReadonlyMap<string, SavedResult>,
   lookupPrevious: (messageId: string | null, callId: string) => ToolStepView | undefined,
 ): ToolStepView {
   // Keep call identities for the ledger without duplicating raw plan data.
   if (isTimelineHiddenTool(part.name)) part = { ...part, arguments: null };
   const existing = index.byOwner.get(toolKey(messageId, part.call_id));
   if (existing) {
-    if (existing.name !== part.name) return existing;
+    if (existing.conflictingResults || existing.name !== part.name) return existing;
     existing.arguments = part.arguments ?? null;
     existing.argumentsText = prettyJson(part.arguments ?? null);
     return existing;
   }
   const saved = results.get(toolKey(messageId, part.call_id));
+  if (saved === 'conflict') {
+    // Keep one inert disclosure in the timeline. Neither call can prove
+    // ownership of the output, file links, images or previous live extras.
+    return appendToolDraft(turn, index, conflictingTool(messageId, part.call_id, part.name, turn.sequence++));
+  }
   const result = saved?.name === part.name ? saved : undefined;
   const candidate = lookupPrevious(messageId, part.call_id);
   const argumentsText = prettyJson(part.arguments ?? null);
@@ -710,8 +737,11 @@ export function buildTurnsFromMessages(
   usageOwner?: string | null,
   models?: readonly ModelDto[],
 ): TurnView[] {
-  const results = new Map<string, ToolResultInfo>();
-  const owners = new Map<string, { id: string; session: string; name: string; args?: unknown }>();
+  const results = new Map<string, SavedResult>();
+  const owners = new Map<string, {
+    id: string; session: string; name: string; args?: unknown;
+    repeated?: true; received?: true;
+  }>();
   const seenCalls = new Set<string>();
   const reused = new Set<string>();
   const seenMessages = new Set<string>();
@@ -740,20 +770,38 @@ export function buildTurnsFromMessages(
         newBatch = false;
         const call = part.call_id;
         const owner = owners.get(call);
-        if (seenCalls.has(call) && owner?.id !== message.id) reused.add(call);
+        if (seenCalls.has(call) && owner?.id !== message.id) {
+          reused.add(call);
+          // Malformed history can reuse even the assistant message ID.
+          const key = toolKey(message.id, call);
+          if (results.has(key)) results.set(key, 'conflict');
+        }
         seenCalls.add(call);
-        if (!owner) owners.set(call, {
-          id: message.id, session: message.session_id, name: part.name,
-          args: part.name === 'bash' ? part.arguments : undefined,
-        });
-        else owner.args = undefined; // Multiple calls with this ID in one batch.
+        if (owner) {
+          owner.args = undefined;
+          owner.repeated = true;
+        } else {
+          owners.set(call, {
+            id: message.id, session: message.session_id, name: part.name,
+            args: part.name === 'bash' ? part.arguments : undefined,
+          });
+        }
       }
       if (message.role !== 'system' && part.type === 'tool_result') {
         const owner = owners.get(part.call_id);
-        if (!owner || owner.name !== part.name || owner.session !== message.session_id) continue;
-        // The first exact result closes the call, just as on provider replay.
-        owners.delete(part.call_id);
-        results.set(toolKey(owner.id, part.call_id), {
+        if (!owner || owner.session !== message.session_id) continue;
+        const key = toolKey(owner.id, part.call_id);
+        // A repeated start with a single receipt can be a legacy update.
+        // Keep the owner until the batch boundary so a second receipt,
+        // even in another result row, can invalidate an ambiguous pairing.
+        if (owner.repeated && owner.received) {
+          results.set(key, 'conflict');
+          continue;
+        }
+        owner.received = true;
+        // A unique call still retains only its first exact result.
+        if (owner.name !== part.name || results.has(key)) continue;
+        results.set(key, {
           id: message.id,
           name: part.name,
           ...projectToolResult(part, undefined,
@@ -769,7 +817,7 @@ export function buildTurnsFromMessages(
   // even if that original pair looked valid when first encountered.
   if (!unambiguous) {
     for (const result of results.values()) {
-      if (result.exitCode === undefined) continue;
+      if (result === 'conflict' || result.exitCode === undefined) continue;
       delete result.exitCode;
       result.status = 'completed'; // Only successful invocations carry codes.
     }

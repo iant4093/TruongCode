@@ -1104,6 +1104,10 @@
     snapshot.reasoningEffort = rawEffort == null ? null : String(rawEffort);
     snapshot.modelFallback = modelFallback(snapRaw, snapshot);
     snapshot.transcriptOwner = transcriptOwner(snapRaw, snapshot);
+    var running = reviewField(snapRaw, 'runningSessionIds', 'running_session_ids');
+    snapshot.liveToolBatch = !!snapshot.transcriptOwner && snapRaw.busy === true &&
+      reviewField(snapRaw, 'runningSessionId', 'running_session_id') === snapshot.session.id &&
+      Array.isArray(running) && running.indexOf(snapshot.session.id) !== -1;
     var home = Object.assign({}, homeRaw);
     home.workspacePath = str(pickField(homeRaw, 'workspacePath', 'workspace_path'), snapshot.workspacePath);
     home.projects = Array.isArray(homeRaw.projects) ? homeRaw.projects.filter(function (p) {
@@ -1201,7 +1205,7 @@
     if (!tagged) return sid ? list : [];
     if (!sid) return [];
     return list.filter(function (m) {
-      return m && (String(m.sessionId) === sid || String(m.session_id) === sid);
+      return m && reviewField(m, 'sessionId', 'session_id') === sid;
     });
   }
 
@@ -1754,7 +1758,6 @@
 
   function readToolCall(part) {
     return {
-      callId: str(pick(part, 'call_id', 'callId')),
       name: str(pick(part, 'name', 'tool', 'toolName'), 'tool'),
       args: pick(part, 'arguments', 'args', 'input'),
     };
@@ -1771,13 +1774,44 @@
   }
 
   function readToolResult(part) {
+    var failed = reviewField(part, 'isError', 'is_error');
+    // Older native receipts omit both flags. Only an explicit error can
+    // represent cancellation. Tool prose is never evidence of outcome.
+    if (part.is_error === undefined && part.isError === undefined) failed = false;
+    var cancelled = part.cancelled === true;
+    var unknown = typeof failed !== 'boolean' ||
+      (part.cancelled !== undefined && typeof part.cancelled !== 'boolean') ||
+      (part.truncated !== undefined && typeof part.truncated !== 'boolean') ||
+      (cancelled && (!failed || part.truncated === true));
     return {
-      callId: str(pick(part, 'call_id', 'callId')),
       name: str(pick(part, 'name', 'tool', 'toolName'), 'tool'),
       output: stringifyOutput(pick(part, 'output', 'result', 'content')),
-      isError: !!pick(part, 'is_error', 'isError'),
-      truncated: !!pick(part, 'truncated'),
+      isError: failed === true,
+      cancelled: cancelled && !unknown,
+      unknown: unknown,
+      truncated: part.truncated === true,
     };
+  }
+
+  function pairedToolResult(call, link) {
+    if (!link) return null;
+    var part = link.part;
+    var result = readToolResult(part);
+    var code = part.exit_code;
+    var args = call.arguments;
+    // A background launch, an inline legacy result or a failed tool does
+    // not prove an exit. Require the exact native foreground bash pair.
+    if (link.native && call.name === 'bash' && part.name === 'bash' && snapshot().transcriptOwner &&
+        call.call_id && call.call_id === part.call_id && part.is_error === false &&
+        !result.unknown && !result.cancelled && typeof part.output === 'string' &&
+        args && typeof args === 'object' && !Array.isArray(args) && call.args === undefined &&
+        call.input === undefined && typeof args.command === 'string' && args.command.trim() &&
+        (args.background === undefined || args.background === false) &&
+        Number.isInteger(code) && code >= 0 && code <= 0xffffffff &&
+        reviewField(part, 'exitCode', 'exit_code') === code) {
+      result.exitCode = code;
+    }
+    return result;
   }
 
   function parseArgs(raw) {
@@ -1897,15 +1931,25 @@
     iconWrap.appendChild(icon(toolIconName(name)));
     summary.appendChild(iconWrap);
     summary.appendChild(el('span', 'tool-name', toolDisplayName(name)));
-    var targetText = summarizeArgs(name, args);
+    var targetText = call ? summarizeArgs(name, args) : 'Unmatched output';
     if (!targetText && result) targetText = firstOutputLine(result);
     var target = el('span', 'tool-target', targetText || '\u00a0');
     target.title = targetText || toolDisplayName(name);
     summary.appendChild(target);
 
     var status = el('span', 'tool-status');
-    if (result) {
-      if (result.isError) {
+    if (!call) {
+      status.appendChild(icon('circle'));
+      status.appendChild(el('span', 'sr-only', 'No matching call'));
+    } else if (result) {
+      if (result.unknown) {
+        status.appendChild(icon('alert-circle'));
+        status.appendChild(el('span', 'sr-only', 'Unknown outcome'));
+      } else if (result.cancelled) {
+        status.classList.add('is-error');
+        status.appendChild(icon('square'));
+        status.appendChild(el('span', 'sr-only', 'Cancelled'));
+      } else if (result.isError || result.exitCode > 0) {
         status.classList.add('is-error');
         status.appendChild(icon('x-circle'));
         status.appendChild(el('span', 'sr-only', 'Failed'));
@@ -1924,6 +1968,10 @@
       status.appendChild(icon('circle'));
       status.appendChild(el('span', 'sr-only', 'No result recorded'));
     }
+    if (result && result.exitCode !== undefined) {
+      status.appendChild(el('span', 'sr-only', ' (exit code ' + result.exitCode + ')'));
+    }
+    status.title = status.textContent;
     summary.appendChild(status);
     details.appendChild(summary);
 
@@ -1937,6 +1985,10 @@
     }
     if (result) {
       var outGroup = el('div', 'tool-detail-group');
+      if (!call) outGroup.appendChild(el('p', 'tool-note', 'This output could not be matched to a specific call.'));
+      else if (result.unknown) outGroup.appendChild(el('p', 'tool-note', 'The recorded status is inconsistent.'));
+      else if (result.cancelled) outGroup.appendChild(el('p', 'tool-note', 'Tool call cancelled. Check for partial changes before retrying.'));
+      else if (result.exitCode !== undefined) outGroup.appendChild(el('p', 'tool-note', 'Command exited with code ' + result.exitCode + '.'));
       outGroup.appendChild(el('p', 'tool-detail-label', result.isError ? 'Error output' : 'Result'));
       outGroup.appendChild(el('pre', 'tool-pre' + (result.isError ? ' is-error' : ''), result.output ? clipText(result.output, 16000) : '(no output)'));
       if (result.truncated) outGroup.appendChild(el('p', 'tool-note', 'Output was truncated by the tool.'));
@@ -2140,7 +2192,7 @@
     return article;
   }
 
-  function buildAssistantMessage(msg, msgKey, results, consumed, busy) {
+  function buildAssistantMessage(msg, msgKey, links, busy) {
     var parts = partsOf(msg);
     var body = el('div', 'assistant-body');
     var toolGroup = null;
@@ -2151,13 +2203,6 @@
         body.appendChild(toolGroup);
       }
       return toolGroup;
-    }
-
-    function standaloneResult(result, key) {
-      if (!result) return;
-      if (result.callId && consumed[result.callId]) return;
-      if (result.callId) consumed[result.callId] = true;
-      ensureToolGroup().appendChild(buildToolRow(key, null, result, busy));
     }
 
     parts.forEach(function (part, index) {
@@ -2179,13 +2224,12 @@
       }
       if (type === 'tool_call') {
         var call = readToolCall(part);
-        var result = call.callId ? results[call.callId] : null;
-        if (result && call.callId) consumed[call.callId] = true;
-        ensureToolGroup().appendChild(buildToolRow(key, call, result || null, busy));
+        var link = links.get(part);
+        ensureToolGroup().appendChild(buildToolRow(key, call, pairedToolResult(part, link), busy && link !== undefined));
         return;
       }
       if (type === 'tool_result') {
-        standaloneResult(readToolResult(part), key);
+        if (!links.has(part)) ensureToolGroup().appendChild(buildToolRow(key, null, readToolResult(part), false));
         return;
       }
       if (type === 'step_meta') {
@@ -2212,7 +2256,7 @@
     return article;
   }
 
-  function buildToolMessage(msg, msgKey, results, consumed, busy) {
+  function buildToolMessage(msg, msgKey, links) {
     var parts = partsOf(msg);
     var body = el('div', 'assistant-body');
     var group = el('div', 'tool-group');
@@ -2220,10 +2264,8 @@
     parts.forEach(function (part, index) {
       var type = partType(part);
       if (type === 'tool_result') {
-        var result = readToolResult(part);
-        if (result.callId && consumed[result.callId]) return;
-        if (result.callId) consumed[result.callId] = true;
-        group.appendChild(buildToolRow(msgKey + ':' + index, null, result, busy));
+        if (links.has(part)) return;
+        group.appendChild(buildToolRow(msgKey + ':' + index, null, readToolResult(part), false));
         any = true;
       } else if (type === 'text') {
         var text = str(part.text);
@@ -2418,9 +2460,93 @@
     return JSON.stringify([snap.workspacePath, session.id, snap.session.parentId, snap.pickerCreatedAt]);
   }
 
+  function exactToolName(part) {
+    var name = pick(part, 'name', 'tool', 'toolName');
+    if (typeof name !== 'string' || !name.trim() ||
+        (part.name !== undefined && part.name !== name) ||
+        (part.tool !== undefined && part.tool !== name) ||
+        (part.toolName !== undefined && part.toolName !== name)) return null;
+    return name;
+  }
+
+  // A provider may restart its call IDs at every step. Record links to
+  // actual part objects, never to IDs shared by unrelated transcript rows.
+  function toolLinks(messages, rows) {
+    var links = new Map();
+    var pending = new Map();
+    function closeBatch() {
+      pending.forEach(function (slot) {
+        // A duplicate ID or duplicate matching result is ambiguous.
+        if (!slot || (slot.conflict && !slot.result)) return;
+        links.set(slot.call.part, slot.result);
+        if (slot.result) {
+          slot.result.native = slot.result.role === 'tool' && !slot.conflict;
+          links.set(slot.result.part, slot.call);
+        }
+      });
+      pending.clear();
+    }
+
+    messages.forEach(function (msg) {
+      var key = msg && 'm' + msg.id;
+      var row = rows.get(key);
+      if (!row || row.role === 'system') {
+        closeBatch();
+        return;
+      }
+      // Older histories can finish a batch with leading user or assistant
+      // results. A new prompt or reply starts a different batch.
+      var leading = row.role === 'user' || row.role === 'assistant';
+      var hasResult = false;
+      row.parts.forEach(function (part, index) {
+        if (leading && part.type !== 'tool_result' && part.type !== 'step_meta') {
+          closeBatch();
+          leading = false;
+        }
+        if (part.type !== 'tool_result' && !(row.role === 'assistant' && part.type === 'tool_call')) return;
+        var id = reviewField(part, 'callId', 'call_id');
+        if (typeof id !== 'string' || !id.trim()) {
+          // A conflicting spelling cannot leave an apparently unique
+          // neighbor eligible to claim either of its possible IDs.
+          [part.callId, part.call_id].forEach(function (candidate) {
+            if (typeof candidate === 'string' && (part.type === 'tool_call' || pending.has(candidate))) {
+              pending.set(candidate, null);
+            }
+          });
+          return;
+        }
+        var name = exactToolName(part);
+        var position = { key: key, index: index, part: part, role: row.role };
+        if (part.type === 'tool_call') {
+          pending.set(id, !name || pending.has(id) ? null : { call: position, result: null, name: name });
+          return;
+        }
+        hasResult = true;
+        var slot = pending.get(id);
+        if (!slot) return;
+        if (name && slot.name !== name) {
+          slot.conflict = true;
+          return;
+        }
+        if (!name || slot.result) pending.set(id, null);
+        else slot.result = position;
+      });
+      if (leading && (row.role === 'assistant' || !hasResult)) closeBatch();
+    });
+    closeBatch();
+    return links;
+  }
+
+  // Hidden foreign rows must still interrupt an open tool batch. Keep
+  // only the boundary in the render signature, never the foreign content.
+  function transcriptSequence(snap, messages) {
+    if (!snap || !Array.isArray(snap.messages) || snap.messages.length === messages.length) return messages;
+    var active = new Set(messages);
+    return snap.messages.map(function (row) { return active.has(row) ? row : null; });
+  }
+
   function transcriptIndex(messages, sessionId) {
     var rows = new Map();
-    var results = new Map();
     messages.forEach(function (msg) {
       if (!msg || typeof msg !== 'object') return;
       var key = 'm' + msg.id;
@@ -2431,25 +2557,17 @@
         reviewField(msg, 'sessionId', 'session_id') === sessionId &&
         Number.isSafeInteger(created) && created > 0 && Array.isArray(msg.parts) && parts.length === msg.parts.length;
       rows.set(key, trusted ? { created: created, role: msg.role, parts: parts } : null);
-      parts.forEach(function (part, index) {
-        if (partType(part) !== 'tool_result') return;
-        var id = str(pick(part, 'call_id', 'callId'));
-        if (!id) return;
-        var match = id === reviewField(part, 'callId', 'call_id') && !results.has(id);
-        results.set(id, match ? { key: key, index: index, part: part } : null);
-      });
     });
-    return { rows: rows, results: results };
+    return { rows: rows, links: toolLinks(messages, rows) };
   }
 
   // These indexes live only for this render. Never retain detached nodes
   // or let their delayed toggle events change a newer disclosure.
-  function transcriptContinuity(previous, snap, messages) {
+  function transcriptContinuity(previous, snap, after) {
     if (!previous || !snap || !snap.transcriptOwner || previous.snapshot.transcriptOwner !== snap.transcriptOwner ||
         previous.pendingPermissions.length || pendingPermissions().length) return null;
-    var id = snap.session.id;
-    var before = transcriptIndex(messagesForActive(previous.snapshot), id);
-    var after = transcriptIndex(messages, id);
+    var messages = messagesForActive(previous.snapshot);
+    var before = transcriptIndex(transcriptSequence(previous.snapshot, messages), snap.session.id);
     var rows = new Map();
     before.rows.forEach(function (old, key) {
       var next = after.rows.get(key);
@@ -2457,18 +2575,17 @@
         rows.set(key, { old: old.parts, next: next.parts });
       }
     });
-    return { rows: rows, before: before.results, after: after.results, current: after.rows };
+    return { rows: rows, before: before, after: after };
   }
 
-  function sameToolDisclosure(part, continuity) {
-    var id = reviewField(part, 'callId', 'call_id');
-    if (typeof id !== 'string' || !id) return false;
-    var before = continuity.before.get(id);
-    var after = continuity.after.get(id);
-    if (before === null || after === null) return false;
-    // A waiting call can receive its first result. An existing result
-    // cannot silently become a different message or a different output.
-    if (!before) return !after || !!continuity.current.get(after.key);
+  function sameToolDisclosure(old, next, continuity) {
+    var before = continuity.before.links.get(old);
+    var after = continuity.after.links.get(next);
+    if (partType(old) === 'tool_result' && !before && !after) return true;
+    if (before === undefined || after === undefined) return false;
+    // A waiting call can receive a new result. Never disclose an existing
+    // row that switched owners, moved, or replaced a previously paired row.
+    if (!before) return !after || !continuity.before.rows.has(after.key);
     return !!after && before.key === after.key && before.index === after.index &&
       continuity.rows.has(before.key) && JSON.stringify(before.part) === JSON.stringify(after.part);
   }
@@ -2486,7 +2603,8 @@
       var index = Number(key.slice(colon + 1));
       var part = row.old[index];
       if (!part || JSON.stringify(part) !== JSON.stringify(row.next[index])) return;
-      if (partType(part) === 'tool_call' && !sameToolDisclosure(part, continuity)) return;
+      if ((partType(part) === 'tool_call' || partType(part) === 'tool_result') &&
+          !sameToolDisclosure(part, row.next[index], continuity)) return;
       saved.set(key, { open: details.open, focused: focused });
     });
     return saved;
@@ -2503,7 +2621,7 @@
       for (var i = 0; i < row.next.length; i++) {
         var kind = partType(row.next[i]);
         if (kind === 'tool_call' || kind === 'tool_result') {
-          if (!sameToolDisclosure(row.next[i], continuity)) return;
+          if (!sameToolDisclosure(row.old[i], row.next[i], continuity)) return;
           tools = true;
         }
       }
@@ -2550,6 +2668,9 @@
     var snap = snapshot();
     var loading = !snap;
     var messages = messagesForActive();
+    var sequence = transcriptSequence(snap, messages);
+    // A running chat cannot revive a missing result from an older batch.
+    var liveBatch = snap && snap.liveToolBatch ? sequence[sequence.length - 1] : null;
     var busy = !!(snap && snap.busy);
     var sig;
     if (loading) {
@@ -2557,12 +2678,12 @@
     } else {
       try {
         sig = JSON.stringify([
-          state.draftKey, busy,
+          state.draftKey, busy, !!liveBatch,
           // Empty-state starters have their own held-press and ownership
           // checks. Keep those controls mounted while their state updates.
           messages.length ? [snap.transcriptOwner, snap.workspacePath, snap.pickerCreatedAt, snap.activeTurnId,
             snap.session && [snap.session.id, snap.session.parentId], pendingPermissions().length > 0] : null,
-          messages.map(function (m) {
+          sequence.map(function (m) {
             return m && [m.id, m.role, reviewField(m, 'sessionId', 'session_id'),
               reviewField(m, 'createdAt', 'created_at'), m.parts];
           }),
@@ -2577,7 +2698,8 @@
     }
     var wasPinned = state.pinnedToBottom;
     var prevTop = transcriptScroll.scrollTop;
-    var continuity = transcriptContinuity(previous, snap, messages);
+    var index = transcriptIndex(sequence, snap && snap.session && snap.session.id);
+    var continuity = transcriptContinuity(previous, snap, index);
     var saved = liveDisclosures(continuity);
     var current = reusableTranscriptRows(continuity);
     var restored = null;
@@ -2594,16 +2716,6 @@
         nodes.push(buildEmptyState(snap, wsName));
       }
     } else {
-      var results = {};
-      messages.forEach(function (msg) {
-        partsOf(msg).forEach(function (part) {
-          if (partType(part) === 'tool_result') {
-            var r = readToolResult(part);
-            if (r.callId && !results[r.callId]) results[r.callId] = r;
-          }
-        });
-      });
-      var consumed = {};
       messages.forEach(function (msg, msgIndex) {
         if (!msg || typeof msg !== 'object') return;
         var msgKey = 'm' + (msg.id != null ? String(msg.id) : '#' + msgIndex);
@@ -2615,9 +2727,9 @@
         var role = str(msg.role, 'assistant').toLowerCase();
         var built = null;
         if (role === 'user') built = buildUserMessage(msg);
-        else if (role === 'tool') built = buildToolMessage(msg, msgKey, results, consumed, busy);
+        else if (role === 'tool') built = buildToolMessage(msg, msgKey, index.links);
         else if (role === 'system') built = buildSystemMessage(msg, msgKey);
-        else built = buildAssistantMessage(msg, msgKey, results, consumed, busy);
+        else built = buildAssistantMessage(msg, msgKey, index.links, msg === liveBatch);
         if (!built) return;
         built.setAttribute('data-msg-key', msgKey);
         built.querySelectorAll('details[data-key]').forEach(function (details) {

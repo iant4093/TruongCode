@@ -177,6 +177,240 @@ it('limits disclosures to a single chat generation, workspace and permission bou
   expect(page.requests).toEqual(['/api/auth/logout']);
 });
 
+const followUp = message(other, 'assistant', [{ ...call, arguments: { path: 'next.ts' } }]);
+const secondResult = message(turn, 'tool', [{ ...result, output: 'Second output', is_error: true }]);
+const toolRows = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLDetailsElement>('details.tool-row'));
+
+it('pairs a reused ID with its own result and keeps independent disclosures while the next call runs', async () => {
+  const current = { ...snapshot, messages: [request, answer, output] };
+  const page = await mount(current);
+  const original = page.disclose();
+  const pending = { ...snapshot, messages: [...current.messages, followUp] };
+  await page.poll(pending);
+  let rows = toolRows(page.root);
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toBe(original);
+  expect(original.open).toBe(true);
+  expect(original.textContent).toContain('Synthetic output');
+  expect(rows[1].textContent).toContain('Running');
+  expect(rows[1].textContent).not.toContain('Synthetic output');
+  const waiting = rows[1].querySelector('summary')!;
+  waiting.focus();
+  waiting.click();
+  await page.poll({ ...snapshot, messages: [...pending.messages, secondResult] });
+  rows = toolRows(page.root);
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toBe(original);
+  expect(rows[0].textContent).not.toContain('Second output');
+  expect(rows[1].open).toBe(true);
+  expect(rows[1].querySelector('summary')).toBe(page.doc.activeElement);
+  expect(rows[1].textContent).toContain('Second output');
+  expect(rows[1].textContent).toContain('Failed');
+  expect(rows[1].textContent).not.toContain('Synthetic output');
+  expect(page.requests).toEqual([]);
+});
+
+it('accepts reversed parallel results, legacy leading results and inline receipts without reusing an output', async () => {
+  const page = await mount();
+  const parallel = { ...followUp.parts[0], call_id: 'constructor' };
+  const paired = { ...secondResult.parts[0], call_id: 'constructor' };
+  for (const messages of [
+    [request, { ...answer, parts: [call, parallel] }, { ...output, parts: [paired, result] }],
+    [request, answer, { ...output, role: 'user' }, followUp, secondResult],
+    [request, answer, { ...followUp, parts: [result, ...followUp.parts] }, secondResult],
+    [request, { ...answer, parts: [call, result] }, followUp, secondResult],
+    [request, answer, output, { ...followUp, parts: [{ ...call, name: 'write' }] },
+      { ...secondResult, parts: [{ ...secondResult.parts[0], name: 'write' }] }],
+  ]) {
+    await page.poll({ ...snapshot, messages });
+    const rows = toolRows(page.root);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain('Synthetic output');
+    expect(rows[0].textContent).not.toContain('Second output');
+    expect(rows[1].textContent).toContain('Second output');
+    expect(rows[1].textContent).not.toContain('Synthetic output');
+  }
+});
+
+it('does not attach an earlier result, a different tool or a result across a transcript boundary', async () => {
+  const page = await mount();
+  const stale = { ...output, parts: [{ ...result, name: 'write' }] };
+  for (const messages of [
+    [request, output, answer], [request, answer, stale],
+    [request, answer, message(other, 'system', [text('Boundary')]), output],
+    [request, answer, message(other, 'user', [text('New request')]), output],
+    [request, answer, message(other, 'assistant', [text('New batch')]), output],
+    [request, answer, { ...output, parts: [{ ...result, callId: 'conflict' }] }],
+    [request, answer, { ...output, parts: [{ ...result, name: null }] }],
+    [request, answer, { ...output, parts: [{ ...result, toolName: 'other' }] }],
+  ]) {
+    await page.poll({ ...snapshot, busy: false, messages });
+    const rows = toolRows(page.root);
+    const owner = rows.find(row => row.dataset.key === 'm' + second + ':0')!;
+    expect(owner.textContent).not.toContain('Synthetic output');
+    expect(owner.textContent).toContain('No result recorded');
+    const detached = rows.find(row => row !== owner)!;
+    expect(detached.textContent).toContain('Synthetic output');
+    expect(detached.querySelector('summary')!.textContent).not.toContain('Synthetic output');
+    expect(detached.querySelector('summary')!.textContent).toContain('Unmatched output');
+    expect(detached.textContent).not.toContain('Completed');
+  }
+  await page.poll({ ...snapshot, messages: [request, answer, stale, secondResult] });
+  expect(page.detail().textContent).toContain('Second output');
+  expect(page.detail().textContent).not.toContain('Synthetic output');
+});
+
+it('never assigns a duplicated call or result within a batch, even when another spelling conflicts', async () => {
+  const page = await mount();
+  for (const messages of [
+    [request, { ...answer, parts: [call, ...followUp.parts] }, output, secondResult],
+    [request, { ...answer, parts: [call, { ...call, name: 'write' }] }, output],
+    [request, { ...answer, parts: [call, { ...call, callId: 'conflict' }] }, output],
+    [request, answer, output, secondResult],
+    [request, answer, output, { ...secondResult, parts: [{ ...result, callId: 'conflict' }] }],
+    [request, answer, output, { ...secondResult, id: third }],
+  ]) {
+    await page.poll({ ...snapshot, messages });
+    const rows = toolRows(page.root);
+    expect(rows.length).toBeGreaterThan(1);
+    expect(rows.some(row => row.textContent!.includes('Unmatched output'))).toBe(true);
+    for (const row of rows) {
+      expect(row.textContent).not.toMatch(/Completed|Failed/);
+      if (row.dataset.key?.startsWith('m' + second + ':')) {
+        expect(row.textContent).not.toMatch(/Synthetic output|Second output/);
+      }
+    }
+  }
+});
+
+it('retains boundaries for filtered foreign messages and rejects competing session aliases', async () => {
+  const current = { ...snapshot, messages: [request, answer, output] };
+  const page = await mount(current);
+  const foreign = { ...followUp, session_id: other, parts: [text('Foreign text')] };
+  page.disclose();
+  await page.poll({ ...snapshot, messages: [request, answer, foreign, output] });
+  expect(page.detail().textContent).not.toContain('Synthetic output');
+  expect(page.detail().open).toBe(false);
+  expect(page.root.textContent).not.toContain('Foreign text');
+  await page.poll(current);
+  expect(page.detail().textContent).toContain('Synthetic output');
+  await page.poll({ ...snapshot, messages: [request, answer, { ...output, sessionId: other }] });
+  expect(page.root.textContent).not.toContain('Synthetic output');
+});
+
+it('does not disclose an existing result when a poll moves it to a previously waiting owner', async () => {
+  const page = await mount({ ...snapshot, messages: [request, answer, followUp, output] });
+  const waiting = page.disclose();
+  expect(waiting.textContent).not.toContain('Synthetic output');
+  await page.poll({ ...snapshot, messages: [request, answer, output, followUp] });
+  expect(waiting.isConnected).toBe(false);
+  expect(page.detail().open).toBe(false);
+  expect(page.root.contains(page.doc.activeElement)).toBe(false);
+  expect(page.detail().textContent).toContain('Synthetic output');
+  expect(toolRows(page.root)[1].textContent).not.toContain('Synthetic output');
+});
+
+it('limits Running to a current final batch owned by the displayed active session', async () => {
+  const current = { ...snapshot, messages: [request, answer, followUp] };
+  const page = await mount(current);
+  const statuses = () => toolRows(page.root).map(row => row.querySelector('.tool-status')!.textContent);
+  expect(statuses()).toEqual(['No result recorded', 'Running']);
+  for (const patch of [
+    { busy: false }, { busy: 'true' }, { running_session_ids: [] }, { runningSessionId: other },
+    { running_session_id: other }, { running_session_ids: [other] }, { runningSessionIds: [other] },
+    { messages: [...current.messages, message(turn, 'user', [text('Different prompt')])] },
+    { messages: [...current.messages, { ...message(turn, 'assistant', [text('Other chat')]), session_id: other }] },
+  ]) {
+    await page.poll({ ...current, ...patch });
+    expect(statuses()).toEqual(['No result recorded', 'No result recorded']);
+    await page.poll(current);
+    expect(statuses()).toEqual(['No result recorded', 'Running']);
+  }
+  await page.poll({ ...snapshot, messages: [request, {
+    ...answer, parts: [call, { ...result, name: 'write' }],
+  }] });
+  expect(statuses()).toEqual(['No result recorded', 'No matching call']);
+  expect(page.requests).toEqual([]);
+});
+
+it('distinguishes explicit failure and cancellation from legacy output and malformed flags', async () => {
+  const page = await mount();
+  for (const [flags, status] of [
+    [{}, 'Completed'], [{ is_error: false, cancelled: false }, 'Completed'],
+    [{ isError: true }, 'Failed'], [{ is_error: true, cancelled: false }, 'Failed'],
+    [{ is_error: true, cancelled: true }, 'Cancelled'], [{ is_error: true, cancelled: 'true' }, 'Unknown outcome'],
+    [{ is_error: false, cancelled: true }, 'Unknown outcome'], [{ cancelled: true }, 'Unknown outcome'],
+    [{ is_error: true, cancelled: true, truncated: true }, 'Unknown outcome'],
+    [{ is_error: false, isError: true }, 'Unknown outcome'], [{ is_error: 0 }, 'Unknown outcome'],
+    [{ is_error: null }, 'Unknown outcome'], [{ is_error: 'false' }, 'Unknown outcome'],
+    [{ is_error: false, truncated: 0 }, 'Unknown outcome'],
+  ] as const) {
+    const receipt = { ...result, output: 'Cancelled by user', ...flags };
+    await page.poll({ ...snapshot, messages: [request, answer, { ...output, parts: [receipt] }] });
+    const row = page.detail();
+    expect(row.querySelector('.tool-status')!.textContent).toBe(status);
+    expect(row.querySelector('.tool-status')!.classList.contains('is-done')).toBe(status === 'Completed');
+    expect(row.textContent!.includes('Check for partial changes')).toBe(status === 'Cancelled');
+    expect(row.querySelector('.tool-detail-group:last-child pre')!.textContent).toBe(receipt.output);
+  }
+  expect(page.requests).toEqual([]);
+});
+
+const shellCall = { ...call, name: 'bash', arguments: { command: 'run-tests', background: false } };
+const shellOutput = { ...result, name: 'bash', output: 'Tool finished', is_error: false, exit_code: 9 };
+
+it('uses a confirmed foreground process exit without treating tool prose as a command receipt', async () => {
+  const invocation = { ...answer, parts: [shellCall] };
+  const page = await mount({ ...snapshot, messages: [request, invocation] });
+  page.disclose();
+  for (const exit_code of [9, 0, 0xffffffff]) {
+    await page.poll({ ...snapshot, messages: [request, invocation,
+      { ...output, parts: [{ ...shellOutput, output: 'exited with code 42', exit_code }] }] });
+    const row = page.detail();
+    expect(row.querySelector('.tool-status')!.textContent).toBe(
+      (exit_code === 0 ? 'Completed' : 'Failed') + ' (exit code ' + exit_code + ')',
+    );
+    expect(row.querySelector('.tool-note')!.textContent).toBe('Command exited with code ' + exit_code + '.');
+    expect(row.querySelector('.tool-status')!.classList.contains('is-error')).toBe(exit_code > 0);
+    expect(row.open).toBe(exit_code === 9);
+  }
+});
+
+it('withholds process status for unverified, conflicting, failed, background and legacy receipts', async () => {
+  const page = await mount();
+  const commands = [
+    { arguments: { command: 'test', background: true } },
+    { arguments: { command: 'test', background: null } },
+    { arguments: { command: ' ' } }, { arguments: '{"command":"test"}' },
+    { input: { command: 'other' } },
+  ];
+  const results = [
+    { is_error: true }, { is_error: undefined }, { is_error: true, cancelled: true },
+    { exit_code: -1 }, { exit_code: 1.5 }, { exit_code: 0x100000000 },
+    { exit_code: '9' }, { exitCode: 3 }, { output: null },
+  ];
+  const invocation = { ...answer, parts: [shellCall] };
+  const receipt = { ...output, parts: [shellOutput] };
+  for (const messages of [
+    ...commands.map(patch => [request, { ...answer, parts: [{ ...shellCall, ...patch }] }, receipt]),
+    ...results.map(patch => [request, invocation, { ...output, parts: [{ ...shellOutput, ...patch }] }]),
+    [request, invocation, { ...receipt, role: 'user' }],
+    [request, { ...answer, parts: [shellCall, shellOutput] }],
+    [request, answer, { ...output, parts: [{ ...shellOutput, name: 'read' }] }],
+    [request, invocation, { ...output, parts: [result, shellOutput] }],
+    [request, invocation, { ...output, parts: [shellOutput, result] }],
+    [request, invocation, { ...output, parts: [shellOutput, shellOutput] }],
+    [request, invocation, { ...receipt, session_id: other }],
+  ]) {
+    await page.poll({ ...snapshot, messages });
+    expect(page.root.textContent).not.toMatch(/exit code|exited with code/);
+  }
+  await page.poll({ ...snapshot, session: { ...session, createdAt: 999 },
+    messages: [request, invocation, receipt] });
+  expect(page.root.textContent).not.toMatch(/exit code|exited with code/);
+  expect(page.requests).toEqual([]);
+});
+
 const code = text('Before the block.\n\n~~~ts\nconst ok = true;\n~~~');
 const rich = { ...answer, parts: [code, ...answer.parts] };
 const tail = (value: string) => message(other, 'assistant', [text(value)]);

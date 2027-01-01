@@ -3,14 +3,21 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import type { AgentEvent } from '../contract';
 import {
-  assistantMessage, MESSAGE_ID, MESSAGE_ID_2, session, SESSION_ID_2, snapshot, toolCallPart, toolMessage, toolResultPart, userMessage,
+  assistantMessage, MESSAGE_ID, MESSAGE_ID_2, session, SESSION_ID, SESSION_ID_2, snapshot, toolCallPart, toolMessage, toolResultPart, userMessage,
 } from './fixtures';
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+const events = vi.hoisted(() => ({ notify: null as null | ((event: { payload: AgentEvent }) => void) }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, callback: typeof events.notify) => {
+    if (name === 'agent-event') events.notify = callback;
+    return () => { if (events.notify === callback) events.notify = null; };
+  },
+}));
 
 let host: HTMLDivElement;
 let root: Root;
@@ -127,4 +134,58 @@ it.each([false, true])('routes diff and inspector tabs across repeated IDs in se
   await activate('.tool-step-main', 1);
   expect(pressed()).toEqual(['false', 'true']);
   expect(diffText()).toContain('saved-second');
+});
+
+it('explains an ambiguous call group without exposing either file, diff, image, output or argument actions', async () => {
+  const [calls, results] = pair(MESSAGE_ID, MESSAGE_ID_2, 'first');
+  await mount(snapshot({ messages: [
+    userMessage('e1000000-1111-4111-8111-111111111111', 'Please inspect'),
+    { ...calls, parts: [...calls.parts, toolCallPart(repeated, 'write', { path: 'secret.ts' })] },
+    { ...results, parts: [
+      { type: 'tool_result', call_id: repeated, name: 'write', output: 'sensitive reply',
+        images: [{ media_type: 'image/png', data: 'AAAA' }], is_error: false, truncated: false },
+      toolResultPart(repeated, 'write', 'failed reply', true),
+    ] },
+  ] }));
+  expect(buttons('.tool-view-file,.tool-view-diff')).toHaveLength(0);
+  expect(buttons('.tool-summary-toggle')[0].getAttribute('aria-expanded')).toBe('true');
+  await activate('.tool-summary-toggle');
+  expect(buttons('.tool-step-main')).toHaveLength(0);
+  await activate('.tool-summary-toggle');
+  expect(buttons('.tool-step-main')).toHaveLength(1);
+  expect(host.querySelector('.tool-step-main')?.textContent).toContain('Outcome unknown');
+  expect(buttons('.tool-open-change,.tool-open-file')).toHaveLength(0);
+  expect(host.querySelector('.tool-image-badge')).toBeNull();
+  await activate('.tool-expand[aria-label="Show details about unmatched results for write"]');
+  const reason = 'Multiple calls share an ID. Their results could not be matched to individual calls.';
+  expect(host.querySelector('.tool-preview')?.textContent).toBe(reason);
+  await activate('.tool-step-main');
+  expect(diffText()).toBe(reason);
+  expect(host.querySelector('.inspector-tool button,.inspector-tool img,.tool-preview-open')).toBeNull();
+  expect(host.textContent).not.toMatch(/sensitive reply|failed reply|saved-first|secret\.ts|suggested\.ts/);
+});
+
+it('keeps an open Inspector on its live owner when a stale tool start or completion arrives', async () => {
+  await mount(snapshot({ busy: true, running_session_ids: [SESSION_ID], messages: [
+    userMessage('e1000000-1111-4111-8111-111111111111', 'Please check'),
+  ] }));
+  const send = (payload: AgentEvent) => act(async () => { events.notify?.({ payload }); });
+  const identity = { session_id: SESSION_ID, message_id: MESSAGE_ID, call_id: repeated, name: 'read' };
+  const receipt = {
+    ...identity, type: 'tool_call_completed' as const, output: 'exact result', is_error: false, truncated: false,
+  };
+  await send({ ...identity, type: 'tool_call_started', arguments: { path: 'one.rs' } });
+  await activate('.tool-summary-toggle');
+  await activate('.tool-step-main');
+  await send({ ...receipt, name: 'write', output: 'wrong result' });
+  expect(host.querySelector('.inspector-tool-name')?.textContent).toBe('read');
+  expect(diffText()).toContain('waiting for output');
+  await send(receipt);
+  expect(diffText()).toBe('exact result');
+  await send({ ...identity, type: 'tool_call_started', arguments: { path: 'other.rs' } });
+  await send({ ...receipt, output: 'late reply', is_error: true });
+  expect(diffText()).toBe('exact result');
+  expect(host.querySelector('.inspector-target')?.textContent).toBe('one.rs');
+  expect(host.textContent).not.toMatch(/other\.rs|wrong result|late reply/);
+  expect(pressed()).toEqual(['true']);
 });

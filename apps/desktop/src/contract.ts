@@ -4680,6 +4680,44 @@ export function openMcpAppView(sessionId: string, viewId: string): Promise<void>
   return invoke<void>('open_mcp_app_view', { sessionId, viewId });
 }
 
+/** Only opaque tickets travel on this per-preview channel. The trusted
+ * main window explicitly asks to inspect an individual request. */
+export interface McpAppNotice {
+  message: string | null;
+  context: string | null;
+  closed: boolean;
+}
+
+export interface McpAppDetails {
+  id: string;
+  view_id: string;
+  session_id: string;
+  server: string;
+  tool: string;
+  model: string;
+  agent: string;
+  mode: AgentMode;
+  context: boolean;
+  text: string;
+  images: ImageAttachmentInput[];
+}
+
+export function openMcpAppChat(
+  sessionId: string, viewId: string, receive: (notice: McpAppNotice) => void,
+): Promise<void> {
+  return invoke('open_mcp_app_chat', { sessionId, viewId, notices: new Channel(receive) });
+}
+
+export function inspectMcpAppRequest(id: string): Promise<McpAppDetails> {
+  return invoke('inspect_mcp_app_request', { id });
+}
+
+export function resolveMcpAppRequest(
+  id: string, action: 'decline' | 'send' | 'attach', contextId?: string,
+): Promise<void> {
+  return invoke('resolve_mcp_app_request', contextId ? { id, action, contextId } : { id, action });
+}
+
 export function listMcpSkillMentions(expectedWorkspace: string): Promise<McpSkillMentions> {
   return invoke<McpSkillMentions>('list_mcp_skill_mentions', { expectedWorkspace });
 }

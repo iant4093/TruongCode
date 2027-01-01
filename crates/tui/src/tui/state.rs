@@ -741,6 +741,32 @@ struct PatchRequest {
     label: Box<str>,
 }
 
+/// An imported assistant batch can reuse a tool call ID. Equal requests
+/// retain legacy FIFO pairing. Different arguments for the same name and
+/// ID leave no way to tell which request produced a receipt: parallel
+/// tools can return out of order. Compare borrowed data once per batch.
+fn conflicting_calls(parts: &[MessagePart]) -> HashSet<(&str, &str)> {
+    let mut first = HashMap::new();
+    let mut conflicts = HashSet::new();
+    if parts.len() < 2 {
+        return conflicts;
+    }
+    for part in parts {
+        if let MessagePart::ToolCall {
+            call_id,
+            name,
+            arguments,
+        } = part
+        {
+            let key = (call_id.as_str(), name.as_str());
+            if *first.entry(key).or_insert(arguments) != arguments {
+                conflicts.insert(key);
+            }
+        }
+    }
+    conflicts
+}
+
 /// One collapsible tool-call card.
 #[derive(Clone, PartialEq)]
 pub struct ToolCard {
@@ -757,6 +783,7 @@ pub struct ToolCard {
     /// Current lifecycle status, including a nonzero foreground command.
     pub status: ToolStatus,
     pub(super) exit_code: Option<u32>,
+    pub(super) conflicting_call: bool,
     /// Latest `ToolCallProgress` text (cleared on completion).
     pub progress: String,
     live_progress: Option<Box<LiveProgress>>,
@@ -1143,6 +1170,7 @@ impl ToolCard {
             name: name.into(),
             arguments,
             argument_label,
+            conflicting_call: false,
             status: ToolStatus::Running,
             exit_code: None,
             progress: String::new(),
@@ -4242,6 +4270,11 @@ impl AppState {
             // with leading results. Its first new prompt or reply ends it.
             let mut leading = matches!(message.role, Role::User | Role::Assistant);
             let mut has_result = false;
+            let conflicts = if message.role == Role::Assistant {
+                conflicting_calls(&message.parts)
+            } else {
+                HashSet::new()
+            };
             // Only restore child status, task counts and patch proposals from unique, native call/result
             // pairs. Legacy inline, ambiguous and partial rows retain the
             // invocation status without inventing a process outcome.
@@ -4393,6 +4426,8 @@ impl AppState {
                         // Persistence proves a request, never a running process.
                         // A paired result below replaces this provisional state.
                         card.status = ToolStatus::Unknown;
+                        card.conflicting_call =
+                            conflicts.contains(&(call_id.as_str(), name.as_str()));
                         pending
                             .entry((message.session_id, call_id, name))
                             .or_default()
@@ -4424,6 +4459,10 @@ impl AppState {
                         let key = (message.session_id, call_id, name);
                         let slot = pending.get_mut(&key).and_then(VecDeque::pop_front);
                         let (index, elapsed) = if let Some((index, at, arguments, _)) = slot {
+                            if matches!(self.transcript.get(index), Some(TranscriptEntry::Tool(card)) if card.conflicting_call)
+                            {
+                                continue;
+                            }
                             if name == "todowrite"
                                 && status == ToolStatus::Completed
                                 && self.session_id == Some(message.session_id)
@@ -9224,6 +9263,119 @@ mod tests {
             state.pending_permission.is_some(),
             "unknown ids are ignored"
         );
+    }
+
+    #[test]
+    fn conflicting_saved_calls_never_adopt_another_requests_output_or_images() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        let read =
+            |id, file| MessagePart::tool_call(id, "read", serde_json::json!({"filePath":file}));
+        let batch = Message::new(
+            session,
+            Role::Assistant,
+            vec![
+                read("shared", "one"),
+                read("parallel", "known"),
+                read("shared", "two"),
+            ],
+            1,
+        );
+        let owner = batch.id;
+        let other = MessagePart::tool_result_with_images(
+            "shared",
+            "read",
+            "output for two",
+            false,
+            false,
+            vec![ToolResultImage {
+                media_type: "image/png".into(),
+                data: "private binary".into(),
+                name: None,
+            }],
+        );
+        state.load_messages(&[
+            batch,
+            Message::new(
+                session,
+                Role::Tool,
+                vec![
+                    other,
+                    MessagePart::tool_result("parallel", "read", "matched", false, false),
+                ],
+                2,
+            ),
+            Message::new(
+                session,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "shared",
+                    "read",
+                    "failure for one",
+                    true,
+                    false,
+                )],
+                3,
+            ),
+            Message::new(session, Role::Assistant, vec![read("shared", "later")], 4),
+            Message::new(
+                session,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "shared",
+                    "read",
+                    "later result",
+                    false,
+                    false,
+                )],
+                5,
+            ),
+        ]);
+        assert_eq!(state.tool_count(), 4);
+        for index in [0, 2] {
+            let card = state.tool_card(index).unwrap();
+            assert!(card.conflicting_call);
+            assert_eq!(card.message_id, Some(owner));
+            assert_eq!(card.status, ToolStatus::Unknown);
+            assert!(card.output.is_empty() && card.images.is_empty() && card.duration_ms.is_none());
+            assert!(card.diff.is_none() && card.saved_change.is_none());
+            assert!(!state.paired_outputs.contains_key(&index));
+        }
+        assert_eq!(state.tool_card(1).unwrap().output, "matched");
+        let later = state.tool_card(3).unwrap();
+        assert!(!later.conflicting_call);
+        assert_eq!(later.output, "later result");
+        assert_eq!(later.status, ToolStatus::Completed);
+    }
+
+    #[test]
+    fn inline_conflicts_do_not_restore_tasks_but_distinct_tools_remain_unambiguous() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        let update = |name: &str| {
+            MessagePart::tool_call(
+                "id",
+                "todowrite",
+                serde_json::json!({"todos":[{"content":name,"status":"pending","priority":"high"}]}),
+            )
+        };
+        state.load_messages(&[Message::new(
+            session,
+            Role::Assistant,
+            vec![
+                update("first"),
+                MessagePart::tool_call("id", "read", Value::Null),
+                update("other"),
+                MessagePart::tool_result("id", "read", "separate tool", false, false),
+                MessagePart::tool_result("id", "todowrite", "saved", false, false),
+            ],
+            1,
+        )]);
+        assert_eq!(state.tool_count(), 3);
+        assert_eq!(state.tool_card(0).unwrap().status, ToolStatus::Unknown);
+        assert_eq!(state.tool_card(1).unwrap().output, "separate tool");
+        assert_eq!(state.tool_card(2).unwrap().status, ToolStatus::Unknown);
+        assert!(state.todos.is_empty());
     }
 
     #[test]

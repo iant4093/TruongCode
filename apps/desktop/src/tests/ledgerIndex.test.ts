@@ -92,3 +92,24 @@ it('checks compaction once per message even with many step summaries and exclude
   expect(turn.usage.inputTokens).toBe(100);
   expect(reads).toBeLessThan(1024 * 8);
 });
+
+it('uses a bounded number of ID reads per ambiguous pair in a large reversed result batch', () => {
+  let reads = 0;
+  const repeat = (part: MessagePart, id: string) => Object.defineProperty(part, 'call_id', {
+    get: () => { reads++; return id; },
+  });
+  const ids = Array.from({ length: 1_024 }, (_, index) => 'pair-' + index);
+  const [turn] = buildTurnsFromMessages([
+    userMessage('q', 'inspect'),
+    assistantMessage('calls', ids.flatMap(id => [
+      repeat(toolCallPart(id, 'read', { path: 'one' }), id),
+      repeat(toolCallPart(id, 'read', { path: 'two' }), id),
+    ])),
+    toolMessage('answers', ids.slice().reverse().flatMap(id => [
+      repeat(toolResultPart(id, 'read', 'first'), id), repeat(toolResultPart(id, 'read', 'second'), id),
+    ])),
+  ]);
+  expect(turn.tools.map(tool => tool.callId)).toEqual(ids);
+  expect(turn.tools.every(tool => tool.status === 'unknown' && tool.conflictingResults)).toBe(true);
+  expect(reads).toBeLessThan(ids.length * 24);
+});

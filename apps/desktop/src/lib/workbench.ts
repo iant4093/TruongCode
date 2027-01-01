@@ -49,6 +49,7 @@ import {
   savedTailOwner,
   savedTurnRequest,
   collectToolExtras,
+  conflictingTool,
   createTurn,
   isTimelineHiddenTool,
   toolKey,
@@ -392,25 +393,81 @@ function appendDelta(
   };
 }
 
+type ToolEvent = Extract<AgentEvent, { type: 'tool_call_started' | 'tool_call_completed' }>;
+
+function acceptsToolEvent(state: WorkbenchState, event: ToolEvent) {
+  const { message_id: message, call_id: call, name } = event;
+  if (!acceptsStreamingEvents(state) || typeof message !== 'string' || !message.trim() ||
+      typeof call !== 'string' || !call.trim() || typeof name !== 'string' || !name.trim() ||
+      state.settledChanges?.has(toolKey(message, call))) return false;
+  // Check before opening a turn or clearing pending progress. An old
+  // receipt must never create a new step in a later conversation turn.
+  let pending = false;
+  for (let i = state.turns.length - 1; i >= 0; i--) {
+    const turn = state.turns[i];
+    for (const tool of turn.tools) {
+      if (tool.callId !== call) continue;
+      if (tool.messageId !== message) {
+        if (tool.status === 'running') pending = true;
+        continue;
+      }
+      if (turn.id !== state.streamingTurnId || tool.name !== name || tool.changeChecked || tool.exitCode !== undefined) {
+        return false;
+      }
+      if (tool.resultId) {
+        // A legacy snapshot can arrive before the corresponding diff.
+        // Only fill that missing field on an otherwise identical success.
+        return event.type === 'tool_call_completed' && tool.status === 'completed' && !tool.diff &&
+          !tool.truncated && !tool.isError && !tool.images.length && !isTimelineHiddenTool(name) &&
+          event.output === tool.output && event.is_error === false && event.truncated === false &&
+          (event.cancelled === undefined || event.cancelled === false) && event.exit_code === undefined &&
+          !event.images?.length && !!event.diff?.trim();
+      }
+      if (tool.status === 'running') return true;
+      // A conflicting live diff revokes the file link, including any
+      // pending read that was authorized by the old row.
+      if (tool.status === 'completed' && tool.diff && event.type === 'tool_call_completed' &&
+          event.diff !== undefined && event.diff !== tool.diff) return true;
+      // Keep the first terminal receipt. Only a revised start followed by
+      // conflicting results can change it, and only to an unknown outcome.
+      return !!tool.revisedStart && (tool.status === 'completed' || tool.status === 'error') &&
+        event.type === 'tool_call_completed' && (event.output !== tool.output || event.is_error !== tool.isError ||
+          !!event.cancelled || event.truncated !== tool.truncated || (event.diff ?? null) !== tool.diff ||
+          !!event.images?.length || tool.images.length > 0);
+    }
+  }
+  // A different assistant may reuse the ID after a completed step,
+  // even when a missed start leaves only its receipt in the stream.
+  return event.type === 'tool_call_started' || !pending;
+}
+
 function updateToolByCallId(
   state: WorkbenchState,
   callId: string,
   update: (tool: ToolStepView) => ToolStepView,
 ): WorkbenchState {
-  for (let turnIndex = state.turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
-    const turn = state.turns[turnIndex];
-    let toolIndex = turn.tools.length - 1;
-    while (toolIndex >= 0 && turn.tools[toolIndex].callId !== callId) toolIndex--;
-    if (toolIndex < 0) {
-      continue;
-    }
-    const tools = turn.tools.slice();
-    tools[toolIndex] = update(tools[toolIndex]);
-    const turns = state.turns.slice();
-    turns[turnIndex] = { ...turn, tools };
-    return { ...state, turns };
+  const turnIndex = state.turns.findIndex(turn => turn.id === state.streamingTurnId);
+  if (turnIndex < 0) return state;
+  const turn = state.turns[turnIndex];
+  // Progress has no assistant ID. Do not guess between pending calls
+  // or fall back to an older step when the latest one already finished.
+  let index = -1;
+  for (let i = turn.tools.length - 1; i >= 0; i--) {
+    const tool = turn.tools[i];
+    if (tool.callId !== callId) continue;
+    if (index < 0) {
+      if (tool.status !== 'running') return state;
+      index = i;
+    } else if (tool.status === 'running') return state;
   }
-  return state;
+  if (index < 0) return state;
+  const next = update(turn.tools[index]);
+  if (next === turn.tools[index]) return state;
+  const tools = turn.tools.slice();
+  tools[index] = next;
+  const turns = state.turns.slice();
+  turns[turnIndex] = { ...turn, tools };
+  return { ...state, turns };
 }
 
 function startToolCall(
@@ -420,17 +477,16 @@ function startToolCall(
 ): TurnView {
   if (isTimelineHiddenTool(event.name)) event = { ...event, arguments: null };
   const existingIndex = turn.tools.findIndex((tool) =>
-    tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
+    tool.callId === event.call_id && tool.messageId === event.message_id);
   if (existingIndex >= 0) {
     const existing = turn.tools[existingIndex];
-    if (existing.changeChecked || existing.status === 'cancelled' || existing.exitCode !== undefined) return turn;
+    const argumentsText = prettyJsonArguments(event.arguments);
     const tools = turn.tools.slice();
     tools[existingIndex] = {
       ...existing,
-      messageId: event.message_id,
-      name: event.name,
       arguments: event.arguments ?? null,
-      argumentsText: prettyJsonArguments(event.arguments),
+      argumentsText,
+      ...(argumentsText !== existing.argumentsText && { revisedStart: true, progress: '', foregroundAt: undefined }),
       startedAt: existing.startedAt ?? now,
     };
     return { ...turn, tools };
@@ -471,19 +527,22 @@ function completeToolCall(
   now: number,
 ): TurnView {
   const index = turn.tools.findIndex((tool) =>
-    tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
+    tool.callId === event.call_id && tool.messageId === event.message_id);
   const previous = index >= 0 ? turn.tools[index] : null;
-  if (previous?.changeChecked || previous?.status === 'cancelled' || previous?.exitCode !== undefined) return turn;
-  if (previous && (event.cancelled === true || event.exit_code !== undefined) && event.name !== previous.name) return turn;
-  const name = event.name || previous?.name || 'tool';
-  const paired = previous?.status === 'running' && previous.name === event.name &&
-    previous.messageId === event.message_id && typeof event.message_id === 'string' && event.message_id.trim() &&
-    typeof event.call_id === 'string' && event.call_id.trim();
-  const result = projectToolResult({ ...event, name }, previous?.images, paired ? previous.arguments : undefined);
+  if (previous && previous.status !== 'running') {
+    const tools = turn.tools.slice();
+    tools[index] = previous.resultId ? { ...previous, diff: event.diff ?? null }
+      : previous.revisedStart ? conflictingTool(event.message_id, event.call_id, event.name, previous.seq)
+      : { ...previous, diff: null, changeChecked: true };
+    return { ...turn, tools };
+  }
+  const { name } = event;
+  const result = projectToolResult(event, previous?.images, previous?.revisedStart ? undefined : previous?.arguments);
   const seq = previous ? previous.seq : turn.sequence;
   const completed: ToolStepView = {
     callId: event.call_id,
-    messageId: event.message_id ?? previous?.messageId ?? null,
+    messageId: event.message_id,
+    ...(previous?.revisedStart && { revisedStart: true }),
     name,
     arguments: previous?.arguments ?? null,
     argumentsText: previous?.argumentsText ?? 'null',
@@ -1848,6 +1907,8 @@ export function applyAgentEvent(
   if (!sessionMatches(state, sessionId)) {
     return state;
   }
+  if ((event.type === 'tool_call_started' || event.type === 'tool_call_completed') &&
+      !acceptsToolEvent(state, event)) return state;
   let scoped: WorkbenchState =
     state.activeSessionId === null ? { ...state, activeSessionId: sessionId } : state;
   if (event.type === 'tool_input_progress') {
@@ -1902,9 +1963,6 @@ export function applyAgentEvent(
       );
     }
     case 'tool_call_started': {
-      if (!acceptsStreamingEvents(scoped) || scoped.settledChanges?.has(toolKey(event.message_id, event.call_id))) {
-        return scoped;
-      }
       const ensured = ensureStreamingTurn(scoped, now);
       return updateTurn(ensured.state, ensured.turnId, (turn) =>
         startToolCall(turn, event, now),
@@ -1912,7 +1970,7 @@ export function applyAgentEvent(
     }
     case 'tool_call_progress':
       return updateToolByCallId(scoped, event.call_id, (tool) => {
-        if (tool.status !== 'running' || isTimelineHiddenTool(tool.name)) return tool;
+        if (isTimelineHiddenTool(tool.name)) return tool;
         // The handoff registry sends this once a process has actually launched.
         // A concurrent snapshot may already have projected that exact signal.
         if (tool.name === 'bash' && event.delta === 'Running in foreground') {
@@ -1921,9 +1979,6 @@ export function applyAgentEvent(
         return { ...tool, progress: tool.progress + event.delta };
       });
     case 'tool_call_completed': {
-      if (!acceptsStreamingEvents(scoped) || scoped.settledChanges?.has(toolKey(event.message_id, event.call_id))) {
-        return scoped;
-      }
       const ensured = ensureStreamingTurn(scoped, now);
       return updateTurn(ensured.state, ensured.turnId, (turn) =>
         completeToolCall(turn, event, now),

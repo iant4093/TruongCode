@@ -378,3 +378,6 @@ async fn blank_thread_revokes_mcp_view_even_when_the_original_session_returns() 
     assert_eq!(live.counts.reads.load(Memory::SeqCst), 0);
     live.finish().await;
 }
+
+#[path = "mcp_apps/review.rs"]
+mod review;

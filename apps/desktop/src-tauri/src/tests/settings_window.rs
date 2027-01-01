@@ -231,6 +231,9 @@ async fn even_local_child_webviews_cannot_invoke_workbench_commands_or_plugins()
     for view in [&child, &browser] {
         for name in [
             "bootstrap",
+            "open_mcp_app_chat",
+            "inspect_mcp_app_request",
+            "resolve_mcp_app_request",
             "send_prompt",
             "terminal_open",
             "browser_open_terminal_link",

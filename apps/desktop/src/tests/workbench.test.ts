@@ -1896,3 +1896,100 @@ describe('picker ownership while hydrating the workbench', () => {
     expect(setMode(baseState(), 'plan').picker).toBeUndefined();
   });
 });
+
+describe('live tool ownership', () => {
+  const active = () => beginOptimisticTurn(baseState(), 'Inspect', NOW);
+  const progress: AgentEvent = {
+    type: 'tool_call_progress', session_id: SESSION_ID, call_id: 'same', delta: 'shared progress',
+  };
+
+  it('does not rename running and hidden calls or accept a completion from another owner', () => {
+    for (const name of ['read', 'todowrite']) {
+      const board = apply(active(), started('same', name, { path: 'private.rs' }));
+      for (const event of [
+        started('same', 'write', { path: 'wrong.rs' }),
+        completed('same', 'write', 'wrong', { diff: DIFF }),
+        completed('same', '', 'no tool name'), completed('same', name, 'stale', { messageId: MESSAGE_ID_2 }),
+      ]) expect(apply(board, event)).toBe(board);
+      const exact = apply(board, completed('same', name, 'right'));
+      expect(exact.turns[0].tools).toHaveLength(1);
+      expect(exact.turns[0].tools[0]).toMatchObject({
+        name, status: 'completed', output: name === 'read' ? 'right' : '',
+        arguments: name === 'read' ? { path: 'private.rs' } : null,
+      });
+    }
+  });
+
+  it('leaves terminal ownership intact through late starts, replayed results and a new turn', () => {
+    const first = apply(active(), started('same', 'read', { path: 'one' }));
+    const finishedTool = apply(first, completed('same', 'read', 'first'));
+    const later = beginOptimisticTurn(apply(finishedTool, finished('completed')), 'More', NOW + 2);
+    for (const board of [finishedTool, later]) {
+      expect(apply(board, started('same', 'read', { path: 'other' }))).toBe(board);
+      expect(apply(board, completed('same', 'read', 'overwritten', { isError: true }))).toBe(board);
+      expect(apply(board, progress)).toBe(board);
+    }
+    const next = apply(later, started('same', 'read', { path: 'two' }, MESSAGE_ID_2));
+    expect(apply(next, completed('same', 'read', 'late'))).toBe(next);
+    const final = apply(next, completed('same', 'read', 'second', { messageId: MESSAGE_ID_2 }));
+    expect(final.turns.flatMap(turn => turn.tools.map(tool => [tool.arguments, tool.output]))).toEqual([
+      [{ path: 'one' }, 'first'], [{ path: 'two' }, 'second'],
+    ]);
+  });
+
+  it('drops unowned progress between parallel owners and accepts their exact reversed receipts', () => {
+    const one = apply(active(), started('same', 'read', { path: 'one' }));
+    const both = apply(one, started('same', 'read', { path: 'two' }, MESSAGE_ID_2));
+    expect(apply(both, progress)).toBe(both);
+    const second = apply(both, completed('same', 'read', 'second', { messageId: MESSAGE_ID_2 }));
+    expect(apply(second, progress)).toBe(second);
+    const final = apply(second, completed('same', 'read', 'first'));
+    expect(final.turns[0].tools.map(tool => [tool.messageId, tool.output, tool.progress])).toEqual([
+      [MESSAGE_ID, 'first', ''], [MESSAGE_ID_2, 'second', ''],
+    ]);
+  });
+
+  it('withholds both outcomes after competing receipts for a revised start and keeps ordinary duplicates stable', () => {
+    const original = apply(active(), started('same', 'read', { path: 'one' }));
+    const repeated = apply(original, started('same', 'read', { path: 'one' }));
+    const single = apply(repeated, completed('same', 'read', 'first'));
+    expect(apply(single, completed('same', 'read', 'second'))).toBe(single);
+    const revised = apply(apply(original, progress), started('same', 'read', { path: 'two' }));
+    expect(revised.turns[0].tools[0].progress).toBe('');
+    const result = apply(revised, completed('same', 'read', 'first', { diff: DIFF }));
+    const conflict = apply(result, completed('same', 'read', 'second', { isError: true }));
+    expect(conflict.turns[0].tools).toHaveLength(1);
+    expect(conflict.turns[0].tools[0]).toMatchObject({
+      status: 'unknown', conflictingResults: true, arguments: null, output: '', diff: null, images: [],
+    });
+    expect(apply(conflict, completed('same', 'read', 'third'))).toBe(conflict);
+    expect(apply(conflict, started('same', 'read', { path: 'three' }))).toBe(conflict);
+  });
+
+  it('retires a conflicting live diff without retargeting its output or a pending file action', () => {
+    const running = apply(active(), started('same', 'edit', { path: 'one' }));
+    const first = apply(running, completed('same', 'edit', 'original', { diff: DIFF }));
+    const other = completed('same', 'edit', 'changed', { diff: DIFF.replaceAll('lib.rs', 'other.rs') });
+    const blocked = apply(first, other);
+    expect(first.turns[0].tools[0].diff).toBe(DIFF);
+    expect(blocked.turns[0].tools[0]).toEqual({ ...first.turns[0].tools[0], diff: null, changeChecked: true });
+    expect(apply(blocked, other)).toBe(blocked);
+    expect(apply(blocked, completed('same', 'edit', 'changed again', { diff: DIFF }))).toBe(blocked);
+  });
+
+  it('only fills a missing legacy diff on a byte-identical success without replacing the saved receipt', () => {
+    const messages = [
+      userMessage('prompt', 'Edit'), assistantMessage(MESSAGE_ID, [toolCallPart('same', 'write', { path: 'one' })]),
+      toolMessage(MESSAGE_ID_2, [toolResultPart('same', 'write', 'done')]),
+    ];
+    const board = stateFromSnapshot(snapshot({ messages, busy: true, running_session_ids: [SESSION_ID] }));
+    for (const event of [
+      completed('same', 'write', 'changed', { diff: DIFF }),
+      completed('same', 'write', 'done', { diff: DIFF, isError: true }),
+      completed('same', 'write', 'done', { diff: DIFF, truncated: true }),
+    ]) expect(apply(board, event)).toBe(board);
+    const done = apply(board, completed('same', 'write', 'done', { diff: DIFF }));
+    expect(done.turns[0].tools[0]).toEqual({ ...board.turns[0].tools[0], diff: DIFF });
+    expect(apply(done, completed('same', 'write', 'done', { diff: 'replacement' }))).toBe(done);
+  });
+});

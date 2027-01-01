@@ -1,7 +1,11 @@
-//! A disposable, read-only MCP App preview with no Tauri capability.
+//! A disposable, offline MCP App preview with no Tauri capability.
 //! The custom protocol serves only the one window which owns the pending
 //! document. No loopback listener, webview grants or persisted data.
 mod document;
+mod review;
+
+use crate::app::mcp_apps::review::Review;
+pub(crate) use review::{decide, inspect};
 
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -27,10 +31,16 @@ struct Preview {
     navigated: bool,
     frame_started: bool,
     document: Option<Vec<u8>>,
+    review: Option<Arc<Review>>,
 }
 
 impl Preview {
+    #[cfg(test)]
     fn new(payload: Payload) -> Result<Self, String> {
+        Self::prepare(payload, None)
+    }
+
+    fn prepare(payload: Payload, review: Option<Arc<Review>>) -> Result<Self, String> {
         let label = format!("mcp-view-{}", Uuid::new_v4().simple());
         let address = Url::parse(&format!("{SCHEME}://localhost/{}", Uuid::new_v4().simple()))
             .map_err(|_| UNAVAILABLE)?;
@@ -39,8 +49,16 @@ impl Preview {
             address,
             navigated: false,
             frame_started: false,
-            document: Some(document::shell(payload)?),
+            document: Some(document::render(payload, review.is_some())?),
+            review,
         })
+    }
+
+    fn revoke(self) -> String {
+        if let Some(review) = self.review {
+            review.revoke();
+        }
+        self.label
     }
 
     fn navigate(&mut self, url: &Url) -> bool {
@@ -70,7 +88,9 @@ struct Views(Arc<Mutex<Option<Preview>>>);
 impl Views {
     fn replace(&self, preview: Preview) -> Result<Option<String>, String> {
         let mut slot = self.0.lock().map_err(|_| UNAVAILABLE)?;
-        Ok(slot.replace(preview).map(|item| item.label))
+        let previous = slot.replace(preview);
+        drop(slot);
+        Ok(previous.map(Preview::revoke))
     }
 
     fn retire(&self, label: Option<&str>) -> Option<String> {
@@ -78,7 +98,9 @@ impl Views {
         if label.is_some_and(|expected| slot.as_ref().is_none_or(|live| live.label != expected)) {
             return None;
         }
-        slot.take().map(|item| item.label)
+        let previous = slot.take();
+        drop(slot);
+        previous.map(Preview::revoke)
     }
 
     fn current<T>(&self, label: &str, operation: impl FnOnce(&mut Preview) -> T) -> Option<T> {
@@ -144,13 +166,23 @@ fn destroy<R: Runtime>(app: &AppHandle<R>, label: Option<String>) -> Result<(), 
 
 /// A main-only asynchronous command calls this after checking the live
 /// tool result and resource. WebView2 window construction may block.
+#[cfg(test)]
 pub(crate) fn show<R: Runtime>(
     app: &AppHandle<R>,
     payload: Payload,
     valid: &dyn Fn() -> bool,
 ) -> Result<String, String> {
+    open(app, payload, valid, None)
+}
+
+pub(crate) fn open<R: Runtime>(
+    app: &AppHandle<R>,
+    payload: Payload,
+    valid: &dyn Fn() -> bool,
+    review: Option<Arc<Review>>,
+) -> Result<String, String> {
     let views = app.try_state::<Views>().ok_or(UNAVAILABLE)?;
-    let preview = Preview::new(payload)?;
+    let preview = Preview::prepare(payload, review)?;
     let label = preview.label.clone();
     let address = preview.address.clone();
     if !valid() {
@@ -177,6 +209,7 @@ pub(crate) fn show<R: Runtime>(
             .on_navigation(move |url| {
                 navigation.current(&owner, |item| item.navigate(url)) == Some(true)
             })
+            .on_document_title_changed(review::title)
             .on_new_window(|_, _| NewWindowResponse::Deny)
             .on_permission_request(|_, _| PermissionResponse::Deny)
             .on_download(|_, _| false);
@@ -211,6 +244,15 @@ pub(crate) fn show<R: Runtime>(
 /// desktop state lock and addresses only the old, unguessable label.
 pub(crate) fn dismiss<R: Runtime>(app: &AppHandle<R>, label: &str) {
     if let Some(views) = app.try_state::<Views>() {
+        // A consented send owns one last result. It has already revoked
+        // incoming requests. Its task will retire this exact label after
+        // reporting success or failure, even if the caller disappears.
+        if views.current(label, |view| {
+            view.review.as_ref().is_some_and(|r| r.delivering())
+        }) == Some(true)
+        {
+            return;
+        }
         if let Some(owned) = views.retire(Some(label)) {
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -228,3 +270,14 @@ pub(crate) fn disconnect<R: Runtime>(app: &AppHandle<R>) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) async fn propose<R: Runtime>(app: &AppHandle<R>, seq: u16, packet: Value) -> i32 {
+    let Ok((_, review)) = review::live(app) else {
+        return -32000;
+    };
+    if !review.begin(seq) {
+        return -32000;
+    }
+    review.receive(seq, packet.to_string()).await
+}

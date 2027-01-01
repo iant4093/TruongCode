@@ -3416,6 +3416,40 @@ pub(crate) async fn open_mcp_app_view<R: tauri::Runtime>(
         .await
 }
 
+/// The capability to request review is opt-in per preview, never enabled
+/// by the server or inherited from another open window.
+#[tauri::command]
+pub(crate) async fn open_mcp_app_chat<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: uuid::Uuid,
+    view_id: uuid::Uuid,
+    notices: tauri::ipc::Channel<crate::app::mcp_apps::review::Notice>,
+) -> Result<(), String> {
+    state
+        .inner()
+        .open_app_preview(&app, session_id, view_id, Some(notices))
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn inspect_mcp_app_request<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    id: uuid::Uuid,
+) -> Result<crate::app::mcp_apps::review::Details, String> {
+    crate::mcp_view::inspect(&app, id).await
+}
+
+#[tauri::command]
+pub(crate) async fn resolve_mcp_app_request<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    id: uuid::Uuid,
+    action: crate::app::mcp_apps::review::Decision,
+    context_id: Option<uuid::Uuid>,
+) -> Result<(), String> {
+    crate::mcp_view::decide(app, id, action, context_id).await
+}
+
 /// Used only for printable-key handling in Auto mode. Many assistive
 /// technologies (including Narrator) do not advertise their presence.
 /// Ordinary accessibility semantics never depend on this hint.

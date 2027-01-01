@@ -46,7 +46,12 @@ fn valid_object(value: &Value) -> bool {
         && serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= MAX_BYTES)
 }
 
+#[cfg(test)]
 pub(super) fn shell(payload: Payload) -> Result<Vec<u8>, String> {
+    render(payload, false)
+}
+
+pub(super) fn render(payload: Payload, review: bool) -> Result<Vec<u8>, String> {
     if payload.html.len() > MAX_BYTES
         || payload.html.trim().is_empty()
         || payload.html.contains('\0')
@@ -57,6 +62,9 @@ pub(super) fn shell(payload: Payload) -> Result<Vec<u8>, String> {
         return Err(INVALID.to_owned());
     }
     let mut boot = serde_json::Map::new();
+    if review {
+        boot.insert("review".into(), true.into());
+    }
     boot.insert("version".into(), env!("CARGO_PKG_VERSION").into());
     boot.insert("guard".into(), GUARD.into());
     boot.insert("html".into(), payload.html.into());

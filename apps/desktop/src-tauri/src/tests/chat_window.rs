@@ -280,6 +280,9 @@ async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_comma
     assert!(!snapshot.to_string().contains("parts"));
     for cmd in [
         "bootstrap",
+        "open_mcp_app_chat",
+        "inspect_mcp_app_request",
+        "resolve_mcp_app_request",
         "send_prompt",
         "reply_permission",
         "prepare_session_delete",
