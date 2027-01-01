@@ -13615,6 +13615,20 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 .settings-kept-drafts .button { max-width: 100%; white-space: normal; height: auto; }
 .settings-kept-drafts .button-danger-quiet { color: var(--danger-text); }
 
+.kept-draft-capacity,
+.draft-unsaved {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.kept-draft-capacity { flex: 1 1 100%; }
+.kept-draft-capacity span,
+.draft-unsaved span { flex: 1 1 220px; }
+.draft-unsaved .button { max-width: 100%; white-space: normal; height: auto; }
+
 .kept-draft-review,
 .kept-draft-notice {
   flex: 1 1 100%;
@@ -31444,7 +31458,8 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
 
 .studio-shell.is-panel-focused > :is(.sidebar-rail, .app-sidebar),
 .has-full-panel .session-tabs-strip,
-.has-full-panel .workbench-shell > :is(.session-panel-header, .workbench-scroll-wrap),
+.has-full-panel .workbench-shell > .session-panel-header,
+.has-full-panel:not(.has-panel-chat) .workbench-shell > .workbench-scroll-wrap,
 .has-full-panel .workspace-dock-resizer,
 .has-full-panel .review-expand-action {
   display: none;
@@ -31475,10 +31490,63 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   transition: none;
 }
 
-.has-full-panel .dock-exit-full {
+/* Full panel already shows the same activity in its heading. Keep the
+   prompt's independent locked or refresh messages. */
+.has-full-panel .composer-status:has(.pulse-dot) {
+  display: none;
+}
+
+.has-full-panel .dock-activity {
+  max-width: 20ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.has-full-panel :is(.dock-exit-full, .dock-chat-toggle) {
   height: 28px;
   gap: 6px;
   white-space: nowrap;
+}
+
+/* Reuse the live conversation and prompt in their original viewport.
+   Native Browser content stays in a separate rectangle, including at zoom. */
+.workspace-body.has-panel-chat {
+  container: panel-chat / size;
+  grid-template-columns: minmax(320px, 2fr) minmax(0, 3fr);
+  grid-template-rows: minmax(0, 3fr) minmax(0, 2fr);
+}
+
+.has-panel-chat :is(.workspace-dock, .workbench-viewport) {
+  grid-column: 1 / -1;
+}
+
+.has-panel-chat .workbench-viewport {
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+}
+
+.has-panel-chat .workbench-shell {
+  container-type: size;
+}
+
+/* Short windows and an existing lower Inspector or source preview need
+   the entire height for the panel. Keep chat beside it in those cases. */
+.has-panel-chat.with-lower-panel .workspace-dock { grid-area: 1 / 2 / -1 / 3; }
+.has-panel-chat.with-lower-panel .workbench-viewport { grid-area: 1 / 1 / -1 / 2; }
+
+@container panel-chat (max-height: 759px) {
+  .has-panel-chat .workspace-dock { grid-area: 1 / 2 / -1 / 3; }
+  .has-panel-chat .workbench-viewport { grid-area: 1 / 1 / -1 / 2; }
+}
+
+.has-panel-chat .workspace-dock-head { container: panel-controls / inline-size; }
+
+@container panel-controls (max-width: 720px) {
+  :is(.dock-exit-full, .dock-chat-toggle) span { display: none; }
+  .workspace-dock-head-actions :is(.dock-exit-full, .dock-chat-toggle) { width: 28px; padding: 0; }
 }
 
 /* No margin easing while the separator is being dragged (zero-lag resize). */
@@ -32309,6 +32377,16 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   background: rgba(255, 255, 255, 0.085);
 }
 
+.dock-trigger-group .panel-layout-button {
+  width: 24px;
+  color: var(--text-secondary);
+}
+
+.dock-trigger-group .panel-layout-button[aria-expanded='true'] {
+  background: var(--surface-input);
+  color: var(--text-primary);
+}
+
 .dock-trigger-group .topbar-action-dot {
   top: 4px;
   right: 4px;
@@ -32672,7 +32750,8 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
     gap: 4px;
   }
 
-  .session-panel-header:has(.header-more) .session-navigation {
+  .session-panel-header:has(.header-more) .session-navigation,
+  .session-panel-header .panel-layout-button {
     display: none;
   }
 }

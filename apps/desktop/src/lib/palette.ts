@@ -52,6 +52,7 @@ export type PaletteCommandId =
   | 'panel-chat-only'
   | 'panel-split'
   | 'panel-full'
+  | 'panel-overlay'
   | 'expand-review'
   | 'worker-sessions'
   | 'worker-parent'
@@ -224,6 +225,7 @@ export interface PaletteCommandInput {
     split: string;
     hideBlocked?: string;
     full?: { active: boolean; shortcut: string };
+    overlay?: { shown: boolean; shortcut: string };
   };
   reviewExpansion?: { expanded: boolean; shortcut?: string };
   canAttachFile?: boolean;
@@ -823,7 +825,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   add('toggle-dock', 'Toggle workspace dock', 'Hide the side panel or restore the last open panel',
     ['side', 'side.toggle'], hints.dock, input.dockBlocked ?? locked);
   if (input.panelLayouts) {
-    const { chatOnly, split, hideBlocked, full } = input.panelLayouts;
+    const { chatOnly, split, hideBlocked, full, overlay } = input.panelLayouts;
     add('panel-chat-only', 'Chat only', 'Hide the workspace panel',
       ['panel.chatOnly', 'layout', 'hide panel'], chatOnly, hideBlocked ?? input.dockBlocked ?? locked);
     add('panel-split', 'Split panel', 'Show the last workspace panel beside the chat',
@@ -831,6 +833,9 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     if (full) add('panel-full', full.active ? 'Exit full panel' : 'Full panel',
       full.active ? 'Return to the previous layout' : 'Focus the workspace panel and keep the prompt available',
       ['panel.full', 'panel.focus', 'focus mode', 'layout'], full.shortcut, locked);
+    if (full?.active && overlay) add('panel-overlay', overlay.shown ? 'Hide chat' : 'Show chat',
+      overlay.shown ? 'Keep the prompt and return to the panel' : 'Follow the conversation without leaving Full panel',
+      ['panel.focus.overlay', 'toggle stream', 'transcript'], overlay.shortcut, locked);
   }
   if (input.reviewExpansion) {
     const { expanded, shortcut } = input.reviewExpansion;

@@ -108,6 +108,15 @@ describe('quiet auto-accept sender (T74)', () => {
     expect(toast).not.toHaveBeenCalled();
   });
 
+  it('never sends an automatic reply to a deep workspace history search', async () => {
+    const { reply, toast, runtime } = harness();
+    const controller = createAutoAcceptController(runtime);
+    expect(await controller.accept(permission('deep', 'read', 'history://search/deep'))).toBe(false);
+    expect(reply).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+    expect(controller.inFlight()).toBe(0);
+  });
+
   it('stays silent when the request was already resolved (delivered = false)', async () => {
     const reply = vi.fn(async () => false);
     const toast = vi.fn();

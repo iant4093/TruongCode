@@ -380,7 +380,7 @@ export function requiresOneTimeConsent(request: PermissionTarget): boolean {
   if (isChatHandoff(request) || isMcpSkillRead(request)) return true;
   if (request.action !== 'read') return false;
   const target = request.target.replaceAll('\\', '/');
-  return target === 'history://earlier' || target.startsWith('history://calls/');
+  return target === 'history://earlier' || target === 'history://search/deep' || target.startsWith('history://calls/');
 }
 
 /**

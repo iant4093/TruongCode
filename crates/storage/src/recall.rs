@@ -13,6 +13,17 @@ const READ_BUDGET: usize = 4 * 1024 * 1024;
 /// A workspace search samples this many visible entries per candidate.
 pub const RECALL_MATCH_LIMIT: usize = 150;
 
+/// Maximum number of visible text parts in an explicitly requested deep scan.
+/// The byte budget still applies across all sessions.
+pub const DEEP_MATCH_LIMIT: usize = 4096;
+
+/// Remaining workspace search budget, measured before redaction.
+#[derive(Clone, Copy)]
+pub struct RecallScanLimit {
+    pub bytes: usize,
+    pub entries: usize,
+}
+
 /// Inclusive Unix millisecond bounds. Either end may be omitted. An
 /// inverted range matches nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -523,8 +534,32 @@ impl SqliteRepository {
         budget: usize,
         subagents: bool,
     ) -> Result<RecallSlice, StorageError> {
+        self.recall_search_slice(
+            workspace,
+            caller,
+            target,
+            range,
+            RecallScanLimit {
+                bytes: budget,
+                entries: RECALL_MATCH_LIMIT,
+            },
+            subagents,
+        )
+    }
+
+    /// Scan a bounded number of visible parts under the same caller, child
+    /// and date checks as ordinary search. Tool calls are never selected.
+    pub fn recall_search_slice(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        target: Uuid,
+        range: RecallRange,
+        limit: RecallScanLimit,
+        subagents: bool,
+    ) -> Result<RecallSlice, StorageError> {
         let connection = self.lock()?;
-        let mut remaining = budget.min(READ_BUDGET);
+        let mut remaining = limit.bytes.min(READ_BUDGET);
         Scope::new(
             &connection,
             workspace,
@@ -534,7 +569,13 @@ impl SqliteRepository {
             false,
             range,
         )
-        .slice(None, false, 0, RECALL_MATCH_LIMIT, &mut remaining)
+        .slice(
+            None,
+            false,
+            0,
+            limit.entries.min(DEEP_MATCH_LIMIT),
+            &mut remaining,
+        )
     }
 
     /// Resolve an exact visible part and page by the pair of sequence numbers,

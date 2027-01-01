@@ -54,7 +54,7 @@ const ACTION_IDS = KEYMAP_ACTIONS.map((action) => action.id);
 const optional = (id: KeymapActionId) =>
   id === 'composerQueueFirst' || id === 'composerInPlace' || id === 'terminalLeader' ||
   id === 'attachReference' || id === 'toggleDock' || id === 'expandReview' ||
-  id === 'panelChatOnly' || id === 'panelSplit' || id === 'panelFull';
+  id === 'panelChatOnly' || id === 'panelSplit' || id === 'panelFull' || id === 'panelOverlay';
 
 const CODE_BY_KEY: Readonly<Record<string, string>> = {
   '`': 'Backquote',
@@ -153,6 +153,7 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   panelChatOnly: [],
   panelSplit: [],
   panelFull: [],
+  panelOverlay: [],
   expandReview: [],
   toggleReview: ['⌥⌘B', '⇧⌘R'],
   toggleBrowser: ['⌃⌘B'],
@@ -229,6 +230,7 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   panelChatOnly: [],
   panelSplit: [],
   panelFull: [],
+  panelOverlay: [],
   expandReview: [],
   toggleReview: ['Ctrl+Shift+R'],
   toggleBrowser: ['Ctrl+Alt+B'],
@@ -284,7 +286,11 @@ describe('action registry', () => {
     expect(initial.bindings.panelChatOnly).toEqual([]);
     expect(initial.bindings.panelSplit).toEqual([]);
     expect(initial.bindings.panelFull).toEqual([]);
-    const edited = effectiveKeymap({ panelChatOnly: ['F8'], panelSplit: ['F2', 'F7 F9'], panelFull: ['F3'] }, isMac);
+    expect(initial.bindings.panelOverlay).toEqual([]);
+    const edited = effectiveKeymap({
+      panelChatOnly: ['F8'], panelSplit: ['F2', 'F7 F9'], panelFull: ['F3'], panelOverlay: ['F4'],
+    }, isMac);
+    expect(resolveKeymapAction(eventFor('F4', isMac), edited)).toBe('panelOverlay');
     expect(resolveKeymapAction(eventFor('F3', isMac), edited)).toBe('panelFull');
     expect(resolveKeymapAction(eventFor('F8', isMac), edited)).toBe('panelChatOnly');
     expect(resolveKeymapAction(eventFor('F2', isMac), edited)).toBe('panelSplit');
@@ -392,7 +398,7 @@ describe('action registry', () => {
     // T285: nine independently rebindable model presets.
     // T516 adds two worker navigation shortcuts.
     // The reference chooser can be bound without changing the file shortcut.
-    expect(ACTION_IDS).toHaveLength(73);
+    expect(ACTION_IDS).toHaveLength(74);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1577,7 +1583,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 73, fixed: 12 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 74, fixed: 12 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1592,7 +1598,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 73, fixed: 15 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 74, fixed: 15 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {

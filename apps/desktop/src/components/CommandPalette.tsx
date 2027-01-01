@@ -198,6 +198,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'panel-chat-only': MessageSquare,
   'panel-split': PanelRight,
   'panel-full': Square,
+  'panel-overlay': MessageSquare,
   'expand-review': ArrowLeftRight,
   'worker-sessions': GitBranch,
   'worker-parent': ArrowUp,

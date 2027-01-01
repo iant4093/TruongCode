@@ -10,8 +10,8 @@ mod scoped_tests;
 use opencode_core::secret_redaction::Redactor;
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
 use opencode_storage::recall::{
-    EarlierHistory, RecallCursor, RecallRange, RecallStart, RecallView, RecallWindow,
-    RECALL_MATCH_LIMIT,
+    EarlierHistory, RecallCursor, RecallRange, RecallScanLimit, RecallStart, RecallView,
+    RecallWindow, DEEP_MATCH_LIMIT, RECALL_MATCH_LIMIT,
 };
 use opencode_storage::repository::{SqliteRepository, StorageError};
 use opencode_tools::env_secrets::EnvSecretProvider;
@@ -29,6 +29,8 @@ struct Args {
     subagents: bool,
     #[serde(default)]
     calls: bool,
+    #[serde(default)]
+    deep: bool,
     query: Option<String>,
     #[serde(rename = "match")]
     matching: Option<Matching>,
@@ -117,6 +119,11 @@ pub(super) async fn execute(
     {
         return Err(ToolError::InvalidInput("Use sort only with history://search. Use match with a query. Date bounds apply to search or listing.".into()));
     }
+    if args.deep && (id.is_some() || query.is_empty()) {
+        return Err(ToolError::InvalidInput(
+            "Use deep only with a query on history://search.".into(),
+        ));
+    }
     if args.calls && (id.is_none() || args.query.is_some()) {
         return Err(ToolError::InvalidInput(
             "Tool summaries require history://<session UUID> without a search query.".into(),
@@ -200,6 +207,14 @@ pub(super) async fn execute(
         )
         .await?;
     }
+    // A prior grant for recent matches never authorizes older content.
+    if args.deep {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        ctx.check_permission(PermissionAction::Read, "history://search/deep".to_owned())
+            .await?;
+    }
     if let Some(id) = id.filter(|_| args.calls) {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
@@ -232,9 +247,14 @@ pub(super) async fn execute(
                 recall.read_view(id, start, column, RecallView::WithCalls(limit))
             }
             Some(id) => recall.read(id, start, column, limit),
-            None => recall.search(&query, offset, limit, args.before_session, || {
-                cancel.is_cancelled()
-            }),
+            None => recall.search(
+                &query,
+                offset,
+                limit,
+                args.before_session,
+                args.deep,
+                || cancel.is_cancelled(),
+            ),
         };
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
@@ -299,6 +319,7 @@ impl Recall<'_> {
         offset: usize,
         limit: usize,
         before: Option<RecallCursor>,
+        deep: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<ToolOutput, ToolError> {
         let batch = self
@@ -317,6 +338,12 @@ impl Recall<'_> {
         let mut boundary = None;
         let mut partial = None;
         let mut budget = 4 * 1024 * 1024;
+        let mut remaining_parts = if deep {
+            DEEP_MATCH_LIMIT
+        } else {
+            RECALL_MATCH_LIMIT
+        };
+        let mut limited_sessions = 0;
         let mut hits = Vec::new();
         let mut frequencies = Frequencies::default();
         let by_time = query.is_empty() || query.sort == Sort::Recent;
@@ -327,7 +354,7 @@ impl Recall<'_> {
             if cancelled() {
                 return Err(ToolError::Cancelled);
             }
-            if budget == 0 {
+            if budget == 0 || remaining_parts == 0 {
                 break;
             }
             let title = self.redactor.redact(&candidate.title);
@@ -351,17 +378,26 @@ impl Recall<'_> {
             if !query.is_empty() {
                 let rows = self
                     .repo
-                    .recall_match_slice(
+                    .recall_search_slice(
                         self.workspace,
                         self.caller,
                         session_id,
                         query.range,
-                        budget,
+                        RecallScanLimit {
+                            bytes: budget,
+                            entries: remaining_parts,
+                        },
                         self.subagents,
                     )
                     .map_err(storage_error)?;
-                if rows.more && rows.entries.len() < RECALL_MATCH_LIMIT {
-                    // The remaining bytes could not fit a visible part. If
+                if deep {
+                    remaining_parts = remaining_parts.saturating_sub(rows.entries.len());
+                }
+                if rows.more && !deep && rows.entries.len() == RECALL_MATCH_LIMIT {
+                    // Warn even with zero matches, without identifying unrelated chats.
+                    limited_sessions += 1;
+                } else if rows.more {
+                    // The remaining budget could not fit a visible part. If
                     // nothing fit, retry this whole session next time. If we
                     // got partway through, preserve the last scanned anchor
                     // (even on zero hits), then resume the catalog after it.
@@ -454,15 +490,27 @@ impl Recall<'_> {
         let cursor = boundary
             .filter(|_| more_sessions && next > total)
             .map(|(id, updated_at)| format!("{id}:{updated_at}"));
-        if !query.is_empty() {
+        if deep {
+            out.push_str(&format!("Deeper search covers up to {DEEP_MATCH_LIMIT} visible entries and 4 MiB per batch. Keep deep=true for other workspace pages.\n"));
+        } else if !query.is_empty() {
             out.push_str("Search covers recent visible text only (up to 256 sessions, 150 entries each, 4 MiB total). Matches are ranked within this batch.\n");
+            if limited_sessions > 0 {
+                out.push_str(&format!("Sessions with older entries: {limited_sessions}. To search beyond 150 entries, repeat the query and filters with deep=true and omit offset. Requires separate approval.\n"));
+            }
         }
+        let bound = if remaining_parts == 0 {
+            "4096-entry"
+        } else {
+            "4 MiB text"
+        };
         if let Some((session, anchor)) = partial {
             out.push_str(&format!(
-                "The 4 MiB limit interrupted this session. Search history://{session} with anchor={anchor} direction=before and the same query and filters for its remaining entries. Omit offset, sort and before_session.\n"
+                "The {bound} limit interrupted this session. Search history://{session} with anchor={anchor} direction=before and the same query and filters for its remaining entries. Omit offset, sort, deep and before_session.\n"
             ));
         } else if scanned < available {
-            out.push_str("The 4 MiB text limit was reached before the next session.\n");
+            out.push_str(&format!(
+                "The {bound} limit was reached before the next session.\n"
+            ));
         }
         if next <= total {
             out.push_str(&format!(
@@ -479,6 +527,8 @@ impl Recall<'_> {
             "returned":next-offset,
             "next_offset": (next<=total).then_some(next),
             "scanned_sessions":scanned,
+            "deep":deep,
+            "limited_sessions":limited_sessions,
             "more_sessions":more_sessions,
             "next_before_session":cursor,
             "partial_session":partial.map(|(id,_)|id),
@@ -638,7 +688,9 @@ mod tests {
         };
         let search = |text: &str, offset| {
             recall
-                .search(&Query::parse(text).unwrap(), offset, 1, None, || false)
+                .search(&Query::parse(text).unwrap(), offset, 1, None, false, || {
+                    false
+                })
                 .unwrap()
                 .content
         };
@@ -651,7 +703,7 @@ mod tests {
         assert!(search("confidential*", 1).starts_with("0 matches"));
         assert!(!search("rare NOT common", 1).contains("confidential-value"));
         assert!(matches!(
-            recall.search(&Query::default(), 1, 10, None, || true),
+            recall.search(&Query::default(), 1, 10, None, false, || true),
             Err(ToolError::Cancelled)
         ));
     }

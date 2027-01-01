@@ -37,6 +37,7 @@ import {
   Library,
   ListX,
   Loader2,
+  MessageSquare,
   MoreHorizontal,
   PanelRight,
   Redo2,
@@ -371,7 +372,9 @@ import { clearRecentModels, loadRecentModels, recordRecentModel, RECENT_MODELS_K
 import { fastTarget, sameFastTarget, type FastChoice } from './lib/fast';
 import { panelOrigin, panelTarget, releasePanelFocus, type Panel, type PanelOrigin } from './lib/panelFocus';
 import { ApplicationMenu } from './components/ApplicationMenu';
-import { focusHeaderAction, HeaderActions, HEADER_MENU_ID } from './components/HeaderActions';
+import {
+  focusHeaderAction, HeaderActions, HEADER_MENU_ID, PanelLayoutButton, panelMenuKey, PANEL_LAYOUT_MENU_ID,
+} from './components/HeaderActions';
 import { BrowserPanel } from './components/BrowserHost';
 import { CommandPalette } from './components/CommandPalette';
 import {
@@ -386,7 +389,7 @@ import {
 import { useSettingsWindow, type SettingsWindowTab } from './lib/settingsWindow';
 import { chatWindowTarget, closedWindowReceipt, newWindowRow, noRecentWindow, sameChatWindowTarget } from './lib/chatWindow';
 import { useTypeToCompose } from './lib/typeToCompose';
-import { TurnActivity, useReadingKeys } from './components/TurnActivity';
+import { activityPhrase, PanelActivity, TurnActivity, useReadingKeys } from './components/TurnActivity';
 import { Composer } from './components/Composer';
 import { fileMentionEdit, type FileMentionTarget, type PrepareFileMention } from './lib/fileMention';
 import { ShellComposer } from './components/ShellComposer';
@@ -867,6 +870,7 @@ import {
   MAX_RETAINED_DRAFTS,
   draftForSessionId,
   draftRecord,
+  draftSlotsFull,
   draftStorageKey,
   historyStep,
   loadDrafts,
@@ -880,6 +884,8 @@ import {
   sameRetainedDraft,
   savePromptHistory,
   setDraftEntry,
+  type ActiveRemoval,
+  type ActiveReview,
   type DraftMap,
   type DraftOwner,
   type DraftTransfer,
@@ -1580,6 +1586,7 @@ interface AppState {
   workspaceDock: WorkspaceDockState;
   /** Full panel is temporary and belongs only to this visible chat. */
   panelReturn?: 'chat' | 'split' | 'review';
+  panelOverlay?: boolean;
   diffJump?: InspectorDiffJump;
   planJump?: {
     owner: number;
@@ -3981,6 +3988,7 @@ export function App() {
       const dock = next.findOpen || next.workspaceDock !== previous.workspaceDock ? next.workspaceDock : restingDock(next);
       next = { ...next, workspaceDock: dock, panelReturn: undefined };
     }
+    if (next.panelOverlay && (!next.panelReturn || !next.board.turns.length)) next = { ...next, panelOverlay: false };
     next = reconcileChatDock(previous, next);
     // A transient blocker or edit can disappear before the native reply.
     // Once interrupted, the queued keyboard switch must stay cancelled.
@@ -4233,11 +4241,8 @@ export function App() {
       // A peer can retain or restore a draft. Refresh the review list only,
       // never install its active text over this window's composer.
       if (event.key === DRAFTS_STORAGE_KEY || event.key === null) {
-        const retained = loadDraftState().retained;
-        if (retained || retainedDrafts.current.length) {
-          retainedDrafts.current = retained ?? [];
-          setDraftsRevision(n => n + 1);
-        }
+        retainedDrafts.current = loadDraftState().retained ?? [];
+        setDraftsRevision(n => n + 1);
       }
       if (event.key === REVIEW_COMMENTS_STORAGE_KEY || event.key === REVIEW_COMMENTS_LEGACY_STORAGE_KEY || event.key === null) {
         update(s => checkSourceQuotes(s, { savedReview: readReviewQuoteRows, externalReviewChange: true }));
@@ -4256,7 +4261,11 @@ export function App() {
   // --- Composer drafts + prompt history store (T18) -----------------------
   // Loaded once synchronously at mount so the first session switch / reload
   // can restore the right draft; every write is defensive (see lib/drafts).
+  // If the saved map is full, keep new work in this window only. A
+  // tentative edit must not displace a saved preview or its owner.
+  const tentativeDrafts = useRef<DraftMap>({});
   const draftsRef = useRef<DraftMap>({});
+  const draftSnapshot = useRef<{ saved: DraftMap; tentative: DraftMap; all: DraftMap } | undefined>(undefined);
   // Retain both the persisted owners and any legacy drafts explicitly
   // reviewed in this window. Never infer a saved owner on mount.
   const inboxDraftOwners = useRef(new Map<string, DraftOwner>());
@@ -4266,8 +4275,7 @@ export function App() {
   // row is dated by this client and must never be saved as host evidence.
   const provisionalChat = useRef<QueueTarget | undefined>(undefined);
   const [composerScroll] = useState(() => new ComposerScroll((workspace, session) =>
-    session === null ? draftAt(draftBookRef.current, workspace)?.text ?? '' :
-      draftForSessionId(draftsRef.current, session)));
+    session === null ? draftAt(draftBookRef.current, workspace)?.text ?? '' : draftForSession(session)));
   const promptHistoryRef = useRef<string[]>([]);
   const draftsLoadedRef = useRef(false);
   // T66: the draft map lives in a ref for async handlers; this revision bumps
@@ -4305,20 +4313,53 @@ export function App() {
   }
 
   function saveLocalDraft(id: string, value: string, before: DraftMap, owner?: DraftOwner, newlyCreated = false) {
-    const known = new Map(inboxDraftOwners.current);
     rememberEditedDraft(id, value, owner);
     draftWrites.edit(id, value, before, newlyCreated, () => {
-      if (queueClient.current.mounted) {
+      if (!queueClient.current.mounted) return;
+      setDraftsRevision(n => n + 1);
+      if (id !== ref.current.board.activeSessionId || !value || !draftSlotsFull(id)) {
         pushToast('warning', 'The saved chat draft changed or could not be updated. Check your text before closing this window.');
       }
-    }, owner, known);
+    }, owner, undefined, () => {
+      if (queueClient.current.mounted) setDraftsRevision(n => n + 1);
+    });
+  }
+
+  function cacheLocalDraft(named: DraftMap, id: string, text: string) {
+    const key = draftStorageKey(id);
+    if (text.length > MAX_DRAFT_LENGTH || isPrivateCommand(text)) return null;
+    const pending = tentativeDrafts.current;
+    if (text && !named[key] && Object.keys(named).length >= MAX_DRAFT_ENTRIES) {
+      if (!pending[key] && Object.keys(pending).length >= MAX_DRAFT_ENTRIES) {
+        pushToast('warning', 'This draft cannot be saved. Keep this chat open and save a copy of your text.');
+        return null;
+      }
+      tentativeDrafts.current = setDraftEntry(pending, key, text);
+      return named;
+    }
+    tentativeDrafts.current = clearDraftEntry(pending, key);
+    return setDraftEntry(named, key, text);
+  }
+
+  // Include unsaved work in the Inbox, empty-chat protection and restart
+  // review. The updater compares snapshots by identity between confirmations.
+  // Only the individual edits go to storage, never this combined view.
+  function localDrafts() {
+    const saved = draftsRef.current;
+    const tentative = tentativeDrafts.current;
+    const prior = draftSnapshot.current;
+    if (prior?.saved === saved && prior.tentative === tentative) return prior.all;
+    const all = Object.keys(tentative).length ? { ...saved, ...tentative } : saved;
+    draftSnapshot.current = { saved, tentative, all };
+    return all;
   }
 
   // A successful guarded move or recovery proves this chat's text only.
   // Do not also install other windows' drafts over our local editors.
   function acceptNamedDraft(id: string, text: string, owner: DraftOwner) {
     const current = draftsRef.current;
-    const next = setDraftEntry(withoutPending(current), draftStorageKey(id), text);
+    const next = cacheLocalDraft(withoutPending(current), id, text);
+    if (!next) return;
     draftsRef.current = projectPending(next, current.new);
     rememberEditedDraft(id, text, owner);
     draftWrites.forget(id);
@@ -4337,19 +4378,21 @@ export function App() {
       const reviewed = inboxDraftOwners.current.get(sessionId);
       if (reviewed && !sameQueueTarget(owner, reviewed)) return;
       const named = withoutPending(current);
-      const next = setDraftEntry(named, draftStorageKey(sessionId), value);
-      if (next === named) return;
+      const prior = draftForSessionId(tentativeDrafts.current, sessionId);
+      const next = cacheLocalDraft(named, sessionId, value);
+      if (!next || (next === named && !value && !prior)) return;
       composerScroll.forget(ref.current.board.workspacePath, sessionId);
-      composerUndo.retain((owner, text) => draftForSessionId(next, owner.chat) === text);
       draftsRef.current = projectPending(next, current.new);
-      saveLocalDraft(sessionId, value, named, owner);
+      composerUndo.retain((owner, text) => draftForSession(owner.chat) === text);
+      const before = prior ? { ...named, [draftStorageKey(sessionId)]: prior } : named;
+      saveLocalDraft(sessionId, value, before, owner);
     }
     setDraftsRevision((revision) => revision + 1);
   }
 
   /** The saved composer draft for a session (or the new-thread bucket). */
   function draftForSession(sessionId: string | null): string {
-    return draftForSessionId(draftsRef.current, sessionId);
+    return draftForSessionId(localDrafts(), sessionId);
   }
 
   function canManageKeptDrafts(s: AppState) {
@@ -4361,6 +4404,118 @@ export function App() {
     return s.board.activeSessionId === id && !s.shellMode && !s.resyncing && !s.profileSwitchPending &&
       !s.pendingDelete?.hiddenIds.includes(id) && !isSessionHidden(s.sessionUi, id) && !isSessionArchived(s.sessionUi, id) &&
       !isSessionHidden(latest, id) && !isSessionArchived(latest, id);
+  }
+
+  // A desktop or terminal may have archived or replaced the chat after
+  // this window last synchronized. Only verify the editor receiving text.
+  async function verifiedDraftOwner(chat: DraftOwner) {
+    const id = chat.sessionId;
+    try {
+      const [rows, archives] = await Promise.all([closedChatOwners([id]), getSessionArchives()]);
+      const verified = parseClosedOwners([id], rows)?.get(id);
+      return verified?.workspace === chat.workspace && verified.createdAt === chat.createdAt &&
+        !!archives && typeof archives === 'object' && !Array.isArray(archives) &&
+        (!Object.hasOwn(archives, id) || archives[id] === false);
+    } catch {
+      return false;
+    }
+  }
+
+  function retryDraft(s: AppState): RetainedDraft | undefined {
+    const id = s.board.activeSessionId;
+    if (!id || !draftWrites.unsavedFor(id) || !s.draft || s.historyCursor !== null || s.historyDraft ||
+        s.unverifiedDraft?.sessionId === id || !draftReviewVisible(s, id) || s.draft !== draftForSession(id)) return;
+    const owner = draftOwnerFor(s, id);
+    if (!owner || !sameQueueTarget(inboxDraftOwners.current.get(id), owner)) return;
+    const draft = { owner, text: s.draft };
+    if (draftWrites.canRetryNew(draft)) return draft;
+  }
+
+  function sameDraftEditor(start: AppState, retry?: RetainedDraft) {
+    const now = ref.current;
+    if (!queueClient.current.mounted || now.board.workspacePath !== start.board.workspacePath ||
+        now.board.activeSessionId !== start.board.activeSessionId ||
+        now.board.activeSession?.created_at !== start.board.activeSession?.created_at ||
+        now.preferences.activeTabId !== start.preferences.activeTabId ||
+        now.composerOwner !== start.composerOwner || now.composerRevision !== start.composerRevision ||
+        now.selectionRevision !== start.selectionRevision) return false;
+    if (!retry) return true;
+    const latest = readSessionState();
+    const live = retryDraft(now);
+    return !!latest && !!live && sameRetainedDraft(live, retry) && draftReviewVisible(now, retry.owner.sessionId, latest);
+  }
+
+  function currentActiveReview(start: AppState, review: ActiveReview, retry?: RetainedDraft) {
+    const { id, owner, editor } = review;
+    if (!canManageKeptDrafts(ref.current) || !sameDraftEditor(start, retry) ||
+        editor !== start.board.activeSessionId || editor === id || draftWrites.unsavedFor(id)) return false;
+    const local = draftForSession(id);
+    if (!local) return true;
+    const stamp = inboxDraftOwners.current.get(id);
+    return local === review.text && (owner ? sameQueueTarget(stamp, owner) : !stamp || legacyDraftReviews.current.has(stamp));
+  }
+
+  async function releaseActiveDraft(removal: ActiveRemoval, current: () => boolean, done: (saved: boolean) => void) {
+    const { id, owner, retry } = removal;
+    if (!current()) return done(false);
+    if (retry && (!await verifiedDraftOwner(retry.owner) || !current())) return done(false);
+    draftWrites.removeActive(removal, current, removed => {
+      if (removed) {
+        draftsRef.current = clearDraftEntry(draftsRef.current, draftStorageKey(id));
+        tentativeDrafts.current = clearDraftEntry(tentativeDrafts.current, draftStorageKey(id));
+        inboxDraftOwners.current.delete(id);
+        composerUndo.forget(id);
+        if (owner) composerScroll.forget(owner.workspace, id);
+        if (retry) acceptNamedDraft(retry.owner.sessionId, retry.text, retry.owner);
+        setDraftsRevision(n => n + 1);
+      }
+      done(removed);
+    });
+  }
+
+  async function retrySavingDraft(start: AppState, retry: RetainedDraft) {
+    const { owner, text } = retry;
+    const id = owner.sessionId;
+    const field = composeInput.target.current?.field;
+    const review = new AbortController();
+    const { signal } = review;
+    const current = () => !signal.aborted && sameDraftEditor(start, retry) && primaryComposerAvailable(ref.current) &&
+      !document.hidden && document.hasFocus() && !!field?.isConnected && field === composeInput.target.current?.field &&
+      field.value === text && !field.dataset.composing;
+    if (draftWrites.pending || !current()) return;
+    const retire = () => review.abort();
+    for (const event of ['pointerdown', 'keydown', 'focusin', 'visibilitychange']) {
+      document.addEventListener(event, retire, { capture: true, signal });
+    }
+    window.addEventListener('blur', retire, { signal });
+    window.addEventListener('pagehide', retire, { signal });
+    window.addEventListener('storage', event => {
+      if (event.key === null || event.key === DRAFTS_STORAGE_KEY || event.key === SESSION_STATE_STORAGE_KEY) retire();
+    }, { signal });
+    try {
+      const verified = await verifiedDraftOwner(owner);
+      if (!current()) return;
+      if (!verified) {
+        pushToast('warning', 'Couldn’t verify this chat. Save a copy of your text before closing.');
+        return;
+      }
+      const saved = await new Promise<boolean>(resolve => draftWrites.replace(id, '', text, current, resolve, owner));
+      if (saved) {
+        acceptNamedDraft(id, text, owner);
+        setDraftsRevision(n => n + 1);
+        if (!signal.aborted) field?.focus();
+      } else if (current()) {
+        pushToast('warning', 'Couldn’t save this text. Check the chat and available storage.');
+      }
+    } finally {
+      retire();
+    }
+  }
+
+  function manageChatDrafts(id: string) {
+    const now = ref.current;
+    if (!primaryComposerAvailable(now) || !draftReviewVisible(now, id) || settingsActionLocked(now)) return;
+    openSettingsView('preferences', { tab: 'preferences', group: 'Preferences', label: 'Kept drafts' });
   }
 
   function emptyForDraftTransfer(s: AppState) {
@@ -4398,21 +4553,10 @@ export function App() {
           !legacyDraftReviews.current.has(draft.owner) && draftForSession(id) === draft.text;
       }
       return now.unverifiedDraft?.sessionId !== id && !draftForSession(id) &&
-        Object.keys(withoutPending(draftsRef.current)).length < MAX_DRAFT_ENTRIES &&
         versions.some(item => sameRetainedDraft(item, draft));
     };
     if (!current()) return false;
-    try {
-      // Another desktop or the terminal may have archived the chat
-      // since this window last synchronized its local visibility.
-      const [rows, archives] = await Promise.all([closedChatOwners([id]), getSessionArchives()]);
-      const verified = parseClosedOwners([id], rows)?.get(id);
-      if (verified?.workspace !== chat.workspace || verified.createdAt !== chat.createdAt ||
-          !archives || typeof archives !== 'object' || Array.isArray(archives) ||
-          (Object.hasOwn(archives, id) && archives[id] !== false) || !current()) return false;
-    } catch {
-      return false;
-    }
+    if (!await verifiedDraftOwner(chat) || !current()) return false;
     return new Promise<boolean>(resolve => {
       draftWrites.transfer(action, current, saved => {
         if (saved) {
@@ -4445,7 +4589,7 @@ export function App() {
   }
 
   function inboxDraftsFor(s: AppState) {
-    let drafts = draftsRef.current;
+    let drafts = localDrafts();
     for (const [id, reviewed] of inboxDraftOwners.current) {
       const current = closedOwner(s, id);
       if (current?.workspace !== reviewed.workspace || current.createdAt !== reviewed.createdAt) {
@@ -4605,7 +4749,6 @@ export function App() {
    */
   function migrateNewThreadData(sessionId: string, destination?: QueueTarget): number {
     const current = ref.current;
-    const toDraftKey = draftStorageKey(sessionId);
     const newDraftKey = draftStorageKey(null);
     // The composer draft in memory belongs to the new thread only while no
     // session (or this freshly created session, confirmed by `send_prompt`)
@@ -4617,14 +4760,14 @@ export function App() {
     const draftToKeep = belongsHere ? current.draft : savedNewDraft;
     let movedDraft = clearDraftEntry(draftsRef.current, newDraftKey);
     if (draftToKeep.length > 0) {
-      movedDraft = setDraftEntry(movedDraft, toDraftKey, draftToKeep);
+      movedDraft = cacheLocalDraft(movedDraft, sessionId, draftToKeep) ?? movedDraft;
     }
-    if (movedDraft !== draftsRef.current) {
+    if (movedDraft !== draftsRef.current || (draftToKeep && draftForSessionId(tentativeDrafts.current, sessionId) === draftToKeep)) {
       composerScroll.forget(current.board.workspacePath, sessionId);
       composerUndo.forget(sessionId);
       const before = withoutPending(draftsRef.current);
       draftsRef.current = movedDraft;
-      if (draftToKeep && movedDraft[toDraftKey] === draftToKeep) {
+      if (draftToKeep && draftForSession(sessionId) === draftToKeep) {
         const owner = destination?.kind === 'chat' ? destination : draftOwnerFor(current, sessionId);
         saveLocalDraft(sessionId, draftToKeep, before, owner, true);
       }
@@ -4930,6 +5073,9 @@ export function App() {
   const retiringNotices = useRef(new Set<string>());
   const scrollerRef = useRef<HTMLDivElement>(null);
   const pendingDockPosition = useRef<{ log: HTMLElement; restore?: () => void } | null>(null);
+  const panelReadingPlace = useRef<{
+    log: HTMLElement; owner: string; width: number; top: number; restore?: () => void;
+  } | null>(null);
   const upwardWheel = useRef<{ scroller: HTMLElement; owner: number; top: number; resizeOnly: boolean } | null>(null);
   const transcriptTurns = useRef<TranscriptTurns>(null);
   const refocusTranscript = useRef(false);
@@ -14648,8 +14794,10 @@ export function App() {
           sessions.some(row => row.id === id && row.parent_id === null && row.created_at === owner.createdAt));
       }));
       const cleanedDrafts = clearSessionDrafts(draftsRef.current, removedDrafts);
-      if (cleanedDrafts !== draftsRef.current) {
+      const cleanedTentative = clearSessionDrafts(tentativeDrafts.current, removedDrafts);
+      if (cleanedDrafts !== draftsRef.current || cleanedTentative !== tentativeDrafts.current) {
         for (const id of removedDrafts) inboxDraftOwners.current.delete(id);
+        tentativeDrafts.current = cleanedTentative;
         draftsRef.current = cleanedDrafts;
         setDraftsRevision((revision) => revision + 1);
       }
@@ -17528,7 +17676,7 @@ export function App() {
     if (!coveredWorkbench || !state.panelReturn) return;
     const anchor = document.activeElement;
     update(s => s.panelReturn && s.workspaceDock === state.workspaceDock ? { ...s, panelReturn: undefined } : s);
-    if (anchor instanceof HTMLElement && anchor.matches('.dock-exit-full')) focusPanelLayout(anchor);
+    if (anchor instanceof HTMLElement && anchor.matches('.dock-exit-full, .dock-chat-toggle')) focusPanelLayout(anchor);
   }, [coveredWorkbench, state.panelReturn, state.workspaceDock, update]);
   const editorFocusSignal = state.browseEntry?.signal === state.focusSignal ? 0 : state.focusSignal;
   const composeInput = useTypeToCompose(state, (reason) => {
@@ -18344,7 +18492,7 @@ export function App() {
       return;
     }
     const hidden = cur.emptySessionIds.length
-      ? hiddenEmptySessionIds(cur.emptySessionIds, emptyKeepStateFor(cur, draftsRef.current, queuesRef.current))
+      ? hiddenEmptySessionIds(cur.emptySessionIds, emptyKeepStateFor(cur, localDrafts(), queuesRef.current))
       : NO_SESSION_IDS;
     const model = buildInboxModel(inboxInputForState(cur, inboxDraftsFor(cur), inboxWaitingSignalsFor(cur), hidden));
     const ids = unseenIdsOf(model);
@@ -18594,7 +18742,7 @@ export function App() {
       // An equal replacement checks the exact on-disk contents without
       // writing. The final save also refuses to evict another chat.
       const saved = savedDraftMatches(cur, id, savedText);
-      if (!saved || Object.entries(withoutPending(draftsRef.current)).some(([key, text]) => saved[key] !== text) ||
+      if (!saved || Object.entries(withoutPending(localDrafts())).some(([key, text]) => saved[key] !== text) ||
           !canAppendSavedQueue(withoutPending(queuesRef.current))) {
         return 'Check your saved drafts and queued messages before trying again.';
       }
@@ -19927,6 +20075,9 @@ export function App() {
         if (!requestPromptMode(shell)) restoreShellFocus(anchor);
         return;
       }
+      case 'panel-overlay':
+        if (state.paletteOpen && cur.paletteOpen && cur.paletteMode === state.paletteMode) togglePanelChat(true);
+        return;
       case 'panel-chat-only':
       case 'panel-split':
       case 'panel-full':
@@ -20922,7 +21073,7 @@ export function App() {
 
   function updateInputs() {
     return {
-      queues: queuesRef.current, edits: queueEdits, drafts: draftsRef.current, book: draftBookRef.current,
+      queues: queuesRef.current, edits: queueEdits, drafts: localDrafts(), book: draftBookRef.current,
       projects: draftQueues, storageFailed: draftStorageFailed, recoveries: directSteers.recovery,
       terminals: liveTerminalPanes(), reviewDrafts: reviewDrafts.entries,
     };
@@ -21855,7 +22006,7 @@ export function App() {
   function focusPanelLayout(anchor: HTMLElement | null) {
     const cur = ref.current;
     const dock = cur.workspaceDock;
-    const keep = anchor && !anchor.matches('.dock-exit-full, .review-expand-action, [data-dock-resizer]') &&
+    const keep = anchor && !anchor.matches('.dock-exit-full, .dock-chat-toggle, .review-expand-action, [data-dock-resizer]') &&
       (anchor.closest('.workspace-dock, .terminal-panel') ||
         (!dock.expanded && anchor.closest('.composer-stage, .new-thread-stage')));
     if (!keep && anchor && document.activeElement === anchor) anchor.blur();
@@ -21866,6 +22017,52 @@ export function App() {
       if (keep && anchor.isConnected && !anchor.closest('[hidden], [inert]')) anchor.focus({ preventScroll: true });
       if (document.activeElement === document.body) document.getElementById('dock-tab-' + dock.tab)?.focus({ preventScroll: true });
     });
+  }
+
+  function panelChatAvailable(cur: AppState) {
+    return !!cur.panelReturn && !!cur.board.turns.length && panelLayoutsAvailable(cur);
+  }
+
+  function panelTextSelected() {
+    const selection = document.getSelection();
+    return !!selection?.rangeCount && !selection.isCollapsed &&
+      !!scrollerRef.current && selection.getRangeAt(0).intersectsNode(scrollerRef.current);
+  }
+
+  function togglePanelChat(fromPalette = false) {
+    const cur = ref.current;
+    if (!panelChatAvailable(cur) || cur.paletteOpen !== fromPalette || !windowVisible() ||
+        getContextMenuRequest() || !sameFileOwner(state, cur) || state.panelReturn !== cur.panelReturn ||
+        state.panelOverlay !== cur.panelOverlay || state.workspaceDock !== cur.workspaceDock) return;
+    const show = !cur.panelOverlay;
+    const anchor = fromPalette ? paletteReturnFocusRef.current :
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const reading = !anchor || anchor === document.body || anchor.matches('.dock-chat-toggle') ||
+      anchor.closest(show ? '.workspace-dock-tabs' : '.workbench-scroll-wrap');
+    const log = scrollerRef.current;
+    if (!show && log?.clientHeight && !cur.followLatest && !transcriptPlaces.jumping(log)) {
+      panelReadingPlace.current = {
+        log, owner: workspacePanelOwner(cur), width: log.clientWidth, top: log.scrollTop, restore: captureDockAnchor(log),
+      };
+    }
+    if (fromPalette) closePalette(!reading);
+    update(s => ({ ...s, panelOverlay: show }));
+    // A direct reading gesture moves to the conversation or its visible
+    // toggle. An unrelated editor keeps its own focus and selection.
+    if (!reading) return;
+    if (anchor && document.activeElement === anchor) anchor.blur();
+    deferShellFocus(anchor, () => {
+      const live = ref.current;
+      if (live.panelOverlay !== show || live.workspaceDock !== cur.workspaceDock ||
+          !sameFileOwner(cur, live) || !panelChatAvailable(live) || live.paletteOpen) return;
+      const target = show ? scrollerRef.current : document.querySelector<HTMLElement>('.dock-chat-toggle');
+      if (target && !target.closest('[hidden], [inert]')) target.focus({ preventScroll: true });
+    });
+  }
+
+  function escapeFullPanel() {
+    if (!ref.current.panelOverlay) exitFullPanel();
+    else if (!panelTextSelected()) togglePanelChat();
   }
 
   function exitFullPanel() {
@@ -21908,8 +22105,9 @@ export function App() {
           workspaceDock: dock.open ? setWorkspaceDockExpanded(dock, false) : toggleWorkspaceDock(dock),
         }));
       }
-      // The dock focuses its active tab on first opening.
-      if (dock.open) focusPanelLayout(anchor);
+      // The dock focuses its active tab on first opening. A header button
+      // may lose focus asynchronously as Full hides it, so hand off now.
+      if (dock.open || anchor?.closest('.session-panel-header')) focusPanelLayout(anchor);
       return;
     }
     if (fromPalette) closePalette(dock.open);
@@ -23881,8 +24079,9 @@ export function App() {
         const target = event.target;
         if (modalOpen || terminalFocus || cur.shellMode || getContextMenuRequest() ||
             (target instanceof Element && target.closest('input, select, textarea:not(.composer-input), [contenteditable], [role="dialog"]'))) return;
+        if (cur.panelOverlay && panelTextSelected()) return;
         event.preventDefault();
-        exitFullPanel();
+        escapeFullPanel();
         return;
       }
       // T72: focus on a top-right dock control (trigger or the dock toggle)
@@ -24064,14 +24263,17 @@ export function App() {
       return;
     }
 
-    if (action === 'panelChatOnly' || action === 'panelSplit' || action === 'panelFull') {
+    if (action === 'panelChatOnly' || action === 'panelSplit' || action === 'panelFull' || action === 'panelOverlay') {
       const target = event.target;
+      if (action === 'panelOverlay' && (!panelChatAvailable(cur) || panelTextSelected())) return;
       if (busyGuard || modalOpen || !panelLayoutsAvailable(cur) || !windowVisible() || getContextMenuRequest() ||
           (target instanceof HTMLElement && (target !== document.activeElement ||
             target.closest('[hidden], [inert], input, select, textarea:not(.composer-input), [contenteditable], .xterm, [role="dialog"]'))) ||
           document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [role="menu"], [aria-modal="true"], dialog[open]')) return;
       event.preventDefault();
-      if (!event.repeat) choosePanelLayout(action === 'panelChatOnly' ? 'chat' : action === 'panelFull' ? 'full' : 'split', false);
+      if (event.repeat) return;
+      if (action === 'panelOverlay') togglePanelChat();
+      else choosePanelLayout(action === 'panelChatOnly' ? 'chat' : action === 'panelFull' ? 'full' : 'split', false);
       return;
     }
 
@@ -24730,7 +24932,7 @@ export function App() {
     const live = () => {
       const s = ref.current;
       if (s.board.activeSessionId === chat && s.composerEditor === editor && ownsPrimaryPrompt() &&
-          draftForSessionId(draftsRef.current, chat) === s.draft) return undoOwner(s);
+          draftForSession(chat) === s.draft) return undoOwner(s);
     };
     return {
       observe(before, after, type, time) {
@@ -24912,7 +25114,7 @@ export function App() {
         const cur = ref.current;
         if (cur.phase !== 'ready' || cur.setupReconfigure || cur.workspaceBusy ||
             cur.board.workspacePath !== workspace) return;
-        const keep = pruneKeepIds(emptyKeepStateFor(cur, draftsRef.current, queuesRef.current));
+        const keep = pruneKeepIds(emptyKeepStateFor(cur, localDrafts(), queuesRef.current));
         const removed = await pruneEmptySessions(keep, workspace);
         if (removed.length === 0) return;
         update((s) => ({
@@ -25176,7 +25378,7 @@ export function App() {
       if (backgroundOwner(cur, row)) known.add(row.id);
     }
     // Preserve locally held work even if its owner is outside both lists.
-    for (const id of draftSessionIdsFromDrafts(draftsRef.current)) known.add(id);
+    for (const id of draftSessionIdsFromDrafts(localDrafts())) known.add(id);
     for (const id of queuedSessionIds(queuesRef.current)) known.add(id);
     if (cur.pendingSessionId) known.add(cur.pendingSessionId);
     for (const id of cur.overview?.running_session_ids ?? []) known.add(id);
@@ -25935,7 +26137,7 @@ export function App() {
   const hiddenEmptyIds = useMemo(
     () => {
       if (!state.emptySessionIds.length) return NO_SESSION_IDS;
-      const hidden = hiddenEmptySessionIds(state.emptySessionIds, emptyKeepStateFor(state, draftsRef.current, queues));
+      const hidden = hiddenEmptySessionIds(state.emptySessionIds, emptyKeepStateFor(state, localDrafts(), queues));
       if (!hidden.length) return NO_SESSION_IDS;
       const last = previousHidden.current;
       return hidden.length === last.length && hidden.every((id, index) => last[index] === id) ? last : hidden;
@@ -26828,6 +27030,9 @@ export function App() {
     };
   });
   const statusText = streamingLabel(board, workerLaunches?.count);
+  const visibleStatus = state.panelReturn && board.busy
+    ? activityPhrase({ status: statusText, retry: !!board.retryStatus, stopping: board.cancelling })
+    : statusText;
   const messageNavOpen = state.messageNavSession !== null;
   const showMcpPicker = state.mcpPickerOpen && state.phase === 'ready' && !state.setupReconfigure &&
     permissionRequest === null && !state.secretRequests.pending.length && !state.questions.pending.length;
@@ -27225,6 +27430,8 @@ export function App() {
     panelLayouts: panelLayoutsAvailable(state) ? {
       chatOnly: actionShortcut('panelChatOnly'), split: actionShortcut('panelSplit'),
       full: { active: !!state.panelReturn, shortcut: actionShortcut('panelFull') },
+      overlay: panelChatAvailable(state)
+        ? { shown: !!state.panelOverlay, shortcut: actionShortcut('panelOverlay') } : undefined,
       hideBlocked: document.querySelector('[data-source-editor]') ? 'Save or cancel the comment first' : undefined,
     } : undefined,
     reviewExpansion: canResizeReview(state) ? {
@@ -27280,6 +27487,14 @@ export function App() {
     ? board.activeSessionId : undefined;
   const savedPreview = draftReviewId && unverifiedPrompt && inboxConflict ? state.unverifiedDraft : undefined;
   const reviewChat = draftReviewId ? draftOwnerFor(state, draftReviewId) : undefined;
+  const unsavedId = board.activeSessionId && !unverifiedPrompt && state.draft && draftWrites.unsavedFor(board.activeSessionId)
+    ? board.activeSessionId : undefined;
+  const unsavedRetry = unsavedId ? retryDraft(state) : undefined;
+  const inspectSlots = (state.view === 'settings' && state.settingsTab === 'preferences') ||
+    !!draftReviewId || !!unsavedId;
+  const slotsFull = useMemo(() => inspectSlots && draftSlotsFull(), [inspectSlots, draftsRevision, state.view]);
+  const needsSlot = useMemo(() => slotsFull && !!unsavedId && draftSlotsFull(unsavedId),
+    [slotsFull, unsavedId, draftsRevision]);
   const canKeepDraft = !!savedPreview && !!reviewChat && !legacyDraftReviews.current.has(savedPreview);
   const retainedForChat = draftReviewId ? retainedDrafts.current.filter(item => item.owner.sessionId === draftReviewId)
     .sort((a, b) => Number(sameQueueTarget(b.owner, reviewChat)) - Number(sameQueueTarget(a.owner, reviewChat))) : [];
@@ -27740,6 +27955,12 @@ export function App() {
   const browserDockActive = dockTabOpen(state.workspaceDock, 'browser');
   const inspectorDockActive = inspectorVisible(state.workspaceDock);
   const panelScope = workspacePanelOwner(state);
+  const panelTurn = state.panelReturn && !modalOpen && !state.workspaceBusy && !state.pendingSessionId &&
+    !state.fileViewerOpen && !state.questions.pending.length && !state.secretRequests.pending.length &&
+    board.activeSessionId && board.activeSession?.id === board.activeSessionId &&
+    (!board.busy || runningSessionId === board.activeSessionId)
+    ? board.busy ? turns.find(turn => turn.id === board.streamingTurnId) : turns.at(-1)
+    : undefined;
   function canSplitDock(cur: AppState) {
     return !selectionTransition(cur) &&
       workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur);
@@ -27924,6 +28145,22 @@ export function App() {
     if (pending.restore) pending.restore();
     else pinFollowing(pending.log);
   }, [state.workspaceDock, pinFollowing]);
+
+  useLayoutEffect(() => {
+    // The hidden transcript has no measurable height. Restore a reader's
+    // position or follow the latest output before the revealed chat paints.
+    if (!state.panelReturn || panelReadingPlace.current?.owner !== panelScope) panelReadingPlace.current = null;
+    if (!state.panelOverlay || !ref.current.panelOverlay) return;
+    const place = panelReadingPlace.current;
+    panelReadingPlace.current = null;
+    const log = scrollerRef.current;
+    if (!log || panelTextSelected() || transcriptPlaces.jumping(log)) return;
+    if (ref.current.followLatest) pinFollowing(log);
+    else if (place?.log === log) {
+      if (log.clientWidth === place.width) log.scrollTop = place.top;
+      else place.restore?.();
+    }
+  }, [state.panelReturn, state.panelOverlay, panelScope, pinFollowing, transcriptPlaces]);
 
   // A height-only resize need not change the content at all. WebKit
   // also reports its own reflow as a scroll before ResizeObserver runs.
@@ -28484,6 +28721,68 @@ export function App() {
     board.warnings.length ? pluralize(board.warnings.length, 'warning') : '',
   ].filter((label): label is string => !!label);
 
+  const hasPanelLayouts = !!board.activeSessionId && !!board.workspacePath &&
+    !dockCoversWorkbench({ ...state.workspaceDock, open: true, expanded: false });
+  const panelLayoutHint = (IS_MAC_PLATFORM ? 'Option' : 'Alt') + '-click the dock toggle for Full panel';
+
+  // A resize can fold a previously visible trigger or unmount its caret.
+  // Wait for the new column width without taking focus from a later gesture.
+  function returnToHeader(anchor: HTMLButtonElement) {
+    const owner = ref.current;
+    if (!windowFocusedRef.current || !windowVisible() || owner.composerOwner !== state.composerOwner ||
+        !workbenchInputAvailable(owner)) return;
+    deferShellFocus(anchor, () => {
+      const cur = ref.current;
+      if (!windowFocusedRef.current || !windowVisible() || !sameFileOwner(owner, cur) ||
+          cur.workspaceDock !== owner.workspaceDock || !workbenchInputAvailable(cur) ||
+          getContextMenuRequest() || document.querySelector('[role="menu"], .dropdown-menu, .composer-popup')) return;
+      const toggle = dockToggleRef.current;
+      focusHeaderAction(anchor.isConnected ? anchor : toggle, toggle);
+    });
+  }
+
+  function pickPanelLayout(anchor: HTMLButtonElement, layout: 'chat' | 'split' | 'full') {
+    const cur = ref.current;
+    if (!anchor.isConnected || anchor.closest('[inert], [hidden]') || !windowVisible() ||
+        cur.paletteOpen || getContextMenuRequest() || !panelLayoutsAvailable(cur) ||
+        cur.composerOwner !== state.composerOwner || !sameFileOwner(state, cur) ||
+        cur.workspaceDock !== state.workspaceDock || cur.panelReturn || state.panelReturn) return;
+    // Keep a durable header origin instead of remembering a transient menu
+    // item. Also covers pointer clicks that do not focus buttons on macOS.
+    focusHeaderAction(anchor, dockToggleRef.current);
+    choosePanelLayout(layout, false);
+    if (layout === 'split' && !cur.workspaceDock.open) focusPanelLayout(anchor);
+    if (layout === 'chat' && cur.workspaceDock.open && !ref.current.workspaceDock.open) returnToHeader(anchor);
+  }
+
+  function panelLayoutItems(anchor: HTMLButtonElement): ContextMenuItem[] {
+    if (!panelLayoutsAvailable(state) || state.paletteOpen || state.panelReturn) return [];
+    const open = state.workspaceDock.open;
+    const blocked = reviewCommentBlock(state.workspaceDock) ??
+      (document.querySelector('[data-source-editor]') ? 'Save or cancel the comment first' : undefined);
+    return [
+      { id: 'panel-chat-only', label: 'Chat only', icon: open ? MessageSquare : CheckCircle2, shortcut: actionShortcut('panelChatOnly'),
+        description: open ? blocked : 'Current layout', enabled: !blocked, onSelect: () => pickPanelLayout(anchor, 'chat') },
+      { id: 'panel-split', label: 'Split panel', icon: open ? CheckCircle2 : PanelRight, shortcut: actionShortcut('panelSplit'),
+        description: open ? 'Current layout' : undefined, onSelect: () => pickPanelLayout(anchor, 'split') },
+      { id: 'panel-full', label: 'Full panel', icon: Square, shortcut: actionShortcut('panelFull'),
+        onSelect: () => pickPanelLayout(anchor, 'full') },
+    ];
+  }
+
+  function openPanelLayouts(anchor: HTMLButtonElement) {
+    if (!anchor.isConnected || anchor.closest('[inert], [hidden]') ||
+        ref.current.composerOwner !== state.composerOwner || !panelLayoutsAvailable(ref.current) ||
+        getContextMenuRequest() || !windowVisible()) return;
+    const items = panelLayoutItems(anchor);
+    if (!items.length) return;
+    showContextMenu({
+      ...pointFromElement(anchor), anchor, label: 'Panel layout', menuId: PANEL_LAYOUT_MENU_ID,
+      sections: [{ id: 'layouts', items }], width: 254, toggleAnchor: anchor.matches('.panel-layout-button'),
+      returnOnResize: () => returnToHeader(anchor),
+    });
+  }
+
   function openHeaderActions(anchor: HTMLButtonElement) {
     const header = anchor.closest('.session-panel-header');
     const owner = state.composerOwner;
@@ -28551,7 +28850,9 @@ export function App() {
         onSelect: () => void handleRedo(), restoreFocusOnSelect: true },
     ];
     const sections = [
-      { id: 'panels', items: panels }, { id: 'chat', items: chat },
+      { id: 'panels', items: panels },
+      { id: 'layouts', label: 'Panel layout', items: folded('.panel-layout-button') ? panelLayoutItems(anchor) : [] },
+      { id: 'chat', items: chat },
       { id: 'navigation', items: navigation }, { id: 'history', items: history },
     ].filter((section) => section.items.length).map((section) => ({
       ...section,
@@ -28560,7 +28861,8 @@ export function App() {
       })),
     }));
     showContextMenu({
-      ...pointFromElement(anchor), anchor, label: 'More workspace actions', menuId: HEADER_MENU_ID,
+      ...pointFromElement(anchor), anchor, label: 'More workspace actions', menuId: HEADER_MENU_ID, toggleAnchor: true,
+      returnOnResize: () => returnToHeader(anchor),
       header: { title: breadcrumb.title, meta: breadcrumb.project ?? undefined, badges: headerBadges },
       sections, width: 254,
     });
@@ -28653,7 +28955,7 @@ export function App() {
         ) : (
           <span
             className={`session-status session-status-${runBadge.tone}`}
-            title={statusText || undefined}
+            title={visibleStatus || undefined}
           >
             {runBadge.spinning && <Loader2 size={11} className="spin" aria-hidden="true" />}
             {runBadge.label}
@@ -28721,11 +29023,30 @@ export function App() {
                 aria-expanded={state.workspaceDock.open}
                 aria-keyshortcuts={shortcutAriaMap?.toggleDock}
                 title={shortcutTitle(dockToggleLabel(state.workspaceDock.open, state.workspaceDock.tab), shortcuts.dock)}
-                onClick={(event) => toggleDock(event.currentTarget)}
+                aria-description={hasPanelLayouts ? 'Down arrow for panel layout. ' + panelLayoutHint : undefined}
+                onClick={event => {
+                  if (event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+                    pickPanelLayout(event.currentTarget, 'full');
+                  } else toggleDock(event.currentTarget);
+                }}
+                onContextMenu={event => {
+                  if (!hasPanelLayouts) return;
+                  event.preventDefault();
+                  openPanelLayouts(event.currentTarget);
+                }}
+                onKeyDown={event => {
+                  if (!hasPanelLayouts || !panelMenuKey(event)) return;
+                  event.preventDefault();
+                  openPanelLayouts(event.currentTarget);
+                }}
                 data-dock-toggle
               >
                 <PanelRight size={15} aria-hidden="true" />
               </button>
+              {hasPanelLayouts && (
+                <PanelLayoutButton owner={state.composerOwner} hint={panelLayoutHint}
+                  disabled={state.paletteOpen || !panelLayoutsAvailable(state)} onOpen={openPanelLayouts} />
+              )}
               <button
                 ref={filesButtonRef}
                 type="button"
@@ -29018,7 +29339,16 @@ export function App() {
         keptDrafts={canManageKeptDrafts(state) ? {
           available: () => queueClient.current.mounted && canManageKeptDrafts(ref.current) &&
             ref.current.board.workspacePath === board.workspacePath && !getContextMenuRequest(),
+          active: slotsFull ? {
+            editor: board.activeSessionId,
+            retry: needsSlot ? unsavedRetry : undefined,
+            current: review => currentActiveReview(state, review, needsSlot ? unsavedRetry : undefined),
+          } : undefined,
           remove: (removal, current, done) => {
+            if ('editor' in removal) {
+              void releaseActiveDraft(removal, current, done);
+              return;
+            }
             draftWrites.removeRetained(removal, current, removed => {
               if (removed) {
                 retainedDrafts.current = retainedDrafts.current.filter(item => !sameRetainedDraft(item, removal.draft));
@@ -29542,6 +29872,21 @@ export function App() {
                 {...queueActions}
               />
             )}
+            {unsavedId && primaryAvailable && !state.shellMode && (
+              <div className="steer-recovery draft-unsaved">
+                <span role="status">This draft has not been saved. {needsSlot
+                  ? 'All chat draft slots are in use.' : 'Keep this window open or save a copy of your text.'}</span>
+                {needsSlot && draftReviewVisible(state, unsavedId) ? (
+                  <button type="button" className="button" tabIndex={0} onClick={() => manageChatDrafts(unsavedId)}>
+                    Review chat drafts in Settings
+                  </button>
+                ) : unsavedRetry && (
+                  <button type="button" className="button" tabIndex={0} onClick={() => void retrySavingDraft(state, unsavedRetry)}>
+                    Retry saving draft
+                  </button>
+                )}
+              </div>
+            )}
             {draftReviewId && (savedPreview || retainedForChat.length > 0) && (
               <RetainedDrafts
                 key={JSON.stringify([state.composerOwner, state.preferences.activeTabId, board.workspacePath,
@@ -29551,13 +29896,8 @@ export function App() {
                 retained={retainedForChat}
                 canKeep={canKeepDraft}
                 full={retainedDrafts.current.length >= MAX_RETAINED_DRAFTS}
-                activeFull={Object.keys(withoutPending(draftsRef.current)).length >= MAX_DRAFT_ENTRIES}
-                manage={() => {
-                  const now = ref.current;
-                  if (!primaryComposerAvailable(now) || !draftReviewVisible(now, draftReviewId) ||
-                      settingsActionLocked(now)) return;
-                  openSettingsView('preferences', { tab: 'preferences', group: 'Preferences', label: 'Kept drafts' });
-                }}
+                activeFull={slotsFull}
+                manage={() => manageChatDrafts(draftReviewId)}
                 empty={emptyForDraftTransfer(state)}
                 canReview={() => ref.current === state &&
                   draftReviewVisible(state, draftReviewId, readSessionState() ?? state.sessionUi)}
@@ -29602,7 +29942,7 @@ export function App() {
               onChange={handleDraftChange}
               busy={board.busy}
               cancelling={board.cancelling}
-              statusText={state.forkRequest && board.busy ? 'Creating the fork…' : statusText}
+              statusText={state.forkRequest && board.busy ? 'Creating the fork…' : visibleStatus}
               canSend={canSend}
               locked={state.resyncing || unverifiedPrompt || !!state.forkRequest || !!state.retainedSubmission || !!state.openingChat}
               refreshInput={state.refreshEdit && ((input) => handleDraftChange(input, undefined, undefined, state.refreshEdit))}
@@ -29730,9 +30070,11 @@ export function App() {
     !state.setupReconfigure &&
     tabViews.length > 0;
 
+  const panelChatClass = !state.panelOverlay ? '' :
+    state.workspaceDock.split || sourceBelowReview(state.workspaceDock) ? ' has-panel-chat with-lower-panel' : ' has-panel-chat';
   const workbenchView = (
     <div
-      className={`workspace-body${state.workspaceDock.open ? ' with-dock' : ''}${state.panelReturn ? ' has-full-panel' : ''}${
+      className={`workspace-body${state.workspaceDock.open ? ' with-dock' : ''}${state.panelReturn ? ' has-full-panel' : ''}${panelChatClass}${
         state.workspaceDock.open &&
         state.workspaceDock.tab === 'review' &&
         state.workspaceDock.expanded
@@ -29823,6 +30165,7 @@ export function App() {
                   key={state.transcriptFrame}
                   ref={scrollerRef}
                   className="workbench-scroll"
+                  id="workspace-transcript"
                   onScroll={handleScroll}
                   onWheel={event => {
                     if (event.deltaY >= 0 || event.ctrlKey || event.defaultPrevented || !ref.current.followLatest) return;
@@ -30003,7 +30346,17 @@ export function App() {
         tab={state.workspaceDock.tab}
         expanded={state.workspaceDock.expanded}
         fullPanel={state.panelReturn ? {
-          onExit: exitFullPanel, shortcut: actionShortcut('panelFull'), aria: shortcutAriaMap.panelFull, busy: board.busy,
+          onExit: exitFullPanel, onEscape: escapeFullPanel, shortcut: actionShortcut('panelFull'), aria: shortcutAriaMap.panelFull,
+          chat: turns.length ? {
+            label: state.panelOverlay ? 'Hide chat' : 'Show chat', shown: !!state.panelOverlay,
+            disabled: !panelChatAvailable(state), onToggle: () => togglePanelChat(),
+            shortcut: actionShortcut('panelOverlay'), aria: shortcutAriaMap.panelOverlay,
+          } : undefined,
+          activity: <PanelActivity
+            owner={panelTurn ? JSON.stringify([panelScope, panelTurn.renderKey ?? panelTurn.id]) : null}
+            running={board.busy} stopping={board.cancelling} retry={!!board.retryStatus}
+            status={statusText} result={panelTurn?.status}
+          />,
         } : undefined}
         reviewCount={state.reviewChangedFiles}
         filesHasFocusTarget={!!dockSource(state) || !!state.treePosition?.jump}
@@ -30029,7 +30382,7 @@ export function App() {
           editors={state.openInEditors}
           revealLabel={REVEAL_LABEL}
           {...filePanelActions}
-          onClose={state.panelReturn ? exitFullPanel : filePanelActions.onClose}
+          onClose={state.panelReturn ? escapeFullPanel : filePanelActions.onClose}
         />}
         sourcePanel={state.sourceSnapshot && <SourceSnapshot snapshot={state.sourceSnapshot} files={dockFiles}
           wrapLines={state.preferences[dockWrap]}
@@ -30118,7 +30471,7 @@ export function App() {
           reviewWatchUnavailable={reviewWatchUnavailable}
           onQuote={handleAddQuote}
           onClose={() => state.reviewFile ? returnToFiles(state.reviewFile) :
-            state.panelReturn ? exitFullPanel() : closeReview(true, true)}
+            state.panelReturn ? escapeFullPanel() : closeReview(true, true)}
         />
 
         <BrowserPanel
@@ -30127,7 +30480,7 @@ export function App() {
           keymap={currentKeymap}
           quoteScope={panelScope}
           onQuote={quoteCommentLocked(state, workerParent) ? undefined : handleBrowserQuote}
-          onClose={state.panelReturn ? exitFullPanel : onCloseBrowserStable}
+          onClose={state.panelReturn ? escapeFullPanel : onCloseBrowserStable}
         />
 
       </WorkspaceDock>

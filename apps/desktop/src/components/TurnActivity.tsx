@@ -41,7 +41,7 @@ type Activity = {
 };
 
 // No tool names, retry text, reasoning, paths or user input in live speech.
-function phrase({ status, stopping, retry }: Activity): string {
+export function activityPhrase({ status, stopping, retry }: Pick<Activity, 'status' | 'stopping' | 'retry'>): string {
   if (stopping) return 'Stopping';
   if (retry) return 'Retrying';
   switch (status) {
@@ -67,19 +67,14 @@ function finished(status: TurnStatus | undefined): string {
 
 const MIN_GAP = 1800;
 
-// Keep one stable live node. Neither re-rendering nor another token
-// restarts a timer. Only the foreground chat can produce a completion.
-export const TurnActivity = memo(function TurnActivity(props: Activity) {
-  const [focused, setFocused] = useState(() => !document.hidden && document.hasFocus());
-  const [announcement, setAnnouncement] = useState<{ owner: string; label: string } | null>(null);
-  const last = useRef({ owner: null as string | null, running: false, at: 0, label: '' });
-  const owner = focused ? props.owner : null;
-  const { running, stopping } = props;
-  const label = running ? phrase(props) : finished(props.result);
+// A blur and a focus may arrive in one render. A fresh foreground token
+// prevents an earlier visible result from reappearing in that case.
+function useForeground() {
+  const [focused, setFocused] = useState(() => !document.hidden && document.hasFocus() ? Symbol() : null);
   useEffect(() => {
-    const focus = () => setFocused(!document.hidden);
-    const blur = () => setFocused(false);
-    const visibility = () => setFocused(!document.hidden && document.hasFocus());
+    const focus = () => setFocused(prior => document.hidden ? null : prior ?? Symbol());
+    const blur = () => setFocused(null);
+    const visibility = () => !document.hidden && document.hasFocus() ? focus() : blur();
     window.addEventListener('focus', focus);
     window.addEventListener('blur', blur);
     document.addEventListener('visibilitychange', visibility);
@@ -89,6 +84,47 @@ export const TurnActivity = memo(function TurnActivity(props: Activity) {
       document.removeEventListener('visibilitychange', visibility);
     };
   }, []);
+  return focused;
+}
+
+/** A visual cue for a single active chat turn. TurnActivity below remains
+ * the sole live announcement. Never carry a historical result into Full. */
+export const PanelActivity = memo(function PanelActivity({ owner, ...activity }: Activity) {
+  return owner ? <VisibleActivity key={owner} {...activity} /> : null;
+});
+
+function VisibleActivity(props: Omit<Activity, 'owner'>) {
+  const foreground = useForeground();
+  const observed = useRef<symbol | null>(null);
+  const [notice, setNotice] = useState<{ foreground: symbol; text: string; duration: number } | null>(null);
+  const { running, result } = props;
+  useEffect(() => {
+    const prior = observed.current;
+    observed.current = running ? foreground : null;
+    if (!foreground || running) setNotice(null);
+    else if (foreground === prior) {
+      const text = finished(result);
+      if (text) setNotice({ foreground, text, duration: result === 'error' ? 7000 : 4500 });
+    }
+  }, [foreground, running, result]);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), notice.duration);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+  const text = running ? activityPhrase(props) : notice?.foreground === foreground ? notice.text : '';
+  return foreground && text ? <span className="dock-activity" aria-live="off">{text}</span> : null;
+}
+
+// Keep one stable live node. Neither re-rendering nor another token
+// restarts a timer. Only the foreground chat can produce a completion.
+export const TurnActivity = memo(function TurnActivity(props: Activity) {
+  const focused = useForeground();
+  const [announcement, setAnnouncement] = useState<{ owner: string; label: string } | null>(null);
+  const last = useRef({ owner: null as string | null, running: false, at: 0, label: '' });
+  const owner = focused ? props.owner : null;
+  const { running, stopping } = props;
+  const label = running ? activityPhrase(props) : finished(props.result);
   useEffect(() => {
     if (!owner || last.current.owner !== owner) {
       last.current = { owner, running: false, at: 0, label: '' };

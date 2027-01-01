@@ -1209,6 +1209,9 @@ fn one_time_consent_description(action: PermissionAction, target: &str) -> Optio
                 "Load this MCP skill once and let its instructions guide this chat, including local commands under your existing permissions."
             })
         }
+        PermissionAction::Read if target == "history://search/deep" => Some(
+            "Search older messages in other chats from this workspace once. Matching excerpts go to the model. Tool calls and results stay private.",
+        ),
         PermissionAction::Read if target == "history://earlier" => Some(
             "Share earlier messages from this chat with the model once. Only text covered by the saved compaction is eligible. Tool calls and results stay private.",
         ),
@@ -1284,7 +1287,10 @@ fn evaluate_rules(
     if once_only
         && (action == PermissionAction::Subagent
             || normalized_target.starts_with("mcp-skill://")
-            || normalized_target == "history://earlier")
+            || matches!(
+                normalized_target,
+                "history://earlier" | "history://search/deep"
+            ))
     {
         return PermissionEffect::Ask;
     }

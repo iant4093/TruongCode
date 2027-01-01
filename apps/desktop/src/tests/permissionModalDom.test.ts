@@ -946,6 +946,23 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
   });
 
+  it('asks once for deeper history even with Accept all enabled', async () => {
+    const { onDecide, onAcceptAllInChat } = render({
+      accessMode: 'acceptAll',
+      request: {
+        ...REQUEST, action: 'read', target: 'history://search/deep',
+        description: 'Search older messages in other chats from this workspace once.',
+      },
+    });
+    expect(decisionButtons().map(button => button.dataset.decision)).toEqual(['allow', 'deny']);
+    expect(container.textContent).toContain('Search older messages in other chats from this workspace once.');
+    await act(async () => { key('a'); key('C'); });
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    await act(async () => key('Escape'));
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
+  });
+
   it('offers only explicit decisions for tool summaries even with Accept all enabled', async () => {
     const { onDecide, onAcceptAllInChat } = render({
       accessMode: 'acceptAll',

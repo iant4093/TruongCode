@@ -346,6 +346,203 @@ it('provides the local review path at capacity and unlocks only after one confir
   expect(loadDraftState().retained).toEqual(retained.slice(1));
 });
 
+const activeBody = 'A new question\nStill editing.';
+const oldestBody = 'Archived question\n  Preserve whitespace.';
+const oldestKey = 'session:oldest';
+const manageButton = (label: string) => Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+  .find(node => node.textContent === label)!;
+const unsaved = () => container.querySelector<HTMLElement>('.draft-unsaved');
+const activeText = () => container.querySelector<HTMLElement>('[aria-label="Oldest chat draft text"]');
+const releaseDrafts = async () => {
+  await click(manageButton('Review chat drafts in Settings'));
+  await act(async () => { await vi.dynamicImportSettled(); });
+};
+const askOldest = async () => {
+  await click(manageButton('Review oldest chat draft'));
+  expect(activeText()?.textContent).toBe(oldestBody);
+  expect(document.activeElement).toBe(activeText());
+  expect(container.textContent).not.toContain('Other saved text');
+  expect(container.textContent).not.toContain(activeBody);
+  expect(container.textContent).not.toContain('Original question');
+  await click(manageButton('Remove this draft…'));
+  expect(document.activeElement).toBe(manageButton('Cancel'));
+};
+function fullActive(legacy = false) {
+  const more = Object.fromEntries(Array.from({ length: MAX_DRAFT_ENTRIES - 2 }, (_, i) =>
+    ['session:unreachable-' + i, 'Other saved text ' + i]));
+  const drafts = { [oldestKey]: oldestBody, ...more, ...peer };
+  const owners = legacy ? undefined : { [oldestKey]: { workspace: '/previously/removed', createdAt: 42 } };
+  const { kind, workspace, sessionId, createdAt } = original;
+  const retained = [{ owner: { kind, workspace, sessionId, createdAt }, text }];
+  const raw = JSON.stringify({ version: 1, drafts, owners, retained });
+  expect(draftRecord(raw)).toBeTruthy();
+  localStorage.setItem(DRAFTS_STORAGE_KEY, raw);
+  return raw;
+}
+
+it.each([true, false])('keeps typing live and explicitly saves only the exact blocked editor (legacy %s)', async legacy => {
+  const before = fullActive(legacy);
+  await mount();
+  await edit('First word');
+  await edit(activeBody);
+  expect(wire()).toBe(before);
+  expect(editor().value).toBe(activeBody);
+  expect(locked()).toBe(false);
+  expect(unsaved()?.textContent).toContain('This draft has not been saved');
+  await releaseDrafts();
+  const trigger = manageButton('Review oldest chat draft');
+  await act(async () => trigger.focus());
+  expect(activeText()).toBeNull();
+  expect(container.innerHTML).not.toContain(oldestBody);
+  expect(container.innerHTML).not.toContain('/previously/removed');
+  await askOldest();
+  expect(container.textContent).toContain(legacy ? 'Unverified legacy draft' : '/previously/removed');
+  expect(container.textContent).toContain('save the unsaved text in your current chat');
+  await click(manageButton('Cancel'));
+  expect(wire()).toBe(before);
+  expect(document.activeElement).toBe(activeText());
+  await click(manageButton('Remove this draft…'));
+  await click(manageButton('Remove and save draft'));
+  expect(container.textContent).toContain('Your current draft was saved');
+  const prior = draftRecord(before)!;
+  delete prior.drafts[oldestKey];
+  expect(loadDraftState()).toEqual({
+    drafts: { ...prior.drafts, [key]: activeBody }, owners: new Map([[id, replacement]]), retained: [draft],
+  });
+  expect(lookup).toHaveBeenCalledExactlyOnceWith({ sessionIds: [id] });
+  expect(activeText()).toBeNull();
+  await click(manageButton('Back to workbench'));
+  expect(editor().value).toBe(activeBody);
+  expect(unsaved()).toBeNull();
+  await restart(replacement);
+  expect(editor().value).toBe(activeBody);
+  expect(unsaved()).toBeNull();
+});
+
+it('makes a free slot explicit before a separate, deliberate restore of a kept copy', async () => {
+  const before = fullActive();
+  await mount(original);
+  await open();
+  expect(restore().disabled).toBe(true);
+  await releaseDrafts();
+  await askOldest();
+  expect(manageButton('Remove and save draft')).toBeUndefined();
+  expect(wire()).toBe(before);
+  await click(manageButton('Remove chat draft'));
+  expect(manageButton('Review oldest chat draft')).toBeUndefined();
+  expect(lookup).not.toHaveBeenCalled();
+  await click(manageButton('Back to workbench'));
+  expect(editor().value).toBe('');
+  expect(loadDraftState().retained).toEqual([draft]);
+  await open();
+  expect(restore().disabled).toBe(false);
+  await click(restore());
+  expect(editor().value).toBe(text);
+  expect(loadDraftState().drafts[oldestKey]).toBeUndefined();
+  expect(loadDraftState().retained).toBeUndefined();
+});
+
+it.each(['blur', 'storage', 'archive', 'owner', 'moved', 'quota', 'hidden', 'adjacent', 'tamper', 'edited again'])(
+  'keeps text recoverable without authorizing a full-slot save after %s', async cause => {
+    let expected = fullActive();
+    await mount();
+    await edit(activeBody);
+    await releaseDrafts();
+    await askOldest();
+    if (cause === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+    else if (cause === 'storage') await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY }));
+    });
+    else if (cause === 'archive') archives.mockResolvedValue({ [id]: true });
+    else if (cause === 'owner') lookup.mockResolvedValue([hostRow(original)]);
+    else if (cause === 'moved') lookup.mockResolvedValue([hostRow(moved)]);
+    else if (cause === 'hidden') lookup.mockResolvedValue([]);
+    else if (cause === 'adjacent') {
+      expected = expected.replace('Other saved text 3', 'Later peer edit');
+      localStorage.setItem(DRAFTS_STORAGE_KEY, expected);
+    } else if (cause === 'tamper') activeText()!.textContent = 'Different text';
+    else if (cause === 'edited again') {
+      await click(manageButton('Back to workbench'));
+      expect(editor().value).toBe(activeBody);
+      await edit('Updated again');
+      expect(unsaved()).not.toBeNull();
+      await releaseDrafts();
+    }
+    const quota = cause === 'quota' ? vi.spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(() => { throw Error('Full'); }) : null;
+    if (cause === 'blur' || cause === 'storage' || cause === 'edited again') {
+      expect(manageButton('Remove and save draft')).toBeUndefined();
+    } else await click(manageButton('Remove and save draft'));
+    quota?.mockRestore();
+    expect(activeText()).toBeNull();
+    expect(wire()).toBe(expected);
+    await click(manageButton('Back to workbench'));
+    expect(editor().value).toBe(cause === 'edited again' ? 'Updated again' : activeBody);
+    expect(locked()).toBe(false);
+    expect(unsaved()?.textContent).toContain('not been saved');
+    expect(wire()).toBe(expected);
+  });
+
+it('waits for the user to retry when a peer frees a slot, without removing a second draft', async () => {
+  const before = fullActive();
+  await mount();
+  await edit(activeBody);
+  const stored = JSON.parse(before);
+  delete stored.drafts[oldestKey];
+  delete stored.owners;
+  const reduced = JSON.stringify(stored);
+  localStorage.setItem(DRAFTS_STORAGE_KEY, reduced);
+  await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY })); });
+  expect(wire()).toBe(reduced);
+  expect(manageButton('Review chat drafts in Settings')).toBeUndefined();
+  expect(unsaved()?.textContent).toContain('not been saved');
+  await click(manageButton('Retry saving draft'));
+  expect(loadDraftState().drafts).toEqual({ ...stored.drafts, [key]: activeBody });
+  expect(loadDraftState().owners.get(id)).toEqual(replacement);
+  expect(unsaved()).toBeNull();
+  expect(editor().value).toBe(activeBody);
+  expect(document.activeElement).toBe(editor());
+});
+
+it.each(['blur', 'edit', 'other writer'])('retires a manual retry on %s while checking the owner', async cause => {
+  const before = fullActive();
+  await mount();
+  await edit(activeBody);
+  const stored = JSON.parse(before);
+  delete stored.drafts[oldestKey];
+  delete stored.owners;
+  const reduced = JSON.stringify(stored);
+  localStorage.setItem(DRAFTS_STORAGE_KEY, reduced);
+  await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY })); });
+  let finish!: () => void;
+  lookup.mockImplementationOnce(async () => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    return [hostRow(replacement)];
+  });
+  await click(manageButton('Retry saving draft'));
+  let expected = reduced;
+  if (cause === 'blur') await act(async () => {
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+  });
+  else if (cause === 'edit') await edit('Newer typing');
+  else {
+    expected = JSON.stringify({ ...stored, drafts: { ...stored.drafts, 'session:neighbor': 'New text' } });
+    localStorage.setItem(DRAFTS_STORAGE_KEY, expected);
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY })); });
+  }
+  await act(async () => finish());
+  if (cause === 'edit') {
+    expect(loadDraftState().drafts).toEqual({ ...stored.drafts, [key]: 'Newer typing' });
+    expect(editor().value).toBe('Newer typing');
+    expect(unsaved()).toBeNull();
+  } else {
+    expect(wire()).toBe(expected);
+    expect(editor().value).toBe(activeBody);
+    expect(unsaved()?.textContent).toContain('not been saved');
+  }
+});
+
 it('explains a full active draft collection before an unfulfillable restore', async () => {
   const drafts = Object.fromEntries(Array.from({ length: MAX_DRAFT_ENTRIES - 1 }, (_, n) => ['session:orphan-' + n, 'Other']));
   expect(publishDraftTransfer({ kind: 'keep', chat: replacement, draft }, localStorage)).toBeTruthy();

@@ -263,7 +263,9 @@ mod tests {
             save(text);
         }
         let result = recall
-            .search(&Query::parse("center").unwrap(), 1, 1, None, || false)
+            .search(&Query::parse("center").unwrap(), 1, 1, None, false, || {
+                false
+            })
             .unwrap();
         assert!(!result.content.contains("private-word"));
         let anchor: Uuid = result

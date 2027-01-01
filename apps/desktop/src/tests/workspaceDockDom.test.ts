@@ -380,12 +380,14 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
   });
 
   async function mount(enabled: boolean, initial: string | null = SESSION_ID, createdWorkspace = workspace,
-    keymapOverrides?: Record<string, string[]>, projects: ProjectDto[] = [], messages?: ReturnType<typeof snapshot>['messages']) {
+    keymapOverrides?: Record<string, string[]>, projects: ProjectDto[] = [], messages?: ReturnType<typeof snapshot>['messages'],
+    running = false) {
     localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ rememberChatPanels: enabled, keymapOverrides }));
     function display(id: string | null) {
       const active = [...roots, child].find((row) => row.id === id) ?? null;
       return snapshot({
         session: active, sessions: [...roots, child], workspace_path: workspace,
+        ...(running ? { busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] } : {}),
         messages: active?.id === SESSION_ID && messages ? messages
           : active ? [userMessage('request', 'Inspect this file', 1, active.id)] : [],
       });
@@ -1874,6 +1876,371 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
   const fullKeys = { ...layoutKeys, panelFull: ['F3'] };
   const exitFull = '[aria-label="Exit full panel"].dock-exit-full';
   const fullChoice = '[role="option"][aria-label="Full panel"]';
+
+  const overlayKeys = { ...fullKeys, panelOverlay: ['F4'] };
+  const chatToggle = '.dock-chat-toggle';
+  const showChoice = '[role="option"][aria-label="Show chat"]';
+
+  const layoutButton = '[aria-label="Panel layout"].panel-layout-button';
+  const layoutItem = (id: string) =>
+    document.querySelector<HTMLButtonElement>('#panel-layout-menu [data-menu-item="panel-' + id + '"]')!;
+
+  it('opens Full panel with Alt-click while ordinary activation keeps the remembered panel and draft', async () => {
+    await responsiveDock()(1440);
+    await mount(false);
+    const button = element('[data-dock-toggle]');
+    expect(button.getAttribute('aria-description')).toMatch(/(Alt|Option)-click/);
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, 'Keep this selected');
+    field.setSelectionRange(2, 11, 'backward');
+    pointer(button, 'click', { altKey: true });
+    await widthFrame();
+    expect(state()).toEqual(['open', 'files', 'false']);
+    expect(element(exitFull)).not.toBeNull();
+    expect(document.activeElement).toBe(tabButton('files'));
+    await activate(exitFull);
+    await flushTimer();
+    expect(state()[0]).toBe('closed');
+    expect(document.activeElement).toBe(button);
+    await activate('[data-dock-trigger="inspector"]');
+    await activate('[data-dock-toggle]');
+    expect(state()[0]).toBe('closed');
+    await activate('[data-dock-toggle]');
+    expect(state().slice(0, 2)).toEqual(['open', 'inspector']);
+    expect(element(exitFull)).toBeNull();
+    pointer(button, 'click', { altKey: true });
+    await widthFrame();
+    expect(element(exitFull)).not.toBeNull();
+    expect(document.activeElement).toBe(tabButton('inspector'));
+    await activate(exitFull);
+    await widthFrame();
+    expect(state().slice(0, 2)).toEqual(['open', 'inspector']);
+    expect(element('.composer-input')).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+      .toEqual(['Keep this selected', 2, 11, 'backward']);
+  });
+
+  it('exposes the panel layout picker by context click, keyboard and a visible menu button', async () => {
+    await responsiveDock()(1440);
+    await mount(false, SESSION_ID, workspace, fullKeys);
+    const button = element('[data-dock-toggle]');
+    const picker = element(layoutButton);
+    expect(picker.getAttribute('aria-haspopup')).toBe('menu');
+    act(() => button.focus());
+    for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 },
+      { metaKey: true }, { ctrlKey: true }, { shiftKey: true }]) {
+      press(button, 'ArrowDown', init);
+      expect(getContextMenuRequest()).toBeNull();
+    }
+    for (const open of [
+      () => pointer(button, 'contextmenu', { button: 2 }),
+      () => press(button, 'ContextMenu'),
+      () => press(button, 'F10', { shiftKey: true }),
+      () => press(button, 'ArrowDown'),
+    ]) {
+      open();
+      expect(picker.getAttribute('aria-expanded'), String(open)).toBe('true');
+      expect(picker.getAttribute('aria-controls')).toBe('panel-layout-menu');
+      expect(document.activeElement).toBe(layoutItem('chat-only'));
+      expect(layoutItem('chat-only').textContent).toBe('Chat onlyF8');
+      expect(layoutItem('chat-only').title).toBe('Current layout');
+      expect(layoutItem('split').textContent).toBe('Split panelF2');
+      expect(layoutItem('full').textContent).toBe('Full panelF3');
+      press(layoutItem('chat-only'), 'Escape');
+      expect(getContextMenuRequest()).toBeNull();
+      expect(document.activeElement).toBe(button);
+    }
+    await activate(layoutButton);
+    pointer(picker, 'pointerdown');
+    expect(getContextMenuRequest()?.menuId).toBe('panel-layout-menu');
+    await activate(layoutButton);
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.activeElement).toBe(picker);
+    press(picker, 'ArrowDown');
+    pointer(element('.composer-input'), 'pointerdown');
+    expect(getContextMenuRequest()).toBeNull();
+    expect(picker.getAttribute('aria-expanded')).toBe('false');
+    expect(picker.hasAttribute('aria-controls')).toBe(false);
+    await activate(layoutButton);
+    press(layoutItem('chat-only'), 'ArrowDown');
+    expect(document.activeElement).toBe(layoutItem('split'));
+    await act(async () => layoutItem('split').click());
+    await flushTimer();
+    expect(state().slice(0, 2)).toEqual(['open', 'files']);
+    await activate(layoutButton);
+    expect(layoutItem('split').title).toBe('Current layout');
+    await act(async () => layoutItem('split').click());
+    expect(state().slice(0, 2)).toEqual(['open', 'files']);
+    expect(document.activeElement).toBe(picker);
+    await activate(layoutButton);
+    await act(async () => layoutItem('chat-only').click());
+    await flushTimer();
+    expect(state()[0]).toBe('closed');
+    expect(document.activeElement).toBe(picker);
+    expect(native.invoke.mock.calls.some(([name]) => ['send_prompt', 'load_session'].includes(name))).toBe(false);
+  });
+
+  it('leaves Alt+Down with session navigation when the panel layout trigger has focus', async () => {
+    await responsiveDock()(1440);
+    await mount(false);
+    const toggle = element('[data-dock-toggle]');
+    act(() => toggle.focus());
+    press(toggle, 'ArrowDown', { altKey: true, code: 'ArrowDown' });
+    await flushTimer();
+    expect(getContextMenuRequest()).toBeNull();
+    expect(activeChat()).toBe(SESSION_ID_2);
+    expect(state()[0]).toBe('closed');
+  });
+
+  it('folds panel layout choices into More, retires stale menu items and excludes narrow overlays', async () => {
+    const resize = responsiveDock();
+    await resize(1440);
+    await mount(false);
+    const more = element('.header-more');
+    vi.spyOn(more, 'getClientRects').mockReturnValue({ length: 1 } as DOMRectList);
+    await activate('.header-more');
+    const rows = getContextMenuRequest()!.sections.find(section => section.id === 'layouts')!.items;
+    expect(rows.map(row => [row.label, row.shortcut])).toEqual([
+      ['Chat only', ''], ['Split panel', ''], ['Full panel', ''],
+    ]);
+    expect(headerAction('panel-full')!.querySelector('.context-menu-shortcut')).toBeNull();
+    pointer(more, 'pointerdown');
+    expect(getContextMenuRequest()?.menuId).toBe('workspace-header-menu');
+    await activate('.header-more');
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.activeElement).toBe(more);
+    await activate('.header-more');
+    await act(async () => headerAction('panel-full')!.click());
+    await widthFrame();
+    expect(element(exitFull)).not.toBeNull();
+    await activate(exitFull);
+    await flushTimer();
+    expect(document.activeElement).toBe(more);
+    await activate(layoutButton);
+    const saved = getContextMenuRequest()!.sections[0].items;
+    await choose(SESSION_ID_2);
+    expect(getContextMenuRequest()).toBeNull();
+    await choose(SESSION_ID);
+    await act(async () => { await saved[1].onSelect(); await saved[2].onSelect(); });
+    expect(state()[0]).toBe('closed');
+    await activate(layoutButton);
+    const stale = getContextMenuRequest()!.sections[0].items[2];
+    await resize(1100);
+    expect(getContextMenuRequest()).toBeNull();
+    expect(element(layoutButton)).toBeNull();
+    await act(async () => { await stale.onSelect(); });
+    pointer(element('[data-dock-toggle]'), 'click', { altKey: true });
+    expect(state()[0]).toBe('closed');
+    await activate('.header-more');
+    expect(headerAction('panel-full')).toBeNull();
+    expect(headerAction('dock')).not.toBeNull();
+    await act(async () => headerAction('dock')!.click());
+    expect(state().slice(0, 2)).toEqual(['open', 'files']);
+    expect(element(exitFull)).toBeNull();
+  });
+
+  it('returns the panel layout menu to the compact trigger unless another owner has taken focus', async () => {
+    const resize = responsiveDock();
+    await resize(1440);
+    await mount(false);
+    const toggle = element('[data-dock-toggle]');
+    vi.spyOn(toggle, 'getClientRects').mockReturnValue({ length: 1 } as DOMRectList);
+    await activate(layoutButton);
+    await resize(1100);
+    await widthFrame();
+    expect(element(layoutButton)).toBeNull();
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.activeElement).toBe(toggle);
+    await resize(1440);
+    await activate(layoutButton);
+    const field = element('.composer-input');
+    await resize(1100);
+    act(() => field.focus());
+    await widthFrame();
+    expect(document.activeElement).toBe(field);
+    await resize(1440);
+    await activate(layoutButton);
+    await resize(1100);
+    act(() => { window.dispatchEvent(new Event('blur')); });
+    await widthFrame();
+    expect(document.activeElement).not.toBe(toggle);
+    expect(getContextMenuRequest()).toBeNull();
+    act(() => { window.dispatchEvent(new Event('focus')); });
+  });
+
+  it('keeps a Review draft when the panel layout menu moves it into Full panel', async () => {
+    await responsiveDock()(1440);
+    await mount(false);
+    await activate('[data-dock-trigger="review"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Keep this pending note');
+    note.setSelectionRange(2, 11, 'backward');
+    await activate(layoutButton);
+    expect(layoutItem('chat-only').disabled).toBe(true);
+    expect(layoutItem('chat-only').title).toBe('Save or cancel the comment first');
+    expect(document.activeElement).toBe(layoutItem('split'));
+    await act(async () => layoutItem('full').click());
+    await widthFrame();
+    expect(element(exitFull)).not.toBeNull();
+    expect(document.activeElement).toBe(tabButton('review'));
+    await activate(exitFull);
+    await widthFrame();
+    expect(element('[data-review-comment-input]')).toBe(note);
+    expect([note.value, note.selectionStart, note.selectionEnd, note.selectionDirection])
+      .toEqual(['Keep this pending note', 2, 11, 'backward']);
+  });
+
+  it('reveals one live transcript with Show chat and collapses it before leaving Full panel', async () => {
+    await responsiveDock()(1440);
+    await mount(false, SESSION_ID, workspace, overlayKeys);
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    const log = element('.workbench-scroll');
+    await typeDraft(field, 'Keep this selected');
+    field.setSelectionRange(2, 11, 'backward');
+    press(field, 'F4');
+    expect(element(chatToggle)).toBeNull();
+    await shortcut('k', 'KeyK');
+    expect(element(showChoice)).toBeNull();
+    await activate(fullChoice);
+    await flushTimer();
+    const control = element(chatToggle);
+    expect(control.getAttribute('aria-controls')).toBe(log.id);
+    expect(control.getAttribute('aria-label')).toBe('Show chat');
+    expect(control.getAttribute('aria-expanded')).toBe('false');
+    expect(control.getAttribute('aria-keyshortcuts')).toBe('F4');
+    await activate(chatToggle);
+    await widthFrame();
+    expect(control.getAttribute('aria-label')).toBe('Hide chat');
+    expect(control.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(log);
+    expect(container.querySelectorAll('.workbench-scroll')).toHaveLength(1);
+    expect(container.querySelectorAll('.composer-input')).toHaveLength(1);
+    expect(element('.has-panel-chat .workbench-scroll')).toBe(log);
+    const range = document.createRange();
+    range.selectNodeContents(log);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const selected = selection.toString();
+    expect(selected).toContain('Inspect this file');
+    press(log, 'F4');
+    press(log, 'Escape');
+    expect(selection.toString()).toBe(selected);
+    expect(control.getAttribute('aria-expanded')).toBe('true');
+    selection.removeAllRanges();
+    press(log, 'Escape');
+    await widthFrame();
+    expect(control.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(control);
+    expect(state()).toEqual(['open', 'files', 'false']);
+    press(control, 'Escape');
+    await flushTimer();
+    expect(element(exitFull)).toBeNull();
+    expect(state()[0]).toBe('closed');
+    expect(element('.composer-input')).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+      .toEqual(['Keep this selected', 2, 11, 'backward']);
+    expect(native.invoke.mock.calls.some(([name]) => ['cancel_turn', 'send_prompt'].includes(name))).toBe(false);
+  });
+
+  it('keeps the chat editor and Review note intact across Full panel chat shortcuts and palette commands', async () => {
+    await responsiveDock()(1440);
+    await mount(false, SESSION_ID, workspace, overlayKeys);
+    await activate('[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await promptCommand('Full panel');
+    await widthFrame();
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, 'An unsent draft');
+    field.setSelectionRange(2, 11, 'backward');
+    const shown = () => element(chatToggle).getAttribute('aria-expanded');
+    for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) press(field, 'F4', init);
+    expect(shown()).toBe('false');
+    press(field, 'F4');
+    await widthFrame();
+    expect(shown()).toBe('true');
+    expect(document.activeElement).toBe(field);
+    await promptCommand('Hide chat');
+    await widthFrame();
+    expect(shown()).toBe('false');
+    expect(document.activeElement).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+      .toEqual(['An unsent draft', 2, 11, 'backward']);
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'An unsaved Review comment');
+    note.setSelectionRange(3, 12, 'backward');
+    press(note, 'F4');
+    expect(shown()).toBe('false');
+    await shortcut('k', 'KeyK');
+    expect(element(showChoice).textContent).toContain('F4');
+    press(element('.palette-panel input'), 'F4');
+    expect(shown()).toBe('false');
+    await activate(showChoice);
+    await widthFrame();
+    expect(shown()).toBe('true');
+    expect(document.activeElement).toBe(note);
+    expect(element('[data-review-comment-input]')).toBe(note);
+    expect([note.value, note.selectionStart, note.selectionEnd, note.selectionDirection])
+      .toEqual(['An unsaved Review comment', 3, 12, 'backward']);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops temporary chat visibility on a compact resize or a different owner', async () => {
+    const resize = responsiveDock();
+    await resize(1440);
+    await mount(false, SESSION_ID, workspace, overlayKeys);
+    await promptCommand('Full panel');
+    await flushTimer();
+    await activate(chatToggle);
+    await widthFrame();
+    expect(element('.has-panel-chat')).not.toBeNull();
+    await resize(920);
+    expect(element('.has-panel-chat')).toBeNull();
+    expect(element(chatToggle)).toBeNull();
+    expect(state()[0]).toBe('open');
+    expect(document.activeElement).toBe(tabButton('files'));
+    await resize(1440);
+    await promptCommand('Full panel');
+    expect(element(chatToggle).getAttribute('aria-expanded')).toBe('false');
+    await activate(chatToggle);
+    await widthFrame();
+    await choose(SESSION_ID_2);
+    expect(activeChat()).toBe(SESSION_ID_2);
+    expect(element(chatToggle)).toBeNull();
+    await promptCommand('Full panel');
+    expect(element(chatToggle).getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('limits Full panel activity to the current foreground chat outside modal UI', async () => {
+    await responsiveDock()(1440);
+    await mount(false, SESSION_ID, workspace, fullKeys, [], [
+      userMessage('request', 'Synthetic task', 1, SESSION_ID),
+      assistantMessage('response', [toolCallPart('call', 'PRIVATE_TOOL', {})], 2, SESSION_ID),
+    ], true);
+    await promptCommand('Full panel');
+    await flushTimer();
+    const activity = () => element('.workspace-dock-head .dock-activity');
+    expect(activity().textContent).toBe('Using a tool');
+    expect(activity().getAttribute('aria-live')).toBe('off');
+    expect(element('.composer-status').textContent).toBe('Using a tool');
+    expect(element('.composer-status').innerHTML).not.toContain('PRIVATE_TOOL');
+    await shortcut('k', 'KeyK');
+    expect(activity()).toBeNull();
+    press(element('.palette-panel input'), 'Escape');
+    await flushTimer();
+    expect(activity().textContent).toBe('Using a tool');
+    await choose(SESSION_ID_2);
+    expect(activeChat()).toBe(SESSION_ID_2);
+    await promptCommand('Full panel');
+    await flushTimer();
+    expect(element(exitFull)).not.toBeNull();
+    expect(activity()).toBeNull();
+  });
 
   it('returns from Full panel to the unsent draft and retains the newly selected tab', async () => {
     await responsiveDock()(1440);

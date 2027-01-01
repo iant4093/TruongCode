@@ -151,7 +151,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 73 editable rows and 12 fixed rows with no edit controls on fixed rows', () => {
+  it('renders six groups, 74 editable rows and 12 fixed rows with no edit controls on fixed rows', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -163,9 +163,10 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(73);
+    expect(editable).toHaveLength(74);
     for (const [action, title] of [
       ['panelChatOnly', 'Chat only'], ['panelSplit', 'Split panel'], ['panelFull', 'Full panel'],
+      ['panelOverlay', 'Show or hide chat in Full panel'],
     ] as const) {
       expect(row(action).textContent).toContain(title);
       expect(row(action).textContent).toContain('Not bound');
@@ -270,7 +271,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
       expect(visible()).toEqual([]);
       expect(container.querySelector('.shortcut-filter-count')?.textContent).toBe('No shortcuts match');
       click(button('[aria-label="Clear shortcut filter"]'));
-      expect(visible()).toHaveLength(85);
+      expect(visible()).toHaveLength(86);
       expect(visible()).toContain('toggleDock');
       expect(visible()).toContain('newTerminal');
       expect(document.activeElement).toBe(search());
@@ -307,7 +308,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(find());
     filterKey('Backspace');
     expect(search().value).toBe('');
-    expect(visible()).toHaveLength(85);
+    expect(visible()).toHaveLength(86);
     expect(visible()).toContain('toggleDock');
     expect(visible()).toContain('newTerminal');
     expect(changes).toEqual([]);

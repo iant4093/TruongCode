@@ -312,6 +312,18 @@ describe('auto-approval decision matrix (mode × action)', () => {
     expect(permissionAutoApproved('acceptAll', { action: 'mcp', target: 'mcp-skill://load/docs/item' })).toBe(true);
   });
 
+  it('requires a fresh decision for a deeper workspace search', () => {
+    for (const mode of [
+      effectiveAccessMode({}, 'root', true), effectiveAccessMode({ root: 'acceptAll' }, 'root', false),
+      'ask', 'acceptEdits', 'acceptAll',
+    ] as const) {
+      for (const target of ['history://search/deep', 'history://search/deep'.replaceAll('/', '\\')]) {
+        expect(permissionAutoApproved(mode, { action: 'read', target })).toBe(false);
+      }
+    }
+    expect(permissionAutoApproved('acceptAll', { action: 'read', target: 'history://search' })).toBe(true);
+  });
+
   it('keeps tool summaries out of direct, inherited and legacy Accept all', () => {
     const target = 'history://calls/22222222-2222-4222-8222-222222222222';
     for (const mode of [

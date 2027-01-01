@@ -208,6 +208,13 @@ export function RetainedDrafts({
               </button>
             </div>
           )}
+          {activeFull && empty && original && !conflict && (
+            <div className="steer-recovery-actions">
+              <button type="button" tabIndex={0} className="button" onClick={() => { hide(); manage(); }}>
+                Review chat drafts in Settings
+              </button>
+            </div>
+          )}
           {status === 'failed' && (keep && full && !identical ? (
             <>
               <span role="alert">All saved draft slots are in use. Restore a copy in its original chat or remove one in Settings.</span>

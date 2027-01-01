@@ -30,7 +30,7 @@ export const PROMPT_HISTORY_STORAGE_KEY = historyKey('truongcode.composer.histor
 export const NEW_THREAD_DRAFT_KEY = 'new';
 /** Longest single draft persisted (larger text stays in memory only). */
 export const MAX_DRAFT_LENGTH = 50_000;
-/** Most recent per-session draft entries kept (oldest pruned first). */
+/** Max active entries. Ordinary typing never evicts another saved draft. */
 export const MAX_DRAFT_ENTRIES = 20;
 /** Keep an explicit recovery separate from the ordinary draft pruning limit. */
 export const MAX_RETAINED_DRAFTS = 8;
@@ -281,8 +281,8 @@ function changeSavedDraft(
         (restore && owner && expected && !previous)) return null;
     if (expected === value) return disk;
     const next = setDraftEntry(disk, key, value);
-    // Only ordinary typing may prune a known older entry. Matching text
-    // alone does not identify a replacement chat with the same ID.
+    // The map helper can explicitly authorize a known older entry. The
+    // composer never supplies any. Equal text alone does not prove identity.
     for (const other of Object.keys(disk)) {
       if (other === key || next[other] === disk[other]) continue;
       const stamp = owners.get(other.slice('session:'.length));
@@ -390,9 +390,19 @@ export interface RetainedReview {
 
 export type RetainedRemoval = RetainedReview & { readonly confirming: true };
 
+export interface ActiveReview {
+  readonly editor: string | null;
+  readonly id: string;
+  readonly text: string;
+  /** Absent on legacy drafts. Never infer an owner from a current chat. */
+  readonly owner?: DraftOwner;
+}
+
+export type ActiveRemoval = ActiveReview & { readonly confirming: true; readonly retry?: RetainedDraft };
+
 // A review exposes one frozen copy. Keep unrelated private bytes out of
 // render state and reject stale selections, including adjacent revisions.
-const reviewedImages = new WeakMap<RetainedReview, string>();
+const reviewedImages = new WeakMap<RetainedReview | ActiveReview, string>();
 
 export function reviewRetainedDraft(
   index = 0, previous?: RetainedReview, storage: ComposerStorage | null = defaultStorage(),
@@ -416,13 +426,13 @@ export function reviewRetainedDraft(
 }
 
 /** Enter a separate confirmation. Nothing is changed by this step. */
-export function prepareRetainedRemoval(
-  review: RetainedReview, storage: ComposerStorage | null = defaultStorage(),
-): RetainedRemoval | null {
+function confirmRemoval<T extends RetainedRemoval | ActiveRemoval>(
+  review: RetainedReview | ActiveReview, removal: T, storage: ComposerStorage | null,
+): T | null {
   const raw = reviewedImages.get(review);
   try {
-    if (!raw || storage?.getItem(DRAFTS_STORAGE_KEY) !== raw) return null;
-    const removal = Object.freeze({ ...review, confirming: true as const });
+    if (!raw || 'confirming' in review || storage?.getItem(DRAFTS_STORAGE_KEY) !== raw) return null;
+    Object.freeze(removal);
     reviewedImages.set(removal, raw);
     return removal;
   } catch {
@@ -430,17 +440,99 @@ export function prepareRetainedRemoval(
   }
 }
 
+export function prepareRetainedRemoval(
+  review: RetainedReview, storage: ComposerStorage | null = defaultStorage(),
+): RetainedRemoval | null {
+  return confirmRemoval(review, { ...review, confirming: true }, storage);
+}
+
 /** Consume the confirmation before queueing the guarded write. An abandoned
  * or failed operation cannot replay it, even on an unrevised legacy store. */
-export function claimRetainedRemoval(removal: RetainedRemoval) {
+function claimRemoval(removal: RetainedRemoval | ActiveRemoval) {
   const raw = reviewedImages.get(removal);
   if (!raw || removal.confirming !== true) return null;
   reviewedImages.delete(removal);
+  return raw;
+}
+
+export function claimRetainedRemoval(removal: RetainedRemoval) {
+  const raw = claimRemoval(removal);
+  if (!raw || !('draft' in removal)) return null;
   return (storage: ComposerStorage) => publishReviewedChange(storage, (disk, _owners, retained) => {
     const item = retained[removal.index];
     if (!item || !sameRetainedDraft(item, removal.draft)) return null;
     retained.splice(removal.index, 1);
     return { ...disk };
+  }, raw);
+}
+
+/** Settings can check availability without reading any text into render
+ * state. An existing editor does not need a free slot to update its draft. */
+export function draftSlotsFull(needingSlot?: string, storage: ComposerStorage | null = defaultStorage()) {
+  if (!storage) return false;
+  try {
+    const record = draftRecord(storage.getItem(DRAFTS_STORAGE_KEY));
+    return !!record && Object.keys(record.drafts).length === MAX_DRAFT_ENTRIES &&
+      (!needingSlot || !draftForSessionId(record.drafts, needingSlot));
+  } catch {
+    return false;
+  }
+}
+
+/** No browsing. At capacity only, offer the oldest named draft outside
+ * the current editor. Pending new-thread text is never eligible. */
+export function reviewOldestActiveDraft(
+  editor: string | null, storage: ComposerStorage | null = defaultStorage(),
+): ActiveReview | 'available' | 'unavailable' {
+  if (!storage || (editor !== null && (!editor || editor.trim() !== editor))) return 'unavailable';
+  try {
+    const raw = storage.getItem(DRAFTS_STORAGE_KEY);
+    const record = draftRecord(raw);
+    if (!record) return 'unavailable';
+    const keys = Object.keys(record.drafts);
+    if (keys.length < MAX_DRAFT_ENTRIES) return 'available';
+    const key = keys.find(k => k !== NEW_THREAD_DRAFT_KEY && k !== draftStorageKey(editor));
+    if (!key || !raw) return 'unavailable';
+    const id = key.slice('session:'.length);
+    if (key !== draftStorageKey(id) || id.length > 128 || id.includes('\0')) return 'unavailable';
+    const owner = record.owners.get(id);
+    if (owner) Object.freeze(owner);
+    const review = Object.freeze({ editor, id, text: record.drafts[key], owner });
+    reviewedImages.set(review, raw);
+    return review;
+  } catch {
+    return 'unavailable';
+  }
+}
+
+/** The only optional follow-up is to save the very editor for which the
+ * user wants a slot. Include its exact bytes in the one-use confirmation. */
+export function prepareActiveRemoval(
+  review: ActiveReview, editor: string | null, retry?: RetainedDraft, storage: ComposerStorage | null = defaultStorage(),
+): ActiveRemoval | null {
+  if (review.editor !== editor || review.id === editor) return null;
+  if (!retry) return confirmRemoval(review, { ...review, confirming: true }, storage);
+  const copy = retainedDraft(retry);
+  if (!copy || copy.owner.sessionId !== editor) return null;
+  Object.freeze(copy.owner);
+  return confirmRemoval(review, { ...review, confirming: true, retry: Object.freeze(copy) }, storage);
+}
+
+export function claimActiveRemoval(removal: ActiveRemoval) {
+  const raw = claimRemoval(removal);
+  if (!raw || !('editor' in removal)) return null;
+  return (storage: ComposerStorage) => publishReviewedChange(storage, (disk, owners) => {
+    const { id, retry, editor } = removal;
+    const key = draftStorageKey(id);
+    if (id === editor || disk[key] !== removal.text) return null;
+    owners.delete(id);
+    const next = clearDraftEntry(disk, key);
+    if (!retry) return next;
+    // Release and save in one publication. Never leave a hole for a
+    // racing editor or lose the reviewed text if the new write fails.
+    if (!editor || retry.owner.sessionId !== editor || draftForSessionId(disk, editor)) return null;
+    owners.set(editor, retry.owner);
+    return setDraftEntry(next, draftStorageKey(editor), retry.text);
   }, raw);
 }
 

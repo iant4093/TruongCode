@@ -2,7 +2,7 @@
 import { act, createElement as h, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { TurnActivity, useReadingKeys } from '../components/TurnActivity';
+import { PanelActivity, TurnActivity, useReadingKeys } from '../components/TurnActivity';
 import { parsePreferences, type ScreenReaderPref } from '../lib/preferences';
 import { screenReaderActive } from '../contract';
 
@@ -98,6 +98,77 @@ it('drops pending or passive cues on chat switches, settings changes, focus loss
   expect(host.textContent).toBe('Turn failed');
   render({ status: 'Responding…' });
   act(() => root.render(null));
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+function panel(patch: Partial<State> = {}) {
+  const props: State = {
+    owner: 'private workspace + turn', running: true, stopping: false, retry: false,
+    status: 'Thinking…', ...patch,
+  };
+  act(() => root.render(h('div', null, h(TurnActivity, props), h(PanelActivity, props))));
+  return host.querySelector('.dock-activity')?.textContent;
+}
+
+it('renders a private visual phase without adding another live announcement', () => {
+  expect(panel()).toBe('Thinking');
+  const speech = host.querySelector('[aria-live="polite"]');
+  expect(panel({ status: 'Responding…' })).toBe('Responding');
+  expect(panel({ status: 'Running read…' })).toBe('Reading a file');
+  expect(panel({ status: 'Running bash…' })).toBe('Running a command');
+  expect(panel({ status: 'Running PRIVATE_TOOL…' })).toBe('Using a tool');
+  expect(panel({ status: 'PRIVATE_REASONING' })).toBe('Working');
+  expect(panel({ status: 'PRIVATE_RETRY', retry: true })).toBe('Retrying');
+  expect(panel({ stopping: true })).toBe('Stopping');
+  expect(host.querySelector('.dock-activity')?.getAttribute('aria-live')).toBe('off');
+  expect(host.querySelectorAll('[role="status"]')).toHaveLength(1);
+  expect(host.querySelector('[aria-live="polite"]')).toBe(speech);
+  expect(host.innerHTML).not.toMatch(/private/i);
+});
+
+it.each([
+  ['completed', 'Response complete', 4500], ['error', 'Turn failed', 7000],
+  ['cancelled', 'Stopped', 4500], ['max_steps', 'Step limit reached', 4500],
+] as const)('shows a bounded %s result only for a turn observed while running', (result, text, duration) => {
+  expect(panel({ running: false, result })).toBeUndefined();
+  panel();
+  expect(panel({ running: false, result })).toBe(text);
+  advance(duration - 1);
+  expect(panel({ running: false, result, status: 'PRIVATE_REFRESH' })).toBe(text);
+  advance(1);
+  expect(host.querySelector('.dock-activity')).toBeNull();
+  expect(panel({ running: false, result })).toBeUndefined();
+  expect(host.innerHTML).not.toMatch(/private/i);
+});
+
+it('retires visible progress across rapid chat switches, overlays, new turns, blur and background completion', () => {
+  const done = { running: false, result: 'completed' } as const;
+  panel();
+  expect(panel({ ...done, owner: 'second' })).toBeUndefined();
+  expect(panel(done)).toBeUndefined();
+  panel();
+  expect(panel({ owner: null })).toBeUndefined();
+  expect(panel(done)).toBeUndefined();
+  panel();
+  expect(panel(done)).toBe('Response complete');
+  act(() => {
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+  });
+  expect(host.querySelector('.dock-activity')).toBeNull();
+  panel();
+  focused = false;
+  act(() => window.dispatchEvent(new Event('blur')));
+  expect(panel(done)).toBeUndefined();
+  focused = true;
+  act(() => window.dispatchEvent(new Event('focus')));
+  expect(panel(done)).toBeUndefined();
+  panel();
+  expect(panel(done)).toBe('Response complete');
+  expect(panel({ status: 'Responding…' })).toBe('Responding');
+  advance(5000);
+  expect(host.querySelector('.dock-activity')?.textContent).toBe('Responding');
+  panel({ owner: null });
   expect(vi.getTimerCount()).toBe(0);
 });
 

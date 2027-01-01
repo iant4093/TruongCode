@@ -4,7 +4,8 @@ import {
   DRAFTS_STORAGE_KEY, MAX_DRAFT_ENTRIES, MAX_DRAFT_LENGTH, MAX_RETAINED_DRAFTS,
   draftRecord, draftStorageKey, loadDraftState, loadDrafts, publishDraftTransfer, rebindSavedDraft,
   prepareRetainedRemoval, removeSavedDrafts, replaceSavedDraft, reviewRetainedDraft, saveDrafts, saveNamedDraft,
-  type DraftOwner, type DraftTransfer, type RetainedRemoval,
+  draftSlotsFull, prepareActiveRemoval, reviewOldestActiveDraft,
+  type ActiveRemoval, type DraftOwner, type DraftTransfer, type RetainedRemoval,
 } from '../lib/drafts';
 import { DraftWrites } from '../lib/draftSync';
 import * as revisions from '../lib/reviewCommentRevision';
@@ -367,6 +368,180 @@ describe('single confirmed retained copy removal', () => {
   });
 });
 
+const pending = { owner: { ...b, sessionId: 'new-chat' }, text: 'Unsaved text' };
+const pendingId = pending.owner.sessionId;
+const pendingKey = draftStorageKey(pendingId);
+
+function fillActive(count = MAX_DRAFT_ENTRIES) {
+  for (let n = Object.keys(loadDrafts()).length; n < count; n++) {
+    seed({ ...peer, sessionId: 'absent-' + n }, 'Old draft ' + n);
+  }
+}
+
+function oldest(editor: string | null = pendingId) {
+  const item = reviewOldestActiveDraft(editor);
+  if (typeof item === 'string') throw new Error('Missing active review');
+  return item;
+}
+
+function prepareActive(retry?: typeof pending) {
+  const removal = prepareActiveRemoval(oldest(), pendingId, retry);
+  if (!removal) throw new Error('Missing active confirmation');
+  return removal;
+}
+
+async function removeActive(ticket: ActiveRemoval, writer = new DraftWrites(), current = (_written: boolean) => true) {
+  const done = vi.fn();
+  writer.removeActive(ticket, current, done);
+  await writer.pending;
+  expect(done).toHaveBeenCalledOnce();
+  return done.mock.calls[0][0];
+}
+
+async function typeBlocked(writer: DraftWrites) {
+  const warn = vi.fn();
+  const { drafts, owners } = loadDraftState();
+  writer.edit(pendingId, 'First', drafts, false, warn, pending.owner, owners);
+  writer.edit(pendingId, pending.text, { ...drafts, [pendingKey]: 'First' }, false, warn, pending.owner, owners);
+  await writer.pending;
+  expect(warn).toHaveBeenCalledOnce();
+  expect(writer.unsavedFor(pendingId)).toBe(true);
+  expect(writer.canRetryNew(pending)).toBe(true);
+  expect(writer.canRetryNew({ ...pending, text: 'First' })).toBe(false);
+}
+
+describe('full active draft storage', () => {
+  it.each(['bound', 'unbound', 'new'])('never prunes the known %s slot on ordinary typing', async kind => {
+    if (kind === 'bound') seed();
+    else expect(saveDrafts({ [kind === 'new' ? 'new' : key]: text })).toBe(true);
+    fillActive();
+    const before = wire();
+    const writer = new DraftWrites();
+    await typeBlocked(writer);
+    expect(wire()).toBe(before);
+    expect(draftSlotsFull()).toBe(true);
+    expect(draftSlotsFull(pendingId)).toBe(true);
+    if (kind !== 'new') expect(draftSlotsFull(id)).toBe(false);
+    const existing = { ...peer, sessionId: 'absent-1' };
+    const { drafts, owners } = loadDraftState();
+    const warn = vi.fn();
+    writer.edit(existing.sessionId, 'Revision', drafts, false, warn, existing, owners);
+    await writer.pending;
+    expect(warn).not.toHaveBeenCalled();
+    expect(loadDrafts()).toEqual({ ...drafts, 'session:absent-1': 'Revision' });
+    expect(writer.canRetryNew(pending)).toBe(true);
+  });
+
+  it('offers one immutable oldest eligible draft only while full, skipping pending and current', async () => {
+    expect(saveDrafts({ new: 'Never a chat', [key]: 'Current', 'session:peer': text })).toBe(true);
+    fillActive(MAX_DRAFT_ENTRIES - 1);
+    expect(reviewOldestActiveDraft(id)).toBe('available');
+    expect(draftSlotsFull()).toBe(false);
+    fillActive();
+    const before = wire();
+    const review = oldest(id);
+    expect(review).toEqual({ editor: id, id: 'peer', text, owner: undefined });
+    expect(Object.isFrozen(review)).toBe(true);
+    expect(oldest(null).id).toBe(id);
+    expect(prepareActiveRemoval(review, null)).toBeNull();
+    expect(prepareActiveRemoval({ ...review }, id)).toBeNull();
+    expect(prepareActiveRemoval(review, id, pending)).toBeNull();
+    expect(wire()).toBe(before);
+    const ticket = prepareActiveRemoval(review, id);
+    if (!ticket) throw new Error('No ticket');
+    expect(await removeActive({ ...ticket })).toBe(false);
+    expect(await removeActive(ticket)).toBe(true);
+    expect(loadDrafts()).toMatchObject({ new: 'Never a chat', [key]: 'Current' });
+    expect(loadDrafts()['session:peer']).toBeUndefined();
+    expect(reviewOldestActiveDraft(id)).toBe('available');
+    expect(await removeActive(ticket)).toBe(false);
+  });
+
+  it('preserves kept copies and swaps only the confirmed owner for the unchanged blocked editor', async () => {
+    seed();
+    expect(transfer(keep)).toBeTruthy();
+    seed(b, 'Replacement');
+    fillActive();
+    const writer = new DraftWrites();
+    await typeBlocked(writer);
+    const before = loadDraftState();
+    expect(oldest()).toEqual({ editor: pendingId, id, text: 'Replacement', owner: b });
+    expect(Object.isFrozen(oldest().owner)).toBe(true);
+    const supplied = { ...pending, owner: { ...pending.owner } };
+    const ticket = prepareActive(supplied);
+    supplied.text = 'Changed';
+    supplied.owner.createdAt++;
+    expect(Object.isFrozen(ticket.retry)).toBe(true);
+    expect(Object.isFrozen(ticket.retry?.owner)).toBe(true);
+    expect(await removeActive(ticket, writer)).toBe(true);
+    expect(writer.unsavedFor(pendingId)).toBe(false);
+    delete before.drafts[key];
+    before.owners.delete(id);
+    before.drafts[pendingKey] = pending.text;
+    before.owners.set(pendingId, pending.owner);
+    expect(loadDraftState()).toEqual(before);
+    expect(draftSlotsFull()).toBe(true);
+    expect(await removeActive(ticket, writer)).toBe(false);
+  });
+
+  it('refuses a retry for a different owner or edit, a saved editor, or an unsaved selected slot', async () => {
+    seed();
+    fillActive();
+    const writer = new DraftWrites();
+    const before = wire();
+    expect(await removeActive(prepareActive(pending), writer)).toBe(false);
+    await typeBlocked(writer);
+    expect(await removeActive(prepareActive({ ...pending, text: 'First' }), writer)).toBe(false);
+    expect(await removeActive(prepareActive({ ...pending, owner: { ...pending.owner, createdAt: 9 } }), writer)).toBe(false);
+    expect(prepareActiveRemoval(oldest(), pendingId, { ...pending, text: '/side private' })).toBeNull();
+    const quota = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw Error('Full'); });
+    expect(await removeActive(prepareActive(pending), writer)).toBe(false);
+    writer.edit(id, 'Unacknowledged', loadDrafts(), false, vi.fn(), a);
+    await writer.pending;
+    quota.mockRestore();
+    expect(await removeActive(prepareActive(), writer)).toBe(false);
+    expect(writer.unsavedFor(id)).toBe(true);
+    expect(writer.canRetryNew(pending)).toBe(true);
+    expect(wire()).toBe(before);
+  });
+
+  it('allows a later local edit to recover after another window explicitly frees a slot', async () => {
+    fillActive();
+    const writer = new DraftWrites();
+    await typeBlocked(writer);
+    expect(await removeActive(prepareActive())).toBe(true);
+    const after = loadDrafts();
+    expect(writer.unsavedFor(pendingId)).toBe(true);
+    const warn = vi.fn();
+    const recovered = vi.fn();
+    writer.edit(pendingId, 'Next', { [pendingKey]: pending.text }, false, warn, pending.owner, undefined, recovered);
+    await writer.pending;
+    expect(warn).not.toHaveBeenCalled();
+    expect(recovered).toHaveBeenCalledOnce();
+    expect(writer.unsavedFor(pendingId)).toBe(false);
+    expect(loadDrafts()).toEqual({ ...after, [pendingKey]: 'Next' });
+  });
+
+  it('does not normalize ambiguous or unavailable storage, or accept changed adjacent bytes', async () => {
+    expect(reviewOldestActiveDraft(null, null)).toBe('unavailable');
+    expect(draftSlotsFull(undefined, null)).toBe(false);
+    seed();
+    seed(peer, 'Neighbor');
+    fillActive();
+    const review = oldest();
+    const ticket = prepareActive();
+    expect(rebindSavedDraft(peer, { ...peer, workspace: '/moved' }, 'Neighbor')).toBe(true);
+    const before = wire();
+    expect(prepareActiveRemoval(review, pendingId)).toBeNull();
+    expect(await removeActive(ticket)).toBe(false);
+    expect(wire()).toBe(before);
+    localStorage.setItem(DRAFTS_STORAGE_KEY, before + ' ');
+    expect(reviewOldestActiveDraft(null)).toBe('unavailable');
+    expect(draftSlotsFull()).toBe(false);
+    expect(wire()).toBe(before + ' ');
+  });
+});
+
 describe('serialized keep and restore', () => {
   function gate(point: 'admission' | 'commit') {
     let release!: () => void;
@@ -381,6 +556,25 @@ describe('serialized keep and restore', () => {
     });
     return release;
   }
+
+  it.each(['admission', 'commit'] as const)('keeps both drafts after losing a full-slot review at %s', async point => {
+    seed();
+    fillActive();
+    const writer = new DraftWrites();
+    await typeBlocked(writer);
+    const before = loadDraftState();
+    const ticket = prepareActive(pending);
+    const release = gate(point);
+    let current = true;
+    const done = removeActive(ticket, writer, () => current);
+    if (point === 'commit') expect(loadDrafts()[pendingKey]).toBe(pending.text);
+    current = false;
+    release();
+    expect(await done).toBe(false);
+    expect(loadDraftState()).toEqual(before);
+    expect(writer.canRetryNew(pending)).toBe(true);
+    expect(await removeActive(ticket, writer)).toBe(false);
+  });
 
   it.each(['admission', 'commit'] as const)('preserves the exact copy after losing confirmation at %s', async point => {
     seed();

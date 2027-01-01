@@ -18,7 +18,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { FileDiff, FolderTree, Globe2, Minimize2, Rows2, Wrench, X } from 'lucide-react';
+import { FileDiff, FolderTree, Globe2, MessageSquare, Minimize2, Rows2, Wrench, X } from 'lucide-react';
 import {
   DEFAULT_WORKSPACE_DOCK_WIDTH,
   MIN_WORKSPACE_DOCK_WIDTH,
@@ -55,7 +55,14 @@ export interface WorkspaceDockProps {
   tab: WorkspaceDockTab | null;
   /** T61: Review fills the whole workbench body. */
   expanded?: boolean;
-  fullPanel?: { onExit: () => void; shortcut: string; aria?: string; busy: boolean };
+  fullPanel?: {
+    onExit: () => void;
+    onEscape: () => void;
+    shortcut: string;
+    aria?: string;
+    activity: ReactNode;
+    chat?: { label: string; shown: boolean; disabled: boolean; onToggle: () => void; shortcut: string; aria?: string };
+  };
   /** A recalled panel must not take focus from the destination chat. */
   chatScope?: string;
   /** Changed-file count shown as a quiet badge on the Review tab. */
@@ -154,7 +161,7 @@ export function WorkspaceDock({
   const below = canShowSplit && split && !sourceBelow;
   const lower = source || below;
   const roomyFiles = open && tab === 'files' && !expanded && !split &&
-    viewport > WORKSPACE_DOCK_OVERLAY_BREAKPOINT && (fullPanel ? room : effectiveWidth) >= MIN_TREE_PREVIEW_WIDTH;
+    viewport > WORKSPACE_DOCK_OVERLAY_BREAKPOINT && (fullPanel && !fullPanel.chat?.shown ? room : effectiveWidth) >= MIN_TREE_PREVIEW_WIDTH;
   const lowerSelector = source
     ? '[data-source-snapshot], [data-dock-split-head]'
     : '[data-dock-panel="inspector"], [data-dock-split-head]';
@@ -401,7 +408,7 @@ export function WorkspaceDock({
           else onSplitChange?.(false);
           return;
         }
-        if (fullPanel) fullPanel.onExit();
+        if (fullPanel) fullPanel.onEscape();
         else onClose();
       }}
     >
@@ -472,13 +479,28 @@ export function WorkspaceDock({
           </div>
           <div className="workspace-dock-head-actions">
             {fullPanel && <>
-              {fullPanel.busy && <span className="muted" role="status">Working</span>}
+              {fullPanel.activity}
+              {fullPanel.chat && (
+                <button type="button" className="button button-quiet dock-chat-toggle"
+                  aria-label={fullPanel.chat.label} aria-expanded={fullPanel.chat.shown} aria-controls="workspace-transcript"
+                  aria-keyshortcuts={fullPanel.chat.aria} disabled={fullPanel.chat.disabled}
+                  title={fullPanel.chat.label + (fullPanel.chat.shortcut ? ' (' + fullPanel.chat.shortcut + ')' : '')}
+                  onClick={event => {
+                    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+                        !event.currentTarget.isConnected || event.currentTarget.closest('[hidden], [inert]')) return;
+                    event.currentTarget.focus({ preventScroll: true });
+                    fullPanel.chat?.onToggle();
+                  }}>
+                  <MessageSquare size={14} aria-hidden="true" />
+                  <span>{fullPanel.chat.label}</span>
+                </button>
+              )}
               <button type="button" className="button button-quiet dock-exit-full"
                 aria-label="Exit full panel" aria-keyshortcuts={fullPanel.aria}
-                title={fullPanel.shortcut ? 'Exit full panel (' + fullPanel.shortcut + ')' : 'Exit full panel (Esc)'}
+                title={fullPanel.shortcut ? 'Exit full panel (' + fullPanel.shortcut + ')' : fullPanel.chat?.shown ? 'Exit full panel' : 'Exit full panel (Esc)'}
                 onClick={fullPanel.onExit}>
                 <Minimize2 size={14} aria-hidden="true" />
-                Exit full panel
+                <span>Exit full panel</span>
               </button>
             </>}
             {primary && space && !sourceBelow && <button key={splitOwner} ref={splitToggle} type="button"

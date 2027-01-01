@@ -89,6 +89,7 @@ export type KeymapActionId =
   | 'panelChatOnly'
   | 'panelSplit'
   | 'panelFull'
+  | 'panelOverlay'
   | 'toggleReview'
   | 'expandReview'
   | 'toggleBrowser'
@@ -271,6 +272,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     group: 'general',
     label: 'Full panel',
     description: 'Focus the workspace panel above the prompt or return to the previous layout',
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: 'panelOverlay',
+    group: 'general',
+    label: 'Show or hide chat in Full panel',
+    description: 'See the conversation while keeping the current workspace panel open',
     defaults: { mac: [], other: [] },
   },
   {
@@ -1034,7 +1042,7 @@ export const MAX_SEQUENCE_STROKES = 4;
 const NAVIGATION_ACTIONS = new Set<KeymapActionId>([
   'commandPalette', 'searchCommands', 'searchSessions', 'openProject', 'selectProject',
   'toggleHome', 'toggleSidebar', 'openSettings', 'quickOpen', 'toggleFiles', 'toggleDock', 'toggleReview', 'expandReview',
-  'panelChatOnly', 'panelSplit', 'panelFull',
+  'panelChatOnly', 'panelSplit', 'panelFull', 'panelOverlay',
   'findInSession', 'jumpMessage', 'previousMessage', 'nextMessage', 'focusComposer', 'pickModel',
   'goBack', 'goForward', 'nextTab', 'prevTab', 'previousSession', 'nextSession', 'previousUnseen', 'nextUnseen',
   'workerSessions', 'parentSession',

@@ -196,6 +196,24 @@ it('distinguishes Full panel from the existing Review expansion and provides a n
   }
 });
 
+it('offers the live chat command only while Full panel is active', () => {
+  const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
+  expect(commands().some(row => row.id === 'panel-overlay')).toBe(false);
+  for (const shown of [false, true]) {
+    const full = { active: true, shortcut: 'F3' };
+    const panelLayouts = { chatOnly: '', split: '', full, overlay: { shown, shortcut: 'F4' } };
+    const rows = commands({ panelLayouts });
+    const label = shown ? 'Hide chat' : 'Show chat';
+    for (const query of [label, 'panel.focus.overlay', 'toggle stream']) {
+      expect(filterPaletteCommands(rows, query)[0]).toMatchObject({ id: 'panel-overlay', label, shortcut: 'F4', disabled: false });
+    }
+    expect(filterPaletteCommands(rows, 'panel.focus')[0]?.id).toBe('panel-full');
+    expect(commands({ panelLayouts, settingsLocked: true }).find(row => row.id === 'panel-overlay')?.disabled).toBe(true);
+    expect(commands({ panelLayouts: { ...panelLayouts, full: { ...full, active: false } } })
+      .some(row => row.id === 'panel-overlay')).toBe(false);
+  }
+});
+
 it('offers only the current Review width action with its own shortcut and panel.focus alias', () => {
   const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
   expect(commands().some(row => row.id === 'expand-review')).toBe(false);

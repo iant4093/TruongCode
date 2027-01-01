@@ -296,3 +296,184 @@ async fn workspace_read_recovers_a_long_line_with_fresh_consent_and_directory_gu
             >= 3
     );
 }
+
+#[tokio::test]
+async fn deeper_search_finds_hidden_by_age_text_only_after_both_decisions() {
+    use crate::runtime::workspace_read::WorkspaceRead;
+    use opencode_core::Tool;
+    let (db, caller, old) = sessions();
+    let child = db
+        .create_session(&NewSession::new("w", "m").with_parent_id(old))
+        .unwrap()
+        .id;
+    let foreign = db
+        .create_session(&NewSession::new("other", "m"))
+        .unwrap()
+        .id;
+    for id in [child, foreign, caller] {
+        db.save_message(&Message::text(
+            id,
+            Role::User,
+            "marigold restricted-check",
+            1,
+        ))
+        .unwrap();
+    }
+    db.save_message(&Message::text(old, Role::User, "marigold private-token", 1))
+        .unwrap();
+    db.save_message(&Message::text(
+        old,
+        Role::User,
+        "<background-result id=\"1\">restricted-check",
+        2,
+    ))
+    .unwrap();
+    db.save_message(&Message::new(
+        old,
+        Role::Assistant,
+        vec![MessagePart::text("unrelated line"); RECALL_MATCH_LIMIT],
+        3,
+    ))
+    .unwrap();
+    let secrets = StaticEnvSecrets::from_pairs([("KEY", "private-token")]);
+    let tool = WorkspaceRead::new(db, Arc::new(secrets));
+    assert_eq!(
+        tool.definition().parameters["properties"]["deep"]["type"],
+        "boolean"
+    );
+    let path = "history://search";
+    let query = "marigold";
+    let args = json!({"path":path,"query":query,"deep":true});
+    let (ctx, gate) = context(caller, usize::MAX);
+    let recent = tool
+        .execute(json!({"path":path,"query":query}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(recent.metadata["count"], 0);
+    assert_eq!(recent.metadata["limited_sessions"], 1);
+    assert!(recent.content.contains("deep=true"));
+    assert!(
+        !recent.content.contains("private-title") && !recent.content.contains(&old.to_string())
+    );
+    let (denied, seen) = context(caller, 1);
+    assert!(tool.execute(args.clone(), &denied).await.is_err());
+    assert_eq!(
+        *seen.targets.lock().unwrap(),
+        [path, "history://search/deep"]
+    );
+    let found = tool.execute(args, &ctx).await.unwrap();
+    assert_eq!(
+        *gate.targets.lock().unwrap(),
+        [path, path, "history://search/deep"]
+    );
+    assert_eq!(found.metadata["count"], 1);
+    assert!(found.content.contains("marigold") && found.content.contains(&old.to_string()));
+    assert!(!found.content.contains("private-token"));
+    assert!(!found.content.contains("restricted-check"));
+    for needle in ["private-token", "restricted-check"] {
+        let answer = tool
+            .execute(json!({"path":path,"query":needle,"deep":true}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(answer.metadata["count"], 0);
+    }
+    let (third, permissions) = context(caller, 2);
+    let all = json!({"path":path,"query":query,"deep":true,"subagents":true});
+    assert!(tool.execute(all.clone(), &third).await.is_err());
+    assert_eq!(
+        *permissions.targets.lock().unwrap(),
+        [path, "history://subagents/search", "history://search/deep"]
+    );
+    let children = tool.execute(all, &ctx).await.unwrap();
+    assert_eq!(children.metadata["count"], 2);
+    assert!(children.content.contains(&child.to_string()));
+    assert!(
+        !children.content.contains(&foreign.to_string())
+            && !children.content.contains(&caller.to_string())
+    );
+}
+
+#[tokio::test]
+async fn deep_scan_requires_a_workspace_query_and_cancellation_stops_before_a_read() {
+    use crate::runtime::workspace_read::WorkspaceRead;
+    use opencode_core::Tool;
+    let (db, caller, other) = sessions();
+    let (ctx, gate) = context(caller, usize::MAX);
+    let tool = WorkspaceRead::new(
+        db,
+        Arc::new(StaticEnvSecrets::from_pairs([("KEY", "private-token")])),
+    );
+    for args in [
+        json!({"path":"example.txt","deep":true}),
+        json!({"path":"history://search","deep":true}),
+        json!({"path":"history://search","query":"   ","deep":true}),
+        json!({"path":"history://search","query":"needle","deep":true,"calls":true}),
+        json!({"path":"history://earlier","query":"needle","deep":true}),
+        json!({"path":format!("history://{other}"),"query":"needle","deep":true}),
+        json!({"path":"history://search","query":"needle","deep":true,"anchor":other}),
+    ] {
+        assert!(tool.execute(args, &ctx).await.is_err());
+    }
+    ctx.cancel.cancel();
+    assert!(matches!(
+        tool.execute(
+            json!({"path":"history://search","query":"needle","deep":true}),
+            &ctx
+        )
+        .await,
+        Err(ToolError::Cancelled)
+    ));
+    assert!(gate.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn deeper_search_continues_an_empty_page_in_the_same_chat_and_older_sessions() {
+    let (db, caller, older) = sessions();
+    let (ctx, _) = context(caller, usize::MAX);
+    let secrets = StaticEnvSecrets::from_pairs([("KEY", "private-token")]);
+    db.save_message(&Message::text(
+        older,
+        Role::Assistant,
+        "marigold in older session",
+        1,
+    ))
+    .unwrap();
+    let latest = db.create_session(&NewSession::new("w", "m")).unwrap().id;
+    db.save_message(&Message::text(
+        latest,
+        Role::Assistant,
+        "marigold at start",
+        2,
+    ))
+    .unwrap();
+    db.save_message(&Message::new(
+        latest,
+        Role::Assistant,
+        vec![MessagePart::text("filler"); DEEP_MATCH_LIMIT],
+        3,
+    ))
+    .unwrap();
+    let read = |args| execute(&ctx, args, &db, &secrets);
+    let path = "history://search";
+    let query = "marigold";
+    let first = read(json!({"path":path,"query":query,"deep":true}))
+        .await
+        .unwrap();
+    assert_eq!(first.metadata["count"], 0);
+    assert_eq!(first.metadata["partial_session"], latest.to_string());
+    let anchor = first.metadata["partial_anchor"].as_str().unwrap();
+    let cursor = first.metadata["next_before_session"].as_str().unwrap();
+    assert!(
+        first.content.contains(anchor)
+            && first.content.contains(cursor)
+            && first.content.contains("4096-entry")
+    );
+    let rest=read(json!({"path":format!("history://{latest}"),"query":query,"anchor":anchor,"direction":"before"})).await.unwrap();
+    assert!(rest.content.contains("marigold at start"));
+    let next = read(json!({"path":path,"query":query,"deep":true,"before_session":cursor}))
+        .await
+        .unwrap();
+    assert!(next.content.contains("marigold in older session"));
+    assert_eq!(next.metadata["count"], 1);
+    assert!(next.metadata["next_before_session"].is_null());
+}

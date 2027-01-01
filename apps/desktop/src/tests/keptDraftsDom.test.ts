@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SettingsSearch } from '../components/SettingsSearch';
 import { App } from '../App';
 import {
-  DRAFTS_STORAGE_KEY, draftRecord, draftStorageKey, loadDraftState, type DraftOwner,
+  DRAFTS_STORAGE_KEY, MAX_DRAFT_ENTRIES, draftRecord, draftStorageKey, loadDraftState, type DraftOwner,
 } from '../lib/drafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import * as revisions from '../lib/reviewCommentRevision';
@@ -92,6 +92,37 @@ afterEach(() => {
   localStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('excludes the current editor even when it is oldest, keeping its text and every retained copy', async () => {
+  const extra = Object.fromEntries(Array.from({ length: MAX_DRAFT_ENTRIES - 2 }, (_, n) =>
+    ['session:inactive-' + n, 'Other text ' + n]));
+  const selected = 'session:original-oldest';
+  const drafts = { ...active, [selected]: 'Unverified legacy text', ...extra };
+  const raw = JSON.stringify({ ...JSON.parse(initial), drafts });
+  expect(draftRecord(raw)).toBeTruthy();
+  localStorage.setItem(DRAFTS_STORAGE_KEY, raw);
+  await mount();
+  const trigger = button('Review oldest chat draft');
+  await act(async () => trigger.focus());
+  expect(row().innerHTML).not.toContain('Unverified legacy text');
+  expect(row().innerHTML).not.toContain('original-oldest');
+  await click(trigger);
+  expect(row().textContent).toContain('Unverified legacy draft');
+  expect(row().textContent).toContain('Unverified legacy text');
+  expect(row().textContent).not.toContain('Active text');
+  expect(row().textContent).not.toContain('Other text');
+  expect(row().textContent).not.toContain(first.text);
+  expect(button('Next')).toBeUndefined();
+  await click(button('Remove this draft…'));
+  expect(wire()).toBe(raw);
+  expect(button('Remove and save draft')).toBeUndefined();
+  await click(button('Remove chat draft'));
+  expect(button('Review oldest chat draft')).toBeUndefined();
+  expect(loadDraftState()).toEqual({
+    drafts: { ...active, ...extra }, owners: new Map(), retained: [first, second, other],
+  });
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === 'closed_chat_owners')).toEqual([]);
 });
 
 it('finds a static preference but discloses no draft, owner or project on search or focus', async () => {

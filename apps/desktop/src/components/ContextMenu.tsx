@@ -151,6 +151,10 @@ export interface ContextMenuRequest {
   menuId?: string;
   /** The application menu handles its own trigger and lone Alt release. */
   applicationMenu?: boolean;
+  /** A menu button handles a second click itself, after pointerdown. */
+  toggleAnchor?: boolean;
+  /** An opted-in header button may have folded or disappeared on resize. */
+  returnOnResize?: () => void;
   className?: string;
   /** Captured at open time (internal). */
   previousFocus?: HTMLElement | null;
@@ -484,7 +488,7 @@ export function ContextMenu({
   useEffect(() => {
     const isInside = (target: EventTarget | null): boolean =>
       target instanceof Node && Boolean(menuRef.current?.contains(target) ||
-        (request.applicationMenu && request.anchor?.contains(target)));
+        ((request.applicationMenu || request.toggleAnchor) && request.anchor?.contains(target)));
     const onPointerDown = (event: PointerEvent) => {
       if (!isInside(event.target)) dismiss(false);
     };
@@ -548,7 +552,11 @@ export function ContextMenu({
         dismiss(false);
       }
     };
-    const onResize = () => dismiss(false);
+    const onResize = () => {
+      const owned = request.toggleAnchor && menuRef.current?.contains(document.activeElement);
+      dismiss(false);
+      if (owned) request.returnOnResize?.();
+    };
     const onScroll = (event: Event) => {
       const start = opening.current;
       if (event.type === 'scroll' && start && event.target === start.scroller && !request.applicationMenu) {

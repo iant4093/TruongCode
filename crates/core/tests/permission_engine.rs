@@ -2130,3 +2130,62 @@ async fn earlier_messages_never_inherit_allow_and_always_need_an_immediate_decis
         assert_eq!(engine.evaluate(action, target), Ask);
     }
 }
+
+#[tokio::test]
+async fn deep_workspace_search_needs_a_fresh_decision_even_with_a_saved_grant() {
+    use PermissionEffect::{Allow, Ask, Deny};
+    use PermissionScope::{Global, Project};
+    let action = PermissionAction::Read;
+    let target = "history://search/deep";
+    let exact = rule(action, target, Allow, Global);
+    for mode in [PermissionMode::AutoApprove, PermissionMode::NonInteractive] {
+        for (rules, expected) in [
+            (vec![], Ask),
+            (vec![rule(action, "history://*", Allow, Global)], Ask),
+            (vec![exact.clone()], Ask),
+            (
+                vec![rule(action, target, Deny, Project), exact.clone()],
+                Deny,
+            ),
+        ] {
+            let engine = PermissionEngine::new(EventBus::new(8), rules, mode).unwrap();
+            for path in [target, &target.replace('/', "\\")] {
+                assert_eq!(engine.evaluate(action, path), expected);
+                assert_eq!(
+                    engine.request(request(action, path)).await.unwrap(),
+                    PermissionDecision::Deny
+                );
+            }
+        }
+    }
+    let (engine, mut events) = interactive(vec![exact]);
+    let engine = engine.with_approval_hook(Arc::new(|_, _| panic!("never save deep approval")));
+    for decision in [PermissionDecision::Allow, PermissionDecision::Deny] {
+        let mut req = request(action, target);
+        req.description = Some("PRIVATE query".into());
+        let mut answer = Box::pin(engine.request(req));
+        assert!(futures::poll!(answer.as_mut()).is_pending());
+        let AgentEvent::PermissionRequested { request: prompt } = next_event(&mut events).await
+        else {
+            panic!("expected a new review");
+        };
+        let detail = prompt.description.as_deref().unwrap();
+        assert!(
+            detail.contains("older messages")
+                && detail.contains("once")
+                && !detail.contains("PRIVATE")
+        );
+        assert!(
+            !engine
+                .respond(prompt.id, PermissionDecision::AllowAlways)
+                .await
+        );
+        assert!(futures::poll!(answer.as_mut()).is_pending());
+        assert!(engine.respond(prompt.id, decision).await);
+        assert_eq!(answer.await.unwrap(), decision);
+        assert!(
+            matches!(next_event(&mut events).await, AgentEvent::PermissionResolved{decision:actual,..} if actual==decision)
+        );
+        assert_eq!(engine.evaluate(action, target), Ask);
+    }
+}

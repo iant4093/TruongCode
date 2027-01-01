@@ -1,8 +1,10 @@
 import {
-  DRAFTS_STORAGE_KEY, MAX_DRAFT_ENTRIES, claimRetainedRemoval, draftForSessionId, draftRecord,
-  publishDraftTransfer, publishNamedDraft, saveNamedDraft, type ComposerStorage, type DraftMap,
-  type DraftOwner, type DraftOwners, type DraftTransfer, type RetainedRemoval,
+  DRAFTS_STORAGE_KEY, MAX_DRAFT_ENTRIES, MAX_DRAFT_LENGTH, claimActiveRemoval, claimRetainedRemoval,
+  draftForSessionId, draftRecord, publishDraftTransfer, publishNamedDraft, saveNamedDraft, type ActiveRemoval,
+  type ComposerStorage, type DraftMap, type DraftOwner, type DraftOwners, type DraftTransfer,
+  type RetainedDraft, type RetainedRemoval,
 } from './drafts';
+import { isPrivateCommand } from './secretCommands';
 import { sameQueueTarget } from './queueTarget';
 import { withReviewRevision, type ReviewRevision } from './reviewCommentRevision';
 
@@ -142,13 +144,18 @@ interface Job {
  * An action, clear or migration always separates two typing runs. */
 export class DraftWrites {
   private waiting: Job[] = [];
-  private unsaved = new Map<string, { expected: string; owner?: DraftOwner }>();
+  private unsaved = new Map<string, { expected: string; owner?: DraftOwner; retryText?: string }>();
   private idle?: Promise<void>;
   private finish?: () => void;
 
   get pending() { return this.idle; }
 
   unsavedFor(id: string) { return this.unsaved.has(id); }
+
+  canRetryNew(draft: RetainedDraft) {
+    const prior = this.unsaved.get(draft.owner.sessionId);
+    return prior?.expected === '' && prior.retryText === draft.text && sameQueueTarget(prior.owner, draft.owner);
+  }
 
   forget(id: string) { this.unsaved.delete(id); }
 
@@ -198,7 +205,7 @@ export class DraftWrites {
 
   edit(
     id: string, text: string, before: DraftMap, created: boolean, warn: () => void,
-    owner?: DraftOwner, knownOwners?: DraftOwners,
+    owner?: DraftOwner, knownOwners?: DraftOwners, recovered?: () => void,
   ) {
     const last = this.waiting.at(-1)?.typing;
     if (last?.id === id && text && !created && sameOwner(last.owner, owner) &&
@@ -212,14 +219,20 @@ export class DraftWrites {
       const prior = this.unsaved.get(id);
       return prior && sameOwner(prior.owner, owner) ? prior.expected : draftForSessionId(before, id);
     };
-    this.run(storage => saveNamedDraft(id, expected(), edit.text, before, storage, owner, knownOwners), result => {
+    // The map read at startup is not consent to prune any other chat.
+    // Supply no authorized evictions, even when the oldest owner matches.
+    this.run(storage => saveNamedDraft(id, expected(), edit.text, {}, storage, owner, knownOwners), result => {
       if (result.ok && result.value) {
-        this.forget(id);
-      } else if (created || !this.unsaved.has(id) || !sameOwner(this.unsaved.get(id)?.owner, owner)) {
-        if (this.unsaved.size >= MAX_DRAFT_ENTRIES) this.unsaved.delete(this.unsaved.keys().next().value!);
-        this.unsaved.set(id, { expected: expected(), owner });
-        warn();
+        if (this.unsaved.delete(id)) recovered?.();
+        return;
       }
+      const prior = this.unsaved.get(id);
+      const original = expected();
+      if (!prior && this.unsaved.size >= MAX_DRAFT_ENTRIES) this.unsaved.delete(this.unsaved.keys().next().value!);
+      const retryText = !original && owner && edit.text && edit.text.length <= MAX_DRAFT_LENGTH &&
+        !isPrivateCommand(edit.text) ? edit.text : undefined;
+      this.unsaved.set(id, { expected: original, owner, retryText });
+      if (created || !prior || !sameOwner(prior.owner, owner)) warn();
     }, text && !created ? edit : undefined);
   }
 
@@ -249,6 +262,15 @@ export class DraftWrites {
     // This action has no active editor. Preserve every unsaved marker,
     // including a replacement with the very same chat ID.
     this.publish(null, current, complete, write, true);
+  }
+
+  removeActive(removal: ActiveRemoval, current: (written: boolean) => boolean, complete: (saved: boolean) => void) {
+    const write = claimActiveRemoval(removal);
+    if (!write) return complete(false);
+    const { id, retry } = removal;
+    const valid = (written: boolean) =>
+      !this.unsavedFor(id) && (!retry || this.canRetryNew(retry)) && current(written);
+    this.publish(retry?.owner.sessionId ?? null, valid, complete, write, true);
   }
 
   private publish(
