@@ -1885,6 +1885,9 @@ impl Host {
     // before replacing a price, tool or question review.
     fn drain_before_redraw(&self) -> bool {
         self.awaiting_confirmation_frame()
+            // Right buffered with F10 or a selection move predates this
+            // memory row. Other list actions keep their ordinary routing.
+            || self.state.awaiting_memory_read()
             // A Ctrl+B buffered together with a new query or cursor move
             // predates the highlighted excerpt. Only a fresh key can use it.
             || (self.state.find_ask.is_none() && self.state.may_ask_found())
@@ -2923,6 +2926,7 @@ impl Host {
                                 }
                                 bell.handoff();
                                 self.handoff(action, terminal)?;
+                                window_title.handoff();
                                 self.state.picker_barrier |= matches!(action, TerminalAction::Editor { .. });
                                 // The editor and job-control handoffs re-enter
                                 // the screen with Crossterm defaults.
@@ -3731,9 +3735,15 @@ impl Host {
         };
         let highlighted = self.state.has_drag_highlight();
         let side_question = matches!(self.state.overlay, Overlay::Aside(_));
+        let memory = self.state.browsing_memory();
         let dirty = self
             .handle_chat_event(event, windows, editor_prefix, copy_prefix, model_press)
             .await;
+        if !memory && matches!(self.state.overlay, Overlay::Stash { .. }) {
+            self.offer_memory_reads();
+        } else if memory && !self.state.browsing_memory() {
+            self.state.clear_memory_reads();
+        }
         // Escape or Ctrl+C can share a terminal read with Enter. Require
         // the parked draft to repaint before a submit can target it.
         self.state.picker_barrier |= side_question && !self.state.overlay.is_modal();

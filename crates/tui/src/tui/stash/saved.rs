@@ -71,6 +71,7 @@ impl Entry {
 pub(in crate::tui) enum Mode {
     List,
     Read,
+    MemoryRead,
     Save,
     Restore,
     Delete,
@@ -134,6 +135,27 @@ impl fmt::Debug for Panel {
 }
 
 impl Panel {
+    fn new(session: Uuid, memory: usize, memory_id: Option<Uuid>) -> Box<Self> {
+        Box::new(Self {
+            session,
+            memory,
+            memory_id,
+            mode: Mode::List,
+            rows: Arc::default(),
+            selected: 0,
+            visible: false,
+            pending: None,
+            filter: Filter::default(),
+            returning: false,
+            painted: None,
+            page: Page::default(),
+        })
+    }
+
+    pub(in crate::tui) fn reading(&self) -> bool {
+        matches!(self.mode, Mode::Read | Mode::MemoryRead)
+    }
+
     pub(in crate::tui) fn marked(&self) -> bool {
         self.rows.get(self.selected).is_some_and(Entry::marked)
     }
@@ -155,7 +177,7 @@ impl Panel {
     }
 
     pub(in crate::tui) fn shows_text(&self) -> bool {
-        matches!(self.mode, Mode::Save | Mode::Read)
+        self.mode == Mode::Save || self.reading()
     }
 
     // Only the host can promote the exact painted list selection after
@@ -169,8 +191,19 @@ impl Panel {
         }
     }
 
+    pub(in crate::tui) fn begin_memory_read(
+        &mut self,
+        row: Entry,
+        epoch: u64,
+        screen: Size,
+        area: Rect,
+    ) {
+        self.rows = vec![row].into();
+        self.painted = self.receipt(epoch, screen, area);
+    }
+
     pub(in crate::tui) fn readable(&self, epoch: u64, screen: Size, area: Rect) -> bool {
-        self.mode != Mode::Read
+        !self.reading()
             || self.painted.is_some() && self.painted == self.receipt(epoch, screen, area)
     }
 
@@ -217,9 +250,7 @@ impl Panel {
     }
 
     pub(in crate::tui) fn armed(&self, epoch: u64) -> bool {
-        self.mode != Mode::Read
-            && self.current(epoch)
-            && (self.mode != Mode::Save || self.page.complete())
+        !self.reading() && self.current(epoch) && (self.mode != Mode::Save || self.page.complete())
     }
 
     pub(in crate::tui) fn paged(&self) -> bool {
@@ -227,7 +258,7 @@ impl Panel {
     }
 
     pub(in crate::tui) fn can_read_page(&self, epoch: u64) -> bool {
-        self.mode == Mode::Read && self.current(epoch) && self.paged()
+        self.reading() && self.current(epoch) && self.paged()
     }
 
     pub(in crate::tui) fn turn_page(&mut self, epoch: u64, down: bool) {
@@ -315,7 +346,7 @@ impl AppState {
         }
         let entry = Entry {
             id: draft.id,
-            text: draft.text.clone(),
+            text: draft.text.as_str().to_owned(),
             created: draft.created,
             cursor: draft.cursor,
             anchor: draft.selection.anchor,
@@ -342,6 +373,56 @@ impl AppState {
         self.composer.edit.selection.anchor = entry.anchor;
         self.suppress_repeat = true;
         Ok(())
+    }
+
+    pub(in crate::tui) fn open_memory_read(&mut self) -> Vec<Effect> {
+        let Some(row) = self.memory_row() else {
+            return vec![];
+        };
+        if self.stash.painted.as_ref() != Some(&row)
+            || !self
+                .stash
+                .screen
+                .is_some_and(|(_, area)| self.offer_memory_read(row.position, area))
+        {
+            return vec![];
+        }
+        let mut panel = Panel::new(row.owner, row.position, Some(row.id));
+        panel.mode = Mode::MemoryRead;
+        self.suppress_repeat = true;
+        let effects = panel.issue(Action::Read);
+        self.overlay = Overlay::SavedDrafts(panel);
+        effects
+    }
+
+    // A delayed ticket must still refer to the physical chooser paint.
+    // After admission the panel carries its own receipt for each page.
+    pub(in crate::tui) fn memory_read_source(&self, panel: &Panel) -> Option<(Size, Rect)> {
+        let row = self.stash.painted.as_ref()?;
+        let (screen, area) = self.stash.screen?;
+        (panel.rows.is_empty()
+            && panel.selected == 0
+            && panel.memory == row.position
+            && Some(row.id) == panel.memory_id
+            && panel.session == row.owner
+            && row.epoch == self.transcript_epoch
+            && self.offer_memory_read(panel.memory, area))
+        .then_some((screen, area))
+    }
+
+    pub(in crate::tui) fn memory_read_current(&self, panel: &Panel) -> bool {
+        if panel.mode != Mode::MemoryRead {
+            return true;
+        }
+        let ([entry], Some(row)) = (panel.rows.as_ref(), self.stash.entries.get(panel.memory))
+        else {
+            return false;
+        };
+        panel.selected == 0
+            && panel.memory_id == Some(row.id)
+            && entry.id == row.id
+            && entry.text == *row.text
+            && self.memory_readable(panel.memory)
     }
 
     pub(in crate::tui) fn open_saved_drafts(&mut self, save: bool) -> Vec<Effect> {
@@ -374,20 +455,7 @@ impl AppState {
         self.stash.filter.reset();
         self.stash.paging &= !self.stash.entries.is_empty();
         self.interrupt_drafts(None);
-        let mut panel = Box::new(Panel {
-            session,
-            memory: selected,
-            memory_id: self.stash_id(selected),
-            mode: Mode::List,
-            rows: Arc::default(),
-            selected: 0,
-            visible: false,
-            pending: None,
-            filter: Filter::default(),
-            returning: false,
-            painted: None,
-            page: Page::default(),
-        });
+        let mut panel = Panel::new(session, selected, self.stash_id(selected));
         let effects = panel.issue(if save { Action::Review } else { Action::Load });
         self.overlay = Overlay::SavedDrafts(panel);
         effects
@@ -403,7 +471,7 @@ impl AppState {
         };
         let press = key.kind == KeyEventKind::Press;
         if !ready || self.session_id != Some(panel.session) {
-            self.picker_barrier |= panel.mode == Mode::Read || panel.returning;
+            self.picker_barrier |= panel.reading() || panel.returning;
             self.close_overlay();
             self.push_notice(NoticeKind::Warning, IDLE);
             return vec![];
@@ -424,6 +492,16 @@ impl AppState {
                     self.overlay = Overlay::Stash {
                         selected: panel.memory,
                         deleting: false,
+                    }
+                }
+                Mode::MemoryRead => {
+                    let (index, id) = (panel.memory, panel.memory_id);
+                    if id.is_some() && self.stash_id(index) == id {
+                        self.page_stash(index);
+                        self.stash.returning = true;
+                    } else {
+                        self.close_overlay();
+                        self.picker_barrier = true;
                     }
                 }
                 Mode::Delete | Mode::Restore | Mode::Read => {
@@ -456,7 +534,7 @@ impl AppState {
                     Mode::Save => Action::Save,
                     Mode::Restore => Action::Copy,
                     Mode::Delete => Action::Delete,
-                    Mode::List | Mode::Read => return vec![],
+                    Mode::List | Mode::Read | Mode::MemoryRead => return vec![],
                 });
             }
         } else if press && plain && key.code == KeyCode::Tab {

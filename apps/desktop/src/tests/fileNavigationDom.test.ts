@@ -549,6 +549,21 @@ it('keeps ordinary row activation in the modal and closes saved tabs without rea
   // The normal modal checks the displayed file's stat before handing off.
   expect(readCalls().map(([cmd]) => cmd)).toEqual(['list_workspace_tree', 'read_workspace_file', 'workspace_file_stat']);
   bridge.invoke.mockClear();
+  const snapshot = container.querySelector(dockedSource);
+  expect(snapshot).not.toBeNull();
+  await activate(tabLabel(2), 'auxclick', { button: 1 });
+  expect(container.querySelector(dockedSource)).toBe(snapshot);
+  expect(loadFileTabs()[0]?.paths).toEqual([snapPath, otherSource]);
+  expect(readCalls()).toEqual([]);
+  act(() => {
+    const label = container.querySelector<HTMLButtonElement>(tabLabel(2))!;
+    const mouse = { button: 1, detail: 1, bubbles: true, cancelable: true };
+    const pointer = { ...mouse, pointerType: 'mouse', pointerId: 1, isPrimary: true };
+    label.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 4 }));
+    label.dispatchEvent(new MouseEvent('mousedown', { ...mouse, buttons: 4 }));
+    label.dispatchEvent(new PointerEvent('pointerup', pointer));
+    label.dispatchEvent(new MouseEvent('mouseup', mouse));
+  });
   await activate(tabLabel(2), 'auxclick', { button: 1 });
   expect(container.querySelector(dockedSource)).toBeNull();
   expect(container.querySelector('.dock-read-status')?.textContent).toContain('Show file tree');

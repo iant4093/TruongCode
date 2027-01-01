@@ -805,7 +805,9 @@ impl Composer {
         self.marks.no_queue_merge = true;
         self.marks.mixed_path |= mixed;
         let lines = text.split('\n').count();
-        if lines >= 3 || self.cursor - start > 150 {
+        // OpenCode measures this threshold in UTF-16 units. Keep the
+        // label, source range and every caret in Rust character offsets.
+        if lines >= 3 || text.encode_utf16().count() > 150 {
             self.marks.add(
                 start..self.cursor,
                 Kind::Paste {
@@ -1638,6 +1640,80 @@ mod tests {
         let mut expected = block.repeat(2);
         expected.insert_str(cursor, block);
         assert_eq!(state.composer.text(), expected);
+    }
+
+    #[test]
+    fn unicode_paste_folds_use_utf16_only_at_the_threshold() {
+        for (text, expected) in [
+            ("λ".repeat(150), None),
+            ("λ".repeat(151), Some("[Pasted 151 chars]")),
+            ("🌊".repeat(75), None),
+            ("🌊".repeat(76), Some("[Pasted 76 chars]")),
+            (format!("{}東", "🌊".repeat(75)), Some("[Pasted 76 chars]")),
+            (format!("{}𐐀", "a".repeat(148)), None),
+            (format!("{}𐐀", "a".repeat(149)), Some("[Pasted 150 chars]")),
+            (format!("{}\n🦀", "a".repeat(148)), Some("[Pasted 2 lines]")),
+        ] {
+            let mut state = AppState::new(".");
+            state.handle_paste(&text);
+            let view = expected.unwrap_or(&text);
+            assert_eq!(preview(&state), (view.to_string(), view.chars().count()));
+            assert_eq!(state.composer.cursor(), text.chars().count());
+            assert_eq!(
+                state.projected_draft().folds.len(),
+                usize::from(expected.is_some())
+            );
+            assert!(!state.composer.plain_queue_input());
+            assert_eq!(state.composer.take_prompt().as_deref(), Some(text.as_str()));
+        }
+    }
+
+    #[test]
+    fn unicode_paste_folds_preserve_selection_graphemes_visible_commands_and_expansion() {
+        let mut state = AppState::new(".");
+        let text = format!("{}👩‍💻", "🌊".repeat(73));
+        assert_eq!(text.encode_utf16().count(), 151);
+        assert_eq!(text.chars().count(), 76);
+        let original = "start TARGET tail";
+        let replaced = format!("start {text} tail");
+        let label = "[Pasted 76 chars]";
+        state.composer.set_text(original);
+        state.composer.select_drag(6..12, false);
+        state.handle_paste(&text);
+        assert_eq!(state.composer.text(), replaced);
+        assert_eq!(
+            preview(&state),
+            (format!("start {label} tail"), 6 + label.len())
+        );
+        assert_eq!(state.projected_draft().folds, [(6..6 + label.len(), 6..82)]);
+        state.composer.undo_edit(false);
+        assert_eq!(state.composer.text(), original);
+        assert_eq!(state.composer.selection(), Some(6..12));
+        state.composer.undo_edit(true);
+        assert_eq!(state.composer.text(), replaced);
+        state.move_prompt(false, false, false);
+        assert_eq!(state.composer.cursor(), 6);
+        state.move_prompt(true, false, false);
+        assert_eq!(state.composer.cursor(), 82);
+        state.move_prompt(false, false, true);
+        assert_eq!(state.composer.selection(), Some(79..82));
+        assert_eq!(preview(&state).0, replaced);
+        state.move_prompt(true, false, false);
+        state.handle_paste(&text);
+        assert_eq!(state.composer.text(), replaced);
+        assert_eq!(preview(&state).0, replaced);
+        for prefix in ["/editor ", "!", "  /fast "] {
+            state.composer.clear();
+            let command = format!("{prefix}{text}");
+            state.handle_paste(&command);
+            assert_eq!(preview(&state).0, command);
+            assert!(!state.can_edit_externally(true));
+        }
+        state.composer.clear();
+        state.view.paste_summary = false;
+        state.handle_paste(&text);
+        assert_eq!(preview(&state).0, text);
+        assert_eq!(state.composer.take_prompt().as_deref(), Some(text.as_str()));
     }
 
     #[test]

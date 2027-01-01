@@ -657,3 +657,310 @@ async fn links_at_each_storage_layer_are_rejected_without_touching_targets() {
         assert_eq!(fs::read(&archive).unwrap(), original);
     }
 }
+
+fn from_folder(directory: &str) -> Value {
+    json!({"action":"create","title":"Project output","directory":directory})
+}
+
+#[tokio::test]
+async fn folder_artifacts_approve_each_source_and_replace_exact_text_as_a_new_revision() {
+    let mut f = Fixture::new();
+    f.ctx.working_dir = f.ctx.workspace_root.join("project");
+    let out = f.ctx.working_dir.join("out");
+    for d in ["notes", ".cache", "node_modules/lib"] {
+        fs::create_dir_all(out.join(d)).unwrap();
+    }
+    for path in [".env", ".cache/tmp.txt", "node_modules/lib/code.js"] {
+        fs::write(out.join(path), "excluded").unwrap();
+    }
+    fs::write(out.join("index.md"), "One\r\n😀\n").unwrap();
+    fs::write(out.join("notes/a.txt"), "keep here").unwrap();
+    let info: ArtifactInfo =
+        serde_json::from_value(f.call(from_folder("./out/")).await.unwrap()).unwrap();
+    assert_eq!(info.entry, "index.md");
+    assert_eq!(info.file_count, 2);
+    let before = f.store().read(f.ctx.session_id, &info.id, Some(1)).unwrap();
+    assert_eq!(before.files["index.md"], "One\r\n😀\n");
+    assert_eq!(before.files["notes/a.txt"], "keep here");
+    {
+        let records = f.permissions.requests.lock().unwrap();
+        assert_eq!(records.len(), 5);
+        assert_eq!(records[0].0, PermissionAction::Edit);
+        let sources: Vec<_> = records[1..]
+            .iter()
+            .map(|(action, path)| {
+                assert_eq!(*action, PermissionAction::Read);
+                path.rsplit_once("/project/").unwrap().1
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            ["out", "out/notes", "out/index.md", "out/notes/a.txt"]
+        );
+    }
+    fs::write(out.join("index.md"), "Two").unwrap();
+    fs::remove_file(out.join("notes/a.txt")).unwrap();
+    let update = json!({"action":"update","id":info.id,"version":1,"directory":"out"});
+    let next = f.call(update.clone()).await.unwrap();
+    assert_eq!(next["version"], 2);
+    assert_eq!(next["file_count"], 1);
+    assert_eq!(next["title"], info.title);
+    assert!(matches!(f.call(update).await, Err(ToolError::StaleFile(_))));
+    assert_eq!(
+        f.store().read(f.ctx.session_id, &info.id, Some(1)).unwrap(),
+        before
+    );
+    let latest = f.store().read(f.ctx.session_id, &info.id, None).unwrap();
+    assert_eq!(latest.info.version, 2);
+    assert_eq!(latest.files["index.md"], "Two");
+    assert_eq!(fs::read_to_string(out.join(".env")).unwrap(), "excluded");
+    assert!(!fs::read_to_string(f.archive())
+        .unwrap()
+        .contains("excluded"));
+}
+
+#[tokio::test]
+async fn folder_artifacts_reject_ambiguous_sources_and_project_root_before_review() {
+    let f = Fixture::new();
+    for mut args in [
+        create(),
+        json!({"action":"create","title":"test","files":null}),
+        json!({"action":"update","id":"test","files":{"a":"x"}}),
+    ] {
+        args["directory"] = json!("out");
+        assert!(matches!(
+            f.call(args).await,
+            Err(ToolError::InvalidArguments(_))
+        ));
+    }
+    for bad in [
+        ".",
+        "../temporary",
+        "output/../out",
+        "/output",
+        "C:/public",
+        "out\\..\\a",
+        ".private",
+        "node_modules/web",
+        "",
+    ] {
+        assert!(
+            matches!(
+                f.call(from_folder(bad)).await,
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{bad}"
+        );
+    }
+    for mode in [AgentMode::Plan, AgentMode::Explore] {
+        let mut ctx = f.ctx.clone();
+        ctx.agent_mode = mode;
+        assert!(matches!(
+            f.tool().execute(from_folder("out"), &ctx).await,
+            Err(ToolError::Unsupported(_))
+        ));
+    }
+    assert!(f.permissions.requests.lock().unwrap().is_empty());
+    assert!(!f.data.exists());
+}
+
+#[tokio::test]
+async fn folder_artifacts_fail_closed_on_any_read_denial_protected_name_or_bad_text() {
+    let f = Fixture::new();
+    let out = f.ctx.workspace_root.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("index.md"), "ok").unwrap();
+    *f.permissions.deny.lock().unwrap() = Some(PermissionAction::Read);
+    assert!(matches!(
+        f.call(from_folder("out")).await,
+        Err(ToolError::PermissionDenied {
+            action: PermissionAction::Read,
+            ..
+        })
+    ));
+    *f.permissions.deny.lock().unwrap() = None;
+    for (name, body) in [
+        ("denied", b"skip".to_vec()),
+        ("credentials.json", b"private".to_vec()),
+        ("artifact.json", b"{}".to_vec()),
+        ("bad.bin", vec![0xff]),
+        ("nul.bin", vec![0]),
+        ("huge.txt", vec![b'a'; 65537]),
+    ] {
+        let path = out.join(name);
+        fs::write(&path, &body).unwrap();
+        assert!(f.call(from_folder("out")).await.is_err(), "{name}");
+        assert_eq!(fs::read(&path).unwrap(), body);
+        fs::remove_file(path).unwrap();
+        assert!(!f.data.exists());
+    }
+    let linked = out.join("linked.txt");
+    fs::hard_link(out.join("index.md"), &linked).unwrap();
+    assert!(f.call(from_folder("out")).await.is_err());
+    assert!(!f.data.exists());
+}
+
+#[tokio::test]
+async fn folder_artifacts_redact_before_persistence_and_leave_originals_untouched() {
+    let f = Fixture::new();
+    let out = f.ctx.workspace_root.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("note.md"), "saved-local-credential").unwrap();
+    let store = f
+        .store()
+        .with_env_secrets(Arc::new(StaticEnvSecrets::from_pairs([(
+            "TEST",
+            "saved-local-credential",
+        )])));
+    let output = ArtifactTool::new(store.clone())
+        .execute(from_folder("out"), &f.ctx)
+        .await
+        .unwrap();
+    let info: ArtifactInfo = serde_json::from_str(&output.content).unwrap();
+    assert_eq!(
+        store.read(f.ctx.session_id, &info.id, None).unwrap().files["note.md"],
+        "***"
+    );
+    assert!(!fs::read_to_string(f.archive())
+        .unwrap()
+        .contains("saved-local-credential"));
+    assert_eq!(
+        fs::read_to_string(out.join("note.md")).unwrap(),
+        "saved-local-credential"
+    );
+}
+
+#[tokio::test]
+async fn folder_artifacts_stop_on_cancel_denied_leaf_or_changed_listing_during_approval() {
+    struct Review {
+        folder: PathBuf,
+        cancel: CancellationToken,
+        action: &'static str,
+        seen: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl PermissionRequester for Review {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            if request.action == PermissionAction::Read {
+                assert!(request
+                    .description
+                    .as_deref()
+                    .unwrap()
+                    .contains("local artifact"));
+                self.seen.lock().unwrap().push(request.target.clone());
+                if request.target.ends_with("/out/z.txt") {
+                    match self.action {
+                        "cancel" => self.cancel.cancel(),
+                        "deny" => return Ok(PermissionDecision::Deny),
+                        "replace" => {
+                            fs::rename(&self.folder, self.folder.with_extension("old")).unwrap();
+                            fs::create_dir(&self.folder).unwrap();
+                            for name in ["a.txt", "z.txt"] {
+                                fs::write(self.folder.join(name), "other").unwrap();
+                            }
+                        }
+                        "earlier" => fs::write(self.folder.join("a.txt"), "changed").unwrap(),
+                        "change" => fs::write(self.folder.join("new.txt"), "new").unwrap(),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            Ok(PermissionDecision::Allow)
+        }
+    }
+    for action in ["cancel", "deny", "change", "replace", "earlier"] {
+        let mut f = Fixture::new();
+        let out = f.ctx.workspace_root.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("a.txt"), "a").unwrap();
+        fs::write(out.join("z.txt"), "z").unwrap();
+        let requester = Arc::new(Review {
+            folder: out,
+            cancel: f.ctx.cancel.clone(),
+            action,
+            seen: Mutex::default(),
+        });
+        f.ctx.permission_requester = requester.clone();
+        let mut input = from_folder("out");
+        input["entry"] = json!("a.txt");
+        let result = f.call(input).await;
+        assert!(matches!(
+            (action, result),
+            ("cancel", Err(ToolError::Cancelled))
+                | (
+                    "deny",
+                    Err(ToolError::PermissionDenied {
+                        action: PermissionAction::Read,
+                        ..
+                    })
+                )
+                | (
+                    "change" | "replace" | "earlier",
+                    Err(ToolError::StaleFile(_))
+                )
+        ));
+        assert_eq!(requester.seen.lock().unwrap().len(), 3);
+        assert!(!f.data.exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_artifacts_reject_intermediate_and_leaf_links_without_a_partial_version() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let out = f.ctx.workspace_root.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("index.md"), "keep").unwrap();
+    let latest: ArtifactInfo =
+        serde_json::from_value(f.call(from_folder("out")).await.unwrap()).unwrap();
+    let saved = fs::read(f.archive()).unwrap();
+    symlink(&out, f.ctx.workspace_root.join("alias")).unwrap();
+    assert!(f.call(from_folder("alias")).await.is_err());
+    let private = f.root.path().join("private.txt");
+    fs::write(&private, "not included").unwrap();
+    for target in [&out, &out.join("index.md"), &private] {
+        let linked = out.join("sub");
+        symlink(target, &linked).unwrap();
+        let update = json!({"action":"update","id":latest.id,"directory":"out","version":1});
+        assert!(f.call(update).await.is_err());
+        fs::remove_file(linked).unwrap();
+        assert_eq!(fs::read(f.archive()).unwrap(), saved);
+    }
+    assert_eq!(fs::read_to_string(&private).unwrap(), "not included");
+}
+
+#[tokio::test]
+async fn folder_artifacts_bound_file_count_total_bytes_and_traversal_before_publication() {
+    let f = Fixture::new();
+    let out = f.ctx.workspace_root.join("out");
+    fs::create_dir(&out).unwrap();
+    let mut args = from_folder("out");
+    args["entry"] = json!("0.txt");
+    for n in 0..65 {
+        fs::write(out.join(format!("{n}.txt")), "x").unwrap();
+    }
+    assert!(f.call(args.clone()).await.is_err());
+    fs::remove_file(out.join("64.txt")).unwrap();
+    for n in 0..4 {
+        fs::write(out.join(format!("{n}.txt")), "a".repeat(65536)).unwrap();
+    }
+    assert!(f.call(args.clone()).await.is_err());
+    for n in 4..64 {
+        fs::remove_file(out.join(format!("{n}.txt"))).unwrap();
+    }
+    for n in 0..64 {
+        fs::create_dir(out.join(format!("bin-{n}"))).unwrap();
+    }
+    assert!(f.call(args.clone()).await.is_err());
+    assert!(!f.data.exists());
+    for n in 0..64 {
+        fs::remove_dir(out.join(format!("bin-{n}"))).unwrap();
+    }
+    let valid = f.call(args).await.unwrap();
+    assert_eq!(valid["bytes"], 262144);
+    assert_eq!(valid["version"], 1);
+}

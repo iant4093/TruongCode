@@ -1,12 +1,12 @@
-//! Native placement for the single workbench. The settings window and
-//! embedded browser have no access to this state or to window-management IPC.
+//! Native workbench placement and child window sizing. The settings window
+//! and embedded browser have no access to placement history or window-management IPC.
 mod geometry;
 mod persistence;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use geometry::Frame;
 use geometry::{fit, observe, Bounds, Mode, Screen};
+pub(crate) use geometry::{Frame, CHAT_MINIMUM};
 use persistence::History;
 use std::{
     sync::{
@@ -57,9 +57,22 @@ fn displays<R: Runtime>(window: &WebviewWindow<R>) -> Vec<Screen> {
     primary.iter().chain(&monitors).map(screen).collect()
 }
 
+/// The native builder centers on the primary display, even when the
+/// workbench is on a secondary display with a different backing scale.
+pub(crate) fn child_size<R: Runtime>(
+    app: &AppHandle<R>,
+    client: [f64; 2],
+    minimum: [u32; 2],
+) -> ([f64; 2], [f64; 2]) {
+    let primary = app
+        .get_webview_window("main")
+        .and_then(|main| main.primary_monitor().ok().flatten());
+    geometry::child_size(primary.as_ref().map(screen), client, minimum)
+}
+
 /// Chat windows share platform coordinate conversion, with a smaller minimum.
 pub(crate) fn restore_chat<R: Runtime>(window: &WebviewWindow<R>, saved: Frame) {
-    if let Some(plan) = geometry::fit_for(Some(saved), &displays(window), [480, 360]) {
+    if let Some(plan) = geometry::fit_for(Some(saved), &displays(window), CHAT_MINIMUM) {
         apply(window, plan);
     }
 }
@@ -141,13 +154,76 @@ fn mode(visible: bool, minimized: bool, fullscreen: bool, maximized: bool) -> Mo
     }
 }
 
-pub(crate) fn capture<R: Runtime>(window: &WebviewWindow<R>, last: Option<Frame>) -> Option<Frame> {
-    let state = mode(
+fn window_mode<R: Runtime>(window: &WebviewWindow<R>) -> Option<Mode> {
+    Some(mode(
         window.is_visible().ok()?,
         window.is_minimized().ok()?,
         window.is_fullscreen().ok()?,
         window.is_maximized().ok()?,
-    );
+    ))
+}
+
+fn bounds<R: Runtime>(window: &WebviewWindow<R>) -> Option<Bounds> {
+    let pos = window.outer_position().ok()?;
+    let client = window.inner_size().ok()?;
+    let outer = window.outer_size().ok()?;
+    Some(Bounds {
+        position: [pos.x, pos.y],
+        inner: [client.width, client.height],
+        outer: [outer.width, outer.height],
+    })
+}
+
+fn display(monitor: &Monitor) -> geometry::Display {
+    geometry::Display {
+        screen: screen(monitor),
+        position: [monitor.position().x, monitor.position().y],
+        size: [monitor.size().width, monitor.size().height],
+    }
+}
+
+fn placement<R: Runtime>(window: &WebviewWindow<R>) -> Option<geometry::Placement> {
+    // Never take over a focused window or a native drag/resize. Recheck
+    // the window after monitor enumeration, including on the final read.
+    let primary = display(&window.primary_monitor().ok()??);
+    let displays = window
+        .available_monitors()
+        .ok()?
+        .iter()
+        .map(display)
+        .collect();
+    let current = window.current_monitor().ok()?.as_ref().map(display);
+    let scale = window.scale_factor().ok()?;
+    let bounds = bounds(window)?;
+    if window_mode(window)? != Mode::Normal || window.is_focused().ok()? {
+        return None;
+    }
+    Some(geometry::Placement {
+        bounds,
+        scale,
+        current,
+        primary,
+        displays,
+    })
+}
+
+/// Only call before an explicit foreground request for an existing window.
+/// The placement event listener must remain read-only.
+pub(crate) fn recover_disconnected<R: Runtime>(window: &WebviewWindow<R>) {
+    let minimum = match window.label() {
+        "main" => geometry::MINIMUM,
+        crate::settings_window::LABEL => crate::settings_window::MINIMUM,
+        label if crate::chat_window::is_label(label) => CHAT_MINIMUM,
+        _ => return,
+    };
+    if let Some(plan) = geometry::recover(|| placement(window), minimum, cfg!(target_os = "macos"))
+    {
+        apply(window, plan);
+    }
+}
+
+pub(crate) fn capture<R: Runtime>(window: &WebviewWindow<R>, last: Option<Frame>) -> Option<Frame> {
+    let state = window_mode(window)?;
     if state == Mode::Ignore {
         return None;
     }
@@ -156,19 +232,7 @@ pub(crate) fn capture<R: Runtime>(window: &WebviewWindow<R>, last: Option<Frame>
         // The native move and scale notifications have not converged yet.
         return None;
     }
-    let pos = window.outer_position().ok()?;
-    let client = window.inner_size().ok()?;
-    let outer = window.outer_size().ok()?;
-    observe(
-        last,
-        state,
-        screen(&display),
-        Bounds {
-            position: [pos.x, pos.y],
-            inner: [client.width, client.height],
-            outer: [outer.width, outer.height],
-        },
-    )
+    observe(last, state, screen(&display), bounds(window)?)
 }
 
 fn remember<R: Runtime>(window: &WebviewWindow<R>) {
@@ -233,32 +297,61 @@ pub(crate) async fn flush<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// The display where a tray or Dock window was hidden may no longer exist.
+#[derive(Clone, Copy)]
+pub(crate) enum Focus {
+    BestEffort,
+    Required,
+}
+
+impl Focus {
+    fn check(self, result: tauri::Result<()>) -> tauri::Result<()> {
+        match self {
+            Self::BestEffort => Ok(()),
+            Self::Required => result,
+        }
+    }
+}
+
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn reveal<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let window = app
         .get_webview_window("main")
         .ok_or("The workbench has closed.")?;
-    let hidden = !window.is_visible().unwrap_or(true);
+    reveal_main(&window, Focus::BestEffort).map_err(|_| "Could not show the workbench.".into())
+}
+
+/// The display where a tray or Dock window was hidden may no longer exist.
+/// An explicit Settings request reports activation failures to the child.
+pub(crate) fn reveal_main<R: Runtime>(
+    window: &WebviewWindow<R>,
+    focus: Focus,
+) -> tauri::Result<()> {
+    if window.label() != "main" {
+        return Err(tauri::Error::WindowNotFound);
+    }
+    let app = window.app_handle();
+    let visible = window.is_visible().ok();
+    let hidden = visible == Some(false);
     let minimized = window.is_minimized().unwrap_or(true);
     let placement = if (hidden || minimized) && !window.is_fullscreen().unwrap_or(true) {
         let saved = app.try_state::<Arc<History>>().and_then(|h| h.latest());
-        plan(&window, saved)
+        plan(window, saved)
     } else {
         None
     };
     if minimized {
-        let _ = window.unminimize();
+        focus.check(window.unminimize())?;
     }
     if let Some(target) = placement {
         if window.is_maximized().unwrap_or(false) {
             let _ = window.unmaximize();
         }
-        apply(&window, target);
+        apply(window, target);
+    } else if visible == Some(true) && !minimized {
+        recover_disconnected(window);
     }
-    window.show().map_err(|_| "Could not show the workbench.")?;
+    window.show()?;
     #[cfg(windows)]
     crate::system_tray::visibility(app, false);
-    let _ = window.set_focus();
-    Ok(())
+    focus.check(window.set_focus())
 }

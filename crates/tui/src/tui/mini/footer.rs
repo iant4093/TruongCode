@@ -106,6 +106,48 @@ fn add_shell_results(state: &AppState, title: &mut String, room: usize) {
     }
 }
 
+// Native scrollback may retain this row. Only show a current count and a
+// usable review shortcut, never an excerpt or a notice from the queue.
+fn add_waiting(state: &AppState, title: &mut String, room: usize, settled: bool) {
+    let count = state.waiting_count();
+    if count == 0
+        || state.mini_replay.is_none()
+        || state.mini_quiet
+        || state.directory_blurred
+        || !state.overlay.is_none()
+        || state.leader_pending()
+        || state.quit_armed
+        || state.goal_active()
+        || state.pending_steer_id().is_some()
+        || state.steer_hint().is_some()
+        || (state.busy && state.turn_finished_seen)
+        || (!state.busy && !settled)
+    {
+        return;
+    }
+    let Some(session) = state.session_id else {
+        return;
+    };
+    let Some(key) = state.queue_review_hint(session) else {
+        return;
+    };
+    // Starting a different turn does not automatically resume this queue.
+    let status = if state.followups.running(session) {
+        "queued"
+    } else {
+        "paused"
+    };
+    let label = format!("  {count} {status}");
+    let used = title.chars().map(char_display_width).sum::<usize>() + label.len();
+    if used <= room {
+        title.push_str(&label);
+        if used + 2 + key.chars().map(char_display_width).sum::<usize>() <= room {
+            title.push_str("  ");
+            title.push_str(&key);
+        }
+    }
+}
+
 fn compact_title(state: &AppState, status: &str, room: usize) -> String {
     if state.leader_pending() {
         return format!(" {}   ? guide   Esc cancel", state.leader_label());
@@ -394,6 +436,7 @@ impl Preview {
             if settled {
                 add_shell_results(state, &mut title, room);
             }
+            add_waiting(state, &mut title, room, settled);
             return format!(
                 "{heading}{}\x1b[0m\r\n{keys}{}\x1b[0m\r\x1b[1A",
                 truncate_display(&title, room),
@@ -431,6 +474,7 @@ impl Preview {
         if settled {
             add_shell_results(state, &mut first, room);
         }
+        add_waiting(state, &mut first, room, settled);
         let detail = if leader {
             format!(" {}   ? guide   Esc cancel", state.leader_label())
         } else if let Some(partial) = self.partial(state, protect) {

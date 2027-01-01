@@ -1,5 +1,6 @@
 import { ProjectIcon } from './ProjectIcon';
-import { Fragment, useId, useLayoutEffect, useRef, useState, type HTMLAttributes, type KeyboardEvent } from 'react';
+import { Fragment, useId, useLayoutEffect, useRef, useState, type HTMLAttributes, type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { HomeSession, SessionDto } from '../contract';
 import { tabTitleAttribute, type TabView } from '../lib/tabs';
@@ -63,12 +64,38 @@ function revealTab(strip: HTMLElement | null, preferFocus = false) {
     ? document.activeElement?.closest<HTMLElement>('[role="tab"]') : null;
   const tab = focused ?? strip.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
   if (!tab) return;
-  const bounds = strip.getBoundingClientRect();
-  const row = tab.getBoundingClientRect();
+  revealBounds(strip, strip.getBoundingClientRect(), tab.getBoundingClientRect());
+}
+
+function revealBounds(strip: HTMLElement, bounds: DOMRect, row: DOMRect) {
   const zoom = strip.currentCSSZoom || (strip.offsetWidth && bounds.width / strip.offsetWidth);
   if (!zoom) return;
   if (row.left < bounds.left) strip.scrollLeft -= Math.ceil((bounds.left - row.left) / zoom);
   else if (row.right > bounds.right) strip.scrollLeft += Math.ceil((row.right - bounds.right) / zoom);
+}
+
+// Horizontal scrolling leaves keyboard focus in place. The first action on
+// an unseen tab or its Close button reveals that exact control. A click with
+// detail zero may come from assistive input, or from Space released later.
+function guardTabAction(event: globalThis.KeyboardEvent | MouseEvent) {
+  const strip = event.currentTarget;
+  if (!(strip instanceof HTMLElement) || !(event.target instanceof Element) || event.defaultPrevented) return;
+  const tab = event.target.closest<HTMLElement>('[role="tab"]');
+  if (tab?.parentElement !== strip) return;
+  const key = 'key' in event;
+  if (key ? !['Enter', ' ', 'ContextMenu'].includes(event.key) && !(event.shiftKey && event.key === 'F10')
+    : event.detail !== 0) return;
+  if (!(key && (event.repeat || event.isComposing || event.keyCode === 229))) {
+    if (!strip.clientWidth || strip.scrollWidth <= strip.clientWidth) return;
+    const bounds = strip.getBoundingClientRect();
+    const row = tab.getBoundingClientRect();
+    const close = event.target.closest('[data-tab-close]')?.getBoundingClientRect();
+    const control = close?.width ? close : row;
+    if (control.right > bounds.left && control.left < bounds.right) return;
+    revealBounds(strip, bounds, row.width <= bounds.width ? row : control);
+  }
+  event.preventDefault();
+  event.stopPropagation();
 }
 
 /** Follow selection and reordering. Ordinary chat updates and manual browsing
@@ -92,6 +119,16 @@ export function useSessionTabReveal(tabs: readonly SessionPreviewTab[]) {
   }, [id, used, index, count]);
 
   const hasTabs = tabs.length > 0;
+  useLayoutEffect(() => {
+    const strip = scrollRef.current;
+    if (!strip || !hasTabs) return;
+    const cancel = new AbortController();
+    for (const name of ['keydown', 'click', 'contextmenu', 'auxclick'] as const) {
+      strip.addEventListener(name, guardTabAction, { capture: true, signal: cancel.signal });
+    }
+    return () => cancel.abort();
+  }, [hasTabs]);
+
   useLayoutEffect(() => {
     const strip = scrollRef.current;
     if (!strip || !hasTabs) return;
@@ -131,6 +168,8 @@ function focusNeighbor(event: KeyboardEvent<HTMLDivElement>) {
 /** Shared by both horizontal strips. The card never owns focus or pointer input. */
 export function useSessionTabPreview(tabs: readonly SessionPreviewTab[], disabled: boolean) {
   const id = useId();
+  const pointer = useRef<{ x: number; y: number; deferred: boolean } | null>(null);
+  const [escapes] = useState(() => new WeakSet<Event>());
   const [warmUntil, setWarmUntil] = useState(0);
   const [target, setTarget] = useState<Target | null>(null);
   const tab = target && !disabled
@@ -141,6 +180,19 @@ export function useSessionTabPreview(tabs: readonly SessionPreviewTab[], disable
     setWarmUntil(0);
     setTarget(null);
   }
+
+  // Capture dismisses the preview even when a local control consumes the key.
+  // Only intercept an unhandled Escape on its way back to the shell. This
+  // lets a tab group clear its selection, or a field dismiss its own popup.
+  useLayoutEffect(() => {
+    function finish(event: globalThis.KeyboardEvent) {
+      if (!escapes.delete(event) || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    document.addEventListener('keydown', finish);
+    return () => document.removeEventListener('keydown', finish);
+  }, [escapes]);
 
   function leave(anchor: HTMLElement, keyboard: boolean) {
     if (target?.anchor !== anchor || target.keyboard !== keyboard) return;
@@ -159,7 +211,7 @@ export function useSessionTabPreview(tabs: readonly SessionPreviewTab[], disable
   // A re-render may close, replace or disable the tab, or open an approval
   // without a pointer event. Resolve current metadata by both ids each time.
   useLayoutEffect(() => {
-    if (target && (!tab || target.anchor.closest('[inert], [hidden]'))) dismiss();
+    if (target && (!tab || !target.anchor.isConnected || target.anchor.closest('[inert], [hidden]'))) dismiss();
     else if (disabled && warmUntil) dismiss();
   });
 
@@ -179,8 +231,15 @@ export function useSessionTabPreview(tabs: readonly SessionPreviewTab[], disable
     const options = { capture: true, signal: cancel.signal };
     for (const name of [
       'pointerdown', 'pointercancel', 'dragstart', 'contextmenu', 'click',
-      'keydown', 'beforeinput', 'compositionstart', 'paste', 'wheel', 'resize',
+      'beforeinput', 'compositionstart', 'paste', 'wheel', 'resize',
     ]) window.addEventListener(name, dismiss, options);
+    window.addEventListener('keydown', event => {
+      // Escape belongs to this preview, never to the running chat behind it.
+      if (target && event.key === 'Escape' && !event.defaultPrevented && !event.repeat &&
+          !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
+          !event.isComposing && event.keyCode !== 229 && !blocked(target.anchor)) escapes.add(event);
+      dismiss();
+    }, options);
     window.addEventListener('blur', dismiss, { signal: cancel.signal });
     document.addEventListener('visibilitychange', dismiss, options);
     // Automatic scrolling to a newly focused tab is expected. An unrelated
@@ -192,30 +251,57 @@ export function useSessionTabPreview(tabs: readonly SessionPreviewTab[], disable
       window.clearTimeout(timer);
       cancel.abort();
     };
-  }, [target, warmUntil]);
+  }, [target, warmUntil, escapes]);
 
   function tabProps(entry: SessionPreviewTab): HTMLAttributes<HTMLDivElement> {
     const current = tab === entry;
     const label = tabTitleAttribute(entry);
+    function hover(event: ReactPointerEvent<HTMLDivElement>, resumed = false) {
+      const anchor = event.currentTarget;
+      if (event.buttons || event.pointerType === 'touch') return;
+      // Native hints on Close and status markers take precedence.
+      const ownHint = 'button, [role="tab"] [title]';
+      if ((event.target as Element).closest(ownHint)) {
+        if (target) leave(target.anchor, target.keyboard);
+        return;
+      }
+      const from = event.relatedTarget;
+      if (!resumed && from instanceof Element && anchor.contains(from) && !from.closest(ownHint)) return;
+      enter(entry, anchor, false);
+    }
     return {
       title: current ? undefined : label,
       'aria-label': label,
       'aria-description': entry.workspacePath,
       'aria-describedby': current && target?.shown ? id : undefined,
       onPointerOver(event) {
-        const anchor = event.currentTarget;
-        if (event.buttons || event.pointerType === 'touch') return;
-        // Native hints on Close and status markers take precedence.
-        const ownHint = 'button, [role="tab"] [title]';
-        if ((event.target as Element).closest(ownHint)) {
-          if (target) leave(target.anchor, target.keyboard);
+        // Browsers emit pointerover as a strip scrolls under a resting
+        // mouse. WebKit can follow it with a stationary pointermove too.
+        const last = pointer.current;
+        if (last && last.x === event.clientX && last.y === event.clientY) {
+          last.deferred = true;
           return;
         }
-        const from = event.relatedTarget;
-        if (from instanceof Element && anchor.contains(from) && !from.closest(ownHint)) return;
-        enter(entry, anchor, false);
+        const resumed = last?.deferred;
+        if (last) last.deferred = false;
+        hover(event, resumed);
       },
-      onPointerLeave: (event) => leave(event.currentTarget, false),
+      onPointerMove(event) {
+        if (event.buttons || event.pointerType === 'touch') return;
+        const last = pointer.current;
+        if (last && last.x === event.clientX && last.y === event.clientY) return;
+        pointer.current = { x: event.clientX, y: event.clientY, deferred: false };
+        if (last?.deferred) hover(event, true);
+      },
+      onPointerLeave(event) {
+        const last = pointer.current;
+        // A real exit and return can land on the exact same pixel.
+        if (last && (last.x !== event.clientX || last.y !== event.clientY) &&
+            !(event.relatedTarget instanceof Node && event.currentTarget.parentElement?.contains(event.relatedTarget))) {
+          pointer.current = null;
+        }
+        leave(event.currentTarget, false);
+      },
       onFocus(event) {
         if (!event.target.matches(':focus-visible')) return;
         revealTab(event.currentTarget.parentElement, true);

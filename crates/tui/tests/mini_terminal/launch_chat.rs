@@ -304,3 +304,50 @@ fn named_windows_obey_disabled_titles_and_never_follow_a_session_switch() {
         }
     }
 }
+
+#[test]
+fn named_window_revalidates_on_each_return_from_job_control() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, id) = Pty::session_fixture(
+            dir,
+            "http://127.0.0.1:1",
+            &[mode, "--show-chat-title"],
+            None,
+            None,
+            None,
+            None,
+        );
+        cmd.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        db.update_session_title(id, "Parsing imports").unwrap();
+        let before = db.load_messages(id).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"terminal_title":true}"#,
+        )
+        .unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let title = "\x1b]2;TruongCode - Parsing imports\x07";
+        term.wait(title);
+        term.wait("RECENT_REPLY");
+        for _ in 0..2 {
+            // This PTY has no controlling process group. The suspension
+            // request returns immediately after lending the terminal.
+            term.send(b"\x1a");
+            term.wait(LEAVE);
+            term.wait(ENTER);
+            term.wait(title);
+            term.wait("RECENT_REPLY");
+        }
+        term.shutdown();
+        let output = String::from_utf8_lossy(&term.bytes);
+        assert_eq!(output.matches(title).count(), 3);
+        assert_eq!(output.matches("\x1b[22;2t").count(), 3);
+        assert_eq!(output.matches("\x1b]2;\x07\x1b[23;2t").count(), 3);
+        assert_eq!(db.load_messages(id).unwrap(), before);
+    }
+}

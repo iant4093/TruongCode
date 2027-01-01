@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent,
 import { Eye, FolderTree, Pin, X } from 'lucide-react';
 import { canPreviewSource, type DockRead } from '../lib/fileSnapshot';
 import { filePaths } from '../lib/filePathCopy';
+import { useFileTabPress } from '../lib/fileTabGesture';
 import {
   FILE_TAB_LIMIT, fileNumberShortcuts, fileTabFocus, fileTabNavigation, fileTabVisible, guardFileTabAction, type FileTabs,
 } from '../lib/fileTabs';
@@ -32,6 +33,7 @@ function activate(event: MouseEvent<HTMLButtonElement>) {
  * The one italic path belongs to the displayed source, never to history. */
 export function DockFileTabs({ tabs, compact, current, preview, close, keep, keymap, shortcut, available }: DockFiles) {
   const strip = useRef<HTMLDivElement>(null);
+  const { middleButton } = useFileTabPress(strip, { tabs, available, current, compact });
   const [focus, setFocus] = useState<string | null>(null);
   const paths = tabs.paths.filter(path => filePaths(tabs.workspace, path));
   const temporary = current && !tabs.paths.includes(current) && filePaths(tabs.workspace, current) ? current : null;
@@ -126,6 +128,7 @@ export function DockFileTabs({ tabs, compact, current, preview, close, keep, key
         const action = path === current ? 'Current file' : compact || !canPreviewSource(tabs.workspace, path)
           ? 'Open in viewer' : 'Preview beside chat';
         const label = path === temporary ? 'Temporary preview' : action;
+          const middle = (event: MouseEvent<HTMLButtonElement>) => middleButton(event, () => remove(i));
         return <div className="dock-file-tab" key={path} data-current={path === current || undefined}
           data-temporary={path === temporary || undefined}>
           <button type="button" className="dock-file-label" title={label + ' · ' + path}
@@ -134,13 +137,8 @@ export function DockFileTabs({ tabs, compact, current, preview, close, keep, key
             aria-label={label + ' · ' + path}
             onFocus={event => { setFocus(path); reveal(event.currentTarget); }}
             onKeyDown={event => key(event, i)}
-            onMouseDown={event => { if (event.button === 1) event.preventDefault(); }}
-            onAuxClick={event => {
-              if (event.button !== 1 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-              event.preventDefault();
-              event.stopPropagation();
-              remove(i);
-            }}
+            onMouseDown={middle}
+            onAuxClick={middle}
             onClick={event => { if (activate(event)) preview(path); }}>
             {path === temporary && <Eye size={12} aria-hidden="true" />}
             <bdi>{name}</bdi>

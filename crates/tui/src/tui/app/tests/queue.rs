@@ -7534,3 +7534,204 @@ async fn closing_a_paused_queue_neither_resumes_the_shell_nor_submits_waiting_te
     BackgroundShells::global().remove_finished(host.session_id);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn native_queue_status_follows_live_profiles_and_opens_only_the_private_review() {
+    use crate::tui::mini::tests::measured_footer;
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    for (profile, key) in [
+        (r#"{}"#, "Ctrl+X Q"),
+        (r#"{"leader":"f11"}"#, "F11 Q"),
+        (r#"{"session.queued_prompts":"f5"}"#, "F5"),
+        (r#"{"session.queued_prompts":"none"}"#, "/queue"),
+        (r#"{"session.list":"<leader>q"}"#, "/queue"),
+    ] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = Some(10);
+        host.state.keymap = serde_json::from_str(profile).unwrap();
+        let id = host.session_id;
+        host.state.followups.begin(id, 31, false);
+        host.state.composer.set_text("PRIVATE_QUEUED_DRAFT");
+        host.state.queue_draft(id, 31);
+        host.state.overlay = Overlay::Help;
+        assert!(host.state.finish_followups(id, 31, true).is_none());
+        host.state.close_overlay();
+        let status = measured_footer(&host.state, 140);
+        assert!(
+            status.contains(&format!("1 paused  {key}")) && !status.contains("PRIVATE"),
+            "{profile} {status:?}"
+        );
+        // A colliding profile deliberately assigns the old key to Sessions.
+        let sessions = profile.contains("session.list");
+        assert_eq!(status.contains("Ctrl+X Q sessions"), sessions);
+        assert_eq!(
+            status.matches("Ctrl+X Q").count(),
+            usize::from(key == "Ctrl+X Q" || sessions)
+        );
+        assert_eq!(status.contains("1 paused  Ctrl+X Q"), key == "Ctrl+X Q");
+        match key {
+            "Ctrl+X Q" => workspace_shortcut(&mut host, 'q').await,
+            "F11 Q" => {
+                physical_key(&mut host, KeyCode::F(11), KeyModifiers::NONE).await;
+                physical_key(&mut host, KeyCode::Char('q'), KeyModifiers::NONE).await;
+            }
+            "F5" => physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await,
+            _ => submit_draft(&mut host, "/queue").await,
+        }
+        assert!(!measured_footer(&host.state, 140).contains("1 paused"));
+        let review = display(&mut host, 120, 30);
+        assert!(
+            review.contains("Queued prompts") && review.contains("PRIVATE_QUEUED_DRAFT"),
+            "{profile} {review}"
+        );
+        physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+        display(&mut host, 120, 24);
+        assert!(host.state.overlay.is_none());
+        assert!(measured_footer(&host.state, 140).contains("1 paused"));
+        assert_eq!(waiting(&host), ["PRIVATE_QUEUED_DRAFT"]);
+        assert!(!host.state.followups.running(id));
+        assert!(host.active_job.is_none() && host.state.composer.is_empty());
+        host.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn queue_header_matches_live_review_keys_and_drops_restore_until_the_draft_clears() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let body = "first\nPRIVATE_QUEUED_BODY\nlast";
+    const PALETTE: &str = "Ctrl+P → Review queued prompts";
+    for mini in [None, Some(12)] {
+        for (profile, key) in [
+            (r#"{}"#, "Ctrl+X Q"),
+            (r#"{"session.queued_prompts":"f5"}"#, "F5"),
+            (r#"{"session.queued_prompts":"none"}"#, PALETTE),
+            (r#"{"session.list":"<leader>q"}"#, PALETTE),
+        ] {
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini;
+            host.state.keymap = serde_json::from_str(profile).unwrap();
+            prepare_queue_job(&mut host);
+            host.state.composer.insert_paste(body);
+            ctrl_key(&mut host, 'q').await;
+            let empty = display(&mut host, 120, 28);
+            let empty_key = if key == PALETTE { "/queue" } else { key };
+            assert!(
+                empty.contains(&format!(
+                    "1 queued · {empty_key} edit · Ctrl+K restore · [Pasted 3 lines]"
+                )),
+                "{profile} {empty}"
+            );
+            assert!(!empty.contains("PRIVATE_QUEUED_BODY"));
+
+            host_type(&mut host, "still editing").await;
+            physical_key(&mut host, KeyCode::Left, KeyModifiers::NONE).await;
+            let cursor = host.state.composer.cursor();
+            let occupied = display(&mut host, 120, 28);
+            let action = if key == PALETTE {
+                key.to_owned()
+            } else {
+                format!("{key} edit")
+            };
+            assert!(
+                occupied.contains(&format!("1 queued · {action} · [Pasted 3 lines]")),
+                "{profile} {occupied}"
+            );
+            assert!(!occupied.contains("/queue edit") && !occupied.contains("Ctrl+K restore"));
+            assert!(!occupied.contains("PRIVATE_QUEUED_BODY"));
+
+            // Ctrl+K can only pause this queue while the existing draft owns the field.
+            ctrl_key(&mut host, 'k').await;
+            assert!(!host.state.followups.running(host.session_id));
+            assert_eq!(host.state.composer.text(), "still editing");
+            assert_eq!(host.state.composer.cursor(), cursor);
+            let paused = display(&mut host, 120, 28);
+            assert!(paused.contains(&format!("1 paused · {action} · ")));
+            match key {
+                "Ctrl+X Q" => workspace_shortcut(&mut host, 'q').await,
+                "F5" => physical_key(&mut host, KeyCode::F(5), KeyModifiers::NONE).await,
+                _ => {
+                    ctrl_key(&mut host, 'p').await;
+                    host_type(&mut host, "Review queued prompts").await;
+                    assert!(display(&mut host, 120, 28).contains("Review queued prompts"));
+                    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+                }
+            }
+            let review = display(&mut host, 120, 28);
+            assert!(review.contains("Queued prompts") && review.contains("[Pasted 3 lines]"));
+            assert!(!review.contains("PRIVATE_QUEUED_BODY"));
+            physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+            display(&mut host, 120, 28);
+            assert_eq!(host.state.composer.text(), "still editing");
+            assert_eq!(host.state.composer.cursor(), cursor);
+            assert_eq!(waiting(&host), [body]);
+            host.state.composer.clear();
+            let cleared = display(&mut host, 120, 28);
+            assert!(cleared.contains(&format!("1 paused · {empty_key} edit · Ctrl+K restore")));
+            ctrl_key(&mut host, 'k').await;
+            assert_eq!(host.state.composer.text(), body);
+            assert!(waiting(&host).is_empty());
+            assert!(!display(&mut host, 120, 28).contains("PRIVATE_QUEUED_BODY"));
+            host.runtime.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn queue_header_excludes_stale_commands_and_conflicting_targets_even_at_narrow_widths() {
+    use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    fixture.write_workspace_file("held.pdf", "%PDF-1.7\nlocal\n%%EOF");
+    for mini in [None, Some(12)] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini;
+        host.state.keymap = serde_json::from_str(r#"{"session.queued_prompts":"none"}"#).unwrap();
+        prepare_queue_job(&mut host);
+        queue_text(&mut host, "pending").await;
+        let id = host.session_id;
+        assert!(display(&mut host, 120, 28).contains("/queue edit · Ctrl+K restore"));
+        host.state.keymap = serde_json::from_str(r#"{"session.queued_prompts":"ctrl+k"}"#).unwrap();
+        let rebound = display(&mut host, 120, 28);
+        assert!(rebound.contains("1 queued · Ctrl+K edit · pending"));
+        assert!(!rebound.contains("Ctrl+K restore"));
+        host.state.keymap = serde_json::from_str(r#"{"session.queued_prompts":"none"}"#).unwrap();
+        let mut shadow = host
+            .state
+            .commands
+            .iter()
+            .find(|c| c.name == "queue")
+            .unwrap()
+            .clone();
+        shadow.kind = SlashCommandKind::Custom;
+        host.state.commands.push(shadow);
+        let ambiguous = display(&mut host, 120, 28);
+        assert!(ambiguous.contains("1 queued · Ctrl+P → Review queued prompts · Ctrl+K restore"));
+        assert!(!ambiguous.contains("/queue edit"));
+        host.state
+            .pending_files
+            .append(&fixture.workspace.join("held.pdf"))
+            .unwrap();
+        let batch = host.state.pending_files.batch_id();
+        for width in [46, 52, 64, 80, 120] {
+            let screen = display(&mut host, width, 28);
+            assert!(!screen.contains("Ctrl+K restore") && !screen.contains("/queue edit"));
+            let expected = if width < 50 {
+                "1 queued · pending"
+            } else {
+                "1 queued · Ctrl+P → Review queued prompts · "
+            };
+            assert!(screen.contains(expected), "{mini:?} {width} {screen}");
+        }
+        host.state
+            .commands
+            .retain(|c| c.kind != SlashCommandKind::Builtin(BuiltinCommand::Queue));
+        assert!(host.state.queue_review_hint(id).is_none());
+        assert!(display(&mut host, 120, 28).contains("1 queued · pending"));
+        host.state.session_id = Some(Uuid::new_v4());
+        assert!(!display(&mut host, 120, 28).contains("1 queued · "));
+        host.state.session_id = Some(id);
+        assert_eq!(host.state.pending_files.batch_id(), batch);
+        assert_eq!(waiting(&host), ["pending"]);
+        assert!(host.state.followups.running(id));
+        host.runtime.shutdown().await;
+    }
+}

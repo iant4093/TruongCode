@@ -260,3 +260,170 @@ esac
         }
     }
 }
+
+#[test]
+fn foreground_editor_return_rechecks_title_consent_before_the_next_draw() {
+    use opencode_integrations::env_secrets::{EnvSecretScope, EnvSecretStore};
+
+    const CHILD: &str = "\x1b]2;Fixture editor\x07";
+    const NAMED: &str = "\x1b]2;TruongCode - Parsing imports\x07";
+    const GENERIC: &str = "\x1b]2;TruongCode\x07";
+    for mode in ["tui", "mini"] {
+        for case in [
+            "named",
+            "generic",
+            "disabled",
+            "renamed",
+            "changed",
+            "protected",
+            "switched",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            // Change the fixture only while the editor owns the terminal.
+            // Its blocking read keeps the test independent of timing.
+            let editor = root.join("title-editor");
+            fs::write(
+                &editor,
+                r#"#!/bin/sh
+set -eu
+test -t 0
+test -t 1
+printf '\033]2;Fixture editor\007'
+IFS= read -r answer
+printf 'RETURNED_DRAFT' > "$1"
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut flags = vec![mode];
+            if case != "generic" {
+                flags.push("--show-chat-title");
+            }
+            let (mut cmd, id) =
+                Pty::session_fixture(root, "http://127.0.0.1:1", &flags, None, None, None, None);
+            cmd.args(["-s", &id.to_string()])
+                .env("VISUAL", "")
+                .env("EDITOR", &editor);
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("data"),
+                canonicalize_workspace(&root.join("project")).unwrap(),
+            );
+            let enabled = case != "disabled";
+            fs::write(
+                paths.data_dir.join("tui-view.json"),
+                format!(r#"{{"terminal_title":{enabled}}}"#),
+            )
+            .unwrap();
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            db.update_session_title(id, "Parsing imports").unwrap();
+            let before = db.load_messages(id).unwrap();
+            let other = if case == "switched" {
+                let row = db.get_session(id).unwrap().unwrap();
+                let target = db
+                    .create_session(
+                        &NewSession::new(&row.workspace_path, "fixture")
+                            .with_title("Line wrapping"),
+                    )
+                    .unwrap();
+                for (role, text, n) in [
+                    (Role::User, "Question", 1),
+                    (Role::Assistant, "SWITCHED_REPLY", 2),
+                ] {
+                    db.append_message(&Message::text(target.id, role, text, target.created_at + n))
+                        .unwrap();
+                }
+                Some((target.id, db.load_messages(target.id).unwrap()))
+            } else {
+                None
+            };
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            if enabled {
+                term.wait(if case == "generic" { GENERIC } else { NAMED });
+            }
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            if case == "renamed" {
+                term.send(b"/rename\r");
+                screen.wait(&mut term, &["Rename › Parsing imports"]);
+                term.send(b"\x15Parsing comments");
+                screen.wait(&mut term, &["Rename › Parsing comments"]);
+                term.send(b"\r");
+                screen.wait(&mut term, &["Tab renamed"]);
+            } else if case == "switched" {
+                term.send(if mode == "mini" { b"\x12" } else { b"\x0c" });
+                screen.wait(&mut term, &["sessions · newest first", "Line wrapping"]);
+                term.send(b"Line wrapping");
+                screen.wait(
+                    &mut term,
+                    &["sessions · 1 of 2 match", "Line wrapping · fixture"],
+                );
+                term.send(b"\r");
+                screen.check(
+                    &mut term,
+                    &["SWITCHED_REPLY"],
+                    &["RECENT_REPLY", "sessions ·"],
+                );
+            }
+            term.send(b"ORIGINAL_DRAFT");
+            screen.wait(&mut term, &["ORIGINAL_DRAFT"]);
+            term.send(b"\x18e");
+            term.wait(LEAVE);
+            term.wait(CHILD);
+            let start = term.mark;
+            if case == "protected" {
+                EnvSecretStore::from_paths(&paths)
+                    .set(
+                        &paths.workspace_root,
+                        "SYNTHETIC_LABEL",
+                        "Parsing imports",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            } else if case == "changed" {
+                db.update_session_title(id, "Other process").unwrap();
+            }
+            term.send(b"\n");
+            term.wait(ENTER);
+            screen.check(&mut term, &["RETURNED_DRAFT"], &["ORIGINAL_DRAFT"]);
+            let resumed = String::from_utf8_lossy(&term.bytes[start..]);
+            let expected = match case {
+                "disabled" => "",
+                "named" => NAMED,
+                "renamed" => "\x1b]2;TruongCode - Parsing comments\x07",
+                _ => GENERIC,
+            };
+            // Before another key, the next draw must update the title
+            // exactly once, including when its visible text is unchanged.
+            assert_eq!(
+                resumed.matches("\x1b]2;").count(),
+                usize::from(enabled),
+                "{mode} {case}"
+            );
+            assert!(resumed.contains(expected), "{mode} {case}");
+            term.shutdown();
+            let output = String::from_utf8_lossy(&term.bytes);
+            let cycles = if enabled { 2 } else { 0 };
+            assert_eq!(
+                output.matches("\x1b[22;2t").count(),
+                cycles,
+                "{mode} {case}"
+            );
+            assert_eq!(
+                output.matches("\x1b]2;\x07\x1b[23;2t").count(),
+                cycles,
+                "{mode} {case}"
+            );
+            assert_eq!(output.matches(CHILD).count(), 1);
+            assert!(!output.contains("\x1b]2;TruongCode - Other process"));
+            assert!(!output.contains("\x1b]2;TruongCode - Line wrapping"));
+            let primary = Pty::primary(&term.bytes);
+            assert!(!primary.contains("ORIGINAL_DRAFT") && !primary.contains("RETURNED_DRAFT"));
+            assert_eq!(db.load_messages(id).unwrap(), before);
+            if let Some((target, history)) = other {
+                assert_eq!(db.load_messages(target).unwrap(), history);
+            }
+        }
+    }
+}

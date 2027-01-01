@@ -152,3 +152,17 @@ it('never borrows a start from a sibling or invents one for replayed or failed c
   expect(container.textContent).toBe('');
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it('keeps serialized question choices out of the activity row and tooltip', () => {
+  const prompts = [{ question: 'PRIVATE question', options: [{ label: 'PRIVATE choice' }] }];
+  const step = tool('question', start, { arguments: { questions: JSON.stringify(prompts) } });
+  render([step]);
+  toggle();
+  const row = container.querySelector('.tool-step .tool-summary');
+  expect(row?.textContent).toBe('1 question');
+  expect(row?.getAttribute('title')).toBe('1 question');
+  expect(container.innerHTML).not.toContain('PRIVATE');
+  render([{ ...step, arguments: { questions: '[PRIVATE' } }]);
+  expect(container.querySelector('.tool-step .tool-summary')).toBeNull();
+  expect(container.innerHTML).not.toContain('PRIVATE');
+});

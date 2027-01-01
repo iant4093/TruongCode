@@ -2671,6 +2671,9 @@ impl AppState {
 
     fn handle_overlay_key(&mut self, key: KeyEvent, protect: PromptGuard<'_>) -> Vec<Effect> {
         self.reset_interrupt();
+        if self.returning_to_memory() {
+            return Vec::new();
+        }
         if self.draft_picker_blurred()
             && key.code != KeyCode::Esc
             && !(key.modifiers == KeyModifiers::CONTROL
@@ -2955,6 +2958,13 @@ impl AppState {
                     return Vec::new();
                 }
                 match key.code {
+                    KeyCode::Right
+                        if !*deleting
+                            && key.kind == KeyEventKind::Press
+                            && key.modifiers.is_empty() =>
+                    {
+                        return self.open_memory_read();
+                    }
                     KeyCode::Char('s' | 'S')
                         if key.modifiers == KeyModifiers::CONTROL
                             && self.memory_filter().active()

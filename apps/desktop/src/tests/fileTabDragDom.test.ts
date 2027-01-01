@@ -126,6 +126,18 @@ it('refuses a modified press or release, non-mouse pointers and repeated or inco
   expect(action).not.toHaveBeenCalled();
 });
 
+it.each(['innerWidth', 'innerHeight'] as const)('cancels middle release when %s changes before resize', dimension => {
+  const original = Object.getOwnPropertyDescriptor(window, dimension)!;
+  try {
+    hold();
+    Object.defineProperty(window, dimension, { configurable: true, value: window[dimension] + 4 });
+    release();
+    expect(action).not.toHaveBeenCalled();
+  } finally {
+    Object.defineProperty(window, dimension, original);
+  }
+});
+
 it('expires an unmatched release before a delayed auxiliary click', () => {
   vi.useFakeTimers();
   try {

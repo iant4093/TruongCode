@@ -220,3 +220,18 @@ describe('misc formatting helpers', () => {
     expect(describeError('')).toBe('Unexpected error');
   });
 });
+
+it('summarizes a serialized question list like a native list without exposing labels or malformed input', () => {
+  const prompt = { question: 'PRIVATE prompt', options: [{ label: 'PRIVATE choice' }] };
+  for (const rows of [[prompt], [prompt, prompt]]) {
+    const label = rows.length === 1 ? '1 question' : '2 questions';
+    expect(summarizeToolCall('question', { questions: rows })).toBe(label);
+    expect(summarizeToolCall('question', { questions: JSON.stringify(rows) })).toBe(label);
+  }
+  for (const questions of ['[PRIVATE', 'PRIVATE', ' '.repeat(320 * 1024) + JSON.stringify([prompt]),
+    JSON.stringify(JSON.stringify([prompt])), [1], [], Array(9).fill(prompt),
+    JSON.stringify([{ ...prompt, mcp: {} }])]) {
+    expect(summarizeToolCall('question', { questions, label: 'PRIVATE' })).toBe('');
+  }
+  expect(summarizeToolCall('question', { questions: [prompt], mcp: {} })).toBe('');
+});

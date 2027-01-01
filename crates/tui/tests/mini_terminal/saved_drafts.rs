@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn terminal_stash_unicode_paste_threshold_and_pointer_use_original_character_offsets() {
+    let boundary = format!("QN_EDGE1{}", "🌊".repeat(71));
+    let long = format!("QN_EDGE12{}", "🌊".repeat(71));
+    for mode in ["tui", "mini", "scrollback"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mode == "scrollback" {
+            Pty::launch(dir, url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(dir, url, &[mode], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mode == "scrollback" {
+            term.wait("Scrollback on");
+        }
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let mut screen = WorkbenchScreen::new();
+        term.send(format!("\x1b[200~{boundary}\x1b[201~").as_bytes());
+        screen.check(&mut term, &["QN_EDGE1"], &["[Pasted"]);
+        term.send(b"\x1b-");
+        screen.check(&mut term, &["RECENT_REPLY"], &["QN_EDGE1"]);
+        term.send(
+            format!("lead abc\x1b[1;2D\x1b[1;2D\x1b[1;2D\x1b[200~{long}\x1b[201~!").as_bytes(),
+        );
+        let folded = "lead [Pasted 80 chars]!";
+        screen.check(&mut term, &[folded], &["QN_EDGE", "abc"]);
+        let (x, y) = screen
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let (before, _) = line.split_once(folded)?;
+                Some((before.chars().count() + 9, row + 1))
+            })
+            .unwrap();
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        screen.check(&mut term, &["lead QN_EDGE12"], &["[Pasted", "abc"]);
+        term.send(b"\x18v");
+        screen.check(&mut term, &[folded], &["QN_EDGE"]);
+        term.send(b"\x1b[20~\x1b[21~");
+        screen.check(&mut term, &["Memory", folded], &["QN_EDGE"]);
+        term.send(b"\r\r");
+        screen.check(&mut term, &[folded], &["Memory", "QN_EDGE"]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert!(!Pty::primary(&term.bytes).contains("QN_EDGE"));
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+    }
+}
+
+#[test]
 fn terminal_stash_launched_draft_undo_restores_the_original_memory_only_boundary() {
     for mode in ["tui", "mini", "scrollback"] {
         let root = tempfile::tempdir().unwrap();
@@ -237,5 +295,91 @@ fn terminal_stash_saved_read_pages_are_private_and_leave_an_occupied_prompt_inta
         assert_eq!(db.load_messages(id).unwrap(), before);
         let primary = Pty::primary(&term.bytes);
         assert!(!primary.contains("QK_PRIVATE") && !primary.contains("Saved draft 1"));
+    }
+}
+
+#[test]
+fn terminal_stash_memory_read_is_private_and_leaves_the_occupied_editor_untouched() {
+    let text = (0..33)
+        .map(|i| format!("QU_MEMORY_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for mode in ["tui", "mini", "scrollback"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mode == "scrollback" {
+            Pty::launch(dir, url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(dir, url, &[mode], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mode == "scrollback" {
+            term.wait("Scrollback on");
+        }
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let mut screen = WorkbenchScreen::new();
+        term.send(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+        screen.wait(&mut term, &["[Pasted 33 lines]"]);
+        // Right in the same terminal read as F10 or the filter cannot
+        // authorize a disclosure before the chosen row actually paints.
+        term.send(b"\x1b[20~another note\x1b[21~\x1b[C");
+        screen.check(
+            &mut term,
+            &["Memory", "Tab Saved drafts", "Right Read"],
+            &["QU_MEMORY_"],
+        );
+        term.send(b"/pasted\x1b[C");
+        screen.check(
+            &mut term,
+            &["Memory · Find · 1 of 1", "/ pasted", "Right Read"],
+            &["QU_MEMORY_", "Read only"],
+        );
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("QU_MEMORY_"));
+        term.send(b"\x1b[C\ry\x1b[3~");
+        screen.check(
+            &mut term,
+            &["Memory draft 1 · Read only", "QU_MEMORY_01", "PgUp/PgDn"],
+            &["QU_MEMORY_32", "Y Save", "Y Delete"],
+        );
+        term.send(b"\x1b[6~\r\x04y");
+        screen.check(
+            &mut term,
+            &["Read only", "QU_MEMORY_32", "Esc Back"],
+            &["QU_MEMORY_00", "Y Delete"],
+        );
+        term.send(b"\x03\rz");
+        screen.check(
+            &mut term,
+            &["Memory · Find · 1 of 1", "/ pasted", "Enter Restore"],
+            &["QU_MEMORY_", "/ pastedz", "Read only"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Memory", "Tab Saved drafts"],
+            &["Find · 1 of 1", "QU_MEMORY_"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["another note"],
+            &["Tab Saved drafts", "QU_MEMORY_"],
+        );
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("QU_MEMORY_") && !primary.contains("Memory draft 1"));
+        assert!(!std::fs::read_dir(dir.join("data"))
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("tui-drafts-")));
     }
 }

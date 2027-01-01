@@ -22375,6 +22375,67 @@ async fn question_tool_blocks_the_turn_and_the_model_receives_the_users_answers(
     provider.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serialized_questions_wait_for_one_review_and_preserve_original_tool_input() {
+    let input = json!({"questions":two_question_args()["questions"].to_string()});
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(question_tool_turn("toolu_encoded", &input)),
+        ScriptedTurn::new(text_turn("Saved the choices.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let events = Arc::new(RecordingQuestionSink::default());
+    let broker = Arc::new(QuestionBroker::new(events.clone()));
+    let (runtime, sink) = start_runtime_with_questions(&fixture, broker).await;
+    let session = runtime
+        .send_prompt("Choose a stack")
+        .await
+        .unwrap()
+        .session_id;
+    let pending = wait_for_pending_questions(&runtime, 1, EVENT_TIMEOUT).await;
+    assert_eq!(pending[0].session_id, session);
+    assert_eq!(pending[0].call_id, "toolu_encoded");
+    assert_eq!(pending[0].questions.len(), 2);
+    assert!(pending[0].questions[1].multiple);
+    assert_eq!(pending[0].questions[1].options.len(), 3);
+    assert!(pending[0].mcp.is_none());
+    assert_eq!(non_title_requests(&provider).len(), 1);
+    runtime
+        .answer_question(&pending[0].id.to_string(), &two_question_answers())
+        .await
+        .unwrap();
+    let finished = wait_for_turn_finished(&sink, session, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            steps: 2,
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(runtime.pending_questions().is_empty());
+    assert_eq!(events.resolved().len(), 1);
+    let original: Vec<_> = snapshot
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|part| match part {
+            MessagePart::ToolCall {
+                call_id, arguments, ..
+            } if call_id == "toolu_encoded" => Some(arguments),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(original, [&input]);
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].contains(&serde_json::to_string(&input["questions"]).unwrap()));
+    assert!(requests[1].contains("Auth, Search, SSO") && requests[1].contains("Svelte"));
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
 /// Skipping resolves the tool with a clear, non-error "user declined" result;
 /// the turn continues and the model sees the decline instead of hanging.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

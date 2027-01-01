@@ -11,6 +11,7 @@ use tauri::{
 };
 
 pub(crate) const LABEL: &str = "settings";
+pub(crate) const MINIMUM: [u32; 2] = [740, 520];
 const CLOSED: &str = "The settings window is closed.";
 const FAILED: &str = "Could not reach the settings window. Reopen it from the workbench.";
 const INVALID: &str = "Invalid settings window request.";
@@ -175,10 +176,19 @@ impl Bridge {
         drop(old);
         current.publish(Some(current.tab))
     }
-    fn forward(&self, action: Action) -> Result<(), String> {
+    fn forward(
+        &self,
+        action: Action,
+        reveal: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         action.validate()?;
+        let open = matches!(action, Action::Open { .. });
         let actions = self.session()?.as_ref().ok_or(CLOSED)?.actions.clone();
-        actions.send(action).map_err(|_| FAILED.to_owned())
+        actions.send(action).map_err(|_| FAILED.to_owned())?;
+        if open {
+            reveal()?;
+        }
+        Ok(())
     }
 }
 
@@ -260,30 +270,24 @@ fn bounded_size(size: Option<(f64, f64)>) -> (f64, f64) {
     let (width, height) = size
         .filter(|(w, h)| w.is_finite() && h.is_finite())
         .unwrap_or((954., 724.));
-    (width.clamp(740., 1600.), height.clamp(520., 1180.))
+    (
+        width.clamp(f64::from(MINIMUM[0]), 1600.),
+        height.clamp(f64::from(MINIMUM[1]), 1180.),
+    )
 }
 
 fn create<R: Runtime>(
     app: &AppHandle<R>,
     size: Option<(f64, f64)>,
 ) -> Result<WebviewWindow<R>, String> {
-    let (mut width, mut height) = bounded_size(size);
-    if let Some(screen) = app
-        .get_webview_window("main")
-        .and_then(|main| main.primary_monitor().ok().flatten())
-    {
-        let area = screen
-            .work_area()
-            .size
-            .to_logical::<f64>(screen.scale_factor());
-        width = width.min(area.width.max(740.));
-        height = height.min(area.height.max(520.));
-    }
+    let (width, height) = bounded_size(size);
+    let ([width, height], [min_width, min_height]) =
+        crate::window_placement::child_size(app, [width, height], MINIMUM);
     let builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
         .title("TruongCode Settings")
         .incognito(true)
         .inner_size(width, height)
-        .min_inner_size(740., 520.)
+        .min_inner_size(min_width, min_height)
         .center()
         .decorations(!cfg!(windows))
         .transparent(cfg!(windows))
@@ -353,6 +357,7 @@ pub(crate) async fn open_settings_window<R: Runtime>(
         return Err(CLOSED.into());
     }
     if let Some(window) = app.get_webview_window(LABEL) {
+        crate::window_placement::recover_disconnected(&window);
         focus(&window)?;
         let mut slot = bridge.session()?;
         let active = slot.as_mut().ok_or(CLOSED)?;
@@ -408,14 +413,14 @@ pub(crate) async fn settings_window_action<R: Runtime>(
     app: AppHandle<R>,
     action: Action,
 ) -> Result<(), String> {
-    let open = matches!(action, Action::Open { .. });
+    use crate::window_placement::{reveal_main, Focus};
+
     let bridge = app.state::<Bridge>();
     let _guard = bridge.opening.lock().await;
-    bridge.forward(action)?;
-    if open {
-        focus(&app.get_webview_window("main").ok_or(CLOSED)?)?;
-    }
-    Ok(())
+    bridge.forward(action, || {
+        let main = app.get_webview_window("main").ok_or(CLOSED)?;
+        reveal_main(&main, Focus::Required).map_err(|_| FAILED.to_owned())
+    })
 }
 
 #[derive(Deserialize)]
@@ -478,6 +483,58 @@ pub(crate) fn workbench_target(target: &tauri::EventTarget) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_delivered_open_reveals_the_workbench() {
+        use tauri::ipc::InvokeResponseBody;
+
+        let bridge = Bridge::default();
+        let open = || Action::Open {
+            tab: "providers".into(),
+        };
+        let unexpected = || -> Result<(), String> { panic!("unexpected workbench activation") };
+        assert_eq!(bridge.forward(open(), unexpected).unwrap_err(), CLOSED);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        *bridge.session().unwrap() = Some(Session {
+            tab: Tab::Appearance,
+            preferences: Value::Null,
+            updates: None,
+            actions: Channel::new(move |message| {
+                let InvokeResponseBody::Json(json) = message else {
+                    panic!("expected a settings action");
+                };
+                tx.send(serde_json::from_str::<Value>(&json).unwrap())
+                    .unwrap();
+                Ok(())
+            }),
+        });
+        let change = Action::Change {
+            patch: serde_json::json!({"zoom":110}),
+        };
+        bridge.forward(change, unexpected).unwrap();
+        assert_eq!(rx.try_recv().unwrap()["type"], "change");
+        let invalid = Action::Open {
+            tab: "unknown".into(),
+        };
+        assert_eq!(bridge.forward(invalid, unexpected).unwrap_err(), INVALID);
+        assert!(rx.try_recv().is_err());
+        let failure = bridge.forward(open(), || {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                serde_json::json!({"type":"open","tab":"providers"})
+            );
+            assert!(bridge.live.try_lock().is_ok());
+            Err(FAILED.into())
+        });
+        assert_eq!(failure.unwrap_err(), FAILED);
+        assert!(rx.try_recv().is_err());
+
+        bridge.session().unwrap().as_mut().unwrap().actions =
+            Channel::new(|_| Err(tauri::Error::WindowNotFound));
+        assert_eq!(bridge.forward(open(), unexpected).unwrap_err(), FAILED);
+    }
+
     #[test]
     fn only_matched_workbench_windows_can_request_the_history_namespace() {
         let chat = "chat-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

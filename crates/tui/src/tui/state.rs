@@ -2194,10 +2194,7 @@ impl QuestionModal {
                 _ => true,
             }
         }
-        if args.get("mcp").is_some() {
-            return false;
-        }
-        let Some(raw) = args.get("questions").and_then(Value::as_array) else {
+        let Ok(raw) = crate::questions::model_question_rows(args) else {
             return false;
         };
         raw.len() == self.questions.len()

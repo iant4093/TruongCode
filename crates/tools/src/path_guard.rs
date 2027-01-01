@@ -58,6 +58,20 @@ impl GuardedPath {
         ).await
     }
 
+    /// An artifact revision persists in local session storage and can be
+    /// reopened even if the original project output changes.
+    pub(crate) async fn check_artifact_read(&self, ctx: &ToolContext) -> Result<(), ToolError> {
+        self.permission_with_preview(
+            ctx,
+            PermissionAction::Read,
+            Some(
+                "Read for a local artifact. This chat will keep a copy of the selected text files."
+                    .into(),
+            ),
+        )
+        .await
+    }
+
     /// Show only the model's proposed change. Keep the denial check on
     /// every alias and the normal permission target for the requested path.
     pub(crate) async fn check_edit(

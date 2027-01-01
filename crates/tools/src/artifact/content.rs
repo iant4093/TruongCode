@@ -45,7 +45,7 @@ pub(super) fn validate_path(path: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn validate_title(title: &str) -> Result<(), ToolError> {
+pub(super) fn validate_title(title: &str) -> Result<(), ToolError> {
     if title.trim().is_empty()
         || title.len() > 160
         || title.chars().any(|ch| {

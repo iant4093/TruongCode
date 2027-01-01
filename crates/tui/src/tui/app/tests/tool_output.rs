@@ -1384,6 +1384,86 @@ fn ask_and_resolve(host: &mut Host, args: &Value, case: &str) {
 }
 
 #[tokio::test]
+async fn encoded_question_receipts_require_the_exact_reviewed_prompts_in_both_layouts() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        for matches in [true, false] {
+            let f = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&f).await;
+            host.state.mini_replay = mini.then_some(3);
+            host.state.busy = true;
+            let args = question_args_two();
+            let mut rows = args["questions"].clone();
+            if !matches {
+                rows[0]["question"] = json!("PRIVATE_DIFFERENT_QUESTION");
+            }
+            let (start, finish) =
+                question_events(host.session_id, json!({"questions":rows.to_string()}));
+            host.handle_agent_event(start);
+            ask_and_resolve(&mut host, &args, "answered");
+            pump_question_events(&mut host);
+            host.handle_agent_event(finish);
+            host.state.busy = false;
+            let screen = progress_header(&host.state, 104);
+            assert_eq!(screen.contains("2 questions answered"), matches, "{screen}");
+            assert!(
+                !screen.contains("PRIVATE") && !screen.contains("Which framework"),
+                "{screen}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn repaired_question_receipts_use_the_live_form_flags_choices_and_owner() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        for case in [
+            "answered", "skipped", "call", "child", "mcp", "option", "multiple", "custom",
+        ] {
+            let f = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&f).await;
+            host.state.mini_replay = mini.then_some(3);
+            host.state.busy = true;
+            let typed = json!({"questions":[
+                {"question":"Pick one","multiple":false,"custom":false,"options":[{"label":"PRIVATE_A"}]},
+                {"question":"Pick more","multiple":true,"options":[{"label":"PRIVATE_B"},{"label":"C"}]}
+            ]});
+            let mut raw = typed.clone();
+            raw["questions"][0]["options"] =
+                json!({"label":if case == "option" {"PRIVATE_X"} else {"PRIVATE_A"}});
+            raw["questions"][0]["custom"] = json!(if case == "custom" { "true" } else { "false" });
+            raw["questions"][0]["multiple"] = json!("false");
+            raw["questions"][1]["multiple"] =
+                json!(if case == "multiple" { "false" } else { "true" });
+            raw["questions"][1]["options"] = json!(typed["questions"][1]["options"].to_string());
+            let (start, finish) = question_events(host.session_id, raw);
+            host.handle_agent_event(start);
+            ask_and_resolve(&mut host, &typed, case);
+            pump_question_events(&mut host);
+            host.handle_agent_event(finish);
+            host.state.busy = false;
+            let screen = progress_header(&host.state, 104);
+            assert_eq!(
+                screen.contains("2 questions answered"),
+                case == "answered",
+                "{case}: {screen}"
+            );
+            assert_eq!(
+                screen.contains("2 questions skipped"),
+                case == "skipped",
+                "{case}: {screen}"
+            );
+            assert!(
+                !screen.contains("PRIVATE") && !screen.contains("Pick"),
+                "{screen}"
+            );
+        }
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn question_receipt_pairs_the_live_broker_outcome_in_either_order_without_answer_text() {
     let provider = MockAnthropic::start().await;
     for mini in [false, true] {

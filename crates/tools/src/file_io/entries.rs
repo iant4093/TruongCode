@@ -30,6 +30,18 @@ impl<'a> Listing<'a> {
         })
     }
 
+    /// Remember a reviewed folder across prompts without keeping a
+    /// directory handle open while another application rebuilds it.
+    pub(crate) fn copy_identity(&self) -> io::Result<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok((self.before.dev(), self.before.ino()))
+        }
+        #[cfg(windows)]
+        super::metadata_identity(self.handle.path())
+    }
+
     pub(crate) fn current(&self) -> bool {
         // Windows has held every path component without delete sharing
         // throughout this read. Unix must also rule out a replacement.
@@ -52,22 +64,38 @@ impl<'a> Listing<'a> {
             .is_ok_and(|before| now.before.modified().is_ok_and(|after| before == after))
     }
 
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     pub(crate) fn entries(
         &self,
     ) -> io::Result<impl Iterator<Item = io::Result<(OsString, bool)>> + '_> {
-        descriptor::entries(self.handle.descriptor())
+        self.enumerate(false)
+    }
+
+    /// A replacement snapshot must not silently drop a link or special
+    /// file. Keep ordinary directory browsing on its existing filtered view.
+    pub(crate) fn entries_for_copy(
+        &self,
+    ) -> io::Result<impl Iterator<Item = io::Result<(OsString, bool)>> + '_> {
+        self.enumerate(true)
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn enumerate(
+        &self,
+        strict: bool,
+    ) -> io::Result<impl Iterator<Item = io::Result<(OsString, bool)>> + '_> {
+        descriptor::entries(self.handle.descriptor(), strict)
     }
 
     #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-    pub(crate) fn entries(
+    fn enumerate(
         &self,
+        strict: bool,
     ) -> io::Result<impl Iterator<Item = io::Result<(OsString, bool)>> + '_> {
         #[cfg(windows)]
         let path = self.handle.path();
         #[cfg(unix)]
         let path = self.path;
-        Ok(fs::read_dir(path)?.filter_map(|item| {
+        Ok(fs::read_dir(path)?.filter_map(move |item| {
             let entry = match item {
                 Ok(entry) => entry,
                 Err(e) => return Some(Err(e)),
@@ -79,7 +107,7 @@ impl<'a> Listing<'a> {
                 Err(e) => return Some(Err(e)),
             };
             if super::linked(&info) || (!info.is_dir() && !info.is_file()) {
-                return None;
+                return strict.then(|| Err(io::ErrorKind::InvalidData.into()));
             }
             Some(Ok((entry.file_name(), info.is_dir())))
         }))
@@ -109,6 +137,7 @@ mod descriptor {
 
     pub(super) fn entries(
         dir: &File,
+        strict: bool,
     ) -> io::Result<impl Iterator<Item = io::Result<(OsString, bool)>> + '_> {
         let duplicate = dir.try_clone()?;
         // SAFETY: duplicate owns a live directory descriptor. On success
@@ -121,14 +150,14 @@ mod descriptor {
             if finished {
                 return None;
             }
-            let next = stream.next_entry().transpose();
+            let next = stream.next_entry(strict).transpose();
             finished = !matches!(next, Some(Ok(_)));
             next
         }))
     }
 
     impl Stream {
-        fn next_entry(&self) -> io::Result<Option<(OsString, bool)>> {
+        fn next_entry(&self, strict: bool) -> io::Result<Option<(OsString, bool)>> {
             loop {
                 // SAFETY: readdir is only called by this local, single-reader
                 // iterator. Reset thread-local errno to distinguish EOF from
@@ -180,9 +209,11 @@ mod descriptor {
                         match unsafe { info.assume_init() }.st_mode & libc::S_IFMT {
                             libc::S_IFREG => false,
                             libc::S_IFDIR => true,
+                            _ if strict => return Err(io::ErrorKind::InvalidData.into()),
                             _ => continue,
                         }
                     }
+                    _ if strict => return Err(io::ErrorKind::InvalidData.into()),
                     _ => continue,
                 };
                 return Ok(Some((

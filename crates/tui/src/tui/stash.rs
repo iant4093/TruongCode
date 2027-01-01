@@ -8,12 +8,13 @@ use super::{AppState, NoticeKind, Overlay, UserShell};
 use crate::cli::attachments::PendingFiles;
 use crate::tui::app::draft_pointer::{Frame, Pointer};
 use opencode_core::agent::UserAttachment;
-use ratatui::layout::Size;
+use ratatui::layout::{Rect, Size};
 use std::{
     collections::VecDeque,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
+    sync::{Arc, Weak},
 };
 
 const MAX_DRAFTS: usize = 50;
@@ -34,7 +35,7 @@ pub(in crate::tui) struct Stamp {
 
 struct Draft {
     id: uuid::Uuid,
-    text: String,
+    text: Arc<String>,
     cursor: usize,
     selection: super::edit::Selection,
     marks: super::marks::Marks,
@@ -68,9 +69,19 @@ pub(super) struct Stash {
     filter_fold: bool,
     paging: bool,
     blurred: bool,
-    screen: Option<Size>,
+    screen: Option<(Size, Rect)>,
+    reads: Option<MemoryReads>,
+    returning: bool,
     painted: Option<MemoryRow>,
     pointer: Pointer,
+}
+
+// Keep only the identities of eligible rows for this visit. A weak
+// identity cannot extend the lifetime of a removed draft's text or files.
+struct MemoryReads {
+    owner: uuid::Uuid,
+    epoch: u64,
+    ids: Vec<(uuid::Uuid, Weak<String>)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -100,6 +111,67 @@ impl fmt::Debug for Stash {
 }
 
 impl AppState {
+    pub(in crate::tui) fn browsing_memory(&self) -> bool {
+        matches!(self.overlay, Overlay::Stash { .. })
+            || matches!(&self.overlay, Overlay::SavedDrafts(panel) if panel.mode == saved::Mode::MemoryRead)
+    }
+
+    pub(in crate::tui) fn clear_memory_reads(&mut self) {
+        self.stash.reads = None;
+        self.stash.returning = false;
+    }
+
+    pub(in crate::tui) fn offer_memory_reads(
+        &mut self,
+        owner: uuid::Uuid,
+        eligible: impl Fn(&saved::Entry) -> bool,
+    ) {
+        let ids = self
+            .stash
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.memory_candidate(*i).as_ref().is_some_and(&eligible))
+            .map(|(_, row)| (row.id, Arc::downgrade(&row.text)))
+            .collect();
+        self.stash.reads = Some(MemoryReads {
+            owner,
+            epoch: self.transcript_epoch,
+            ids,
+        });
+    }
+
+    pub(in crate::tui) fn offer_memory_read(&self, index: usize, area: Rect) -> bool {
+        area.width >= 42 && area.height >= 7 && self.memory_readable(index)
+    }
+
+    pub(in crate::tui) fn memory_readable(&self, index: usize) -> bool {
+        let (Some(offers), Some(draft)) = (&self.stash.reads, self.stash.entries.get(index)) else {
+            return false;
+        };
+        self.session_id == Some(offers.owner)
+            && offers.epoch == self.transcript_epoch
+            && !self.stash.blurred
+            && self.stash_available()
+            && self.tab_idle()
+            && self.stash.filter.rank(index).is_some()
+            && !draft.memory_only()
+            && offers
+                .ids
+                .iter()
+                .any(|(id, text)| *id == draft.id && text.ptr_eq(&Arc::downgrade(&draft.text)))
+    }
+
+    pub(in crate::tui) fn awaiting_memory_read(&self) -> bool {
+        self.memory_row().is_some_and(|row| {
+            self.stash.painted.as_ref() != Some(&row) && self.memory_readable(row.position)
+        })
+    }
+
+    pub(in crate::tui) fn returning_to_memory(&self) -> bool {
+        self.stash.returning && matches!(self.overlay, Overlay::Stash { .. })
+    }
+
     pub(in crate::tui) fn memory_filter(&self) -> &filter::Filter {
         &self.stash.filter
     }
@@ -150,7 +222,8 @@ impl AppState {
     }
 
     pub(in crate::tui) fn edit_memory_filter(&mut self, key: crossterm::event::KeyEvent) -> bool {
-        if !self.stash_available()
+        if self.stash.returning
+            || !self.stash_available()
             || !matches!(
                 self.overlay,
                 Overlay::Stash {
@@ -224,12 +297,12 @@ impl AppState {
             } => {
                 self.stash.filter.rank(index)?;
                 let row = self.stash.entries.get(index)?;
-                (row.id, &row.text)
+                (row.id, row.text.as_str())
             }
             Overlay::SavedDrafts(panel) if panel.mode == saved::Mode::List => {
                 panel.filter.rank(index)?;
                 let row = panel.rows.get(index)?;
-                (row.id, &row.text)
+                (row.id, row.text.as_str())
             }
             _ => return None,
         };
@@ -241,7 +314,7 @@ impl AppState {
     }
 
     pub(in crate::tui) fn draft_frame_ready(&self, screen: Size) -> bool {
-        self.stash.screen == Some(screen)
+        self.stash.screen.is_some_and(|(prior, _)| prior == screen)
             && match &self.overlay {
                 Overlay::Stash {
                     deleting: false, ..
@@ -268,27 +341,32 @@ impl AppState {
     pub(in crate::tui) fn paint_drafts(
         &mut self,
         screen: Size,
+        area: Rect,
         visible: bool,
         frame: Option<Box<Frame>>,
     ) {
         self.stash.painted = None;
         self.stash.screen = None;
+        if self.stash.reads.is_some() && !self.browsing_memory() {
+            self.clear_memory_reads();
+        }
         if self.draft_picker_blurred() || !self.stash_available() {
             self.stash.pointer = Default::default();
             return;
         }
+        self.stash.returning = false;
         if visible {
             self.stash.painted = self.memory_row();
-            self.stash.screen = Some(screen);
+            self.stash.screen = Some((screen, area));
         } else if matches!(&self.overlay, Overlay::SavedDrafts(panel) if panel.visible) {
-            self.stash.screen = Some(screen);
+            self.stash.screen = Some((screen, area));
         }
         let frame = frame.filter(|_| self.draft_frame_ready(screen));
         self.stash.pointer.paint(frame);
     }
 
     pub(in crate::tui) fn check_draft_screen(&mut self, screen: Size) {
-        if self.stash.screen.is_some_and(|prior| prior != screen) {
+        if self.stash.screen.is_some_and(|(prior, _)| prior != screen) {
             self.interrupt_drafts(None);
         }
     }
@@ -453,7 +531,7 @@ impl AppState {
         self.composer.invalidate_steer();
         self.stash.entries.push_front(Draft {
             id: uuid::Uuid::new_v4(),
-            text: self.composer.text(),
+            text: Arc::new(self.composer.text()),
             cursor: self.composer.cursor(),
             selection: std::mem::take(&mut self.composer.edit.selection),
             marks: std::mem::take(&mut self.composer.marks),
@@ -471,6 +549,7 @@ impl AppState {
         if !self.stash_available() {
             return;
         }
+        self.clear_memory_reads();
         // Even an empty terminal can open saved drafts from a prior launch.
         self.stash.filter.reset();
         self.stash.paging = false;
@@ -546,7 +625,10 @@ impl AppState {
             *deleting = true;
             return;
         }
-        self.stash.entries.remove(*selected);
+        let removed = self.stash.entries.remove(*selected);
+        if let (Some(reads), Some(row)) = (&mut self.stash.reads, removed) {
+            reads.ids.retain(|(id, _)| *id != row.id);
+        }
         self.stash.filter.invalidate();
         self.stash.painted = None;
         *deleting = false;
@@ -561,6 +643,31 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_read_offers_never_move_to_another_id_or_replacement_text() {
+        let mut state = AppState::new("/workspace");
+        let owner = uuid::Uuid::new_v4();
+        state.session_id = Some(owner);
+        state.composer.set_text("earlier");
+        state.stash_draft();
+        state.composer.set_text("later");
+        state.stash_draft();
+        state.open_stash();
+        state.offer_memory_reads(owner, |entry| entry.text == "later");
+        assert!(state.memory_readable(0) && !state.memory_readable(1));
+        state.stash.entries.swap(0, 1);
+        assert!(!state.memory_readable(0) && state.memory_readable(1));
+        let old = state.stash.entries[1].id;
+        state.stash.entries[1].id = uuid::Uuid::new_v4();
+        assert!(!state.memory_readable(1));
+        state.stash.entries[1].id = old;
+        assert!(state.memory_readable(1));
+        state.stash.entries[1].text = Arc::new("replacement".to_owned());
+        assert!(!state.memory_readable(1));
+        state.open_stash();
+        assert!(state.stash.reads.is_none());
+    }
 
     #[test]
     fn stash_keeps_file_only_snapshots_and_refuses_to_replace_staged_files() {

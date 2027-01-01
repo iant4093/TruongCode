@@ -53,6 +53,13 @@ impl Window {
         Self { owner, last: None }
     }
 
+    /// Leaving the screen restores the caller's title. Recheck the name
+    /// on the next draw, even if this chat did not change while away.
+    /// A handoff never grants a different chat permission to show its name.
+    pub(in crate::tui) fn handoff(&mut self) {
+        self.last = None;
+    }
+
     pub(in crate::tui) fn update(
         &mut self,
         state: &AppState,
@@ -181,6 +188,25 @@ mod tests {
     use super::*;
     use opencode_core::permission::{PermissionAction, PermissionRequest};
     use uuid::Uuid;
+
+    #[test]
+    fn foreground_return_drops_only_the_emission_cache() {
+        let mut state = AppState::new("synthetic");
+        let id = Uuid::new_v4();
+        state.session_id = Some(id);
+        let mut window = Window::new(&state, true);
+        let reviewed = (blake3::hash(b"Parsing comments"), 2);
+        window.last = Some(reviewed);
+        window.handoff();
+        assert_eq!(window.owner, Some((id, state.transcript_epoch)));
+        assert!(window.last.is_none());
+
+        // A switched chat cannot inherit the launch opt-in, even on
+        // return to the original ID after another editor or suspension.
+        window.owner = None;
+        window.handoff();
+        assert!(window.owner.is_none() && window.last.is_none());
+    }
 
     #[test]
     fn titles_are_opt_in_and_exclude_names_paths_and_decision_details() {

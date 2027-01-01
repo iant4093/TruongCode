@@ -670,8 +670,10 @@ fn draw_chat(
     let allow_chat = state.tab_idle() && state.worker_parent.is_none();
     let draft_ready = allow_chat && state.stash_available() && !state.draft_picker_blurred();
     state.project_drafts(stash::preview_width(area));
+    let current =
+        matches!(&state.overlay, Overlay::SavedDrafts(panel) if state.memory_read_current(panel));
     if let Overlay::SavedDrafts(panel) = &mut state.overlay {
-        let ready = draft_ready && state.session_id == Some(panel.session);
+        let ready = current && draft_ready && state.session_id == Some(panel.session);
         stash::prepare(
             area,
             frame.area().as_size(),
@@ -951,6 +953,7 @@ fn draw_chat(
     }
     state.paint_drafts(
         frame.area().as_size(),
+        area,
         modals.memory_visible,
         modals.draft_list,
     );
@@ -3935,6 +3938,47 @@ pub(super) fn fits_prompt_images(state: &AppState, area: Rect) -> bool {
         >= 9 + rows * PREVIEW_HEIGHT
 }
 
+fn queue_header(state: &AppState, session: uuid::Uuid, count: usize, width: u16) -> String {
+    let status = if state.followups.running(session) {
+        "queued"
+    } else {
+        "paused"
+    };
+    let mut label = format!("{count} {status} · ");
+    if width < 48
+        || !state.prompt_available()
+        || state.overlay.is_modal()
+        || state.worker_parent.is_some()
+        || state.leader_pending()
+        || state.terminals.focused()
+        || state.status_location().is_some()
+    {
+        return label;
+    }
+
+    // Keep each action intact. A palette route already names the command.
+    let mut append = |hint: &str| {
+        if Span::raw(label.as_str()).width() + Span::raw(hint).width() <= usize::from(width) {
+            label.push_str(hint);
+        }
+    };
+    if let Some(key) = state.queue_review_hint(session) {
+        let verb = if key.contains(" → ") { "" } else { " edit" };
+        append(&format!("{key}{verb} · "));
+    }
+    // Ctrl+K pauses instead of restoring when the composer is occupied.
+    if width >= 68
+        && state.overlay.is_none()
+        && state.composer.is_empty()
+        && !state.has_files()
+        && !state.composer.has_recall_draft()
+        && state.keymap.retain_help("Ctrl+K")
+    {
+        append("Ctrl+K restore · ");
+    }
+    label
+}
+
 fn render_composer(
     frame: &mut Frame,
     area: Rect,
@@ -4169,11 +4213,6 @@ fn render_composer(
             inner.y += 1;
         }
     } else if let (Some(queue), Some(session)) = (state.queued(), state.session_id) {
-        let status = if state.followups.running(session) {
-            "queued"
-        } else {
-            "paused"
-        };
         for (index, draft) in queue.iter().take(2).enumerate() {
             if inner.height <= 1 {
                 break;
@@ -4186,22 +4225,8 @@ fn render_composer(
             };
             let label = if index > 0 {
                 "  2 · ".to_owned()
-            } else if inner.width < 48 {
-                format!("{} {status} · ", queue.len())
-            } else if inner.width < 68 {
-                format!(
-                    "{} {status} · {} edit · ",
-                    queue.len(),
-                    state.short_hint("session.queued_prompts", "Ctrl+X Q", "/queue")
-                )
             } else {
-                let edit = state.short_hint("session.queued_prompts", "Ctrl+X Q", "/queue");
-                let restore = if state.keymap.retain_help("Ctrl+K") {
-                    "Ctrl+K restore · "
-                } else {
-                    ""
-                };
-                format!("{} {status} · {edit} edit · {restore}", queue.len())
+                queue_header(state, session, queue.len(), inner.width)
             };
             let width = usize::from(inner.width);
             let preview = summary
@@ -4949,7 +4974,7 @@ fn footer_with_hint(
                             }
                         }
                     }
-                    Mode::Save | Mode::Read => {
+                    Mode::Save | Mode::Read | Mode::MemoryRead => {
                         if panel.armed(state.transcript_epoch) {
                             add_key_hint(&mut spans, "Y", "save local copy", theme);
                         }
@@ -4985,6 +5010,9 @@ fn footer_with_hint(
                     add_key_hint(&mut spans, "/ or Ctrl+F", "find", theme);
                 }
                 if has_row {
+                    if state.memory_readable(*selected) {
+                        add_key_hint(&mut spans, "Right", "read", theme);
+                    }
                     if !memory_only {
                         add_key_hint(
                             &mut spans,
@@ -7889,6 +7917,8 @@ fn render_stash(
             "Tab Saved drafts · / Find"
         } else if state.memory_only_draft(selected) {
             "Memory only · Tab Saved drafts · / Find"
+        } else if state.offer_memory_read(selected, area) {
+            "Right Read · Tab Saved drafts · S Review saving a copy · / Find"
         } else {
             "Tab Saved drafts · S Review saving a copy · / Find"
         };

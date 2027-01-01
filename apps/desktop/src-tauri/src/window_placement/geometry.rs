@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const DEFAULT: [u32; 2] = [1280, 820];
 pub(super) const MINIMUM: [u32; 2] = [940, 620];
+pub(crate) const CHAT_MINIMUM: [u32; 2] = [480, 360];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Screen {
@@ -32,11 +33,130 @@ impl Screen {
     }
 }
 
+/// The builder centers a new child in logical units. Bound its minimum
+/// too, or the native constraints can undo a smaller initial size.
+pub(super) fn child_size(
+    screen: Option<Screen>,
+    mut client: [f64; 2],
+    minimum: [u32; 2],
+) -> ([f64; 2], [f64; 2]) {
+    let mut minimum = minimum.map(f64::from);
+    if let Some(screen) = screen.filter(|s| s.usable()) {
+        for i in 0..2 {
+            let available = f64::from(screen.size[i]) / screen.scale;
+            minimum[i] = minimum[i].min(available);
+            client[i] = client[i].clamp(minimum[i], available);
+        }
+    }
+    (client, minimum)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Bounds {
     pub position: [i32; 2],
     pub inner: [u32; 2],
     pub outer: [u32; 2],
+}
+
+/// Keep the entire display rectangle, including areas reserved for the
+/// taskbar or Dock. A window in one of those areas is still connected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Display {
+    pub screen: Screen,
+    pub position: [i32; 2],
+    pub size: [u32; 2],
+}
+
+impl Display {
+    fn clear_of(self, bounds: Bounds, scale: f64, appkit: bool) -> bool {
+        if !self.screen.usable() {
+            return false;
+        }
+        // AppKit uses each object's own backing factor for desktop
+        // coordinates. Windows already provides one physical space.
+        let (display_unit, window_unit) = if appkit {
+            (self.screen.scale, scale)
+        } else {
+            (1., 1.)
+        };
+        let mut separate = false;
+        for i in 0..2 {
+            let Some(end) = self.position[i].checked_add_unsigned(self.size[i]) else {
+                return false;
+            };
+            if self.screen.work[i] < self.position[i]
+                || self.screen.work[i].saturating_add_unsigned(self.screen.size[i]) > end
+            {
+                return false;
+            }
+            separate |= f64::from(end) / display_unit
+                <= f64::from(bounds.position[i]) / window_unit
+                || f64::from(self.position[i]) / display_unit
+                    >= (f64::from(bounds.position[i]) + f64::from(bounds.outer[i])) / window_unit;
+        }
+        separate
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Placement {
+    pub bounds: Bounds,
+    pub scale: f64,
+    pub current: Option<Display>,
+    pub primary: Display,
+    pub displays: Vec<Display>,
+}
+
+/// Explicit activation only. A failed read, changing layout or even a
+/// sliver on another monitor takes precedence over repositioning.
+pub(super) fn recover(
+    mut sample: impl FnMut() -> Option<Placement>,
+    minimum: [u32; 2],
+    appkit: bool,
+) -> Option<Plan> {
+    let placement = sample()?;
+    let Placement {
+        bounds,
+        scale,
+        primary,
+        ref displays,
+        current,
+    } = placement;
+    if !(0.25..=16.).contains(&scale)
+        || bounds.position.contains(&i32::MIN)
+        || bounds.position == [-32000; 2]
+        || bounds.inner.contains(&0)
+        || (0..2).any(|i| {
+            bounds.inner[i] > bounds.outer[i]
+                || bounds.position[i]
+                    .checked_add_unsigned(bounds.outer[i])
+                    .is_none()
+        })
+        || !displays.contains(&primary)
+    {
+        return None;
+    }
+    // Windows reports the nearest monitor even with no overlap. AppKit
+    // ties a screen to an intersection, so leave any such window alone.
+    match (appkit, current) {
+        (false, Some(display)) if displays.contains(&display) && display.screen.scale == scale => {}
+        (true, None) => {}
+        _ => return None,
+    }
+    for (i, display) in displays.iter().enumerate() {
+        if !display.clear_of(bounds, scale, appkit)
+            || displays[..i]
+                .iter()
+                .any(|other| other.screen.origin == display.screen.origin && other != display)
+        {
+            return None;
+        }
+    }
+    let frame = normal_frame(bounds, scale, primary.screen.origin, [0; 2])?;
+    // A live window still has its measured native border and title bar.
+    let chrome = frame.physical_chrome(primary.screen.scale);
+    let plan = fit_on(&primary.screen, Some(frame), None, chrome, minimum)?;
+    (sample()? == placement).then_some(plan)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +180,11 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    fn physical_chrome(self, scale: f64) -> [u32; 2] {
+        self.chrome
+            .map(|value| (f64::from(value) * scale).ceil() as u32)
+    }
+
     pub fn valid(&self) -> bool {
         (0..2).all(|i| {
             self.client[i] > 0
@@ -105,18 +230,21 @@ pub(super) fn observe(
     if !screen.has_window(bounds) || bounds.inner.contains(&0) {
         return None;
     }
+    let offset = std::array::from_fn(|i| {
+        ((f64::from(bounds.position[i]) - f64::from(screen.work[i])) / screen.scale).round() as i32
+    });
+    normal_frame(bounds, screen.scale, screen.origin, offset)
+}
+
+fn normal_frame(bounds: Bounds, scale: f64, monitor: [i32; 2], offset: [i32; 2]) -> Option<Frame> {
     let frame = Frame {
-        monitor: screen.origin,
-        offset: std::array::from_fn(|i| {
-            ((f64::from(bounds.position[i]) - f64::from(screen.work[i])) / screen.scale).round()
-                as i32
-        }),
+        monitor,
+        offset,
         client: bounds
             .inner
-            .map(|value| (f64::from(value) / screen.scale).round() as u32),
+            .map(|value| (f64::from(value) / scale).round() as u32),
         chrome: std::array::from_fn(|i| {
-            (f64::from(bounds.outer[i].saturating_sub(bounds.inner[i])) / screen.scale).ceil()
-                as u32
+            (f64::from(bounds.outer[i].saturating_sub(bounds.inner[i])) / scale).ceil() as u32
         }),
         maximized: false,
     };
@@ -142,6 +270,25 @@ pub(super) fn fit_for(
             .find(|s| s.usable() && s.origin == frame.monitor)
     });
     let screen = exact.or_else(|| screens.iter().find(|s| s.usable()))?;
+    // A saved frame may come from a differently decorated window. Keep
+    // its estimated border from crowding out the controls.
+    let chrome = saved.map_or([0; 2], |f| f.physical_chrome(screen.scale));
+    fit_on(
+        screen,
+        saved,
+        exact.and(saved).map(|frame| frame.offset),
+        std::array::from_fn(|i| chrome[i].min(screen.size[i] / 4)),
+        minimum_size,
+    )
+}
+
+fn fit_on(
+    screen: &Screen,
+    saved: Option<Frame>,
+    offset: Option<[i32; 2]>,
+    chrome: [u32; 2],
+    minimum_size: [u32; 2],
+) -> Option<Plan> {
     let desired = saved.map_or(DEFAULT, |f| f.client);
     let mut plan = Plan {
         position: screen.work,
@@ -152,21 +299,18 @@ pub(super) fn fit_for(
     };
     for i in 0..2 {
         let scale = screen.scale;
-        let chrome = saved.map_or(0, |f| (f64::from(f.chrome[i]) * scale).ceil() as u32);
-        // Even an old frame from a differently decorated window must
-        // leave enough client area to reach the controls.
-        let available = screen.size[i] - chrome.min(screen.size[i] / 4);
+        let available = screen.size[i]
+            .checked_sub(chrome[i])
+            .filter(|size| *size > 0)?;
         let minimum = (f64::from(minimum_size[i]) * scale).ceil() as u32;
         let client = ((f64::from(desired[i]) * scale).round() as u32)
             .clamp(minimum.min(available), available);
         plan.client[i] = client;
         plan.minimum[i] = f64::from(minimum.min(available)) / scale;
         let free = available - client;
-        let inset = match (exact, saved) {
-            (Some(_), Some(frame)) => {
-                ((f64::from(frame.offset[i]) * scale).round() as u32).min(free)
-            }
-            _ => free / 2,
+        let inset = match offset {
+            Some(offset) => ((f64::from(offset[i]) * scale).round() as u32).min(free),
+            None => free / 2,
         };
         plan.position[i] = screen.work[i].checked_add_unsigned(inset)?;
     }

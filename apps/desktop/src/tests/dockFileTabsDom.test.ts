@@ -7,6 +7,102 @@ import { effectiveKeymap, resolveKeymapAction, type KeymapOverrides } from '../l
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+it.each([false, true])('keeps middle close on the same saved or temporary dock label (compact %s)', compact => {
+  const holder = document.createElement('section');
+  holder.id = 'dock-panel-files';
+  const editor = document.createElement('input');
+  document.body.append(holder, editor);
+  const root = createRoot(holder);
+  const tabs = { workspace: '/demo', root: 'chat', active: 'a/main.ts',
+    paths: ['a/main.ts', 'b/main.ts'], closed: [] };
+  const close = vi.fn(), preview = vi.fn();
+  const current = compact ? null : 'tmp.ts';
+  const label = (index: number) => holder.querySelectorAll<HTMLButtonElement>('.dock-file-label')[index];
+  const render = (owner = tabs, path = current, small = compact, available = () => true) =>
+    act(() => root.render(createElement(DockFileTabs, { tabs: owner, current: path, compact: small,
+      close, preview, available })));
+  const target = compact ? 1 : 2;
+  const name = compact ? 'b/main.ts' : 'tmp.ts';
+  function middle(type: string, init: PointerEventInit = {}, button = label(target)) {
+    const event = new PointerEvent(type, { bubbles: true, cancelable: true, pointerType: 'mouse',
+      pointerId: 5, button: 1, detail: 1, buttons: type.endsWith('down') || type === 'pointermove' ? 4 : 0,
+      clientX: 85, clientY: 18, isPrimary: true, ...init });
+    act(() => { button.dispatchEvent(event); });
+    return event;
+  }
+  function down(init?: PointerEventInit) {
+    middle('pointerdown', init);
+    expect(middle('mousedown', init).defaultPrevented).toBe(true);
+  }
+  function up(init?: PointerEventInit) {
+    middle('pointerup', init);
+    middle('mouseup', init);
+    expect(middle('auxclick', init).defaultPrevented).toBe(true);
+  }
+  try {
+    render();
+    editor.value = 'keep my draft';
+    editor.focus();
+    editor.setSelectionRange(2, 6, 'backward');
+    for (const init of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { shiftKey: true },
+      { pointerType: 'touch' }, { pointerType: 'pen' }, { isPrimary: false }, { detail: 2 }]) {
+      down(init);
+      up();
+      down();
+      up(init);
+    }
+    expect(close).not.toHaveBeenCalled();
+    for (const cancel of [
+      () => middle('pointermove', { clientX: 89 }),
+      () => middle('pointerup', {}, label(0)),
+      () => middle('pointercancel'),
+      () => middle('lostpointercapture'),
+      () => window.dispatchEvent(new Event('blur')),
+      () => window.dispatchEvent(new Event('resize')),
+      () => holder.querySelector('.dock-file-strip')!.dispatchEvent(new Event('scroll')),
+      () => document.dispatchEvent(new Event('visibilitychange')),
+      () => { render({ ...tabs, root: 'other' }); render(); },
+      () => { render({ ...tabs, workspace: '/other' }); render(); },
+      () => { render(tabs, 'b/main.ts'); render(); },
+      () => { render(tabs, current, !compact); render(); },
+    ]) {
+      down();
+      cancel();
+      up();
+    }
+    down();
+    up({ pointerId: 15 });
+    let live = true;
+    render(tabs, current, compact, () => live);
+    down();
+    live = false;
+    render();
+    up();
+    down();
+    const escape = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    expect(escape()).toBe(false);
+    up();
+    expect(escape()).toBe(true);
+    expect(close).not.toHaveBeenCalled();
+    down();
+    up();
+    up();
+    expect(close).toHaveBeenCalledExactlyOnceWith(name);
+    expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([2, 6, 'backward']);
+    act(() => label(target).focus());
+    down();
+    up();
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).toBe(label(target - 1));
+    expect(preview).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    holder.remove();
+    editor.remove();
+  }
+});
+
 it.each([true, false])('targets displayed dock paths and retires stale file shortcuts (Mac %s)', isMac => {
   const holder = document.createElement('section');
   holder.id = 'dock-panel-files';

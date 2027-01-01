@@ -102,6 +102,8 @@ pub(super) fn draw_memory_search(
             "Del again to remove · Esc Cancel"
         } else if state.memory_only_draft(selected) {
             "Memory only · Esc Clear · Enter Restore · Tab Saved"
+        } else if state.offer_memory_read(selected, area) {
+            "Right Read · Esc Clear · Enter Restore · Ctrl+S Save · Tab Saved"
         } else {
             "Esc Clear · Enter Restore · Ctrl+S Save · Tab Saved"
         },
@@ -267,7 +269,7 @@ fn body(
                 }
             }
         }
-        let (notice, keys) = if panel.mode == Mode::Read {
+        let (notice, keys) = if panel.reading() {
             ("Your prompt stays unchanged.", "Esc Back")
         } else if panel.mode == Mode::Restore {
             if !marked {
@@ -352,7 +354,8 @@ pub(super) fn draw(
 ) -> Option<Box<DraftFrame>> {
     let mut indices = Vec::new();
     let mut page = panel.review_page(state.transcript_epoch, frame.area().as_size(), area);
-    let readable = panel.readable(state.transcript_epoch, frame.area().as_size(), area);
+    let readable = state.memory_read_current(panel)
+        && panel.readable(state.transcript_epoch, frame.area().as_size(), area);
     let rows = readable
         .then(|| body(area, panel, theme, &mut indices, &mut page))
         .flatten()
@@ -379,6 +382,7 @@ pub(super) fn draw(
         Mode::List => format!("Saved drafts · This project · {}", panel.rows.len()),
         Mode::Save => format!("Save memory draft {}?", panel.memory + 1),
         Mode::Read => format!("Saved draft {} · Read only", panel.selected + 1),
+        Mode::MemoryRead => format!("Memory draft {} · Read only", panel.memory + 1),
         Mode::Restore => "Copy saved references?".to_owned(),
         Mode::Delete => "Delete saved draft?".to_owned(),
     };

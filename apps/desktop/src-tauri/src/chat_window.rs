@@ -91,12 +91,15 @@ fn create<R: Runtime>(
     label: &str,
     frame: Option<crate::window_placement::Frame>,
 ) -> tauri::Result<WebviewWindow<R>> {
+    use crate::window_placement::{child_size, CHAT_MINIMUM};
+
+    let ([width, height], [min_width, min_height]) = child_size(app, [780.; 2], CHAT_MINIMUM);
     let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .title("TruongCode")
         .incognito(true)
         .visible(false)
-        .inner_size(780., 780.)
-        .min_inner_size(480., 360.)
+        .inner_size(width, height)
+        .min_inner_size(min_width, min_height)
         .center()
         .decorations(!cfg!(windows))
         .transparent(cfg!(windows))
@@ -218,6 +221,7 @@ async fn show<R: Runtime>(
     state.check_window_origin(&owner, &opening).await?;
     if let Some(label) = bridge.find(&owner)? {
         if let Some(child) = app.get_webview_window(&label) {
+            crate::window_placement::recover_disconnected(&child);
             settings_window::focus(&child).map_err(|_| FAILED.to_owned())?;
             return Ok(None);
         }

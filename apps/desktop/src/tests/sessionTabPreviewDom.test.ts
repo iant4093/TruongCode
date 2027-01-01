@@ -281,6 +281,132 @@ describe.each(['top', 'side'])('%s session tab previews', (layout) => {
     expect(document.activeElement).toBe(document.body);
   });
 
+  it('keeps the keyboard preview when scrolling changes the tab under a stationary pointer', () => {
+    const input = render();
+    const { strip } = overflow();
+    function move(el: Element, x: number, buttons = 0) {
+      act(() => { el.dispatchEvent(new PointerEvent('pointermove',
+        { bubbles: true, pointerType: 'mouse', clientX: x, clientY: 42, buttons })); });
+    }
+    const pointAt = (el: Element, x = 390) => point(el, { clientX: x, clientY: 42 });
+    pointAt(tab(0));
+    move(tab(0), 390);
+    act(() => tab(0).focus());
+    key(tab(0), 'End');
+    away(tab(0), tab(1));
+    pointAt(tab(1));
+    move(tab(1), 390); // WebKit dispatches this even with no displacement.
+    tick(751);
+    expect(preview()?.textContent).toBe('New thread');
+    expect(document.activeElement).toBe(tab(2));
+    // WebKit may cross from the title into its enclosing tab on this move.
+    point(tab(1), { clientX: 396, clientY: 42, relatedTarget: tab(1).querySelector('.session-tab-title,.top-tab-title') });
+    move(tab(1), 396);
+    tick(751);
+    expect(preview()?.textContent).toContain('Review beta');
+    act(() => { window.dispatchEvent(new Event('wheel')); });
+    strip.scrollLeft = 0;
+    away(tab(1), tab(0));
+    pointAt(tab(0), 396); // Chromium may omit pointermove entirely.
+    tick(751);
+    expect(preview()).toBeNull();
+    move(tab(0), 397, 1);
+    tick(751);
+    expect(preview()).toBeNull();
+    move(tab(0), 403);
+    tick(751);
+    expect(preview()?.textContent).toContain('Read <script> literally');
+    act(() => {
+      tab(0).dispatchEvent(new PointerEvent('pointerout',
+        { bubbles: true, clientX: 320, clientY: 220, relatedTarget: document.body }));
+    });
+    tick(501);
+    expect(preview()).toBeNull();
+    pointAt(tab(0), 403);
+    move(tab(0), 403);
+    tick(751);
+    expect(preview()?.textContent).toContain('Read <script> literally');
+    expect(input.onSelectTab).not.toHaveBeenCalled();
+  });
+
+  it('keeps the first plain Escape in an active or pending preview and leaves the next to the shell', () => {
+    const input = render();
+    const shell = vi.fn();
+    window.addEventListener('keydown', shell);
+    try {
+      for (const ms of [120, 780]) {
+        act(() => tab(0).focus());
+        key(tab(0), 'ArrowRight');
+        tick(ms);
+        shell.mockClear();
+        expect(key(tab(1), 'Escape').defaultPrevented).toBe(true);
+        expect(shell).not.toHaveBeenCalled();
+        tick(780);
+        expect(preview()).toBeNull();
+        expect(document.activeElement).toBe(tab(1));
+        expect(key(tab(1), 'Escape').defaultPrevented).toBe(false);
+        expect(shell).toHaveBeenCalledOnce();
+      }
+      for (const init of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { ctrlKey: true },
+        { repeat: true }, { altKey: true }, { metaKey: true }]) {
+        point(tab(1));
+        tick(780);
+        expect(key(tab(1), 'Escape', init).defaultPrevented).toBe(false);
+        expect(preview()).toBeNull();
+      }
+      expect(input.onSelectTab).not.toHaveBeenCalled();
+      expect(input.onCloseTab).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', shell);
+    }
+  });
+
+  it('reveals an unseen keyboard target before selection, menu, or closing, even through assistive click', () => {
+    const input = render();
+    const { strip, visible } = overflow();
+    const last = tab(2);
+    const close = last.querySelector<HTMLButtonElement>('[data-tab-close]')!;
+    const hide = (button: HTMLElement) => {
+      act(() => button.focus());
+      strip.scrollLeft = 0;
+      expect(visible(2)).toBe(false);
+    };
+    for (const [target, value, init] of [
+      [last, 'Enter', {}], [last, ' ', {}], [last, 'ContextMenu', {}], [last, 'F10', { shiftKey: true }],
+      [close, 'Enter', {}], [close, ' ', {}],
+    ] as const) {
+      hide(target);
+      expect(key(target, value, init).defaultPrevented).toBe(true);
+      expect(visible(2)).toBe(true);
+      expect(document.activeElement).toBe(target);
+      key(target, value, { ...init, repeat: true });
+    }
+    for (const [target, type] of [[last, 'click'], [last, 'contextmenu'], [close, 'click']] as const) {
+      hide(target);
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true });
+      act(() => { target.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+      expect(visible(2)).toBe(true);
+    }
+    // Assistive activation can target the row without first moving focus.
+    act(() => tab(0).focus());
+    strip.scrollLeft = 0;
+    act(() => { last.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 })); });
+    expect(document.activeElement).toBe(tab(0));
+    expect(visible(2)).toBe(true);
+    expect(input.onOpenTabMenu).not.toHaveBeenCalled();
+    expect(input.onCloseTab).not.toHaveBeenCalled();
+    expect(input.onSelectTab).not.toHaveBeenCalled();
+    act(() => close.focus());
+    act(() => close.click());
+    expect(input.onCloseTab).toHaveBeenCalledOnce();
+    act(() => last.focus());
+    key(last, 'Enter');
+    expect(input.onSelectTab).toHaveBeenCalledExactlyOnceWith('tab:c');
+    key(last, 'F10', { shiftKey: true });
+    expect(input.onOpenTabMenu).toHaveBeenCalledOnce();
+  });
+
   it('ends fast switching when another input or window change interrupts a pointer hop', () => {
     render();
     for (const name of ['keydown', 'pointerdown', 'blur']) {

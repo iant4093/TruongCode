@@ -1377,3 +1377,140 @@ fn native_pending_shell_count_fits_after_controls_and_only_on_a_settled_owner() 
         assert!(!measured_footer(&state, 120).contains("/jobs"));
     }
 }
+
+fn native_queue_fixture() -> AppState {
+    let mut state = shell_chat();
+    let session = state.session_id.unwrap();
+    state.followups.begin(session, 31, false);
+    state.busy = true;
+    state.turn_finished_seen = false;
+    for prompt in ["PRIVATE_QUEUE_1", "PRIVATE_QUEUE_2"] {
+        state.composer.set_text(prompt);
+        state.queue_draft(session, 31);
+        assert!(state.composer.is_empty());
+    }
+    assert_eq!(state.waiting_count(), 2);
+    state
+}
+
+#[test]
+fn native_queue_status_is_additive_at_every_width_and_never_shows_the_preview() {
+    use crate::tui::display::MiniFooter;
+
+    for layout in [
+        MiniFooter::Standard,
+        MiniFooter::Detailed,
+        MiniFooter::Compact,
+    ] {
+        let mut state = native_queue_fixture();
+        let session = state.session_id.unwrap();
+        let mut surface = Surface::new(&state, true).unwrap();
+        state.view.mini_footer = layout;
+        let active = paint(&mut surface, &state, 140);
+        assert!(
+            active.contains("2 queued  Ctrl+X Q") && active.contains("Esc cancels"),
+            "{active:?}"
+        );
+        assert!(!active.contains("PRIVATE"));
+        state.busy = false;
+        state.overlay = Overlay::Help;
+        assert!(state.finish_followups(session, 31, true).is_none());
+        state.close_overlay();
+        state.follow_latest();
+        let paused = paint(&mut surface, &state, 140);
+        assert!(paused.contains("2 paused  Ctrl+X Q"), "{paused:?}");
+        assert!(!paused.contains("PRIVATE"));
+
+        let mut empty = shell_chat();
+        empty.view.mini_footer = layout;
+        for s in [&mut empty, &mut state] {
+            assert!(s.update_shell_activity(vec!["PRIVATE_SHELL".into()]));
+        }
+        let mut count_only = false;
+        let mut hidden = false;
+        for width in 40..=140 {
+            let shown = measured_footer(&state, width);
+            let before = measured_footer(&empty, width);
+            assert!(!shown.contains("PRIVATE"));
+            if shown.contains("2 paused  Ctrl+X Q") {
+                assert_eq!(shown.replace("  2 paused  Ctrl+X Q", ""), before);
+            } else if shown.contains("2 paused") {
+                assert_eq!(shown.replace("  2 paused", ""), before);
+                count_only = true;
+            } else {
+                assert_eq!(shown, before);
+                hidden = true;
+            }
+        }
+        assert!(hidden && count_only);
+        let full = measured_footer(&state, 140);
+        assert!(full.contains("1 shell active") && full.contains("2 paused  Ctrl+X Q"));
+    }
+}
+
+#[test]
+fn native_queue_status_respects_owner_conflicts_and_order_after_explicit_resume() {
+    let mut state = native_queue_fixture();
+    let id = state.session_id.unwrap();
+    let mut view = Surface::new(&state, true).unwrap();
+    let hidden = |s: &AppState| {
+        let text = measured_footer(s, 140);
+        assert!(
+            !text.contains("queued")
+                && !text.contains("paused")
+                && !text.contains("Ctrl+X Q")
+                && !text.contains("PRIVATE"),
+            "{text:?}"
+        );
+    };
+    state.session_id = Some(Uuid::new_v4());
+    hidden(&state);
+    assert!(!view.eligible(&state, Size::new(140, 30)));
+    state.session_id = Some(id);
+    state.cancelling = true;
+    hidden(&state);
+    assert!(measured_footer(&state, 140).contains("Stopping"));
+    state.cancelling = false;
+    state.turn_finished_seen = true;
+    hidden(&state);
+    state.busy = false;
+    state.last_stop = Some(TurnStopReason::Cancelled);
+    assert!(state.finish_followups(id, 31, false).is_none());
+    state.follow_latest();
+    let stopped = paint(&mut view, &state, 140);
+    assert!(stopped.contains("Cancelled") && stopped.contains("2 paused"));
+    state.leader_at = Some(std::time::Instant::now());
+    hidden(&state);
+    state.leader_at = None;
+    state.overlay = Overlay::Help;
+    hidden(&state);
+    state.close_overlay();
+    state.quit_armed = true;
+    hidden(&state);
+    state.quit_armed = false;
+    state.mini_quiet = true;
+    hidden(&state);
+    state.mini_quiet = false;
+    state.directory_blurred = true;
+    hidden(&state);
+    state.directory_blurred = false;
+    state.followups.begin(id, 32, false);
+    state.busy = true;
+    state.turn_finished_seen = false;
+    let other_turn = paint(&mut view, &state, 140);
+    assert!(other_turn.contains("2 paused") && !other_turn.contains("queued"));
+    state.busy = false;
+    assert!(state.finish_followups(id, 32, true).is_none());
+    state.followups.begin(id, 33, true);
+    let first = state.finish_followups(id, 33, true).unwrap();
+    state.last_stop = Some(TurnStopReason::Completed);
+    state.turn_finished_seen = true;
+    assert_eq!(first.text, "PRIVATE_QUEUE_1");
+    assert_eq!(state.queued().unwrap().front().unwrap(), "PRIVATE_QUEUE_2");
+    state
+        .transcript
+        .push(answer(Uuid::new_v4(), "Visible result"));
+    let frame = paint(&mut view, &state, 140);
+    assert!(!frame.contains("PRIVATE"));
+    assert!(frame.find("Prompt sent").unwrap() < frame.find("Visible result").unwrap());
+}

@@ -343,6 +343,21 @@ export function summarizeToolCall(name: string, args: unknown): string {
       return truncate(argString(args, 'url') ?? '', 96);
     case 'websearch':
       return truncate(argString(args, 'query') ?? '', 96);
+    case 'question': {
+      // The live dock renders the native validated form. A saved model call
+      // may still contain the serialized list. Keep prompts and choices out
+      // of timeline labels, including the generic string fallback below.
+      if (!args || typeof args !== 'object' || 'mcp' in args || !('questions' in args)) return '';
+      let rows = args.questions;
+      if (typeof rows === 'string') {
+        if (rows.length > 320 * 1024 || !rows.trimStart().startsWith('[')) return '';
+        try { rows = JSON.parse(rows) as unknown; } catch { return ''; }
+      }
+      if (!Array.isArray(rows) || !rows.length || rows.length > 8 ||
+          !rows.every(row => row && typeof row === 'object' && !('mcp' in row) &&
+            typeof row.question === 'string' && row.question.trim())) return '';
+      return rows.length === 1 ? '1 question' : rows.length + ' questions';
+    }
     case 'todowrite': {
       const todos =
         args !== null && typeof args === 'object'

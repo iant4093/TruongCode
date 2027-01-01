@@ -823,25 +823,152 @@ impl QuestionBroker {
 
 /// Raw tool arguments. `questions` is required; each item is validated by
 /// [`validate_questions`] after deserialization.
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct QuestionToolInput {
     questions: Vec<QuestionPrompt>,
 }
 
-impl QuestionToolInput {
-    fn parse(args: Value) -> Result<Self, ToolError> {
-        if args.get("mcp").is_some()
-            || args
-                .get("questions")
-                .and_then(Value::as_array)
-                .is_some_and(|questions| questions.iter().any(|q| q.get("mcp").is_some()))
+// Eight questions with eight full-length choices apiece can occupy
+// over 260 KiB when all non-BMP characters are escaped as surrogate pairs.
+fn decoded_form_list(text: &str, field: &str, max_bytes: usize) -> Result<Vec<Value>, ToolError> {
+    let invalid = || {
+        ToolError::InvalidArguments(format!(
+            "Invalid arguments: {field} must be a JSON array of objects."
+        ))
+    };
+    if text.len() > max_bytes || !text.trim_start().starts_with('[') {
+        return Err(invalid());
+    }
+    let items = serde_json::from_str::<Vec<Value>>(text).map_err(|_| invalid())?;
+    if items.iter().any(|item| !item.is_object()) {
+        return Err(invalid());
+    }
+    Ok(items)
+}
+
+// Only the repair path needs a writable copy of borrowed arguments. Bound
+// that copy before cloning, including any unrecognized fields.
+fn bounded_form_copy(value: &Value, depth: u8, remaining: &mut usize) -> bool {
+    let mut spend = |n| {
+        if let Some(left) = remaining.checked_sub(n) {
+            *remaining = left;
+            true
+        } else {
+            false
+        }
+    };
+    match value {
+        Value::Object(fields) => {
+            depth > 0
+                && fields.len() <= 5
+                && fields.keys().all(|k| spend(k.len()))
+                && fields
+                    .values()
+                    .all(|v| bounded_form_copy(v, depth - 1, remaining))
+        }
+        Value::Array(items) => {
+            depth > 0
+                && items.len() <= MAX_OPTIONS
+                && items
+                    .iter()
+                    .all(|v| bounded_form_copy(v, depth - 1, remaining))
+        }
+        Value::String(s) => spend(s.len()),
+        _ => true,
+    }
+}
+
+fn repair_question_fields(row: &mut Value) -> Result<(), ToolError> {
+    for key in ["multiple", "custom"] {
+        let flag = match row.get(key).and_then(Value::as_str) {
+            Some("true") => true,
+            Some("false") => false,
+            _ => continue,
+        };
+        row[key] = Value::Bool(flag);
+    }
+    if let Some(options) = row.get_mut("options") {
+        match options {
+            Value::String(text) => {
+                *options = Value::Array(decoded_form_list(text, "options", 32 * 1024)?);
+            }
+            Value::Object(choice) if choice.get("label").is_some_and(Value::is_string) => {
+                *options = Value::Array(vec![options.take()]);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Accept model-produced lists encoded once, a single labeled choice, and
+/// exact lowercase boolean strings. Never interpret a label, prompt or
+/// answer as JSON. Trusted MCP forms arrive through a separate broker API.
+pub fn model_question_rows(args: &Value) -> Result<std::borrow::Cow<'_, [Value]>, ToolError> {
+    use std::borrow::Cow;
+    let mut items: Cow<'_, [Value]> = match args.get("questions") {
+        Some(Value::Array(rows)) => Cow::Borrowed(rows.as_slice()),
+        Some(Value::String(text)) => Cow::Owned(decoded_form_list(text, "questions", 320 * 1024)?),
+        _ => {
+            return Err(ToolError::InvalidArguments(
+                "Invalid arguments: questions must be an array.".into(),
+            ))
+        }
+    };
+    if items.len() > MAX_QUESTIONS {
+        return Err(ToolError::InvalidArguments(format!(
+            "questions must contain at most {MAX_QUESTIONS} questions (got {})",
+            items.len()
+        )));
+    }
+    let repair = items.iter().any(|q| {
+        matches!(q.get("options"), Some(Value::String(_) | Value::Object(_)))
+            || ["multiple", "custom"]
+                .iter()
+                .any(|k| q.get(k).is_some_and(Value::is_string))
+    });
+    if repair {
+        let mut budget = 320 * 1024;
+        if !items
+            .iter()
+            .all(|row| bounded_form_copy(row, 3, &mut budget))
         {
             return Err(ToolError::InvalidArguments(
-                "A question cannot set the identity of an MCP server.".into(),
+                "Invalid arguments: question form exceeds supported bounds.".into(),
             ));
         }
-        serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))
+        for row in items.to_mut() {
+            repair_question_fields(row)?;
+        }
+    }
+    if args.get("mcp").is_some()
+        || items.iter().any(|q| {
+            q.get("mcp").is_some()
+                || q.get("options")
+                    .and_then(Value::as_array)
+                    .is_some_and(|choices| choices.iter().any(|choice| choice.get("mcp").is_some()))
+        })
+    {
+        return Err(ToolError::InvalidArguments(
+            "A question cannot set the identity of an MCP server.".into(),
+        ));
+    }
+    Ok(items)
+}
+
+impl QuestionToolInput {
+    fn parse(args: Value) -> Result<Self, ToolError> {
+        let questions = model_question_rows(&args)?
+            .iter()
+            .map(QuestionPrompt::deserialize)
+            .collect::<Result<_, _>>()
+            .map_err(|_| {
+                ToolError::InvalidArguments(
+                    "Invalid arguments: use question objects with text and a list of options."
+                        .into(),
+                )
+            })?;
+        Ok(Self { questions })
     }
 }
 
@@ -1918,6 +2045,99 @@ mod tests {
             receiver.await.unwrap_or(QuestionOutcome::Cancelled),
             QuestionOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn model_question_rows_accept_one_encoded_list_without_decoding_text_or_mcp_identity() {
+        let text = r#"["literal", "question"]"#;
+        let prompts = json!([{"question":text,"options":[{"label":"false"}]}]);
+        let original = json!({"questions":prompts.to_string()});
+        let decoded = QuestionToolInput::parse(original.clone()).unwrap();
+        let validated = validate_questions(&decoded.questions).unwrap();
+        assert_eq!(validated[0].question, text);
+        assert_eq!(validated[0].options[0].label, "false");
+        assert!(original["questions"].is_string());
+        assert_eq!(
+            model_question_rows(&original).unwrap().as_ref(),
+            prompts.as_array().unwrap()
+        );
+        for invalid in [
+            json!({"questions":original["questions"].to_string()}),
+            json!({"questions":"{}"}),
+            json!({"questions":"[1]"}),
+            json!({"questions":"[PRIVATE"}),
+            json!({"questions":format!("{}{}", " ".repeat(320*1024),prompts)}),
+            json!({"questions":json!([{"question":"Pick","mcp":{}}]).to_string()}),
+            json!({"questions":prompts.to_string(),"mcp":null}),
+            json!({"questions":json!([{"question":"Pick","options":"PRIVATE"}]).to_string()}),
+            json!({"questions":serde_json::to_string(&vec![&prompts[0];9]).unwrap()}),
+        ] {
+            let error = QuestionToolInput::parse(invalid).unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArguments(_)));
+            assert!(!error.to_string().contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn model_question_options_and_flags_decode_once_without_mutating_the_stored_form() {
+        let options = json!([{"label":"false"},{"label":"[1]","description":"null"}]);
+        let args = json!({"questions":[
+            {"question":"Pick one","options":{"label":"First","description":null},"multiple":"false","custom":"false"},
+            {"question":"[2]","options":options.to_string(),"multiple":"true","custom":"true"}
+        ]});
+        let expected = json!({"questions":[
+            {"question":"Pick one","options":[{"label":"First","description":null}],"multiple":false,"custom":false},
+            {"question":"[2]","options":options,"multiple":true,"custom":true}
+        ]});
+        assert!(matches!(
+            model_question_rows(&expected),
+            Ok(std::borrow::Cow::Borrowed(_))
+        ));
+        for input in [
+            args.clone(),
+            json!({"questions":args["questions"].to_string()}),
+        ] {
+            let original = input.clone();
+            assert_eq!(
+                model_question_rows(&input).unwrap().as_ref(),
+                expected["questions"].as_array().unwrap()
+            );
+            assert_eq!(input, original);
+            let parsed = QuestionToolInput::parse(input).unwrap();
+            assert_eq!(
+                validate_questions(&parsed.questions).unwrap(),
+                QuestionToolInput::parse(expected.clone())
+                    .unwrap()
+                    .questions
+            );
+        }
+    }
+
+    #[test]
+    fn model_question_repairs_reject_coercions_extra_decoding_size_and_mcp() {
+        for row in [
+            json!({"options": {"value":"PRIVATE"}}),
+            json!({"options": {"label":true}}),
+            json!({"options": "[\"PRIVATE\"]"}),
+            json!({"options": "{\"label\":\"PRIVATE\"}"}),
+            json!({"options": "[PRIVATE"}),
+            json!({"options": format!("{}[]"," ".repeat(32*1024))}),
+            json!({"options": json!([{"label":"PRIVATE","mcp":{}}]).to_string()}),
+            json!({"options": [{"label":"PRIVATE","mcp":null}]}),
+            json!({"options": {"label":"PRIVATE","mcp":null}}),
+            json!({"options":"[]","extra":"x".repeat(320*1024)}),
+            json!({"options":"[]","extra":[[{}]]}),
+            json!({"multiple":"TRUE"}),
+            json!({"multiple":" false"}),
+            json!({"custom":1}),
+            json!({"custom":"yes"}),
+        ] {
+            let mut row = row;
+            row["question"] = json!("Pick");
+            let error = QuestionToolInput::parse(json!({"questions":[row]})).unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArguments(_)));
+            assert!(!error.to_string().contains("PRIVATE"));
+        }
     }
 
     #[test]

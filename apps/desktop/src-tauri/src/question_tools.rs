@@ -60,13 +60,6 @@ Usage notes:
 - The user can skip the form; if they do, you will get a clear declined result and should continue with your best judgment
 - Ask related questions together in one call (1-8 questions, each with up to 8 options); keep labels short"#;
 
-/// Raw tool arguments. `questions` is required; each item is validated by
-/// [`crate::questions::validate_questions`] after deserialization.
-#[derive(Debug, Deserialize)]
-struct QuestionToolInput {
-    questions: Vec<QuestionPrompt>,
-}
-
 /// The desktop-only `question` tool bound to one shared [`QuestionBroker`].
 pub struct QuestionTool {
     broker: Arc<QuestionBroker>,
@@ -257,10 +250,19 @@ impl Tool for QuestionTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let input: QuestionToolInput = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
-        let questions = crate::questions::validate_questions(&input.questions)
-            .map_err(ToolError::InvalidArguments)?;
+        let items = opencode_tui::questions::model_question_rows(&args)?;
+        let prompts = items
+            .iter()
+            .map(QuestionPrompt::deserialize)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| {
+                ToolError::InvalidArguments(
+                    "Invalid arguments: use question objects with text and a list of options."
+                        .into(),
+                )
+            })?;
+        let questions =
+            crate::questions::validate_questions(&prompts).map_err(ToolError::InvalidArguments)?;
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -438,6 +440,119 @@ mod tests {
         assert!(harness.tool.permission_action().is_none());
         assert!(harness.tool.is_read_only());
         assert!(harness.tool.affected_paths(&valid_args()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn serialized_questions_reject_invalid_forms_and_model_supplied_mcp_identity_before_display(
+    ) {
+        let h = harness();
+        let ctx = context(CancellationToken::new());
+        for args in [
+            json!({"questions":"[PRIVATE"}),
+            json!({"questions":json!([{"question":"Pick","options":[],"custom":false}]).to_string()}),
+            json!({"questions":json!([{"question":"Pick","options":[{"label":"A"},{"label":"A"}]}]).to_string()}),
+            json!({"questions":json!([{"question":"Pick","mcp":{"server":"fake"}}]).to_string()}),
+            json!({"questions":[{"question":"Pick"}],"mcp":{}}),
+        ] {
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                h.tool.execute(args, &ctx),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArguments(_)));
+            assert!(!error.to_string().contains("PRIVATE"));
+        }
+        assert!(h.broker.pending().is_empty());
+        assert!(h.sink.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn repaired_choices_still_require_valid_answers_or_explicit_skip() {
+        let h = harness();
+        let ctx = context(CancellationToken::new());
+        let choice = json!({"label":"First","description":null});
+        for options in [choice.clone(), json!(json!([choice]).to_string())] {
+            let skip = options.is_string();
+            let args = json!({"questions":[{
+                "question":"Pick one","multiple":"false","custom":"false","options":options
+            }]});
+            let call = h.tool.execute(args, &ctx);
+            tokio::pin!(call);
+            tokio::select! {
+                biased;
+                output = &mut call => panic!("expected pending question, got {output:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            let pending = h.broker.pending();
+            assert_eq!(pending.len(), 1);
+            let prompt = &pending[0].questions[0];
+            assert!(pending[0].mcp.is_none());
+            assert!(!prompt.multiple && !prompt.custom);
+            assert_eq!(prompt.options.len(), 1);
+            assert_eq!(prompt.options[0].label, "First");
+            assert!(prompt.options[0].description.is_none());
+            let id = pending[0].id;
+            assert!(h
+                .broker
+                .answer(
+                    id,
+                    &[QuestionAnswerInput {
+                        selected: vec![],
+                        custom: Some("Other".into())
+                    }]
+                )
+                .is_err());
+            assert_eq!(h.broker.pending().len(), 1);
+            if skip {
+                h.broker.skip(id).unwrap();
+                assert_eq!(call.await.unwrap().metadata["status"], "skipped");
+            } else {
+                h.broker
+                    .answer(
+                        id,
+                        &[QuestionAnswerInput {
+                            selected: vec![0],
+                            custom: None,
+                        }],
+                    )
+                    .unwrap();
+                let output = call.await.unwrap();
+                assert_eq!(output.metadata["status"], "answered");
+                assert_eq!(output.metadata["answers"][0]["labels"], json!(["First"]));
+            }
+            assert!(h.broker.pending().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_question_repairs_never_reach_the_desktop() {
+        let h = harness();
+        let ctx = context(CancellationToken::new());
+        let too_many = (0..=MAX_OPTIONS)
+            .map(|i| json!({"label":format!("Choice {i}")}))
+            .collect::<Vec<_>>();
+        for options in [
+            json!("[]"),
+            json!(json!([{"label":"A"},{"label":"A"}]).to_string()),
+            json!(serde_json::to_string(&too_many).unwrap()),
+            json!({"label":"A","mcp":{"server":"fake"}}),
+            json!({"label":" "}),
+        ] {
+            let args =
+                json!({"questions":[{"question":"Pick one","custom":"false","options":options}]});
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                h.tool.execute(args, &ctx),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArguments(_)));
+        }
+        assert!(h.broker.pending().is_empty());
+        assert!(h.sink.asked().is_empty());
     }
 
     #[tokio::test]
