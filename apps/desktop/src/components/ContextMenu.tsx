@@ -779,7 +779,15 @@ function buildEditRequest(
   let started = false;
   const pending = new AbortController();
   const options = { capture: true, signal: pending.signal };
-  const changes = new MutationObserver(retire);
+  const changes = new MutationObserver(checkChanges);
+
+  function checkChanges(records: MutationRecord[]) {
+    // React rewrites the same input type when blur hides a picker or a
+    // search finishes. Inspect every old value so a change and reversal
+    // in the same batch still retire the original menu.
+    if (records.some(record => record.attributeName !== 'type' ||
+        record.oldValue !== field.getAttribute('type'))) retire();
+  }
 
   function cleanup() {
     changes.disconnect();
@@ -792,7 +800,7 @@ function buildEditRequest(
   }
 
   function currentField() {
-    if (changes.takeRecords().length) retire();
+    checkChanges(changes.takeRecords());
     return !retired && requestId === nextRequestId && windowVisible() &&
       !field.closest('[aria-hidden="true"]') && selected() &&
       field.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false;
@@ -945,7 +953,7 @@ function buildEditRequest(
   // can restore an identical value, selection and editor in the meantime.
   field.addEventListener('input', retire, options);
   field.addEventListener('compositionstart', retire, options);
-  changes.observe(field, { attributeFilter: ['type', 'disabled', 'readonly'] });
+  changes.observe(field, { attributeFilter: ['type', 'disabled', 'readonly'], attributeOldValue: true });
   const unsubscribe = subscribe(() => {
     if (currentRequest?.id === requestId) return;
     unsubscribe();

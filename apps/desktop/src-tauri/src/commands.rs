@@ -2393,6 +2393,38 @@ pub(crate) async fn cancel_model_setup(
     Ok(())
 }
 
+/// The public listing accepts a catalog ID only. No credentials or URLs
+/// cross the webview boundary for this flow.
+#[tauri::command]
+pub(crate) async fn preview_provider_models(
+    state: State<'_, Arc<AppRuntime>>,
+    provider: String,
+    target: crate::app::EffortTarget,
+) -> Result<crate::app::provider_models::Preview, String> {
+    state
+        .inner()
+        .preview_provider_models(&provider, target)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn add_provider_model(
+    state: State<'_, Arc<AppRuntime>>,
+    review_id: uuid::Uuid,
+    model_id: String,
+) -> Result<crate::app::provider_models::Added, String> {
+    state.inner().add_provider_model(review_id, model_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_provider_models(
+    state: State<'_, Arc<AppRuntime>>,
+    review_id: uuid::Uuid,
+) -> Result<(), String> {
+    state.inner().cancel_model_setup(review_id).await;
+    Ok(())
+}
+
 /// Rebuild the runtime for another project directory.
 #[tauri::command]
 pub async fn open_workspace(

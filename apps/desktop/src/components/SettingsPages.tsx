@@ -7,6 +7,8 @@
 // Updates card and external links.
 import { ProjectIcon } from './ProjectIcon';
 import { ProviderProfiles } from './ProviderProfiles';
+import { providerRowTab, PublicProviderModels } from './ProviderModels';
+import { publicCatalogOrigin, type ProviderModelControl } from '../lib/providerModels';
 import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { PROVIDER_SEARCH_LIMIT, providerBlurb, type ProviderAction } from '../lib/onboarding';
 import { environmentOnly, missingEnvironment } from '../lib/setupValidation';
@@ -140,6 +142,7 @@ import {
   type ModelGroup,
   type ModelGroupReview,
   type ModelPriceFilter,
+  type projectModelOverrides,
   providerKeySourceLabel,
   type ProviderProfileControl,
   providerModelCount,
@@ -1613,6 +1616,7 @@ function ModelOverrideCard({
   kind,
   label,
   description,
+  projectOverride,
   model,
   groups,
   ready,
@@ -1630,6 +1634,7 @@ function ModelOverrideCard({
   kind: 'title' | 'subagent' | 'general';
   label: string;
   description: ReactNode;
+  projectOverride?: boolean;
   /** Current global preference (null = Automatic). */
   model: string | null;
   groups: readonly ModelGroup[];
@@ -1661,13 +1666,18 @@ function ModelOverrideCard({
           <label htmlFor={id} className="settings-card-title">
             {label}
           </label>
-          <p className="muted settings-card-description">{description}</p>
+          <p id={id + '-scope'} className="muted settings-card-description">
+            {description}
+            {projectOverride ? <strong> This project’s own setting takes precedence.</strong>
+              : projectOverride === undefined && ' Projects can override this default.'}
+          </p>
         </div>
         <div className={`settings-${kind}-model-control`}>
           <select
             id={id}
             className={`text-input settings-${kind}-model-select`}
             aria-label={label}
+            aria-describedby={id + '-scope'}
             value={model ?? ''}
             title={model ?? undefined}
             onChange={(event) => onSelect(event.target.value === '' ? null : event.target.value)}
@@ -1979,6 +1989,7 @@ export function ModelsPanel({
   importSettings,
   summaries,
   summaryPending = false,
+  projectOverrides,
   titleModel,
   titleModelReady,
   titleModelPending,
@@ -2000,13 +2011,14 @@ export function ModelsPanel({
   customAgentNotices,
   onManageAgents,
 }: ModelVisibilityActions & {
-  providerOrigin?: { id: string; disabled: boolean; onBack: () => void };
+  providerOrigin?: { id: string; hiddenModel?: string; disabled: boolean; onBack: () => void };
   models: readonly ModelDto[];
   preferences: UiPreferences;
   onShowAllModels: () => void;
   importSettings?: ReactNode;
   summaries?: ReactNode;
   summaryPending?: boolean;
+  projectOverrides?: ReturnType<typeof projectModelOverrides>;
   /** Current global `title_model` (null = Automatic). */
   titleModel: string | null;
   /** False until the settings overview has loaded the saved `title_model`. */
@@ -2042,7 +2054,11 @@ export function ModelsPanel({
   /** T82: open the full Settings → Agents manager (optional; hidden when omitted). */
   onManageAgents?: () => void;
 }) {
-  const [query, setQuery] = useState('');
+  // A hidden addition is one reviewed route, even when other names match
+  // its text. The first user edit returns to ordinary catalog filtering.
+  const [exact, setExact] = useState(() => providerOrigin?.hiddenModel
+    ? { provider: providerOrigin.id, id: providerOrigin.hiddenModel } : null);
+  const [query, setQuery] = useState(exact?.id ?? '');
   const [price, setPrice] = useState<ModelPriceFilter>('all');
   // A temporary search exposes every matching group without changing the
   // user's browsing page and folds. Clearing both filters restores them.
@@ -2051,8 +2067,12 @@ export function ModelsPanel({
   const search = useRef<HTMLInputElement>(null);
   const catalog = useMemo(() => groupModelsByProvider(models, ''), [models]);
   const filtering = query.trim().length > 0 || price !== 'all';
-  const grouping = useMemo(() => filtering ? groupModelsByProvider(models, query, price) : catalog,
-    [catalog, filtering, models, price, query]);
+  const grouping = useMemo(() => {
+    if (!exact) return filtering ? groupModelsByProvider(models, query, price) : catalog;
+    const group = catalog.groups.find(row => row.providerId === exact.provider);
+    const match = group?.models.find(row => row.id === exact.id);
+    return { total: catalog.total, matching: match ? 1 : 0, groups: group && match ? [{ ...group, models: [match] }] : [] };
+  }, [catalog, exact, filtering, models, price, query]);
   const disabled = locked || modelBusy || summaryPending || titleModelPending || subagentModelPending || generalModelPending;
   const { totals, labels } = useMemo(() => {
     const totals = new Map<string, number>();
@@ -2069,6 +2089,7 @@ export function ModelsPanel({
     return { hidden, visible };
   }, [catalog, preferences.hiddenModels]);
   function filter(text: string, cost: ModelPriceFilter) {
+    setExact(null);
     setQuery(text);
     setPrice(cost);
     setResults(new Map());
@@ -2105,9 +2126,10 @@ export function ModelsPanel({
       <ModelOverrideCard
         kind="title"
         label="Title generation model"
+        projectOverride={projectOverrides?.title}
         description={
           <>
-            Auto-titles after the first reply. <strong>Automatic</strong> follows the explore or
+            Global default for titles after the first reply. <strong>Automatic</strong> follows the Explore or
             chat model.
           </>
         }
@@ -2129,9 +2151,10 @@ export function ModelsPanel({
       <ModelOverrideCard
         kind="subagent"
         label="Explore subagent model"
+        projectOverride={projectOverrides?.explore}
         description={
           <>
-            Used by <strong>Explore</strong> subagents. <strong>Automatic</strong> follows the chat
+            Global default for <strong>Explore</strong> subagents. <strong>Automatic</strong> follows the chat
             model.
           </>
         }
@@ -2153,9 +2176,10 @@ export function ModelsPanel({
       <ModelOverrideCard
         kind="general"
         label="General subagent model"
+        projectOverride={projectOverrides?.general}
         description={
           <>
-            Used by write-capable <strong>General</strong> subagents. <strong>Automatic</strong>{' '}
+            Global default for <strong>General</strong> subagents that can edit files. <strong>Automatic</strong>{' '}
             follows the chat model.
           </>
         }
@@ -2259,7 +2283,9 @@ export function ModelsPanel({
               onView={(view) => setViews((old) => new Map(old).set(group.providerId, view))}
               disabled={disabled}
               onToggleModel={onToggleModel}
-              onSetProviderVisibility={onSetProviderVisibility}
+              onSetProviderVisibility={exact
+                ? (provider, shown) => onToggleModel(exact.id, provider, shown)
+                : onSetProviderVisibility}
             />
           ))}
         </div>
@@ -2491,6 +2517,7 @@ function ProviderMark({ provider }: { provider: SetupProvider }) {
 
 export function ProvidersPanel({
   profiles,
+  publicModels,
   modelLinks,
   onViewModels,
   initialSearch = '',
@@ -2504,7 +2531,8 @@ export function ProvidersPanel({
 }: {
   modelLinks?: ReadonlyMap<string, readonly string[]>;
   profiles?: ProviderProfileControl;
-  onViewModels?: (id: string, search: string) => void;
+  publicModels?: ProviderModelControl;
+  onViewModels?: (id: string, search: string, hiddenModel?: string) => void;
   initialSearch?: string;
   phase: ShellPhase;
   info: SetupInfo | null;
@@ -2517,6 +2545,7 @@ export function ProvidersPanel({
   // The refreshed provider may arrive after the panel. Any typing (even
   // clearing the field) takes precedence over the pending return filter.
   const [edited, setQuery] = useState<string>();
+  const [reviewing, setReviewing] = useState<SetupProvider>();
   const query = edited ?? initialSearch;
   const search = useRef<HTMLInputElement>(null);
   const clear = () => {
@@ -2544,14 +2573,18 @@ export function ProvidersPanel({
     return hint && <div className="settings-provider-desc">Matches <bdi>{hint}</bdi></div>;
   };
   return (
-    <section aria-labelledby="settings-providers-title">
+    <section aria-labelledby="settings-providers-title" aria-busy={loading || undefined}>
       <div className="settings-page-head">
         <div>
           <h3 id="settings-providers-title" className="settings-page-title">
             Providers
           </h3>
         </div>
-        <div className="settings-page-actions settings-provider-actions">
+        <div className="settings-page-actions settings-provider-actions" onKeyDown={(event) => {
+          // A held Enter that revealed this action must not start setup.
+          if ((event.key === 'Enter' || event.key === ' ') &&
+              (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+        }}>
           <button
             type="button"
             className="button"
@@ -2610,6 +2643,7 @@ export function ProvidersPanel({
                 ref={search}
                 placeholder="Search providers or models…"
                 aria-label="Search providers"
+                disabled={!!publicModels?.pending}
                 aria-description="Down and Up move to the first or last visible provider."
                 maxLength={PROVIDER_SEARCH_LIMIT}
                 value={query}
@@ -2623,7 +2657,7 @@ export function ProvidersPanel({
                     clear();
                   } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !event.repeat) {
                     const rows = event.currentTarget.closest('section')?.querySelectorAll<HTMLButtonElement>(
-                      '.settings-provider-row button:not([data-provider-models], [data-profile-action]):enabled');
+                      '.settings-provider-row > button:enabled, .settings-provider-links > button:first-child:enabled');
                     if (!rows?.length) return;
                     event.preventDefault();
                     event.stopPropagation();
@@ -2639,6 +2673,7 @@ export function ProvidersPanel({
                   className="icon-button settings-search-clear"
                   onClick={clear}
                   aria-label="Clear provider search"
+                  disabled={!!publicModels?.pending}
                   title="Clear provider search"
                 >
                   <X size={14} aria-hidden="true" />
@@ -2679,7 +2714,9 @@ export function ProvidersPanel({
               ) : (
                 <div className="card settings-provider-card" role="list" aria-label="Connected providers">
                   {sections.connected.map((provider) => (
-                    <div key={provider.id} className="settings-provider-row" role="listitem" data-provider={provider.id}>
+                    <div key={provider.id} className="settings-provider-row" role="listitem" data-provider={provider.id}
+                      tabIndex={-1} data-bundled-provider={provider.custom === false ? provider.id : undefined}
+                      onKeyDown={providerRowTab}>
                       <ProviderMark provider={provider} />
                       <div className="settings-provider-copy">
                         <div className="settings-provider-name-line">
@@ -2725,6 +2762,16 @@ export function ProvidersPanel({
                           </button>
                         )}
                       </div>
+                      {publicModels && linked(provider.id) && publicCatalogOrigin(provider) && (
+                        <PublicProviderModels
+                          provider={provider}
+                          control={publicModels}
+                          active={reviewing?.id === provider.id}
+                          activate={() => setReviewing(provider)}
+                          onHidden={model => onViewModels?.(provider.id, query, model.id)}
+                          visible={() => search.current?.value === query}
+                        />
+                      )}
                       {!environmentOnly(provider) && profiles?.groups.has(provider.id) && (
                         <ProviderProfiles control={profiles} provider={provider} name={name(provider)}
                           visible={() => search.current?.value === query}
@@ -2750,7 +2797,9 @@ export function ProvidersPanel({
               ) : (
                 <div className="card settings-provider-card" role="list" aria-label="Available providers">
                   {sections.available.map((provider) => (
-                    <div key={provider.id} className="settings-provider-row" role="listitem" data-provider={provider.id}>
+                    <div key={provider.id} className="settings-provider-row" role="listitem" data-provider={provider.id}
+                      tabIndex={-1} data-bundled-provider={provider.custom === false ? provider.id : undefined}
+                      onKeyDown={providerRowTab}>
                       <ProviderMark provider={provider} />
                       <div className="settings-provider-copy">
                         <div className="settings-provider-name-line">

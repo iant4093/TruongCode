@@ -246,6 +246,8 @@ pub enum Effect {
     },
     /// Resolve a one-use model-picker request against the trusted catalog.
     ConnectModel(Uuid),
+    /// Single-use authorization for a public listing or a confirmed local addition.
+    GatewayModels(Uuid),
     /// The typed value stays in its form until the host verifies this ticket.
     SaveCredentials(Uuid),
     /// Inspect only the global server definitions already loaded by this runtime.

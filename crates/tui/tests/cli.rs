@@ -793,6 +793,9 @@ fn clap_parses_every_subcommand_and_run_flags() {
             json: false,
             ids: false,
             discover: None,
+            available: false,
+            add: None,
+            yes: false,
             anonymous: false,
             provider: None
         }))

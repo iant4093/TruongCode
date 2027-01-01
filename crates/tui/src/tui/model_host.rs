@@ -14,6 +14,9 @@ use opencode_integrations::config::resolve_model;
 const UNAVAILABLE: &str = "No available model for this selection. Check the provider and catalog.";
 const STALE: &str = "The active chat has changed. Reopen the model picker.";
 
+#[path = "model_host/gateway.rs"]
+pub(super) mod gateway;
+
 impl Host {
     pub(super) fn model_owner(&self, session: Uuid) -> bool {
         self.state.tab_idle()

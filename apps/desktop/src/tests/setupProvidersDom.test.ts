@@ -171,6 +171,8 @@ it('ignores composition, shortcuts, repeats, stale input and retired owner actio
   act(() => previous.click());
   expect(heading()).toBeUndefined();
   await render('/two');
+  expect(host.querySelector('.onboarding-subtitle')?.textContent)
+    .toContain('Opened from /two. Saving sets your default provider and model across projects.');
   expect(previous.isConnected).toBe(false);
   act(() => previous.click());
   expect(heading()).toBeUndefined();

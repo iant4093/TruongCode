@@ -1,6 +1,38 @@
 import { expect, it } from 'vitest';
 import { paletteSettings, searchSettings } from '../lib/settingsSearch';
 
+it('finds the three global role defaults by project override and model name', () => {
+  for (const label of ['Title generation model', 'Explore subagent model', 'General subagent model']) {
+    const hit = { group: 'Models', tab: 'models', label };
+    expect(searchSettings('project override model').flat()).toContainEqual(hit);
+    expect(paletteSettings('settings global ' + label)).toEqual([hit]);
+    expect(searchSettings('project override model', false, 'side')).toEqual([]);
+  }
+});
+
+it('routes model and provider intent to its real control without indexing account values', () => {
+  for (const [query, label] of [
+    ['add model', 'Find models'], ['public catalog', 'Find models'], ['Find models', 'Find models'],
+    ['custom model', 'Custom provider'], ['LiteLLM', 'Custom provider'], ['custom provider', 'Custom provider'],
+    ['default model', 'Change setup'], ['change setup', 'Change setup'], ['search providers', 'Search providers'],
+    ['OpenRouter', 'OpenRouter'], ['Vercel AI Gateway', 'Vercel AI Gateway'], ['vercel add model', 'Vercel AI Gateway'],
+    ['OpenAI', 'OpenAI'], ['Anthropic', 'Anthropic'], ['Google', 'Google'], ['OpenCode', 'OpenCode'],
+    ['DeepSeek', 'DeepSeek'], ['xAI', 'xAI'], ['Groq', 'Groq'], ['Cerebras', 'Cerebras'], ['Meta', 'Meta'],
+    ['Mistral AI', 'Mistral'], ['TogetherAI', 'Together AI'], ['Fireworks AI', 'Fireworks AI'],
+    ['project agents', 'Agents'], ['global agents', 'Agents'],
+  ]) {
+    const hit = { tab: label === 'Agents' ? 'agents' : 'providers', group: label === 'Agents' ? 'Agents' : 'Providers', label };
+    expect(searchSettings(query).flat()[0], query).toEqual(hit);
+    expect(paletteSettings('settings ' + query)[0], query).toEqual(hit);
+    expect(searchSettings(query, false, 'side'), query).toEqual([]);
+  }
+  expect(paletteSettings('settings default model')).toContainEqual(expect.objectContaining({ label: 'Choose OpenCode config' }));
+  for (const term of ['unknown-company-router', 'my-private-account']) {
+    expect(searchSettings(term)).toEqual([]);
+    expect(paletteSettings(term)).toEqual([]);
+  }
+});
+
 it('finds empty Enter queue review independently from queued follow-up behavior', () => {
   const hit = { group: 'Preferences', tab: 'preferences', label: 'Review queued prompt with Enter' };
   expect(searchSettings('empty enter steer').flat()).toEqual([hit]);

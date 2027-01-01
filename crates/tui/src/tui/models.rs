@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::state::{AppState, Effect, NoticeKind, Overlay};
 
 mod efforts;
+pub(super) mod gateway;
 mod groups;
 pub(super) use efforts::ModelEffort;
 pub(super) use groups::{Expansion, PickerRow};
@@ -292,6 +293,7 @@ pub(super) struct ModelMenu {
     reviewed: Option<(Uuid, Box<ModelEffort>)>,
     screen: Option<ratatui::layout::Size>,
     connection: Option<Connection>,
+    pub(super) gateway: Option<Box<gateway::Menu>>,
 }
 
 /// Remember identity, never an ordinal in the sorted and filtered list.
@@ -338,6 +340,7 @@ impl ModelMenu {
         self.pointer = Default::default();
         self.interrupt_effort();
         self.connection = None;
+        self.gateway = None;
     }
 }
 
@@ -458,6 +461,10 @@ impl AppState {
     }
 
     pub(super) fn edit_model_query(&mut self, text: Option<&str>) {
+        if self.model_menu.gateway.is_some() {
+            self.edit_gateway_query(text);
+            return;
+        }
         if self.model_menu.effort.is_some() {
             self.model_menu.interrupt_effort();
             return;
@@ -631,6 +638,10 @@ impl AppState {
         let plain = key.modifiers.is_empty();
         if connect {
             return self.request_model_connection();
+        }
+        if press && plain && Some(key.code) == self.gateway_shortcut() {
+            self.open_gateway_menu();
+            return Vec::new();
         }
         let star = self.keymap.model_favorite_shortcut(key);
         if press && (star || (plain && key.code == KeyCode::F(5))) {

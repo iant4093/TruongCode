@@ -53,12 +53,13 @@ import type {
   WorktreeSettings,
 } from '../contract';
 import type { WorktreeStartupReport } from '../lib/worktrees';
+import type { ProviderModelControl } from '../lib/providerModels';
 import type { DefaultAgentControl, McpDiscoveryReview, ProviderProfileControl } from '../lib/settings';
 import type { WorkbenchState } from '../lib/workbench';
 import { isUpdateInFlight, versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
 import type { RemoteStatus } from '../contract';
-import { providerModelLinks, SETTINGS_TABS, type ModelGroupReview, type SettingsTabId } from '../lib/settings';
+import { projectModelOverrides, providerModelLinks, SETTINGS_TABS, type ModelGroupReview, type SettingsTabId } from '../lib/settings';
 import { ServerPanel } from './ServerPanel';
 import type { SaveShortcuts, UiPreferences } from '../lib/preferences';
 import type { EditorPreference } from '../lib/editorPreference';
@@ -112,6 +113,7 @@ interface ProviderVisit {
   workspace: string;
   provider: string;
   ids: readonly string[];
+  hiddenModel?: string;
   search: string;
   focus: boolean;
 }
@@ -126,6 +128,7 @@ export function SettingsView({
   board,
   update,
   overview,
+  overviewWorkspace,
   overviewLoading,
   overviewError,
   permissionLocked,
@@ -180,6 +183,7 @@ export function SettingsView({
   onSaveCustomAgent,
   defaultAgent,
   profiles,
+  publicModels,
   switchingProfile,
   onDeleteCustomAgent,
   compatibleSkills,
@@ -268,6 +272,7 @@ export function SettingsView({
   pickerKeymap?: EffectiveKeymap;
   update: UpdateState;
   overview: SettingsOverview | null;
+  overviewWorkspace?: string | null;
   overviewLoading: boolean;
   overviewError: string | null;
   permissionLocked?: boolean;
@@ -329,6 +334,7 @@ export function SettingsView({
   onSaveCustomAgent: (input: CustomAgentInput) => Promise<string | null>;
   defaultAgent?: DefaultAgentControl;
   profiles?: ProviderProfileControl;
+  publicModels?: ProviderModelControl;
   switchingProfile?: boolean;
   /** T82: delete one project/global custom agent; resolves with the host error or null. */
   onDeleteCustomAgent: (name: string, scope: CustomAgentScope) => Promise<string | null>;
@@ -489,12 +495,14 @@ export function SettingsView({
     onSelectTab(next.tab);
   }
 
-  function openProviderModels(provider: string, search: string) {
+  function openProviderModels(provider: string, search: string, hiddenModel?: string) {
     if (activeTab !== 'providers' || !canVisit) return;
     const current = providerModelLinks(setupInfo, board.workspacePath, board.models).get(provider);
     const shown = links.get(provider);
     if (!current || current.length !== shown?.length || !current.every((id, i) => id === shown[i])) return;
-    followVisit({ provider, tab: 'models', workspace: board.workspacePath, ids: current, search, focus: true });
+    if (hiddenModel !== undefined && (!publicModels || !current.includes(hiddenModel) ||
+        !preferences.hiddenModels.includes(hiddenModel))) return;
+    followVisit({ provider, tab: 'models', workspace: board.workspacePath, ids: current, search, hiddenModel, focus: true });
   }
 
   // Resolve once, in the tab commit. A later catalog refresh must never
@@ -557,6 +565,7 @@ export function SettingsView({
   }, [reveal]);
 
   function selectTab(next: SettingsTabId) {
+    if (publicModels?.pending) return;
     // A regular tab or arrow action keeps focus on the tab strip.
     setVisit(destination?.tab === 'models' && next === 'providers'
       ? { ...destination, tab: 'providers', focus: false } : undefined);
@@ -623,6 +632,7 @@ export function SettingsView({
                 type="button"
                 role="tab"
                 id={`settings-tab-${tab.id}`}
+                disabled={!!publicModels?.pending}
                 aria-selected={selected}
                 aria-controls={`settings-panel-${tab.id}`}
                 tabIndex={selected ? 0 : -1}
@@ -639,7 +649,7 @@ export function SettingsView({
       </aside>
 
       <div className="settings-main">
-        <header className="settings-heading">
+        <header className="settings-heading" inert={!!publicModels?.pending}>
           <SettingsSearch activeTab={activeTab} onSelectTab={selectTab} reveal={reveal}
             showLanguageServers={!!languageServers} />
           <h2>Settings</h2>
@@ -648,12 +658,15 @@ export function SettingsView({
           </p>
         </header>
 
+        {publicModels?.pending && activeTab !== 'providers' && (
+          <p className="settings-loading" role="status"><Spinner size={13} /> Adding model…</p>
+        )}
         {switchingProfile && activeTab !== 'providers' && (
           <p className="settings-loading" role="status"><Spinner size={13} /> Switching saved account…</p>
         )}
         <div
           className="settings-tab-panel"
-          inert={switchingProfile && activeTab !== 'providers'}
+          inert={(switchingProfile || !!publicModels?.pending) && activeTab !== 'providers'}
           role="tabpanel"
           id={`settings-panel-${activeTab}`}
           aria-labelledby={`settings-tab-${activeTab}`}
@@ -760,6 +773,7 @@ export function SettingsView({
             <ProvidersPanel
               key={board.workspacePath}
               profiles={profiles}
+              publicModels={publicModels}
               modelLinks={links}
               onViewModels={openProviderModels}
               initialSearch={destination?.search ?? returnSearch}
@@ -778,6 +792,7 @@ export function SettingsView({
               key={board.workspacePath}
               providerOrigin={destination && {
                 id: destination.provider,
+                hiddenModel: destination.hiddenModel,
                 disabled: !canVisit,
                 onBack: () => {
                   if (!canVisit) return;
@@ -794,6 +809,9 @@ export function SettingsView({
                 <CompactionCard key={board.workspacePath} controls={compaction} models={board.models} />
               )}
               summaryPending={compaction?.pending}
+              projectOverrides={phase === 'ready' && !overviewLoading && overviewError === null &&
+                overviewWorkspace === board.workspacePath
+                ? projectModelOverrides(overview?.project_model_overrides, board.workspacePath) : null}
               titleModel={overview?.title_model ?? null}
               titleModelReady={overview !== null}
               titleModelPending={titleModelPending}

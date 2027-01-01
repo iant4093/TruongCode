@@ -74,6 +74,9 @@ async function mount(overrides: Partial<WorkspaceSnapshot> = {}) {
       case 'set_lsp_navigation':
       case 'set_compatible_skills':
       case 'set_local_feature':
+      case 'set_title_model':
+      case 'set_subagent_model':
+      case 'set_general_model':
       case 'set_compaction': return save(args);
       case 'get_home_overview': return { workspace_path: displayed.workspace_path, projects: [], sessions: [] };
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
@@ -593,6 +596,86 @@ function summaries(saved = defaults, effective = saved, available = true): Setti
 }
 const card = () => container.querySelector<HTMLElement>('[data-compaction-card]')!;
 const modelsPage = () => act(async () => document.getElementById('settings-tab-models')!.click());
+const roleModel = (kind: string) => container.querySelector<HTMLSelectElement>('#settings-' + kind + '-model')!;
+const modelScope = (kind: string) =>
+  document.getElementById(roleModel(kind).getAttribute('aria-describedby')!)!.textContent!;
+const chooseRole = (kind: string, value: string) => act(async () => {
+  const field = roleModel(kind);
+  field.value = value;
+  field.dispatchEvent(new Event('change', { bubbles: true }));
+});
+const projectModels = { workspace: project, title: true, explore: false, general: true };
+
+it('labels global model defaults and announces only verified project declarations for each role', async () => {
+  const id = model().id;
+  settings = { ...settings, title_model: id, subagent_model: id, project_model_overrides: projectModels };
+  await mount();
+  await modelsPage();
+  for (const kind of ['title', 'subagent', 'general']) {
+    expect(modelScope(kind)).toContain('Global default');
+    expect(modelScope(kind)).not.toContain('Projects can override');
+    expect(modelScope(kind).includes('takes precedence')).toBe(kind !== 'subagent');
+  }
+  expect(roleModel('title').value).toBe(id);
+  expect(roleModel('general').value).toBe('');
+  expect(roleModel('title').disabled).toBe(false);
+  await chooseRole('title', id);
+  await chooseRole('general', '');
+  expect(save).not.toHaveBeenCalled();
+
+  for (const [kind, label] of [['title', 'title generation'], ['subagent', 'Explore subagents'], ['general', 'General subagents']]) {
+    const value = roleModel(kind).value ? null : id;
+    settings = { ...settings, [kind + '_model']: value };
+    save.mockResolvedValueOnce(settings);
+    await chooseRole(kind, value ?? '');
+    expect(host.invoke).toHaveBeenCalledWith('set_' + kind + '_model', { model: value });
+    expect(document.body.textContent).toContain('as the global default for ' + label);
+    expect(roleModel(kind).value).toBe(value ?? '');
+    expect(modelScope(kind).includes('takes precedence')).toBe(kind !== 'subagent');
+  }
+  expect(save).toHaveBeenCalledTimes(3);
+});
+
+it('uses neutral scope guidance for older, invalid and unrelated project reviews', async () => {
+  await mount();
+  for (const review of [undefined, null, { ...projectModels, workspace: '/other/private' },
+    { ...projectModels, general: undefined }, { ...projectModels, title: 'private' }]) {
+    settings = { ...settings, project_model_overrides: review as SettingsOverview['project_model_overrides'] };
+    await open();
+    await modelsPage();
+    for (const kind of ['title', 'subagent', 'general']) {
+      expect(modelScope(kind)).toContain('Projects can override');
+      expect(modelScope(kind)).not.toContain('takes precedence');
+      expect(roleModel(kind).disabled).toBe(false);
+    }
+    expect(container.textContent).not.toContain('/other/private');
+  }
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('keeps the newer role and project review when a global model save finishes after a refresh', async () => {
+  settings = { ...settings, project_model_overrides: projectModels };
+  await mount();
+  await modelsPage();
+  let finish!: (saved: SettingsOverview) => void;
+  save.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await chooseRole('general', model().id);
+  expect(roleModel('title').disabled).toBe(true);
+  settings = { ...settings, project_model_overrides: { ...projectModels, general: false, explore: true } };
+  await open();
+  await modelsPage();
+  const search = container.querySelector<HTMLInputElement>('input[aria-label="Search models"]')!;
+  act(() => search.focus());
+  await act(async () => finish({ ...settings, general_model: model().id, project_model_overrides: projectModels }));
+  expect(roleModel('general').value).toBe('');
+  expect(roleModel('general').disabled).toBe(false);
+  expect(modelScope('general')).not.toContain('takes precedence');
+  expect(modelScope('subagent')).toContain('takes precedence');
+  expect(document.body.textContent).not.toContain('as the global default for General');
+  expect(document.activeElement).toBe(search);
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
 const select = () => card().querySelector<HTMLSelectElement>('#compaction-model')!;
 const choose = (id: string) => act(() => {
   select().value = id;

@@ -521,3 +521,70 @@ reasoning_efforts=["low","high"]
         }
     }
 }
+
+#[test]
+fn model_gateway_picker_requires_a_fresh_key_and_returns_to_the_parent_filter_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut command, id) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        command.args(["-s", &id.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(id).unwrap();
+        let models = dir.join("models.toml");
+        let original = fs::read(&models).unwrap();
+        let project = fs::read(&paths.project_config).unwrap();
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"UNSENT_NOTE\x18m");
+        let title = "switch model · current fixture";
+        let hint = "F7 Find gateway models";
+        screen.wait(&mut term, &[title, hint]);
+        term.send(b"fix");
+        let filter = "› fix▌";
+        screen.wait(&mut term, &[title, hint, filter]);
+        let refusal = "Public models are unavailable";
+        term.send(b"\x1b[18~\r");
+        screen.check(
+            &mut term,
+            &["› OpenRouter", "No key or chat content", "Enter Fetch"],
+            &[refusal, "Fetching public"],
+        );
+        term.send(b"\x1b[B");
+        screen.check(
+            &mut term,
+            &["› Vercel", "ai-gateway.vercel.sh"],
+            &[refusal, "Fetching public"],
+        );
+        // The only fixture provider is Anthropic. The external model
+        // catalog must fail closed before attempting any remote request.
+        term.send(b"\r");
+        screen.check(&mut term, &[refusal, "› Vercel"], &["Fetching public"]);
+        term.send(b"\x03\r");
+        screen.check(&mut term, &[title, hint, filter], &["Enter Fetch", refusal]);
+        term.send(b"\x1b[18~");
+        screen.check(
+            &mut term,
+            &["Enter Fetch", "No key or chat content"],
+            &[refusal],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &[title, hint, filter], &["Enter Fetch", refusal]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["UNSENT_NOTE"], &[title, hint]);
+        term.shutdown();
+        assert_eq!(db.get_session(id).unwrap().unwrap().model_id, "fixture");
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(fs::read(&paths.project_config).unwrap(), project);
+        assert_eq!(fs::read(&models).unwrap(), original);
+        assert!(!paths.user_model_catalog().exists());
+        let public = Pty::primary(&term.bytes);
+        for hidden in ["UNSENT_NOTE", "ai-gateway.vercel.sh", "OpenRouter", refusal] {
+            assert!(!public.contains(hidden), "{mode}");
+        }
+    }
+}

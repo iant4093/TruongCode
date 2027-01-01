@@ -71,6 +71,11 @@ impl ModelEffort {
 
 impl ModelMenu {
     pub(in crate::tui) fn interrupt_effort(&mut self) {
+        if let Some(menu) = &mut self.gateway {
+            if menu.page != super::gateway::Page::Fetching {
+                menu.ticket = None;
+            }
+        }
         self.named = None;
         self.pointer.interrupt();
         self.screen = None;
@@ -91,6 +96,9 @@ impl ModelMenu {
 
 impl AppState {
     pub(in crate::tui) fn awaiting_model_effort(&self) -> bool {
+        if self.model_menu.gateway.is_some() {
+            return self.model_menu.screen.is_none();
+        }
         self.model_menu.pointer.waiting()
             || self.model_menu.revealing
             || (self.model_menu.effort.is_some()
@@ -103,6 +111,11 @@ impl AppState {
     // one-step application. Merely filtering, or rendering a snapshot,
     // leaves Enter inert.
     pub(in crate::tui) fn paint_model_effort(&mut self, size: Size, visible: bool, named: bool) {
+        if self.model_menu.gateway.is_some() {
+            self.model_menu.visible = visible;
+            self.model_menu.screen = visible.then_some(size);
+            return;
+        }
         if visible {
             self.model_menu.more = self.expansion_offer();
             self.model_menu.revealing = false;

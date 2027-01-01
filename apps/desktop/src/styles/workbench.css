@@ -14492,10 +14492,58 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   border-bottom: 0;
 }
 
-.settings-provider-row:has(.settings-provider-profiles) {
+.settings-provider-row:has(.settings-provider-profiles, .settings-provider-models) {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
 }
+
+.settings-provider-models,
+.provider-candidates,
+.provider-candidate-review {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-provider-models {
+  grid-column: 2 / -1;
+  font-size: 12px;
+}
+
+.settings-provider-models p { margin: 0; }
+.provider-candidates .text-input { min-width: 0; width: 100%; }
+.provider-models-heading,
+.provider-candidate-pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.provider-models-heading > :first-child { flex: 1 1 180px; }
+.provider-candidate-pages [aria-disabled="true"] { opacity: 0.45; cursor: default; }
+.provider-candidate-list {
+  overflow: auto;
+  max-height: 172px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.provider-candidate-list label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+
+.provider-candidate-list label:is(:hover, :focus-within, :has(:checked)) {
+  background: var(--surface-input);
+}
+
+.provider-candidate-list input { flex: none; margin: 0; }
+.provider-candidate-review { padding: 10px; border-radius: 6px; background: var(--surface-input); }
 
 .settings-provider-profiles {
   grid-column: 2 / -1;
@@ -14516,13 +14564,14 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 }
 
 @container (max-width: 415px) {
-  .settings-provider-row:has(.settings-provider-profiles),
+  .settings-provider-row:has(.settings-provider-profiles, .settings-provider-models),
   .settings-provider-row {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
   }
 
-  .settings-provider-profiles { grid-column: 1 / -1; }
+  .settings-provider-profiles,
+  .settings-provider-models { grid-column: 1 / -1; }
 
   .settings-provider-links,
   .settings-provider-row > .button {

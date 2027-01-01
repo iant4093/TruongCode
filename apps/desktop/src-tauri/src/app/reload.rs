@@ -89,7 +89,7 @@ impl AppRuntime {
         // must remain pending even after a successful swap.
         let agents = self.agents_dirty.swap(false, Ordering::AcqRel);
         let skills = self.skills_dirty.swap(false, Ordering::AcqRel);
-        let result = self.rebuild_display(target).await;
+        let result = self.rebuild_display(target, None).await;
         if result.is_err() {
             if agents {
                 self.agents_dirty.store(true, Ordering::Release);
@@ -102,7 +102,11 @@ impl AppRuntime {
         result
     }
 
-    async fn rebuild_display(&self, target: Option<&EffortTarget>) -> Result<(), String> {
+    pub(super) async fn rebuild_display(
+        &self,
+        target: Option<&EffortTarget>,
+        addition: Option<&super::provider_models::Reload<'_>>,
+    ) -> Result<(), String> {
         let (display, mode, owner) = {
             let state = self.inner.lock().await;
             let runtime = state.runtime.as_ref().ok_or(CHANGED)?;
@@ -142,6 +146,7 @@ impl AppRuntime {
                     .is_none_or(|old| !Arc::ptr_eq(old, &display))
                 || owner.check(&state, &display).is_err()
                 || owner.ensure_idle(&state).is_err()
+                || addition.is_some_and(|review| !review.allows(self, &state, &display, &fresh))
             {
                 drop(state);
                 fresh.shutdown().await;

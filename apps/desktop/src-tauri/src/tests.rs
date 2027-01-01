@@ -7160,10 +7160,15 @@ async fn workspace_relative_path_resolves_workspace_files_and_rejects_escapes() 
 // ---------------------------------------------------------------------------
 
 // A live single-account overview includes the reviewed choices for new
-// chats alongside the 48 existing fields. Check the complete extra record.
+// chats and project model declarations alongside the 48 existing fields.
 fn assert_live_settings_keys(value: &Value, workspace: &str) {
     let mut fields = value.as_object().unwrap().clone();
-    assert_eq!(fields.len(), 49, "exact overview keys: {:?}", fields.keys());
+    assert_eq!(fields.len(), 50, "exact overview keys: {:?}", fields.keys());
+    assert_eq!(
+        fields.remove("project_model_overrides").unwrap(),
+        json!({"workspace": workspace, "title": false, "explore": true, "general": false})
+    );
+    assert_eq!(fields.len(), 49);
     assert!(!fields.contains_key("provider_profiles"));
     let agent = fields.remove("new_chat_agent").unwrap();
     assert_eq!(fields.len(), 48);
@@ -38383,6 +38388,8 @@ mod opencode_settings;
 mod permission_feedback;
 mod permission_settings;
 mod project_approvals;
+mod project_models;
+mod provider_models;
 mod provider_profiles;
 mod queued_files;
 mod recordings;

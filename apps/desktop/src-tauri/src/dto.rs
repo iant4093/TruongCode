@@ -720,6 +720,16 @@ pub struct ProviderProfiles {
     pub providers: Vec<crate::app::provider_profiles::ProfileGroup>,
 }
 
+/// Only declaration presence leaves the checked configuration. A project
+/// may name a private selector, or one that later resolves to a fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectModelOverrides {
+    pub workspace: String,
+    pub title: bool,
+    pub explore: bool,
+    pub general: bool,
+}
+
 /// Settings overview returned by `get_settings_overview` / `set_permission` (T6.3).
 /// (T82 adds the `custom_agent_rows` list whose optional `temperature` is an
 /// `f32`, so the overview is `PartialEq` rather than `Eq`.)
@@ -740,6 +750,9 @@ pub struct SettingsOverview {
     pub compaction: Option<CompactionOverview>,
     /// Path of the global config file (`<config_dir>/opencode-rs/config.toml`).
     pub config_path: String,
+    /// None without a current review of this workspace's project settings.
+    #[serde(default)]
+    pub project_model_overrides: Option<ProjectModelOverrides>,
     /// Global `title_model` setting (T19): dedicated model id for detached
     /// session title generation, or `None` for **Automatic** (the explore
     /// model, else the chat model). The runtime falls back to Automatic when a

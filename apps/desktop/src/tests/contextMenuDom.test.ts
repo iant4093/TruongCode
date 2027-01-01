@@ -319,6 +319,82 @@ describe('selection while the edit menu has focus', () => {
     expect(document.activeElement).toBe(el);
     expect([el.selectionStart, el.selectionEnd, el.selectionDirection]).toEqual([4, 6, 'backward']);
   });
+
+  function searchMenu() {
+    const { fire } = editMenu();
+    const field = document.body.appendChild(document.createElement('input'));
+    field.type = 'search';
+    field.value = 'Review file';
+    const open = () => {
+      act(() => {
+        field.focus();
+        field.setSelectionRange(1, 4, 'backward');
+        openEditContextMenu(field, { x: 10, y: 20 });
+      });
+      expect(document.activeElement?.closest('#edit-context-menu')).not.toBeNull();
+    };
+    return { field, open, fire };
+  }
+
+  it.each([false, true])('keeps the edit range when React repeats the search type (observer delivered %s)', async delivered => {
+    const clipboard = installClipboard('untouched');
+    const { field, open, fire } = searchMenu();
+    open();
+    field.type = 'search';
+    if (delivered) await Promise.resolve();
+    await fire('keydown', { key: 'Escape' });
+    expect(document.activeElement).toBe(field);
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 4, 'backward']);
+    open();
+    field.type = 'search';
+    if (delivered) await Promise.resolve();
+    field.addEventListener('focus', () => { field.type = 'search'; }, { once: true });
+    await fire('keydown', { key: 'a', ctrlKey: true });
+    expect(document.activeElement).toBe(field);
+    expect([field.selectionStart, field.selectionEnd, field.value]).toEqual([0, 11, 'Review file']);
+    expect(clipboard.readText).not.toHaveBeenCalled();
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('retires a transient type or access change even after a matching write (observer delivered %s)', async delivered => {
+    const { field, open, fire } = searchMenu();
+    for (const change of [
+      () => { field.type = 'password'; field.type = 'search'; },
+      () => { field.disabled = true; field.disabled = false; },
+      () => { field.readOnly = true; field.readOnly = false; },
+    ]) {
+      open();
+      change();
+      field.type = 'search';
+      field.setSelectionRange(1, 4, 'backward');
+      if (delivered) await Promise.resolve();
+      await fire('keydown', { key: 'Escape' });
+      expect(document.activeElement).not.toBe(field);
+    }
+  });
+
+  it('never restores across a changed selection, owner or replacement input after an identical type write', async () => {
+    const { field, open, fire } = searchMenu();
+    open();
+    field.type = 'search';
+    field.setSelectionRange(2, 5, 'backward');
+    await fire('keydown', { key: 'Escape' });
+    expect(document.activeElement).not.toBe(field);
+    expect([field.selectionStart, field.selectionEnd]).toEqual([2, 5]);
+    open();
+    field.type = 'search';
+    const release = bindFieldPaste(field, { owner: {} });
+    await fire('keydown', { key: 'Escape' });
+    expect(document.activeElement).not.toBe(field);
+    release();
+    open();
+    field.type = 'search';
+    const replacement = field.cloneNode() as HTMLInputElement;
+    field.replaceWith(replacement);
+    replacement.setSelectionRange(1, 4, 'backward');
+    await fire('keydown', { key: 'Escape' });
+    expect(document.activeElement).not.toBe(replacement);
+  });
 });
 
 describe('editable target detection + labels', () => {

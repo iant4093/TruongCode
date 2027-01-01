@@ -92,6 +92,25 @@ struct Reserved<'a> {
     wires: HashSet<&'a str>,
 }
 
+fn rolling_route(gateway: Gateway, vendor: &str, leaf: &str) -> bool {
+    let Some(vendor) = vendor.strip_prefix('~') else {
+        return false;
+    };
+    let name = match leaf.split_once(':') {
+        Some((name, "tee" | "free")) => name,
+        None => leaf,
+        _ => return false,
+    };
+    let starts_alphanumeric = |s: &str| s.starts_with(|c: char| c.is_ascii_alphanumeric());
+    let component = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    gateway == Gateway::OpenRouter
+        && starts_alphanumeric(vendor)
+        && vendor.bytes().all(component)
+        && starts_alphanumeric(name)
+        && name.ends_with("-latest")
+        && name.bytes().all(|b| component(b) || b == b'+')
+}
+
 impl<'a> Reserved<'a> {
     fn new(catalog: &'a ModelCatalog, provider: &'a ProviderSpec) -> Self {
         let mut keys = HashSet::new();
@@ -115,13 +134,25 @@ impl<'a> Reserved<'a> {
     fn candidate(&self, gateway: Gateway, mut model: DiscoveredModel) -> Option<Candidate> {
         let id = model.id.as_str();
         let (vendor, leaf) = id.split_once('/')?;
+        // OpenRouter uses ~vendor/model-latest for a moving alias.
+        // Its wire ID is literal. Never make it an unqualified selector
+        // that a shell could expand as someone's home directory.
+        let rolling = vendor.starts_with('~');
+        if rolling && !rolling_route(gateway, vendor, leaf) {
+            return None;
+        }
         if id.len() > 200
             || vendor.is_empty()
             || leaf.is_empty()
             || id.contains("..")
             || id.contains("//")
             || id.ends_with('/')
-            || !id.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            || (!rolling && !id.starts_with(|ch: char| ch.is_ascii_alphanumeric()))
+            || id.trim_start_matches('~').split('/').any(|part| {
+                ["sk-", "sk_", "ghp_", "github_pat_", "xoxb-", "AIza"]
+                    .iter()
+                    .any(|prefix| part.starts_with(prefix))
+            })
             || !id
                 .bytes()
                 .all(|ch| ch.is_ascii_alphanumeric() || b"._-:/+@~".contains(&ch))
@@ -129,7 +160,7 @@ impl<'a> Reserved<'a> {
             || model.upstream.is_some()
             || model.tools != Some(true)
             || !(1024..=10_000_000).contains(&model.context_window?)
-            || !(1..=model.context_window?.min(1_000_000)).contains(&model.max_output?)
+            || !(1..=model.context_window?).contains(&model.max_output?)
             || model.max_input.is_some_and(|n| n == 0 || n > 10_000_000)
         {
             return None;
@@ -150,7 +181,7 @@ impl<'a> Reserved<'a> {
         if self.keys.contains(&qualified) {
             return None;
         }
-        let local_id = if self.keys.contains(id) {
+        let local_id = if rolling || self.keys.contains(id) {
             if qualified.len() > 200 {
                 return None;
             }

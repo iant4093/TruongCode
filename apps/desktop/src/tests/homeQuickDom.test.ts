@@ -260,6 +260,31 @@ describe('Home title matches', () => {
     expect(pick).not.toHaveBeenCalled();
   });
 
+  it('preserves the Home search range when a menu returns focus during a held Escape', async () => {
+    await render();
+    await type('Topic');
+    const field = input();
+    act(() => field.blur());
+    expect(list()).toBeNull();
+    act(() => { field.focus(); field.setSelectionRange(1, 4, 'backward'); });
+    for (const flags of [{ repeat: true }, { shiftKey: true }, { altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+      expect(key('Escape', flags)).toBe(true);
+      expect(document.activeElement).toBe(field);
+      expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+        .toEqual(['Topic', 1, 4, 'backward']);
+      expect(list()).not.toBeNull();
+    }
+    expect(key('ArrowDown')).toBe(true);
+    expect(active()).toBe(choices()[0]);
+    field.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+    expect(key('Escape')).toBe(true);
+    expect(field.value).toBe('');
+    expect(list()).toBeNull();
+    expect(document.activeElement).toBe(field);
+    expect(pick).not.toHaveBeenCalled();
+    expect(full).not.toHaveBeenCalled();
+  });
+
   it('abandons the active descendant when visibility, exact ownership or the query changes', async () => {
     await render();
     await type('Topic');

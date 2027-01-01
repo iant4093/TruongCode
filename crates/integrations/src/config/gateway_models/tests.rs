@@ -272,3 +272,75 @@ fn two_public_wires_cannot_offer_the_same_local_selector() {
     assert_eq!(result.models.len(), 1);
     assert_eq!(result.models[0].local_id(), "lab/ok");
 }
+
+#[test]
+fn rolling_routes_keep_the_wire_tilde_but_never_require_a_tilde_prefixed_local_selector() {
+    let paths = paths();
+    let catalog = catalog_from_source(&paths, None).unwrap();
+    for id in [
+        "~studio/chat-latest",
+        "~z-lab/reason-latest:tee",
+        "~lab/test-latest:free",
+    ] {
+        let pick = select(&catalog, Gateway::OpenRouter, id);
+        let local = format!("openrouter/{id}");
+        assert_eq!(pick.local_id(), local);
+        let edited = pick.edited_catalog(&paths, None, &catalog).unwrap();
+        let reopened = catalog_from_source(&paths, Some(&edited)).unwrap();
+        let selected = resolve_model(&reopened, &local).unwrap();
+        assert_eq!(selected.provider.model_aliases[&local], id);
+        assert!(reopened.model(id).is_none());
+        assert!(
+            choices(&reopened, Gateway::OpenRouter, listing(vec![remote(id)]))
+                .models
+                .is_empty()
+        );
+        assert!(
+            choices(&catalog, Gateway::Vercel, listing(vec![remote(id)]))
+                .models
+                .is_empty()
+        );
+    }
+    for id in [
+        "~bob/private",
+        "~/test-latest",
+        "~~bob/test-latest",
+        "~x/a/b-latest",
+        "~lab/sk-private-latest",
+        "~a/b-latest:foo",
+        "~sk-hidden/b-latest",
+    ] {
+        assert!(
+            choices(&catalog, Gateway::OpenRouter, listing(vec![remote(id)]))
+                .models
+                .is_empty(),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn public_output_metadata_preserves_large_provider_limits_within_the_bounded_context() {
+    let paths = paths();
+    let catalog = catalog_from_source(&paths, None).unwrap();
+    let mut row = remote("studio/long");
+    row.context_window = Some(4_194_304);
+    row.max_output = row.context_window;
+    let items = choices(&catalog, Gateway::Vercel, listing(vec![row.clone()]));
+    assert_eq!(items.models.len(), 1);
+    let text = items.models[0]
+        .edited_catalog(&paths, None, &catalog)
+        .unwrap();
+    assert_eq!(
+        catalog_from_source(&paths, Some(&text))
+            .unwrap()
+            .model("studio/long")
+            .unwrap()
+            .max_output,
+        4_194_304
+    );
+    row.max_output = Some(4_194_305);
+    assert!(choices(&catalog, Gateway::Vercel, listing(vec![row]))
+        .models
+        .is_empty());
+}

@@ -1761,6 +1761,7 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         lsp_navigation_locked: None,
         language_servers: None,
         config_path: config_path.display().to_string(),
+        project_model_overrides: None,
         title_model: title_model_setting(table),
         auto_resume: auto_resume_setting(table),
         format_on_edit: opencode_integrations::config::format_on_edit_setting(table),

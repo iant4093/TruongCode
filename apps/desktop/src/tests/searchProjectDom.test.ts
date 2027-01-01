@@ -284,6 +284,32 @@ describe('project-scoped session search', () => {
     hits: rows.map(row => ({ ...row, archived: row === archived })), hidden_count: 1, archived_count: 1,
   });
 
+  it.each(['since', 'until'])('keeps %s and its range after a menu returns focus during Escape', async name => {
+    await show({ initialQuery: 'Review' });
+    await click(filters);
+    await edit(name, '2023-12-24');
+    const date = field(name) as HTMLInputElement;
+    const trigger = host.querySelector(filters)!;
+    date.setSelectionRange(1, 4, 'backward');
+    for (const flags of [{ repeat: true }, { isComposing: true }, { keyCode: 229 },
+      { ctrlKey: true }, { altKey: true }, { metaKey: true }, { shiftKey: true }]) {
+      await key(date, 'Escape', flags);
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+      expect(document.activeElement).toBe(date);
+      expect([date.value, date.selectionStart, date.selectionEnd, date.selectionDirection])
+        .toEqual(['2023-12-24', 1, 4, 'backward']);
+    }
+    date.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+    await key(date, 'Enter', {});
+    expect(document.activeElement).toBe(query());
+    act(() => date.focus());
+    await key(date, 'Escape', {});
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(date.value).toBe('2023-12-24');
+    expect(query().value).toBe('Review');
+  });
+
   it('composes date and order with project, hidden, archived and pinned IDs and resets the exact original request', async () => {
     await show({ initialQuery: 'match', initialWorkspace: other, pinnedIds: [b!.id] });
     await settle();

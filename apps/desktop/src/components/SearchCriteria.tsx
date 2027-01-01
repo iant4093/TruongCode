@@ -70,6 +70,7 @@ export function useSearchCriteria(ready: boolean, query: RefObject<HTMLInputElem
             if (event.key === 'Escape') {
               event.preventDefault();
               event.stopPropagation();
+              if (event.repeat) return;
               setExpanded(false);
               trigger.current?.focus();
             } else if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {

@@ -152,6 +152,36 @@ it('drops a hidden selection before Enter, on scroll and on resize, and recovers
   }
 });
 
+it('preserves Settings search and focus when Escape returns from a menu until a fresh press', () => {
+  const search = searchHarness();
+  const { field } = search;
+  try {
+    search.type('terminal cursor');
+    act(() => field.blur());
+    expect(search.rows()).toHaveLength(0);
+    act(() => { field.focus(); field.setSelectionRange(1, 4, 'backward'); });
+    for (const flags of [{ repeat: true }, { shiftKey: true }, { altKey: true }, { ctrlKey: true }, { metaKey: true },
+      { isComposing: true }, { keyCode: 229 }]) {
+      search.key('Escape', flags);
+      expect(document.activeElement).toBe(field);
+      expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+        .toEqual(['terminal cursor', 1, 4, 'backward']);
+      expect(search.rows()).toHaveLength(2);
+    }
+    search.key('ArrowDown');
+    expect(search.current()).toBe('Cursor blink');
+    field.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }));
+    search.key('Escape');
+    expect(field.value).toBe('');
+    expect(search.rows()).toHaveLength(0);
+    search.key('Escape', { repeat: true });
+    expect(document.activeElement).toBe(field);
+    search.key('Escape');
+    expect(document.activeElement).not.toBe(field);
+    expect(search.selected).not.toHaveBeenCalled();
+  } finally { search.close(); }
+});
+
 it('navigates results, reveals a control on another tab and dismisses without invoking a setting', async () => {
   const host = document.createElement('div');
   document.body.append(host);
@@ -238,5 +268,46 @@ it('advertises the Ctrl+V paste option only in Windows terminal settings', () =>
     expect(searchSettings('terminal quoted insert')).toEqual([]);
   } finally {
     platform.mockRestore();
+  }
+});
+
+it('reveals a loaded provider once for a switcher jump unless a newer interaction owns focus', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const selected = vi.fn();
+  const frame = () => act(async () => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+  try {
+    for (const action of ['reveal', 'focus', 'switch']) {
+      const reveal = paletteSettings('settings OpenRouter')[0];
+      const show = (loading: boolean, activeTab: SettingsTabId = 'providers') => act(() => root.render(createElement('div', null,
+        createElement(SettingsSearch, { activeTab, onSelectTab: selected, reveal }),
+        createElement('div', { id: 'settings-panel-providers', tabIndex: -1 },
+          createElement('section', { 'aria-labelledby': 'settings-providers-title', 'aria-busy': loading || undefined },
+            createElement('h3', { className: 'settings-page-title', id: 'settings-providers-title' }, 'Providers'),
+            createElement('button', { id: 'other' }, 'Other action'),
+            loading ? null : createElement('div', { 'data-bundled-provider': 'openrouter', tabIndex: -1 }, 'OpenRouter'))))));
+      show(true);
+      await frame();
+      expect(host.querySelector('.settings-search-highlight')).toBeNull();
+      const other = host.querySelector<HTMLButtonElement>('#other')!;
+      if (action === 'focus') act(() => other.focus());
+      if (action === 'switch') {
+        act(() => {
+          other.blur();
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }));
+        });
+        show(true, 'models');
+        show(true);
+      }
+      show(false);
+      await frame();
+      const row = host.querySelector('[data-bundled-provider]');
+      expect(document.activeElement).toBe(action === 'reveal' ? row : action === 'focus' ? other : document.body);
+      expect(host.querySelector('.settings-search-highlight')).toBe(action === 'reveal' ? row : null);
+      expect(selected).not.toHaveBeenCalled();
+    }
+  } finally {
+    act(() => root.unmount());
+    host.remove();
   }
 });

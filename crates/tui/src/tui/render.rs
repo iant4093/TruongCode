@@ -640,9 +640,10 @@ fn draw_chat(
     }
     let visible_model =
         matches!(state.overlay, Overlay::Model { .. }) && models::ready(area, state);
-    let named = visible_model && models::named_label(area, state).is_some();
+    let picker = visible_model && state.model_menu.gateway.is_none();
+    let named = picker && models::named_label(area, state).is_some();
     state.paint_model_effort(frame.area().as_size(), visible_model, named);
-    let target = visible_model
+    let target = picker
         .then(|| models::pointer_frame(area, frame.area().as_size(), state))
         .flatten();
     state.model_menu.pointer.paint(target);
@@ -4804,6 +4805,10 @@ fn footer_with_hint(
                 _ => {}
             }
             add_key_hint(&mut spans, "Esc", "keep draft", theme);
+        }
+        Overlay::Model { .. } if state.model_menu.gateway.is_some() => {
+            add_key_hint(&mut spans, "Esc", "back", theme);
+            add_key_hint(&mut spans, "Ctrl+C", "return to models", theme);
         }
         Overlay::Model { .. } if state.model_menu.effort.is_some() => {
             add_key_hint(&mut spans, "↑ ↓", "effort", theme);

@@ -189,6 +189,12 @@ it('resolves one visible match on explicit Continue and names the exact duplicat
   expect(selected()).toBeUndefined();
   act(() => next().click());
   expect(summary()).toContain('Delta (remote-δ)');
+  const scope = host.querySelector('#onboarding-default-scope')!;
+  expect(scope.textContent).toContain('global default for new chats');
+  expect(scope.textContent).toContain('Project settings can override it');
+  expect(next().getAttribute('aria-describedby')).toBe(scope.id);
+  expect(host.querySelector('#onboarding-workspace')?.getAttribute('aria-describedby')?.split(' '))
+    .toEqual(['onboarding-workspace-hint', scope.id]);
   expect(saves()).toEqual([]);
   await act(async () => next().click());
   expect(saves()).toEqual([expect.objectContaining({ provider: 'vendor', model: 'remote-δ', apiKey: null })]);

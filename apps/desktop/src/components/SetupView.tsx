@@ -865,8 +865,8 @@ export function SetupView({
           <h2>{reconfigure ? 'Update your provider' : 'Welcome to TruongCode'}</h2>
           <p className="onboarding-subtitle">
             {fromProject
-              ? <>Opened from <bdi className="mono" title={fromProject}>{fromProject}</bdi>. Saving changes your default provider across projects.</>
-              : reconfigure ? 'Switch provider, key or model.' : 'Choose a provider.'}
+              ? <>Opened from <bdi className="mono" title={fromProject}>{fromProject}</bdi>. Saving sets your default provider and model across projects.</>
+              : reconfigure ? 'Update a key or choose your global default model.' : 'Choose a provider.'}
           </p>
         </header>
 
@@ -1185,7 +1185,7 @@ export function SetupView({
                 aria-describedby="onboarding-custom-models-hint"
               />
               <p id="onboarding-custom-models-hint" className="muted onboarding-hint">
-                One per line or comma-separated. First is default.
+                One per line or comma-separated. The first becomes your global default model.
               </p>
               {customErrors.modelIds && (
                 <p className="onboarding-field-error" role="alert">
@@ -1301,7 +1301,9 @@ export function SetupView({
             </h2>
           </div>
           <p className="onboarding-subtitle">
-            {needsKey || missingEnvironment(selected) ? connectSubtitleFor(selected) : 'Pick a model for this workspace.'}
+            {needsKey || missingEnvironment(selected)
+              ? <>{connectSubtitleFor(selected)}{reconfigure && ' Saving sets your global default model.'}</>
+              : reconfigure ? 'Choose your global default model. Projects can override it.' : 'Pick a model for this workspace.'}
           </p>
         </header>
 
@@ -1713,7 +1715,7 @@ export function SetupView({
                 autoCorrect="off"
                 disabled={busy}
                 aria-invalid={workspaceError !== null ? 'true' : undefined}
-                aria-describedby="onboarding-workspace-hint"
+                aria-describedby="onboarding-workspace-hint onboarding-default-scope"
               />
               <button
                 type="button"
@@ -1746,11 +1748,15 @@ export function SetupView({
             </div>
           )}
 
+          <p id="onboarding-default-scope" className="muted onboarding-hint">
+            This model becomes your global default for new chats. Project settings can override it.
+          </p>
           <div className="onboarding-actions">
             <span className="onboarding-actions-spacer" />
             <button
               type="submit"
               className="button button-primary onboarding-start"
+              aria-describedby="onboarding-default-scope"
               disabled={busy}
             >
               {busy ? (

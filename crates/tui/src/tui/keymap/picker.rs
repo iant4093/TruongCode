@@ -73,7 +73,8 @@ impl AppState {
         match &self.overlay {
             Overlay::Agent { .. } => true,
             Overlay::Model { .. } => {
-                self.model_menu.effort.is_none()
+                self.model_menu.gateway.is_none()
+                    && self.model_menu.effort.is_none()
                     && self.model_menu.requested_effort().is_none()
                     && !self.model_menu.pointer.reviewing()
             }
@@ -175,7 +176,9 @@ impl AppState {
         }
         let browse = match &self.overlay {
             Overlay::Agent { .. } => true,
-            Overlay::Model { .. } => self.model_menu.effort.is_none(),
+            Overlay::Model { .. } => {
+                self.model_menu.effort.is_none() && self.model_menu.gateway.is_none()
+            }
             Overlay::Tabs { .. } => self.tabs.rename.is_none(),
             Overlay::Sessions {
                 action: SessionAction::Browse,

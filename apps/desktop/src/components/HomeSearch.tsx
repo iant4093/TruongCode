@@ -140,18 +140,22 @@ export function HomeSearch({
   function key(event: KeyboardEvent<HTMLInputElement>) {
     const { nativeEvent, currentTarget: field } = event;
     if (event.defaultPrevented || document.activeElement !== field || composing.current ||
-        nativeEvent.isComposing || nativeEvent.keyCode === 229 || nativeEvent.getModifierState('AltGraph') ||
-        resultFieldBlocked(field)) return;
-    if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
-      setActive(null);
-      return;
-    }
+        nativeEvent.isComposing || nativeEvent.keyCode === 229) return;
     const plain = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
-    if (event.key === 'Escape' && query && plain) {
+    const altGraph = nativeEvent.getModifierState('AltGraph');
+    if (event.key === 'Escape' && query) {
+      // A menu may have returned focus while Escape is held. Chromium
+      // also clears search fields on a modified or repeating Escape.
       event.preventDefault();
+      if (event.repeat || !plain || altGraph || resultFieldBlocked(field)) return;
       event.stopPropagation();
       dismiss();
       onQuery('');
+      return;
+    }
+    if (altGraph || resultFieldBlocked(field)) return;
+    if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+      setActive(null);
       return;
     }
     if (!open) return;

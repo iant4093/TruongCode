@@ -3683,3 +3683,69 @@ async fn held_pipe_fails_at_the_first_excess_key_byte_without_waiting_for_a_newl
     assert!(!env.auth_path().exists());
     drop(pipe);
 }
+
+#[tokio::test]
+async fn public_gateway_actions_refuse_external_catalogs_and_piped_confirmation_before_fetch() {
+    let env = TestEnv::new();
+    env.write_models();
+    let original = std::fs::read(&env.models_path).unwrap();
+    for (args, status, notice) in [
+        (
+            &["models", "--provider", "openai", "--available", "--json"][..],
+            1,
+            "unavailable",
+        ),
+        (
+            &[
+                "models",
+                "--provider",
+                "openai",
+                "--add",
+                "test/sample",
+                "--yes",
+            ],
+            1,
+            "unavailable",
+        ),
+        (
+            &["models", "--provider", "openai", "--add", "test/sample"],
+            1,
+            "--yes",
+        ),
+        (
+            &[
+                "models",
+                "--provider",
+                "openai",
+                "--add",
+                "test/sample",
+                "--json",
+            ],
+            1,
+            "--yes",
+        ),
+        (
+            &[
+                "models",
+                "--provider",
+                "openai",
+                "--add",
+                "test/sample",
+                "--discover",
+            ],
+            2,
+            "--discover",
+        ),
+    ] {
+        let output = env
+            .run_cli(args, None, &[("OPENAI_API_KEY", ENV_OPENAI_SECRET)])
+            .await;
+        assert_exit(&output, status, "gateway command");
+        assert!(output.stdout.is_empty());
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains(notice), "{err}");
+        assert!(!err.contains(ENV_OPENAI_SECRET) && !err.contains("127.0.0.1:9"));
+    }
+    assert_eq!(std::fs::read(&env.models_path).unwrap(), original);
+    assert!(!env.auth_path().exists());
+}

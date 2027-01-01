@@ -142,6 +142,9 @@ pub struct SetupProvider {
     pub key_required: bool,
     /// True for user-defined custom providers from `<config dir>/models.toml`.
     pub custom: bool,
+    /// The connected provider has a verified anonymous catalog endpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_models: bool,
 }
 
 /// Everything the onboarding screen needs to render, returned by
@@ -657,6 +660,13 @@ where
             // real API key; only custom OpenAI-compatible endpoints may omit it.
             key_required: provider.env_only || !custom,
             custom,
+            public_models: paths.model_catalog.is_none()
+                && key_source != KeySource::Missing
+                && opencode_integrations::config::gateway_models::Gateway::from_catalog(
+                    &catalog,
+                    &provider.id,
+                )
+                .is_some(),
         });
     }
 

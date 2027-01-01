@@ -32,6 +32,8 @@
 //! opencode-rs commands list [--json]
 //! opencode-rs doctor [--json]
 //! opencode-rs models [--json]
+//! opencode-rs models --provider <ID> --available [--json | --ids]
+//! opencode-rs models --provider <ID> --add <REMOTE_ID> [--yes] [--json]
 //! opencode-rs auth set <provider>
 //! opencode-rs auth list [--json]
 //! opencode-rs auth remove <provider>
@@ -135,6 +137,7 @@ mod confirm;
 mod context;
 pub mod debug;
 mod discovery;
+mod public_models;
 pub use discovery::DiscoveryFormat;
 mod display;
 pub mod distribution;
@@ -844,11 +847,24 @@ pub struct ModelsArgs {
     /// Print one reusable --model choice per line. Uses the exact model ID
     /// when another model owns its provider/ID spelling. Omits retired models.
     /// With --discover, lists gateway previews that may require setup first.
+    /// With --available, prints the exact remote IDs accepted by --add.
     #[arg(long, conflicts_with = "json")]
     pub ids: bool,
     /// Preview a gateway model list without saving changes. Uses this provider's key.
     #[arg(long, value_enum, num_args=0..=1, default_missing_value="openai", requires="provider")]
     pub discover: Option<DiscoveryFormat>,
+    /// Find missing tool-capable models on the public OpenRouter or Vercel
+    /// gateway list. Anonymous, read-only, no account or default changes.
+    #[arg(long, requires = "provider", conflicts_with_all = ["discover", "add", "anonymous", "yes"])]
+    pub available: bool,
+    /// Add one exact --available ID to a connected gateway without switching
+    /// models. Only the public list is fetched, without a key.
+    #[arg(long, value_name = "REMOTE_ID", requires = "provider", conflicts_with_all = ["discover", "ids", "anonymous"])]
+    pub add: Option<String>,
+    /// Save the specified model without prompting. Required with --json or
+    /// when adding outside an interactive terminal.
+    #[arg(long, requires = "add", conflicts_with_all = ["discover", "anonymous","ids"])]
+    pub yes: bool,
     /// Fetch the model list without a saved key or environment credentials.
     #[arg(long, requires = "discover")]
     pub anonymous: bool,
@@ -3799,6 +3815,9 @@ async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
     let mut catalog = catalog_for(&paths)?;
+    if args.available || args.add.is_some() {
+        return public_models::run(&paths, &catalog, &args).await;
+    }
     if let Some(format) = args.discover {
         return discovery::preview(&paths, &catalog, &args, format).await;
     }

@@ -28,11 +28,12 @@ pub struct Preview {
 pub(super) struct Slot {
     latest: Option<Uuid>,
     pending: Option<Review>,
+    pub(super) public_models: Option<super::provider_models::Pending>,
 }
 
-struct Owner {
-    id: Uuid,
-    target: EffortTarget,
+pub(super) struct Owner {
+    pub(super) id: Uuid,
+    pub(super) target: EffortTarget,
     session: Option<SessionOwner>,
     mode: AgentMode,
     window: u64,
@@ -46,7 +47,7 @@ fn within_lifetime(started: Instant, wall: SystemTime) -> bool {
 }
 
 impl Owner {
-    fn check(&self, app: &AppRuntime, state: &Inner) -> Result<(), String> {
+    pub(super) fn check(&self, app: &AppRuntime, state: &Inner) -> Result<(), String> {
         let runtime = state.runtime.as_ref().ok_or(CHANGED)?;
         if state.retired
             || state.display_switching
@@ -86,7 +87,7 @@ struct Binding {
     env_only: bool,
 }
 
-fn profile(runtime: &Runtime, provider: &str) -> Result<Option<AuthRevision>, String> {
+pub(super) fn profile(runtime: &Runtime, provider: &str) -> Result<Option<AuthRevision>, String> {
     Ok(runtime
         .loaded
         .auth_store()
@@ -243,12 +244,12 @@ impl Approval<'_> {
 }
 
 impl AppRuntime {
-    pub(crate) async fn prepare_model_setup(
+    /// Both model pickers share one expiring review. Opening either
+    /// picker invalidates pending replies from the previous one.
+    pub(super) async fn reserve_model_review(
         &self,
-        provider: &str,
-        model_id: &str,
         target: EffortTarget,
-    ) -> Result<Preview, String> {
+    ) -> Result<(Owner, Arc<Runtime>), String> {
         let window = self.review_window.load(Ordering::Acquire);
         let (owner, runtime) = {
             let mut state = self.inner.lock().await;
@@ -275,10 +276,20 @@ impl AppRuntime {
             };
             state.model_setup = Slot {
                 latest: Some(owner.id),
-                pending: None,
+                ..Slot::default()
             };
             (owner, runtime)
         };
+        Ok((owner, runtime))
+    }
+
+    pub(crate) async fn prepare_model_setup(
+        &self,
+        provider: &str,
+        model_id: &str,
+        target: EffortTarget,
+    ) -> Result<Preview, String> {
+        let (owner, runtime) = self.reserve_model_review(target).await?;
         let binding = Binding::read(&runtime, provider, model_id)?;
         let preview = Preview {
             review_id: owner.id,

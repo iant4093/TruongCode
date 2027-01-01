@@ -130,11 +130,21 @@ export function providerProfileGroups(
   return rows;
 }
 
+/** The global selections alone cannot tell us whether the project overrides
+ * them. Only use a complete review for the exact current workspace. */
+export function projectModelOverrides(review: SettingsOverview['project_model_overrides'], workspace: string) {
+  if (!review || Array.isArray(review) || review.workspace !== workspace || !validAccessWorkspace(workspace)) return null;
+  const { title, explore, general } = review;
+  if (typeof title !== 'boolean' || typeof explore !== 'boolean' || typeof general !== 'boolean') return null;
+  return { title, explore, general };
+}
+
 /** Both settings rebuild the displayed runtime, so both reviews can rotate.
  * Never carry a prior receipt forward when it is absent from a new reply. */
 export function updatedRouteReviews(previous: SettingsOverview, next: SettingsOverview, workspace: string) {
   return {
     ...previous,
+    project_model_overrides: next.project_model_overrides,
     new_chat_agent: defaultAgentReview(next.new_chat_agent, workspace) ?? undefined,
     provider_profiles: next.provider_profiles && settingsReceipt(next.provider_profiles, workspace)
       ? next.provider_profiles : undefined,

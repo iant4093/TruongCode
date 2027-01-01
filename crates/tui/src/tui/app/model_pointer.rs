@@ -150,7 +150,8 @@ impl Pointer {
 impl AppState {
     pub(in crate::tui) fn pointer_model_ready(&self) -> bool {
         let pointer = &self.model_menu.pointer;
-        !self.model_input_pending()
+        self.model_menu.gateway.is_none()
+            && !self.model_input_pending()
             && pointer.pressed.is_none()
             && pointer.review.as_deref().is_none_or(|review| {
                 pointer.frame.as_deref().is_some_and(|frame| {
@@ -205,6 +206,9 @@ impl Host {
         blocked: bool,
     ) -> Vec<Effect> {
         use MouseEventKind::{Down, Moved, ScrollDown, ScrollUp, Up};
+        if self.state.model_menu.gateway.is_some() {
+            return Vec::new();
+        }
         if mouse.kind == Moved && pressed.is_none() {
             return Vec::new();
         }

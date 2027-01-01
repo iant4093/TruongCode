@@ -6,6 +6,8 @@ use super::{
 };
 use crate::tui::models::PickerRow;
 
+mod gateway;
+
 pub(super) fn fits(area: Rect) -> bool {
     area.width >= 12 && area.height >= 6
 }
@@ -103,6 +105,9 @@ fn group_fits(label: &str, width: usize) -> bool {
 }
 
 pub(super) fn ready(area: Rect, state: &AppState) -> bool {
+    if let Some(menu) = state.model_menu.gateway.as_deref() {
+        return menu.current(state) && gateway::fits(area, menu);
+    }
     fits(area)
         && state.selected_group().is_none_or(|group| {
             area.height >= 8
@@ -464,6 +469,10 @@ pub(super) fn render_picker(
     if !fits(area) {
         return;
     }
+    if let Some(menu) = state.model_menu.gateway.as_deref() {
+        gateway::draw(frame, area, menu, state, theme);
+        return;
+    }
     if let Some(menu) = state.model_menu.effort.as_deref() {
         draw_effort(frame, area, state, menu, theme);
         return;
@@ -482,7 +491,18 @@ pub(super) fn render_picker(
         rows,
     } = layout(area, state, selected, &models);
     let current = state.displayed_model();
-    let block = modal_frame(theme.accent, theme);
+    let mut block = modal_frame(theme.accent, theme);
+    if let Some(crossterm::event::KeyCode::F(n)) =
+        state.gateway_shortcut().filter(|_| rect.width >= 31)
+    {
+        block = block.title_bottom(
+            Line::styled(
+                format!(" F{n} Find gateway models "),
+                Style::new().fg(theme.accent_soft),
+            )
+            .right_aligned(),
+        );
+    }
     let inner = block.inner(rect);
     let width = usize::from(inner.width);
     let title = format!("switch model · current {current}");

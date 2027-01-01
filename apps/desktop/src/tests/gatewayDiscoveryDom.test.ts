@@ -404,6 +404,7 @@ it('distinguishes a chat-only setup model from an older model with no tool infor
 });
 
 it('reviews exact aliases including chat-only and PDF fees, then saves only checked safe evidence', async () => {
+  expect(host.querySelector('#onboarding-custom-models-hint')?.textContent).toContain('first becomes your global default model');
   fill(field('key'), placeholder);
   fill(field('context'), '4096');
   await reviewPair();
@@ -435,6 +436,10 @@ it('reviews exact aliases including chat-only and PDF fees, then saves only chec
   await click('Use all 2');
   expect(setting(1).checked).toBe(true);
   await click('Continue to workspace');
+  const scope = host.querySelector('#onboarding-default-scope')!;
+  expect(scope.textContent).toContain('global default for new chats');
+  expect(scope.textContent).toContain('Project settings can override it');
+  expect(button('Start').getAttribute('aria-describedby')).toBe(scope.id);
   expect(calls('complete_setup')).toEqual([]);
   await click('Start');
   expect(lookups()).toHaveLength(1);

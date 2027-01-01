@@ -2678,6 +2678,9 @@ impl AppState {
         {
             return Vec::new();
         }
+        if matches!(self.overlay, Overlay::Model { .. }) && self.model_menu.gateway.is_some() {
+            return self.gateway_key(key);
+        }
         if self.page_chat_picker(key) {
             return Vec::new();
         }

@@ -473,6 +473,12 @@ fn read_layers(
 pub struct ConfigDocument {
     /// Source of the declarations.
     pub scope: PermissionScope,
+    /// A dedicated title model is declared, even if equal to a lower layer.
+    pub defines_title_model: bool,
+    /// The Explore agent declares a model in this document.
+    pub defines_explore_model: bool,
+    /// The General agent declares a model in this document.
+    pub defines_general_model: bool,
     /// Limit on model steps in a turn.
     pub max_steps_per_turn: Option<usize>,
     /// Whether automatic compaction is enabled in this document.
@@ -502,6 +508,9 @@ pub fn load_config_documents(
     .filter(|(_, layer)| layer.present)
     .map(|(scope, layer)| ConfigDocument {
         scope,
+        defines_title_model: layer.title_model.is_some(),
+        defines_explore_model: layer.agents.explore.is_some(),
+        defines_general_model: layer.agents.general.is_some(),
         max_steps_per_turn: layer.max_steps_per_turn,
         auto_compaction: layer.auto_compaction,
         background_compaction: layer.background_compaction,

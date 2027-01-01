@@ -3,7 +3,7 @@ import { Search } from 'lucide-react';
 import type { InterfaceLayout } from '../lib/preferences';
 import { chordFromEvent, detectMacPlatform } from '../lib/keymap';
 import type { SettingsTabId } from '../lib/settings';
-import { searchSettings, settingsTarget, type SettingHit } from '../lib/settingsSearch';
+import { providerSearchTarget, searchSettings, settingsTarget, type SettingHit } from '../lib/settingsSearch';
 import { optionInView, visibleOptionAtEdge } from '../lib/optionVisibility';
 
 // A host refresh can insert or remove a setting without changing the query.
@@ -101,24 +101,58 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
     }
     const panel = document.getElementById(display ? 'display-panel' : 'settings-panel-' + activeTab);
     if (!panel) return;
-    const element = settingsTarget(panel, target.label);
     // Wait for SettingsView to reset the scroll position after a tab switch.
     const previousFocus = document.activeElement;
-    const frame = requestAnimationFrame(() => {
-      if (!panel.isConnected || document.querySelector('[aria-modal="true"]')) return;
+    const providers = target.tab === 'providers';
+    const waitForRows = providers && providerSearchTarget(target.label);
+    let element: HTMLElement | undefined;
+    let observer: MutationObserver | undefined;
+    let frame = 0;
+    const revealTarget = () => {
+      if (!panel.isConnected || document.querySelector('[aria-modal="true"], [role="menu"]')) return;
       // A newer interaction (especially Find by key) owns its focus. Blurring
       // a capture field here would also send the next key to the workbench.
       const current = document.activeElement;
       if (current && current !== document.body && (current !== previousFocus || panel.contains(current))) return;
-      panel.focus({ preventScroll: true });
+      if (waitForRows && panel.querySelector('[aria-labelledby="settings-providers-title"][aria-busy="true"]')) {
+        observer = new MutationObserver(() => {
+          observer?.disconnect();
+          frame = requestAnimationFrame(revealTarget);
+        });
+        observer.observe(panel, { subtree: true, attributes: true, attributeFilter: ['aria-busy'] });
+        return;
+      }
+      element = settingsTarget(panel, target.label);
+      const direct = providers && element.matches('[data-bundled-provider], button:enabled, input:enabled');
+      (direct ? element : panel).focus({ preventScroll: true });
       element.scrollIntoView?.({ block: 'center' });
       element.classList.add('settings-search-highlight');
-    });
+    };
+    frame = requestAnimationFrame(revealTarget);
+    const cancel = () => {
+      observer?.disconnect();
+      cancelAnimationFrame(frame);
+    };
+    const interrupt = (event: Event) => {
+      if (event instanceof KeyboardEvent && event.key === 'Enter' && event.repeat) return;
+      cancel();
+      // Retire the jump, too. A fast trip off this tab and back must not
+      // start another reveal while the provider list is still loading.
+      setTarget(previous => previous === target ? null : previous);
+    };
+    if (providers) {
+      document.addEventListener('pointerdown', interrupt, true);
+      document.addEventListener('keydown', interrupt, true);
+      document.addEventListener('wheel', interrupt, { capture: true, passive: true });
+    }
     const timer = window.setTimeout(() => setTarget(null), 2200);
     return () => {
-      cancelAnimationFrame(frame);
+      cancel();
+      document.removeEventListener('pointerdown', interrupt, true);
+      document.removeEventListener('keydown', interrupt, true);
+      document.removeEventListener('wheel', interrupt, true);
       clearTimeout(timer);
-      element.classList.remove('settings-search-highlight');
+      element?.classList.remove('settings-search-highlight');
     };
   }, [target, activeTab, display]);
 
@@ -155,6 +189,8 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
           if (event.key === 'Escape') {
             event.preventDefault();
             event.stopPropagation();
+            if (event.repeat || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
+                event.nativeEvent.getModifierState('AltGraph') || document.activeElement !== event.currentTarget) return;
             if (query) changeQuery('');
             else event.currentTarget.blur();
           } else if (open && event.key === 'Enter') {

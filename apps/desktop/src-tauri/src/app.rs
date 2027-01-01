@@ -130,6 +130,7 @@ pub(crate) mod mcp_skills;
 pub(crate) mod mention_context;
 pub(crate) mod model_setup;
 mod move_review;
+pub(crate) mod provider_models;
 pub(crate) mod provider_profiles;
 pub(crate) mod request_draft;
 pub(crate) mod review_export;
@@ -965,6 +966,7 @@ impl Inner {
     /// Remember the physical directory at installation, before the first
     /// menu opens. Replacing a directory need not change its path.
     fn replace_runtime(&mut self, runtime: Arc<Runtime>) -> Option<Arc<Runtime>> {
+        self.model_setup = model_setup::Slot::default();
         self.worktree_review = None;
         self.worktree_creation = None;
         self.primary_review = None;
@@ -1913,7 +1915,22 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     // same guarded read, including any edits since the display was loaded.
     overview.openai_decisions_workspace = Some(runtime.workspace_key.clone());
     overview.google_decisions_workspace = Some(runtime.workspace_key.clone());
-    let policy = load_config(&runtime.loaded.paths).ok();
+    let policy = opencode_integrations::config::load_config_documents(&runtime.loaded.paths)
+        .ok()
+        .map(|(policy, documents)| {
+            // Check declarations, not whether the resolved values differ.
+            // Saving an equal global preference cannot displace a project choice.
+            let project = documents
+                .iter()
+                .find(|d| d.scope == PermissionScope::Project);
+            overview.project_model_overrides = Some(crate::dto::ProjectModelOverrides {
+                workspace: runtime.workspace_key.clone(),
+                title: project.is_some_and(|d| d.defines_title_model),
+                explore: project.is_some_and(|d| d.defines_explore_model),
+                general: project.is_some_and(|d| d.defines_general_model),
+            });
+            policy
+        });
     if policy
         .as_ref()
         .is_some_and(|p| p.lsp == runtime.loaded.config.lsp)
@@ -7382,12 +7399,16 @@ impl AppRuntime {
         let document = self.review_window.load(Ordering::Acquire);
         let profiles = provider_profiles::read(runtime);
         let mut state = self.inner.lock().await;
+        if state.retired || document != self.review_window.load(Ordering::Acquire) {
+            overview.project_model_overrides = None;
+        }
         if !state
             .runtime
             .as_deref()
             .is_some_and(|active| std::ptr::eq(active, runtime.as_ref()))
         {
             overview.compaction = None;
+            overview.project_model_overrides = None;
             overview.lsp_navigation = None;
             overview.lsp_navigation_workspace = None;
             overview.lsp_navigation_blocked = None;

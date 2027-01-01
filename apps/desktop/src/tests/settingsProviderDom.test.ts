@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, ProviderProfiles, SetupInfo, SetupProvider, WorkspaceSnapshot } from '../contract';
 import { resolveSetupDestination } from '../lib/onboarding';
+import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
 import { providerModelLinks, providerProfileGroups } from '../lib/settings';
 import { paletteSettings, searchSettings } from '../lib/settingsSearch';
 import { model, session, snapshot, userMessage, MESSAGE_ID, SESSION_ID, SESSION_ID_2 } from './fixtures';
@@ -435,11 +436,29 @@ it('opens the requested provider under duplicate labels, restores its action and
   expect(document.activeElement).toBe(action('beta'));
   await click(action('gamma'));
   expect(node('.onboarding-model-option.is-selected').textContent).toContain('gamma chat');
+  expect(node('.onboarding-subtitle').textContent).toContain('Paste your API key and pick a model.');
+  expect(node('.onboarding-subtitle').textContent).toContain('global default model');
   expect(field('#onboarding-api-key').value).toBe('');
   await click(close);
   expect(document.activeElement).toBe(action('gamma'));
   await click(browse);
   expect(node('#onboarding-provider-search')).not.toBeNull();
+  expect(node('.onboarding-subtitle').textContent).toContain('global default model');
+  expect(bridge.save).not.toHaveBeenCalled();
+});
+
+it('explains the global model preference before confirming an unchanged model in Settings', async () => {
+  await mount();
+  await open();
+  await click(action('alpha'));
+  expect(node('.onboarding-subtitle').textContent).toContain('global default model');
+  expect(node('.onboarding-subtitle').textContent).toContain('Projects can override it');
+  await click('.onboarding-start');
+  expect(node('.onboarding-summary-model').textContent).toContain('alpha chat');
+  expect(node('#onboarding-default-scope').textContent).toContain('Project settings can override it');
+  expect(node('.onboarding-start').getAttribute('aria-describedby')).toBe('onboarding-default-scope');
+  await click(close);
+  expect(document.activeElement).toBe(action('alpha'));
   expect(bridge.save).not.toHaveBeenCalled();
 });
 
@@ -966,4 +985,601 @@ it('drops any staged account choice when another provider rotates the shared rev
   expect(account('alpha').value).toBe('office');
   expect(switchButton('alpha').disabled).toBe(true);
   expect(saved).toHaveBeenCalledTimes(1);
+});
+
+const publicGateway = { ...provider('openrouter', 'stored'), public_models: true };
+const publicSetup: SetupInfo = {
+  workspace_path: project, providers: [publicGateway], preferred_provider: publicGateway.id,
+  configured_model: publicGateway.recommended_model,
+};
+const priorRoute = model({ id: publicGateway.recommended_model, provider: publicGateway.id, context_window: 120000 });
+const candidate = {
+  id: 'org/model', localId: 'openrouter/org/model', upstream: null, contextWindow: 32000, maxInput: 30000,
+  maxOutput: 2048, tools: true, reasoning: false, efforts: null, vision: null, pdf: null,
+  inputCostPerMtok: null, outputCostPerMtok: null,
+};
+const preview = {
+  review_id: '00000000-1234-1234-1234-1234567890ab', provider: publicGateway.id, models: [candidate], omitted: 0,
+};
+const noMedia = { images: [], pdf: 'unsupported' as const };
+const refreshed = {
+  added_model_id: candidate.localId,
+  models: [priorRoute, model({
+    id: candidate.localId, provider: publicGateway.id, context_window: 32000, max_input: 30000, max_output: 2048,
+    supports_tools: true, supports_thinking: false, input_media: noMedia, pricing_unknown: true,
+    reasoning_variants: [{ id: 'default', label: 'Default' }],
+    input_cost_per_mtok: 0, output_cost_per_mtok: 0,
+  })],
+  setup: { ...publicSetup, providers: [{ ...publicGateway, models: [...publicGateway.models, {
+    id: candidate.localId, label: 'Chat', supports_tools: true, input_media: noMedia, reasoning: false, context_window: 32000, max_input: 30000,
+  }] }] },
+};
+const findPublic = '.settings-provider-models button';
+const publicRadio = '.provider-candidate-list input';
+const confirmPublic = '.provider-candidate-review button';
+const gatewayCalls = () => bridge.invoke.mock.calls.filter(([name]) => /_provider_models?$/.test(name));
+
+async function openGateway({
+  lookup = async (): Promise<unknown> => preview,
+  add = async (): Promise<unknown> => refreshed,
+  native = true, busy = false,
+} = {}) {
+  const chat = session({ model_id: priorRoute.id });
+  bridge.setup.mockResolvedValue(publicSetup);
+  await mount(snapshot({ model_id: priorRoute.id, session: chat, sessions: [chat], models: [priorRoute], busy }));
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'preview_provider_models') return lookup();
+    if (name === 'add_provider_model') return add();
+    if (name !== 'cancel_provider_models') return invoke(name, args);
+  });
+  if (!busy) await stage();
+  if (native) vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await open();
+}
+
+it('adds exactly one reviewed remote ID and refreshes both lists while preserving the current route, draft and PDF', async () => {
+  await openGateway();
+  expect(node(findPublic).textContent).toContain('Find models');
+  expect(gatewayCalls()).toHaveLength(0);
+  await click(findPublic);
+  const target = { workspace: project, model: priorRoute.id, session_id: SESSION_ID, agent: 'build' };
+  const lookup = ['preview_provider_models', { provider: publicGateway.id, target }];
+  expect(gatewayCalls()).toEqual([lookup]);
+  await click(publicRadio);
+  expect(node('.provider-candidate-review').textContent).toContain(candidate.localId);
+  const button = node(confirmPublic);
+  await act(async () => { button.click(); button.click(); });
+  expect(gatewayCalls()).toEqual([lookup, ['add_provider_model', { reviewId: preview.review_id, modelId: candidate.id }]]);
+  expect(node('.settings-provider-models').textContent).toContain('Added ' + candidate.localId);
+  expect(countLink(publicGateway.id).textContent).toContain('2');
+  await click(countLink(publicGateway.id));
+  expect(group(publicGateway.id).closest('section')!.querySelector('[data-model="' + candidate.localId + '"]')).toBeTruthy();
+  expect(group(publicGateway.id).closest('section')!.querySelector('[data-model="' + priorRoute.id + '"]')).toBeTruthy();
+  await click(backLink);
+  await click('.settings-back-link');
+  expect(field().value).toBe('Keep this exact draft.');
+  expect(node('.composer-attachment')).toBeTruthy();
+  expect(bridge.save).not.toHaveBeenCalled();
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
+  expect(JSON.stringify([localStorage, sessionStorage])).not.toContain(preview.review_id);
+});
+
+it('drops a lookup across an intervening settings tab and revokes the exact late review', async () => {
+  let done!: (value: unknown) => void;
+  await openGateway({ lookup: () => new Promise(resolve => { done = resolve; }) });
+  await click(findPublic);
+  await click('#settings-tab-models');
+  await click('#settings-tab-providers');
+  await act(async () => done(preview));
+  expect(gatewayCalls().map(([name]) => name)).toEqual(['preview_provider_models', 'cancel_provider_models']);
+  expect(gatewayCalls().at(-1)?.[1]).toEqual({ reviewId: preview.review_id });
+  expect(node(publicRadio)).toBeNull();
+  expect(countLink(publicGateway.id).textContent).toContain('1');
+});
+
+it('never installs an unexpected changed default and releases the write lock after the failed refresh', async () => {
+  let finish!: (next: unknown) => void;
+  await openGateway({ add: () => new Promise(resolve => { finish = resolve; }) });
+  await click(findPublic);
+  await click(publicRadio);
+  await click(confirmPublic);
+  expect(field(findPublic).disabled).toBe(true);
+  expect(node(confirmPublic)).toBeNull();
+  await act(async () => finish({ ...refreshed, setup: { ...refreshed.setup, configured_model: candidate.localId } }));
+  expect(field(findPublic).disabled).toBe(false);
+  expect(node('.settings-provider-models').textContent).toContain('Could not verify the updated catalog');
+  expect(countLink(publicGateway.id).textContent).toContain('1');
+  expect(gatewayCalls().map(([name]) => name)).toEqual(['preview_provider_models', 'add_provider_model']);
+});
+
+it('keeps public catalog commands unavailable in browser-only Settings and during a live turn', async () => {
+  await openGateway({ native: false, busy: true });
+  expect(node(findPublic)).toBeNull();
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await click('#settings-tab-models');
+  await click('#settings-tab-providers');
+  expect(field(findPublic).disabled).toBe(true);
+  await click(findPublic);
+  expect(gatewayCalls()).toEqual([]);
+});
+
+it('keeps provider search on Manage and includes review and Add in the connected row keyboard order', async () => {
+  await openGateway();
+  const press = (key: string, init?: KeyboardEventInit) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+    act(() => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  act(() => { field(searchProviders).focus(); });
+  press('ArrowUp');
+  expect(document.activeElement).toBe(action(publicGateway.id));
+  expect(press('Tab', { isComposing: true })).toBe(false);
+  expect(press('Tab', { keyCode: 229 })).toBe(false);
+  expect(press('Tab')).toBe(true);
+  expect(document.activeElement).toBe(countLink(publicGateway.id));
+  press('Tab');
+  expect(document.activeElement).toBe(node(findPublic));
+  await click(findPublic);
+  press('Tab');
+  expect(document.activeElement).toBe(node('[aria-label="Filter public models"]'));
+  press('ArrowDown');
+  press('Enter');
+  expect(document.activeElement).toBe(node(publicRadio));
+  press('Tab');
+  expect(document.activeElement).toBe(node(confirmPublic));
+  expect(press('Tab')).toBe(false);
+  press('Tab', { shiftKey: true });
+  expect(document.activeElement).toBe(node(publicRadio));
+  press('Escape');
+  expect(document.activeElement).toBe(node(findPublic));
+  expect(gatewayCalls().map(([name]) => name)).toEqual(['preview_provider_models', 'cancel_provider_models']);
+  // The row yields Ctrl+Tab unchanged to the app's existing global shortcut.
+  let rowPrevented: boolean | undefined;
+  host.addEventListener('keydown', event => { rowPrevented = event.defaultPrevented; }, { once: true });
+  await act(async () => { expect(press('Tab', { ctrlKey: true })).toBe(true); });
+  expect(rowPrevented).toBe(false);
+});
+
+it('guards provider filters and section switches only for the confirmed write and unlocks on rejection', async () => {
+  let fail!: (reason: unknown) => void;
+  await openGateway({ add: () => new Promise((_, reject) => { fail = reject; }) });
+  await type(field(searchProviders), publicGateway.id);
+  await click(findPublic);
+  expect(field(searchProviders).disabled).toBe(false);
+  expect(field('#settings-tab-models').disabled).toBe(false);
+  await click(publicRadio);
+  await click(confirmPublic);
+  expect(field(searchProviders).disabled).toBe(true);
+  expect(field('[aria-label="Clear provider search"]').disabled).toBe(true);
+  expect(field('#settings-tab-models').disabled).toBe(true);
+  await click('#settings-tab-models');
+  expect(node('#settings-tab-providers').getAttribute('aria-selected')).toBe('true');
+  await act(async () => fail(Error('do not show this reason')));
+  expect(host.textContent).not.toContain('do not show this reason');
+  expect(node('.settings-provider-models').textContent).toContain('Could not add');
+  expect(field(searchProviders).disabled).toBe(false);
+  expect(field(searchProviders).value).toBe(publicGateway.id);
+  expect(field('[aria-label="Clear provider search"]').disabled).toBe(false);
+  expect(field('#settings-tab-models').disabled).toBe(false);
+  await click('#settings-tab-models');
+  expect(node('#settings-tab-models').getAttribute('aria-selected')).toBe('true');
+  expect(gatewayCalls().map(([name]) => name)).toEqual(['preview_provider_models', 'add_provider_model']);
+});
+
+it('does not publish a late successful write into a later settings visit', async () => {
+  let finish!: (value: unknown) => void;
+  await openGateway({ add: () => new Promise(resolve => { finish = resolve; }) });
+  await click(findPublic);
+  await click(publicRadio);
+  await click(confirmPublic);
+  await click('.settings-back-link');
+  expect(field().value).toBe('Keep this exact draft.');
+  await act(async () => finish(refreshed));
+  expect(host.textContent).not.toContain('Added ' + candidate.localId);
+  await open();
+  expect(node('.settings-provider-models').textContent).not.toContain(candidate.localId);
+  expect(countLink(publicGateway.id).textContent).toContain('1');
+  expect(gatewayCalls().map(([name]) => name)).toEqual(['preview_provider_models', 'add_provider_model']);
+});
+
+async function pickerShortcut() {
+  const event = new KeyboardEvent('keydown', { key: "'", code: 'Quote', ctrlKey: true, bubbles: true, cancelable: true });
+  await act(async () => { (document.activeElement ?? window).dispatchEvent(event); });
+  await act(async () => vi.dynamicImportSettled());
+  return event.defaultPrevented;
+}
+const pickerInput = '.model-picker-search-input';
+const newChoice = '[data-model-id="' + candidate.localId + '"]';
+const listReads = () => bridge.invoke.mock.calls.filter(([name]) => name === 'list_models').length;
+async function pendingAddition() {
+  let finish!: (value: unknown) => void;
+  let reject!: (error: unknown) => void;
+  await openGateway({ add: () => new Promise((resolve, fail) => { finish = resolve; reject = fail; }) });
+  const invoke = bridge.invoke.getMockImplementation()!;
+  const list = vi.fn().mockResolvedValue(refreshed.models);
+  bridge.invoke.mockImplementation(async (name, args) => name === 'list_models' ? list() : invoke(name, args));
+  await click(findPublic);
+  await click(publicRadio);
+  await click(confirmPublic);
+  expect(node(findPublic).textContent).toContain('Adding');
+  return { finish, reject, list };
+}
+
+it('keeps a saving provider visible on the picker shortcut and permits a fresh shortcut once both lists arrive', async () => {
+  const { finish } = await pendingAddition();
+  const prior = bridge.setup.mock.calls.length;
+  expect(await pickerShortcut()).toBe(true);
+  expect(node(pickerInput)).toBeNull();
+  expect(node(findPublic).textContent).toContain('Adding');
+  await act(async () => finish(refreshed));
+  expect(node('.settings-provider-models').textContent).toContain('Added ' + candidate.localId);
+  expect(listReads()).toBe(0);
+  expect(bridge.setup).toHaveBeenCalledTimes(prior);
+  expect(node(pickerInput)).toBeNull();
+  expect(await pickerShortcut()).toBe(true);
+  expect(node(pickerInput)).toBeTruthy();
+  await type(field(pickerInput), candidate.localId);
+  expect(node(newChoice)).toBeTruthy();
+  expect(field().value).toBe('Keep this exact draft.');
+  expect(node('.composer-attachment')).toBeTruthy();
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
+});
+
+it('allows the picker during a review and releases it after a rejected write without any recovery reads', async () => {
+  const { reject } = await pendingAddition();
+  expect(await pickerShortcut()).toBe(true);
+  expect(node(pickerInput)).toBeNull();
+  await act(async () => reject(Error('private failure')));
+  expect(node('.settings-provider-models').textContent).toContain('Could not add');
+  await click(findPublic);
+  expect(node(publicRadio)).toBeTruthy();
+  expect(await pickerShortcut()).toBe(true);
+  expect(node(pickerInput)).toBeTruthy();
+  expect(node(newChoice)).toBeNull();
+  expect(gatewayCalls().map(([name]) => name)).toEqual([
+    'preview_provider_models', 'add_provider_model', 'preview_provider_models', 'cancel_provider_models',
+  ]);
+  expect(listReads()).toBe(0);
+});
+
+it.each(['Back', 'Home'])('rechecks both lists after Add and %s and preserves the departed view and draft', async exit => {
+  const { finish, list } = await pendingAddition();
+  const prior = bridge.setup.mock.calls.length;
+  await click(exit === 'Home' ? '.sidebar-brand' : '.settings-back-link');
+  expect(node(findPublic)).toBeNull();
+  if (exit === 'Back') expect(field().value).toBe('Keep this exact draft.');
+  bridge.setup.mockResolvedValue(refreshed.setup);
+  await act(async () => finish(refreshed));
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(bridge.setup).toHaveBeenCalledTimes(prior + 1);
+  expect(node(findPublic)).toBeNull();
+  expect(node(pickerInput)).toBeNull();
+  expect(host.textContent).not.toContain('Added ' + candidate.localId);
+  if (exit === 'Home') expect(node('.nav-item[aria-current="page"]').textContent).toContain('Home');
+  expect(await pickerShortcut()).toBe(true);
+  await type(field(pickerInput), candidate.localId);
+  expect(node(newChoice)).toBeTruthy();
+  expect(field().value).toBe('Keep this exact draft.');
+  expect(node('.composer-attachment')).toBeTruthy();
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
+});
+
+it.each(['setup', 'models', 'failure'])('refuses a departed catalog on fresh %s mismatch and releases the picker', async kind => {
+  const { finish, list } = await pendingAddition();
+  await click('.settings-back-link');
+  bridge.setup.mockResolvedValue(kind === 'setup' ? publicSetup : refreshed.setup);
+  if (kind === 'models') list.mockResolvedValue([priorRoute]);
+  if (kind === 'failure') list.mockRejectedValue(Error('private failure'));
+  await act(async () => finish(refreshed));
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(node(findPublic)).toBeNull();
+  expect(host.textContent).not.toContain('private failure');
+  expect(await pickerShortcut()).toBe(true);
+  expect(node(pickerInput)).toBeTruthy();
+  expect(node(newChoice)).toBeNull();
+});
+
+it('never installs a pending metadata pair across a second navigation or steals focus', async () => {
+  const { finish, list } = await pendingAddition();
+  await click('.settings-back-link');
+  bridge.setup.mockResolvedValue(refreshed.setup);
+  let reply!: (value: unknown) => void;
+  list.mockReturnValue(new Promise(resolve => { reply = resolve; }));
+  await act(async () => finish(refreshed));
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(await pickerShortcut()).toBe(true);
+  expect(node(pickerInput)).toBeNull();
+  await click('.sidebar-brand');
+  const focused = document.activeElement;
+  await act(async () => reply(refreshed.models));
+  expect(document.activeElement).toBe(focused);
+  expect(host.textContent).not.toContain('Added ' + candidate.localId);
+  expect(await pickerShortcut()).toBe(true);
+  expect(node(newChoice)).toBeNull();
+});
+
+it('does not start a departed recovery after an intervening turn', async () => {
+  const { finish, list } = await pendingAddition();
+  const before = bridge.setup.mock.calls.length;
+  await click('.settings-back-link');
+  await act(async () => bridge.event?.({ payload: {
+    type: 'external_prompt', workspace_path: project, session_id: SESSION_ID, message_id: MESSAGE_ID,
+    text: 'Independent request',
+  } }));
+  await act(async () => finish(refreshed));
+  expect(list).not.toHaveBeenCalled();
+  expect(bridge.setup).toHaveBeenCalledTimes(before);
+  expect(host.textContent).not.toContain('Added ' + candidate.localId);
+  expect(node(pickerInput)).toBeNull();
+});
+
+it('discards fresh matching metadata if Settings is reopened before the second read completes', async () => {
+  const { finish, list } = await pendingAddition();
+  await click('.settings-back-link');
+  let reply!: (next: unknown) => void;
+  bridge.setup.mockReturnValueOnce(new Promise(resolve => { reply = resolve; }));
+  await act(async () => finish(refreshed));
+  expect(list).toHaveBeenCalledTimes(1);
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, cancelable: true })); });
+  await act(async () => vi.dynamicImportSettled());
+  expect(node('#settings-tab-preferences').getAttribute('aria-selected')).toBe('true');
+  await act(async () => reply(refreshed.setup));
+  await click('#settings-tab-providers');
+  expect(countLink(publicGateway.id).textContent).toContain('1');
+  expect(host.textContent).not.toContain('Added ' + candidate.localId);
+  expect(node(pickerInput)).toBeNull();
+  expect(await pickerShortcut()).toBe(true);
+  expect(node(newChoice)).toBeNull();
+});
+
+const followAdded = '.settings-provider-models [role=status] + button';
+const modelsSearch = 'input[aria-label="Search models"]';
+const hiddenChoice = '[data-model="' + candidate.localId + '"] [role=switch]';
+async function addFromFilteredProvider(hidden = false) {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    hiddenModels: hidden ? [candidate.localId] : [],
+    favouriteModels: [candidate.localId],
+  }));
+  await openGateway();
+  await type(field(searchProviders), 'OpenROUTER');
+  await click(findPublic);
+  await click(publicRadio);
+  expect(node(followAdded)).toBeNull();
+  await click(confirmPublic);
+  expect(node(pickerInput)).toBeNull();
+  expect(countLink(publicGateway.id).textContent).toContain('2');
+}
+
+it('opens the exact added favourite in the provider picker only on request and leaves the current model and draft alone', async () => {
+  await addFromFilteredProvider();
+  expect(node(followAdded).textContent).toBe('Show in model picker');
+  expect(loadPreferences().favouriteModels).toEqual([candidate.localId]);
+  act(() => {
+    node(findPublic).focus();
+    node(findPublic).dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  });
+  expect(document.activeElement).toBe(node(followAdded));
+  await click(followAdded);
+  expect(document.activeElement).toBe(node(pickerInput));
+  expect(field(pickerInput).value).toBe(candidate.localId);
+  expect(field('#model-serving-provider').value).toBe(publicGateway.id);
+  expect(node(newChoice).classList.contains('is-active')).toBe(true);
+  expect(node(pickerInput).getAttribute('aria-activedescendant')).toBe(node(newChoice).id);
+  expect(node('[data-favourite-for="' + candidate.localId + '"]').getAttribute('aria-pressed')).toBe('true');
+  expect(field().value).toBe('Keep this exact draft.');
+  expect(node('.composer-attachment')).toBeTruthy();
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
+  expect(bridge.save).not.toHaveBeenCalled();
+  expect(loadPreferences().favouriteModels).toEqual([candidate.localId]);
+});
+
+it('explains a hidden addition and scopes visibility to one route without changing it or the prior filter', async () => {
+  await addFromFilteredProvider(true);
+  expect(node('.settings-provider-models').textContent).toContain('This model is hidden');
+  expect(node(followAdded).textContent).toBe('Manage visibility');
+  await click(followAdded);
+  expect(node(pickerInput)).toBeNull();
+  expect(field(modelsSearch).value).toBe(candidate.localId);
+  expect(document.activeElement).toBe(group(publicGateway.id));
+  expect(host.querySelectorAll('[data-model]')).toHaveLength(1);
+  expect(node(hiddenChoice).getAttribute('aria-checked')).toBe('false');
+  expect(loadPreferences().hiddenModels).toEqual([candidate.localId]);
+  await type(field(modelsSearch), '');
+  expect(host.querySelectorAll('[data-model]')).toHaveLength(2);
+  await click(backLink);
+  expect(field(searchProviders).value).toBe('OpenROUTER');
+  expect(document.activeElement).toBe(countLink(publicGateway.id));
+  expect(node(followAdded)).toBeNull();
+  await click(countLink(publicGateway.id));
+  expect(field(modelsSearch).value).toBe('');
+  expect(host.querySelectorAll('[data-model]')).toHaveLength(2);
+  expect(loadPreferences().hiddenModels).toEqual([candidate.localId]);
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
+});
+
+it('retains the favourite when a user explicitly reveals a hidden model and never applies it automatically', async () => {
+  await addFromFilteredProvider(true);
+  await click(followAdded);
+  await click(hiddenChoice);
+  expect(node(hiddenChoice).getAttribute('aria-checked')).toBe('true');
+  expect(loadPreferences().hiddenModels).toEqual([]);
+  expect(loadPreferences().favouriteModels).toEqual([candidate.localId]);
+  await click(backLink);
+  expect(field(searchProviders).value).toBe('OpenROUTER');
+  expect(await pickerShortcut()).toBe(true);
+  expect(field(pickerInput).value).toBe('');
+  expect(node(newChoice)).toBeTruthy();
+  expect(node('[data-model-id="' + priorRoute.id + '"]').classList.contains('is-active')).toBe(true);
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
+});
+
+it('expires a successful handoff at the next lookup or owner change', async () => {
+  await addFromFilteredProvider();
+  const old = node(followAdded);
+  expect(old).toBeTruthy();
+  await click(findPublic);
+  expect(node(followAdded)).toBeNull();
+  await click(old);
+  expect(node(pickerInput)).toBeNull();
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
+});
+
+it('will not open a suggested route for a different active turn', async () => {
+  await addFromFilteredProvider();
+  const old = node(followAdded);
+  expect(old).toBeTruthy();
+  await act(async () => bridge.event?.({ payload: {
+    type: 'external_prompt', workspace_path: project, session_id: SESSION_ID, message_id: MESSAGE_ID,
+    text: 'Independent request',
+  } }));
+  expect(node(followAdded)).toBeNull();
+  await click(old);
+  expect(node(pickerInput)).toBeNull();
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
+});
+
+it('limits the first visibility action to the new provider alias when another hidden name has the same prefix', async () => {
+  const sibling = candidate.localId + '-mini';
+  const other = provider('rival', 'stored');
+  const rival = { ...other, models: [{ ...other.models[0], id: candidate.id }] };
+  const original = { ...publicGateway, models: [...publicGateway.models, {
+    ...publicGateway.models[0], id: sibling, label: 'Related model',
+  }] };
+  const routes = [priorRoute, { ...priorRoute, id: sibling }, { ...priorRoute, provider: rival.id, id: candidate.id }];
+  const setup = { ...publicSetup, providers: [original, rival] };
+  bridge.setup.mockResolvedValue(setup);
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ hiddenModels: [candidate.id, sibling, candidate.localId] }));
+  const chat = session({ model_id: priorRoute.id });
+  await mount(snapshot({ model_id: priorRoute.id, session: chat, sessions: [chat], models: routes }));
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'preview_provider_models') return preview;
+    if (name === 'add_provider_model') return {
+      ...refreshed, models: [...routes, refreshed.models[1]],
+      setup: { ...setup, providers: [{ ...original, models: [...original.models, refreshed.setup.providers[0].models[1]] }, rival] },
+    };
+    return invoke(name, args);
+  });
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await open();
+  await click(findPublic);
+  await click(publicRadio);
+  await click(confirmPublic);
+  await click(followAdded);
+  expect(field(modelsSearch).value).toBe(candidate.localId);
+  expect(host.querySelectorAll('[data-model]')).toHaveLength(1);
+  expect(node(hiddenChoice).getAttribute('aria-checked')).toBe('false');
+  await click('.settings-model-group-actions [role=switch]');
+  expect(loadPreferences().hiddenModels).toEqual([candidate.id, sibling]);
+  await type(field(modelsSearch), candidate.localId + ' ');
+  expect(node('[data-model="' + sibling + '"] [role=switch]').getAttribute('aria-checked')).toBe('false');
+  expect(node(hiddenChoice).getAttribute('aria-checked')).toBe('true');
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
+});
+
+it('reveals provider actions from Settings without starting setup or looking up models', async () => {
+  await openGateway();
+  const search = async (query: string, control: string) => {
+    const input = field('#settings-search-input');
+    act(() => input.focus());
+    await type(input, query);
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    await act(async () => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+    expect(node('.settings-search-highlight'), query).toBe(node(control));
+    expect(document.activeElement, query).toBe(node(control));
+  };
+  await search('openrouter', '[data-bundled-provider="openrouter"]');
+  await search('add model', findPublic);
+  for (const [query, selector] of [['LiteLLM', custom], ['default model', browse]]) {
+    await search(query, selector);
+    for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+      const held = new KeyboardEvent('keydown', { ...init, key: 'Enter', bubbles: true, cancelable: true });
+      act(() => { node(selector).dispatchEvent(held); });
+      expect(held.defaultPrevented).toBe(true);
+    }
+  }
+  await search('Search providers', searchProviders);
+  await type(field(searchProviders), 'other-private-name');
+  for (const query of ['OpenRouter', 'Find models', 'Google']) {
+    await search(query, searchProviders);
+    expect(field(searchProviders).value).toBe('other-private-name');
+  }
+  expect(gatewayCalls()).toEqual([]);
+  expect(bridge.save).not.toHaveBeenCalled();
+  expect(node('.settings-provider-actions')).toBeTruthy();
+  expect(node(close)).toBeNull();
+  await click('.settings-back-link');
+  expect(field().value).toBe('Keep this exact draft.');
+  expect(node('.composer-attachment')).toBeTruthy();
+});
+
+it('enters only the focused provider row and tabs through visible account actions in either direction', async () => {
+  const { saved } = await savedAccounts(profiles, snapshot({ models: catalog() }));
+  await open();
+  const row = (id: string) => node('.settings-provider-row[data-provider="' + id + '"]');
+  const tab = (source: HTMLElement, init: KeyboardEventInit = {}, altGraph = false) => {
+    const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true, ...init });
+    if (altGraph) Object.defineProperty(event, 'getModifierState', { value: (modifier: string) => modifier === 'AltGraph' });
+    // Observe the row after React dispatch and before the window's Ctrl+Tab command.
+    if (init.ctrlKey) host.addEventListener('keydown', key => key.stopPropagation(), { once: true });
+    act(() => { source.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  act(() => row('beta').focus());
+  for (const init of [{ shiftKey: true }, { ctrlKey: true }, { metaKey: true }, { altKey: true },
+    { isComposing: true }, { keyCode: 229 }]) expect(tab(row('beta'), init)).toBe(false);
+  expect(tab(row('beta'), {}, true)).toBe(false);
+  expect(tab(row('alpha'))).toBe(false);
+  expect(document.activeElement).toBe(row('beta'));
+  expect(tab(row('beta'))).toBe(true);
+  expect(document.activeElement).toBe(action('beta'));
+  expect(tab(action('beta'), { shiftKey: true })).toBe(false);
+  expect(tab(action('beta'))).toBe(true);
+  expect(document.activeElement).toBe(countLink('beta'));
+  expect(tab(countLink('beta'))).toBe(true);
+  expect(document.activeElement).toBe(account());
+  expect(switchButton().disabled).toBe(true);
+  expect(tab(account())).toBe(false);
+  await stageProfile('Team_B');
+  expect(tab(account())).toBe(true);
+  expect(document.activeElement).toBe(switchButton());
+  expect(tab(switchButton())).toBe(false);
+  expect(tab(switchButton(), { shiftKey: true })).toBe(true);
+  expect(document.activeElement).toBe(account());
+  expect(tab(account(), { shiftKey: true })).toBe(true);
+  expect(document.activeElement).toBe(countLink('beta'));
+  act(() => row('gamma').focus());
+  expect(tab(row('gamma'))).toBe(true);
+  expect(document.activeElement).toBe(action('gamma'));
+  expect(tab(action('gamma'))).toBe(false);
+  expect(saved).not.toHaveBeenCalled();
+  expect(bridge.save).not.toHaveBeenCalled();
+  expect(gatewayCalls()).toEqual([]);
+});
+
+it.each([true, false])('tabs into a named gateway only when enabled (busy %s) without looking up models', async busy => {
+  await openGateway({ busy });
+  const row = node('[data-bundled-provider="openrouter"]');
+  const tab = () => {
+    const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    act(() => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  act(() => row.focus());
+  if (busy) {
+    expect(tab()).toBe(false);
+    expect(document.activeElement).toBe(row);
+    expect(gatewayCalls()).toEqual([]);
+    return;
+  }
+  for (const target of [action('openrouter'), countLink('openrouter'), node(findPublic)]) {
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(target);
+  }
+  expect(tab()).toBe(false);
+  expect(gatewayCalls()).toEqual([]);
+  expect(bridge.save).not.toHaveBeenCalled();
 });

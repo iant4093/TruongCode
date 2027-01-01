@@ -100,6 +100,7 @@ import {
   getSessionArchives,
   getSettingsOverview,
   getSetupInfo,
+  listModels,
   getWorktreeSettings,
   importSessionFile,
   reviewOpenCodeImport,
@@ -183,6 +184,7 @@ import {
   setAgent,
   setDefaultAgent,
   switchProviderProfile,
+  addProviderModel,
   setAutoResume,
   setFormatOnEdit,
   setLocalArtifacts,
@@ -263,6 +265,7 @@ import {
   type CompactionSettings,
   type SettingsOverview,
   type SetupInfo,
+  type SetupProvider,
   type SteerPromptResult,
   type UpdateProgress,
   type WebsearchProviderId,
@@ -439,6 +442,7 @@ import {
 import { leavePromptFocus, loadedLabel, loadedPromptLabel, moveFindFocus, moveTranscriptFocus, prepareLatestJump, promptFocus, transcriptShortcuts } from './lib/transcript';
 import { HomeView, type HomeProject } from './components/HomeView';
 import type { PickerSearch } from './lib/modelSetup';
+import { matchesAddedModel, publicCatalogOrigin, type ProviderModelControl } from './lib/providerModels';
 import { environmentOnly, missingEnvironment } from './lib/setupValidation';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
 import {
@@ -782,6 +786,7 @@ import {
   defaultAgentReview,
   type DefaultAgentFailure,
   providerProfileGroups,
+  providerModelLinks,
   updatedRouteReviews,
   type ProfileSwitchFailure,
   subagentModelLabel,
@@ -1442,6 +1447,8 @@ interface AppState {
   subagentModelError: string | null;
   defaultAgentPending: boolean;
   profileSwitchPending: string | null;
+  providerModelPending: string | null;
+  providerModelVisit: number;
   /** General subagent model change in flight + inline error (T47). */
   generalModelPending: boolean;
   generalModelError: string | null;
@@ -2596,6 +2603,8 @@ function initialAppState(): AppState {
     subagentModelError: null,
     defaultAgentPending: false,
     profileSwitchPending: null,
+    providerModelPending: null,
+    providerModelVisit: 0,
     generalModelPending: false,
     generalModelError: null,
     preferences,
@@ -3004,6 +3013,14 @@ export function App() {
         prior.preferences.activeTabId !== next.preferences.activeTabId || !sameComposerOrigin(prior.board, next.board) ||
         prior.board.activeSession?.created_at !== next.board.activeSession?.created_at)) {
       next = { ...next, openCodeImport: null };
+    }
+    // Retire an in-flight lookup even if Providers is reopened in the same render.
+    if (prior.view === 'settings' && prior.settingsTab === 'providers' &&
+        (next.view !== 'settings' || next.settingsTab !== 'providers' || next.setupReconfigure ||
+         next.settingsSetup !== prior.settingsSetup || next.settingsOverview !== prior.settingsOverview ||
+         next.profileSwitchPending !== prior.profileSwitchPending || next.resyncing !== prior.resyncing ||
+         providerSetupBusy(prior) !== providerSetupBusy(next) || !samePickerOwner(prior, next))) {
+      next = { ...next, providerModelVisit: prior.providerModelVisit + 1 };
     }
     const selectionOwnerChanged = !sameSelectionOwner(prior.board, next.board);
     if (selectionOwnerChanged || prior.view !== next.view ||
@@ -8297,11 +8314,15 @@ export function App() {
     }
   }
 
-  // Settings → Models: dedicated title-generation model (T19). The host writes
-  // the global `title_model` and rebuilds/adopts the runtime so the active
-  // session's detached titler uses the chosen provider/model; the main chat
-  // model, mode and transcript are untouched (and a running turn refuses the
-  // change). `null` = Automatic.
+  // These writes change global defaults. A late result must not replace a
+  // newer project's overview or announce a change in that project's view.
+  function beginModelPreferenceSave(workspace: string) {
+    const sequence = ++settingsSeqRef.current;
+    return () => settingsSeqRef.current === sequence &&
+      ref.current.phase === 'ready' && ref.current.board.workspacePath === workspace;
+  }
+
+  // Settings → Models: dedicated title-generation model (T19).
   async function handleSetTitleModel(model: string | null) {
     const cur = ref.current;
     if (
@@ -8325,31 +8346,32 @@ export function App() {
     }
     const normalized = model !== null && model.trim().length > 0 ? model.trim() : null;
     if (normalized === (cur.settingsOverview?.title_model ?? null)) return;
-    settingsSeqRef.current += 1; // invalidate any in-flight refresh
+    const current = beginModelPreferenceSave(cur.board.workspacePath);
     update((s) => ({ ...s, titleModelPending: true, titleModelError: null }));
     try {
       const overview = await setTitleModel(normalized);
+      if (!current()) return;
       update((s) => ({
         ...s,
         settingsOverview: overview,
-        titleModelPending: false,
-        titleModelError: null,
+        settingsWorkspace: cur.board.workspacePath,
+        settingsLoading: false,
+        settingsError: null,
       }));
-      pushToast(
-        'success',
-        normalized === null
-          ? 'Title generation set to Automatic.'
-          : `Title generation model set to ${titleModelLabel(cur.board.models, normalized)}.`,
-      );
+      pushToast('success', `Saved ${titleModelLabel(cur.board.models, normalized)} as the global default for title generation.`);
     } catch (reason) {
+      if (!current()) return;
       const message = describeError(reason);
-      update((s) => ({ ...s, titleModelPending: false, titleModelError: message }));
+      update((s) => ({ ...s, titleModelError: message }));
       pushToast('error', `Could not update the title-generation model: ${message}`);
+    } finally {
+      update((s) => ({ ...s, titleModelPending: false }));
     }
   }
 
   function settingsChangeLocked(s: AppState): boolean {
     return !s.board.workspacePath || settingsActionLocked(s) || s.defaultAgentPending || s.profileSwitchPending !== null ||
+      s.providerModelPending !== null ||
       s.titleModelPending || s.subagentModelPending ||
       s.generalModelPending || s.toolOptInPending || s.artifactsPending || s.formatPending ||
       !!s.sendingTurnId || s.board.cancelling;
@@ -8440,12 +8462,7 @@ export function App() {
     }
   }
 
-  // Settings → Models: subagent (Explore) model (T41). The host writes the
-  // global `[agents.explore] model` and rebuilds/adopts the runtime so Explore
-  // subagents (plus compaction and Automatic titling) use the chosen
-  // provider/model; the main chat model, mode, transcript and an explicit
-  // title-generation override are untouched (a running turn refuses the
-  // change). `null` = Automatic (the chat model).
+  // Settings → Models: subagent (Explore) model (T41).
   async function handleSetSubagentModel(model: string | null) {
     const cur = ref.current;
     if (
@@ -8477,35 +8494,30 @@ export function App() {
     }
     const normalized = trimmed.length > 0 ? trimmed : null;
     if (normalized === (cur.settingsOverview?.subagent_model ?? null)) return;
-    settingsSeqRef.current += 1; // invalidate any in-flight refresh
+    const current = beginModelPreferenceSave(cur.board.workspacePath);
     update((s) => ({ ...s, subagentModelPending: true, subagentModelError: null }));
     try {
       const overview = await setSubagentModel(normalized);
+      if (!current()) return;
       update((s) => ({
         ...s,
         settingsOverview: overview,
-        subagentModelPending: false,
-        subagentModelError: null,
+        settingsWorkspace: cur.board.workspacePath,
+        settingsLoading: false,
+        settingsError: null,
       }));
-      pushToast(
-        'success',
-        normalized === null
-          ? 'Explore subagent model set to Automatic.'
-          : `Explore subagent model set to ${subagentModelLabel(cur.board.models, normalized)}.`,
-      );
+      pushToast('success', `Saved ${subagentModelLabel(cur.board.models, normalized)} as the global default for Explore subagents.`);
     } catch (reason) {
+      if (!current()) return;
       const message = describeError(reason);
-      update((s) => ({ ...s, subagentModelPending: false, subagentModelError: message }));
+      update((s) => ({ ...s, subagentModelError: message }));
       pushToast('error', `Could not update the Explore subagent model: ${message}`);
+    } finally {
+      update((s) => ({ ...s, subagentModelPending: false }));
     }
   }
 
-  // Settings → Models: write-capable General subagent model (T47). The host
-  // writes the global `[agents.general] model` and rebuilds/adopts the runtime
-  // so the `subagent` tool's `agent: "general"` child uses the chosen
-  // provider/model; the main chat model, mode, transcript, Explore, title
-  // generation and compaction are untouched (a running turn refuses the
-  // change). `null` = Automatic (the chat model).
+  // Settings → Models: write-capable General subagent model (T47).
   async function handleSetGeneralModel(model: string | null) {
     const cur = ref.current;
     if (
@@ -8537,26 +8549,26 @@ export function App() {
     }
     const normalized = trimmed.length > 0 ? trimmed : null;
     if (normalized === (cur.settingsOverview?.general_model ?? null)) return;
-    settingsSeqRef.current += 1; // invalidate any in-flight refresh
+    const current = beginModelPreferenceSave(cur.board.workspacePath);
     update((s) => ({ ...s, generalModelPending: true, generalModelError: null }));
     try {
       const overview = await setGeneralModel(normalized);
+      if (!current()) return;
       update((s) => ({
         ...s,
         settingsOverview: overview,
-        generalModelPending: false,
-        generalModelError: null,
+        settingsWorkspace: cur.board.workspacePath,
+        settingsLoading: false,
+        settingsError: null,
       }));
-      pushToast(
-        'success',
-        normalized === null
-          ? 'General subagent model set to Automatic.'
-          : `General subagent model set to ${generalModelLabel(cur.board.models, normalized)}.`,
-      );
+      pushToast('success', `Saved ${generalModelLabel(cur.board.models, normalized)} as the global default for General subagents.`);
     } catch (reason) {
+      if (!current()) return;
       const message = describeError(reason);
-      update((s) => ({ ...s, generalModelPending: false, generalModelError: message }));
+      update((s) => ({ ...s, generalModelError: message }));
       pushToast('error', `Could not update the General subagent model: ${message}`);
+    } finally {
+      update((s) => ({ ...s, generalModelPending: false }));
     }
   }
 
@@ -8796,6 +8808,86 @@ export function App() {
       update(s => ({ ...s, defaultAgentPending: false }));
     }
   }
+
+  function providerModelLocked(s: AppState) {
+    return providerSetupBusy(s) || routeSettingsLocked(s) || !!selectionDisabledReason(s.board) ||
+      s.settingsSetupLoading || !!s.settingsSetupError || s.setupReconfigure || s.paletteOpen ||
+      !!s.pendingDelete || !!s.worktreeBusy || !!s.attachmentRead;
+  }
+
+  function ownsProviderModels(provider: SetupProvider, stage: 'review' | 'saving' | 'departed' = 'review') {
+    const cur = ref.current;
+    const setup = cur.settingsSetup;
+    const writing = stage !== 'review';
+    // One direct exit to Back or Home advances both generations exactly once.
+    // A later visit, picker, owner change or transition must not adopt this reply.
+    const exit = stage === 'departed' ? 1 : 0;
+    return isTauri() && windowVisible() && !getContextMenuRequest() &&
+      (exit ? cur.view === 'workbench' || cur.view === 'home' : cur.view === 'settings') &&
+      cur.settingsTab === 'providers' && cur.providerModelVisit === state.providerModelVisit + exit &&
+      cur.selectionRevision === state.selectionRevision + exit &&
+      cur.settingsWorkspace === cur.board.workspacePath && !!setup && setupWorkspaceKey(setup) === cur.board.workspacePath &&
+      cur.settingsOverview === state.settingsOverview && setup === state.settingsSetup && setup.providers.includes(provider) &&
+      cur.providerModelPending === (writing ? provider.id : null) && samePickerOwner(state, cur) &&
+      !providerModelLocked(writing ? { ...cur, providerModelPending: null } : cur) &&
+      !!publicCatalogOrigin(provider) && providerModelLinks(setup, cur.board.workspacePath, cur.board.models).has(provider.id);
+  }
+
+  const appendProviderModel: ProviderModelControl['add'] = async (provider, review, choice) => {
+    const setup = state.settingsSetup;
+    if (!setup || !ownsProviderModels(provider) || review.provider !== provider.id ||
+        !review.models.includes(choice)) return 'changed';
+    const mount = replyMount.current;
+    const { workspacePath, models } = state.board;
+    update(s => ({ ...s, providerModelPending: provider.id }));
+    try {
+      const result = await addProviderModel(review.review_id, choice.id);
+      if (replyMount.current !== mount) return 'changed';
+      if (!matchesAddedModel(result, choice, provider, setup, models, workspacePath)) return 'refresh';
+      if (!ownsProviderModels(provider, 'saving')) {
+        if (!ownsProviderModels(provider, 'departed')) return 'changed';
+        // Back and Home stay available while the host commits. Never carry a
+        // departed receipt into another view. Adopt only fresh, matching lists.
+        const fresh = await Promise.all([getSetupInfo(), listModels()]).catch(() => null);
+        if (replyMount.current !== mount || !ownsProviderModels(provider, 'departed')) return 'changed';
+        if (!fresh || JSON.stringify(fresh[0]) !== JSON.stringify(result.setup) ||
+            JSON.stringify(fresh[1]) !== JSON.stringify(result.models)) {
+          pushToast('info', 'Reload the workspace to verify the latest model list.');
+          return 'refresh';
+        }
+        const [settingsSetup, latest] = fresh;
+        update(s => ({ ...s, board: { ...s.board, models: latest }, settingsSetup }));
+        return 'changed';
+      }
+      // Opening a catalog never changes the active session, model, effort,
+      // preferences or draft. Keep all state except the two verified lists.
+      update(s => ({ ...s, board: { ...s.board, models: result.models }, settingsSetup: result.setup }));
+      const { providerModelVisit, selectionRevision } = ref.current;
+      const id = choice.localId;
+      const gateway = provider.id;
+      const hidden = ref.current.preferences.hiddenModels.includes(id);
+      const current = () => {
+        const live = ref.current;
+        return replyMount.current === mount && live.view === 'settings' && live.settingsTab === 'providers' &&
+          live.providerModelVisit === providerModelVisit && live.selectionRevision === selectionRevision &&
+          live.preferences.hiddenModels.includes(id) === hidden &&
+          live.board.models.find(row => row.id === id)?.provider === gateway;
+      };
+      const show = () => {
+        if (hidden || !current() || providerModelLocked(ref.current)) return;
+        // An exact wire name can identify a different provider. Restore the
+        // reviewed local route and leave Enter or a click to the user.
+        openModelPicker(undefined, {
+          query: id, providerFilter: gateway, cursor: { id, provider: gateway }, collapsed: new Set(),
+        });
+      };
+      return { id, provider: gateway, hidden, current, show };
+    } catch {
+      return 'failed';
+    } finally {
+      if (replyMount.current === mount) update(s => ({ ...s, providerModelPending: null }));
+    }
+  };
 
   async function applyProviderProfile(
     group: ProviderProfileGroup, profile: string,
@@ -18481,9 +18573,13 @@ export function App() {
     if (restoreFocus) restoreShellFocus(anchor);
   }
 
-  function openModelPicker(returnFocus?: HTMLElement) {
+  function openModelPicker(returnFocus?: HTMLElement, restore?: PickerSearch) {
     const cur = ref.current;
     if (cur.modelPickerOpen) return;
+    if (cur.providerModelPending !== null) {
+      pushToast('info', 'Wait for the model to finish adding before opening the picker.');
+      return;
+    }
     const blocked = pickerBlocked(cur.view === 'workbench' ? cur : { ...cur, view: 'workbench' });
     if (blocked) {
       pushToast('info', blocked);
@@ -18498,6 +18594,7 @@ export function App() {
       view: 'workbench',
       setupReconfigure: false,
       modelPickerOpen: true,
+      modelPickerRestore: restore ?? s.modelPickerRestore,
       projectMenuAnchor: null,
       worktreeMenuAnchor: null,
       worktreeCreateError: null,
@@ -21823,7 +21920,7 @@ export function App() {
   }
 
   function settingsWindowLocked(cur: AppState) {
-    return cur.profileSwitchPending !== null || !!cur.openCodeImport || settingsActionLocked(cur) ||
+    return cur.profileSwitchPending !== null || cur.providerModelPending !== null || !!cur.openCodeImport || settingsActionLocked(cur) ||
       !!cur.permissionPending || cur.fast?.status === 'confirming' ||
       cur.renameOpen || !!cur.rewindTarget || !!cur.deleteTarget || !!cur.moveTarget;
   }
@@ -21864,6 +21961,7 @@ export function App() {
   // link straight to Models / Providers; a normal open still starts on
   // Preferences (the pre-T18 behaviour).
   function openSettingsView(tab: SettingsTabId, reveal?: SettingHit) {
+    if (ref.current.view === 'settings' && ref.current.providerModelPending !== null) return;
     if (isUpdateInFlight(ref.current.update.phase)) return;
     // Settings unmounts the workbench. These editors intentionally keep
     // their drafts local, so switching away would silently discard them.
@@ -23374,6 +23472,7 @@ export function App() {
   }, [state.selectionRevision]);
   const onCloseTerminalPanelStable = useCallback(closeTerminalPanel, [update]);
   const onSettingsTabStable = useCallback((tab: SettingsTabId) => {
+    if (ref.current.providerModelPending !== null) return;
     update((s) => (s.settingsTab === tab && !s.settingsReveal ? s :
       { ...s, settingsTab: tab, settingsReveal: undefined }));
     // The Secrets panel updates the store independently of the overview.
@@ -27534,6 +27633,7 @@ export function App() {
         board={board}
         update={state.update}
         overview={state.settingsOverview}
+        overviewWorkspace={state.settingsWorkspace}
         overviewLoading={state.settingsLoading}
         overviewError={state.settingsError}
         permissionLocked={permissionPageLocked(state)}
@@ -27658,6 +27758,15 @@ export function App() {
         setupInfo={state.settingsSetup && setupWorkspaceKey(state.settingsSetup) === board.workspacePath
           ? state.settingsSetup : null}
         switchingProfile={state.profileSwitchPending !== null}
+        publicModels={isTauri() && state.view === 'settings' && state.settingsWorkspace === board.workspacePath &&
+          state.settingsOverview && state.settingsSetup && setupWorkspaceKey(state.settingsSetup) === board.workspacePath ? {
+            target: effortOwner(board).target,
+            models: board.models,
+            locked: providerModelLocked(state),
+            pending: state.providerModelPending,
+            current: ownsProviderModels,
+            add: appendProviderModel,
+          } : undefined}
         profiles={state.view === 'settings' && state.settingsTab === 'providers' &&
           state.settingsWorkspace === board.workspacePath && state.settingsOverview?.provider_profiles &&
           !state.settingsLoading && !state.settingsError && !state.settingsSetupLoading && !state.settingsSetupError ? {

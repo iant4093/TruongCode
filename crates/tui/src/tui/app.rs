@@ -245,6 +245,7 @@ impl Drop for TurnReply {
 enum Background {
     SessionControl(Box<session_control::Request>),
     SavedSearch(Box<saved_search_host::Reply>),
+    GatewayModels(Box<model_host::gateway::Reply>),
     GitDiff(Box<git_diff_host::Reply>),
     Rewind(rewind_host::Reply),
     ProjectWorktrees(Box<workspace_host::ProjectReply>),
@@ -5844,6 +5845,9 @@ impl Host {
             Effect::EditorLines(id) => self.review_editor_selection(id),
             Effect::OpenCredentials { session, command } => self.open_credentials(session, command),
             Effect::ConnectModel(ticket) => self.connect_model(ticket),
+            Effect::GatewayModels(ticket) => {
+                self.handle_gateway(ticket, crate::gateway_models::Request::fetch)
+            }
             Effect::SaveCredentials(ticket) => {
                 self.file_index.clear_preferences();
                 self.save_credentials(ticket);
@@ -9260,6 +9264,7 @@ impl Host {
             Background::McpPrompt { ticket, reply } => self.finish_mcp_prompt(ticket, reply),
             Background::Mcp { ticket, outcome } => self.finish_mcp(ticket, *outcome),
             Background::SavedSearch(reply) => self.finish_saved(*reply),
+            Background::GatewayModels(reply) => self.finish_gateway(*reply),
             Background::Files { id, result } => self.file_results(id, result),
             Background::SessionControl(request) => request.handle(self),
             Background::GitDiff(reply) => self.finish_git_diff(*reply),
@@ -9776,6 +9781,7 @@ mod tests {
     mod mcp_prompt;
     mod media;
     mod model_effort;
+    mod model_gateway;
     mod move_session;
     mod new_location;
     mod new_worktree;
@@ -12267,6 +12273,7 @@ mod tests {
             }
             Background::SessionControl(_) => panic!("unexpected terminal session control"),
             Background::SavedSearch(_) => panic!("unexpected saved message search"),
+            Background::GatewayModels(_) => panic!("unexpected gateway listing"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
             Background::Rewind(_) => panic!("unexpected rewind review"),
             Background::ProjectWorktrees(_) => panic!("unexpected worktree list"),
@@ -12309,6 +12316,7 @@ mod tests {
             }
             Background::SessionControl(_) => panic!("unexpected terminal session control"),
             Background::SavedSearch(_) => panic!("unexpected saved message search"),
+            Background::GatewayModels(_) => panic!("unexpected gateway listing"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
             Background::Rewind(_) => panic!("unexpected rewind review"),
             Background::ProjectWorktrees(_) => panic!("unexpected worktree list"),

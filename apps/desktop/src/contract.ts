@@ -1252,6 +1252,8 @@ export interface SetupProvider {
   key_required: boolean;
   /** True for user-defined custom providers from the user model catalog. */
   custom: boolean;
+  /** Native verified support for an anonymous catalog on this connected provider. */
+  public_models?: boolean;
 }
 
 /**
@@ -1320,6 +1322,24 @@ export interface DiscoveredModel {
   efforts: ReasoningEffort[] | null;
   inputCostPerMtok: number | null;
   outputCostPerMtok: number | null;
+}
+
+/** One selectable, tool-capable route. id is the exact remote model name. */
+export interface ProviderModelCandidate extends DiscoveredModel {
+  localId: string;
+}
+
+export interface ProviderModelReview {
+  review_id: string;
+  provider: string;
+  models: ProviderModelCandidate[];
+  omitted: number;
+}
+
+export interface ProviderModelResult {
+  added_model_id: string;
+  setup: SetupInfo;
+  models: ModelDto[];
 }
 
 export interface DiscoveryPreview {
@@ -2662,6 +2682,14 @@ export interface SettingsOverview {
   compaction?: CompactionOverview;
   /** Absolute path of the global config file. */
   config_path: string;
+  /** Project declarations take precedence even when they match the saved
+   * global model. Older hosts and unavailable workspaces omit this review. */
+  project_model_overrides?: {
+    workspace: string;
+    title: boolean;
+    explore: boolean;
+    general: boolean;
+  } | null;
   /**
    * Dedicated title-generation model id (T19), or `null` for Automatic (the
    * explore model, else the chat model). The runtime falls back to Automatic
@@ -4295,6 +4323,19 @@ export function completeModelSetup(reviewId: string, apiKey?: string): Promise<W
 
 export function cancelModelSetup(reviewId: string): Promise<void> {
   return invoke<void>('cancel_model_setup', { reviewId });
+}
+
+/** Public catalog requests never accept a URL or API key from the client. */
+export function previewProviderModels(provider: string, target: EffortTarget): Promise<ProviderModelReview> {
+  return invoke<ProviderModelReview>('preview_provider_models', { provider, target });
+}
+
+export function addProviderModel(reviewId: string, modelId: string): Promise<ProviderModelResult> {
+  return invoke<ProviderModelResult>('add_provider_model', { reviewId, modelId });
+}
+
+export function cancelProviderModels(reviewId: string): Promise<void> {
+  return invoke<void>('cancel_provider_models', { reviewId });
 }
 
 export function discoverCustomModels(request: DiscoveryRequest): Promise<DiscoveryPreview> {

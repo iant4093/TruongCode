@@ -3,10 +3,17 @@ import { foldSearchText, literalAccents } from './textSearch';
 import type { InterfaceLayout } from './preferences';
 import { detectMacPlatform } from './keymap';
 import { isWindowsPlatform, trayAvailable } from './tray';
+import { providerLabel } from './view';
 
 // Only static labels are searchable. Never include the DOM contents, user
 // configuration, project names or values from the Secrets panel in the index.
 type Section = readonly [label: string, keywords: string];
+// Only the shipped catalog. The live provider list can include private names.
+const bundled = new Map([
+  ['anthropic', 'claude'], ['opencode', 'open code'], ['openai', 'open ai gpt'], ['google', 'gemini'],
+  ['openrouter', 'open router'], ['meta', 'muse'], ['deepseek', 'deep seek'], ['xai', 'grok'],
+  ['groq', ''], ['mistral', 'ai'], ['togetherai', ''], ['fireworks', ''], ['cerebras', ''], ['vercel', ''],
+].map(([id, aliases]) => [providerLabel(id), { id, aliases }]));
 const sections: Record<SettingsTabId, readonly Section[]> = {
   preferences: [
     ['Interface layout', 'side tabs top tabs inbox navigation'],
@@ -78,19 +85,26 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Shortcuts', 'keyboard keybindings chords remap reset hotkeys find by key filter'],
     ['Terminal leader', 'prefix shortcut key shell terminal sequence keyboard'],
   ],
-  providers: [['Providers', 'connect credentials api key setup anthropic openai switch saved accounts profiles environment override']],
+  providers: [
+    ['Providers', 'connect credentials api key setup switch saved accounts profiles environment override'],
+    ['Find models', 'add model public catalog discovery gateway available connected search'],
+    ['Custom provider', 'add custom model openai compatible server endpoint gateway litellm base url'],
+    ['Change setup', 'choose set default model change provider api key'],
+    ['Search providers', 'search provider models'],
+    ...Array.from(bundled, ([label, { id, aliases }]) => [label, id + ' ' + aliases] as const),
+  ],
   models: [
     ['Models', 'visibility hide show all model picker'],
     ['Choose OpenCode config', 'import open code settings global model preferences JSON JSONC compaction summaries default agent build plan'],
-    ['Title generation model', 'automatic rename sessions'],
+    ['Title generation model', 'automatic rename sessions global project override'],
     ['Conversation summaries', 'compaction summary model automatic background reserve buffer keep tokens context window threshold native OpenAI xAI Grok Responses'],
-    ['Explore subagent model', 'read only research'],
-    ['General subagent model', 'build edit delegation'],
+    ['Explore subagent model', 'read only research global project override'],
+    ['General subagent model', 'build edit delegation global project override'],
     ['Custom agents', 'definitions roles'],
   ],
   commands: [['Commands', 'custom slash prompt templates markdown']],
   agents: [
-    ['Agents', 'custom definitions tools temperature steps primary subagent roles'],
+    ['Agents', 'project global custom definitions tools temperature steps primary subagent roles'],
     ['Default agent for new chats', 'build plan read only global primary starting mode default_agent'],
   ],
   skills: [
@@ -134,11 +148,18 @@ const buildCatalog = (accents: boolean, display = false) => SETTINGS_TABS.flatMa
   const group = display && id === 'preferences' ? 'Layout' : title;
   const rows = !display || id === 'appearance' || id === 'timeline' ? sections[id]
     : id === 'preferences' ? sections[id].filter(([label]) => layoutLabels.has(label)) : [];
-  return rows.map(([label, keywords]) => ({
-    hit: { tab: id, group, label },
-    fields: normalize([group, label, keywords].join(' '), accents),
-    name: normalize(label, accents),
-  }));
+  return rows.map(([label, keywords]) => {
+    const route = id === 'providers' ? bundled.get(label)?.id : undefined;
+    const provider = route ? normalize(label + ' ' + keywords, accents) : '';
+    const gateway = route === 'openrouter' || route === 'vercel';
+    return {
+      hit: { tab: id, group, label },
+      fields: normalize([group, label, keywords, provider && 'connect api key models',
+        gateway ? 'find add public catalog' : ''].join(' '), accents),
+      name: normalize(label, accents),
+      provider,
+    };
+  });
 });
 
 const folded = buildCatalog(false);
@@ -153,7 +174,8 @@ export function searchSettings(raw: string, showLanguageServers = false, display
   const query = normalize(raw, accents);
   if (!query) return [];
   const words = query.split(' ');
-  const matches = catalog.filter(({ fields, hit }) =>
+  const matches = catalog.filter(({ fields, hit, provider }) =>
+    (!provider || words.some(word => word.length >= 3 && provider.includes(word))) &&
     (hit.label !== 'Sidebar' || displayLayout !== 'top') &&
     (hit.label !== 'Language server navigation' || showLanguageServers) &&
     (hit.label !== 'Option as Meta' || detectMacPlatform()) &&
@@ -195,7 +217,24 @@ const displayTitles = new Map([
   ['Shortcuts', 'Keyboard shortcuts'],
 ]);
 
+export function providerSearchTarget(label: string) {
+  return label === 'Find models' || label === 'Search providers' || bundled.has(label);
+}
+
 export function settingsTarget(panel: HTMLElement, label: string): HTMLElement {
+  if (label === 'Change setup' || label === 'Custom provider') {
+    const action = label === 'Custom provider' ? 'custom' : 'browse';
+    const button = panel.querySelector<HTMLElement>('[data-setup-start="' + action + '"]');
+    if (button) return button;
+  }
+  if (providerSearchTarget(label)) {
+    const id = bundled.get(label)?.id;
+    const row = id && panel.querySelector<HTMLElement>('[data-bundled-provider="' + id + '"]');
+    const discovery = label === 'Find models' &&
+      panel.querySelector<HTMLElement>('.settings-provider-models .provider-models-heading button');
+    const target = row || discovery || panel.querySelector<HTMLElement>('input[aria-label="Search providers"]');
+    if (target) return target;
+  }
   const nodes = panel.querySelectorAll<HTMLElement>(
     '.section-title, .settings-pref-title, .settings-card-title, .settings-page-title, .settings-section-heading, [data-opencode-settings], [role="group"][aria-label], [data-shortcut-row="terminalLeader"]',
   );
