@@ -62,6 +62,43 @@ function setup(total = 1191) {
   return { query: query.current!, owner, pick, other, browse, render };
 }
 
+it('keeps the marked text in view on oversized previews at zoom and leaves manual scrolling alone', () => {
+  host.className = 'workbench-shell';
+  let resize!: () => void;
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: () => void) { resize = callback; }
+    observe() {}
+    disconnect() {}
+  });
+  const { pick, browse } = setup();
+  act(() => count().click());
+  act(() => number().focus());
+  const list = field('[role=listbox]');
+  const option = field('[role=option][aria-selected=true]');
+  Object.defineProperty(list, 'currentCSSZoom', { value: 1.2 });
+  list.getBoundingClientRect = () => new DOMRect(10, 50, 132, 96);
+  const box = (top: number, height: number) => new DOMRect(10, 50 + (top - list.scrollTop) * 1.2, 132, height * 1.2);
+  const mark = vi.spyOn(option.querySelector('mark')!, 'getBoundingClientRect');
+  option.getBoundingClientRect = () => box(10, 30);
+  resize();
+  expect(mark).not.toHaveBeenCalled();
+  option.getBoundingClientRect = () => box(100, 200);
+  for (const [top, height, scroll] of [[105.25, 14, 105], [276.5, 17.25, 214], [190, 16, 160], [124, 100, 124]]) {
+    list.scrollTop = 0;
+    mark.mockImplementation(() => box(top, height));
+    resize();
+    expect(list.scrollTop).toBe(scroll);
+    resize();
+    expect(list.scrollTop).toBe(scroll);
+  }
+  list.scrollTop = 173;
+  list.dispatchEvent(new Event('scroll'));
+  expect(list.scrollTop).toBe(173);
+  expect(document.activeElement).toBe(number());
+  expect(pick).not.toHaveBeenCalled();
+  expect(browse).not.toHaveBeenCalled();
+});
+
 it('previews an exact distant hit in one bounded page and commits that same row only on fresh Enter', () => {
   const { query, owner, pick, other, browse } = setup(1_000_000);
   act(() => count().click());

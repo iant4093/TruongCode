@@ -173,9 +173,9 @@ pub use setup::CustomProviderInput;
 pub use setup::{KeySource, SetupInfo, SetupModel, SetupProvider};
 pub use terminal::{
     list_terminal_shells, terminal_attach, terminal_close, terminal_close_all, terminal_list,
-    terminal_open, terminal_resize, terminal_write, TauriTerminalSink, TerminalEventSink,
-    TerminalExitEvent, TerminalInfo, TerminalManager, TerminalOptions, TerminalOutputEvent,
-    TerminalShellInfo, TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT,
+    terminal_open, terminal_resize, terminal_resume, terminal_write, TauriTerminalSink,
+    TerminalEventSink, TerminalExitEvent, TerminalInfo, TerminalManager, TerminalOptions,
+    TerminalOutputEvent, TerminalShellInfo, TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT,
 };
 pub use updater::{
     check_update_feed, install_native_update, UpdateFeedStatus, UPDATE_PROGRESS_EVENT,
@@ -492,6 +492,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::cancel_goal_review,
             commands::pause_goal,
             commands::prepare_aside,
+            commands::prepare_aside_selection,
             commands::ask_aside,
             commands::prepare_aside_lookup,
             commands::ask_aside_lookup,
@@ -715,6 +716,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             remote_tailscale_refresh,
             terminal_open,
             terminal_attach,
+            terminal_resume,
             terminal_write,
             terminal_resize,
             terminal_list,

@@ -6,6 +6,7 @@ import { validAccessWorkspace } from './workspaceAccess';
 export const CLOSED_TABS_KEY = historyKey('truongcode.closed-tabs.v1');
 export const CLOSED_TAB_AGE = 7 * 24 * 60 * 60 * 1000;
 const KEEP = 10;
+const OWNER_BATCH_SIZE = 10;
 const MAX_LENGTH = 16_384;
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -181,6 +182,64 @@ export function parseClosedOwners(ids: readonly string[], rows: unknown) {
     found.set(row.id, { workspace: row.workspace_path, createdAt: row.created_at });
   }
   return found;
+}
+
+/** The local board lists its entire workspace. For other projects Home can
+ * omit older chats, even while those chats are still open in the tab strip. */
+export function homeOmitsChats(home: HomeOverview, active = home.workspace_path): boolean {
+  if (!home.projects.some(project => project.path !== active && project.session_count > 0)) return false;
+  const visible = new Map<string, Set<string>>();
+  for (const row of home.sessions) {
+    if (row.workspace_path === active || row.parent_id !== null) continue;
+    const ids = visible.get(row.workspace_path) ?? new Set<string>();
+    ids.add(row.id);
+    visible.set(row.workspace_path, ids);
+  }
+  return home.projects.some(project => project.path !== active &&
+    project.session_count > (visible.get(project.path)?.size ?? 0));
+}
+
+export interface PendingClosedOwners {
+  sessionIds: readonly string[];
+  rows: Promise<unknown>;
+}
+
+/** Only a complete, consistent lookup can remove a view. A positive reply
+ * protects the slot without exposing a title or authorizing navigation. */
+export async function missingOpenChats(
+  home: HomeOverview, candidates: ReadonlySet<string>, lookup: (ids: string[]) => Promise<unknown>,
+  current: () => boolean, pending?: PendingClosedOwners,
+) {
+  if (!candidates.size || candidates.size > HARD_MAX_OPEN_TABS || !homeOmitsChats(home)) return;
+  const ids = [...candidates].filter(id => UUID.test(id) && id !== '00000000-0000-0000-0000-000000000000');
+  const remaining = pending ? ids.filter(id => !pending.sessionIds.includes(id)) : ids;
+  const missing = new Set<string>();
+  function accept(batch: readonly string[], rows: unknown) {
+    const owners = parseClosedOwners(batch, rows);
+    if (!current() || !owners) return false;
+    for (const id of batch) {
+      if (!ids.includes(id)) continue;
+      const owner = owners.get(id);
+      if (!owner) missing.add(id);
+      else if (!listed(home, owner.workspace)) return false;
+    }
+    return true;
+  }
+  try {
+    // Start independent lookups immediately. Wait for the closed batch
+    // only if it covers an open view from this same refresh.
+    for (let i = 0; i < remaining.length; i += OWNER_BATCH_SIZE) {
+      if (!current()) return;
+      const batch = remaining.slice(i, i + OWNER_BATCH_SIZE);
+      if (!accept(batch, await lookup(batch))) return;
+    }
+    if (pending && remaining.length < ids.length &&
+        (!current() || !accept(pending.sessionIds, await pending.rows))) return;
+    return missing;
+  } catch {
+    // A temporary failure is not evidence that a tab vanished.
+    return;
+  }
 }
 
 /** A changed project listing retires a pending batch. Its old reply can

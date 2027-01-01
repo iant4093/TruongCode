@@ -272,3 +272,65 @@ fn full_terminal_restores_the_prompt_after_picker_resize_on_a_native_pty() {
 fn mini_terminal_restores_the_prompt_after_picker_resize_on_a_native_pty() {
     exercise("mini");
 }
+
+// Exercise the real input, permission and rendering loops across ConPTY and
+// Unix PTYs. A confirmation must not read the file or send a model prompt.
+fn review_file(mode: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let (cmd, db, id) = fixture(root.path(), mode);
+    let before = db.load_messages(id).unwrap();
+    let folder = root.path().join("Project with spaces").join("draft notes");
+    fs::create_dir(&folder).unwrap();
+    const BODY: &str = "APPROVED_EXCERPT";
+    const NEIGHBOR: &str = "UNSELECTED_NEIGHBOR";
+    fs::write(folder.join("one.txt"), BODY).unwrap();
+    fs::write(folder.join("two.txt"), NEIGHBOR).unwrap();
+    let command = r#"/context file "draft notes/one.txt""#;
+    let mut term = Terminal::launch(cmd);
+    term.screen(&["SAVED_RESPONSE"], &[]);
+    term.send(command.as_bytes());
+    term.screen(&[command], &["Read this file?"]);
+    for approve in [false, true] {
+        term.send(b"\r");
+        term.screen(
+            &["Read this file?", "draft notes/one.txt"],
+            &["permission required", BODY],
+        );
+        term.resize(if approve { size(27, 112) } else { size(29, 96) });
+        term.send(b"\r");
+        term.screen(&["permission required", "one.txt"], &[BODY]);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains(BODY));
+        if approve {
+            term.send(b"y");
+            term.screen(
+                &["Preview local context", BODY, "Ctrl+Y"],
+                &["permission required"],
+            );
+        } else {
+            term.send(b"n");
+            term.screen(&["denied"], &[BODY, "permission required"]);
+        }
+        term.send(b"\x1b");
+        term.screen(
+            &["SAVED_RESPONSE", command],
+            &[BODY, "Preview local context", "denied"],
+        );
+        assert_eq!(db.load_messages(id).unwrap(), before);
+    }
+    assert!(!String::from_utf8_lossy(&term.bytes).contains(NEIGHBOR));
+    // Ctrl+W crosses each word of the restored command on both platforms.
+    term.send(b"\x17\x17\x17\x17");
+    term.screen(&["SAVED_RESPONSE"], &["/context", "draft notes", "one.txt"]);
+    term.finish();
+    assert_eq!(db.load_messages(id).unwrap(), before);
+}
+
+#[test]
+fn full_terminal_reviews_spaced_file_paths_and_permissions_on_a_native_pty() {
+    review_file("tui");
+}
+
+#[test]
+fn mini_terminal_reviews_spaced_file_paths_and_permissions_on_a_native_pty() {
+    review_file("mini");
+}

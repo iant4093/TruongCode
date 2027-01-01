@@ -4152,6 +4152,153 @@ async fn terminal_worker_activity_follows_the_running_child_after_launch_and_sto
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_worker_stop_review_explains_possible_helpers_before_any_are_listed() {
+    for args in [
+        &["tui"][..],
+        &["mini"],
+        &["mini", "--scrollback", "--replay-limit", "1"],
+    ] {
+        let mini = args[0] == "mini";
+        let scrollback = args.contains(&"--scrollback");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(&paths.global_config, "[permissions]\nsubagent=\"allow\"\n").unwrap();
+        let launch = approval_cassette(
+            "subagent",
+            serde_json::json!({
+                "thread":"review-worker","prompt":"PRIVATE_BUILD_TASK",
+                "agent":"general","background":true,"allow_writes":true
+            }),
+        );
+        let reply = launch.lines().last().unwrap();
+        let file = root.join("worker.jsonl");
+        // The parent receives a final result after both held replies.
+        fs::write(&file, format!("{launch}\n{reply}\n{reply}\n")).unwrap();
+        // The parent and direct worker can arrive in either order. Hold
+        // both until Escape returns from the review without a cancellation.
+        let mut gates = vec![None];
+        let mut releases = Vec::new();
+        for _ in 0..2 {
+            let (arrived, _) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            gates.push(Some((arrived, held)));
+            releases.push(release);
+        }
+        let server = MockCassetteServer::start_with_gates(file, gates).await;
+        let (mut cmd, root_id) =
+            Pty::session_fixture(root, server.base_url(), args, None, None, None, None);
+        cmd.args(["-s", &root_id.to_string()]);
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let owner = db.get_session(root_id).unwrap().unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        if scrollback {
+            term.wait("RECENT_REPLY");
+            term.wait("Scrollback on");
+            term.wait("Type to edit");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        assert!(screen.parser.screen().alternate_screen());
+        term.send(b"start worker\r");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while server.request_count() < 3 {
+            term.pump();
+            assert!(
+                Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
+                "Only {} calls",
+                server.request_count()
+            );
+        }
+        let inventory = db
+            .worker_inventory(root_id, &owner.workspace_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inventory.rows.len(), 1);
+        let child = &inventory.rows[0];
+        assert_eq!(child.mode, opencode_core::AgentMode::Build);
+        let id = child.id.to_string();
+        term.send(b"/workers\r");
+        screen.wait(&mut term, &["Active (1)", "Review stop", &id]);
+        term.send(b"\x04");
+        screen.check(
+            &mut term,
+            &[
+                "Stop this background worker?",
+                &id,
+                "Unfinished work may be lost. The parent continues.",
+                "Any helpers this worker runs also stop, even if folded.",
+                "Ctrl+Y  Request stop",
+                "Esc  Back",
+            ],
+            &["PRIVATE_BUILD_TASK", "review-worker"],
+        );
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Active (1)", "Review stop", &id],
+            &["Stop this background worker?", "Stop requested."],
+        );
+        term.send(b"\x1b");
+        screen.check(&mut term, &["Worker active"], &["Review stop"]);
+        assert_eq!(server.request_count(), 3);
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        // The streamed answer arrives before the parent returns control.
+        // A busy Ctrl+C would interrupt it instead of exiting the chat.
+        if mini {
+            // Inspect the private transcript in both Mini modes. A
+            // streamed answer alone does not prove a completed turn.
+            screen.check(
+                &mut term,
+                &[
+                    "All done",
+                    "Worker finished",
+                    "Done ·",
+                    "3 steps",
+                    "● ready",
+                ],
+                &["Worker active", "PRIVATE_BUILD_TASK", "review-worker"],
+            );
+            assert!(screen.parser.screen().alternate_screen());
+            // Only the opt-in scrollback mode supports a native footer.
+            if scrollback {
+                term.send(F12);
+                term.wait(LEAVE);
+                term.wait(" Ready ");
+                term.wait("Type to edit");
+                screen.parser.process(&term.bytes[screen.parsed..]);
+                assert!(!screen.parser.screen().alternate_screen());
+            }
+        } else {
+            screen.check(
+                &mut term,
+                &["All done", "Turn complete", "Worker finished"],
+                &["Worker active", "PRIVATE_BUILD_TASK", "review-worker"],
+            );
+        }
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[3].body.contains("Background agent results"));
+        assert!(requests[3].body.contains("review-worker"));
+        let public = Pty::primary(&term.bytes);
+        assert!(
+            !public.contains("helpers this worker runs") && !public.contains("PRIVATE_BUILD_TASK")
+        );
+        if mini && !scrollback {
+            assert!(!public.contains("RECENT_REPLY") && !public.contains("All done"));
+        }
+        server.shutdown().await;
+    }
+}
+
 #[test]
 fn terminal_worker_filter_only_uses_visible_metadata_and_requires_new_input_in_both_layouts() {
     for mode in ["tui", "mini"] {
@@ -4256,6 +4403,109 @@ fn terminal_worker_filter_only_uses_visible_metadata_and_requires_new_input_in_b
             &leaf.to_string(),
         ] {
             assert!(!public.contains(text), "{text}");
+        }
+    }
+}
+
+#[test]
+fn terminal_worker_folds_survive_refresh_and_search_opens_only_the_selected_path() {
+    for mode in ["tui", "mini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut command, id) =
+            Pty::session_fixture(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let owner = db.get_session(id).unwrap().unwrap();
+        let worker = |parent| {
+            db.create_session(
+                &NewSession::new(owner.workspace_path.clone(), "fixture")
+                    .with_parent_id(parent)
+                    .with_title("FOLD_PRIVATE_LABEL"),
+            )
+            .unwrap()
+            .id
+        };
+        let parent = worker(id);
+        let branch = worker(parent);
+        let leaf = worker(branch);
+        db.append_message(&Message::text(
+            leaf,
+            Role::Assistant,
+            "FOLD_PRIVATE_ANSWER",
+            1000,
+        ))
+        .unwrap();
+        let before = db.load_messages(id).unwrap();
+        command.args(["-s", &id.to_string()]);
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        let selected = format!("Selected  {parent}");
+        let at_leaf = format!("Selected  {leaf}");
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/workers\r");
+        screen.wait(&mut term, &["Inactive (3)", "Space Fold 2", &selected]);
+        // A buffered Enter cannot open the parent after the list changes.
+        term.send(b" \r");
+        screen.check(
+            &mut term,
+            &["2 hidden", "Space Expand 2", &selected],
+            &[
+                &branch.to_string()[..8],
+                &leaf.to_string()[..8],
+                "Worker details",
+            ],
+        );
+        worker(parent);
+        term.send(b"\x1b[15~");
+        screen.check(
+            &mut term,
+            &["Inactive (4)", "3 hidden", "Space Expand 3", &selected],
+            &["Worker details"],
+        );
+        term.send(b"/");
+        screen.wait(&mut term, &["Enter  Apply filter"]);
+        term.send(format!("\x1b[200~{leaf}\x1b[201~").as_bytes());
+        screen.check(
+            &mut term,
+            &["Inactive (1 of 4)", &at_leaf],
+            &["3 hidden", "Space Expand"],
+        );
+        term.send(b"\r");
+        screen.wait(&mut term, &["/  Edit", &at_leaf]);
+        term.send(b"\x1b");
+        screen.check(
+            &mut term,
+            &["Inactive (4)", "/  Filter", &at_leaf],
+            &[" hidden", "Worker details"],
+        );
+        term.send(b"\t");
+        screen.wait(
+            &mut term,
+            &[
+                "Worker details",
+                &leaf.to_string(),
+                &branch.to_string(),
+                &parent.to_string(),
+            ],
+        );
+        term.send(b"\x1b");
+        screen.wait(&mut term, &[&at_leaf, "/  Filter"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["RECENT_REPLY"], &["Selected  "]);
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(db.load_messages(leaf).unwrap().len(), 1);
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("FOLD_PRIVATE"));
+        let primary = Pty::primary(&term.bytes);
+        for private in [
+            "Space Fold",
+            "Space Expand",
+            &parent.to_string(),
+            &leaf.to_string(),
+        ] {
+            assert!(!primary.contains(private), "{private}");
         }
     }
 }

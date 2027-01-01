@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { CornerDownRight, GitBranch, RefreshCw, Square, X } from 'lucide-react';
+import { ChevronDown, CornerDownRight, GitBranch, RefreshCw, Square, X } from 'lucide-react';
 import {
   dismissSessionWorkers, listSessionWorkers, stopSessionWorker, type ActiveWorker, type WorkerActivity,
 } from '../contract';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
+import { watchVisibility, windowVisible } from '../lib/visibility';
 import { guardStopKey } from '../lib/sessionStop';
 import { checkedWorkerActivity, type WorkerOwner } from '../lib/workerActivity';
 import { getContextMenuRequest } from './ContextMenu';
@@ -23,11 +24,49 @@ interface Panel {
   error?: string;
 }
 
+// Only group rows from checkedWorkerActivity. Match the verified helper
+// set across polls, never a ticket (which rotates) or the row's position.
+function helperGroups(review?: WorkerActivity) {
+  const groups = new Map<string, string[]>();
+  for (const { id, parent_id } of review?.rows ?? []) {
+    if (parent_id) {
+      const siblings = groups.get(parent_id) ?? [];
+      siblings.push(id);
+      groups.set(parent_id, siblings);
+    }
+  }
+  for (const ids of groups.values()) ids.sort();
+  return groups;
+}
+
 function dismiss(review?: WorkerActivity) {
   if (review) void dismissSessionWorkers(review.review_id).catch(() => undefined);
 }
 
-export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props) {
+export function WorkerActivityDialog(props: Props) {
+  const generation = useRef(0);
+  const [visit, setVisit] = useState<number | null>(() => windowVisible() ? 0 : null);
+  useLayoutEffect(() => {
+    const update = () => {
+      // A tray hide can leave document.hidden false. Revoke the review
+      // synchronously, even if a restore is batched into the same render.
+      if (!windowVisible()) {
+        generation.current++;
+        setVisit(null);
+      } else {
+        setVisit(generation.current);
+      }
+    };
+    const unwatch = watchVisibility(update);
+    update();
+    return unwatch;
+  }, []);
+  if (visit === null) return null;
+  return <VisibleWorkers key={visit} {...props}
+    current={() => generation.current === visit && windowVisible() && props.current()} />;
+}
+
+function VisibleWorkers({ owner, syncing, current, onClose }: Props) {
   const [panel, setPanel] = useState<Panel>({});
   const live = useRef<Panel | null>(panel);
   const dialog = useRef<HTMLDivElement>(null);
@@ -35,6 +74,16 @@ export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props
   const keep = useRef<HTMLButtonElement>(null);
   const trigger = useRef<string | null>(null);
   const { review, pending, confirming, requested, error } = panel;
+  const groups = helperGroups(review);
+  const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
+
+  function toggle(id: string) {
+    setFolded((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  }
 
   // Advance synchronously as well as in React. Two clicks before a render
   // cannot spend a ticket twice, or change a pending request's recipient.
@@ -50,7 +99,13 @@ export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props
     if (pending || confirming || !advance(panel, next)) return;
     try {
       const result = checkedWorkerActivity(owner.target, await listSessionWorkers(owner.target));
-      if (!advance(next, { review: result })) dismiss(result);
+      if (!advance(next, { review: result })) {
+        dismiss(result);
+        return;
+      }
+      const refreshed = helperGroups(result);
+      setFolded(previous => new Set([...previous].filter(id =>
+        refreshed.has(id) && refreshed.get(id)?.join() === groups.get(id)?.join())));
     } catch {
       dismiss(review);
       advance(next, { error: 'Could not verify active workers. Refresh to try again.' });
@@ -95,9 +150,7 @@ export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props
     }
     if (!review || pending) return;
     // Poll only a visible dialog, never replace a review under confirmation.
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void refresh();
-    }, 5000);
+    const timer = window.setInterval(() => void refresh(), 5000);
     return () => window.clearInterval(timer);
   }, [panel]);
 
@@ -150,7 +203,9 @@ export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props
         <section className="worker-activity-confirm" aria-label="Confirm worker stop">
           <p role="alert">Stop this background worker?</p>
           <code className="mono">{confirming.id}</code>
-          <p>The parent chat and other workers will keep running.</p>
+          <p>{confirming.mode === 'build'
+            ? 'Any helpers this worker runs will also stop. The parent chat and independent workers will keep running.'
+            : 'The parent chat and other workers will keep running.'}</p>
           <div>
             <button type="button" className="button" ref={keep} onClick={cancel}>Keep running</button>
             <button type="button" className="button button-danger" onKeyDown={guardStopKey}
@@ -161,8 +216,12 @@ export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props
         <>
           {!!review?.rows.length && (
             <ul className="worker-activity-list" aria-label="Workers running in this chat">
-              {review.rows.map((row) => (
-                <li key={row.id} className={row.parent_id ? 'worker-activity-helper' : undefined}>
+              {review.rows.map((row) => {
+                if (row.parent_id && folded.has(row.parent_id)) return null;
+                const count = groups.get(row.id)?.length ?? 0;
+                const expanded = !folded.has(row.id);
+                const label = count + (review.truncated ? ' listed' : '') + (count === 1 ? ' helper' : ' helpers');
+                return <li key={row.id} className={row.parent_id ? 'worker-activity-helper' : undefined}>
                   {row.parent_id && <CornerDownRight size={14} aria-hidden="true" />}
                   <div>
                     <span>{row.mode === 'explore' ? 'Explore' : row.mode === 'plan' ? 'Plan' : 'Build'} · {
@@ -170,6 +229,13 @@ export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props
                       {row.parent_id && <span className="sr-only"> for worker {row.parent_id}</span>}
                     </span>
                     <code className="mono">{row.id}</code>
+                    {count > 0 && (
+                      <button type="button" className="button button-quiet worker-activity-fold"
+                        aria-label={(expanded ? 'Hide ' : 'Show ') + label + ' for worker ' + row.id}
+                        aria-expanded={expanded} onClick={() => toggle(row.id)}>
+                        <ChevronDown size={13} aria-hidden="true" />{label}
+                      </button>
+                    )}
                   </div>
                   {row.ticket && !requested?.includes(row.id) && (
                     <button type="button" className="button button-quiet button-danger-quiet"
@@ -183,8 +249,8 @@ export function WorkerActivityDialog({ owner, syncing, current, onClose }: Props
                       <Square size={12} aria-hidden="true" />Stop…
                     </button>
                   )}
-                </li>
-              ))}
+                </li>;
+              })}
             </ul>
           )}
           <p role="status">{pending === 'stop' ? 'Requesting stop…' : !review ? 'Loading workers…'

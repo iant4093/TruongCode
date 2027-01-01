@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, WorkerActivity, WorkspaceSnapshot } from '../contract';
 import { checkedWorkerActivity, sameWorkerOwner, workerOwner } from '../lib/workerActivity';
+import { observeTrayVisibility, windowVisible } from '../lib/visibility';
 import { stateFromSnapshot } from '../lib/workbench';
 import { CHILD_SESSION_ID, MESSAGE_ID, NOW, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
@@ -100,6 +101,84 @@ afterEach(() => {
 });
 
 describe('Active worker review', () => {
+  it('retires a confirmation and pauses polls in the Windows tray even if the document stays visible', async () => {
+    await mount();
+    await click(trigger());
+    await click(choose());
+    const stale = confirm();
+    const signals = new Map<boolean, () => void>();
+    let visible = true;
+    const unwatch = observeTrayVisibility(async (hidden, notify) => {
+      signals.set(hidden, notify);
+      return () => signals.delete(hidden);
+    }, async () => visible);
+    try {
+      await act(async () => {
+        visible = false;
+        signals.get(true)!();
+        stale.click();
+      });
+      expect(document.hidden).toBe(false);
+      expect(windowVisible()).toBe(false);
+      expect(stop).not.toHaveBeenCalled();
+      expect(host.invoke).toHaveBeenCalledWith('dismiss_session_workers', { reviewId });
+      expect(dialog()).toBeNull();
+      await tick(15_000);
+      expect(list).toHaveBeenCalledOnce();
+      const review = { ...activity, review_id: '64cd7edd-4871-4656-84cf-6aed964f9f34' };
+      list.mockResolvedValueOnce(review);
+      await act(async () => {
+        visible = true;
+        signals.get(false)!();
+      });
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(confirm()).toBeNull();
+      expect(document.activeElement).toBe(get('[aria-label="Close active workers"]'));
+      await click(stale);
+      expect(stop).not.toHaveBeenCalled();
+      await click(choose());
+      await click(confirm());
+      expect(stop.mock.calls).toEqual([[{ target, id: row.id, ticket, reviewId: review.review_id }]]);
+    } finally {
+      await act(async () => unwatch());
+    }
+  });
+
+  it('drops slow reviews on hide, even when both visibility notifications arrive in one frame', async () => {
+    let finish!: (value: WorkerActivity) => void;
+    list.mockReturnValueOnce(new Promise<WorkerActivity>(resolve => { finish = resolve; }));
+    const replacement = { ...activity, review_id: '686f57cf-47fa-4bb6-8adf-c7fbfa23c52c', rows: [activity.rows[1]!] };
+    list.mockResolvedValueOnce(replacement);
+    await mount();
+    await click(trigger());
+    expect(list).toHaveBeenCalledOnce();
+    const hidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+    const change = (value: boolean) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    try {
+      await act(async () => { change(true); change(false); });
+      expect(list).toHaveBeenCalledTimes(2);
+      await act(async () => finish(activity));
+      expect(host.invoke).toHaveBeenCalledWith('dismiss_session_workers', { reviewId });
+      expect(choose()).toBeNull();
+      expect(dialog().textContent).toContain(SESSION_ID_2);
+      expect(dialog().textContent).not.toContain(CHILD_SESSION_ID);
+      await act(async () => change(true));
+      await tick(10_000);
+      expect(list).toHaveBeenCalledTimes(2);
+      list.mockRejectedValueOnce(new Error('unavailable'));
+      await act(async () => change(false));
+      expect(dialog().textContent).toContain('Could not verify active workers');
+      expect(choose()).toBeNull();
+      expect(stop).not.toHaveBeenCalled();
+    } finally {
+      if (hidden) Object.defineProperty(document, 'hidden', hidden);
+      else Reflect.deleteProperty(document, 'hidden');
+    }
+  });
+
   it('places live helpers directly after their owner and keeps stop controls on the original row only', async () => {
     const parent = { ...row, mode: 'build' as const };
     const helper = { id: '53551d85-5fb8-47ec-88aa-f57c6f9ccb55', parent_id: parent.id,
@@ -124,6 +203,81 @@ describe('Active worker review', () => {
     expect(dialog().querySelector('.worker-activity-helper')).toBeNull();
     expect(dialog().textContent).not.toContain(helper.id);
     expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('folds verified groups locally, preserving only unchanged helper identities on each poll', async () => {
+    const parent = { ...row, mode: 'build' as const };
+    const sibling = { id: SESSION_ID_2, mode: 'build' as const, ticket: null };
+    const first = { id: '764953ec-bc2f-4aa7-9d8d-3b1e1f1c01b6', parent_id: parent.id,
+      mode: 'explore' as const, ticket: null };
+    const second = { ...first, id: 'b80b03de-511d-46e2-a7fa-51832e4c00dc' };
+    const other = { ...first, id: '34941f21-f544-4442-b308-865e3596edd0', parent_id: sibling.id };
+    const freshTicket = 'ea1c85f5-96c9-4c7e-8eb9-1e7f76148b36';
+    const live = { ...activity, rows: [parent, sibling, first, other, second] };
+    const replacement = { ...first, id: '99697786-aa40-4636-b417-b5beb7baf2f6' };
+    list.mockResolvedValueOnce(live)
+      .mockResolvedValueOnce({ ...live, rows: [sibling, other, { ...parent, ticket: freshTicket }, second, first] })
+      .mockResolvedValueOnce({ ...live, rows: [parent, second, replacement, sibling, other] })
+      .mockResolvedValueOnce(activity)
+      .mockResolvedValueOnce({ ...live, truncated: true });
+    await mount();
+    await click(trigger());
+    const fold = () => get('.worker-activity-fold[aria-label$="' + parent.id + '"]');
+    const visibleIds = () => Array.from(dialog().querySelectorAll('li code'), code => code.textContent);
+    await key('Tab');
+    expect(document.activeElement).toBe(fold());
+    expect(fold().getAttribute('aria-label')).toBe('Hide 2 helpers for worker ' + parent.id);
+    expect(fold().getAttribute('aria-expanded')).toBe('true');
+    await click(fold());
+    expect(fold().getAttribute('aria-expanded')).toBe('false');
+    expect(visibleIds()).toEqual([parent.id, sibling.id, other.id]);
+    expect(list).toHaveBeenCalledOnce();
+    await tick(5000);
+    expect(visibleIds()).toEqual([sibling.id, other.id, parent.id]);
+    expect(document.activeElement).toBe(fold());
+    expect(fold().getAttribute('aria-label')).toBe('Show 2 helpers for worker ' + parent.id);
+    await key('Tab');
+    expect(document.activeElement).toBe(choose());
+    await click(choose());
+    expect(dialog().textContent).toContain('Any helpers this worker runs will also stop');
+    expect(dialog().textContent).toContain('parent chat and independent workers');
+    await tick(10_000);
+    expect(list).toHaveBeenCalledTimes(2);
+    await key('Escape');
+    expect(document.activeElement).toBe(choose());
+    expect(visibleIds()).toEqual([sibling.id, other.id, parent.id]);
+    await tick(5000);
+    expect(visibleIds()).toEqual([parent.id, second.id, replacement.id, sibling.id, other.id]);
+    expect(fold().getAttribute('aria-expanded')).toBe('true');
+    await click(fold());
+    await tick(5000);
+    expect(fold()).toBeNull();
+    await tick(5000);
+    expect(fold().getAttribute('aria-label')).toBe('Hide 2 listed helpers for worker ' + parent.id);
+    expect(visibleIds()).toEqual([parent.id, first.id, second.id, sibling.id, other.id]);
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('requests a stop only for the reviewed Build worker even with its helper folded', async () => {
+    const parent = { ...row, mode: 'build' as const };
+    const helper = { id: '53551d85-5fb8-47ec-88aa-f57c6f9ccb55', parent_id: parent.id,
+      mode: 'explore' as const, ticket: null };
+    list.mockResolvedValueOnce({ ...activity, rows: [parent, helper] });
+    await mount();
+    await click(trigger());
+    const fold = get('.worker-activity-fold');
+    expect(fold.textContent).toBe('1 helper');
+    await click(fold);
+    await click(choose());
+    expect(dialog().textContent).toContain('Any helpers');
+    expect(dialog().textContent).not.toContain(helper.id);
+    expect(document.activeElement?.textContent).toBe('Keep running');
+    await click(confirm());
+    expect(stop.mock.calls).toEqual([[{ target, id: parent.id, ticket, reviewId }]]);
+    expect(choose()).toBeNull();
+    await click(get('.worker-activity-fold'));
+    expect(dialog().querySelector('.worker-activity-helper code')?.textContent).toBe(helper.id);
+    expect(dialog().querySelector('.worker-activity-helper button')).toBeNull();
   });
 
   it('rejects missing, stale or recursive worker parents and never accepts a helper ticket', () => {

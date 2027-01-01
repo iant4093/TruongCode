@@ -6,6 +6,7 @@ use crate::tui::app::worker_pointer::{Choice, Frame, Pointer};
 use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_core::AgentMode;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 pub(in crate::tui) const STALE: &str = "Worker changed. Press F5 to refresh.";
@@ -71,7 +72,6 @@ struct Filter {
     invalid: bool,
     readable: bool,
     origin: Option<Uuid>,
-    revision: u64,
 }
 
 impl std::fmt::Debug for Filter {
@@ -135,6 +135,100 @@ impl std::fmt::Debug for History {
     }
 }
 
+// One entry per verified worker, never an extra repository read. Each
+// status tab is independent: an inactive parent cannot hide a live worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Branch {
+    identity: (Option<Uuid>, i64, AgentMode, bool),
+    parent_on_page: Option<Uuid>,
+    visible_when_open: usize,
+    folded: bool,
+    hidden: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Families(HashMap<Uuid, Branch>);
+
+impl Families {
+    fn rebuild(&mut self, rows: &[Row]) {
+        // The inventory is parent-first, not depth-first. A descendant
+        // may follow unrelated siblings or an ancestor on the other tab.
+        let mut nearest = HashMap::<Uuid, [Option<Uuid>; 2]>::new();
+        let mut next = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let mut path = row
+                .parent
+                .and_then(|id| nearest.get(&id).copied())
+                .unwrap_or_default();
+            let identity = (row.parent, row.created_at, row.mode, row.active);
+            let folded = self
+                .0
+                .get(&row.id)
+                .is_some_and(|old| old.folded && old.identity == identity);
+            let parent_on_page = path[usize::from(row.active)].replace(row.id);
+            nearest.insert(row.id, path);
+            next.insert(
+                row.id,
+                Branch {
+                    identity,
+                    parent_on_page,
+                    visible_when_open: 0,
+                    folded,
+                    hidden: false,
+                },
+            );
+        }
+        self.0 = next;
+    }
+
+    fn apply(&mut self, rows: &[Row], reveal: Option<Uuid>) {
+        // Keep the selected identity after refresh or clearing a search.
+        // Expand just the path to it, preserving every other branch.
+        let mut ancestor = reveal.and_then(|id| self.0.get(&id)?.parent_on_page);
+        for row in rows.iter().rev() {
+            if ancestor.is_none() {
+                break;
+            }
+            if ancestor == Some(row.id) {
+                if let Some(branch) = self.0.get_mut(&row.id) {
+                    branch.folded = false;
+                    ancestor = branch.parent_on_page;
+                }
+            }
+        }
+        for row in rows {
+            let parent = self.0.get(&row.id).and_then(|b| b.parent_on_page);
+            let hidden = parent
+                .and_then(|id| self.0.get(&id))
+                .is_some_and(|b| b.hidden || b.folded);
+            if let Some(branch) = self.0.get_mut(&row.id) {
+                branch.hidden = hidden;
+                branch.visible_when_open = 0;
+            }
+        }
+        // Count the rows the next Space would really expose or hide.
+        // A nested fold stays folded when its parent reopens.
+        for row in rows.iter().rev() {
+            let Some(branch) = self.0.get_mut(&row.id) else {
+                continue;
+            };
+            branch.folded &= branch.visible_when_open > 0;
+            let count = if branch.folded {
+                1
+            } else {
+                branch.visible_when_open + 1
+            };
+            if let Some(parent) = branch.parent_on_page.and_then(|id| self.0.get_mut(&id)) {
+                parent.visible_when_open += count;
+            }
+        }
+    }
+
+    fn hidden(&self, id: Uuid) -> bool {
+        self.0.get(&id).is_some_and(|b| b.hidden)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Menu {
     pub(in crate::tui) session: Uuid,
@@ -147,6 +241,8 @@ pub struct Menu {
     pub(in crate::tui) page: usize,
     pub(in crate::tui) pending: Option<(Uuid, Action)>,
     filter: Filter,
+    families: Families,
+    pub(in crate::tui) list_revision: u64,
     pub(in crate::tui) pointer: Pointer,
     pub(in crate::tui) pointed: Option<Box<Choice>>,
     pub(in crate::tui) confirm: Option<Uuid>,
@@ -158,9 +254,11 @@ pub struct Menu {
 
 impl Menu {
     pub(in crate::tui) fn filtered(&self) -> impl Iterator<Item = &Row> {
+        let searching = self.filter_text().is_some();
         let query = zeroize::Zeroizing::new(self.filter.text.to_ascii_lowercase());
         self.rows.iter().filter(move |row| {
             row.active == self.active
+                && (searching || !self.families.hidden(row.id))
                 && !self.filter.invalid
                 && (query.is_empty() || row.matches(&query))
         })
@@ -170,8 +268,36 @@ impl Menu {
         self.filter.editing
     }
 
-    pub(in crate::tui) fn filter_revision(&self) -> u64 {
-        self.filter.revision
+    pub(in crate::tui) fn folded_count(&self) -> usize {
+        if self.filter_text().is_some() {
+            return 0;
+        }
+        self.rows
+            .iter()
+            .filter(|row| row.active == self.active && self.families.hidden(row.id))
+            .count()
+    }
+
+    pub(in crate::tui) fn branch(&self, id: Uuid) -> Option<(bool, usize)> {
+        let branch = self.families.0.get(&id)?;
+        (self.filter_text().is_none() && !branch.hidden && branch.visible_when_open > 0)
+            .then_some((branch.folded, branch.visible_when_open))
+    }
+
+    fn toggle_family(&mut self) {
+        let Some(id) = self
+            .row()
+            .map(|row| row.id)
+            .filter(|id| self.branch(*id).is_some())
+        else {
+            return;
+        };
+        if let Some(branch) = self.families.0.get_mut(&id) {
+            branch.folded = !branch.folded;
+        }
+        self.families.apply(&self.rows, None);
+        self.select_id(Some(id));
+        self.list_changed();
     }
 
     pub(in crate::tui) fn filter_text(&self) -> Option<&str> {
@@ -206,19 +332,21 @@ impl Menu {
         self.filter.readable = self.filter.editing && self.visible;
     }
 
-    fn change_filter(&mut self) {
+    fn list_changed(&mut self) {
         self.disarm();
         // Additional typed characters can arrive in the same input batch.
         // Applying the filter and choosing a worker still need a fresh frame.
         self.filter.readable = self.filter.editing;
-        self.filter.revision = self.filter.revision.wrapping_add(1);
-        self.pointer.wait_for_filter();
+        self.list_revision = self.list_revision.wrapping_add(1);
+        self.pointer.wait_for_list();
     }
 
     fn start_filter(&mut self) {
         self.filter.origin = self.row().map(|row| row.id);
         self.filter.editing = true;
-        self.change_filter();
+        // Searching temporarily includes every folded descendant.
+        self.select_id(self.filter.origin);
+        self.list_changed();
     }
 
     fn finish_filter(&mut self, clear: bool) {
@@ -234,8 +362,11 @@ impl Menu {
         }
         self.filter.editing = false;
         self.filter.origin = None;
+        if self.filter_text().is_none() {
+            self.families.apply(&self.rows, id);
+        }
         self.select_id(id);
-        self.change_filter();
+        self.list_changed();
     }
 
     pub(in crate::tui) fn edit_filter(&mut self, text: Option<&str>) {
@@ -249,7 +380,7 @@ impl Menu {
         }
         self.filter.edit(text);
         self.select_id(self.filter.origin);
-        self.change_filter();
+        self.list_changed();
     }
 
     fn filter_key(&mut self, key: KeyEvent, painted: bool) {
@@ -297,6 +428,9 @@ impl Menu {
         } else if self.rows.is_empty() {
             self.active = rows.is_empty() || rows.iter().any(|r| r.active);
         }
+        self.families.rebuild(&rows);
+        let reveal = selected.filter(|_| self.filter_text().is_none());
+        self.families.apply(&rows, reveal);
         self.rows = rows;
         self.truncated = truncated;
         self.select_id(selected);
@@ -311,6 +445,7 @@ impl Menu {
         self.pending = None;
         self.details = None;
         self.rows.clear();
+        self.families = Families::default();
         self.filter = Filter::default();
         self.selected = 0;
         self.truncated = false;
@@ -467,6 +602,8 @@ impl AppState {
             page: 1,
             pending: None,
             filter: Filter::default(),
+            families: Families::default(),
+            list_revision: 0,
             pointer: Pointer::default(),
             pointed: None,
             confirm: None,
@@ -582,6 +719,12 @@ impl AppState {
             return Vec::new();
         }
         if menu.details.is_none() {
+            if plain && key.code == KeyCode::Char(' ') {
+                if painted && focused && Frame::reviewed_branch(menu) {
+                    menu.toggle_family();
+                }
+                return Vec::new();
+            }
             if plain && key.code == KeyCode::Char('/') {
                 if painted {
                     menu.start_filter();

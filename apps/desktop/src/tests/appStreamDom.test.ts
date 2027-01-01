@@ -225,6 +225,9 @@ it('holds an explicit Find jump against a stream flush before the native scroll 
     expect(document.activeElement).toBe(field);
     const latest = hostNode.querySelector<HTMLButtonElement>('.jump-latest')!;
     expect(latest).not.toBeNull();
+    expect(latest.getAttribute('aria-label')).toBe('Jump to the latest message');
+    expect(latest.title).toBe('Jump to the latest message');
+    expect(latest.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
     await act(async () => latest.click());
     expect(scroller.scrollTop).toBe(2000);
     expect(hostNode.querySelector('.jump-latest')).toBeNull();
@@ -381,6 +384,8 @@ it.each(['reader', 'small', 'nested', 'expired'] as const)(
     if (mode === 'reader') {
       const latest = hostNode.querySelector<HTMLButtonElement>('.jump-latest')!;
       expect(latest).not.toBeNull();
+      expect(latest.title).toBe('Jump to the latest message');
+      expect(latest.textContent).toContain('Jump to latest');
       await act(async () => latest.click());
       expect(log.scrollTop).toBe(620); // Navigation stays locked during resync.
       await act(async () => finish(snapshot({

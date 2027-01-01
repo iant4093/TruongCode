@@ -95,9 +95,37 @@ pub(crate) enum ThreadRequest {
     Follow { request_id: Uuid, review_id: Uuid },
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selection {
+    message_id: Uuid,
+    role: Role,
+    #[serde(deserialize_with = "selected_text")]
+    text: PrivateText,
+}
+
+fn selected_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PrivateText, D::Error> {
+    let value = PrivateText::new(String::deserialize(deserializer)?);
+    if value.trim().is_empty() || value.len() > 2048 {
+        return Err(serde::de::Error::custom(
+            "Select up to 2 KiB of text from one message.",
+        ));
+    }
+    Ok(value)
+}
+
+enum RequestKind {
+    Standard,
+    Lookups,
+    Selected(Selection),
+}
+
 #[derive(Clone)]
 struct Question {
     exploration: Option<Exploration>,
+    selection: Option<Selection>,
     text: PrivateText,
     include_context: bool,
     previous: Option<(Arc<Source>, Option<Uuid>)>,
@@ -383,6 +411,10 @@ struct Checked {
 
 impl Read {
     fn snapshot(&self, include_context: bool) -> Check<Checked> {
+        self.snapshot_for(include_context, None)
+    }
+
+    fn snapshot_for(&self, include_context: bool, selection: Option<&Selection>) -> Check<Checked> {
         let owner = &self.owner;
         let target = &owner.target;
         let runtime = &self.runtime;
@@ -419,11 +451,23 @@ impl Read {
             return Err(PRIVATE);
         }
 
-        let (row, revision, messages) = if include_context {
-            let history = db
-                .review_side_question(owner.session, &target.chat.workspace, target.created_at)
-                .map_err(|_| STALE)?
-                .ok_or(STALE)?;
+        let (row, revision, messages) = if include_context || selection.is_some() {
+            let history = match selection {
+                Some(selected) => db.review_side_selection(
+                    owner.session,
+                    &target.chat.workspace,
+                    target.created_at,
+                    selected.message_id,
+                    owner.turn.is_some(),
+                ),
+                None => db.review_side_question(
+                    owner.session,
+                    &target.chat.workspace,
+                    target.created_at,
+                ),
+            }
+            .map_err(|_| STALE)?
+            .ok_or(STALE)?;
             (
                 history.session,
                 history.revision.ok_or(STALE)?,
@@ -474,7 +518,7 @@ impl Read {
             row,
             revision,
             messages,
-        } = self.snapshot(question.include_context)?;
+        } = self.snapshot_for(question.include_context, question.selection.as_ref())?;
         if let Some(key) = question.saved {
             // No stale follow-up after another client removed or saved
             // over the restored version, even between review and approval.
@@ -487,6 +531,9 @@ impl Read {
                 Some(id) => messages.iter().position(|m| m.id == id).ok_or(STALE)? + 1,
                 None => 0,
             },
+            // Selection projection already applied the running-turn
+            // boundary to the whole history, including offscreen rows.
+            None if question.selection.is_some() => messages.len(),
             None if owner.turn.is_some() => messages
                 .iter()
                 .rposition(|m| m.role == Role::User)
@@ -510,13 +557,37 @@ impl Read {
         } else {
             &empty
         };
-        let reviewed = guard.review_with_lookups(
-            &self.runner,
-            &question.text,
-            history,
-            messages[..end].iter().rev().take(128).filter_map(visible),
-            question.exploration.as_ref(),
-        )?;
+        let reviewed = if let Some(selected) = &question.selection {
+            const MISSING: &str =
+                "Select text from a single saved message after the last compaction.";
+            let [message] = &messages[..end] else {
+                return Err(MISSING);
+            };
+            if message.id != selected.message_id
+                || message.role != selected.role
+                || question.previous.is_some()
+                || question.exploration.is_some()
+                || question.include_context
+            {
+                return Err(STALE);
+            }
+            let (role, source) = visible(message).ok_or(MISSING)?;
+            guard.review_selection(
+                &self.runner.config().model,
+                &question.text,
+                role,
+                source,
+                &selected.text,
+            )?
+        } else {
+            guard.review_with_lookups(
+                &self.runner,
+                &question.text,
+                history,
+                messages[..end].iter().rev().take(128).filter_map(visible),
+                question.exploration.as_ref(),
+            )?
+        };
         if !runtime.can_forward_verbatim(&reviewed.body)
             || !db
                 .chat_window_review_matches(owner.session, revision)
@@ -746,8 +817,15 @@ impl AppRuntime {
         include_context: bool,
         thread: Option<ThreadRequest>,
     ) -> Result<Preview, String> {
-        self.prepare_side_request(request_id, target, question, include_context, thread, false)
-            .await
+        self.prepare_side_request(
+            request_id,
+            target,
+            question,
+            include_context,
+            thread,
+            RequestKind::Standard,
+        )
+        .await
     }
 
     pub(crate) async fn prepare_aside_lookup(
@@ -764,7 +842,25 @@ impl AppRuntime {
             question,
             include_context,
             Some(thread),
-            true,
+            RequestKind::Lookups,
+        )
+        .await
+    }
+
+    pub(crate) async fn prepare_aside_selection(
+        &self,
+        request_id: Uuid,
+        target: Target,
+        question: String,
+        selection: Selection,
+    ) -> Result<Preview, String> {
+        self.prepare_side_request(
+            request_id,
+            target,
+            question,
+            false,
+            Some(ThreadRequest::New {}),
+            RequestKind::Selected(selection),
         )
         .await
     }
@@ -776,7 +872,7 @@ impl AppRuntime {
         question: String,
         include_context: bool,
         thread: Option<ThreadRequest>,
-        lookups: bool,
+        kind: RequestKind,
     ) -> Result<Preview, String> {
         let text = PrivateText::new(question);
         if text.len() > 2048 || text.trim().is_empty() {
@@ -817,10 +913,13 @@ impl AppRuntime {
             if !slot.owns(&state) {
                 return Err(STALE.into());
             }
-            let exploration = if lookups {
-                Some(Exploration::new(state.runner.as_deref().ok_or(STALE)?)?)
-            } else {
-                None
+            let (exploration, selection) = match kind {
+                RequestKind::Standard => (None, None),
+                RequestKind::Lookups => (
+                    Some(Exploration::new(state.runner.as_deref().ok_or(STALE)?)?),
+                    None,
+                ),
+                RequestKind::Selected(value) => (None, Some(value)),
             };
             let (previous, saved) = if matches!(thread, Some(ThreadRequest::Follow { .. })) {
                 let memory = state
@@ -844,6 +943,7 @@ impl AppRuntime {
                 owner,
                 Arc::new(Question {
                     exploration,
+                    selection,
                     text,
                     include_context,
                     previous,

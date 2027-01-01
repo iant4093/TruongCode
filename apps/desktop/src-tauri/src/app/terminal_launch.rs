@@ -15,20 +15,35 @@ const UNAVAILABLE: &str =
     "The chat directory is unavailable. Use /cd --reset to return to the workspace.";
 
 impl AppRuntime {
-    /// Capture and use the display under the same lock. Repeating the checks
-    /// at attach rejects an intervening chat switch or a changed /cd before
-    /// startup input can reach the shell. The key stays inside the host.
     pub(crate) async fn with_terminal_directory<T>(
         &self,
         expected_workspace: &str,
         chat: Option<TerminalChat>,
         run: impl FnOnce(&Path, &str, &Arc<Runtime>) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.with_terminal_launch(expected_workspace, chat, |path, owner, project, _| {
+            run(path, owner, project)
+        })
+        .await
+    }
+
+    /// Capture and use the display under the same lock. Repeating the checks
+    /// at attach rejects an intervening chat switch or a changed /cd before
+    /// startup input can reach the shell. The key stays inside the host.
+    pub(crate) async fn with_terminal_launch<T>(
+        &self,
+        expected_workspace: &str,
+        chat: Option<TerminalChat>,
+        run: impl FnOnce(&Path, &str, &Arc<Runtime>, &Arc<()>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let state = self.inner.lock().await;
         if state.retired || state.display_switching || state.transitioning {
             return Err(CHANGED.into());
         }
         let runtime = state.runtime.as_ref().ok_or(CHANGED)?;
+        if state.open_in_root.is_some() {
+            state.check_local_root(runtime)?;
+        }
         let workspace = checked_terminal_cwd(&runtime.workspace_root, expected_workspace, None)?;
         // Reject a workspace directory replaced by a link, including a
         // draft without a session-scoped directory to validate.
@@ -39,7 +54,12 @@ impl AppRuntime {
         }
         let (Some(expected), Some(display)) = (&chat, &state.session) else {
             return if chat.is_none() && state.session.is_none() {
-                run(&runtime.workspace_root, expected_workspace, runtime)
+                run(
+                    &runtime.workspace_root,
+                    expected_workspace,
+                    runtime,
+                    &state.terminal_visit,
+                )
             } else {
                 Err(CHANGED.into())
             };
@@ -73,7 +93,53 @@ impl AppRuntime {
             &cwd,
         ))
         .map_err(|_| UNAVAILABLE)?;
-        run(&cwd, &owner, runtime)
+        run(&cwd, &owner, runtime, &state.terminal_visit)
+    }
+
+    /// Bind input to this visit without doing filesystem work on each
+    /// keystroke or holding the application lock across blocking PTY I/O.
+    pub(crate) async fn check_terminal_visit(
+        &self,
+        terminals: &TerminalManager,
+        id: &str,
+    ) -> Result<(), String> {
+        let state = self.inner.lock().await;
+        if state.retired
+            || state.transitioning
+            || state.display_switching
+            || state.runtime.is_none()
+            || !terminals.in_visit(id, &state.terminal_visit)
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn resume_terminals(
+        &self,
+        terminals: &TerminalManager,
+        workspace: &str,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>, String> {
+        if ids.is_empty()
+            || ids.len() > opencode_tools::terminal::DEFAULT_MAX_SESSIONS
+            || ids.iter().enumerate().any(|(i, id)| {
+                id.len() != 36 || uuid::Uuid::parse_str(id).is_err() || ids[..i].contains(id)
+            })
+        {
+            return Err(CHANGED.into());
+        }
+        let state = self.inner.lock().await;
+        let runtime = state.open_in_runtime(workspace).ok_or(CHANGED)?;
+        state.check_local_root(runtime)?;
+        Ok(ids
+            .into_iter()
+            .filter(|id| {
+                terminals.resume_workspace_scope(id, runtime, &state.terminal_visit, |cwd| {
+                    terminal_stamp(&runtime.workspace_root, cwd)
+                })
+            })
+            .collect())
     }
 
     async fn terminal_project(&self) -> Result<Arc<Runtime>, String> {
@@ -104,4 +170,23 @@ impl AppRuntime {
         }
         Ok(file)
     }
+}
+
+/// A directory name alone is not an identity. Never probe an old directory
+/// outside this root. Require both original folders, including the exact
+/// project path even if the shell started under a nested checkout.
+pub(crate) fn terminal_stamp(root: &Path, cwd: &Path) -> Option<String> {
+    if !cwd.starts_with(root)
+        || super::canonicalize_workspace(root).ok()? != root
+        || super::canonicalize_workspace(cwd).ok()? != cwd
+    {
+        return None;
+    }
+    serde_json::to_string(&(
+        root,
+        crate::file_identity::stamp(root, true, true)?,
+        cwd,
+        crate::file_identity::stamp(cwd, true, true)?,
+    ))
+    .ok()
 }

@@ -839,9 +839,34 @@ it('ends the selected snapshot before a final line touched only at its start', a
   expect(bridge.read).toHaveBeenCalledTimes(2);
 });
 
+async function holdWatchDuring(open: () => Promise<void>) {
+  // Hold just the watcher's debounce. Replacing the global timer can
+  // strand a pending jsdom render and prevent later focus frames.
+  const scheduled = new Map<number, { run: () => void; ms: number }>();
+  let serial = 0;
+  const create = workspaceWatch.createWorkspaceWatchScheduler;
+  const watch = vi.spyOn(workspaceWatch, 'createWorkspaceWatchScheduler').mockImplementation(options => create({
+    ...options,
+    timers: {
+      setTimeout(run, ms) {
+        const id = ++serial;
+        scheduled.set(id, { run, ms });
+        return id;
+      },
+      clearTimeout(id) { scheduled.delete(id); },
+    },
+  }));
+  try {
+    await open();
+    return scheduled;
+  } finally {
+    watch.mockRestore();
+  }
+}
+
 it.each(['bytes', 'revision', 'unverified', 'truncated', 'watch', 'outside', 'ambiguous'])(
   'drops a snapshot selection on %s without retrying or attaching stale lines', async reason => {
-    await displaySnapshot();
+    const scheduled = reason === 'watch' ? await holdWatchDuring(() => displaySnapshot()) : await displaySnapshot();
     const { first, last, selection } = selectSnapshot();
     if (reason === 'outside') {
       selection.setBaseAndExtent(first, 1, container.querySelector('.source-snapshot-title')!, 0);
@@ -851,7 +876,10 @@ it.each(['bytes', 'revision', 'unverified', 'truncated', 'watch', 'outside', 'am
     let finish!: (file: WorkspaceFileContent) => void;
     bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>(resolve => { finish = resolve; }));
     await activate(openSnapshot);
-    if (reason === 'watch') await changeSource(snapPath);
+    if (scheduled) {
+      await changeSource(snapPath);
+      expect([...scheduled.values()].some(timer => timer.ms === workspaceWatch.FILE_VIEWER_WATCH_DEBOUNCE_MS)).toBe(true);
+    }
     const file = source(snapPath);
     await act(async () => finish({
       ...file,
@@ -865,6 +893,47 @@ it.each(['bytes', 'revision', 'unverified', 'truncated', 'watch', 'outside', 'am
     expect(container.querySelector('.file-viewer-line[data-selected], .composer-quote, [data-source-editor]')).toBeNull();
     expect(bridge.read).toHaveBeenCalledTimes(2);
     expect(bridge.invoke.mock.calls.some(([name]) => name === 'list_workspace_tree' || name === 'send_prompt')).toBe(false);
+  },
+);
+
+it.each(['before', 'after'])(
+  'keeps a watcher refresh that finishes %s a pending snapshot read without restoring stale lines', async order => {
+    const scheduled = await holdWatchDuring(() => displaySnapshot());
+    selectSnapshot();
+    let finish!: (file: WorkspaceFileContent) => void;
+    bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>(resolve => { finish = resolve; }));
+    await activate(openSnapshot);
+    await changeSource(snapPath);
+    expect(bridge.read).toHaveBeenCalledTimes(2);
+    const original = { ...source(snapPath), copy_ticket: snapshotTicket };
+    const firstRead = () => act(async () => finish(original));
+    if (order === 'after') {
+      await firstRead();
+      expect(linkedRows()).toEqual([]);
+      expect(bridge.read).toHaveBeenCalledTimes(2);
+    }
+    // An independent, debounced auto-refresh is allowed to read again.
+    // Even a replacement with identical size and mtime must win.
+    bridge.read.mockResolvedValueOnce({ ...original, content: 'one\nsix\nthree\n' });
+    await act(async () => {
+      for (const [id, timer] of [...scheduled]) {
+        if (timer.ms === workspaceWatch.FILE_VIEWER_WATCH_DEBOUNCE_MS && scheduled.delete(id)) timer.run();
+      }
+    });
+    const assertFresh = () => {
+      const code = container.querySelector('.file-viewer-panel .file-viewer-code');
+      expect(code?.textContent).toContain('six');
+      expect(code?.textContent).not.toContain('two');
+      expect(linkedRows()).toEqual([]);
+      expect(container.querySelector('.file-viewer-line[data-selected], .composer-quote, [data-source-editor]')).toBeNull();
+      expect(bridge.read).toHaveBeenCalledTimes(3);
+      expect(bridge.invoke.mock.calls.some(([name]) => name === 'list_workspace_tree' || name === 'send_prompt')).toBe(false);
+    };
+    assertFresh();
+    if (order === 'before') {
+      await firstRead();
+      assertFresh();
+    }
   },
 );
 
@@ -907,27 +976,7 @@ it('rejects a snapshot request when the file changed during its read, then permi
   const valid = () => ({ ...source(snapPath), copy_ticket: snapshotTicket });
   let resolve!: (file: WorkspaceFileContent) => void;
   bridge.read.mockImplementationOnce(() => new Promise<WorkspaceFileContent>(done => { resolve = done; }));
-  // Hold just the watcher's debounce. Replacing the global timer can
-  // strand a pending jsdom render and prevent later focus frames.
-  const scheduled = new Map<number, { run: () => void; ms: number }>();
-  let serial = 0;
-  const create = workspaceWatch.createWorkspaceWatchScheduler;
-  const watch = vi.spyOn(workspaceWatch, 'createWorkspaceWatchScheduler').mockImplementation(options => create({
-    ...options,
-    timers: {
-      setTimeout(run, ms) {
-        const id = ++serial;
-        scheduled.set(id, { run, ms });
-        return id;
-      },
-      clearTimeout(id) { scheduled.delete(id); },
-    },
-  }));
-  try {
-    await mount('[Source](src/lines.rs)');
-  } finally {
-    watch.mockRestore();
-  }
+  const scheduled = await holdWatchDuring(() => mount('[Source](src/lines.rs)'));
   await activate(link);
   await changeSource(snapPath);
   expect([...scheduled.values()].some(timer => timer.ms === workspaceWatch.FILE_VIEWER_WATCH_DEBOUNCE_MS)).toBe(true);

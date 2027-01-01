@@ -171,8 +171,19 @@ export function FindBar({
       const height = port.height ? Math.floor(port.height / scale) : viewport.clientHeight;
       const top = choice.height ? Math.floor((choice.top - port.top) / scale) : item.offsetTop - viewport.scrollTop;
       const bottom = choice.height ? Math.ceil((choice.bottom - port.top) / scale) : top + item.offsetHeight;
-      if (bottom - top > height) viewport.scrollTop += (top + bottom - height) / 2;
-      else if (top < 0) viewport.scrollTop += top;
+      if (bottom - top > height) {
+        // A wrapped snippet may be taller than the list. Keep it centered
+        // where possible, with the match (or its first line) in view.
+        let delta = (top + bottom - height) / 2;
+        const mark = item.querySelector('mark')?.getBoundingClientRect();
+        if (mark?.height) {
+          const start = (mark.top - port.top) / scale;
+          const end = (mark.bottom - port.top) / scale;
+          delta = mark.height > height * scale ? Math.round(start)
+            : Math.min(Math.floor(start), Math.max(Math.ceil(end) - height, delta));
+        }
+        viewport.scrollTop += delta;
+      } else if (top < 0) viewport.scrollTop += top;
       else if (bottom > height) viewport.scrollTop += bottom - height;
     };
     layout();

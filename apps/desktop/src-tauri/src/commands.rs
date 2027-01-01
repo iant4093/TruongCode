@@ -366,6 +366,19 @@ pub(crate) async fn prepare_aside(
 }
 
 #[tauri::command]
+pub(crate) async fn prepare_aside_selection(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: uuid::Uuid,
+    target: crate::app::aside::Target,
+    question: String,
+    selection: crate::app::aside::Selection,
+) -> Result<crate::app::aside::Preview, String> {
+    state
+        .prepare_aside_selection(request_id, target, question, selection)
+        .await
+}
+
+#[tauri::command]
 pub(crate) async fn prepare_aside_lookup(
     state: State<'_, Arc<AppRuntime>>,
     request_id: uuid::Uuid,

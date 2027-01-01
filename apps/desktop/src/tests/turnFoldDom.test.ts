@@ -42,6 +42,22 @@ it('keeps Read more below the folded prompt and sticks only Show less while expa
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(getComputedStyle(toggle).position).toBe('sticky');
     expect(message.textContent).toBe(text);
+
+    // jsdom cannot size containers. Apply just the matching shell rules
+    // while the real expanded prompt and its focused toggle stay mounted.
+    const base = styles.match(/^\.turn-fold-toggle[^\n{}]*\{[^}]*\}/gm)?.join('\n') ?? '';
+    const sizes = [...styles.matchAll(/^@container workbench-shell \(max-width: (\d+)px\) \{([\s\S]*?)^\}/gm)];
+    container.className = 'workbench-scroll';
+    for (const [width, position] of [[104, 'static'], [160, 'static'], [161, 'sticky'], [680, 'sticky']] as const) {
+      style.textContent = base + '\n' + sizes
+        .filter(([, max, rules]) => width <= Number(max) && rules.includes('.turn-fold-toggle'))
+        .map(([, , rules]) => rules).join('\n');
+      expect(getComputedStyle(toggle).position).toBe(position);
+      expect(getComputedStyle(toggle).marginInline).toBe(position === 'static' ? '-6px' : '0px');
+      expect(document.activeElement).toBe(toggle);
+      expect(toggle.getAttribute('aria-expanded')).toBe('true');
+      expect(message.textContent).toBe(text);
+    }
     act(() => toggle.click());
     expect(document.activeElement).toBe(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('false');

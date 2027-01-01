@@ -32,12 +32,101 @@ it('prefers a readable fragment or another visible hit when the search bar cover
   expect(findHitPosition(rects(line(52)), view, new DOMRect(0, 50, 90, 100), bar)).toBe('visible');
 });
 
+async function workbenchStyles() {
+  const { readFileSync } = await import('node:fs' as string) as { readFileSync(path: string, encoding: 'utf8'): string };
+  const { resolve } = await import('node:path' as string) as { resolve(...parts: string[]): string };
+  return readFileSync(resolve(expect.getState().testPath!, '../../styles/workbench.css'), 'utf8');
+}
+
+it('keeps Jump at the trailing edge on short screens and out of the Find input at high zoom', async () => {
+  // jsdom does not measure containers. Apply the real size overrides for
+  // the chat area left by a sidebar at 100% and 120% in a 352×384 window.
+  const css = await workbenchStyles();
+  const style = document.createElement('style');
+  const rules = [...css.matchAll(/^@container workbench-shell ([^{]+) \{([\s\S]*?)^\}/gm)];
+  function resize(width: number, height: number) {
+    style.textContent = rules.filter(([, query, body]) => {
+      const caps = [...query.matchAll(/max-(width|height): (\d+)px/g)]
+        .map(([, axis, bound]) => (axis === 'width' ? width : height) <= Number(bound));
+      return caps.length && /jump-latest|composer-staged|session-panel-header/.test(body) &&
+        (query.includes(' or ') ? caps.some(Boolean) : caps.every(Boolean));
+    }).map(([, , body]) => body).join('\n');
+  }
+  const shell = document.createElement('div');
+  shell.className = 'workbench-shell';
+  shell.innerHTML = '<header class="session-panel-header"></header>' +
+    '<div class="workbench-scroll-wrap"><div class="workbench-scroll"></div><button class="jump-latest"></button></div>' +
+    '<section class="composer-stage"><div class="composer-dock"><div class="composer-card">' +
+    '<div class="composer-staged"><div class="composer-attachments"></div></div><textarea class="composer-input"></textarea>' +
+    '<div class="composer-toolbar"><button class="composer-plus"></button><div class="composer-actions">' +
+    '<button class="composer-stop"></button></div></div></div></div></section>';
+  document.head.append(style);
+  document.body.append(shell);
+  const node = (selector: string) => shell.querySelector<HTMLElement>(selector)!;
+  const computed = (selector: string) => getComputedStyle(node(selector));
+  try {
+    resize(162, 296);
+    expect(computed('.jump-latest').width).toBe('26px');
+    expect(computed('.jump-latest').insetInlineEnd).toBe('4px');
+    expect(computed('.session-panel-header').minHeight).toBe('34px');
+    expect(computed('.composer-staged').minHeight).toBe('28px');
+    resize(104, 233);
+    const wrap = node('.workbench-scroll-wrap');
+    wrap.dataset.sessionFind = 'true';
+    wrap.insertAdjacentHTML('afterbegin', '<div class="session-find-bar"><input class="find-input"></div>');
+    expect(computed('.session-find-bar').width).toBe('100%');
+    expect(computed('.jump-latest').width).toBe('24px');
+    expect(computed('.find-input').width).toBe('calc(100% - 28px)');
+    expect(computed('.composer-stop').height).toBe('24px');
+    expect(computed('.composer-input').maxHeight).toBe('27px');
+    for (const height of [380, 381, 520]) {
+      resize(184, height);
+      expect(computed('.session-find-bar').width).toBe('100%');
+      expect(computed('.find-input').width).toBe('calc(100% - 28px)');
+      expect(computed('.jump-latest').insetInlineEnd).toBe('3px');
+      expect(computed('.composer-stop').height).not.toBe('24px');
+      expect(computed('.composer-input').maxHeight).not.toBe('27px');
+    }
+    resize(185, 520);
+    expect(computed('.session-find-bar').width).not.toBe('100%');
+    expect(computed('.jump-latest').width).toBe('30px');
+    expect(computed('.jump-latest').insetInlineEnd).not.toBe('4px');
+    resize(305, 520);
+    expect(computed('.jump-latest').width).toBe('30px');
+    expect(computed('.jump-latest').insetInlineEnd).not.toBe('4px');
+    node('.session-find-bar').remove();
+    delete wrap.dataset.sessionFind;
+    resize(104, 233);
+    expect(computed('.composer-input').maxHeight).toBe('48px');
+    resize(104, 480);
+    expect(computed('.jump-latest').width).toBe('26px');
+    shell.insertAdjacentHTML('beforeend', '<section class="new-thread-stage">' +
+      '<div class="session-find-bar"><input class="find-input"></div></section>');
+    expect(computed('.new-thread-stage .find-input').width).not.toBe('calc(100% - 28px)');
+    resize(185, 380);
+    expect(computed('.jump-latest').width).toBe('26px');
+    resize(185, 381);
+    expect(computed('.jump-latest').width).not.toBe('26px');
+    for (const width of [185, 205, 304, 305, 328, 329]) {
+      resize(width, 520);
+      const jump = computed('.jump-latest');
+      expect(jump.width === '30px').toBe(width <= 304);
+      expect(jump.fontSize === '0px').toBe(width <= 304);
+      expect(jump.insetInlineEnd === '4px').toBe(width <= 328);
+    }
+    resize(1172, 780);
+    expect(computed('.jump-latest').width).not.toBe('26px');
+    expect(computed('.composer-stop').height).not.toBe('24px');
+  } finally {
+    shell.remove();
+    style.remove();
+  }
+});
+
 it('reserves the Find row above the scrollport and keeps Jump to latest clear of hits', async () => {
   // Vitest stubs CSS imports. Use the real transcript rules, excluding
   // unrelated and container-specific overrides that jsdom cannot measure.
-  const { readFileSync } = await import('node:fs' as string) as { readFileSync(path: string, encoding: 'utf8'): string };
-  const { resolve } = await import('node:path' as string) as { resolve(...parts: string[]): string };
-  const css = readFileSync(resolve(expect.getState().testPath!, '../../styles/workbench.css'), 'utf8');
+  const css = await workbenchStyles();
   const style = document.createElement('style');
   // A child :has() on the new bar forces WebKit to revisit every
   // message. The workbench supplies the same open state on the wrapper.
@@ -75,6 +164,7 @@ it('reserves the Find row above the scrollport and keeps Jump to latest clear of
   document.body.append(wrap);
   try {
     const normal = getComputedStyle(jump).inset;
+    expect(getComputedStyle(jump).insetInlineEnd).toBe('24px');
     closed();
     wrap.dataset.sessionFind = 'true';
     scroll.before(bar);
@@ -86,12 +176,57 @@ it('reserves the Find row above the scrollport and keeps Jump to latest clear of
     expect(getComputedStyle(bar).position).toBe('relative');
     expect(getComputedStyle(bar).flexShrink).toBe('0');
     expect(getComputedStyle(jump).inset).toMatch(/^\d+px auto auto \d+px$/);
+    expect(getComputedStyle(jump).insetInline).toBe('10px auto');
+    expect(getComputedStyle(bar).marginInlineEnd).toBe('12px');
     bar.remove();
     delete wrap.dataset.sessionFind;
     closed();
     expect(getComputedStyle(jump).inset).toBe(normal);
     expect(getComputedStyle(wrap).flexDirection).not.toBe('column');
   } finally {
+    wrap.remove();
+    style.remove();
+  }
+});
+
+it('gives the preview number and slider their own row before the paging buttons overlap them', async () => {
+  const css = await workbenchStyles();
+  const style = document.createElement('style');
+  const base = css.match(/^\.find-preview-[^\n{}]*\{[^}]*\}/gm)?.join('\n') ?? '';
+  const sizes = [...css.matchAll(/^@container workbench-shell \(max-width: (\d+)px\) \{([\s\S]*?)^\}/gm)];
+  const wrap = document.createElement('div');
+  wrap.className = 'workbench-scroll-wrap';
+  document.head.append(style);
+  document.body.append(wrap);
+  const root = createRoot(wrap);
+  const input = createRef<HTMLInputElement>();
+  const change = vi.fn();
+  try {
+    const previews = Array.from({ length: 7 }, (_, index) => ({
+      source: 'Reply' as const, before: '', match: 'query', after: '', index,
+    }));
+    act(() => root.render(createElement(FindBar, {
+      query: 'query', current: 5, total: 42, previews, inputRef: input,
+      onQueryChange: change, onNext: change, onPrevious: change, onClose: change, onBrowse: change, onPick: change,
+    })));
+    act(() => wrap.querySelector<HTMLButtonElement>('.find-preview-trigger')!.click());
+    const computed = (selector: string) => getComputedStyle(wrap.querySelector<HTMLElement>(selector)!);
+    for (const width of [104, 184, 185, 240, 280, 281, 680]) {
+      style.textContent = base + '\n' + sizes
+        .filter(([, max, rules]) => width <= Number(max) && rules.includes('.find-preview-'))
+        .map(([, , rules]) => rules).join('\n');
+      expect(computed('.find-preview-pages').gridTemplateColumns).toBe(width <= 280
+        ? 'repeat(4, minmax(0px, 1fr))' : 'auto auto minmax(0px, 1fr) auto auto');
+      if (width <= 280) {
+        expect(computed('.find-preview-position').gridArea).toBe('1 / 1 / 2 / -1');
+        expect(computed('.find-preview-pages .find-button').width).toBe('min(100%, 40px)');
+      }
+      expect(computed('.find-preview-range').minWidth).toBe(width <= 280 ? '44px' : '36px');
+      expect(document.activeElement).toBe(input.current);
+    }
+    expect(change).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
     wrap.remove();
     style.remove();
   }

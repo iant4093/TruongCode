@@ -351,6 +351,8 @@ async fn workers_request_stops_only_a_visible_background_child_and_parent_collec
     ctrl(&mut host, 'd').await;
     let review = screen(&mut host);
     assert!(review.contains("Stop this background worker?") && review.contains(&id.to_string()));
+    assert_eq!(panel(&host).row().unwrap().mode, AgentMode::Explore);
+    assert!(!review.contains("helpers this worker runs"), "{review}");
     let stale = host.state.handle_key(
         KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
         Instant::now(),
@@ -385,6 +387,153 @@ async fn workers_request_stops_only_a_visible_background_child_and_parent_collec
     assert_eq!(host.session_id, parent);
     assert_eq!(provider.turn_requests().len(), 3);
     provider.shutdown();
+}
+
+// Hold a real nested Explore request so that both the root's direct
+// Build worker and the helper are active during the stop review.
+struct Delegate;
+
+#[async_trait::async_trait]
+impl Provider for Delegate {
+    fn name(&self) -> &str {
+        "fixture"
+    }
+
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        use opencode_core::StreamChunk;
+        assert!(request.tools.iter().any(|tool| tool.name == "subagent"));
+        Ok(Box::pin(futures::stream::iter([
+            Ok(StreamChunk::ToolCallStart {
+                call_id: "nested".into(),
+                name: "subagent".into(),
+            }),
+            Ok(StreamChunk::ToolCallArgsDelta {
+                call_id: "nested".into(),
+                delta: r#"{"agent":"explore","prompt":"private nested work"}"#.into(),
+            }),
+            Ok(StreamChunk::Done {
+                stop_reason: "tool_use".into(),
+            }),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn stopping_a_folded_build_worker_warns_about_the_running_helper_in_both_layouts() {
+    for mini in [false, true] {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "launch",
+                "subagent",
+                &json!({
+                    "agent": "general",
+                    "thread": "private-branch",
+                    "prompt": "private direct work",
+                    "background": true,
+                    "allow_writes": true,
+                }),
+            ),
+            tool_use_sse(
+                "wait",
+                "subagent",
+                &json!({"thread":"private-branch","action":"wait"}),
+            ),
+            text_sse("parent still running"),
+        ])
+        .await;
+        let f = TuiFixture::new(&provider.base_url);
+        f.write_global_config("[permissions]\nsubagent=\"allow\"\n");
+        let mut options = f.options();
+        options.mini_replay = mini.then_some(3);
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let mut host = Host::new(runtime, options).unwrap();
+        let root = host.session_id;
+        let cfg = host.runner.config();
+        let helper = Arc::new(Blocked::default());
+        let runner = AgentRunner::new(
+            AgentRunnerConfig::new(
+                root,
+                cfg.provider.clone(),
+                cfg.model.clone(),
+                "",
+                cfg.store.clone(),
+            )
+            .with_workspace(cfg.workspace_root.clone(), cfg.working_dir.clone())
+            .with_events(cfg.events.clone())
+            .with_permission_requester(cfg.permission_requester.clone())
+            .with_general_subagent(SubagentConfig::new(Arc::new(Delegate), cfg.model.clone()))
+            .with_subagent(SubagentConfig::new(helper.clone(), cfg.model.clone())),
+        )
+        .with_subagent_depth(2);
+        host.runner = runner.clone();
+        submit_draft(&mut host, "work on the plan").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            helper.0.notified().await;
+            while provider.turn_requests().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        host.drain_events();
+        palette(&mut host).await;
+        let top = panel(&host).row().unwrap();
+        assert_eq!(top.mode, AgentMode::Build);
+        assert!(top.active && top.cancel);
+        let id = top.id;
+        let nested = panel(&host)
+            .rows
+            .iter()
+            .find(|r| r.parent == Some(id))
+            .unwrap();
+        assert!(nested.active && !nested.cancel);
+        let leaf = nested.id;
+        let small = |host: &mut Host| fork_picker::draw(host, 64, 14);
+        assert!(small(&mut host).contains("Space Fold 1"));
+        key(&mut host, KeyCode::Char(' ')).await;
+        assert!(small(&mut host).contains("1 hidden"));
+        ctrl(&mut host, 'd').await;
+        assert_eq!(panel(&host).confirm, Some(id));
+        let frame = small(&mut host);
+        for expected in [
+            "Stop this background worker?",
+            &id.to_string(),
+            "Unfinished work may be lost. The parent continues.",
+            "Any helpers this worker runs also stop, even if folded.",
+            "Ctrl+Y  Request stop",
+            "Esc  Back",
+        ] {
+            assert!(frame.contains(expected), "{expected}: {frame}");
+        }
+        for hidden in [
+            &leaf.to_string(),
+            "private direct work",
+            "private nested work",
+            "private-branch",
+        ] {
+            assert!(!frame.contains(hidden), "{hidden}: {frame}");
+        }
+        key(&mut host, KeyCode::Esc).await;
+        assert!(panel(&host).confirm.is_none());
+        assert!(runner.is_active_child(id) && runner.is_active_child(leaf));
+        assert!(small(&mut host).contains("1 hidden"));
+        ctrl(&mut host, 'd').await;
+        ctrl(&mut host, 'y').await;
+        assert!(runner.is_active_child(leaf));
+        small(&mut host);
+        ctrl(&mut host, 'd').await;
+        assert!(screen(&mut host).contains("Any helpers this worker runs"));
+        ctrl(&mut host, 'y').await;
+        assert!(!runner.is_cancelled());
+        assert_eq!(
+            next_turn(&mut host).await.final_text.as_deref(),
+            Some("parent still running")
+        );
+        assert!(!runner.is_active_child(id) && !runner.is_active_child(leaf));
+        assert_eq!(host.session_id, root);
+        assert_eq!(provider.turn_requests().len(), 3);
+        provider.shutdown();
+    }
 }
 
 #[tokio::test]

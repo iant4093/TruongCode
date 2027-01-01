@@ -24,7 +24,7 @@ struct Owner {
     mini: Option<usize>,
     active: bool,
     mouse: bool,
-    filter_revision: u64,
+    list_revision: u64,
     details: Option<(Uuid, Option<usize>, usize)>,
     screen: Size,
     chat: Rect,
@@ -61,7 +61,7 @@ impl Owner {
             mini: state.mini_replay,
             active: menu.active,
             mouse: state.view.mouse_capture,
-            filter_revision: menu.filter_revision(),
+            list_revision: menu.list_revision,
             details: menu
                 .details
                 .as_ref()
@@ -107,6 +107,7 @@ pub(in crate::tui) struct Frame {
     owner: Owner,
     selected: usize,
     pub(in crate::tui) selected_id: Option<Uuid>,
+    pub(in crate::tui) branch: Option<(bool, usize)>,
     cells: Vec<(Rect, usize, Row)>,
 }
 
@@ -124,6 +125,7 @@ impl Frame {
             owner: Owner::capture(state, menu, screen, panel)?,
             selected: menu.selected,
             selected_id: None,
+            branch: None,
             cells: Vec::new(),
         }))
     }
@@ -155,6 +157,20 @@ impl Frame {
             })
     }
 
+    // In addition to the owner and full selected ID, require the whole
+    // parent row and the same operation and count in the painted title.
+    pub(in crate::tui) fn reviewed_branch(menu: &Menu) -> bool {
+        let Some(frame) = menu.pointer.frame.as_deref() else {
+            return false;
+        };
+        frame.branch.is_some()
+            && frame.cells.iter().any(|(_, index, row)| {
+                *index == menu.selected
+                    && frame.selected_id == Some(row.id)
+                    && frame.branch == menu.branch(row.id)
+            })
+    }
+
     fn hit(&self, point: Position) -> Option<Choice> {
         let (_, index, row) = self
             .cells
@@ -183,7 +199,7 @@ impl fmt::Debug for Pointer {
 }
 
 impl Pointer {
-    pub(in crate::tui) fn wait_for_filter(&mut self) {
+    pub(in crate::tui) fn wait_for_list(&mut self) {
         self.waiting = true;
     }
 

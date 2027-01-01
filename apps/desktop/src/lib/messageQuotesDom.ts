@@ -7,6 +7,7 @@
 // reads the DOM and is covered by jsdom tests + Playwright QA.
 
 import { reviewRangeDetail, type ReviewChunk } from './reviewQuoteRange';
+import type { TurnView } from './ledger';
 import {
   activateCommentOffer, liveCommentOffer, selectionComment, type CommentOffer,
 } from './reviewSelectionComment';
@@ -25,6 +26,46 @@ export interface SelectionQuote extends QuoteDraft {
   text: string;
   /** Last visible line rect of the selection (viewport coords); null without layout. */
   rect: QuoteAnchorRect | null;
+}
+
+// React can reuse the same nodes for a fresh transcript. Keep the existing
+// turn identity off the DOM and out of any quote subsequently added to chat.
+const transcriptOwners = new WeakMap<Element, { key: string; turn: TurnView }>();
+export function bindTranscriptOwner(article: HTMLElement, key: string, turn: TurnView) {
+  transcriptOwners.set(article, { key, turn });
+}
+
+const transcriptRanges = new WeakMap<QuoteDraft, {
+  article: Element; container: Element; owner?: string; turn?: TurnView;
+  anchor: Node; from: number; focus: Node; to: number; raw: string;
+}>();
+
+export function sameTranscriptSelection(before: QuoteDraft, after: QuoteDraft): boolean {
+  const a = transcriptRanges.get(before);
+  const b = transcriptRanges.get(after);
+  if (!a || !b || a.article !== b.article || a.container !== b.container || a.owner !== b.owner ||
+      a.anchor !== b.anchor || a.from !== b.from || a.focus !== b.focus || a.to !== b.to ||
+      a.raw !== b.raw || before.role !== after.role || before.turnId !== after.turnId ||
+      before.messageId !== after.messageId) return false;
+  if (a.turn === b.turn) return true;
+  // Appending a live delta does not replace the prompt or an unchanged
+  // passage in the same streaming reply. A new persisted row does.
+  return !!a.turn?.request && a.turn.request === b.turn?.request &&
+    (before.role === 'user' || (a.turn.status === 'streaming' && b.turn.status === 'streaming'));
+}
+
+/** Verify the original selection synchronously, before selectionchange or
+ * a scheduled popover update can catch up with the latest gesture. */
+export function currentTranscriptSelection(captured: QuoteDraft) {
+  const current = resolveQuoteSelection();
+  if (!current || !sameTranscriptSelection(captured, current)) return;
+  const proof = transcriptRanges.get(current)!;
+  if (!proof.article.isConnected || [proof.anchor, proof.focus].some(node => {
+    const el = elementForNode(node);
+    return !el || el.closest('[hidden], [inert], [aria-hidden="true"]') ||
+      el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false;
+  })) return;
+  return proof;
 }
 
 /** Which message zone a right-click target belongs to (for Quote message). */
@@ -123,8 +164,9 @@ export function resolveQuoteSelection(
         ? window.getSelection()
         : null
       : selectionArg;
-  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
-  const text = normalizeQuoteText(selection.toString());
+  if (!selection || selection.rangeCount !== 1 || selection.isCollapsed || !selection.anchorNode || !selection.focusNode) return null;
+  const raw = selection.toString();
+  const text = normalizeQuoteText(raw);
   if (text.length === 0) return null;
   const anchor = resolveQuoteAnchor(elementForNode(selection.anchorNode));
   const focus = resolveQuoteAnchor(elementForNode(selection.focusNode));
@@ -137,13 +179,20 @@ export function resolveQuoteSelection(
   } catch {
     rect = null;
   }
-  return {
+  const quote: SelectionQuote = {
     role: anchor.role,
     text,
     turnId: anchor.turnId,
     messageId: anchor.messageId,
     rect,
   };
+  const article = anchor.container.closest('.turn')!;
+  const owner = transcriptOwners.get(article);
+  transcriptRanges.set(quote, {
+    article, container: anchor.container, owner: owner?.key, turn: owner?.turn,
+    anchor: selection.anchorNode, from: selection.anchorOffset, focus: selection.focusNode, to: selection.focusOffset, raw,
+  });
+  return quote;
 }
 
 /**

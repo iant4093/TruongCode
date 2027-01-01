@@ -483,6 +483,18 @@ describe('messageMenuSections', () => {
 });
 
 describe('T46 message menu quote rows', () => {
+  it('offers a separate question only alongside an eligible selection', () => {
+    const options = { messageText: 'Answer', selectionText: 'word', codeText: '', hasContent: true };
+    const quote = { messageText: 'Answer', selectionText: 'word', askOnSide: true };
+    const selected = messageMenuSections({ ...options, quote });
+    expect(ids(selected)).toEqual(['copy-message', 'copy-selection', 'quote-message', 'quote-selection',
+      'ask-on-side', 'select-all']);
+    expect(item(selected, 'ask-on-side')?.label).toBe('Ask on the side');
+    for (const changed of [{ ...quote, askOnSide: false }, { ...quote, selectionText: '' }]) {
+      expect(item(messageMenuSections({ ...options, quote: changed }), 'ask-on-side')).toBeUndefined();
+    }
+  });
+
   it('adds Quote message and Quote selection after the copy rows and before Select all', () => {
     const sections = messageMenuSections({
       messageText: 'Full assistant answer',

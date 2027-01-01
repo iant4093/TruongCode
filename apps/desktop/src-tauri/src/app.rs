@@ -144,6 +144,7 @@ pub(crate) use session_delete::SessionDeleteRequest;
 pub(crate) mod stats;
 mod task_replay;
 mod terminal_launch;
+pub(crate) use terminal_launch::terminal_stamp;
 pub(crate) mod workers;
 mod worktree_create;
 pub(crate) mod worktree_open;
@@ -862,6 +863,8 @@ struct Inner {
     proposed_move: Option<session_control::CurrentMove>,
     draft_effort: Option<draft_picks::DraftEffort>,
     open_in_root: Option<String>,
+    // Kept through same-project chat/model changes, retired on navigation.
+    terminal_visit: Arc<()>,
     runtime: Option<Arc<Runtime>>,
     /// Displayed session (may differ from the running turn's session, T56).
     session: Option<SessionRecord>,
@@ -973,7 +976,16 @@ impl Inner {
         self.mcp_auth_overrides.clear();
         self.mcp_skill_reviews.clear();
         self.mcp_mention_review = None;
-        self.open_in_root = crate::file_identity::stamp(&runtime.workspace_root, true, true);
+        let root = crate::file_identity::stamp(&runtime.workspace_root, true, true);
+        if self.open_in_root != root
+            || self
+                .runtime
+                .as_ref()
+                .is_none_or(|old| old.workspace_root != runtime.workspace_root)
+        {
+            self.terminal_visit = Arc::new(());
+        }
+        self.open_in_root = root;
         self.runtime.replace(runtime)
     }
 
@@ -1035,6 +1047,7 @@ impl Inner {
             proposed_move: None,
             draft_effort: None,
             open_in_root: None,
+            terminal_visit: Arc::new(()),
             runtime: None,
             session: None,
             runner: None,

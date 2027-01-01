@@ -1,6 +1,9 @@
-import { useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { Check, Copy, X } from 'lucide-react';
-import { askAside, cancelAside, prepareAside, type AsideKey, type AsidePreview, type AsideThread } from '../contract';
+import {
+  askAside, cancelAside, prepareAside, prepareAsideSelection, type AsideKey, type AsidePreview, type AsideThread,
+} from '../contract';
+import { watchVisibility, windowVisible } from '../lib/visibility';
 import { copyToClipboard } from '../lib/clipboard';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import {
@@ -49,6 +52,7 @@ export function SideQuestionDialog(props: Props) {
 function QuestionSession({ session, current, onClose, beginDraft }: Props) {
   const { target } = session;
   const [question, setQuestion] = useState(session.question);
+  const [excerpt, setExcerpt] = useState(session.excerpt);
   const [include, setInclude] = useState(false);
   const [allowLookups, setAllowLookups] = useState(false);
   const [lookup, setLookup] = useState<LookupView | null>(null);
@@ -62,6 +66,8 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
   const [copy, setCopy] = useState<'idle' | 'ok' | 'failed'>('idle');
   const dialog = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
+  const literal = useRef<HTMLPreElement>(null);
+  const rates = useRef<HTMLParagraphElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
   const active = useRef<string | null>(null);
@@ -71,6 +77,33 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
   const error = questionError(question);
   const pending = phase.kind === 'asking' || phase.kind === 'preparing';
   const owns = () => mounted.current && current();
+  const expired = 'The selected message changed. Remove the excerpt or select it again.';
+  const available = !excerpt || excerpt.current();
+
+  function visible() {
+    const panel = dialog.current;
+    return panel?.isConnected && !panel.closest('[hidden],[inert],[aria-hidden="true"]') &&
+      panel.contains(document.activeElement) && windowVisible() && document.hasFocus() && !getContextMenuRequest();
+  }
+
+  function displayed(node: HTMLElement | null, text: string) {
+    return !!node && body.current?.contains(node) && node.childNodes.length === 1 &&
+      node.firstChild instanceof Text && node.textContent === text &&
+      !node.closest('[hidden],[inert],[aria-hidden="true"]') &&
+      node.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false;
+  }
+
+  function pressed(event: MouseEvent<HTMLButtonElement>) {
+    if (event.defaultPrevented || event.detail > 1 || event.altKey || event.metaKey || event.shiftKey || event.ctrlKey) return false;
+    // WebKit does not focus buttons on a pointer click.
+    event.currentTarget.focus({ preventScroll: true });
+    return true;
+  }
+
+  function guardPress(event: KeyboardEvent<HTMLButtonElement>) {
+    if (excerpt && (event.key === 'Enter' || event.key === ' ') && (event.repeat || event.nativeEvent.isComposing ||
+        event.keyCode === 229 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey)) event.preventDefault();
+  }
 
   function revoke() {
     const request = active.current;
@@ -123,6 +156,23 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
     return !!node && node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
   }
 
+  // A selection is granted for one foreground review only. Keeping the
+  // question editable does not carry the receipt over to a later request.
+  useLayoutEffect(() => {
+    if (!excerpt) return;
+    const invalidate = () => {
+      if (!active.current || !owns()) return;
+      const message = !excerpt.current() ? expired : sent.current
+        ? 'Review interrupted. A provider charge may still apply.' : 'Review interrupted. Check the request again.';
+      revoke();
+      setPhase({ kind: 'failed', message });
+    };
+    if (!available) invalidate();
+    const stop = watchVisibility(invalidate);
+    window.addEventListener('blur', invalidate);
+    return () => { stop(); window.removeEventListener('blur', invalidate); };
+  }, [excerpt, available]);
+
   useLayoutEffect(() => {
     const node = body.current;
     if (!node) return;
@@ -162,8 +212,10 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
     setPhase({ kind: 'edit' });
   }
 
-  async function review() {
+  async function review(event: MouseEvent<HTMLButtonElement>) {
     if (!owns() || active.current || !question.trim() || error || composing.current || getContextMenuRequest()) return;
+    if (excerpt && (!pressed(event) || !visible() || !excerpt.current() ||
+        include || allowLookups || source.current || history.length)) return;
     setCopy('idle');
     setReady(false);
     setAllowLookups(false);
@@ -191,12 +243,17 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
       return;
     }
     try {
-      const preview = await prepareAside(request, target, question, excerpts, thread);
+      const preview = excerpt
+        ? await prepareAsideSelection(request, target, question, excerpt.value)
+        : await prepareAside(request, target, question, excerpts, thread);
       if (!owns() || request !== active.current) {
         release(request);
         return;
       }
-      if (!validAsidePreview(preview, target, question, excerpts, previous)) throw new Error();
+      if (!validAsidePreview(preview, target, question, excerpts, previous, excerpt?.value) ||
+          (excerpt && (!visible() || !excerpt.current() || preview.review_id.toLowerCase() === request.toLowerCase()))) {
+        throw new Error();
+      }
       setPhase({ kind: 'review', preview });
     } catch (reason) {
       if (!owns() || request !== active.current) return;
@@ -205,9 +262,19 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
     }
   }
 
-  async function ask() {
+  async function ask(event: MouseEvent<HTMLButtonElement>) {
     const request = active.current;
     if (!request || sent.current || !owns() || phase.kind !== 'review' || !ready) return;
+    if (excerpt) {
+      if (!pressed(event)) return;
+      if (!excerpt.current() || !visible() || !readToEnd() || !displayed(literal.current, phase.preview.body) ||
+          !displayed(rates.current, reviewRates(phase.preview)) ||
+          !validAsidePreview(phase.preview, target, question, false, [], excerpt.value)) {
+        revoke();
+        setPhase({ kind: 'failed', message: 'This selection review is no longer current. Review the request again.' });
+        return;
+      }
+    }
     sent.current = true;
     setPhase({ kind: 'asking' });
     try {
@@ -216,9 +283,10 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
         release(request);
         return;
       }
-      if (!safeAsideAnswer(answer)) throw new Error();
+      if (!safeAsideAnswer(answer) || (excerpt && (!visible() || !excerpt.current()))) throw new Error();
       active.current = null;
       sent.current = false;
+      setExcerpt(undefined);
       const canFollow = phase.preview.exchanges !== undefined;
       source.current = canFollow
         ? { kind: 'follow', request_id: request, review_id: phase.preview.review_id }
@@ -309,11 +377,12 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
     <div className="modal-backdrop" onMouseDownCapture={blockRepeatedAction} onClickCapture={blockRepeatedAction}
       onMouseDown={event => { if (event.target === event.currentTarget && !pending) dismiss(); }}>
       <div role="dialog" aria-modal="true" aria-labelledby="aside-title"
-        ref={dialog} className="panel confirm-dialog side-question" data-aside={phase.kind}>
+        ref={dialog} className="panel confirm-dialog side-question" data-aside={phase.kind}
+        data-aside-selection={excerpt?.value.role}>
         <header>
           <h3 id="aside-title">{preview ? 'Review side question' :
             hasHistory && !answer ? 'Follow up' : 'Side question'}</h3>
-          {phase.kind === 'edit' && !hasHistory &&
+          {phase.kind === 'edit' && !hasHistory && !excerpt &&
             <button type="button" className="button" onClick={() => showLocal()}>Saved</button>}
           {canFollow && !clean && <button type="button" className="button" onClick={() => showLocal()}>
             {savedKey.current ? 'Review update' : 'Review save'}
@@ -329,7 +398,11 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
         </header>
         <div className="aside-body" ref={body} tabIndex={phase.kind === 'edit' ? -1 : 0}
           aria-label={answer ? 'Answer' : preview ? 'Request details' : 'Side question details'}
-          role="region" onScroll={() => { if (preview && readToEnd()) setReady(true); }}>
+          role="region" onScroll={() => {
+            if (!preview) return;
+            const end = readToEnd();
+            if (excerpt || end) setReady(end);
+          }}>
           {phase.kind === 'edit' && (
             <>
               <label htmlFor="aside-question">Ask {target.chat.model}</label>
@@ -341,33 +414,53 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
                 onCompositionEnd={() => { composing.current = false; }}
                 onChange={(event) => setQuestion(event.target.value)} />
               {error && <p className="aside-error" role="alert">{error}</p>}
-              <label className="aside-context">
-                <input type="checkbox" checked={include} onChange={(event) => setInclude(event.target.checked)} />
-                Include recent chat excerpts
-              </label>
-              <label className="aside-context">
-                <input type="checkbox" data-aside-lookups checked={allowLookups} aria-describedby="aside-privacy"
-                  onChange={event => setAllowLookups(event.target.checked)} />
-                Let the model suggest read-only lookups
-              </label>
-              <p id="aside-privacy">{allowLookups ? 'For this question only, review up to three workspace or web lookups. ' +
-                'You approve each read and each model request separately. Each model request may incur a charge.' :
-                'You’ll review the exact text before sending. No tools or attachments are used.'} This conversation stays
-                out of chat history. Closing discards unsaved exchanges.</p>
+              {excerpt ? (
+                <p id="aside-privacy">Only this question and the selected text go to the model.
+                  The excerpt stays out of saved questions and follow-ups. The answer may repeat it.</p>
+              ) : <>
+                <label className="aside-context">
+                  <input type="checkbox" checked={include} onChange={(event) => setInclude(event.target.checked)} />
+                  Include recent chat excerpts
+                </label>
+                <label className="aside-context">
+                  <input type="checkbox" data-aside-lookups checked={allowLookups} aria-describedby="aside-privacy"
+                    onChange={event => setAllowLookups(event.target.checked)} />
+                  Let the model suggest read-only lookups
+                </label>
+                <p id="aside-privacy">{allowLookups ? 'For this question only, review up to three workspace or web lookups. ' +
+                  'You approve each read and each model request separately. Each model request may incur a charge.' :
+                  'You’ll review the exact text before sending. No tools or attachments are used.'} This conversation stays
+                  out of chat history. Closing discards unsaved exchanges.</p>
+              </>}
               {hasHistory && <p>Follow-ups use recent questions and answers from this window.
                 You can continue for 15 minutes after each answer.</p>}
+            </>
+          )}
+          {excerpt && !pending && !preview && (
+            <>
+              <div className="aside-selection-heading">
+                <strong>{excerpt.value.role === 'user' ? 'From your message' : 'From the assistant reply'}</strong>
+                <button type="button" className="button" onClick={() => {
+                  if (!owns() || active.current || composing.current) return;
+                  setExcerpt(undefined);
+                  setPhase({ kind: 'edit' });
+                }}>Remove excerpt</button>
+              </div>
+              {available ? <pre dir="ltr" aria-label="Selected chat excerpt">{excerpt.value.text}</pre> :
+                phase.kind === 'edit' && <p className="aside-error" role="alert">{expired}</p>}
             </>
           )}
           {preview && (
             <>
               <strong>{preview.provider} · {preview.model}</strong>
               <p>Standard request · up to {preview.output_limit.toLocaleString()} output tokens</p>
-              <p>{reviewRates(preview)}</p>
+              <p ref={rates}>{reviewRates(preview)}</p>
               {hasHistory && <p>Includes {preview.exchanges} of {history.length} recent side
                 {history.length === 1 ? ' exchange' : ' exchanges'}.</p>}
-              <p>{preview.excerpts ? preview.excerpts + (preview.excerpts === 1 ? ' chat excerpt' : ' chat excerpts')
+              <p>{excerpt ? (excerpt.value.role === 'user' ? 'Selected text from your message' : 'Selected text from the assistant reply')
+                : preview.excerpts ? preview.excerpts + (preview.excerpts === 1 ? ' chat excerpt' : ' chat excerpts')
                 : hasHistory ? 'No main chat excerpts' : include ? 'No eligible excerpts. Only your question will be sent.' : 'Question only'}</p>
-              <pre aria-label="Exact text to send">{preview.body}</pre>
+              <pre ref={literal} dir={excerpt ? 'ltr' : undefined} aria-label="Exact text to send">{preview.body}</pre>
             </>
           )}
           {pending && <p role="status">{phase.kind === 'preparing' ? 'Preparing the review…' :
@@ -405,7 +498,8 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
           {hasHistory && (phase.kind === 'edit' || phase.kind === 'failed') &&
             <button type="button" className="button" onClick={() => editQuestion(true)}>Forget previous</button>}
           {phase.kind === 'edit' ? (
-            <button type="button" className="button button-primary" disabled={!question.trim() || !!error} onClick={review}>Review request</button>
+            <button type="button" className="button button-primary" disabled={!available || !question.trim() || !!error}
+              onClick={review} onKeyDown={guardPress}>Review request</button>
           ) : pending ? (
             <button type="button" className="button" onClick={dismiss}>{phase.kind === 'asking' ? 'Stop' : 'Cancel'}</button>
           ) : (
@@ -413,11 +507,12 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
               <button type="button" className="button" onClick={() => editQuestion(!!answer)}
                 title={answer ? 'Edit as a separate question' : undefined}>Edit</button>
               {preview ? (
-                <button type="button" className="button button-primary" disabled={!ready} onClick={ask}>
+                <button type="button" className="button button-primary" disabled={!ready || !available} onClick={ask}
+                  onKeyDown={guardPress}>
                   {ready ? 'Ask once' : 'Scroll to review'}
                 </button>
               ) : (
-                <button type="button" className="button" onClick={review}
+                <button type="button" className="button" onClick={review} disabled={!available} onKeyDown={guardPress}
                   title={answer ? 'Review as a separate question' : 'Review the request again'}>Retry</button>
               )}
               {answer && <button type="button" className="button" onClick={async () => {

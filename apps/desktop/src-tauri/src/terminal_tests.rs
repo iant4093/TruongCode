@@ -2014,3 +2014,5 @@ async fn terminal_shutdown_reaps_pending_reader_and_refuses_reopening() {
         .open_deferred(&workspace, 80, 24, Some(shell), "current", WAIT)
         .is_err());
 }
+
+mod resume;

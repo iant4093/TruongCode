@@ -13,6 +13,9 @@ use crate::{
 use crate::runtime::aside::{SideThreadKey, SideThreadSummary};
 use opencode_storage::repository::{SessionRecord, SqliteRepository, StorageError};
 
+#[path = "aside_guard/selection.rs"]
+mod selection;
+
 const MAX_CONTEXT: usize = 6;
 const SAVED_CHANGED: &str =
     "This chat or saved copy changed. Reopen saved questions and try again.";

@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   CLOSED_TABS_KEY, CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths,
-  loadClosedTabs, matchesRestoredSnapshot, missingClosedTabs, resolveClosedLookup, restoredOwner,
+  homeOmitsChats, loadClosedTabs, matchesRestoredSnapshot, missingClosedTabs, missingOpenChats, resolveClosedLookup, restoredOwner,
   retainClosedLookup, retainedClosedTabs, retryClosedLookup, saveClosedTabs, type ClosedTab,
 } from '../lib/closedTabHistory';
 import { closedSearchRows } from '../lib/closedTabs';
@@ -183,6 +183,101 @@ const remoteBoard = () => ({
   },
 });
 const row = { id: chat.id, workspace_path: workspace, created_at: chat.created_at };
+
+it('checks distinct foreign project coverage rather than the length of a full or filtered page', () => {
+  const home = remoteBoard().overview;
+  const foreign = { ...chat, workspace_path: workspace };
+  const local = { ...home.projects[0], path: home.workspace_path, session_count: 400 };
+  const complete = { ...home, projects: [local, { ...home.projects[0], session_count: 1 }], sessions: [foreign] };
+  expect(homeOmitsChats(complete)).toBe(false);
+  // A global page can outlive the board it was fetched beside during a switch.
+  expect(homeOmitsChats(complete, workspace)).toBe(true);
+  expect(homeOmitsChats({ ...complete, sessions: [] })).toBe(true);
+  expect(homeOmitsChats({ ...complete, sessions: [{ ...foreign, parent_id: SESSION_ID_2 }] })).toBe(true);
+  expect(homeOmitsChats({ ...home, sessions: Array(240).fill(foreign) })).toBe(true);
+});
+
+it('accepts only the missing subset of at most two complete owner batches for open views', async () => {
+  const home = remoteBoard().overview;
+  const ids = Array.from({ length: 20 }, (_, i) => '10000000-1000-4000-8000-' + String(i + 1).padStart(12, '0'));
+  const lookup = vi.fn(async (batch: string[]) => batch.slice(1).map(id => ({ ...row, id })));
+  expect(await missingOpenChats(home, new Set(ids), lookup, () => true)).toEqual(new Set([ids[0], ids[10]]));
+  expect(lookup.mock.calls).toEqual([[ids.slice(0, 10)], [ids.slice(10)]]);
+  lookup.mockClear();
+  await missingOpenChats({ ...home, projects: [] }, new Set(ids), lookup, () => true);
+  await missingOpenChats(home, new Set([...ids, 'extra']), lookup, () => true);
+  await missingOpenChats(home, new Set(['legacy', '00000000-0000-0000-0000-000000000000']), lookup, () => true);
+  expect(lookup).not.toHaveBeenCalled();
+
+  let current = true;
+  lookup.mockImplementationOnce(async () => { current = false; return []; });
+  expect(await missingOpenChats(home, new Set(ids), lookup, () => current)).toBeUndefined();
+  expect(lookup).toHaveBeenCalledOnce();
+});
+
+it.each(['failed', 'duplicate', 'wrong id', 'unlisted', 'local', 'extra data'])(
+  'keeps every unlisted open view on a %s second batch', async kind => {
+    const home = remoteBoard().overview;
+    const ids = Array.from({ length: 12 }, (_, i) => '10000000-1000-4000-8000-' + String(i + 1).padStart(12, '0'));
+    const last = { ...row, id: ids[11] };
+    const lookup = vi.fn(async () => {
+      if (kind === 'failed') throw Error('Unavailable');
+      if (kind === 'duplicate') return [last, last];
+      if (kind === 'wrong id') return [row];
+      if (kind === 'extra data') return [{ ...last, title: 'Unexpected' }];
+      return [{ ...last, workspace_path: kind === 'local' ? home.workspace_path : '/removed' }];
+    }).mockResolvedValueOnce([]);
+    expect(await missingOpenChats(home, new Set(ids), lookup, () => true)).toBeUndefined();
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
+it('deduplicates interleaved closed and open IDs before packing the remaining ten', async () => {
+  const home = remoteBoard().overview;
+  const ids = Array.from({ length: 20 }, (_, i) => '10000000-1000-4000-8000-' + String(i + 1).padStart(12, '0'));
+  const sessionIds = ids.filter((_, i) => i % 2 === 0);
+  const rest = ids.filter((_, i) => i % 2 === 1);
+  let finish!: (rows: unknown[]) => void;
+  const rows = new Promise<unknown[]>(resolve => { finish = resolve; });
+  const lookup = vi.fn(async (batch: string[]) => batch.slice(1).map(id => ({ ...row, id })));
+  const result = missingOpenChats(home, new Set(ids), lookup, () => true, { sessionIds, rows });
+  expect(lookup.mock.calls).toEqual([[rest]]);
+  finish(sessionIds.slice(1).map(id => ({ ...row, id })));
+  expect(await result).toEqual(new Set([ids[0], ids[1]]));
+  expect(lookup).toHaveBeenCalledOnce();
+});
+
+it('limits a shared absence to open IDs and ignores unrelated pending receipts', async () => {
+  const home = remoteBoard().overview;
+  const lookup = vi.fn(async () => []);
+  const candidates = new Set([chat.id]);
+  const pending = { sessionIds: [SESSION_ID_2, chat.id], rows: Promise.resolve([]) };
+  expect(await missingOpenChats(home, candidates, lookup, () => true, pending)).toEqual(candidates);
+  expect(lookup).not.toHaveBeenCalled();
+  const unrelated = { sessionIds: [SESSION_ID_2], rows: new Promise(() => {}) };
+  expect(await missingOpenChats(home, candidates, lookup, () => true, unrelated)).toEqual(candidates);
+  expect(lookup).toHaveBeenCalledExactlyOnceWith([chat.id]);
+});
+
+it.each(['malformed', 'unlisted', 'stale', 'rejected'])(
+  'keeps independent views if a shared lookup is %s before pruning', async cause => {
+    const lookup = vi.fn(async () => []);
+    let current = true;
+    let finish!: () => void;
+    const rows = new Promise((resolve, reject) => {
+      finish = () => {
+        if (cause === 'rejected') reject(Error('Host not ready'));
+        else if (cause === 'malformed') resolve([row, row]);
+        else if (cause === 'unlisted') resolve([{ ...row, workspace_path: '/gone' }]);
+        else { current = false; resolve([]); }
+      };
+    });
+    const result = missingOpenChats(remoteBoard().overview, new Set([chat.id, SESSION_ID_2]), lookup,
+      () => current, { sessionIds: [chat.id], rows });
+    expect(lookup).toHaveBeenCalledExactlyOnceWith([SESSION_ID_2]);
+    await Promise.resolve();
+    finish();
+    expect(await result).toBeUndefined();
+  });
 
 it('batches distinct missing chat identities, preserving both views and using no fallback for known sessions', () => {
   const s = remoteBoard();

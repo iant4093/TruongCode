@@ -5,8 +5,12 @@
 // targets, and clearing the selection.
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { buildTurnsFromMessages } from '../lib/ledger';
+import { MESSAGE_ID, userMessage } from './fixtures';
 import {
+  bindTranscriptOwner,
   clearTranscriptSelection,
+  currentTranscriptSelection,
   extractReviewDiffSelectionText,
   keyboardMessageMenuTrigger,
   quoteMessageZone,
@@ -105,6 +109,23 @@ afterEach(() => {
 });
 
 describe('T46 transcript selection resolution', () => {
+  it('retains unchanged streaming text across deltas but not across owner or persisted source replacement', () => {
+    const original = buildTurnsFromMessages([userMessage(MESSAGE_ID, 'User message')])[0]!;
+    const turn = { ...original, status: 'streaming' as const };
+    const article = el('streaming').closest<HTMLElement>('.turn')!;
+    bindTranscriptOwner(article, 'first', turn);
+    const selected = resolveQuoteSelection(selectAllOf('streaming', 0, 9))!;
+    (el('streaming').firstChild as Text).appendData(' more');
+    bindTranscriptOwner(article, 'first', { ...turn, blocks: [...turn.blocks] });
+    expect(currentTranscriptSelection(selected)?.raw).toBe('Streaming');
+    bindTranscriptOwner(article, 'second', turn);
+    expect(currentTranscriptSelection(selected)).toBeUndefined();
+    bindTranscriptOwner(article, 'first', { ...turn, request: { ...turn.request! } });
+    expect(currentTranscriptSelection(selected)).toBeUndefined();
+    bindTranscriptOwner(article, 'first', original);
+    expect(currentTranscriptSelection(selected)).toBeUndefined();
+  });
+
   it('resolves a user bubble selection to role User with turn/message anchor', () => {
     const selection = selectAllOf('user-text', 0, 12); // "User message"
     const quote = resolveQuoteSelection(selection);

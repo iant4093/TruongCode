@@ -726,7 +726,7 @@
 
 .jump-latest {
   position: absolute;
-  right: 24px;
+  inset-inline-end: 24px;
   bottom: 14px;
   z-index: 5;
   background: #2c2c2c;
@@ -1034,6 +1034,15 @@
   bottom: 0;
   padding-inline: 7px;
   background: var(--surface-input);
+}
+
+/* A wrapped Show less can cover the whole visible prompt at high zoom. */
+@container workbench-shell (max-width: 160px) {
+  .workbench-scroll .turn-bubble-text + .turn-fold-toggle[aria-expanded='true'] {
+    position: static;
+    margin-inline: -6px;
+    padding-inline: 0;
+  }
 }
 
 .turn-fold-toggle:hover {
@@ -17370,14 +17379,19 @@ html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[ari
   inset: auto;
   flex: none;
   align-self: flex-end;
-  margin: 8px 12px 0 0;
+  margin: 8px 0 0;
+  margin-inline-end: 12px;
   width: min(392px, calc(100% - 60px));
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
 }
 
 .session-find-bar:focus-within { border-color: var(--accent-blue); }
 .session-find-bar .find-input:focus-visible { outline: none; box-shadow: none; }
-.session-find-bar ~ .jump-latest { inset: 12px auto auto 10px; }
+.session-find-bar ~ .jump-latest {
+  inset: 12px auto auto 10px;
+  /* The Find bar is aligned at flex-end in either writing direction. */
+  inset-inline: 10px auto;
+}
 
 @container workbench-shell (max-width: 580px) {
   .session-find-bar ~ .jump-latest {
@@ -17391,7 +17405,7 @@ html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[ari
 /* Keep the query editable beside a long counter in a narrow chat column. */
 @container workbench-shell (max-width: 400px) {
   .workbench-scroll-wrap[data-session-find] { min-height: 120px; }
-  .workbench-scroll-wrap > .session-find-bar { margin-right: 6px; }
+  .workbench-scroll-wrap > .session-find-bar { margin-inline-end: 6px; }
 
   .session-find-bar {
     right: 6px;
@@ -17541,6 +17555,30 @@ html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[ari
 
 @container workbench-shell (max-width: 400px) {
   .find-preview-position span { display: none; }
+}
+
+/* Leave the number and slider a full row before the paging buttons
+   would cover them. Use the menu's side padding for four tap targets. */
+@container workbench-shell (max-width: 280px) {
+  .find-preview-pages {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    row-gap: 3px;
+    margin-inline: -4px;
+  }
+
+  .find-preview-pages .find-button {
+    justify-self: center;
+    width: min(100%, 40px);
+  }
+
+  .find-preview-position {
+    grid-area: 1 / 1 / 2 / -1;
+    padding-inline: 3px;
+    gap: 4px;
+  }
+
+  .find-preview-position .find-preview-number { padding-inline: 2px; }
+  .find-preview-position .find-preview-range { min-width: 44px; }
 }
 
 .find-previews [role="option"] {
@@ -22117,6 +22155,84 @@ html[data-resolved-scheme='light'] .mcp-import-check {
 .terminal-panes {
   container: term-panes / inline-size;
 }
+
+.terminal-session {
+  width: 100%;
+  height: 100%;
+}
+
+.terminal-projects {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  flex: none;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.terminal-panel-action.terminal-other-projects {
+  width: auto;
+  gap: 4px;
+  padding: 0 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-project-dialog {
+  margin: auto;
+  color: var(--text-primary);
+  max-height: calc(100% - 24px);
+  overflow: auto;
+  box-shadow: 0 12px 42px rgb(0 0 0 / 24%);
+}
+
+.terminal-project-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+
+.terminal-project-list {
+  display: grid;
+  gap: 10px;
+  max-height: min(45vh, 360px);
+  overflow: auto;
+  padding: 2px;
+}
+
+.terminal-project-group {
+  min-width: 0;
+  margin: 0;
+  padding: 6px 10px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.terminal-project-group legend {
+  max-width: 100%;
+  padding: 0 4px;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.terminal-project-group label {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 5px 11px 5px 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.terminal-project-group input { margin: 0; accent-color: var(--text-primary); }
+.terminal-project-group span { color: var(--text-secondary); }
+.terminal-project-dialog .confirm-actions { flex-wrap: wrap; }
+
+.terminal-projects > span {
+  flex: 1 1 200px;
+}
+
+.terminal-project-limit > span { flex-basis: 108px; }
+.terminal-project-limit > button { margin-inline-start: auto; }
 
 .terminal-xterm {
   /* xterm compares unscaled cell sizes with viewport mouse coordinates.
@@ -32049,6 +32165,39 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   .new-thread-inner { gap: 12px; }
 }
 
+/* Leave the sticky Show less button clear in a narrow chat or next to
+   a wide dock. Use the end margin before collapsing the Jump label. */
+@container workbench-shell (max-width: 328px) {
+  .workbench-scroll-wrap:not([data-session-find]) > .jump-latest {
+    inset-inline-end: 4px;
+  }
+}
+
+@container workbench-shell (max-width: 304px) {
+  .workbench-scroll-wrap:not([data-session-find]) > .jump-latest {
+    width: 30px;
+    padding-inline: 0;
+    gap: 0;
+    font-size: 0;
+  }
+}
+
+@container workbench-shell (max-height: 380px) or (max-width: 184px) {
+  /* In a short or narrow transcript the full label can cover an entire
+     line or wrap into the header. Find reserves its own Jump slot. */
+  .workbench-scroll-wrap:not([data-session-find]) > .jump-latest {
+    inset: auto;
+    inset-inline-end: 4px;
+    inset-block-end: 3px;
+    width: 26px;
+    height: 26px;
+    min-height: 26px;
+    padding: 0;
+    gap: 0;
+    font-size: 0;
+  }
+}
+
 @container workbench-shell (max-height: 380px) {
   /* Leave room for the controls beneath a filtered comment, even at 120%. */
   .workbench-scroll-wrap:has(~ .composer-stage .file-comments-panel):not(:has(~ .composer-stage .question-dock)) {
@@ -32057,16 +32206,23 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   .composer-dock:has(.file-comments-panel) { padding-block: 3px; }
 }
 
-@container workbench-shell (max-height: 285px) {
-  .new-thread-stage .brand-wordmark { display: none; }
+@container workbench-shell (max-height: 320px) {
   .session-panel-header { min-height: 34px; padding-block: 1px; }
-  .workbench-scroll-wrap:has(~ .composer-stage .composer-plus):not(:has(~ .composer-stage .question-dock)) {
-    flex-basis: 24px;
-  }
-
   .composer-dock:has(.composer-plus) { padding-block: 3px; }
   .composer-dock .composer-card:has(.composer-plus) { gap: 2px; padding-block: 3px; }
   .composer-dock .composer-card:has(.composer-plus) > .composer-input { min-height: 27px; padding-block: 3px; }
+  .composer-stage .composer-card:has(.composer-plus) > .composer-input:not([data-compact]) { max-height: 68px; }
+  .composer-stage .composer-card .composer-staged:has(.composer-attachments):not(:has(.composer-quotes)) {
+    min-height: 28px;
+  }
+}
+
+@container workbench-shell (max-height: 285px) {
+  .new-thread-stage .brand-wordmark { display: none; }
+  .workbench-scroll-wrap:has(~ .composer-stage .composer-plus):not(:has(~ .composer-stage .question-dock)) {
+    flex-basis: 32px;
+  }
+
   .composer-card .composer-staged > .composer-quotes { gap: 1px; padding-block: 0; }
   .composer-card .composer-quote { padding-block: 1px; }
   .composer-card .composer-staged:has(.composer-attachments, .composer-quotes) { min-height: 44px; }
@@ -32086,6 +32242,70 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   .composer-wrap:has(.composer-meta) .composer-context-button {
     min-height: 24px;
     padding-block: 2px;
+  }
+}
+
+/* An enlarged toolbar in a very narrow column can otherwise wrap to three rows. */
+@container workbench-shell (max-height: 320px) and (max-width: 140px) {
+  .composer-stage .composer-dock:has(.composer-plus) { padding-inline: 3px; }
+  .composer-stage .composer-card:has(.composer-plus) { padding-inline: 2px; }
+}
+
+/* When the second row of Find needs the full width, place Jump at the
+   end of the first row. Focusing a wider field would pan the whole chat. */
+@container workbench-shell (max-width: 184px) {
+  .workbench-scroll-wrap[data-session-find] { min-height: 92px; }
+  .workbench-scroll-wrap > .session-find-bar {
+    width: 100%;
+    margin: 1px 0 0;
+    padding: 2px;
+    grid-template-rows: 24px 24px;
+    gap: 1px 2px;
+  }
+  .workbench-scroll-wrap > .session-find-bar .find-input { width: calc(100% - 28px); }
+  .workbench-scroll-wrap > .session-find-bar > .find-button,
+  .workbench-scroll-wrap > .session-find-bar .find-actions .find-button { width: 24px; height: 24px; }
+  .workbench-scroll-wrap > .session-find-bar > .find-status { padding-inline: 1px; max-height: 24px; }
+  .session-find-bar .find-preview-trigger ~ .find-actions { gap: 0; }
+  .session-find-bar .find-preview-trigger ~ .find-actions .find-close { margin-left: 0; }
+  .session-find-bar ~ .jump-latest {
+    inset: 4px auto auto;
+    inset-inline-end: 3px;
+    z-index: 26;
+    width: 24px;
+    height: 24px;
+    min-height: 24px;
+    padding: 0;
+  }
+}
+
+/* At high zoom in a very small chat, keep both toolbar rows in reach
+   while Find is open. Extra status lines can scroll with the viewport
+   instead of overlapping Send or Stop. */
+@container workbench-shell (max-height: 264px) and (max-width: 184px) {
+  .composer-stage .composer-card:has(.composer-plus) > .composer-input:not([data-compact]) { max-height: 48px; }
+  .workbench-scroll-wrap[data-session-find] { min-height: 84px; }
+  .workbench-scroll-wrap[data-session-find] .workbench-scroll { padding-block: 4px; }
+  .workbench-scroll-wrap[data-session-find] ~ .composer-stage .composer-dock:has(.composer-plus) {
+    flex-shrink: 0;
+    padding-block: 0;
+  }
+  .workbench-scroll-wrap[data-session-find] ~ .composer-stage .composer-dock .composer-card:has(.composer-plus) {
+    padding-block: 1px;
+    gap: 1px;
+  }
+  .workbench-scroll-wrap[data-session-find] ~ .composer-stage .composer-card:has(.composer-plus) > .composer-input {
+    max-height: 27px;
+  }
+  .workbench-scroll-wrap[data-session-find] ~ .composer-stage .composer-card .composer-staged:not(:empty) {
+    min-height: 28px;
+    max-height: 28px;
+  }
+  .workbench-scroll-wrap[data-session-find] ~ .composer-stage .composer-toolbar
+  :is(.composer-toolbar-main, .composer-actions, .composer-agent, .composer-access) > button {
+    min-height: 24px;
+    height: 24px;
+    padding-block: 0;
   }
 }
 
@@ -37888,8 +38108,16 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 }
 
 .side-question .aside-context + .aside-context { margin-block-start: 6px; }
+.side-question .aside-selection-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-block-start: 12px;
+  gap: 6px;
+}
 .side-question[data-aside="lookup"] .aside-body p { white-space: pre-wrap; }
-.side-question:is([data-aside="handoff"], [data-aside="lookup"]) .aside-body pre {
+.side-question:is([data-aside="handoff"], [data-aside="lookup"], [data-aside-selection]) .aside-body pre {
   font-family: var(--font-mono);
   font-variant-ligatures: none;
   white-space: break-spaces;
@@ -38084,6 +38312,18 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 .worker-activity-list li + li { border-top: 1px solid var(--border-subtle); }
 .worker-activity-list li > div { min-width: 0; }
 .worker-activity-list button { flex-shrink: 0; }
+.worker-activity-list .worker-activity-fold {
+  margin-top: 3px;
+  padding: 2px 5px;
+  min-height: 24px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.worker-activity-fold[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.worker-activity-fold[aria-expanded="false"]:dir(rtl) svg { transform: rotate(90deg); }
+.worker-activity-helper:dir(rtl) > svg { transform: scaleX(-1); }
 .worker-activity-list li.worker-activity-helper {
   justify-content: flex-start;
   padding-inline-start: 14px;

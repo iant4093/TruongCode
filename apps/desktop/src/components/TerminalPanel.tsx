@@ -8,9 +8,9 @@
 // Input flows xterm `onData` → `terminal_write`; `fit()` → `terminal_resize`.
 //
 // The panel stays mounted while the app is ready so shells keep running when
-// the user visits Home/Search/Settings (the panel is just hidden). Switching
-// workspace closes every terminal and (when the panel is open) opens a fresh
-// shell in the new workspace. Closing the last tab closes the panel.
+// the user visits Home/Search/Settings. Switching projects parks attached
+// shells until a deliberate return verifies them. Closing the last visible
+// tab closes the panel.
 //
 // Keyboard ownership: while focus is inside `.terminal-panel`, the app-level
 // keymap is suspended (see `lib/terminal.ts` + `App.handleKeydown`) except
@@ -68,6 +68,11 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { TerminalStatus } from './PanelStatus';
+import { OtherTerminalProjects, TerminalProjects } from './TerminalProjects';
+import {
+  otherTerminalProjects, parkedTerminalLimit, projectSelection, selectedTerminals,
+  validTerminalCandidates, verifiedTerminalIds, type TerminalProject,
+} from '../lib/terminalProjects';
 import { TerminalPasteDialog, type PendingTerminalPaste } from './TerminalPasteDialog';
 import { bracketedPaste, terminalPaste, TERMINAL_INPUT_LIMIT } from '../lib/terminalPaste';
 import { terminalBell } from '../lib/terminalBell';
@@ -91,6 +96,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links';
 import {
   CaseSensitive,
   ChevronDown,
+  Folders,
   ChevronUp,
   ClipboardPaste,
   Copy,
@@ -115,6 +121,7 @@ import {
   listenTerminalOutput,
   openTerminal,
   resizeTerminal,
+  resumeTerminals,
   writeTerminal,
   type TerminalChat,
   type TerminalExitEvent,
@@ -205,8 +212,14 @@ export interface TerminalPanelProps {
   open: boolean;
   /** True only on the workbench view (Home/Search/Settings hide the panel). */
   visible: boolean;
-  /** Active workspace root; changing it closes all terminals (no wrong cwd). */
+  /** A directly replaced standalone panel still tears down its old PTYs. */
   workspacePath: string;
+  /** The workbench can park live shells, subject to native verification on return. */
+  retainProjects?: boolean;
+  /** Changes after an explicit successful reopen of the same workspace path. */
+  projectVisit?: number;
+  projectNames?: ReadonlyMap<string, string>;
+  projectChanging?: boolean;
   /** Only new launches capture the displayed owner. Live shells remain unchanged. */
   chat?: TerminalChat | null;
   /** Revoke pending clipboard work during navigation or other decisions. */
@@ -429,6 +442,10 @@ function TerminalPanelImpl({
   open,
   visible,
   workspacePath,
+  retainProjects = false,
+  projectVisit = 0,
+  projectNames,
+  projectChanging = false,
   chat = null,
   pasteBlocked = false,
   shortcut,
@@ -458,6 +475,28 @@ function TerminalPanelImpl({
   const [listeners, setListeners] = useState<'pending' | 'failed' | 'ready'>('pending');
   const [listenerAttempt, setListenerAttempt] = useState(0);
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
+  type Parked = TerminalProject<TerminalRuntime>;
+  const [projects, setProjects] = useState(() => new Map<string, Parked>());
+  const projectsRef = useRef(projects);
+  const parked = useMemo(() => [...projects.values()].flatMap(project => project.entries.map(item => item.tab)), [projects]);
+  const storeProject = useCallback((path: string, project: Parked | null) => {
+    const next = new Map(projectsRef.current);
+    if (project) next.set(path, project);
+    else next.delete(path);
+    projectsRef.current = next;
+    setProjects(next);
+  }, []);
+  const [recovery, setRecovery] = useState<'idle' | 'checking' | 'closing' | 'ended' | 'limited'>('idle');
+  const closingProjects = useRef(new Set<string>());
+  const [closingOthers, setClosingOthers] = useState(false);
+  const others = useMemo(() => otherTerminalProjects(projects, workspacePath, projectNames),
+    [projects, workspacePath, projectNames]);
+  type Review = { list: typeof others; owner: object; tabs: TerminalTab[]; active: number | null; anchor: HTMLElement };
+  const [review, setReview] = useState<Review | null>(null);
+  const reviewRef = useRef<Review | null>(null);
+  const reviewFocus = useRef<HTMLElement | null>(null);
+  const [retry, retryResume] = useState(0);
+  const changing = useRef(projectChanging);
   const [ringing, setRinging] = useState<ReadonlySet<string>>(() => new Set());
   const [clearEnabled, setClearEnabled] = useState(false);
   const [, refreshFindHint] = useState(0);
@@ -537,9 +576,9 @@ function TerminalPanelImpl({
   const pendingPaste = useRef<PendingTerminalPaste | null>(null);
   const [pasteReview, setPasteReview] = useState<PendingTerminalPaste | null>(null);
   useLayoutEffect(() => {
-    pasteBlockedRef.current = pasteBlocked;
-    if (pasteBlocked) actionRevision.current++;
-  }, [pasteBlocked]);
+    pasteBlockedRef.current = pasteBlocked || !!review;
+    if (pasteBlocked || review) actionRevision.current++;
+  }, [pasteBlocked, review]);
   const openFileRef = useRef(onOpenFile);
   useLayoutEffect(() => { openFileRef.current = onOpenFile; }, [onOpenFile]);
   const openWebLinkRef = useRef(onOpenWebLink);
@@ -548,8 +587,9 @@ function TerminalPanelImpl({
   const openRef = useRef(open);
   const visibleRef = useRef(visible);
   const workspaceRef = useRef(workspacePath);
-  const owner = useMemo(() => ({ workspace: workspacePath, chat }),
-    [workspacePath, chat?.sessionId, chat?.createdAt, chat?.parentId]);
+  const visitRef = useRef(projectVisit);
+  const owner = useMemo(() => ({ workspace: workspacePath, chat, projectVisit }),
+    [workspacePath, projectVisit, chat?.sessionId, chat?.createdAt, chat?.parentId]);
   const ownerRef = useRef(owner);
   const secondaryPress = useRef<{
     key: number; id: string | null; launch: number; owner: typeof owner;
@@ -677,6 +717,7 @@ function TerminalPanelImpl({
 
   openRef.current = open;
   visibleRef.current = visible;
+  changing.current = projectChanging;
 
   // --- stable state helpers ------------------------------------------------
 
@@ -754,7 +795,7 @@ function TerminalPanelImpl({
   }, []);
 
   const focusRuntime = useCallback((key: number) => {
-    if (!openRef.current || !visibleRef.current || activeKeyRef.current !== key) return;
+    if (changing.current || !openRef.current || !visibleRef.current || activeKeyRef.current !== key) return;
     const runtime = runtimesRef.current.get(key);
     if (!runtime) return;
     try {
@@ -992,6 +1033,7 @@ function TerminalPanelImpl({
   // --- terminal data / resize / exit --------------------------------------
 
   const handleTerminalData = useCallback((key: number, data: string) => {
+    if (changing.current || reviewRef.current || !openRef.current || !visibleRef.current) return;
     const tab = tabsRef.current.find((candidate) => candidate.key === key);
     if (tab === undefined) return;
     if (tab.status === 'exited' || tab.status === 'error') return;
@@ -1176,7 +1218,7 @@ function TerminalPanelImpl({
       });
       runtimesRef.current.set(key, runtime);
       function running() {
-        if (!openRef.current || !visibleRef.current || runtimesRef.current.get(key) !== runtime) return null;
+        if (changing.current || !openRef.current || !visibleRef.current || runtimesRef.current.get(key) !== runtime) return null;
         const tab = tabsRef.current.find((candidate) => candidate.key === key);
         return tab?.status === 'running' ? tab.id : null;
       }
@@ -1225,7 +1267,7 @@ function TerminalPanelImpl({
       });
       term.onResize(({ cols, rows }) => {
         changed();
-        if (runtimesRef.current.get(key) !== runtime) return;
+        if (changing.current || runtimesRef.current.get(key) !== runtime) return;
         const tab = tabsRef.current.find((candidate) => candidate.key === key);
         if (tab?.id && tab.status === 'running') {
           void resizeTerminal(tab.id, cols, rows).catch(() => undefined);
@@ -1242,7 +1284,7 @@ function TerminalPanelImpl({
         }
         if (event.type !== 'keydown') return true;
         if (runtimesRef.current.get(key) !== runtime || activeKeyRef.current !== key ||
-            !openRef.current || !visibleRef.current) return false;
+            changing.current || !openRef.current || !visibleRef.current) return false;
         if (event.repeat && copyHeld.current === code) {
           event.preventDefault();
           return false;
@@ -1450,7 +1492,7 @@ function TerminalPanelImpl({
         runtime.prompts?.start();
         runtime.directories?.start();
         runtime.bell = terminalBell(runtime.term,
-          () => openRef.current && visibleRef.current && !document.hidden,
+          () => runtimesRef.current.get(key) === runtime && openRef.current && visibleRef.current && !document.hidden,
           (on) => {
             if (!mountedRef.current) return;
             setRinging((current) => {
@@ -1560,19 +1602,35 @@ function TerminalPanelImpl({
     }
   }, []);
 
+  const canLaunch = useCallback(() => {
+    if (changing.current || reviewRef.current || recovery === 'checking' || recovery === 'closing') return false;
+    if (parkedTerminalLimit(projectsRef.current, tabsRef.current)) {
+      if (!tabsRef.current.length) {
+        // Capacity returning is not a request to start a new shell.
+        suppressCreateRef.current = true;
+        setRecovery('limited');
+      } else setNotice('Terminal limit reached. Close another terminal to start a new one.');
+      return false;
+    }
+    return true;
+  }, [recovery, setNotice]);
+
   const createTab = useCallback(() => {
+    if (!canLaunch()) return;
     const current = tabsRef.current;
     if (current.length >= TERMINAL_MAX_TABS) {
       setNotice(`Maximum of ${TERMINAL_MAX_TABS} terminals — close one first.`);
       return;
     }
-    const key = nextTerminalTabKey(current);
+    suppressCreateRef.current = false;
+    const key = nextTerminalTabKey([...current, ...parked]);
+    setRecovery('idle');
     requested.current.set(key, ownerRef.current);
     updateTabs((previous) => [...previous, createTerminalTab(key, workspaceRef.current)]);
     setActiveKey(key);
     setMenu(null);
     return key;
-  }, [setActiveKey, setMenu, setNotice, updateTabs]);
+  }, [canLaunch, parked, setActiveKey, setMenu, setNotice, updateTabs]);
 
   const activateTab = useCallback(
     (key: number) => {
@@ -1658,7 +1716,13 @@ function TerminalPanelImpl({
     (key: number) => {
       const runtime = runtimesRef.current.get(key);
       const tab = tabsRef.current.find((item) => item.key === key);
-      if (!runtime || !tab || (tab.status !== 'error' && tab.status !== 'exited')) return;
+      if (!tab || (tab.status !== 'error' && tab.status !== 'exited') || !canLaunch()) return;
+      if (!runtime) {
+        // Navigation can interrupt a new row before its first mount effect.
+        requested.current.set(key, ownerRef.current);
+        updateTabs(current => current.map(item => item === tab ? { ...item, status: 'starting', error: null } : item));
+        return;
+      }
       runtime.pendingInput = '';
       // T103: a restarted shell gets a fresh buffer — clear search decorations
       // and (when this is the searched tab) re-run the query against it.
@@ -1687,7 +1751,7 @@ function TerminalPanelImpl({
       if (searchWasOpen) searchInputRef.current?.focus();
       else focusRuntime(key);
     },
-    [clearRuntimeSearch, focusRuntime, rebuildRuntimeSearch, setMenu, startTab, updateTabs],
+    [canLaunch, clearRuntimeSearch, focusRuntime, rebuildRuntimeSearch, setMenu, startTab, updateTabs],
   );
 
   // --- right-click menu ----------------------------------------------------
@@ -1945,6 +2009,21 @@ function TerminalPanelImpl({
     [closeMenu],
   );
 
+  const removeParked = useCallback((id: string) => {
+    for (const [workspace, project] of projectsRef.current) {
+      const item = project.entries.find(entry => entry.tab.id === id);
+      if (!item) continue;
+      const remaining = projectSelection(project, other => other !== id);
+      storeProject(workspace, remaining);
+      disposeRuntime(item.runtime);
+      if (!remaining && workspace === workspaceRef.current && openRef.current && !tabsRef.current.length) {
+        suppressCreateRef.current = true;
+        setRecovery('ended');
+      }
+      return;
+    }
+  }, [disposeRuntime, storeProject]);
+
   // --- effects -------------------------------------------------------------
 
   // Listen to the host's terminal channels once. Every handler reads live state
@@ -1966,16 +2045,28 @@ function TerminalPanelImpl({
       setListeners('failed');
     };
     const onOutput = (event: TerminalOutputEvent) => {
+      if (disposed) return;
       const tab = tabsRef.current.find((candidate) => candidate.id === event.id);
-      if (!tab || tab.status === 'exited' || tab.status === 'error') return;
-      const runtime = runtimesRef.current.get(tab.key);
+      if (tab?.status === 'exited' || tab?.status === 'error') return;
+      let runtime = tab && runtimesRef.current.get(tab.key);
+      if (!tab) {
+        for (const project of projectsRef.current.values()) {
+          runtime = project.entries.find(item => item.tab.id === event.id)?.runtime;
+          if (runtime) break;
+        }
+      }
       if (!runtime) return;
       const bytes = decodeTerminalBase64(event.data_base64);
       if (bytes.length > 0) runtime.term.write(bytes);
     };
     const onExit = (event: TerminalExitEvent) => {
+      if (disposed) return;
       const tab = tabsRef.current.find((item) => item.id === event.id);
-      if (!tab || tab.status === 'exited') return;
+      if (!tab) {
+        removeParked(event.id);
+        return;
+      }
+      if (tab.status === 'exited') return;
       const runtime = runtimesRef.current.get(tab.key);
       if (runtime) {
         stopTerminalOutput(runtime);
@@ -1990,7 +2081,7 @@ function TerminalPanelImpl({
     void listenTerminalOutput(onOutput).then(attached, failed);
     void listenTerminalExit(onExit).then(attached, failed);
     return dispose;
-  }, [setMenu, updateTabs, listenerAttempt]);
+  }, [setMenu, updateTabs, listenerAttempt, removeParked]);
 
   const connecting = listeners !== 'ready' ||
     (preferredShell !== 'default' && shellListLoading && tabs.length === 0);
@@ -1999,22 +2090,35 @@ function TerminalPanelImpl({
   }, [connecting, open, visible, onConnected]);
 
   useImperativeHandle(newTabRef, () => (workspace: string) => {
-    if (connecting || workspace !== workspacePath || workspaceRef.current !== workspace ||
-        ownerRef.current !== owner || tabsRef.current.length === 0 || suppressCreateRef.current) return;
+    if (connecting || reviewRef.current || workspace !== workspacePath || workspaceRef.current !== workspace ||
+        ownerRef.current !== owner || changing.current) return;
+    if (!tabsRef.current.length) {
+      if (!retainProjects || !openRef.current || !visibleRef.current) return;
+      if (projectsRef.current.has(workspace)) {
+        if (recovery === 'idle') retryResume(value => value + 1);
+        return;
+      }
+      if (recovery !== 'ended' && recovery !== 'limited') return;
+    } else if (suppressCreateRef.current) return;
     createTab();
-  }, [workspacePath, owner, connecting, createTab]);
+  }, [workspacePath, owner, connecting, createTab, recovery, retainProjects]);
 
   // Mount xterm.js instances for new tabs and start their PTYs.
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || projectChanging || (retainProjects && !open)) return;
     for (const tab of tabs) {
-      if (runtimesRef.current.has(tab.key)) continue;
-      const container = containersRef.current.get(tab.key);
-      if (!container) continue;
+      if (runtimesRef.current.has(tab.key) || !requested.current.has(tab.key)) continue;
+      const host = containersRef.current.get(tab.key);
+      if (!host) continue;
+      const container = retainProjects ? document.createElement('div') : host;
+      if (container !== host) {
+        container.className = 'terminal-session';
+        host.appendChild(container);
+      }
       mountRuntime(tab.key, container);
       void startTab(tab.key);
     }
-  }, [tabs, visible, mountRuntime, startTab]);
+  }, [tabs, visible, projectChanging, retainProjects, open, mountRuntime, startTab]);
 
   // Lazily create the first terminal when the panel opens on an empty list.
   useEffect(() => {
@@ -2022,7 +2126,7 @@ function TerminalPanelImpl({
       suppressCreateRef.current = false;
       return;
     }
-    if (!visible || workspacePath.trim().length === 0) return;
+    if (!visible || projectChanging || projectsRef.current.has(workspacePath) || workspacePath.trim().length === 0) return;
     if (suppressCreateRef.current) return;
     if (tabsRef.current.length > 0) return;
     // T96: a non-default shell waits for the availability list so a stale or
@@ -2030,7 +2134,7 @@ function TerminalPanelImpl({
     // default shell (`$SHELL`) never waits — existing T28 behaviour is intact.
     if (connecting) return;
     createTab();
-  }, [open, visible, workspacePath, tabs.length, createTab, connecting]);
+  }, [open, visible, projectChanging, workspacePath, tabs.length, createTab, connecting]);
 
   // T96: refresh shell availability whenever the panel becomes visible again.
   // Settings → Terminal has its own shell-list load; a Retry there (or a
@@ -2058,31 +2162,183 @@ function TerminalPanelImpl({
     if (searchRef.current.open) closeSearch(false);
   }, [panelShown, closeSearch, setMenu]);
 
-  // Workspace switch: every shell belonged to the old workspace. Close all of
-  // them (including in-flight starts), clear tabs, and let the create effect
-  // open a fresh terminal in the new workspace when the panel is open.
-  useEffect(() => {
-    if (workspaceRef.current === workspacePath) return;
+  // Detach only running emulators on a workbench switch. Their host containers
+  // and listeners remain alive but are absent from the page and the input map.
+  // Standalone clients still dispose the entire outgoing panel as before.
+  useLayoutEffect(() => {
+    const previous = workspaceRef.current;
+    if (previous === workspacePath && visitRef.current === projectVisit) return;
     workspaceRef.current = workspacePath;
+    visitRef.current = projectVisit;
     requested.current.clear();
-    setRatio(0.5);
-    setNotice(null);
-    for (const runtime of runtimesRef.current.values()) {
-      disposeRuntime(runtime);
+    actionRevision.current++;
+    const oldIds: string[] = [];
+    const entries: Parked['entries'] = [];
+    for (const tab of tabsRef.current) {
+      const runtime = runtimesRef.current.get(tab.key);
+      if (retainProjects && runtime && tab.status === 'running' && tab.id) {
+        runtime.linkGestures.revoke();
+        runtime.nativePasteFallback = false;
+        runtime.pendingInput = '';
+        clearRuntimeSearch(runtime);
+        runtime.container.remove();
+        entries.push({ tab: { ...tab, id: tab.id }, runtime });
+      } else {
+        if (runtime) disposeRuntime(runtime);
+        if (tab.id !== null) oldIds.push(tab.id);
+      }
+    }
+    // A passive visit or interrupted verification has no attached layout.
+    // Only newly parked terminals can replace the saved split and divider.
+    if (entries.length) {
+      const prior = projectsRef.current.get(previous);
+      storeProject(previous, {
+        entries: prior ? prior.entries.concat(entries) : entries, ratio, split: splitRef.current,
+        active: activeKeyRef.current ?? prior?.active ?? entries[0]!.tab.key,
+      });
     }
     runtimesRef.current.clear();
     containersRef.current.clear();
-    // T103: a workspace switch starts fresh terminals — drop the search UI
-    // state (query, toggles, highlights) along with them.
+    setRatio(0.5);
+    setNotice(null);
     setSearchState(DEFAULT_SEARCH_UI_STATE);
     setSearchResult(EMPTY_TERMINAL_SEARCH_RESULT);
     setSearchError(null);
-    const oldIds = tabsRef.current.flatMap((tab) => tab.id === null ? [] : [tab.id]);
+    setRinging(new Set());
     updateTabs(() => []);
     setActiveKey(null);
+    setSplit(null);
     setMenu(null);
-    void closeAllTerminals(oldIds).catch(() => undefined);
-  }, [workspacePath, disposeRuntime, setActiveKey, setMenu, setNotice, updateTabs]);
+    if (oldIds.length || !retainProjects) void closeAllTerminals(oldIds).catch(() => undefined);
+  }, [workspacePath, projectVisit, retainProjects, clearRuntimeSearch, disposeRuntime, ratio, setActiveKey, setSplit,
+    setMenu, setNotice, storeProject, updateTabs]);
+
+  // A launch still in open/attach has no retained identity. Invalidate its
+  // buffered input synchronously, including during a slow project transition.
+  useLayoutEffect(() => {
+    if (!retainProjects || (open && visible && !projectChanging)) return;
+    for (const tab of tabsRef.current) {
+      if (tab.status !== 'starting') continue;
+      requested.current.delete(tab.key);
+      const runtime = runtimesRef.current.get(tab.key);
+      if (runtime) {
+        runtime.launch++;
+        startingRef.current.delete(runtime);
+        runtime.pendingInput = '';
+        stopTerminalOutput(runtime);
+      }
+      if (tab.id) void closeTerminal(tab.id).catch(() => undefined);
+      updateTabs(current => applyTerminalFailure(current, tab.key, 'Terminal start interrupted. Retry to start again.'));
+    }
+  }, [retainProjects, open, visible, projectChanging, updateTabs]);
+
+  // Only a deliberate panel open or Retry may authorize parked terminals.
+  // A path string alone cannot establish that a checkout still exists.
+  const trigger = useRef({ open: false, retry: 0 });
+  useLayoutEffect(() => {
+    if (!retainProjects || connecting) return;
+    const requested = open && (!trigger.current.open || retry !== trigger.current.retry);
+    trigger.current = { open, retry };
+    if (!open || !visible || projectChanging || pasteBlocked) {
+      setRecovery('idle');
+      return;
+    }
+    const group = projectsRef.current.get(workspacePath);
+    if (requested && !tabsRef.current.length && (group || parkedTerminalLimit(projectsRef.current))) {
+      // While verification is pending, terminal keystrokes must not end up
+      // in the chat editor. The user can still move away deliberately.
+      panel.current?.focus({ preventScroll: true });
+    }
+    if (!requested || !group) {
+      setRecovery(current => current === 'checking' ? 'idle' : current);
+      return;
+    }
+    if (closingProjects.current.has(workspacePath)) {
+      setRecovery('closing');
+      return;
+    }
+    const ids = group.entries.map(entry => entry.tab.id);
+    if (!validTerminalCandidates(ids)) {
+      setRecovery('idle');
+      return;
+    }
+    // A delayed response must not retain an emulator after it exits.
+    const submitted = new WeakSet(group.entries);
+    const origin = document.activeElement;
+    let cancelled = false;
+    setRecovery('checking');
+    void resumeTerminals(ids, workspacePath).then(reply => {
+      if (cancelled) return;
+      const current = projectsRef.current.get(workspacePath);
+      if (!current) return; // An exit already removed the final terminal.
+      setRecovery('idle');
+      const valid = verifiedTerminalIds(ids, reply);
+      if (!valid || current.entries.some(item => !submitted.has(item))) return;
+      const restored = projectSelection(current, id => valid.has(id));
+      if (!restored) return;
+      const empty = tabsRef.current.length === 0;
+      storeProject(workspacePath, projectSelection(current, id => !valid.has(id)));
+      for (const { tab, runtime } of restored.entries) {
+        runtimesRef.current.set(tab.key, runtime);
+        const { fontFamily, fontSize, lineHeight, cursorStyle, cursorBlink, theme, macOptionIsMeta } =
+          terminalOptions(appearanceRef.current, paletteRef.current, optionMetaRef.current);
+        runtime.term.options = { fontFamily, fontSize, lineHeight, cursorStyle, cursorBlink, theme, macOptionIsMeta };
+      }
+      updateTabs(current => [...current, ...restored.entries.map(entry => entry.tab)]);
+      if (empty) {
+        setActiveKey(restored.active, document.activeElement !== origin && document.activeElement !== document.body);
+        setSplit(restored.split);
+        setRatio(restored.ratio);
+      }
+    }, () => {
+      if (!cancelled && projectsRef.current.has(workspacePath)) setRecovery('idle');
+    });
+    return () => { cancelled = true; };
+  }, [open, visible, retainProjects, projectChanging, pasteBlocked, connecting, workspacePath, owner,
+    retry, setActiveKey, setSplit, storeProject, updateTabs]);
+
+  const unavailable = projects.get(workspacePath);
+  // Freeze exact entries before dispatch, and release only the same entries
+  // on acknowledgement. An intervening exit can already have retired one.
+  const closeReviewed = (targets: typeof others.targets, background: boolean) => {
+    const affected = new Set(targets.map(target => target.workspace));
+    if (targets.some(({ workspace }) => closingProjects.current.has(workspace))) return;
+    const entries = targets.flatMap(({ workspace, id }) => {
+      const entry = projectsRef.current.get(workspace)?.entries.find(row => row.tab.id === id);
+      return entry ? [{ workspace, entry }] : [];
+    });
+    if (entries.length !== targets.length) return;
+    for (const path of affected) closingProjects.current.add(path);
+    if (background) setClosingOthers(true);
+    else setRecovery('closing');
+    void Promise.all(entries.map(async ({ workspace, entry }) => {
+      try {
+        await closeTerminal(entry.tab.id);
+        if (mountedRef.current && projectsRef.current.get(workspace)?.entries.includes(entry)) {
+          removeParked(entry.tab.id);
+        }
+      } catch { /* Keep an unacknowledged terminal available for a fresh review. */ }
+    })).then(() => {
+      for (const path of affected) closingProjects.current.delete(path);
+      if (!mountedRef.current) return;
+      if (affected.has(workspaceRef.current)) setRecovery(current => current === 'closing' ? 'idle' : current);
+      if (!background) return;
+      setClosingOthers(false);
+      if (owner !== ownerRef.current || !openRef.current || !visibleRef.current || changing.current) return;
+      const failed = entries.filter(({ workspace, entry }) =>
+        projectsRef.current.get(workspace)?.entries.includes(entry)).length;
+      setNotice(failed ? 'Some terminals could not be closed. Review the remaining terminals to try again.' :
+        entries.length === 1 ? 'Closed 1 terminal.' : 'Closed ' + entries.length + ' terminals.');
+    });
+  };
+
+  const closeUnavailable = () => {
+    if (!unavailable || projectsRef.current.get(workspacePath) !== unavailable ||
+        owner !== ownerRef.current || changing.current || pasteBlockedRef.current ||
+        !openRef.current || !visibleRef.current || closingProjects.current.has(workspacePath)) return;
+    if (!tabsRef.current.length) panel.current?.focus({ preventScroll: true });
+    closeReviewed(unavailable.entries.map(({ tab }) => ({ workspace: workspacePath, id: tab.id })), false);
+  };
 
   // Only opening or explicitly activating a terminal may move focus.
   // A late attach, resize, or close of another tab must leave the user's
@@ -2371,6 +2627,13 @@ function TerminalPanelImpl({
       runtimesRef.current.clear();
       containersRef.current.clear();
       const oldIds = tabsRef.current.flatMap((tab) => tab.id === null ? [] : [tab.id]);
+      for (const project of projectsRef.current.values()) {
+        for (const { tab, runtime } of project.entries) {
+          disposeRuntime(runtime);
+          oldIds.push(tab.id);
+        }
+      }
+      projectsRef.current = new Map();
       tabsRef.current = [];
       if (oldIds.length) void closeAllTerminals(oldIds).catch(() => undefined);
     };
@@ -2484,7 +2747,8 @@ function TerminalPanelImpl({
     event.preventDefault();
   }, []);
 
-  const shown = open && visible;
+  const shown = open && visible && workspacePath === workspaceRef.current && projectVisit === visitRef.current;
+  const atLimit = parkedTerminalLimit(projects, tabs);
   const copyHint = mac ? '⌘C' : 'Ctrl+Shift+C';
   const blockedHint = menu?.selectionBlocked ? 'Select visible terminal text only.' : undefined;
   const pasteHint = pasteShortcutLabel(mac);
@@ -2500,7 +2764,7 @@ function TerminalPanelImpl({
   const tabSide = (key: number): 'left' | 'right' | undefined =>
     layout && split ? key === split[0] ? 'left' : key === split[1] ? 'right' : undefined : undefined;
   const active = tabs.find((tab) => tab.key === activeKey);
-  const terminalId = shown && !menu && !search.open && workspacePath === workspaceRef.current &&
+  const terminalId = shown && !review && !menu && !search.open && workspacePath === workspaceRef.current &&
     active?.status === 'running' ? active.id : null;
   const focusKeys = terminalId && onMoveRegion && !pasteBlocked ? regionKeys : undefined;
   const regions = inputRef && (!focusKeys?.leader || leader) ? focusKeys : undefined;
@@ -2546,7 +2810,66 @@ function TerminalPanelImpl({
   }
   const hideHint = shortcut.length > 0 ? `Hide terminal · ${shortcut}` : 'Hide terminal';
 
-  if (connecting) return shown ? <TerminalStatus
+  const otherLabel = others.targets.length === 1 ? 'Manage 1 terminal in another project' :
+    'Manage ' + others.targets.length + ' terminals in other projects';
+  const reviewAllowed = shown && !connecting && !pasteBlocked && !projectChanging && !menu && !pasteReview &&
+    !prefix.hint && !closingOthers && recovery !== 'checking' && recovery !== 'closing' &&
+    tabs.every(tab => tab.status !== 'starting');
+  const reviewCurrent = reviewAllowed && review?.list === others && review.owner === owner &&
+    review.tabs === tabs && review.active === activeKey;
+  function showReview(anchor: HTMLElement) {
+    if (!reviewAllowed || !anchor.isConnected || reviewRef.current || composing.current ||
+        ownerRef.current !== owner || projectsRef.current !== projects || tabsRef.current !== tabs ||
+        !openRef.current || !visibleRef.current || pendingPaste.current || pasteBlockedRef.current ||
+        document.hidden || document.querySelector('[aria-modal="true"], dialog[open]')) return;
+    const next = { list: others, owner, tabs, active: activeKey, anchor };
+    reviewRef.current = next;
+    setReview(next);
+  }
+  const dismissReview = useCallback((request: Review, returnFocus: boolean) => {
+    if (reviewRef.current !== request) return;
+    reviewRef.current = null;
+    if (returnFocus) reviewFocus.current = request.anchor;
+    setReview(null);
+  }, []);
+  function closeOtherTerminals(request: Review, slots: number[]) {
+    if (request !== reviewRef.current || !reviewCurrent || request.owner !== ownerRef.current ||
+        request.tabs !== tabsRef.current || request.active !== activeKeyRef.current ||
+        projectsRef.current !== projects || !openRef.current || !visibleRef.current ||
+        pendingPaste.current || changing.current || document.hidden || composing.current) return;
+    const targets = selectedTerminals(request.list, slots);
+    if (!targets || targets.some(({ workspace, id }) => workspace === workspaceRef.current ||
+        tabsRef.current.some(tab => tab.id === id))) return;
+    dismissReview(request, true);
+    closeReviewed(targets, true);
+  }
+  useLayoutEffect(() => {
+    if (!review) {
+      const anchor = reviewFocus.current;
+      reviewFocus.current = null;
+      if (!anchor || !shown || pasteBlocked || projectChanging || document.hidden) return;
+      const target = anchor.isConnected && !anchor.matches(':disabled') ? anchor :
+        panel.current?.querySelector<HTMLElement>('.terminal-tab-main[aria-selected="true"]') ?? panel.current;
+      target?.focus({ preventScroll: true });
+      return;
+    }
+    if (!reviewCurrent) {
+      const same = review.owner === owner && shown && !projectChanging && !pasteBlocked;
+      dismissReview(review, same);
+      if (same) setNotice('Terminals changed. Review the remaining tabs before closing them.');
+      return;
+    }
+    const abandon = () => dismissReview(review, false);
+    const hidden = () => { if (document.hidden) abandon(); };
+    window.addEventListener('blur', abandon);
+    document.addEventListener('visibilitychange', hidden);
+    return () => {
+      window.removeEventListener('blur', abandon);
+      document.removeEventListener('visibilitychange', hidden);
+    };
+  }, [dismissReview, review, reviewCurrent, shown, pasteBlocked, projectChanging, owner, setNotice]);
+
+  if (connecting && !parked.length) return shown ? <TerminalStatus
     failed={listeners === 'failed'}
     retry={() => {
       setListeners('pending');
@@ -2568,6 +2891,8 @@ function TerminalPanelImpl({
         } as CSSProperties
       }
       aria-label="Terminal"
+      inert={projectChanging}
+      tabIndex={retainProjects && !tabs.length ? -1 : undefined}
       aria-hidden={!shown}
       data-testid="terminal-panel"
       data-terminal-state={shown ? 'open' : 'closed'}
@@ -2600,6 +2925,15 @@ function TerminalPanelImpl({
           navigation={map && { keymap: map, select: selectFromStrip, rovingFocus: true }}
           side={tabSide} activate={activateTab} close={closeTab} create={createTab} move={moveTab} rename={renameTab} notice={setNotice} />
         <div className="terminal-panel-actions">
+          {shown && others.targets.length > 0 && (
+            <button type="button" className="terminal-panel-action terminal-other-projects"
+              aria-label={otherLabel} title={otherLabel} aria-haspopup="dialog"
+              data-testid="terminal-other-projects" disabled={!reviewAllowed}
+              onClick={event => showReview(event.currentTarget)}>
+              <Folders size={14} aria-hidden="true" />
+              {others.targets.length}
+            </button>
+          )}
           {shown && active && (
             <TerminalSplitButton
               key={[active.key, !!split, width < TERMINAL_SPLIT_MIN_WIDTH, tabs.length].join('-')}
@@ -2638,6 +2972,24 @@ function TerminalPanelImpl({
           </button>
         </div>
       </div>
+      {shown && !projectChanging && !pasteBlocked && (recovery === 'checking' || recovery === 'closing' || unavailable ? (
+        recovery === 'checking' || recovery === 'closing' ?
+          <div className="terminal-projects" role="status">{recovery === 'checking' ? 'Verifying terminals…' : 'Closing terminals…'}</div> :
+          unavailable && <TerminalProjects
+            key={unavailable.entries.map(entry => entry.tab.key).join('-')}
+            count={unavailable.entries.length} retry={() => retryResume(value => value + 1)} close={closeUnavailable} />
+      ) : recovery === 'ended' ? (
+        <div className="terminal-projects" role="status">The terminals have closed. Choose New terminal to start again.</div>
+      ) : atLimit && !tabs.length ? (
+        <div className="terminal-projects terminal-project-limit">
+          <span role="status" id="terminal-project-limit">Terminal limit reached.</span>
+          <button type="button" className="button" aria-haspopup="dialog"
+            aria-describedby="terminal-project-limit" disabled={!reviewAllowed}
+            onClick={event => showReview(event.currentTarget)}>Manage terminals</button>
+        </div>
+      ) : recovery === 'limited' && !tabs.length ? (
+        <div className="terminal-projects" role="status">Space available. Choose New terminal to start a shell.</div>
+      ) : null)}
       <div
         ref={panesRef}
         className="terminal-panes"
@@ -2652,6 +3004,8 @@ function TerminalPanelImpl({
         } as CSSProperties}
         onContextMenu={(event) => event.preventDefault()}
       >
+        {/* Preserve the updater's per-shell count without rendering parked terminal content. */}
+        {parked.map(tab => <span key={'parked-' + tab.key} hidden data-terminal-key={tab.key} data-status="running" />)}
         {/* Reordering the strip must never physically detach a live xterm. */}
         {[...tabs].sort((a, b) => a.key - b.key).map((tab) => {
           const selected = tab.key === activeKey;
@@ -2764,8 +3118,11 @@ function TerminalPanelImpl({
                 }}
                 onCompositionStartCapture={prefix.cancel}
                 ref={(element) => {
-                  if (element !== null) containersRef.current.set(tab.key, element);
-                  else containersRef.current.delete(tab.key);
+                  if (element !== null) {
+                    containersRef.current.set(tab.key, element);
+                    const runtime = retainProjects && runtimesRef.current.get(tab.key);
+                    if (runtime && runtime.container.parentElement !== element) element.appendChild(runtime.container);
+                  } else containersRef.current.delete(tab.key);
                 }}
               />
               {tab.status === 'exited' && (
@@ -2834,7 +3191,7 @@ function TerminalPanelImpl({
         {layout && split && (
           <TerminalDivider key={split.join('-')} layout={layout} preferred={ratio} change={setRatio} />
         )}
-        {tabs.length === 0 && (
+        {shown && !projectChanging && !tabs.length && !atLimit && !unavailable && recovery === 'idle' && (
           <div className="terminal-empty" role="status">
             <SquareTerminal size={15} strokeWidth={1.7} aria-hidden="true" />
             <span>Starting terminal…</span>
@@ -3087,6 +3444,8 @@ function TerminalPanelImpl({
           </button>
         </div>
       )}
+      {review && reviewCurrent && <OtherTerminalProjects rows={review.list.rows}
+        dismiss={() => dismissReview(review, true)} close={slots => closeOtherTerminals(review, slots)} />}
       {pasteReview && <TerminalPasteDialog pending={pasteReview} answer={answerPaste} />}
     </section>
   );

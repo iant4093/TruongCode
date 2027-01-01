@@ -16,11 +16,18 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
 vi.mock('../components/TerminalPanel', async () => {
   const react = await import('react');
   return {
-    TerminalPanel({ newTabRef, onConnected, open, newTabShortcut, onOpenFile }: TerminalPanelProps) {
+    TerminalPanel({
+      newTabRef, onConnected, open, newTabShortcut, onOpenFile, onOpenWebLink, inputRef,
+      projectChanging, workspacePath, projectVisit,
+    }: TerminalPanelProps) {
       react.useLayoutEffect(() => { openFile = onOpenFile; return () => { openFile = undefined; }; }, [onOpenFile]);
       react.useImperativeHandle(newTabRef, () => warm);
       react.useLayoutEffect(() => { onConnected?.(); }, [onConnected]);
-      return react.createElement('div', { className: 'terminal-panel', hidden: !open }, newTabShortcut);
+      return react.createElement('div', {
+        className: 'terminal-panel', hidden: !open, inert: projectChanging, 'data-workspace': workspacePath,
+        'data-visit': projectVisit,
+        'data-actions': newTabRef || inputRef || onOpenFile || onOpenWebLink ? 'enabled' : 'none',
+      }, newTabShortcut);
     },
   };
 });
@@ -199,4 +206,125 @@ it('ignores an inactive terminal, stale preview and invalid host response withou
   expect(host.querySelector('.file-viewer-layer')).toBeNull();
   expect(host.textContent).not.toContain('../private.txt');
   expect(composer().value).toBe('unsent note');
+});
+
+it.each(['cancel', 'save', 'change project'])(
+  'keeps the terminal host parked across provider setup and requires a deliberate reopen on %s', async result => {
+    const fallback = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (name: string, args) => {
+      if (name === 'get_setup_info') return {
+        workspace_path: project, workspace_key: project, preferred_provider: 'openrouter', configured_model: null,
+        providers: [{
+          id: 'openrouter', label: 'Offline fixture', description: 'Offline test', recommended_model: 'demo',
+          models: [{ id: 'demo', label: 'Demo', context_window: 4096, reasoning: false }],
+          key_source: 'missing', key_required: false, key_url: null, key_placeholder: '', env_var: '', custom: false,
+        }],
+      };
+      if (name === 'complete_setup') return result === 'change project'
+        ? snapshot({ session: null, sessions: [], workspace_path: other })
+        : snapshot({ session: chat, sessions: [chat], workspace_path: project });
+      return fallback(name, args);
+    });
+    await startTerminal();
+    const mounted = panel()!;
+    const input = composer();
+    await act(async () => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '/connect');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await key(input, { key: 'Enter', code: 'Enter', ctrlKey: false, altKey: false });
+    await vi.waitFor(() => expect(host.querySelector('.onboarding-view')).not.toBeNull());
+    expect(panel()).toBe(mounted);
+    expect(mounted.hidden).toBe(true);
+    expect(mounted.hasAttribute('inert')).toBe(true);
+    expect(mounted.dataset.workspace).toBe('');
+    expect(mounted.dataset.actions).toBe('none');
+    expect(openFile).toBeUndefined();
+    await key(window);
+    await key(window, { key: 'j', code: 'KeyJ', altKey: false });
+    expect(mounted.hidden).toBe(true);
+    expect(warm).not.toHaveBeenCalled();
+    const click = async (selector: string) => {
+      const button = host.querySelector<HTMLButtonElement>(selector);
+      if (!button) throw new Error('Missing setup action ' + selector);
+      await act(async () => button.click());
+    };
+    if (result === 'cancel') await click('.onboarding-settings-link');
+    else {
+      await click('[data-provider="openrouter"]');
+      await click('.onboarding-start');
+      await click('.onboarding-start');
+      expect(invoke.mock.calls.filter(([name]) => name === 'complete_setup')).toHaveLength(1);
+    }
+    await vi.waitFor(() => expect(composer()).not.toBeNull());
+    expect(panel()).toBe(mounted);
+    expect(mounted.hidden).toBe(true);
+    expect(mounted.hasAttribute('inert')).toBe(false);
+    expect(mounted.dataset.workspace).toBe(result === 'change project' ? other : project);
+    expect(warm).not.toHaveBeenCalled();
+    await key(composer(), { key: 'j', code: 'KeyJ', altKey: false });
+    expect(mounted.hidden).toBe(false);
+    expect(openFile).toBeTypeOf('function');
+    expect(warm).not.toHaveBeenCalled();
+  });
+
+it.each(['reopen', 'cancel', 'fail'])('retires the visible terminal only after same-folder success (%s)', async outcome => {
+  const fallback = invoke.getMockImplementation()!;
+  let settle!: () => void;
+  invoke.mockImplementation(async (name, args) => name === 'open_workspace' ? new Promise((resolve, reject) => {
+    settle = () => outcome === 'fail' ? reject(new Error('Cannot open folder'))
+      : resolve(snapshot({ session: chat, sessions: [chat], workspace_path: project }));
+  }) : fallback(name, args));
+  await startTerminal();
+  const hostPanel = panel()!;
+  expect(hostPanel.dataset.visit).toBe('0');
+  await key(window, { key: 'k', code: 'KeyK', altKey: false, shiftKey: true });
+  const search = host.querySelector<HTMLInputElement>('.palette-search-input')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'open folder');
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const command = Array.from(host.querySelectorAll<HTMLElement>('.palette-command-row'))
+    .find(row => row.textContent?.includes('Open folder'));
+  if (!command) throw new Error('Missing Open folder command');
+  await act(async () => command.click());
+  const path = host.querySelector<HTMLInputElement>('#workspace-path-input')!;
+  expect(path.value).toBe(project);
+  if (outcome === 'cancel') {
+    await key(path, { key: 'Escape', code: 'Escape', ctrlKey: false, altKey: false });
+    expect(invoke.mock.calls.some(([name]) => name === 'open_workspace')).toBe(false);
+  } else {
+    await act(async () => host.querySelector<HTMLButtonElement>('.workspace-dialog button[type=submit]')!.click());
+    expect(invoke).toHaveBeenCalledWith('open_workspace', { path: project });
+    expect(hostPanel.hasAttribute('inert')).toBe(true);
+    expect(hostPanel.dataset.visit).toBe('0');
+    await act(async () => settle());
+  }
+  expect(panel()).toBe(hostPanel);
+  expect(hostPanel.hasAttribute('inert')).toBe(false);
+  expect(hostPanel.dataset.workspace).toBe(project);
+  expect(hostPanel.dataset.visit).toBe(outcome === 'reopen' ? '1' : '0');
+  expect(hostPanel.hidden).toBe(outcome === 'reopen');
+  expect(warm).not.toHaveBeenCalled();
+});
+
+it('also starts a new terminal visit when Add project in Settings returns the current folder', async () => {
+  const picker = vi.spyOn(await import('../contract'), 'pickWorkspaceDirectory').mockResolvedValue(project);
+  const fallback = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (name, args) => name === 'open_workspace'
+    ? snapshot({ session: chat, sessions: [chat], workspace_path: project }) : fallback(name, args));
+  await startTerminal();
+  const hostPanel = panel()!;
+  await key(window, { key: ',', code: 'Comma', altKey: false });
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await act(async () => host.querySelector<HTMLButtonElement>('#settings-tab-projects')!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>('[title="Choose a folder to open as a project"]')!.click());
+  expect(picker).toHaveBeenCalledTimes(1);
+  expect(invoke).toHaveBeenCalledWith('open_workspace', { path: project });
+  expect(panel()).toBe(hostPanel);
+  expect(hostPanel.dataset.visit).toBe('1');
+  expect(hostPanel.hidden).toBe(true);
+  expect(hostPanel.dataset.workspace).toBe(project);
+  expect(warm).not.toHaveBeenCalled();
 });

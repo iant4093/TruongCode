@@ -25,6 +25,7 @@
 // without a reload.
 
 import type { createHighlighterCore, GrammarState } from 'shiki/core';
+import { prepareCppPatterns } from './cppHighlight';
 import { currentShikiTheme, type CodeThemeId } from './themes';
 
 /** Default Codex Dark Shiki theme (`houston`: amber keywords, mint strings). */
@@ -94,6 +95,9 @@ const LANGUAGE_LOADERS = {
   java: () => import('@shikijs/langs/java'),
   c: () => import('@shikijs/langs/c'),
   cpp: () => import('@shikijs/langs/cpp'),
+  // Requesting just one of C++'s embedded grammars should not warm C++.
+  regexp: () => import('@shikijs/langs/regexp'),
+  glsl: () => import('@shikijs/langs/glsl'),
 };
 type Language = keyof typeof LANGUAGE_LOADERS;
 
@@ -104,7 +108,7 @@ const aliases = new Map<string, Language>([
   ['js', 'javascript'], ['cjs', 'javascript'], ['mjs', 'javascript'],
   ['rs', 'rust'], ['sh', 'bash'], ['shell', 'bash'], ['zsh', 'bash'], ['shellscript', 'bash'],
   ['py', 'python'], ['md', 'markdown'], ['yml', 'yaml'], ['c++', 'cpp'],
-  ['cpp-macro', 'cpp'], ['regexp', 'cpp'], ['regex', 'cpp'], ['glsl', 'cpp'],
+  ['cpp-macro', 'cpp'], ['regex', 'regexp'],
 ]);
 
 export function bundledLanguage(raw: string): Language | null {
@@ -116,14 +120,14 @@ export function bundledLanguage(raw: string): Language | null {
 const PLAIN_LANGUAGES = new Set(['', 'text', 'txt', 'plain', 'plaintext', 'console', 'output']);
 
 let highlighter: Highlighter | null = null;
-let engine: Promise<Highlighter> | null = null;
+let engine: ReturnType<typeof createEngine> | null = null;
 const languages = new Map<Language, Promise<boolean>>();
 
 const themes = new Map<CodeThemeId, Promise<boolean>>();
 const failedThemes = new Map<CodeThemeId, { attempts: number; waiting: Set<() => void> }>();
 
 /** One engine with independent grammar and palette registration. */
-async function createEngine(): Promise<Highlighter> {
+async function createEngine() {
   const [{ createHighlighterCore }, { createJavaScriptRegexEngine, defaultJavaScriptRegexConstructor }] = await Promise.all([
     import('shiki/core'),
     import('shiki/engine/javascript'),
@@ -144,7 +148,10 @@ async function createEngine(): Promise<Highlighter> {
       return defaultJavaScriptRegexConstructor(pattern);
     },
   });
-  return createHighlighterCore({ engine, themes: [], langs: [] });
+  const instance = await createHighlighterCore({ engine, themes: [], langs: [] });
+  // Use the scanner's existing string cache and the exact same compiler,
+  // including the WebKit compatibility rules above.
+  return { instance, prepareCpp: () => prepareCppPatterns(pattern => engine.createScanner([pattern])) };
 }
 
 function loadTheme(id: CodeThemeId): Promise<boolean> {
@@ -152,7 +159,7 @@ function loadTheme(id: CodeThemeId): Promise<boolean> {
   if (pending) return pending;
   const failed = failedThemes.get(id);
   const request = Promise.all([engine ??= createEngine(), THEME_LOADERS[id](failed?.attempts ?? 0)])
-    .then(([instance, theme]) => {
+    .then(([{ instance }, theme]) => {
       instance.loadThemeSync(theme.default);
       return instance.getLoadedThemes().includes(id);
     })
@@ -192,7 +199,8 @@ function loadLanguage(lang: Language): Promise<boolean> {
   const pending = languages.get(lang);
   if (pending) return pending;
   const request = Promise.all([engine ??= createEngine(), LANGUAGE_LOADERS[lang]()])
-    .then(([instance, grammar]) => {
+    .then(async ([{ instance, prepareCpp }, grammar]) => {
+      if (lang === 'cpp') await prepareCpp();
       // Commit synchronously so concurrent loads sharing embedded grammars
       // (HTML + JavaScript, C++ + C) always see a consistent registry.
       instance.loadLanguageSync(grammar.default);

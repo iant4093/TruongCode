@@ -166,7 +166,35 @@ pub(super) fn draw(
         } else {
             "Workers · current chat"
         };
-    let block = modal_block(heading.into(), theme.accent, theme);
+    let mut heading = heading.to_owned();
+    if menu.details.is_none() && menu.confirm.is_none() && menu.filter_text().is_none() {
+        let hidden = menu.folded_count();
+        let summary = if hidden > 0 {
+            format!(" · {hidden} hidden")
+        } else {
+            String::new()
+        };
+        heading.push_str(&summary);
+        if let Some((folded, count)) = menu.row().and_then(|row| menu.branch(row.id)) {
+            let action = if folded { "Expand" } else { "Fold" };
+            let cue = format!(" · Space {action} {count}");
+            // Leave the icon, left border and one separator clear of
+            // the activity tabs drawn after this popup.
+            let room = usize::from(rect.width.saturating_sub(super::ACTIVITY_TAB_COLUMNS + 4));
+            let fits = |text: &str| super::Span::raw(text).width() <= room;
+            let mut label = format!("{heading}{cue}");
+            if !fits(&label) {
+                label = format!("Workers{summary}{cue}");
+            }
+            if fits(&label) {
+                heading = label;
+                if let Some(targets) = pointer.as_deref_mut() {
+                    targets.branch = Some((folded, count));
+                }
+            }
+        }
+    }
+    let block = modal_block(heading, theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let width = usize::from(inner.width);
@@ -181,6 +209,17 @@ pub(super) fn draw(
         lines.push(Line::from(
             "Unfinished work may be lost. The parent continues.",
         ));
+        // The stop targets one direct worker. Its own helpers share its
+        // cancellation, even when this inventory cannot show them all.
+        if menu
+            .row()
+            .is_some_and(|row| row.id == id && row.mode == opencode_core::AgentMode::Build)
+        {
+            lines.push(Line::styled(
+                "Any helpers this worker runs also stop, even if folded.",
+                warn,
+            ));
+        }
         lines.push(Line::from(""));
         lines.push(Line::styled("Ctrl+Y  Request stop    Esc  Back", warn));
     } else if let Some(details) = &menu.details {
@@ -255,8 +294,13 @@ pub(super) fn draw(
             let parent = row
                 .parent
                 .map_or_else(|| "here".to_string(), |p| p.to_string()[..8].into());
+            let branch = match menu.branch(row.id) {
+                Some((true, _)) => "▸",
+                Some((false, _)) => "▾",
+                None => " ",
+            };
             let line = format!(
-                "{mark} {}  {parent:<8}  {:<8}  {status:<11}  {}",
+                "{mark}{branch}{}  {parent:<8}  {:<8}  {status:<11}  {}",
                 &row.id.to_string()[..8],
                 row.mode.as_str(),
                 row.cost.as_deref().unwrap_or("—")

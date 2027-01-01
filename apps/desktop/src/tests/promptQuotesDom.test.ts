@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ContextMenuHost, getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
+import { QuoteSelectionPopover } from '../components/QuoteSelectionPopover';
 import { TurnCard } from '../components/TurnCard';
 import * as clipboard from '../lib/clipboard';
 import { buildTurnsFromMessages } from '../lib/ledger';
@@ -82,6 +83,96 @@ it('keeps a reversed selection inside one message and never substitutes a matchi
   expect(foreign.textActions!.nativeCopy()).toBeUndefined();
   expect(copy).not.toHaveBeenCalled();
 });
+
+it.each(['cleared', 'moved', 'reversed', 'reloaded', 'hidden', 'editor'])(
+  'checks a quote selection again after it is %s without disturbing another edit', async change => {
+    show('same same', false, false);
+    const previous = bubble();
+    const node = document.createTreeWalker(previous, NodeFilter.SHOW_TEXT).nextNode()!;
+    const editor = el.appendChild(document.createElement('textarea'));
+    editor.value = 'Unrelated draft';
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(node, 4, node, 0);
+    const commands = requestFor(previous).sections.flatMap(section => section.items);
+    const stale = commands.find(item => item.id === 'quote-selection')!;
+    if (change === 'cleared') selection.removeAllRanges();
+    if (change === 'moved') selection.setBaseAndExtent(node, 9, node, 5);
+    if (change === 'reversed') selection.setBaseAndExtent(node, 0, node, 4);
+    if (change === 'reloaded') {
+      show('same same', false, false);
+      expect(bubble()).toBe(previous);
+    }
+    if (change === 'hidden') previous.hidden = true;
+    if (change === 'editor') {
+      editor.focus();
+      editor.setSelectionRange(3, 5);
+    }
+    hideContextMenu();
+    await stale.onSelect();
+    expect(quote).not.toHaveBeenCalled();
+    expect(editor.value).toBe('Unrelated draft');
+    if (change === 'editor') {
+      expect(document.activeElement).toBe(editor);
+      expect(editor.selectionStart).toBe(3);
+      expect(editor.selectionEnd).toBe(5);
+    }
+    previous.hidden = false;
+    editor.blur();
+    selection.setBaseAndExtent(node, 9, node, 5);
+    const fresh = requestFor(previous).sections.flatMap(section => section.items);
+    hideContextMenu();
+    await fresh.find(item => item.id === 'quote-selection')!.onSelect();
+    expect(quote).toHaveBeenCalledExactlyOnceWith({
+      text: 'same', role: 'user', turnId: 'turn-' + MESSAGE_ID, messageId: MESSAGE_ID,
+    });
+  });
+
+it.each(['cleared', 'moved', 'reloaded', 'during press'])(
+  'checks the live floating quote before a delayed selectionchange after %s', change => {
+    show('same same', false, false);
+    const previous = bubble();
+    const node = document.createTreeWalker(previous, NodeFilter.SHOW_TEXT).nextNode()!;
+    const pop = createRoot(el.appendChild(document.createElement('div')));
+    const button = () => document.querySelector<HTMLButtonElement>('.quote-selection-button')!;
+    const refresh = () => act(() => { document.dispatchEvent(new Event('selectionchange')); });
+    const selection = document.getSelection()!;
+    const set = (offset: number) => {
+      const range = document.createRange();
+      range.setStart(node, offset);
+      range.setEnd(node, offset + 4);
+      range.getBoundingClientRect = () => new DOMRect(20, 50, 100, 12);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    };
+    try {
+      act(() => pop.render(createElement(QuoteSelectionPopover, { onQuote: quote })));
+      set(0);
+      refresh();
+      const old = button();
+      expect(old).toBeTruthy();
+      if (change === 'during press') {
+        old.dispatchEvent(new MouseEvent('mousedown', { detail: 1, bubbles: true, cancelable: true }));
+      }
+      if (change === 'reloaded') {
+        show('same same', false, false);
+        expect(bubble()).toBe(previous);
+      } else if (change === 'cleared') selection.removeAllRanges();
+      else set(5);
+      if (change === 'during press') refresh();
+      act(() => {
+        old.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true, cancelable: true }));
+      });
+      expect(quote).not.toHaveBeenCalled();
+      set(5);
+      refresh();
+      act(() => button().click());
+      expect(quote).toHaveBeenCalledExactlyOnceWith({
+        text: 'same', role: 'user', turnId: 'turn-' + MESSAGE_ID, messageId: MESSAGE_ID,
+      });
+    } finally {
+      act(() => pop.unmount());
+    }
+  });
 
 it('retires a menu on identical history replacement or focus loss, even with the same DOM node', async () => {
   show(words);

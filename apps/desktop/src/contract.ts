@@ -1933,6 +1933,14 @@ export function prepareAside(
   return invoke<AsidePreview>('prepare_aside', { requestId, target, question, includeContext, thread });
 }
 
+export type AsideSelection = { message_id: string; role: 'user' | 'assistant'; text: string };
+
+export function prepareAsideSelection(
+  requestId: string, target: AsideTarget, question: string, selection: AsideSelection,
+): Promise<AsidePreview> {
+  return invoke<AsidePreview>('prepare_aside_selection', { requestId, target, question, selection });
+}
+
 export function askAside(requestId: string, reviewId: string): Promise<string> {
   return invoke<string>('ask_aside', { requestId, reviewId });
 }
@@ -5500,6 +5508,11 @@ export function openTerminal(
 /** Release a deferred shell only after both listeners can route its id. */
 export function attachTerminal(id: string, expectedWorkspace: string, cwd?: TerminalChat): Promise<void> {
   return invoke<void>('terminal_attach', { id, expectedWorkspace, ...(cwd ? { cwd } : {}) });
+}
+
+/** Verify attached shells before restoring this project's in-memory panes. */
+export function resumeTerminals(ids: string[], expectedWorkspace: string): Promise<string[]> {
+  return invoke<string[]>('terminal_resume', { ids, expectedWorkspace });
 }
 
 /** Send raw input (keystrokes, paste data) to a terminal's PTY. */

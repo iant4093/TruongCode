@@ -313,6 +313,24 @@ async fn large_worker_tree_labels_partial_counts_and_never_invents_missing_activ
     assert!(view.contains("counts limited") && view.contains("Tab/Esc  Back"));
     assert!(view.contains("Direct 127  Descendants 127  Running 0  Unknown 0"));
     assert_eq!(panel(&host).details.as_ref().unwrap().parents, [root]);
+    key(&mut host, KeyCode::Esc).await;
+    let small = fork_picker::draw(&mut host, 64, 14);
+    assert!(
+        small.contains("Space Fold 127") && small.contains("limited"),
+        "{small}"
+    );
+    key(&mut host, KeyCode::Char(' ')).await;
+    let small = fork_picker::draw(&mut host, 64, 14);
+    assert!(
+        small.contains("127 hidden")
+            && small.contains("Space Expand 127")
+            && small.contains("limited")
+            && small.matches("Workers").count() == 2
+            && small.contains("Jobs"),
+        "{small}"
+    );
+    assert_eq!(panel(&host).filtered().count(), 1);
+    assert_eq!(panel(&host).row().unwrap().id, branch.id);
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
@@ -367,6 +385,40 @@ mod pointer {
     async fn click(host: &mut Host, pos: (u16, u16)) {
         point(host, Down(Left), pos).await;
         point(host, Up(Left), pos).await;
+    }
+
+    #[tokio::test]
+    async fn a_fold_never_transfers_a_pressed_or_reviewed_worker_click() {
+        let provider = MockAnthropic::start().await;
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let root = host.session_id;
+        let parent = saved_session(&host, "parent", Some(root)).id;
+        saved_session(&host, "child", Some(parent));
+        submit_draft(&mut host, "/workers").await;
+        let pos = worker_at(&mut host, parent, 104, 26);
+        point(&mut host, Down(Left), pos).await;
+        key(&mut host, KeyCode::Char(' ')).await;
+        point(&mut host, Up(Left), pos).await;
+        assert_eq!(panel(&host).folded_count(), 0);
+        assert!(!screen(&mut host).contains("Click again"));
+        click(&mut host, pos).await;
+        assert!(screen(&mut host).contains("Click again"));
+        key(&mut host, KeyCode::Char(' ')).await;
+        click(&mut host, pos).await;
+        key(&mut host, KeyCode::Enter).await;
+        let frame = screen(&mut host);
+        assert!(
+            frame.contains("1 hidden") && !frame.contains("Click again"),
+            "{frame}"
+        );
+        assert_eq!(host.session_id, root);
+        click(&mut host, pos).await;
+        assert!(panel(&host).details.is_none() && screen(&mut host).contains("Click again"));
+        click(&mut host, pos).await;
+        assert_eq!(panel(&host).details.as_ref().unwrap().id, parent);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
     }
 
     #[tokio::test]
@@ -1155,6 +1207,306 @@ mod filter {
         assert_eq!(host.session_id, root);
         assert!(host.state.composer.is_empty() && provider.turn_requests().is_empty());
         assert!(!screen(&mut host).contains("untrusted"));
+        provider.shutdown();
+    }
+}
+
+mod families {
+    use super::*;
+    use crossterm::event::KeyEventKind;
+
+    async fn layout(fixture: &TuiFixture, mini: bool) -> Host {
+        let mut options = fixture.options();
+        options.mini_replay = mini.then_some(3);
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        Host::new(runtime, options).unwrap()
+    }
+
+    async fn pick(host: &mut Host, id: Uuid) {
+        let index = panel(host).filtered().position(|row| row.id == id).unwrap();
+        for _ in 0..panel(host).rows.len() {
+            if panel(host).selected == index {
+                break;
+            }
+            let down = panel(host).selected < index;
+            key(host, if down { KeyCode::Down } else { KeyCode::Up }).await;
+        }
+        assert_eq!(panel(host).row().unwrap().id, id);
+    }
+
+    fn ids(host: &Host) -> Vec<Uuid> {
+        panel(host).filtered().map(|row| row.id).collect()
+    }
+
+    #[tokio::test]
+    async fn nested_folds_preserve_other_branches_and_reveal_only_the_selected_search_path() {
+        let provider = MockAnthropic::start().await;
+        for mini in [false, true] {
+            let f = TuiFixture::new(&provider.base_url);
+            let mut host = layout(&f, mini).await;
+            host.state.view.mouse_capture = false;
+            let root = host.session_id;
+            let a = saved_session(&host, "HIDDEN_PARENT", Some(root)).id;
+            let b = saved_session(&host, "HIDDEN_BRANCH", Some(a)).id;
+            let leaf = saved_session(&host, "HIDDEN_LEAF", Some(b)).id;
+            let sister = saved_session(&host, "HIDDEN_SIBLING", Some(a)).id;
+            let other = saved_session(&host, "HIDDEN_OTHER", Some(root)).id;
+            let other_leaf = saved_session(&host, "HIDDEN_OTHER_CHILD", Some(other)).id;
+            host.state.composer.set_text("Keep this draft.");
+            key(&mut host, KeyCode::Left).await;
+            let caret = host.state.composer.cursor();
+            palette(&mut host).await;
+            let ticket = panel(&host).ticket;
+            let all = ids(&host);
+            assert_eq!(all.len(), 6);
+            for id in [other, b] {
+                pick(&mut host, id).await;
+                let frame = fork_picker::draw(&mut host, 64, 14);
+                assert!(frame.contains("Space Fold 1"), "{frame}");
+                key(&mut host, KeyCode::Char(' ')).await;
+                assert!(panel(&host).pending.is_none() && !panel(&host).visible);
+                assert!(screen(&mut host).contains("Space Expand 1"));
+            }
+            assert_eq!(ids(&host).len(), 4);
+            assert!(!ids(&host).contains(&leaf) && !ids(&host).contains(&other_leaf));
+            assert!(ids(&host).contains(&sister));
+            pick(&mut host, a).await;
+            let frame = screen(&mut host);
+            assert!(
+                frame.contains("2 hidden") && frame.contains("Space Fold 2"),
+                "{frame}"
+            );
+            key(&mut host, KeyCode::Char(' ')).await;
+            key(&mut host, KeyCode::Enter).await;
+            let frame = fork_picker::draw(&mut host, 64, 14);
+            assert!(
+                frame.contains("4 hidden") && frame.contains("Space Expand 2"),
+                "{frame}"
+            );
+            assert!(frame.contains(&format!("Selected  {a}")) && !frame.contains("HIDDEN_"));
+            assert_eq!(ids(&host).len(), 2);
+            assert_eq!(panel(&host).ticket, ticket);
+            key(&mut host, KeyCode::Char(' ')).await;
+            assert!(ids(&host).contains(&b) && ids(&host).contains(&sister));
+            assert!(!ids(&host).contains(&leaf));
+            screen(&mut host);
+            key(&mut host, KeyCode::Char(' ')).await;
+            screen(&mut host);
+            key(&mut host, KeyCode::Char('/')).await;
+            key(&mut host, KeyCode::Char(' ')).await;
+            assert_eq!(panel(&host).filter_text(), Some(" "));
+            assert_eq!(ids(&host), all);
+            key(&mut host, KeyCode::Esc).await;
+            assert_eq!(panel(&host).row().unwrap().id, a);
+            assert_eq!(panel(&host).folded_count(), 4);
+            screen(&mut host);
+            key(&mut host, KeyCode::Char('/')).await;
+            host.handle_terminal_event(Event::Paste(leaf.to_string()))
+                .await;
+            let frame = screen(&mut host);
+            assert!(!frame.contains("Space Fold") && !frame.contains(" hidden"));
+            assert_eq!(ids(&host), vec![leaf]);
+            key(&mut host, KeyCode::Enter).await;
+            screen(&mut host);
+            key(&mut host, KeyCode::Char(' ')).await;
+            assert_eq!(ids(&host), vec![leaf]);
+            key(&mut host, KeyCode::Esc).await;
+            assert_eq!(panel(&host).row().unwrap().id, leaf);
+            assert!(screen(&mut host).contains("1 hidden"));
+            assert!(ids(&host).contains(&b) && !ids(&host).contains(&other_leaf));
+            assert_eq!(panel(&host).ticket, ticket);
+            key(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.session_id, root);
+            assert_eq!(host.state.composer.text(), "Keep this draft.");
+            assert_eq!(host.state.composer.cursor(), caret);
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn busy_worker_folds_do_not_hide_another_status_or_authorize_stop() {
+        let provider = MockAnthropic::start().await;
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let root = host.session_id;
+        let running = saved_session(&host, "live", Some(root)).id;
+        let parent = saved_session(&host, "other", Some(root)).id;
+        let child = saved_session(&host, "nested", Some(parent)).id;
+        host.active_job = Some(32);
+        host.subtask = Some(ActiveSubtask {
+            child_session_id: running,
+        });
+        host.state.busy = true;
+        submit_draft(&mut host, "/workers").await;
+        assert!(screen(&mut host).contains("Active (1)"));
+        ctrl(&mut host, 'a').await;
+        let frame = screen(&mut host);
+        assert!(
+            frame.contains("Recorded (2)") && frame.contains("Space Fold 1"),
+            "{frame}"
+        );
+        key(&mut host, KeyCode::Char(' ')).await;
+        ctrl(&mut host, 'd').await;
+        ctrl(&mut host, 'y').await;
+        let frame = screen(&mut host);
+        assert!(
+            frame.contains("1 hidden") && !frame.contains("Review stop"),
+            "{frame}"
+        );
+        assert_eq!(ids(&host), vec![parent]);
+        ctrl(&mut host, 'a').await;
+        let frame = screen(&mut host);
+        assert!(
+            frame.contains("Active (1)")
+                && !frame.contains(" hidden")
+                && !frame.contains("Space Fold"),
+            "{frame}"
+        );
+        assert_eq!(ids(&host), vec![running]);
+        key(&mut host, KeyCode::Char(' ')).await;
+        assert_eq!(ids(&host), vec![running]);
+        assert_eq!(host.active_job, Some(32));
+        assert!(panel(&host).confirm.is_none() && !host.state.cancelling);
+        ctrl(&mut host, 'a').await;
+        assert!(screen(&mut host).contains("1 hidden"));
+        key(&mut host, KeyCode::Char(' ')).await;
+        assert_eq!(ids(&host), vec![parent, child]);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_status_change_reveals_the_same_selected_worker_through_an_existing_fold() {
+        let provider = MockAnthropic::start().await;
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let root = host.session_id;
+        let a = saved_session(&host, "parent", Some(root)).id;
+        let b = saved_session(&host, "nested", Some(a)).id;
+        let c = saved_session(&host, "leaf", Some(b)).id;
+        submit_draft(&mut host, "/workers").await;
+        // Supply successive snapshots to the pure menu. The middle row
+        // changes tabs while the top and bottom rows remain inactive.
+        let mut rows = panel(&host).rows.clone();
+        rows.iter_mut().find(|r| r.id == b).unwrap().active = true;
+        let Overlay::Workers(menu) = &mut host.state.overlay else {
+            panic!()
+        };
+        menu.update(rows.clone(), false);
+        let local = |host: &mut Host, key| {
+            assert!(host
+                .state
+                .handle_workers_key(KeyEvent::new(key, KeyModifiers::NONE))
+                .is_empty())
+        };
+        assert_eq!(ids(&host), vec![a, c]);
+        assert!(screen(&mut host).contains("Space Fold 1"));
+        local(&mut host, KeyCode::Char(' '));
+        assert_eq!(ids(&host), vec![a]);
+        screen(&mut host);
+        assert!(host
+            .state
+            .handle_workers_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
+            .is_empty());
+        assert_eq!(ids(&host), vec![b]);
+        rows.iter_mut().find(|r| r.id == b).unwrap().active = false;
+        let Overlay::Workers(menu) = &mut host.state.overlay else {
+            panic!()
+        };
+        menu.update(rows, false);
+        assert_eq!(menu.row().unwrap().id, b);
+        assert!(!menu.active && menu.folded_count() == 0 && !menu.visible);
+        assert_eq!(ids(&host), vec![a, b, c]);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn only_a_complete_current_worker_row_can_fold_and_refresh_keeps_the_parent_identity() {
+        let provider = MockAnthropic::start().await;
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let root = host.session_id;
+        let a = saved_session(&host, "parent", Some(root)).id;
+        let b = saved_session(&host, "child", Some(a)).id;
+        submit_draft(&mut host, "/workers").await;
+        for size in [(63, 20), (65, 13)] {
+            fork_picker::draw(&mut host, size.0, size.1);
+            key(&mut host, KeyCode::Char(' ')).await;
+            assert_eq!(ids(&host), vec![a, b]);
+        }
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            screen(&mut host);
+            host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char(' '),
+                KeyModifiers::NONE,
+                kind,
+            )))
+            .await;
+            assert_eq!(ids(&host), vec![a, b]);
+        }
+        for cause in [
+            "row", "selected", "size", "owner", "focus", "title", "clipped",
+        ] {
+            screen(&mut host);
+            match cause {
+                "size" => {
+                    host.handle_terminal_event(Event::Resize(81, 19)).await;
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                }
+                "owner" => {
+                    host.state.transcript_epoch += 1;
+                }
+                _ => {
+                    let Overlay::Workers(menu) = &mut host.state.overlay else {
+                        panic!()
+                    };
+                    match cause {
+                        "selected" => menu.selected = 1,
+                        "row" => menu.rows[0].cost = Some("changed".into()),
+                        "title" => menu.pointer.frame.as_deref_mut().unwrap().branch = None,
+                        _ => {
+                            menu.rows[0].cost = Some("x".repeat(100));
+                            fork_picker::draw(&mut host, 64, 14);
+                        }
+                    }
+                }
+            }
+            key(&mut host, KeyCode::Char(' ')).await;
+            assert_eq!(ids(&host), vec![a, b], "{cause}");
+            if cause == "focus" {
+                host.handle_terminal_event(Event::FocusGained).await;
+            }
+            let Overlay::Workers(menu) = &mut host.state.overlay else {
+                panic!()
+            };
+            menu.rows[0].cost = None;
+            menu.selected = 0;
+        }
+        screen(&mut host);
+        key(&mut host, KeyCode::Char(' ')).await;
+        assert_eq!(ids(&host), vec![a]);
+        let old = panel(&host).ticket;
+        let sibling = saved_session(&host, "new sibling", Some(root)).id;
+        saved_session(&host, "new child", Some(a));
+        let frame = screen(&mut host);
+        assert!(frame.contains("1 hidden"), "{frame}");
+        key(&mut host, KeyCode::F(5)).await;
+        assert_ne!(panel(&host).ticket, old);
+        assert_eq!(panel(&host).row().unwrap().id, a);
+        assert_eq!(ids(&host).len(), 2);
+        assert!(ids(&host).contains(&sibling));
+        assert!(screen(&mut host).contains("2 hidden"));
+        key(&mut host, KeyCode::Tab).await;
+        let frame = screen(&mut host);
+        assert!(frame.contains("Direct 2  Descendants 2") && !frame.contains("Space Expand"));
+        key(&mut host, KeyCode::Char(' ')).await;
+        assert_eq!(panel(&host).details.as_ref().unwrap().id, a);
+        assert_eq!(panel(&host).folded_count(), 2);
+        assert!(provider.turn_requests().is_empty());
         provider.shutdown();
     }
 }

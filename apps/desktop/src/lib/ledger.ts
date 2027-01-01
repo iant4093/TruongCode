@@ -640,7 +640,23 @@ function upsertToolResultDraft(
 const proseOwners = new WeakMap<readonly LedgerBlock[], {
   session: string; request: string; original: TurnRequest; createdAt: number | null;
   report: boolean; quoteInvalid?: boolean; assistantAt?: number;
+  asideReplyId?: string;
 }>();
+
+// The displayed transcript drops step metadata and unrendered parts. Keep
+// just the ID of a plain or normally recorded reply for a side selection.
+// Never copy reasoning or use its contents as selection context.
+function singleReply(parts: MessageDto['parts']) {
+  if (parts.length === 1) return parts[0].type === 'text';
+  const text = parts.length - 2;
+  if (text < 0 || parts[text].type !== 'text' || parts[text + 1].type !== 'step_meta') return false;
+  for (let i = 0; i < text; ++i) if (parts[i].type !== 'reasoning') return false;
+  return true;
+}
+
+export function savedAsideReply(turn: TurnView, messageId: string) {
+  return proseOwners.get(turn.blocks)?.asideReplyId === messageId;
+}
 
 // The final request stays stable when streaming replaces its block array.
 // Keep just its owner to recognize a background finish. It cannot validate
@@ -889,6 +905,7 @@ export function buildTurnsFromMessages(
     if (message.role === 'assistant') {
       const turn = current ?? startTurn(`turn-${message.id}`, null, message.created_at);
       const displayUsage = policies && promptOwned && !!message.id && message.session_id === usageOwner;
+      const asideReplyId = singleReply(message.parts) ? message.id : undefined;
       let receipt: Extract<MessagePart, { type: 'step_meta' }> | undefined;
       let compacted: boolean | undefined;
       for (const part of message.parts) {
@@ -901,7 +918,10 @@ export function buildTurnsFromMessages(
               if (origin) {
                 if (turn.blocks.length === count || !Number.isSafeInteger(message.created_at)) {
                   origin.quoteInvalid = true;
-                } else origin.assistantAt = message.created_at;
+                } else {
+                  origin.assistantAt = message.created_at;
+                  origin.asideReplyId = asideReplyId;
+                }
               }
             }
             break;

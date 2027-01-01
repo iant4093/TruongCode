@@ -14,6 +14,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TerminalShellInfo } from '../contract';
 import { TerminalPanel, type TerminalPanelProps } from '../components/TerminalPanel';
+import { liveTerminalPanes } from '../lib/updateReview';
 import { terminalSearchDecorations } from '../lib/terminalSearch';
 import { effectiveKeymap } from '../lib/keymap';
 import { TERMINAL_LEADER_TIMEOUT_MS } from '../lib/terminalLeader';
@@ -214,6 +215,7 @@ const xterm = vi.hoisted(() => {
 const contractMock = vi.hoisted(() => ({
   openTerminal: vi.fn(),
   attachTerminal: vi.fn(),
+  resumeTerminals: vi.fn(),
   resizeTerminal: vi.fn(),
   writeTerminal: vi.fn(),
   closeTerminal: vi.fn(),
@@ -274,6 +276,7 @@ beforeEach(() => {
   for (const mock of Object.values(contractMock)) mock.mockReset();
   contractMock.openTerminal.mockImplementation(defaultOpen);
   contractMock.attachTerminal.mockResolvedValue(undefined);
+  contractMock.resumeTerminals.mockImplementation(async (ids: string[]) => ids);
   contractMock.resizeTerminal.mockResolvedValue(undefined);
   contractMock.writeTerminal.mockResolvedValue(undefined);
   contractMock.closeTerminal.mockResolvedValue(true);
@@ -3758,5 +3761,686 @@ describe('per-chat terminal starts and local tab names', () => {
     clickTestId('terminal-new-tab');
     await flush();
     expect(tabButtons().some((button) => button.textContent?.includes('local only'))).toBe(false);
+  });
+});
+
+describe('live terminals across workbench projects', () => {
+  const home = '/work/project';
+  const other = '/work/other';
+  async function visit(workspacePath = home, open = true, extra: Partial<TerminalPanelProps> = {}) {
+    render({ workspacePath, open, retainProjects: true, ...extra });
+    await flush();
+  }
+  function action(text: string) {
+    const choice = Array.from(container.querySelectorAll<HTMLButtonElement>('.terminal-projects button'))
+      .find(button => button.textContent === text);
+    if (!choice) throw new Error('Missing action ' + text);
+    return choice;
+  }
+  function exit(id: string) {
+    act(() => listeners.exit?.({ id, code: 0, signal: null }));
+  }
+  async function split() {
+    await visit();
+    clickTestId('terminal-split-button');
+    clickTestId('terminal-split-new');
+    await flush();
+  }
+  function deferResume() {
+    let finish!: (reply: string[]) => void;
+    contractMock.resumeTerminals.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    return (ids: string[]) => finish(ids);
+  }
+
+  it('detaches a split until explicit verified return, including hidden output and updater counts', async () => {
+    await split();
+    const [left, right] = xterm.instances;
+    const hosts = [...container.querySelectorAll('.terminal-session')];
+    expect(hosts).toHaveLength(2);
+    await visit(home, false);
+    await visit(other, false);
+    expect(liveTerminalPanes()).toHaveLength(2);
+    expect(hosts.every(element => !element.isConnected)).toBe(true);
+    expect(container.textContent).not.toContain('Terminal 1');
+    await visit(other);
+    expect(liveTerminalPanes()).toHaveLength(3);
+    contractMock.resizeTerminal.mockClear();
+    const before = left.focusCalls;
+    act(() => {
+      listeners.output?.({ id: 'term-1', data_base64: btoa('hidden') });
+      left.dataCb?.('stale');
+      left.resizeCb?.({ cols: 90, rows: 41 });
+      left.ring();
+    });
+    expect(new TextDecoder().decode(Uint8Array.from(left.output))).toBe('hidden');
+    expect(terminal(2).output).toEqual([]);
+    expect(contractMock.resizeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(left.focusCalls).toBe(before);
+    await visit(home, false);
+    expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+    const finish = deferResume();
+    await visit();
+    expect(contractMock.resumeTerminals.mock.calls).toEqual([[['term-1', 'term-2'], home]]);
+    expect(container.querySelector('.terminal-session')).toBeNull();
+    expect(container.textContent).toContain('Verifying');
+    expect(document.activeElement).toBe(byTestId('terminal-panel'));
+    clickTestId('terminal-new-tab');
+    left.dataCb?.('during check');
+    finish(['term-2', 'term-1']);
+    await flush();
+    expect(hosts.every(element => element.isConnected)).toBe(true);
+    // WebKit otherwise focuses the panel on pointer-down in a split menu,
+    // which dismisses the action before the click reaches its target.
+    expect(byTestId('terminal-panel')?.hasAttribute('tabindex')).toBe(false);
+    expect(container.querySelector('.terminal-panes')?.getAttribute('data-split')).toBeTruthy();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(3);
+    expect(contractMock.attachTerminal).toHaveBeenCalledTimes(3);
+    expect(contractMock.closeAllTerminals).not.toHaveBeenCalled();
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    expect(liveTerminalPanes()).toHaveLength(3);
+    right.dataCb?.('verified');
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-2', 'verified']]);
+    act(() => root.render(null));
+    expect(xterm.instances.every(item => item.disposed)).toBe(true);
+    expect(contractMock.closeAllTerminals.mock.calls).toEqual([[['term-1', 'term-2', 'term-3']]]);
+  });
+
+  it.each(['empty', 'foreign', 'duplicate', 'exception', 'malformed'])(
+    'keeps the emulator unreachable on %s verification and restores after a deliberate retry', async kind => {
+      await visit();
+      await visit(other, false);
+      if (kind === 'exception') contractMock.resumeTerminals.mockRejectedValueOnce(new Error('private title'));
+      else contractMock.resumeTerminals.mockResolvedValueOnce(
+        { empty: [], foreign: ['foreign'], duplicate: ['term-1', 'term-1'], malformed: null }[kind]);
+      await visit();
+      expect(terminal().disposed).toBe(false);
+      expect(container.querySelector('.terminal-session')).toBeNull();
+      expect(container.textContent).not.toMatch(/Terminal 1|private title/);
+      expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+      expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+      act(() => action('Retry').click());
+      await flush();
+      expect(contractMock.resumeTerminals).toHaveBeenCalledTimes(2);
+      expect(container.querySelector('.terminal-session')).toBeTruthy();
+      expect(container.querySelector('.terminal-projects')).toBeNull();
+      expect(xterm.instances).toHaveLength(1);
+    });
+
+  it.each(['hidden', 'refused', 'pending'])(
+    'preserves split placement and width through a %s visit without exposing the terminals', async phase => {
+      await split();
+      const divider = () => container.querySelector<HTMLElement>('.terminal-divider');
+      dispatchKey(divider()!, { key: 'ArrowRight' });
+      expect(divider()?.getAttribute('aria-valuenow')).toBe('340');
+      await visit(other, false);
+      const stale = phase === 'pending' ? deferResume() : undefined;
+      if (phase === 'refused') contractMock.resumeTerminals.mockResolvedValueOnce([]);
+      await visit(home, phase !== 'hidden');
+      expect(container.querySelector('.terminal-session')).toBeNull();
+      expect(liveTerminalPanes()).toHaveLength(2);
+      await visit(other, false);
+      await visit(home, false);
+      stale?.(['term-1', 'term-2']);
+      await flush();
+      expect(contractMock.resumeTerminals).toHaveBeenCalledTimes(phase === 'hidden' ? 0 : 1);
+      expect(container.querySelector('.terminal-session')).toBeNull();
+      expect(divider()).toBeNull();
+      terminal(1).dataCb?.('still hidden');
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+
+      const finish = deferResume();
+      await visit();
+      expect(container.querySelector('.terminal-session')).toBeNull();
+      finish(['term-2', 'term-1']);
+      await flush();
+      expect(divider()?.getAttribute('aria-valuenow')).toBe('340');
+      expect(container.querySelector('#terminal-pane-1')?.getAttribute('data-side')).toBe('left');
+      expect(container.querySelector('#terminal-pane-2.is-active')?.getAttribute('data-side')).toBe('right');
+      expect(xterm.instances).toHaveLength(2);
+      expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+      expect(contractMock.attachTerminal).toHaveBeenCalledTimes(2);
+      expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+      expect(contractMock.closeAllTerminals).not.toHaveBeenCalled();
+    });
+
+  it('drops an exited split side during a passive visit and verifies only the surviving tab', async () => {
+    await split();
+    await visit(other, false);
+    await visit(home, false);
+    exit('term-2');
+    await visit(other, false);
+    await visit(home, false);
+    expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+    await visit();
+    expect(contractMock.resumeTerminals.mock.calls).toEqual([[['term-1'], home]]);
+    expect(container.querySelector('.terminal-divider')).toBeNull();
+    expect(container.querySelector('#terminal-pane-1.is-active')).toBeTruthy();
+    expect(terminal(1).disposed).toBe(true);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows just a verified split half and confirms before closing the other half', async () => {
+    await split();
+    await visit(other, false);
+    contractMock.resumeTerminals.mockResolvedValueOnce(['term-1']);
+    await visit();
+    expect(container.querySelectorAll('.terminal-session')).toHaveLength(1);
+    expect(container.querySelector('.terminal-panes')?.hasAttribute('data-split')).toBe(false);
+    expect(container.textContent).not.toContain('Terminal 2');
+    act(() => action('Close unavailable…').click());
+    expect(document.activeElement).toBe(action('Cancel'));
+    expect(container.querySelector('.terminal-projects')?.textContent).not.toMatch(/Terminal 2|project|zsh/);
+    dispatchKey(action('Cancel'), { key: 'Escape' });
+    expect(document.activeElement).toBe(action('Close unavailable…'));
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    act(() => action('Close unavailable…').click());
+    act(() => action('Close 1 terminal').click());
+    await flush();
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['term-2']]);
+    expect(terminal(1).disposed).toBe(true);
+    expect(terminal().disposed).toBe(false);
+    expect(liveTerminalPanes()).toHaveLength(1);
+    expect(container.querySelector('.terminal-projects')).toBeNull();
+  });
+
+  it('drops a stale verification and does not steal editor focus on the next return', async () => {
+    await visit();
+    await visit(other, false);
+    const stale = deferResume();
+    await visit();
+    await visit(other, false);
+    await visit(other);
+    stale(['term-1']);
+    await flush();
+    expect(container.textContent).not.toContain('Terminal 1');
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    expect(terminal().disposed).toBe(false);
+    await visit(home, false);
+    const finish = deferResume();
+    await visit();
+    const before = terminal().focusCalls;
+    const editor = document.createElement('textarea');
+    document.body.append(editor);
+    try {
+      editor.focus();
+      finish(['term-1']);
+      await flush();
+      expect(terminal().focusCalls).toBe(before);
+      expect(container.querySelector('.terminal-session')).toBeTruthy();
+      expect(document.activeElement).toBe(editor);
+    } finally { editor.remove(); }
+  });
+
+  it('retires exited shells during verification without reviving or replacing them', async () => {
+    await visit();
+    await visit(other, false);
+    const finish = deferResume();
+    await visit();
+    exit('term-1');
+    finish(['term-1']);
+    await flush();
+    expect(liveTerminalPanes()).toHaveLength(0);
+    expect(container.querySelector('.terminal-session')).toBeNull();
+    expect(container.textContent).toContain('have closed');
+    expect(terminal().disposed).toBe(true);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    clickTestId('terminal-new-tab');
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    expect(liveTerminalPanes()).toHaveLength(1);
+  });
+
+  it('cancels authorization across a modal or owner change and requires another deliberate request', async () => {
+    await visit();
+    await visit(other, false);
+    const finish = deferResume();
+    await visit();
+    await visit(home, true, { pasteBlocked: true });
+    finish(['term-1']);
+    await visit();
+    expect(contractMock.resumeTerminals).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.terminal-session')).toBeNull();
+    expect(action('Retry')).toBeTruthy();
+    const again = deferResume();
+    act(() => action('Retry').click());
+    await visit(home, true, { chat: { sessionId: 'changed', createdAt: 5, parentId: null } });
+    again(['term-1']);
+    await flush();
+    expect(contractMock.resumeTerminals).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('.terminal-session')).toBeNull();
+    expect(action('Retry')).toBeTruthy();
+  });
+
+  it('discards confirmation after an exit changes the exact set of unavailable shells', async () => {
+    await split();
+    await visit(other, false);
+    contractMock.resumeTerminals.mockResolvedValueOnce([]);
+    await visit();
+    act(() => action('Close unavailable…').click());
+    const old = action('Close 2 terminals');
+    expect(dispatchKey(old, { key: 'Enter', repeat: true }).defaultPrevented).toBe(true);
+    expect(dispatchKey(old, { key: 'Enter', isComposing: true }).defaultPrevented).toBe(true);
+    exit('term-1');
+    expect(old.isConnected).toBe(false);
+    act(() => old.click());
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    expect(action('Close unavailable…')).toBeTruthy();
+    expect(liveTerminalPanes()).toHaveLength(1);
+  });
+
+  it.each(['resolve', 'reject'])('never resumes a shell during a reviewed asynchronous close (%s)', async result => {
+    await visit();
+    await visit(other, false);
+    contractMock.resumeTerminals.mockResolvedValueOnce([]);
+    await visit();
+    let finish!: () => void;
+    contractMock.closeTerminal.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => result === 'resolve' ? resolve(true) : reject(new Error('private failure'));
+    }));
+    act(() => action('Close unavailable…').click());
+    act(() => action('Close 1 terminal').click());
+    await visit(other, false);
+    await visit(home);
+    expect(contractMock.resumeTerminals).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('Closing terminals');
+    expect(container.querySelector('.terminal-session')).toBeNull();
+    finish();
+    await flush();
+    expect(container.textContent).not.toContain('private failure');
+    expect(terminal().disposed).toBe(result === 'resolve');
+    if (result === 'reject') expect(action('Retry')).toBeTruthy();
+    else expect(container.textContent).toContain('have closed');
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['open', 'attach'])('drops buffered input and closes an interrupted %s exactly once before late completion', async stage => {
+    let finish!: () => void;
+    if (stage === 'open') contractMock.openTerminal.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ id: 'term-1', title: 'old', cwd: home, shell: 'zsh' });
+    }));
+    else contractMock.attachTerminal.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve(undefined);
+    }));
+    await visit();
+    terminal().dataCb?.('pending\r');
+    await visit(home, true, { projectChanging: true });
+    terminal().dataCb?.('during switch\r');
+    finish();
+    await flush();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['term-1']]);
+    expect(contractMock.attachTerminal).toHaveBeenCalledTimes(stage === 'open' ? 0 : 1);
+    await visit(other, false);
+    expect(terminal().disposed).toBe(true);
+    expect(liveTerminalPanes()).toHaveLength(0);
+    await visit();
+    expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    expect(contractMock.closeAllTerminals).not.toHaveBeenCalled();
+  });
+
+  it('holds writes and resize while changing projects, keeps the shell when a switch fails', async () => {
+    await visit();
+    await visit(home, true, { projectChanging: true });
+    terminal().dataCb?.('before ack\r');
+    terminal().resizeCb?.({ cols: 66, rows: 12 });
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.resizeTerminal).not.toHaveBeenCalled();
+    await visit();
+    terminal().dataCb?.('continue');
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-1', 'continue']]);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('enforces the eight-shell cap across projects and never launches on a background exit', async () => {
+    const newTabRef = { current: null as ((workspace: string) => void) | null };
+    await visit();
+    for (let i = 1; i < 8; i++) {
+      clickTestId('terminal-new-tab');
+      await flush();
+    }
+    await visit(other, false, { newTabRef });
+    await visit(other, true, { newTabRef });
+    expect(container.textContent).toContain('Terminal limit reached');
+    expect(document.activeElement).toBe(byTestId('terminal-panel'));
+    expect(liveTerminalPanes()).toHaveLength(8);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(8);
+    exit('term-4');
+    await flush();
+    expect(liveTerminalPanes()).toHaveLength(7);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(8);
+    act(() => newTabRef.current?.(other));
+    await flush();
+    expect(liveTerminalPanes()).toHaveLength(8);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(9);
+    expect(contractMock.openTerminal.mock.calls[8][4]).toBe(other);
+    clickTestId('terminal-new-tab');
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(9);
+    await visit(home, false);
+    await visit();
+    expect(contractMock.resumeTerminals.mock.calls).toEqual([
+      [['term-1', 'term-2', 'term-3', 'term-5', 'term-6', 'term-7', 'term-8'], home],
+    ]);
+    expect(container.querySelectorAll('.terminal-session')).toHaveLength(7);
+    expect(liveTerminalPanes()).toHaveLength(8);
+  });
+
+  it('parks the original emulator while setup has no workspace and keeps it hidden until verified', async () => {
+    const clipboard = await import('../lib/clipboard');
+    const read = vi.spyOn(clipboard, 'readClipboardText').mockResolvedValue('ignored');
+    await visit();
+    const shell = terminal();
+    const before = shell.focusCalls;
+    const surface = container.querySelector('.terminal-session')!;
+    await visit('', false, { projectChanging: true, pasteBlocked: true, visible: false, chat: null });
+    expect(surface.isConnected).toBe(false);
+    expect(liveTerminalPanes()).toHaveLength(1);
+    expect(shell.disposed).toBe(false);
+    shell.dataCb?.('stale');
+    shell.resizeCb?.({ cols: 126, rows: 44 });
+    shell.keyHandler?.(new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', ctrlKey: true, shiftKey: true }));
+    act(() => listeners.output?.({ id: 'term-1', data_base64: btoa('still running') }));
+    await visit(home, false);
+    expect(read).not.toHaveBeenCalled();
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.closeAllTerminals).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.resizeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+    expect(shell.focusCalls).toBe(before);
+    const finish = deferResume();
+    await visit();
+    expect(contractMock.resumeTerminals.mock.calls).toEqual([[['term-1'], home]]);
+    expect(surface.isConnected).toBe(false);
+    finish(['term-1']);
+    await flush();
+    expect(surface.isConnected).toBe(true);
+    expect(new TextDecoder().decode(Uint8Array.from(shell.output))).toBe('still running');
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it('never reveals a replaced launch folder across an explicit same-path visit', async () => {
+    const newTabRef = { current: null as ((workspace: string) => void) | null };
+    await visit(home, true, { newTabRef });
+    const staleStart = newTabRef.current;
+    const old = terminal();
+    const surface = container.querySelector('.terminal-session')!;
+    await visit(home, false, { projectVisit: 1, newTabRef });
+    expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+    expect(surface.isConnected).toBe(false);
+    expect(liveTerminalPanes()).toHaveLength(1);
+    const finish = deferResume();
+    await visit(home, true, { projectVisit: 1, newTabRef });
+    expect(contractMock.resumeTerminals.mock.calls).toEqual([[['term-1'], home]]);
+    finish([]);
+    await flush();
+    act(() => staleStart?.(home));
+    old.dataCb?.('removed directory');
+    old.resizeCb?.({ cols: 123, rows: 42 });
+    expect(surface.isConnected).toBe(false);
+    expect(container.textContent).not.toContain('Terminal 1');
+    expect(action('Retry')).toBeTruthy();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.resizeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    act(() => action('Retry').click());
+    await flush();
+    expect(surface.isConnected).toBe(true);
+    expect(contractMock.resumeTerminals).toHaveBeenCalledTimes(2);
+    act(() => staleStart?.(home));
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a late approval from an earlier visit to the identical path', async () => {
+    await visit();
+    const surface = container.querySelector('.terminal-session')!;
+    await visit(home, false, { projectVisit: 1 });
+    const first = deferResume();
+    await visit(home, true, { projectVisit: 1 });
+    await visit(home, false, { projectVisit: 2 });
+    const second = deferResume();
+    await visit(home, true, { projectVisit: 2 });
+    first(['term-1']);
+    await flush();
+    expect(surface.isConnected).toBe(false);
+    expect(container.textContent).toContain('Verifying');
+    expect(terminal().disposed).toBe(false);
+    second(['term-1']);
+    await flush();
+    expect(surface.isConnected).toBe(true);
+    expect(contractMock.resumeTerminals).toHaveBeenCalledTimes(2);
+    expect(contractMock.closeAllTerminals).not.toHaveBeenCalled();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the verified shell attached when changing chats without reopening a project', async () => {
+    await visit(home, true, { projectVisit: 1 });
+    const surface = container.querySelector('.terminal-session')!;
+    await visit(home, true, { projectVisit: 1, projectChanging: true });
+    await visit(home, true, {
+      projectVisit: 1, chat: { sessionId: 'second', createdAt: 33, parentId: null },
+    });
+    expect(surface.isConnected).toBe(true);
+    expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    terminal().dataCb?.('same project');
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-1', 'same project']]);
+  });
+
+  describe('managing other projects', () => {
+    const manager = () => document.querySelector<HTMLDialogElement>('.terminal-project-dialog');
+    function button(label: string) {
+      const candidate = Array.from(manager()!.querySelectorAll('button')).find(item => item.textContent === label);
+      if (!candidate) throw new Error('Missing terminal manager action ' + label);
+      return candidate;
+    }
+    function choice(index: number) {
+      return manager()!.querySelectorAll('input')[index];
+    }
+    const click = (element: HTMLElement) => act(() => element.click());
+    async function prepare(count = 2) {
+      await visit();
+      for (let i = 1; i < count; i++) {
+        clickTestId('terminal-new-tab');
+        await flush();
+      }
+      await visit(other, false);
+      await visit(other);
+    }
+    function review(...slots: number[]) {
+      clickTestId('terminal-other-projects');
+      for (const slot of slots) click(choice(slot));
+      click(button('Review (' + slots.length + ')'));
+    }
+
+    it('keeps a parked split when an unrelated tab closes between passive visits', async () => {
+      await split();
+      clickTestId('terminal-new-tab');
+      await flush();
+      expect(container.querySelector('#terminal-pane-3.is-active')?.getAttribute('data-side')).toBe('right');
+      await visit(other, false);
+      await visit(home, false);
+      await visit(other, false);
+      await visit(other);
+      review(1);
+      click(button('Close 1 terminal'));
+      await flush();
+      expect(contractMock.closeTerminal.mock.calls).toEqual([['term-2']]);
+      expect(liveTerminalPanes()).toHaveLength(3);
+      await visit(home, false);
+      expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+      await visit();
+      expect(contractMock.resumeTerminals.mock.calls).toEqual([[['term-1', 'term-3'], home]]);
+      expect(container.querySelector('#terminal-pane-1')?.getAttribute('data-side')).toBe('left');
+      expect(container.querySelector('#terminal-pane-3.is-active')?.getAttribute('data-side')).toBe('right');
+      expect(contractMock.openTerminal).toHaveBeenCalledTimes(4);
+    });
+
+    it('isolates input, keeps the active selection, and closes only the displayed tab number', async () => {
+      await prepare();
+      const active = container.querySelector('.terminal-tab-main[aria-selected="true"]')!;
+      const current = terminal(2);
+      const oldFocus = current.focusCalls;
+      const input = vi.spyOn(await import('../lib/clipboard'), 'readClipboardText').mockResolvedValue('private');
+      clickTestId('terminal-other-projects');
+      expect(document.activeElement).toBe(choice(0));
+      expect(button('Review').disabled).toBe(true);
+      expect(manager()!.textContent).toContain('project');
+      expect(manager()!.outerHTML).not.toMatch(/Terminal 1|term-1|work\/project|zsh/);
+      dispatchKey(choice(0), { key: 'Tab', shiftKey: true });
+      expect(document.activeElement).toBe(button('Cancel'));
+      click(choice(1));
+      click(button('Review (1)'));
+      expect(document.activeElement).toBe(button('Back'));
+      dispatchKey(button('Back'), { key: 'Tab', shiftKey: true });
+      expect(document.activeElement).toBe(manager()!.querySelector('[aria-label="Selected terminals"]'));
+      dispatchKey(document.activeElement!, { key: 'Tab' });
+      expect(document.activeElement).toBe(button('Back'));
+      expect(manager()!.textContent).toContain('Tab 2');
+      expect(manager()!.textContent).not.toContain('Tab 1');
+      expect(dispatchKey(button('Close 1 terminal'), { key: 'Enter', repeat: true }).defaultPrevented).toBe(true);
+      expect(dispatchKey(button('Close 1 terminal'), { key: 'Enter', isComposing: true }).defaultPrevented).toBe(true);
+      current.dataCb?.('late input');
+      current.keyHandler?.(new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', ctrlKey: true, shiftKey: true }));
+      act(() => listeners.output?.({ id: 'term-2', data_base64: btoa('private') }));
+      expect(manager()!.outerHTML).not.toContain('private');
+      expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+      click(button('Close 1 terminal'));
+      await flush();
+      expect(input).not.toHaveBeenCalled();
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+      expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+      expect(contractMock.closeTerminal.mock.calls).toEqual([['term-2']]);
+      expect(liveTerminalPanes()).toHaveLength(2);
+      expect(manager()).toBeNull();
+      expect(terminal(1).disposed).toBe(true);
+      expect(terminal().disposed).toBe(false);
+      expect(current.focusCalls).toBe(oldFocus);
+      expect(active.getAttribute('aria-selected')).toBe('true');
+      expect(document.activeElement).toBe(active);
+      current.dataCb?.('here');
+      expect(contractMock.writeTerminal.mock.calls).toEqual([['term-3', 'here']]);
+    });
+
+    it('backs out safely, keeps the choice and returns keyboard focus to the invoking control', async () => {
+      await prepare();
+      review(0);
+      dispatchKey(button('Back'), { key: 'Escape' });
+      expect(document.activeElement).toBe(button('Review (1)'));
+      expect(choice(0).checked).toBe(true);
+      dispatchKey(button('Review (1)'), { key: 'Escape' });
+      expect(document.activeElement).toBe(byTestId('terminal-other-projects'));
+      expect(manager()).toBeNull();
+      expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+      expect(liveTerminalPanes()).toHaveLength(3);
+    });
+
+    it.each(['exit', 'active exit', 'blur', 'blocked', 'owner', 'switch', 'rename', 'hidden'])(
+      'revokes a reviewed choice after %s without closing a replacement', async change => {
+        await prepare();
+        review(1);
+        const submit = button('Close 1 terminal');
+        switch (change) {
+          case 'exit': exit('term-1'); break;
+          case 'active exit': exit('term-3'); break;
+          case 'blur': act(() => { window.dispatchEvent(new Event('blur')); }); break;
+          case 'blocked': await visit(other, true, { pasteBlocked: true }); break;
+          case 'owner': await visit(other, true, { chat: { sessionId: 'new', createdAt: 444, parentId: null } }); break;
+          case 'switch': await visit(home, false); break;
+          case 'rename': await visit(other, true, { projectNames: new Map([[home, 'Renamed']]) }); break;
+          case 'hidden': await visit(other, false); break;
+        }
+        expect(manager()).toBeNull();
+        expect(submit.isConnected).toBe(false);
+        click(submit);
+        await flush();
+        expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+        expect(terminal(1).disposed).toBe(false);
+      });
+
+    it('rechecks the exact entries even if an exit arrives in the same event as confirmation', async () => {
+      await prepare();
+      review(1);
+      const submit = button('Close 1 terminal');
+      act(() => {
+        listeners.exit?.({ id: 'term-1', code: 0, signal: null });
+        submit.click();
+      });
+      expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+      expect(liveTerminalPanes()).toHaveLength(2);
+      expect(terminal(1).disposed).toBe(false);
+      expect(manager()).toBeNull();
+    });
+
+    it('requires another launch action after freeing exact slots at the global cap', async () => {
+      await prepare(8);
+      expect(container.textContent).toContain('Terminal limit reached');
+      expect(container.textContent).not.toContain('Starting terminal');
+      click(action('Manage terminals'));
+      click(choice(0));
+      click(choice(7));
+      click(button('Review (2)'));
+      expect(manager()!.textContent).toContain('Tabs 1, 8');
+      click(button('Close 2 terminals'));
+      await flush();
+      expect(contractMock.closeTerminal.mock.calls).toEqual([['term-1'], ['term-8']]);
+      expect(liveTerminalPanes()).toHaveLength(6);
+      expect(contractMock.openTerminal).toHaveBeenCalledTimes(8);
+      expect(container.textContent).not.toContain('Starting terminal');
+      expect(document.activeElement).toBe(byTestId('terminal-panel'));
+      clickTestId('terminal-new-tab');
+      await flush();
+      expect(liveTerminalPanes()).toHaveLength(7);
+      expect(contractMock.openTerminal.mock.calls[8][4]).toBe(other);
+    });
+
+    it('closes selected shells across projects and leaves failed closes available for a new review', async () => {
+      await prepare();
+      await visit('/third', false);
+      await visit('/third');
+      contractMock.closeTerminal.mockRejectedValueOnce(new Error('private failure'));
+      review(0, 2);
+      expect(manager()!.querySelectorAll('legend')).toHaveLength(2);
+      click(button('Close 2 terminals'));
+      await flush();
+      expect(contractMock.closeTerminal.mock.calls).toEqual([['term-1'], ['term-3']]);
+      expect(terminal().disposed).toBe(false);
+      expect(terminal(2).disposed).toBe(true);
+      expect(liveTerminalPanes()).toHaveLength(3);
+      expect(container.textContent).toContain('could not be closed');
+      expect(container.textContent).not.toContain('private failure');
+      clickTestId('terminal-other-projects');
+      expect(manager()!.querySelectorAll('input')).toHaveLength(2);
+      expect(manager()!.querySelectorAll(':checked')).toHaveLength(0);
+    });
+
+    it('waits for a pending close on return to the target without resuming the reviewed shell', async () => {
+      await prepare();
+      let finish!: () => void;
+      contractMock.closeTerminal.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(true); }));
+      review(0);
+      click(button('Close 1 terminal'));
+      await visit(home, false);
+      await visit();
+      expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+      expect(container.textContent).toContain('Closing terminals');
+      finish();
+      await flush();
+      expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+      expect(container.textContent).not.toContain('Closed 1 terminal');
+      click(action('Retry'));
+      await flush();
+      expect(contractMock.resumeTerminals.mock.calls).toEqual([[['term-2'], home]]);
+      expect(terminal().disposed).toBe(true);
+      expect(terminal(1).disposed).toBe(false);
+      expect(liveTerminalPanes()).toHaveLength(2);
+    });
   });
 });

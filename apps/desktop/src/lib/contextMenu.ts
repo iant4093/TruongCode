@@ -410,6 +410,7 @@ export interface MessageHistoryMenuOptions {
  * `quote` entirely keeps the pre-T46 menu unchanged.
  */
 export interface MessageQuoteMenuOptions {
+  askOnSide?: boolean;
   /** Plain text for Quote message (full message text, capped when added). */
   messageText: string;
   /** Quotable selection text for Quote selection. */
@@ -503,6 +504,12 @@ export function messageMenuSections(options: MessageMenuOptions): MenuSectionSpe
       id: 'quote-selection',
       label: QUOTE_COPY.quoteSelection,
       description: 'Quote the selected text into your next prompt',
+      enabled: true,
+    });
+    if (options.quote?.askOnSide) quote.push({
+      id: 'ask-on-side',
+      label: 'Ask on the side',
+      description: 'Review a separate question about this selection',
       enabled: true,
     });
   }

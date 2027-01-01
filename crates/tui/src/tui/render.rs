@@ -1497,6 +1497,10 @@ fn activity_terminal(
     owner.map(|tab| (label, tab))
 }
 
+// The two activity links are painted on the right edge of the modal
+// title after its contents. Keep the worker action to their left.
+const ACTIVITY_TAB_COLUMNS: u16 = 16;
+
 /// The right side of the list border is free at the minimum size shared
 /// by both dialogs. Only the inactive tab is a target, never a row or a
 /// confirmation. A permission dialog suppresses both labels.
@@ -1522,7 +1526,7 @@ fn activity_tabs(
         .fg(theme.accent_soft)
         .bg(theme.surface)
         .add_modifier(Modifier::UNDERLINED);
-    let workers = Rect::new(rect.right() - 16, rect.y, 7, 1);
+    let workers = Rect::new(rect.right() - ACTIVITY_TAB_COLUMNS, rect.y, 7, 1);
     let jobs = Rect::new(rect.right() - 6, rect.y, 4, 1);
     let to_jobs = destination == BuiltinCommand::Jobs;
     frame.render_widget(
@@ -5102,6 +5106,14 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, &keys.movement, "select", theme);
                 if menu.row().is_some() {
                     add_key_hint(&mut spans, "Tab", "details", theme);
+                }
+                if let Some((folded, _)) = menu.row().and_then(|row| menu.branch(row.id)) {
+                    add_key_hint(
+                        &mut spans,
+                        "Space",
+                        if folded { "expand" } else { "fold" },
+                        theme,
+                    );
                 }
                 if state.activity_switch_available() {
                     add_key_hint(&mut spans, "← →", "jobs", theme);

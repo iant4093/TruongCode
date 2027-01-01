@@ -133,22 +133,30 @@ pub async fn terminal_open<R: tauri::Runtime>(
         .ok_or("Terminal is unavailable.")?;
     let chat = terminal_chat(cwd)?;
     runtime
-        .with_terminal_directory(&expected_workspace, chat, |target, owner, project| {
-            let review =
-                terminals.prepare_reviewed(&project.workspace_root, target, shell.as_deref())?;
-            // with_terminal_directory keeps the displayed session locked
-            // until registration completes. Preserve immediate clients by
-            // releasing their reader once its navigation scope is bound.
-            let info = terminals.open_reviewed(&review, cols, rows, owner, || true, || {})?;
-            terminals.bind_scope(&info.id, project, target);
-            if defer_output != Some(true) {
-                if let Err(error) = terminals.attach(&info.id, owner) {
-                    terminals.close(&info.id);
-                    return Err(error);
+        .with_terminal_launch(
+            &expected_workspace,
+            chat,
+            |target, owner, project, visit| {
+                let review = terminals.prepare_reviewed(
+                    &project.workspace_root,
+                    target,
+                    shell.as_deref(),
+                )?;
+                // with_terminal_directory keeps the displayed session locked
+                // until registration completes. Preserve immediate clients by
+                // releasing their reader once its navigation scope is bound.
+                let proof = crate::app::terminal_stamp(&project.workspace_root, target);
+                let info = terminals.open_reviewed(&review, cols, rows, owner, || true, || {})?;
+                terminals.bind_workspace_scope(&info.id, project, target, visit, proof);
+                if defer_output != Some(true) {
+                    if let Err(error) = terminals.attach(&info.id, owner) {
+                        terminals.close(&info.id);
+                        return Err(error);
+                    }
                 }
-            }
-            Ok(info)
-        })
+                Ok(info)
+            },
+        )
         .await
 }
 
@@ -163,7 +171,10 @@ pub async fn terminal_attach(
 ) -> Result<(), String> {
     let chat = terminal_chat(cwd)?;
     runtime
-        .with_terminal_directory(&expected_workspace, chat, |_, owner, _| {
+        .with_terminal_launch(&expected_workspace, chat, |_, owner, _, visit| {
+            if !terminals.in_visit(&id, visit) {
+                return Err("Open the terminal again in its original project.".to_owned());
+            }
             terminals.attach(&id, owner)
         })
         .await
@@ -176,27 +187,43 @@ pub async fn list_terminal_shells() -> Result<Vec<TerminalShellInfo>, String> {
     Ok(discover_terminal_shells(&ShellEnvironment::from_process()))
 }
 
+/// Return only attached shells from this exact project and directory.
+/// Shell IDs identify candidates. They are never evidence of ownership.
+#[tauri::command]
+pub async fn terminal_resume(
+    runtime: State<'_, Arc<AppRuntime>>,
+    terminals: State<'_, Arc<TerminalManager>>,
+    expected_workspace: String,
+    ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    runtime
+        .resume_terminals(&terminals, &expected_workspace, ids)
+        .await
+}
+
 /// Send input to a terminal.
 #[tauri::command]
 pub async fn terminal_write(
+    runtime: State<'_, Arc<AppRuntime>>,
     terminals: State<'_, Arc<TerminalManager>>,
     id: String,
     data: String,
 ) -> Result<(), String> {
-    let manager = Arc::clone(terminals.inner());
-    manager.write(&id, &data)
+    runtime.check_terminal_visit(&terminals, &id).await?;
+    terminals.write(&id, &data)
 }
 
 /// Resize a terminal's PTY.
 #[tauri::command]
 pub async fn terminal_resize(
+    runtime: State<'_, Arc<AppRuntime>>,
     terminals: State<'_, Arc<TerminalManager>>,
     id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let manager = Arc::clone(terminals.inner());
-    manager.resize(&id, cols, rows)
+    runtime.check_terminal_visit(&terminals, &id).await?;
+    terminals.resize(&id, cols, rows)
 }
 
 /// List live terminals in creation order.

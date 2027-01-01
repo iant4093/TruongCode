@@ -327,7 +327,8 @@ import type { ReviewFirstQueued } from './lib/queueEnter';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
 import { SideQuestionDialog } from './components/SideQuestionDialog';
-import { asideTarget, sameAsideTarget, type SideDraft, type SideQuestion } from './lib/sideQuestion';
+import { asideTarget, sameAsideTarget, type SideDraft, type SideExcerpt, type SideQuestion } from './lib/sideQuestion';
+import { selectedAside, type OfferSideQuestion } from './lib/asideSelection';
 import { WorkspaceStatsDialog } from './components/WorkspaceStatsDialog';
 import type { WorkspaceStatsTarget } from './contract';
 import { ContextMeter, UsageDialog } from './components/ContextMeter';
@@ -700,8 +701,8 @@ import { quickArchiveOwner, quickScopeRows } from './lib/quickSwitch';
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
   CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, canonicalTabId, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
-  matchesRestoredSnapshot, missingClosedTabs, parseClosedOwners, resolveClosedLookup, restoredOwner, retainClosedLookup,
-  historyExcluded, retainedClosedTabs, retryClosedLookup, saveClosedTabs, type ClosedLookup, type ClosedTab,
+  homeOmitsChats, matchesRestoredSnapshot, missingClosedTabs, missingOpenChats, parseClosedOwners, resolveClosedLookup, restoredOwner, retainClosedLookup,
+  historyExcluded, retainedClosedTabs, retryClosedLookup, saveClosedTabs, type ClosedLookup, type ClosedTab, type PendingClosedOwners,
 } from './lib/closedTabHistory';
 import { PendingReply, type ReplyProgress } from './lib/pendingReply';
 import { mcpFormFailure, mcpFormOwner } from './lib/mcpForm';
@@ -1692,6 +1693,8 @@ interface AppState {
   findPreviewRows: FindPreview[];
   /** T28 integrated terminal panel visibility (shells persist while hidden). */
   terminalOpen: boolean;
+  /** An explicit project reopen can replace a folder at the same displayed path. */
+  terminalVisit: number;
   /** T32 installed open-in editors (`system` fallback until the host answers). */
   openInEditors: EditorOption[];
   preferredEditor: ExternalEditorId | null;
@@ -2710,6 +2713,7 @@ function initialAppState(): AppState {
     findRects: [],
     findPreviewRows: [],
     terminalOpen: false,
+    terminalVisit: 0,
     openInEditors: [...FALLBACK_OPEN_IN_EDITORS],
     preferredEditor: savedExternalEditor(),
     quickOpenOpen: false,
@@ -2967,9 +2971,10 @@ export function App() {
     // Revoke a pending selection at the first transition. Returning to the
     // same tab before the old reply arrives must not restore its authority.
     const prior = ref.current;
-    // An open panel only authorizes a shell in the project where it was
-    // requested. The panel disposes that project's PTYs on a workspace switch.
-    if (next.terminalOpen && prior.board.workspacePath !== next.board.workspacePath) {
+    // A project change or provider setup parks attached shells. Returning to
+    // the same path still requires an explicit reopen and native verification.
+    if (next.terminalOpen && (next.setupReconfigure || prior.terminalVisit !== next.terminalVisit ||
+        prior.board.workspacePath !== next.board.workspacePath)) {
       next = { ...next, terminalOpen: false };
     }
     // Keep the host capability across every settings replacement, including
@@ -7371,9 +7376,11 @@ export function App() {
       });
       // A missing foreign chat may be older than Home's 200 rows. Wait
       // for visibility overlays, without delaying Home or the workbench.
-      if (ref.current.closedTabs.some((tab) => tab.restored)) {
-        const owner = ref.current.composerOwner;
-        void visibility.then(() => refreshClosedOwners(workspace, seq, owner));
+      const owner = ref.current.composerOwner;
+      const open = ref.current.preferences.openTabs.length > 0 && homeOmitsChats(overview);
+      if (open || ref.current.closedTabs.some((tab) => tab.restored)) {
+        void visibility.then(([empties]) =>
+          refreshTabOwners(workspace, seq, owner, open && empties ? overview : undefined));
       }
     } catch (reason) {
       if (seq !== overviewSeqRef.current) return;
@@ -7388,7 +7395,7 @@ export function App() {
     }
   }
 
-  async function refreshClosedOwners(workspace: string, seq: number, owner: number) {
+  async function refreshTabOwners(workspace: string, seq: number, owner: number, open?: HomeOverview) {
     const origin = ref.current;
     const current = (s: AppState) => seq === overviewSeqRef.current && s.board.workspacePath === workspace &&
       s.composerOwner === owner && s.phase === 'ready' && !s.setupReconfigure &&
@@ -7397,10 +7404,14 @@ export function App() {
     // The project selector can refresh the list while Home waits for
     // archive and empty-chat visibility. Start with the latest list.
     const first = missingClosedTabs(origin);
-    if (!first) return;
     try {
+      // A chat can have both open and recently closed views. Share only
+      // this first request. Any retry belongs to a different project list.
+      const pending = first && { sessionIds: first.sessionIds, rows: closedChatOwners(first.sessionIds) };
+      if (open) void verifyOpenTabs(open, seq, owner, pending);
+      if (!first || !pending) return;
       let request = first;
-      let rows = await closedChatOwners(first.sessionIds);
+      let rows = await pending.rows;
       const after = ref.current;
       if (!current(after)) return;
       if (after.overview !== first.overview) {
@@ -7427,13 +7438,14 @@ export function App() {
    * untitled, zero messages) reported by the host. Stale responses are dropped;
    * a failure keeps the previous set so the rail never flickers.
    */
-  async function refreshEmptySessions(): Promise<void> {
+  async function refreshEmptySessions() {
     if (ref.current.phase !== 'ready') return;
     const seq = (emptySessionsSeqRef.current += 1);
     try {
       const ids = await listEmptySessions();
-      if (seq !== emptySessionsSeqRef.current) return;
+      if (seq !== emptySessionsSeqRef.current || !Array.isArray(ids) || ids.some(id => typeof id !== 'string')) return;
       update((s) => (s.phase === 'ready' ? { ...s, emptySessionIds: ids } : s));
+      return true;
     } catch {
       // Best effort: legacy empty rows stay visible only if the host cannot
       // answer; hiding/pruning never blocks the rail or session switching.
@@ -7928,6 +7940,7 @@ export function App() {
         settingsProjectAdding: false,
         settingsProjectError: null,
         workspaceAccess: null, // Reopening even the same folder starts a new lifetime.
+        terminalVisit: s.board.workspacePath === snapshot.workspace_path ? s.terminalVisit + 1 : s.terminalVisit,
         workspaceOpen: false,
         workspaceBusy: false,
         workspaceError: null,
@@ -15176,6 +15189,7 @@ export function App() {
       }
       void refreshHomeOverview(true);
       void refreshProjects(true);
+      if (missing) return 'missing' as const;
     }
   }
 
@@ -16247,12 +16261,13 @@ export function App() {
     const inBoard =
       cur.board.activeSessionId === tab.sessionId ||
       cur.board.sessions.some((entry) => entry.id === tab.sessionId);
+    let missing = false;
     if (inBoard) await handleSelectSession(tab.sessionId, {
       focusComposer: localFocus, localOnly: !!localFocus || !!localTab, localTab, resume,
     });
-    else if (!localFocus) await handleOpenSession(tab.sessionId, {
+    else if (!localFocus) missing = await handleOpenSession(tab.sessionId, {
       backgroundTab, inboxTab: destination, focusComposer: localFocus,
-    });
+    }) === 'missing';
     const after = ref.current;
     if (localTab && (after.board.workspacePath !== localTab.workspace ||
         after.preferences.activeTabId !== tab.id || after.pendingSessionId !== null)) return;
@@ -16260,8 +16275,13 @@ export function App() {
       if (after.preferences.activeTabId !== tab.id) updatePreferences({ activeTabId: tab.id });
       return;
     }
-    // Failed load: restore the previous active tab and drop a stale tab.
+    // A failed switch is not a deletion when Home omitted older chats.
+    const incomplete = !cur.overview || cur.overview.workspace_path !== cur.board.workspacePath ||
+      homeOmitsChats(cur.overview);
+    if (!inBoard && incomplete && (after.composerOwner !== cur.composerOwner ||
+        after.preferences.activeTabId !== tab.id || after.pendingSessionId !== null)) return;
     const known =
+      (!missing && incomplete) ||
       after.board.sessions.some((session) => session.id === tab.sessionId) ||
       (after.overview?.sessions ?? []).some((session) => session.id === tab.sessionId);
     if (known) {
@@ -17430,7 +17450,7 @@ export function App() {
     restoreShellFocus(entry.anchor);
   }
 
-  function showSideQuestion(anchor: HTMLElement | null, slash?: string) {
+  function showSideQuestion(anchor: HTMLElement | null, slash?: string, excerpt?: SideExcerpt) {
     const cur = ref.current;
     const target = asideTarget(cur.board);
     const blocked = sideQuestionBlocked(cur);
@@ -17441,11 +17461,11 @@ export function App() {
       return;
     }
     const entry: SideQuestion = {
-      target, question: slash ?? '', generation: cur.composerOwner,
+      target, question: slash ?? '', generation: cur.composerOwner, excerpt,
       tab: cur.preferences.activeTabId, anchor: anchor ?? document.querySelector('.composer-input'),
       editor: composeInput.target.current?.field,
     };
-    const parked = draftForSession(target.chat.session_id);
+    const parked = slash === undefined ? '' : draftForSession(target.chat.session_id);
     update((s) => ({
       ...s, sideQuestion: entry,
       ...(slash === undefined ? {} : {
@@ -17454,6 +17474,26 @@ export function App() {
       }),
     }));
   }
+
+  // Evaluate only on selection or menu gestures, never for every row at
+  // paint time. The prepared offer does not write to the primary editor.
+  const offerSideQuestion = useCallback<OfferSideQuestion>(quote => {
+    const start = ref.current;
+    if (!workbenchInputAvailable(start) || start.sideQuestion || sideQuestionBlocked(start)) return;
+    const target = asideTarget(start.board);
+    const board = () => ref.current.board;
+    const excerpt = selectedAside(quote, board);
+    if (!target || !excerpt) return;
+    const owner = start.composerOwner;
+    const tab = start.preferences.activeTabId;
+    return () => {
+      const cur = ref.current;
+      if (cur.composerOwner !== owner || cur.preferences.activeTabId !== tab || !windowVisible() ||
+          !document.hasFocus() || getContextMenuRequest() || !sameAsideTarget(target, asideTarget(cur.board)) ||
+          !excerpt.current() || !selectedAside(quote, board)) return;
+      showSideQuestion(scrollerRef.current, undefined, excerpt);
+    };
+  }, [update]);
 
   function dismissSideQuestion() {
     const entry = state.sideQuestion;
@@ -19628,6 +19668,8 @@ export function App() {
         historyCursor: sameSession ? s.historyCursor : null,
         historyDraft: sameSession ? s.historyDraft : '',
         workspaceAccess: null, // Reopening even the same folder starts a new lifetime.
+        terminalVisit: !recall && s.board.workspacePath === snapshot.workspace_path
+          ? s.terminalVisit + 1 : s.terminalVisit,
         workspaceOpen: false,
         workspaceBusy: false,
         workspaceError: null,
@@ -23782,19 +23824,12 @@ export function App() {
     state.overview?.sessions,
   ]);
 
-  // Home is capped, so an open chat in another project can be absent from
-  // both lists. Wait for the global empty-session check before pruning stale
-  // tabs. A live empty row is positive evidence that its tab still exists.
-  useEffect(() => {
-    if (state.phase !== 'ready' || state.setupReconfigure || state.overview === null ||
-        !state.closedMetadataReady) return;
-    const cur = ref.current;
+  function unknownOpenChats(cur: AppState) {
     const known = new Set(cur.emptySessionIds);
     for (const row of cur.backgroundTabs) {
       if (backgroundOwner(cur, row)) known.add(row.id);
     }
-    // Keep the route back to locally held work even when neither listing
-    // contains the owner. The host still verifies it on navigation.
+    // Preserve locally held work even if its owner is outside both lists.
     for (const id of draftSessionIdsFromDrafts(draftsRef.current)) known.add(id);
     for (const id of queuedSessionIds(queuesRef.current)) known.add(id);
     if (cur.pendingSessionId) known.add(cur.pendingSessionId);
@@ -23804,18 +23839,55 @@ export function App() {
     if (cur.board.activeSessionId !== null) known.add(cur.board.activeSessionId);
     const running = runningSessionIdsForTabs(cur.board);
     const pinned = new Set(cur.sessionUi.pinned);
+    return new Set(cur.preferences.openTabs.map(tab => tab.sessionId)
+      .filter(id => !known.has(id) && !pinned.has(id) && !running.has(id)));
+  }
+
+  function discardMissingTabs(cur: AppState, missing: ReadonlySet<string>, requireSave = false) {
+    if (!missing.size) return;
     const prefs = cur.preferences;
-    const { tabs: nextTabs, closed } = pruneTabs(
-      prefs.openTabs,
-      cur.board.activeSessionId,
-      (sessionId) => !known.has(sessionId) && !pinned.has(sessionId) && !running.has(sessionId),
-    );
-    if (closed.length === 0) return;
-    const activeStillOpen = nextTabs.some((tab) => tab.id === prefs.activeTabId);
+    const { tabs } = pruneTabs(prefs.openTabs, cur.board.activeSessionId, id => missing.has(id));
+    const activeStillOpen = tabs.some(tab => tab.id === prefs.activeTabId);
     updatePreferences({
-      openTabs: nextTabs,
+      openTabs: tabs,
       ...(activeStillOpen ? null : { activeTabId: null }),
-    });
+    }, requireSave);
+  }
+
+  async function verifyOpenTabs(overview: HomeOverview, seq: number, owner: number, pending?: PendingClosedOwners) {
+    const { openTabs, activeTabId } = ref.current.preferences;
+    const current = () => {
+      const s = ref.current;
+      return seq === overviewSeqRef.current && s.overview === overview && s.composerOwner === owner &&
+        s.board.workspacePath === overview.workspace_path && s.closedMetadataReady && !displayTransitionLocked(s) &&
+        s.preferences.openTabs === openTabs && s.preferences.activeTabId === activeTabId;
+    };
+    if (!current()) return;
+    const candidates = unknownOpenChats(ref.current);
+    for (const id of candidates) if (historyExcluded(ref.current, id)) candidates.delete(id);
+    const missing = await missingOpenChats(overview, candidates, closedChatOwners, current, pending);
+    if (!missing?.size || !current()) return;
+    const cur = ref.current;
+    const stored = readSessionState();
+    if (!stored) return;
+    // A pin, draft, or queue can change in another window before its
+    // storage event arrives. Also recheck this window's in-memory work.
+    const held = new Set([...stored.pinned, ...stored.archived, ...stored.hidden,
+      ...draftSessionIdsFromDrafts(loadDrafts()), ...queuedSessionIds(loadQueueStore())]);
+    const unknown = unknownOpenChats(cur);
+    for (const id of missing) {
+      if (!unknown.has(id) || held.has(id) || historyExcluded(cur, id)) missing.delete(id);
+    }
+    discardMissingTabs(cur, missing, true);
+  }
+
+  // Complete lists can still prune immediately after empty chat discovery.
+  // A truncated Home checks only its missing IDs once per refresh, above.
+  useEffect(() => {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || !cur.closedMetadataReady || !cur.preferences.openTabs.length ||
+        !cur.overview || homeOmitsChats(cur.overview, cur.board.workspacePath)) return;
+    discardMissingTabs(cur, unknownOpenChats(cur));
   }, [
     state.phase,
     state.setupReconfigure,
@@ -28295,6 +28367,7 @@ export function App() {
                           turnTokens={state.preferences.turnTokens}
                           onPromptResize={handleScroll}
                           onQuote={handleAddQuote}
+                          offerSideQuestion={offerSideQuestion}
                           sendingImage={state.sendingTurnId === turn.id}
                         />
                       ))}
@@ -28343,7 +28416,7 @@ export function App() {
                       jumpToLatest();
                     }}
                     aria-label="Jump to the latest message"
-                    title={state.findOpen ? 'Jump to the latest message' : undefined}
+                    title="Jump to the latest message"
                   >
                     <ArrowDown size={14} aria-hidden="true" />
                     Jump to latest
@@ -28843,21 +28916,28 @@ export function App() {
           {body}
           <RecordingIndicator history={diagnosticHistory} blocked={!!diagnosticsBlocked(state)}
             onReview={(anchor) => openDiagnostics('inspect', anchor, true)} />
-          {state.phase === 'ready' && !state.setupReconfigure && (
+          {/* Setup has no active terminal workspace. Keep the listeners alive
+              for output and exits without exposing a pane or its input. */}
+          {state.phase === 'ready' && (
             <TerminalPanel
-              blocked={modalOpen || !!activeQuestion || !!activeSecretRequest || state.workspaceBusy ||
+              retainProjects
+              projectVisit={state.terminalVisit}
+              projectNames={state.projectNames}
+              projectChanging={state.setupReconfigure || state.workspaceBusy || state.settingsProjectAdding ||
+                state.pendingSessionId !== null || state.navigating}
+              blocked={state.setupReconfigure || modalOpen || !!activeQuestion || !!activeSecretRequest || state.workspaceBusy ||
                 state.pendingSessionId !== null || updateBusy}
               open={state.terminalOpen}
-              visible={state.view === 'workbench'}
-              workspacePath={board.workspacePath}
-              chat={terminalOwner}
+              visible={!state.setupReconfigure && state.view === 'workbench'}
+              workspacePath={state.setupReconfigure ? '' : board.workspacePath}
+              chat={state.setupReconfigure ? null : terminalOwner}
               pasteBlocked={modalOpen || updateBusy || !!activeQuestion || !!activeSecretRequest ||
                 !workbenchInputAvailable(state)}
               shortcut={shortcuts.terminal}
               toggleChords={terminalPanelChords}
               keymap={currentKeymap}
-              newTabRef={createTerminalRef}
-              inputRef={coveredWorkbench ? undefined : terminalInputRef}
+              newTabRef={state.setupReconfigure ? undefined : createTerminalRef}
+              inputRef={state.setupReconfigure || coveredWorkbench ? undefined : terminalInputRef}
               onMoveRegion={moveWorkbenchFocus}
               newTabShortcut={shortcuts.newTerminal}
               newTabAria={shortcutAriaMap?.newTerminal}
@@ -28872,8 +28952,8 @@ export function App() {
               terminalOptionMeta={state.preferences.terminalOptionMeta}
               terminalPalette={state.preferences.terminalPalette}
               onQuote={canQuoteTerminal(state) ? handleTerminalQuote : undefined}
-              onOpenFile={openTerminalFile}
-              onOpenWebLink={openTerminalWebLink}
+              onOpenFile={state.setupReconfigure ? undefined : openTerminalFile}
+              onOpenWebLink={state.setupReconfigure ? undefined : openTerminalWebLink}
               onClosePanel={onCloseTerminalPanelStable}
             />
           )}
@@ -29627,6 +29707,7 @@ export function App() {
 
       <QuoteSelectionPopover
         onQuote={handleAddQuote}
+        offerSideQuestion={offerSideQuestion}
         enabled={
           state.phase === 'ready' &&
           state.view === 'workbench' &&

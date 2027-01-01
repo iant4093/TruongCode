@@ -17,7 +17,8 @@
 //  - hidden entirely when the workbench is not active or a modal is open.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { MessageSquarePlus, Quote as QuoteIcon } from 'lucide-react';
+import { MessageCircleQuestion, MessageSquarePlus, Quote as QuoteIcon } from 'lucide-react';
+import type { OfferSideQuestion } from '../lib/asideSelection';
 import {
   QUOTE_COPY,
   normalizeQuoteText,
@@ -27,19 +28,23 @@ import {
 import {
   canCommentOnSelection,
   commentOnSelection,
+  currentTranscriptSelection,
   resolveQuoteSelection,
   resolveReviewQuoteSelection,
   sameReviewActions,
   sameReviewSelection,
+  sameTranscriptSelection,
   type ReviewSelectionQuote,
   type SelectionQuote,
 } from '../lib/messageQuotesDom';
 import { getContextMenuRequest, useActiveContextMenu } from './ContextMenu';
+import { windowVisible } from '../lib/visibility';
 
 type CapturedQuote = SelectionQuote | ReviewSelectionQuote;
 
 interface QuoteButtonState {
   quote: CapturedQuote;
+  ask?: () => void;
   left: number;
   top: number;
 }
@@ -52,8 +57,10 @@ function samePlacement(
     current !== null &&
     current.left === next.left &&
     current.top === next.top &&
+    !!current.ask === !!next.ask &&
     current.quote.role === next.quote.role &&
-    (next.quote.role !== 'review' || sameReviewActions(current.quote, next.quote)) &&
+    (next.quote.role === 'review' ? sameReviewActions(current.quote, next.quote)
+      : sameTranscriptSelection(current.quote, next.quote)) &&
     current.quote.text === next.quote.text &&
     current.quote.turnId === next.quote.turnId &&
     current.quote.messageId === next.quote.messageId &&
@@ -63,15 +70,18 @@ function samePlacement(
 
 export function QuoteSelectionPopover({
   onQuote,
+  offerSideQuestion,
   enabled = true,
 }: {
   /** Add a captured selection to the composer (App clears the selection). */
   onQuote: (draft: QuoteDraft) => void;
+  offerSideQuestion?: OfferSideQuestion;
   /** True only while the ready workbench is visible and no modal is open. */
   enabled?: boolean;
 }) {
   const [button, setButton] = useState<QuoteButtonState | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const pressed = useRef<CapturedQuote | null>(null);
   const pointerDownRef = useRef(false);
   const suppressedRef = useRef<string | null>(null);
   const menuOpen = useActiveContextMenu() !== null;
@@ -95,13 +105,14 @@ export function QuoteSelectionPopover({
       }
       suppressedRef.current = null;
     }
+    const ask = quote.role === 'user' || quote.role === 'assistant' ? offerSideQuestion?.(quote) : undefined;
     const placed = placeQuoteButton(quote.rect, {
       width: typeof window !== 'undefined' ? window.innerWidth : 0,
       height: typeof window !== 'undefined' ? window.innerHeight : 0,
-    }, canCommentOnSelection(quote) ? { width: 192 } : undefined);
-    const next: QuoteButtonState = { quote, left: placed.left, top: placed.top };
+    }, ask ? { width: 228 } : canCommentOnSelection(quote) ? { width: 192 } : undefined);
+    const next: QuoteButtonState = { quote, ask, left: placed.left, top: placed.top };
     setButton((current) => (samePlacement(current, next) ? current : next));
-  }, [enabled]);
+  }, [enabled, offerSideQuestion]);
 
   // Context menu opens: hide the button (the menu may be about the selection).
   // When the menu closes, recompute so a selection that still exists can be
@@ -116,6 +127,7 @@ export function QuoteSelectionPopover({
 
   useEffect(() => {
     if (!enabled) {
+      pressed.current = null;
       setButton(null);
       return undefined;
     }
@@ -127,6 +139,7 @@ export function QuoteSelectionPopover({
     };
     const onPointerDown = (event: PointerEvent) => {
       if (targetInsidePopover(event.target)) return;
+      pressed.current = null;
       pointerDownRef.current = true;
       setButton(null);
     };
@@ -135,7 +148,11 @@ export function QuoteSelectionPopover({
         pointerDownRef.current = false;
       }
       // A tick so the browser has committed the selection from this gesture.
-      window.setTimeout(recompute, 0);
+      const down = pressed.current;
+      window.setTimeout(() => {
+        if (pressed.current === down) pressed.current = null;
+        recompute();
+      }, 0);
     };
     const onKeyUp = () => {
       if (!pointerDownRef.current) recompute();
@@ -152,6 +169,7 @@ export function QuoteSelectionPopover({
     const onResize = () => setButton(null);
     const onContextMenu = () => setButton(null);
     const onBlur = () => {
+      pressed.current = null;
       pointerDownRef.current = false;
       setButton(null);
     };
@@ -189,8 +207,8 @@ export function QuoteSelectionPopover({
       className="quote-selection-popover"
       data-testid="quote-selection-popover"
       data-quote-source={captured.role}
-      role={comment ? 'group' : undefined}
-      aria-label={comment ? 'Selected diff text' : undefined}
+      role={comment || button.ask ? 'group' : undefined}
+      aria-label={comment ? 'Selected diff text' : button.ask ? 'Selected message text' : undefined}
       style={{ left: button.left, top: button.top }}
     >
       <button
@@ -208,15 +226,20 @@ export function QuoteSelectionPopover({
         onMouseDown={(event) => {
           // Keep the current selection and focus while clicking the button.
           event.preventDefault();
+          pressed.current = captured;
         }}
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
           setButton(null);
+          const down = pressed.current;
+          pressed.current = null;
           if (captured.role === 'review') {
             const current = resolveReviewQuoteSelection();
             if (!current || !sameReviewSelection(captured, current)) return;
-          }
+          } else if (!windowVisible() || getContextMenuRequest() ||
+              (event.detail && down && !sameTranscriptSelection(down, captured)) ||
+              !currentTranscriptSelection(captured)) return;
           onQuote({
             role: captured.role,
             text: captured.text,
@@ -229,6 +252,24 @@ export function QuoteSelectionPopover({
         <QuoteIcon size={13} strokeWidth={1.9} aria-hidden="true" />
         <span>{QUOTE_COPY.action}</span>
       </button>
+      {button.ask && (
+        <button type="button" className="quote-selection-button" data-testid="ask-on-side"
+          aria-label="Ask on the side" aria-keyshortcuts="Shift+F10"
+          title="Review a side question about this selection"
+          onMouseDown={event => { event.preventDefault(); pressed.current = captured; }}
+          onClick={event => {
+            event.preventDefault();
+            event.stopPropagation();
+            const down = pressed.current;
+            pressed.current = null;
+            if (event.detail > 1 || (event.detail && down && !sameTranscriptSelection(down, captured))) return;
+            setButton(null);
+            button.ask?.();
+          }}>
+          <MessageCircleQuestion size={13} strokeWidth={1.9} aria-hidden="true" />
+          <span>Ask on the side</span>
+        </button>
+      )}
       {comment && (
         <button
           type="button"

@@ -32,6 +32,7 @@ import {
   FileVideo,
   GitFork,
   Minimize2,
+  MessageCircleQuestion,
   Quote as QuoteIcon,
   RotateCcw,
   Undo2,
@@ -41,6 +42,7 @@ import {
   X,
 } from 'lucide-react';
 import type { McpAppLink } from '../contract';
+import type { OfferSideQuestion } from '../lib/asideSelection';
 import { reportLabel } from '../lib/backgroundReport';
 import { ImageThumbnail } from './ImageThumbnail';
 import { formatImageSize } from '../lib/attachments';
@@ -69,7 +71,9 @@ import {
   turnUserQuoteMessageId,
   type QuoteDraft,
 } from '../lib/messageQuotes';
-import { quoteMessageZone, resolveQuoteSelection } from '../lib/messageQuotesDom';
+import {
+  bindTranscriptOwner, currentTranscriptSelection, quoteMessageZone, resolveQuoteSelection,
+} from '../lib/messageQuotesDom';
 import type { ReasoningBlock as Reasoning, TextBlock, ToolStepView, TurnRequest, TurnView } from '../lib/ledger';
 import type { ImageDocument } from '../lib/markdownImage';
 import type { DraftAction } from '../lib/requestDraft';
@@ -108,6 +112,7 @@ const MESSAGE_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'copy-code': Code,
   'quote-message': QuoteIcon,
   'quote-selection': QuoteIcon,
+  'ask-on-side': MessageCircleQuestion,
   'select-all': SquareCheckBig,
   'use-as-draft': SquarePen,
   'fork-message': GitFork,
@@ -684,6 +689,7 @@ function TurnCardImpl({
   revealPrompts: forceReveal = false,
   onPromptResize,
   onQuote,
+  offerSideQuestion,
   sendingImage = false,
   navigationTarget = false,
   loadedPosition,
@@ -718,6 +724,7 @@ function TurnCardImpl({
   onPromptResize?: () => void;
   /** T46: add a selected passage or whole message to the composer's quote cards. */
   onQuote: (draft: QuoteDraft) => void;
+  offerSideQuestion?: OfferSideQuestion;
   /**
    * T63: this turn's `send_prompt` request (carrying image attachments) is
    * still in flight. While the optimistic bubble is already on screen, show
@@ -826,6 +833,7 @@ function TurnCardImpl({
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const copyTimer = useRef<number | null>(null);
   const galleryOwner = JSON.stringify([navigation?.workspace, navigation?.sessionId, turn.id, turn.request?.id]);
+  const article = useRef<HTMLElement>(null);
   const messageMenu = useRef<{ id: number; owner: string; source: TurnRequest | TurnView } | null>(null);
 
   function retireMessageMenu() {
@@ -837,6 +845,7 @@ function TurnCardImpl({
   // A streaming response can advance without replacing the prompt above
   // it. Retire only the menu belonging to the replaced row or conversation.
   useLayoutEffect(() => {
+    if (article.current) bindTranscriptOwner(article.current, galleryOwner, turn);
     const previous = messageMenu.current;
     if (previous && (previous.owner !== galleryOwner ||
         (previous.source !== turn.request && previous.source !== turn))) retireMessageMenu();
@@ -935,6 +944,7 @@ function TurnCardImpl({
         ? null
         : messageQuoteDraft(turn, quoteZone, messageText);
     const selectedQuote = resolveQuoteSelection(window.getSelection());
+    const ask = selection && selectedQuote ? offerSideQuestion?.(selectedQuote) : undefined;
     const selectionQuote: QuoteDraft | null =
       selectedQuote === null
         ? null
@@ -954,6 +964,7 @@ function TurnCardImpl({
       hasContent,
       history: { messageId: anchorMessageId, undo: !!onUndoHere, keepFiles: !!keep },
       quote: {
+        askOnSide: !!ask,
         messageText: messageQuote?.text ?? '',
         selectionText: selectionQuote?.text ?? '',
       },
@@ -1024,8 +1035,13 @@ function TurnCardImpl({
       'quote-selection': {
         restoreFocusOnSelect: true,
         onSelect: () => {
-          if (selectionQuote !== null) onQuote(selectionQuote);
+          if (selectionQuote && selectedQuote && dispatch() && currentTranscriptSelection(selectedQuote)) {
+            onQuote(selectionQuote);
+          }
         },
+      },
+      'ask-on-side': {
+        onSelect: () => { if (dispatch() && selection?.current()) ask?.(); },
       },
       'select-all': {
         onSelect: () => {
@@ -1109,6 +1125,7 @@ function TurnCardImpl({
 
   return (
     <article
+      ref={article}
       className={`turn${streaming ? ' is-streaming' : ''}`}
       data-turn-id={turn.id}
       aria-label={loadedPosition}
