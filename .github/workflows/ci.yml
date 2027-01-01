@@ -38,6 +38,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       highlights: ${{ steps.highlights.outputs.items }}
+      installed: ${{ steps.highlights.outputs.installed }}
     defaults:
       run:
         working-directory: apps/desktop
@@ -55,8 +56,10 @@ jobs:
         run: |
           base=$(node -p "require('./src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
           echo "version=${base}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-      - name: Prepare offline CLI release highlights
+      - name: Prepare offline CLI and desktop release highlights
         id: highlights
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         shell: bash
         run: |
           prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
@@ -64,7 +67,10 @@ jobs:
           git log "$range" --no-merges -n 60 --pretty='%s' -z | node --input-type=module -e '
             import { readFileSync } from "node:fs";
             import { releaseHighlights } from "./scripts/highlights.mjs";
-            console.log("items=" + JSON.stringify(releaseHighlights(readFileSync(0, "utf8"))));
+            const items = releaseHighlights(readFileSync(0, "utf8"));
+            console.log("items=" + JSON.stringify(items));
+            const record = JSON.stringify({version: process.env.VERSION, items});
+            console.log("installed=" + Buffer.from(record).toString("base64"));
           ' >> "$GITHUB_OUTPUT"
       - run: node --test scripts/artifacts.test.mjs
       - run: npm ci
@@ -135,12 +141,27 @@ jobs:
           workspaces: ". -> target"
           cache-on-failure: true
 
+      - name: Install desktop dependencies
+        working-directory: apps/desktop
+        shell: bash
+        run: npm ci
       - name: Build frontend for the embedded Tauri context
         working-directory: apps/desktop
         shell: bash
+        env:
+          VITE_TRUONGCODE_INSTALLED: ${{ needs.checks.outputs.installed }}
         run: |
-          npm ci
           npm run build
+          node --input-type=module <<'NODE'
+          import { readFileSync, readdirSync } from "node:fs";
+          const encoded = process.env.VITE_TRUONGCODE_INSTALLED;
+          const record = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+          const assets = readdirSync("dist/assets").filter(name => name.endsWith(".js"));
+          if (record.version !== process.env.VERSION || !record.items.length ||
+              !assets.some(name => readFileSync("dist/assets/" + name, "utf8").includes(encoded))) {
+            throw new Error("Installed version highlights are missing from the desktop bundle");
+          }
+          NODE
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast

@@ -14990,6 +14990,20 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 }
 
 /* About page */
+.installed-highlights ul {
+  margin: 9px 8px 0 0;
+  padding: 0 0 0 20px;
+  max-height: min(12rem, 30vh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.55;
+  user-select: text;
+}
+.installed-highlights ul:focus-visible { outline: 1px solid var(--info-text); outline-offset: 4px; }
+.installed-highlights li + li { margin-top: 6px; }
+.installed-highlights li::marker { color: var(--text-muted); }
 .settings-about-card {
   margin-bottom: 4px;
 }

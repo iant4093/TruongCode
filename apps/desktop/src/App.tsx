@@ -1197,6 +1197,7 @@ import {
   type UpdateState,
 } from './lib/update';
 import { startupCheckEnabled, useStartupUpdate } from './lib/appVersionCheck';
+import { highlightsEnabled, useInstalledNotice } from './lib/installedNotice';
 import { currentUpdateWork, liveTerminalPanes, reviewUpdateWork } from './lib/updateReview';
 import {
   adoptSentSession,
@@ -21057,6 +21058,34 @@ export function App() {
       !cur.shellMode && !cur.compacting && !cur.workspaceDock.expanded && !cur.mcpPickerOpen &&
       !cur.messageNavSession && !cur.usageSession && !cur.diagnostics && !cur.artifactLibrary;
   }
+
+  function releaseNoticeIdle(cur: AppState) {
+    return cur.phase === 'ready' && cur.view !== 'settings' && cur.update.phase === 'idle' &&
+      !cur.board.busy && !cur.resyncing && updateDiscoveryIdle(cur);
+  }
+
+  useInstalledNotice(
+    state.appVersion,
+    releaseNoticeIdle(state),
+    () => releaseNoticeIdle(ref.current),
+    (version) => {
+      const label = versionLabel(version);
+      const id = pushToast('info', 'Updated to TruongCode ' + label, {
+        duration: 12000,
+        action: {
+          startupUpdate: true, label: 'What’s new', ariaLabel: 'What’s new in TruongCode ' + label,
+          onClick: () => {
+            const cur = ref.current;
+            if (!cur.toasts.some(item => item.id === id) || cur.appVersion !== version ||
+                !releaseNoticeIdle(cur) || !highlightsEnabled() || !windowVisible() || !document.hasFocus() ||
+                document.querySelector('[aria-modal="true"], dialog[open]')) return;
+            dismissToast(id);
+            openSettingsView('about');
+          },
+        },
+      });
+    },
+  );
 
   const requestUpdateFeed = useStartupUpdate(
     state.appVersion,

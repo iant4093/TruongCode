@@ -120,7 +120,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Startup script', 'setup commands worktree initialization'],
   ],
   about: [
-    ['About', 'version release license github'],
+    ['About', "version release license github what's new whats new changelog release notes highlights"],
     ['Updates', 'check for updates at startup install upgrade updater automatic launch github releases'],
     ['Diagnostics', 'inspect open save copy offline capture tcdiag troubleshooting runtime provider check key source'],
   ],

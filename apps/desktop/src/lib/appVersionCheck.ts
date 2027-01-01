@@ -10,7 +10,7 @@ import { watchVisibility, windowVisible } from './visibility';
 export const STARTUP_UPDATE_CHECK = 'truongcode.ui.startupUpdateCheck.v1';
 const attempted = STARTUP_UPDATE_CHECK + '.attempted';
 
-function mainWindow() {
+export function mainWindow() {
   try {
     return isTauri() && getCurrentWebview().label === 'main';
   } catch {

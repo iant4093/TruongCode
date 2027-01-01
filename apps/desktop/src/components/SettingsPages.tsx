@@ -32,7 +32,9 @@ import type { WorkbenchState } from '../lib/workbench';
 import type { ShellPhase } from './Sidebar';
 import { Badge, SectionTitle, SegmentedControl, Spinner } from './ui';
 import { UpdateSettingsCard } from './UpdateSettingsCard';
+import { InstalledHighlights } from './InstalledHighlights';
 import { useStartupCheckPreference } from '../lib/appVersionCheck';
+import { useHighlightPreference } from '../lib/installedNotice';
 import type { EditorPreference } from '../lib/editorPreference';
 import { automaticEditor, editorLabel, EDITOR_NAMES, isExternalEditor, SYSTEM_EDITOR_ID } from '../lib/openIn';
 import { versionLabel } from '../lib/update';
@@ -3109,6 +3111,9 @@ export function AboutPanel({
 }) {
   const version = versionLabel(appVersion);
   const startup = useStartupCheckPreference();
+  const highlights = useHighlightPreference(appVersion);
+  const highlightHint = useId();
+  const highlightLabel = 'Show what’s new after updates';
   const startupHint = useId();
   const startupLabel = 'Check for updates at startup';
   const links = [
@@ -3156,6 +3161,8 @@ export function AboutPanel({
         </div>
       </div>
 
+      <InstalledHighlights version={appVersion} />
+
       <SectionTitle>Updates</SectionTitle>
       <UpdateSettingsCard
         appVersion={appVersion}
@@ -3173,7 +3180,14 @@ export function AboutPanel({
               label={startupLabel} descriptionId={startupHint} />
           </Row>
         )}
-        {startup.error && <div role="alert" className="error-banner update-banner">
+        {highlights.supported && (
+          <Row title={highlightLabel} descriptionId={highlightHint}
+            description="Offer a link to the installed release notes once after an upgrade. Works offline.">
+            <ToggleSwitch checked={highlights.enabled} disabled={locked} onChange={highlights.change}
+              label={highlightLabel} descriptionId={highlightHint} />
+          </Row>
+        )}
+        {(startup.error || highlights.error) && <div role="alert" className="error-banner update-banner">
           Could not save this choice. Check that app storage is available and try again.
         </div>}
       </UpdateSettingsCard>

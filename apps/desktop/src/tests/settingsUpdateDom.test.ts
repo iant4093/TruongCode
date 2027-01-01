@@ -6,6 +6,7 @@ import { App } from '../App';
 import type { AgentEvent, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
 import { STARTUP_UPDATE_CHECK } from '../lib/appVersionCheck';
+import { HIDE_HIGHLIGHTS, INSTALLED_VERSION } from '../lib/installedNotice';
 import { saveQueueStore } from '../lib/followups';
 import { MESSAGE_ID, SESSION_ID, SESSION_ID_2, snapshot, userMessage } from './fixtures';
 
@@ -394,5 +395,96 @@ it('reviews a parked draft with counts only and resumes it explicitly on returni
     expect(host.install).not.toHaveBeenCalled();
   } finally {
     digest.mockRestore();
+  }
+});
+
+const installed = '[aria-label="What’s new in TruongCode v1.0.0"]';
+function packaged(current = '1.0.0') {
+  enableStartup(false);
+  vi.stubEnv('PROD', true);
+  vi.stubEnv('VITE_TRUONGCODE_INSTALLED', btoa(JSON.stringify({ version: current, items: ['Local change'] })));
+}
+
+it('offers passive installed highlights without checking the network or moving the draft', async () => {
+  try {
+    packaged();
+    localStorage.setItem(INSTALLED_VERSION, '0.1.20');
+    await mount();
+    expect(get(installed)).toBeTruthy();
+    await edit('.composer-input', 'Private draft');
+    expect(document.activeElement).toBe(get('.composer-input'));
+    expect(get('.toast-stack')?.textContent).not.toContain('Private draft');
+    expect(get('.toast-stack')?.textContent).not.toContain('Local change');
+    expect(localStorage.getItem(INSTALLED_VERSION)).toBe('1.0.0');
+    await click(installed);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(get('#settings-tab-about')?.getAttribute('aria-selected')).toBe('true');
+    expect(get('.installed-highlights')?.textContent).toContain('Local change');
+    expect(get(installed)).toBeNull();
+    const choice = '[aria-label="Show what’s new after updates"]';
+    expect(get(choice)?.getAttribute('aria-checked')).toBe('true');
+    await click(choice);
+    expect(localStorage.getItem(HIDE_HIGHLIGHTS)).toBe('off');
+    expect(get(choice)?.getAttribute('aria-checked')).toBe('false');
+    expect(get('.installed-highlights')).toBeTruthy();
+    expect(localStorage.getItem(STARTUP_UPDATE_CHECK)).toBeNull();
+    expect(host.check).not.toHaveBeenCalled();
+    expect(host.install).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it('keeps the first launch quiet while keeping the installed notes available in About', async () => {
+  try {
+    packaged();
+    await mount();
+    expect(localStorage.getItem(INSTALLED_VERSION)).toBe('1.0.0');
+    expect(get(installed)).toBeNull();
+    await open();
+    await about();
+    expect(get('.installed-highlights')).toBeTruthy();
+    expect(host.check).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it('cannot navigate through a modal or a revoked installed notice', async () => {
+  try {
+    packaged();
+    localStorage.setItem(INSTALLED_VERSION, '0.9.9');
+    await mount();
+    const modal = document.createElement('div');
+    modal.setAttribute('aria-modal', 'true');
+    document.body.append(modal);
+    try {
+      await click(installed);
+      expect(get('.composer-input')).toBeTruthy();
+    } finally {
+      modal.remove();
+    }
+    localStorage.setItem(HIDE_HIGHLIGHTS, 'off');
+    await click(installed);
+    expect(get('.composer-input')).toBeTruthy();
+    expect(host.check).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it('leaves a different installed version untouched if the package has mismatched notes', async () => {
+  try {
+    packaged('2.0.0');
+    localStorage.setItem(INSTALLED_VERSION, '0.9.9');
+    await mount();
+    expect(get(installed)).toBeNull();
+    expect(localStorage.getItem(INSTALLED_VERSION)).toBe('0.9.9');
+    await open();
+    await about();
+    expect(get('.installed-highlights')).toBeNull();
+    expect(host.check).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
   }
 });
