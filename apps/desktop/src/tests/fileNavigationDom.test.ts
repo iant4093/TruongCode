@@ -383,6 +383,130 @@ it.each(['truncated', 'renamed', 'mismatch', 'watch', 'hidden', 'refresh', 'perm
     expect(loadFileTabs()).toEqual([]);
   });
 
+it.each(['Enter', ' ', 'preview', 'actions'])('reveals a clipped Files row before %s without activating it', async action => {
+  await openDockFiles();
+  const view = container.querySelector<HTMLElement>('[data-files-tree]')!;
+  const row = container.querySelector<HTMLElement>(dockCell(snapPath))!;
+  Object.defineProperty(view, 'clientHeight', { value: 200 });
+  view.getBoundingClientRect = () => new DOMRect(0, 10, 400, 220);
+  row.getBoundingClientRect = () => new DOMRect(0, (600 - view.scrollTop) * 1.1, 400, 30);
+  await act(async () => row.focus());
+  const key = action === 'actions' ? 'F10' : action === 'preview' ? 'Enter' : action;
+  const keys = { altKey: action === 'preview', shiftKey: action === 'actions' };
+  await activate(dockCell(snapPath));
+  await activate(dockCell(snapPath), 'contextmenu');
+  expect(view.scrollTop).toBe(0);
+  expect(await localKey(row, key, keys)).toBe(true);
+  expect(document.activeElement).toBe(row);
+  expect(row.getBoundingClientRect().top).toBeCloseTo(120);
+  expect(container.querySelector('.files-body [aria-live]')?.textContent).toContain(snapPath);
+  for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+    await localKey(row, key, { ...keys, ...init });
+  }
+  expect(getContextMenuRequest()).toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(await localKey(row, key, keys)).toBe(true);
+  if (action === 'actions') {
+    expect(getContextMenuRequest()?.anchor).toBe(row);
+    await act(async () => hideContextMenu());
+    expect(bridge.read).not.toHaveBeenCalled();
+  } else {
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(bridge.read).toHaveBeenCalledTimes(1);
+    expect(bridge.read).toHaveBeenCalledWith(snapPath);
+  }
+});
+
+it('blocks stale keyboard, context and click activation during refresh and waits for a reviewed retry', async () => {
+  await openDockFiles();
+  const row = container.querySelector<HTMLElement>(dockCell(snapPath))!;
+  const other = container.querySelector<HTMLElement>(dockCell(otherSource))!;
+  await act(async () => row.focus());
+  await localKey(other, 'Enter');
+  let reject!: (reason: Error) => void;
+  returnListing(() => new Promise((_, failed) => { reject = failed; }));
+  await activate('[aria-label="Refresh files"]');
+  expect(row.closest('[aria-busy="true"]')).not.toBeNull();
+  await localKey(row, 'Enter');
+  await localKey(row, ' ');
+  await localKey(row, 'Enter', { altKey: true });
+  await localKey(row, 'F10', { shiftKey: true });
+  await activate(dockCell(snapPath));
+  await activate(dockCell(snapPath), 'contextmenu');
+  expect(getContextMenuRequest()).toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+  await act(async () => reject(new Error('File listing interrupted')));
+  expect(container.querySelector(dockCell(snapPath))).toBeNull();
+  returnListing(async () => treeListing([otherSource]));
+  await activate('.files-retry');
+  await act(async () => row.click());
+  expect(bridge.read).not.toHaveBeenCalled();
+  await dockClick(dockCell(otherSource));
+  expect(bridge.read).toHaveBeenCalledOnce();
+  expect(bridge.read).toHaveBeenCalledWith(otherSource);
+});
+
+it.each(['complete', 'truncated'])('retains only supported folder expansion after a %s refresh', async state => {
+  const entries = ['src/nested/deep/main.rs', 'src/other/keep.rs'];
+  await openDockFiles([], entries);
+  for (const path of ['src/nested', 'src/nested/deep', 'src/other']) await activate(dockCell(path));
+  returnListing(async () => treeListing(['src/other/keep.rs'], state === 'truncated'));
+  await activate('[aria-label="Refresh files"]');
+  expect(container.querySelector(dockCell('src/nested'))).toBeNull();
+  returnListing(async () => treeListing(entries));
+  await activate('[aria-label="Refresh files"]');
+  expect(container.querySelector(dockCell('src/other/keep.rs'))).not.toBeNull();
+  expect(container.querySelector(dockCell('src/nested'))?.getAttribute('aria-expanded')).toBe(String(state === 'truncated'));
+  if (state === 'complete') {
+    await activate(dockCell('src/nested'));
+    expect(container.querySelector(dockCell('src/nested/deep'))?.getAttribute('aria-expanded')).toBe('false');
+  } else expect(container.querySelector(dockCell(entries[0]!))).not.toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
+it.each(['removed', 'empty', 'moved', 'dialog', 'background', 'retry'])(
+  'recovers the tree keyboard location only while Files owns focus on %s', async outcome => {
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    onTestFinished(() => { focus.mockRestore(); });
+    await openDockFiles([], ['src/a.rs', 'src/b.rs', 'src/c.rs']);
+    const active = container.querySelector<HTMLElement>(dockCell('src/b.rs'))!;
+    const editor = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    await act(async () => active.focus());
+    let finish!: (listing: ReturnType<typeof treeListing>) => void;
+    let fail!: (error: Error) => void;
+    returnListing(() => new Promise((resolve, reject) => { finish = resolve; fail = reject; }));
+    await activate('[aria-label="Refresh files"]');
+    if (outcome === 'moved') await act(async () => editor.focus());
+    if (outcome === 'background') focus.mockReturnValue(false);
+    if (outcome === 'dialog') {
+      const dialog = document.createElement('div');
+      dialog.setAttribute('aria-modal', 'true');
+      document.body.append(dialog);
+      onTestFinished(() => dialog.remove());
+    }
+    if (outcome === 'retry') {
+      await act(async () => fail(new Error('Tree interrupted')));
+      const retry = container.querySelector<HTMLButtonElement>('.files-retry')!;
+      expect(document.activeElement).toBe(retry);
+      await activate('.files-retry');
+      expect(retry.getAttribute('aria-disabled')).toBe('true');
+      expect(document.activeElement).toBe(retry);
+    }
+    await act(async () => finish(treeListing(outcome === 'empty' ? [] : ['src/a.rs', 'src/c.rs'])));
+    expect(bridge.read).not.toHaveBeenCalled();
+    if (outcome === 'moved') expect(document.activeElement).toBe(editor);
+    else if (outcome === 'empty') expect(document.activeElement).toBe(container.querySelector('.files-filter input'));
+    else if (outcome === 'dialog' || outcome === 'background') {
+      expect(document.activeElement?.closest('[data-files-panel]')).toBeNull();
+    } else {
+      const next = container.querySelector<HTMLElement>(dockCell('src/c.rs'))!;
+      expect(document.activeElement).toBe(next);
+      expect(next.tabIndex).toBe(0);
+      await localKey(next, 'ArrowUp');
+      expect(document.activeElement).toBe(container.querySelector(dockCell('src/a.rs')));
+    }
+  });
+
 it('tree paging moves roving focus by measured rows only, without reading files or stealing modified keys', async () => {
   await openDockFiles([], Array.from({ length: 30 }, (_, i) => 'src/' + String(i).padStart(2, '0') + '.rs'));
   const view = container.querySelector<HTMLElement>('[data-files-tree]')!;

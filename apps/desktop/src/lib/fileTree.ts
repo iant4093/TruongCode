@@ -210,6 +210,44 @@ export function ancestorDirectories(path: string): string[] {
   return ancestors;
 }
 
+/** A complete inventory, unlike a search or a truncated page, can prove a
+ * folder disappeared. Keep expanded descendants of temporarily closed folders. */
+export function pruneTreeFolders(expanded: ReadonlySet<string>, tree: readonly FileTreeNode[]): ReadonlySet<string> {
+  if (!expanded.size) return expanded;
+  const kept = new Set<string>();
+  const collect = (nodes: readonly FileTreeNode[]) => {
+    for (const node of nodes) {
+      if (node.kind !== 'directory') continue;
+      if (expanded.has(node.path)) kept.add(node.path);
+      collect(node.children);
+    }
+  };
+  collect(tree);
+  return kept.size === expanded.size ? expanded : kept;
+}
+
+/** A removed file can take its last visible parent with it. Prefer a
+ * neighboring item at the deepest surviving level over the first root. */
+export function refreshedTreeFocus(rows: readonly FileTreeRow[], path: string, kind: FileTreeRow['kind']): string | null {
+  if (rows.some(row => row.path === path)) return path;
+  const folders = new Set(rows.filter(row => row.kind === 'directory').map(row => row.path));
+  let target = path;
+  let parent: string | null = null;
+  while (target.includes('/')) {
+    const prefix = target.slice(0, target.lastIndexOf('/'));
+    if (folders.has(prefix)) {
+      parent = prefix;
+      break;
+    }
+    target = prefix;
+  }
+  const name = target.slice(target.lastIndexOf('/') + 1);
+  const levelKind = target === path ? kind : 'directory';
+  const siblings = rows.filter(row => row.parentPath === parent && row.kind === levelKind);
+  return siblings.find(row => compareTreeNames(row.name, name) > 0)?.path ??
+    siblings.at(-1)?.path ?? parent ?? rows[0]?.path ?? null;
+}
+
 /** Toggle one directory in the expanded set, returning a new set. */
 export function toggleExpanded(
   expanded: ReadonlySet<string>,

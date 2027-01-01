@@ -134,6 +134,20 @@ const AUTHORIZED: &str = "
 
 const TEXT: &str = "m.role IN ('user','assistant') AND p.kind IN ('text','compaction')";
 
+const CANDIDATE_LIMIT: usize = 256;
+const SAME_TIME: &str = "s.updated_at=?6 AND s.rowid<?7";
+const OLDER: &str = "s.updated_at<?6";
+const ACTIVITY_FROM: &str = "s.updated_at>=?4";
+
+fn candidate_sql(when: &str, window: &str) -> String {
+    format!(
+        "SELECT s.id, CASE WHEN length(CAST(s.title AS BLOB))>16384 THEN '[oversized title omitted]' ELSE s.title END,
+                s.parent_id IS NOT NULL, s.created_at, s.updated_at
+         FROM sessions s WHERE {AUTHORIZED} AND ({when}) AND {window}
+         ORDER BY s.updated_at DESC,s.rowid DESC LIMIT ?8"
+    )
+}
+
 fn visible_query(suffix: &str, earlier: bool) -> String {
     let authorized = if earlier {
         // Earlier text never includes prior summaries, calls or the retained live tail.
@@ -357,7 +371,8 @@ impl SqliteRepository {
         before: Option<RecallCursor>,
     ) -> Result<RecallBatch, StorageError> {
         let (since, until) = range.bounds();
-        let when = if listing || range == RecallRange::default() {
+        let activity = listing || range == RecallRange::default();
+        let when = if activity {
             "s.updated_at BETWEEN ?4 AND ?5".to_owned()
         } else {
             format!(
@@ -394,15 +409,26 @@ impl SqliteRepository {
         } else {
             None
         };
-        let sql = format!(
-            "SELECT s.id, CASE WHEN length(CAST(s.title AS BLOB))>16384 THEN '[oversized title omitted]' ELSE s.title END,
-                    s.parent_id IS NOT NULL, s.created_at, s.updated_at
-             FROM sessions s WHERE {AUTHORIZED} AND ({when})
-             AND s.updated_at <= ?6 AND (?7 IS NULL OR (s.updated_at,s.rowid) < (?6,?7))
-             ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 257"
-        );
+        // A tuple comparison behind an optional cursor can rescan every
+        // newer row, including thousands of ties from a single import. Seek
+        // within the exact timestamp first, then back through earlier times.
+        // The validated boundary is already inside the activity range, so
+        // the upper bound is redundant and can obscure the earlier seek.
+        // Message searches still need their independent date predicate.
+        let windows: &[&str] = if boundary.is_some() {
+            &[SAME_TIME, OLDER]
+        } else {
+            &["1"]
+        };
+        let dates = if activity && boundary.is_some() {
+            ACTIVITY_FROM
+        } else {
+            &when
+        };
         let mut candidates = Vec::new();
-        let more = {
+        let mut more = false;
+        for window in windows {
+            let sql = candidate_sql(dates, window);
             let mut statement = tx.prepare_cached(&sql)?;
             let mut rows = statement.query(params![
                 workspace,
@@ -410,10 +436,11 @@ impl SqliteRepository {
                 subagents,
                 since,
                 until,
-                before.map_or(i64::MAX, |c| c.updated_at),
-                boundary
+                before.map(|c| c.updated_at),
+                boundary,
+                (CANDIDATE_LIMIT + 1 - candidates.len()) as i64,
             ])?;
-            while candidates.len() < 256 {
+            while candidates.len() < CANDIDATE_LIMIT {
                 let Some(row) = rows.next()? else { break };
                 candidates.push(RecallCandidate {
                     id: row_id(row)?,
@@ -423,8 +450,11 @@ impl SqliteRepository {
                     updated_at: row.get(4)?,
                 });
             }
-            candidates.len() == 256 && rows.next()?.is_some()
-        };
+            if candidates.len() == CANDIDATE_LIMIT && rows.next()?.is_some() {
+                more = true;
+                break;
+            }
+        }
         tx.commit()?;
         Ok(RecallBatch { candidates, more })
     }

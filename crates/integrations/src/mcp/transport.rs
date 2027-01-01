@@ -44,6 +44,12 @@ impl SessionBinding {
 /// JSON-RPC error objects onto [`McpError::Rpc`].
 #[async_trait]
 pub(crate) trait RpcTransport: Send + Sync {
+    /// May auto negotiation abandon this probe and start a different handshake?
+    /// An HTTP server can require a wait or bar further attempts altogether.
+    fn permits_handshake_fallback(&self) -> bool {
+        true
+    }
+
     /// Associate legacy session recovery with the same owner, without
     /// keeping an idle manager or connection alive through its transport.
     fn register(&self, _client: Weak<McpClient>, _initialized: InitializeOutcome) {}

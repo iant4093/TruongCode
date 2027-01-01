@@ -1525,7 +1525,7 @@ impl McpManager {
                 let transport = self.create_transport(config, name, handler, missed_probe)?;
                 let client = Arc::new(McpClient::new(
                     name.to_owned(),
-                    transport,
+                    Arc::clone(&transport),
                     config,
                     modern,
                     self.inner.app_views.clone(),
@@ -1533,13 +1533,19 @@ impl McpManager {
                     ToolCatalog(Arc::downgrade(&self.inner)),
                 ));
                 let handshake = if modern && retry {
-                    tokio::time::timeout(timeout / 2, client.initialize())
-                        .await
-                        .unwrap_or_else(|_| {
+                    let probe = client.initialize();
+                    tokio::pin!(probe);
+                    match tokio::time::timeout(timeout / 2, &mut probe).await {
+                        Ok(result) => result,
+                        // A rate-limited discovery may still fit the original
+                        // startup budget. Resume the same request and backoff.
+                        Err(_) if !transport.permits_handshake_fallback() => probe.await,
+                        Err(_) => {
                             missed_probe = config.transport == McpTransport::Stdio
                                 && config.protocol == Some(McpProtocol::Auto);
                             Err(timeout_error())
-                        })
+                        }
+                    }
                 } else {
                     client.initialize().await
                 };
@@ -1561,7 +1567,10 @@ impl McpManager {
                             modern = true;
                             continue;
                         }
-                        if !retry || !can_retry_handshake(modern, &error) {
+                        if !retry
+                            || !transport.permits_handshake_fallback()
+                            || !can_retry_handshake(modern, &error)
+                        {
                             return Err(error);
                         }
                         retry = false;

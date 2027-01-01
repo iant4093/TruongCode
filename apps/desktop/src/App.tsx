@@ -877,6 +877,7 @@ import {
   removeSavedDrafts,
   replaceSavedDraft,
   retireLegacyDraft,
+  sameRetainedDraft,
   savePromptHistory,
   setDraftEntry,
   type DraftMap,
@@ -4356,6 +4357,11 @@ export function App() {
     return draftForSessionId(draftsRef.current, sessionId);
   }
 
+  function canManageKeptDrafts(s: AppState) {
+    return s.view === 'settings' && s.settingsTab === 'preferences' && s.profileSwitchPending === null &&
+      !s.paletteOpen && !settingsActionLocked(s);
+  }
+
   function draftReviewVisible(s: AppState, id: string, latest = s.sessionUi) {
     return s.board.activeSessionId === id && !s.shellMode && !s.resyncing && !s.profileSwitchPending &&
       !s.pendingDelete?.hiddenIds.includes(id) && !isSessionHidden(s.sessionUi, id) && !isSessionArchived(s.sessionUi, id) &&
@@ -4388,13 +4394,17 @@ export function App() {
           now.preferences.activeTabId !== start.preferences.activeTabId || now.selectionRevision !== start.selectionRevision ||
           !sameQueueTarget(chat, displayedQueueTarget(now.board)) || !field?.isConnected || field.value ||
           field !== editor() || field.dataset.composing) return false;
+      const versions = retainedDrafts.current.filter(item => sameQueueTarget(item.owner, draft.owner));
+      const reviewed = action.reviewedVersions;
+      if (!reviewed || versions.length !== reviewed.length ||
+          versions.some((item, i) => !sameRetainedDraft(item, reviewed[i]))) return false;
       if (keeping) {
         return now.unverifiedDraft === draft.owner && inboxDraftOwners.current.get(id) === draft.owner &&
           !legacyDraftReviews.current.has(draft.owner) && draftForSession(id) === draft.text;
       }
       return now.unverifiedDraft?.sessionId !== id && !draftForSession(id) &&
         Object.keys(withoutPending(draftsRef.current)).length < MAX_DRAFT_ENTRIES &&
-        retainedDrafts.current.some(item => sameQueueTarget(item.owner, chat) && item.text === draft.text);
+        versions.some(item => sameRetainedDraft(item, draft));
     };
     if (!current()) return false;
     try {
@@ -4412,8 +4422,9 @@ export function App() {
       draftWrites.transfer(action, current, saved => {
         if (saved) {
           const text = keeping ? '' : draft.text;
-          retainedDrafts.current = keeping ? [...retainedDrafts.current, draft] :
-            retainedDrafts.current.filter(item => !sameQueueTarget(item.owner, chat));
+          const retained = retainedDrafts.current;
+          if (!keeping) retainedDrafts.current = retained.filter(item => !sameRetainedDraft(item, draft));
+          else if (!retained.some(item => sameRetainedDraft(item, draft))) retainedDrafts.current = [...retained, draft];
           acceptNamedDraft(id, text, chat);
           composerScroll.forget(chat.workspace, id);
           composerUndo.forget(id);
@@ -28989,6 +29000,19 @@ export function App() {
         onSetSessionControl={(enabled) => void saveToolOptIn('session_control', enabled)}
         artifactsPending={state.artifactsPending || state.toolOptInPending || runningSessionIds.length > 0 || settingsActionLocked(state)}
         artifactsError={state.artifactsError}
+        keptDrafts={canManageKeptDrafts(state) ? {
+          available: () => queueClient.current.mounted && canManageKeptDrafts(ref.current) &&
+            ref.current.board.workspacePath === board.workspacePath && !getContextMenuRequest(),
+          remove: (removal, current, done) => {
+            draftWrites.removeRetained(removal, current, removed => {
+              if (removed) {
+                retainedDrafts.current = retainedDrafts.current.filter(item => !sameRetainedDraft(item, removal.draft));
+                setDraftsRevision(n => n + 1);
+              }
+              done(removed);
+            });
+          },
+        } : undefined}
         onSetLocalArtifacts={handleSetLocalArtifacts}
         autoResumeError={state.autoResumeError}
         websearchProviderPending={state.websearchProviderPending}
@@ -29512,6 +29536,13 @@ export function App() {
                 retained={retainedForChat}
                 canKeep={canKeepDraft}
                 full={retainedDrafts.current.length >= MAX_RETAINED_DRAFTS}
+                activeFull={Object.keys(withoutPending(draftsRef.current)).length >= MAX_DRAFT_ENTRIES}
+                manage={() => {
+                  const now = ref.current;
+                  if (!primaryComposerAvailable(now) || !draftReviewVisible(now, draftReviewId) ||
+                      settingsActionLocked(now)) return;
+                  openSettingsView('preferences', { tab: 'preferences', group: 'Preferences', label: 'Kept drafts' });
+                }}
                 empty={emptyForDraftTransfer(state)}
                 canReview={() => ref.current === state &&
                   draftReviewVisible(state, draftReviewId, readSessionState() ?? state.sessionUi)}

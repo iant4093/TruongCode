@@ -13605,6 +13605,34 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   max-width: 62%;
 }
 
+.settings-pref-row.settings-kept-drafts {
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.settings-kept-drafts .settings-pref-copy { flex: 1 1 220px; }
+.settings-kept-drafts .settings-pref-control { max-width: 100%; }
+.settings-kept-drafts .button { max-width: 100%; white-space: normal; height: auto; }
+.settings-kept-drafts .button-danger-quiet { color: var(--danger-text); }
+
+.kept-draft-review,
+.kept-draft-notice {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.kept-draft-review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.kept-draft-review .muted { max-height: 70px; overflow: auto; white-space: pre-wrap; user-select: text; }
+.kept-draft-review .muted:focus-visible { outline: 1px solid var(--text-secondary); }
+.kept-draft-review .steer-recovery-preview { max-height: clamp(80px, 22vh, 260px); }
+
 .settings-external-editor .settings-select { max-width: 100%; }
 .settings-view.is-compact .settings-external-editor {
   flex-wrap: wrap;
@@ -31392,10 +31420,14 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   --workspace-dock-width: 520px;
 }
 
+/* The tab strip and editor are siblings. Reserve the same width for both
+   so tab scrolling, drop markers and the pinned controls stay in view. */
+.with-dock .session-tabs-strip,
 .with-dock .workbench-shell {
   margin-right: min(var(--workspace-dock-width, 520px), max(360px, 100% - 320px));
 }
 
+.with-dock-expanded .session-tabs-strip,
 .with-dock-expanded .workbench-shell {
   margin-right: 0;
 }
@@ -32727,6 +32759,8 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
    (no squeezed transcript, no cut-off). The separator and Expand are no-ops
    there, so both hide; the dock itself keeps its real width preference. */
 @media (max-width: 1100px) {
+  .with-dock .session-tabs-strip,
+  .with-dock-expanded .session-tabs-strip,
   .with-dock .workbench-shell,
   .with-dock-expanded .workbench-shell {
     margin-right: 0;

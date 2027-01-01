@@ -1,6 +1,7 @@
 import {
-  DRAFTS_STORAGE_KEY, MAX_DRAFT_ENTRIES, draftForSessionId, draftRecord, publishDraftTransfer, publishNamedDraft,
-  saveNamedDraft, type ComposerStorage, type DraftMap, type DraftOwner, type DraftOwners, type DraftTransfer,
+  DRAFTS_STORAGE_KEY, MAX_DRAFT_ENTRIES, claimRetainedRemoval, draftForSessionId, draftRecord,
+  publishDraftTransfer, publishNamedDraft, saveNamedDraft, type ComposerStorage, type DraftMap,
+  type DraftOwner, type DraftOwners, type DraftTransfer, type RetainedRemoval,
 } from './drafts';
 import { sameQueueTarget } from './queueTarget';
 import { withReviewRevision, type ReviewRevision } from './reviewCommentRevision';
@@ -234,6 +235,7 @@ export class DraftWrites {
 
   transfer(action: DraftTransfer, current: (written: boolean) => boolean, complete: (saved: boolean) => void) {
     const reviewed: DraftTransfer = {
+      reviewedVersions: action.reviewedVersions?.map(item => ({ ...item, owner: { ...item.owner } })),
       kind: action.kind, chat: { ...action.chat }, draft: { ...action.draft, owner: { ...action.draft.owner } },
     };
     const id = reviewed.chat.sessionId;
@@ -241,8 +243,16 @@ export class DraftWrites {
       storage => this.unsavedFor(id) ? null : publishDraftTransfer(reviewed, storage), true);
   }
 
+  removeRetained(removal: RetainedRemoval, current: (written: boolean) => boolean, complete: (saved: boolean) => void) {
+    const write = claimRetainedRemoval(removal);
+    if (!write) return complete(false);
+    // This action has no active editor. Preserve every unsaved marker,
+    // including a replacement with the very same chat ID.
+    this.publish(null, current, complete, write, true);
+  }
+
   private publish(
-    id: string, current: (written: boolean) => boolean, complete: (saved: boolean) => void,
+    id: string | null, current: (written: boolean) => boolean, complete: (saved: boolean) => void,
     write: (storage: DraftStorage) => ((storage: DraftStorage) => boolean) | null, changed: boolean,
   ) {
     this.run(storage => {
@@ -258,7 +268,7 @@ export class DraftWrites {
         return complete(false);
       }
       if (current(true)) {
-        this.forget(id);
+        if (id !== null) this.forget(id);
         return complete(true);
       }
       if (!changed) return complete(false);

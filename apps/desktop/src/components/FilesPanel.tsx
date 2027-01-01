@@ -45,6 +45,8 @@ import {
   expandAncestors,
   handleTreeKey,
   pickTreeFocus,
+  pruneTreeFolders,
+  refreshedTreeFocus,
   restoreTreeFolders,
   treePageIndex,
   treePosition,
@@ -97,6 +99,24 @@ function guardHiddenTree(event: SyntheticEvent<HTMLElement>) {
   if (!event.currentTarget.closest('[hidden],[inert]')) return;
   event.preventDefault();
   event.stopPropagation();
+}
+
+function canRestoreTree(panel: HTMLElement | null) {
+  return !!panel && panel.isConnected && !panel.closest('[hidden],[inert]') && windowVisible() &&
+    document.hasFocus() && !document.querySelector('[aria-modal="true"],dialog[open]');
+}
+
+function rowInView(view: HTMLElement, row: HTMLElement, keyboard = false) {
+  if (row.checkVisibility?.() === false) return false;
+  const box = view.getBoundingClientRect();
+  const item = row.getBoundingClientRect();
+  // Only compare measured coordinates. The tree can be mounted before layout.
+  if (!box.height && !item.height) return true;
+  const top = Math.max(0, box.top);
+  const bottom = Math.min(window.innerHeight, box.bottom);
+  if (item.bottom <= top || item.top >= bottom || item.height <= 0) return false;
+  // A pointer can deliberately hit the exposed part of a clipped row.
+  return !keyboard || (item.top >= top - 1 && item.bottom <= bottom + 1);
 }
 
 function rowOffset(view: HTMLElement, row: HTMLElement) {
@@ -199,7 +219,11 @@ function WorkspaceFiles({
   const filterRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<WorkspaceFileMatch[]>([]);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const retry = useRef<HTMLButtonElement>(null);
+  const restore = useRef<{
+    request: object; path: string; kind: FileTreeRow['kind']; offset: number | null; focus: boolean;
+  } | null>(null);
   const [truncated, setTruncated] = useState(false);
   const [limit, setLimit] = useState(0);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set<string>());
@@ -219,8 +243,7 @@ function WorkspaceFiles({
   const tree = useMemo(() => buildFileTree(files.map(file => file.path)), [files]);
   const rows = useMemo(() => visibleTreeRows(tree, expanded), [tree, expanded]);
 
-  const mentions = useFileMention(open && !loading && !filter.trim() && !error ? prepareMention : undefined,
-    'files', workspacePath, rows);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const selectTreePath = useCallback((path: string | null) => {
     activeTreePathRef.current = path;
@@ -244,8 +267,11 @@ function WorkspaceFiles({
   const copyListingRef = useRef(copyListing);
   useLayoutEffect(() => { copyListingRef.current = copyListing; }, [copyListing]);
   const [answer, setAnswer] = useState<{
-    request: object; git: TreeGitStatus | null; shared?: boolean; review?: boolean;
+    request: object; scope: object; git: TreeGitStatus | null; shared?: boolean; review?: boolean;
   } | null>(null);
+  const error = answer?.scope === scope ? failure : null;
+  const currentTree = open && !parked && !loading && !filter.trim() && !error && answer?.request === request;
+  const mentions = useFileMention(currentTree ? prepareMention : undefined, 'files', workspacePath, rows);
   const disclose = open && !showGit && answer?.request === request && answer.shared && !error;
   const git = open && showGit && answer?.request === request ? answer.git : null;
   // Never replace a live listing or mint a new status ticket behind the
@@ -342,8 +368,28 @@ function WorkspaceFiles({
   useEffect(() => {
     if (!open) return;
     const id = ++requestRef.current;
+    setNotice(null);
     setLoading(true);
-    setError(null);
+    // Inspect actual focus at completion. A user can move to chat or another
+    // row while the watcher request is waiting, even while Git is busy.
+    function rememberFocus() {
+      const prior = restore.current;
+      restore.current = null;
+      if (answer?.scope !== scope || !canRestoreTree(panel.current) ||
+          filterRef.current?.value.trim() || liveRequest.current !== request) return;
+      const active = document.activeElement;
+      const view = viewport.current;
+      const path = active instanceof HTMLElement && active.dataset.treePath;
+      if (view && active instanceof HTMLElement && path && rowRefs.current.get(path) === active &&
+          view.contains(active)) {
+        restore.current = {
+          request, path, kind: active.dataset.treeKind === 'directory' ? 'directory' : 'file',
+          offset: rowOffset(view, active), focus: true,
+        };
+      } else if (prior && retry.current && (active === document.body || panel.current?.contains(active))) {
+        restore.current = { ...prior, request, focus: active === retry.current };
+      }
+    }
     const prior = showGit && pendingGit.current;
     async function load() {
       if (prior) await prior;
@@ -364,19 +410,22 @@ function WorkspaceFiles({
           (!showGit || (received === token && priorTicket?.shared === shared));
         ticket.current = received && validScope
           ? { owner: scope, value: received, shared } : null;
+        rememberFocus();
+        setFailure(null);
         setFiles(listing.files);
         setLimit(listing.limit);
         setTruncated(listing.truncated);
         setAnswer({
-          request, shared: shared && !!ticket.current, review,
+          request, scope, shared: shared && !!ticket.current, review,
           git: validScope ? treeGitStatus(listing, token) : null,
         });
       } catch (reason: unknown) {
         if (id !== requestRef.current) return;
+        rememberFocus();
         setFiles([]);
         setTruncated(false);
-        setAnswer({ request, git: null });
-        setError(showGit ? 'Refresh Files or turn off Git status and try again.' : describeError(reason));
+        setAnswer({ request, scope, git: null });
+        setFailure(showGit ? 'Refresh Files or turn off Git status and try again.' : describeError(reason));
       } finally {
         if (id === requestRef.current) setLoading(false);
       }
@@ -392,6 +441,44 @@ function WorkspaceFiles({
       if (requestRef.current === id) requestRef.current += 1;
     };
   }, [open, workspacePath, scope, request, showGit]);
+
+  useLayoutEffect(() => {
+    if (currentTree && !truncated && files.length <= limit) {
+      setExpanded(previous => pruneTreeFolders(previous, tree));
+    }
+  }, [currentTree, truncated, files, limit, tree]);
+
+  useLayoutEffect(() => {
+    const position = restore.current;
+    if (!position || position.request !== request || loading || answer?.request !== request) return;
+    const active = document.activeElement;
+    if (returnPosition || filter.trim() || !canRestoreTree(panel.current) ||
+        (active !== document.body && !panel.current?.contains(active))) {
+      restore.current = null;
+      return;
+    }
+    // Keep Retry mounted while its request runs. Only restore DOM focus if
+    // the focused element itself was removed, never over another control.
+    const focus = position.focus && active === document.body;
+    if (error !== null) {
+      if (focus) retry.current?.focus({ preventScroll: true });
+      return;
+    }
+    restore.current = null;
+    const path = refreshedTreeFocus(rows, position.path, position.kind);
+    const row = path && rowRefs.current.get(path);
+    const view = viewport.current;
+    if (!path || !row || !view || !view.contains(row)) {
+      if (focus) filterRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    selectTreePath(path);
+    if (focus) row.focus({ preventScroll: true });
+    // Leave a deliberately scrolled-away, surviving row alone.
+    if (position.offset !== null || path !== position.path || focus) {
+      revealRow(view, row, position.offset);
+    }
+  }, [request, answer, loading, error, returnPosition, filter, rows, selectTreePath]);
 
   // A viewer read and a tree listing can settle in either order. Follow
   // the initial listing once, never a later refresh or an interrupted read.
@@ -469,6 +556,36 @@ function WorkspaceFiles({
   function focusRow(path: string) {
     selectTreePath(path);
     rowRefs.current.get(path)?.focus();
+  }
+
+  // The last listing stays painted through a refresh. Only a live row may
+  // initiate an action, even if a queued event reaches us before loading flips.
+  function guardTreeAction(event: ReactMouseEvent<HTMLDivElement> | ReactKeyboardEvent<HTMLDivElement>) {
+    const keyboard = 'key' in event;
+    const menu = keyboard && fileActionsKey(event);
+    if (keyboard && !menu && (event.ctrlKey || event.metaKey ||
+        (event.key !== 'Enter' && (event.key !== ' ' || event.altKey)))) return;
+    const view = event.currentTarget;
+    const row = (event.target as Element).closest<HTMLElement>('[data-tree-path]');
+    const path = row?.dataset.treePath;
+    if (keyboard && event.altKey && (!path || !previewable?.has(path))) return;
+    const deliberate = !keyboard || (!event.repeat && !event.nativeEvent.isComposing &&
+      event.nativeEvent.keyCode !== 229 && !event.getModifierState('AltGraph') &&
+      (menu || (row === document.activeElement && path === activeTreePathRef.current)));
+    if (deliberate && currentTree && !event.defaultPrevented && liveRequest.current === request &&
+        view === viewport.current && windowVisible() && row && path && rowRefs.current.get(path) === row &&
+        row.isConnected && !row.closest('[hidden],[inert],[aria-disabled="true"]')) {
+      if (rowInView(view, row, keyboard)) {
+        setNotice(null);
+        return;
+      }
+      if (keyboard && row === document.activeElement) {
+        revealRow(view, row, null);
+        if (rowInView(view, row, true)) setNotice(path);
+      }
+    }
+    event.preventDefault();
+    event.stopPropagation();
   }
 
   function handleTreeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
@@ -562,7 +679,8 @@ function WorkspaceFiles({
     const current = () => open && copyListingRef.current === copyListing && anchor.isConnected &&
       !anchor.closest('[hidden], [inert], [aria-disabled="true"]') && (canCopyPath?.() ?? true) &&
       (filtered ? query === filterRef.current?.value && anchor.dataset.filterPath === row.path
-        : rowRefs.current.get(row.path) === anchor && anchor.dataset.treePath === row.path);
+        : rowRefs.current.get(row.path) === anchor && anchor.dataset.treePath === row.path &&
+          !!viewport.current && windowVisible() && rowInView(viewport.current, anchor));
     const copy = filePathMenu(listed ? filePaths(workspacePath, row.path) : null, current, focus);
     const peek: ContextMenuItem | null = isFile && listed && preview && canPreviewSource(workspacePath, row.path)
       ? { id: 'file-preview-source', label: 'Preview beside chat', icon: Eye,
@@ -573,7 +691,7 @@ function WorkspaceFiles({
         id: 'file-review', label: 'Review uncommitted change', icon: GitCompareArrows,
         onSelect: () => {
           if (!anchor.isConnected || anchor.closest('[hidden], [inert], [aria-disabled="true"]') ||
-              (filtered && query !== filterRef.current?.value)) return;
+              (filtered ? query !== filterRef.current?.value : !current())) return;
           review(row.path, focus);
         },
       } : null;
@@ -788,8 +906,10 @@ function WorkspaceFiles({
             <div className="files-state is-error" role="alert">
               <p className="files-state-title">Could not load files</p>
               <p className="files-state-detail">{error}</p>
-              <button type="button" className="button files-retry" onClick={refresh}>
-                <RefreshCw size={13} aria-hidden="true" /> Retry
+              <button ref={retry} type="button" className="button files-retry"
+                aria-disabled={loading} onClick={loading ? undefined : refresh}>
+                <RefreshCw size={13} className={loading ? 'spin' : undefined} aria-hidden="true" />
+                {loading ? 'Retrying…' : 'Retry'}
               </button>
             </div>
           ) : loading && rows.length === 0 ? (
@@ -809,15 +929,23 @@ function WorkspaceFiles({
                   {truncatedTreeNotice(limit)}
                 </div>
               )}
+              <span className="sr-only" aria-live="polite" aria-atomic="true">
+                {currentTree && notice && activeTreePath === notice && 'Showing ' + notice + '. Press again to activate.'}
+              </span>
               <div
                 ref={viewport}
                 className="files-tree"
                 role="tree"
                 aria-keyshortcuts="PageDown PageUp"
                 aria-label="Workspace files"
-                aria-busy={loading}
+                aria-busy={!currentTree}
+                onKeyDownCapture={guardTreeAction}
                 onKeyDown={handleTreeKeyDown}
-                onClickCapture={mentions.click}
+                onContextMenuCapture={guardTreeAction}
+                onClickCapture={event => {
+                  mentions.click(event);
+                  if (!event.defaultPrevented) guardTreeAction(event);
+                }}
                 data-files-tree
               >
                 {rows.map((row) => (

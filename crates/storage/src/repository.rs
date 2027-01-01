@@ -997,15 +997,9 @@ impl SqliteRepository {
         let limit = limit
             .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
             .unwrap_or(-1);
-        let mut statement = connection.prepare(
-            "SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at \
-             FROM sessions WHERE workspace_path = ?1 \
-             ORDER BY updated_at DESC, rowid DESC LIMIT ?2",
-        )?;
-        let rows = statement
-            .query_map(params![workspace_path, limit], raw_session)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter().map(RawSession::into_record).collect()
+        let mut statement = connection.prepare_cached(WORKSPACE_SESSIONS)?;
+        let rows = statement.query_map(params![workspace_path, limit], raw_session)?;
+        rows.map(|row| row?.into_record()).collect()
     }
 
     /// Rename a session and return the updated record.
@@ -2266,15 +2260,49 @@ fn configure_connection(connection: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+const WORKSPACE_SESSIONS: &str =
+    "SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at \
+     FROM sessions WHERE workspace_path = ?1 \
+     ORDER BY updated_at DESC, rowid DESC LIMIT ?2";
+
+// SQLite puts rowid last in this index. A backwards scan supplies both
+// descending update time and descending insertion order without sorting
+// every record sharing a timestamp before satisfying a small LIMIT.
+fn workspace_index(connection: &Connection) -> rusqlite::Result<()> {
+    const PREVIOUS: &str = "CREATE INDEX idx_sessions_workspace_updated \
+         ON sessions(workspace_path, updated_at DESC, created_at DESC)";
+    // Keep the definition check and replacement in one snapshot. A busy
+    // writer, read-only open or failed rebuild leaves the old index intact.
+    let tx = connection.unchecked_transaction()?;
+    let sql: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM main.sqlite_schema WHERE type='index'
+         AND name='idx_sessions_workspace_updated' AND tbl_name='sessions'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match sql.as_deref() {
+        Some(PREVIOUS) => {
+            tx.execute("DROP INDEX main.idx_sessions_workspace_updated", [])?;
+        }
+        Some(_) => return tx.commit(),
+        None => {}
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS main.idx_sessions_workspace_updated
+                ON sessions(workspace_path, updated_at ASC)",
+        [],
+    )?;
+    tx.commit()
+}
+
 /// Create indexes that are not part of the frozen Phase 0 migration file.
 ///
 /// Existing databases pick up these optional indexes on the next writable
 /// open. Read-only and locked databases retain the same query results.
 fn ensure_runtime_indexes(connection: &Connection) {
-    let _ = connection.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_sessions_workspace_updated \
-         ON sessions(workspace_path, updated_at DESC, created_at DESC);",
-    );
+    let _ = workspace_index(connection);
     // The picker constrains parent_id, then walks backwards for descending
     // update time AND descending rowid on ties. The older DESC index has
     // the opposite tie order. Keep child sessions out of this index.
@@ -2904,6 +2932,116 @@ mod tests {
             .try_primary_chat_pair(owner.id, Some("custom"), target.id)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn workspace_pages_do_not_sort_all_ties_and_upgrade_the_old_index_once() {
+        use rusqlite::StatementStatus;
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let version = repo.schema_version().unwrap();
+        {
+            let db = repo.lock().unwrap();
+            db.execute_batch(
+                "WITH RECURSIVE fixture(i) AS (
+                    SELECT 1 UNION ALL SELECT i+1 FROM fixture WHERE i<8192
+                 )
+                 INSERT INTO sessions(id,workspace_path,model_id,created_at,updated_at)
+                 SELECT printf('00000000-0000-0000-0000-%012d',i),
+                        CASE WHEN i%2=0 THEN '/this' ELSE '/other' END,
+                        'fixture',8192-i,77 FROM fixture;",
+            )
+            .unwrap();
+        }
+        let read = || {
+            let page = repo.list_sessions_for_workspace("/this", Some(32)).unwrap();
+            let db = repo.lock().unwrap();
+            let statement = db.prepare_cached(WORKSPACE_SESSIONS).unwrap();
+            assert_eq!(statement.get_status(StatementStatus::Run), 1);
+            (
+                page,
+                statement.get_status(StatementStatus::VmStep),
+                statement.get_status(StatementStatus::Sort),
+            )
+        };
+        let (expected, fast, sorts) = read();
+        assert_eq!(sorts, 0);
+        assert_eq!(
+            expected
+                .iter()
+                .map(|row| row.created_at)
+                .collect::<Vec<_>>(),
+            (0..64).step_by(2).collect::<Vec<_>>()
+        );
+        {
+            let db = repo.lock().unwrap();
+            db.flush_prepared_statement_cache();
+            db.execute_batch(
+                "DROP INDEX idx_sessions_workspace_updated;
+                 CREATE INDEX IF NOT EXISTS idx_sessions_workspace_updated ON sessions(workspace_path, updated_at DESC, created_at DESC);
+                 PRAGMA query_only=ON;"
+            ).unwrap();
+            ensure_runtime_indexes(&db);
+        }
+        let (legacy, slow, old_sorts) = read();
+        assert_eq!(legacy, expected);
+        assert!(old_sorts > 0 && fast * 8 < slow, "old {slow} vs new {fast}");
+        {
+            let db = repo.lock().unwrap();
+            db.flush_prepared_statement_cache();
+            db.execute_batch("PRAGMA query_only=OFF").unwrap();
+            let schema = || {
+                db.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            let before = schema();
+            workspace_index(&db).unwrap();
+            let after = schema();
+            assert!(after > before);
+            ensure_runtime_indexes(&db);
+            assert_eq!(schema(), after);
+        }
+        let (page, updated, sorts) = read();
+        assert_eq!(page, expected);
+        assert_eq!(sorts, 0);
+        assert!(updated * 8 < slow);
+        assert_eq!(repo.schema_version().unwrap(), version);
+    }
+
+    #[test]
+    fn workspace_index_preserves_concurrent_writers_and_unrecognized_definitions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db.sqlite");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let db = repo.lock().unwrap();
+        db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        db.execute_batch(
+            "DROP INDEX idx_sessions_workspace_updated;
+             CREATE INDEX idx_sessions_workspace_updated ON sessions(workspace_path, updated_at DESC, created_at DESC);"
+        ).unwrap();
+        let definition = || {
+            db.query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='idx_sessions_workspace_updated'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let old = definition();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(workspace_index(&db).is_err());
+        assert_eq!(definition(), old);
+        writer.execute_batch("ROLLBACK").unwrap();
+        workspace_index(&db).unwrap();
+        assert_ne!(definition(), old);
+        db.execute_batch(
+            "DROP INDEX idx_sessions_workspace_updated;
+             CREATE INDEX idx_sessions_workspace_updated ON sessions(title);",
+        )
+        .unwrap();
+        let custom = definition();
+        ensure_runtime_indexes(&db);
+        assert_eq!(definition(), custom);
     }
 
     #[test]

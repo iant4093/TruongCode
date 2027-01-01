@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import {
-  DRAFTS_STORAGE_KEY, MAX_RETAINED_DRAFTS, draftStorageKey, loadDraftState, publishDraftTransfer,
+  DRAFTS_STORAGE_KEY, MAX_DRAFT_ENTRIES, MAX_RETAINED_DRAFTS, draftRecord, draftStorageKey, loadDraftState, publishDraftTransfer,
   rebindSavedDraft, saveDrafts, saveNamedDraft, type DraftOwner,
 } from '../lib/drafts';
 import { defaultPreferences, savePreferences } from '../lib/preferences';
@@ -162,6 +162,133 @@ it('keeps independent revisions through repeated moves and picks the original ma
   expect(restore()).toBeUndefined();
 });
 
+const compare = () => button('Compare saved versions');
+const finalReview = () => button('Review new draft');
+const second = { owner: original, text: 'Different text for the same chat' };
+async function repeatDraft(value: string, target = replacement) {
+  await mount(target);
+  await open();
+  await click(keep());
+  await restart(original);
+  expect(editor().value).toBe('');
+  await edit(value);
+  await restart(target);
+  expect(locked()).toBe(true);
+  expect(container.textContent).not.toContain(text);
+  expect(container.textContent).not.toContain(value);
+  await open();
+  expect(preview()?.textContent).toBe(value);
+  expect(keep()).toBeUndefined();
+}
+
+it.each([text, second.text])('compares saved versions one at a time before keeping a second draft %#', async value => {
+  await repeatDraft(value);
+  const before = wire();
+  await click(compare());
+  expect(preview()?.textContent).toBe(text);
+  expect(document.activeElement).toBe(preview());
+  expect(restore()).toBeUndefined();
+  if (value !== text) expect(container.textContent).not.toContain(value);
+  await click(finalReview());
+  expect(preview()?.textContent).toBe(value);
+  expect(document.activeElement).toBe(preview());
+  expect(wire()).toBe(before);
+  const same = value === text;
+  await click(button(same ? 'Use saved copy and start blank' : 'Keep both and start blank'));
+  expect(locked()).toBe(false);
+  expect(editor().value).toBe('');
+  expect(preview()).toBeNull();
+  const kept = same ? [draft] : [draft, second];
+  expect(loadDraftState()).toEqual({ drafts: peer, owners: new Map(), retained: kept });
+  await restart(replacement);
+  expect(locked()).toBe(false);
+  await open();
+  expect(restore()).toBeUndefined();
+  await restart(original);
+  await open();
+  if (!same) await click(button('Next'));
+  expect(preview()?.textContent).toBe(value);
+  await click(restore());
+  expect(editor().value).toBe(value);
+  expect(loadDraftState().retained).toEqual(same ? undefined : [draft]);
+  if (!same) {
+    await open();
+    expect(preview()?.textContent).toBe(text);
+    expect(restore().disabled).toBe(true);
+    await edit('');
+    await open();
+    await click(restore());
+    expect(editor().value).toBe(text);
+    expect(loadDraftState().retained).toBeUndefined();
+  }
+});
+
+it('keeps three versions when an unchanged chat moves repeatedly between projects', async () => {
+  const target = { ...original, workspace: '/different' };
+  await repeatDraft(second.text, target);
+  await click(compare());
+  await click(finalReview());
+  await click(button('Keep both and start blank'));
+  await restart(original);
+  await edit('Third');
+  await restart(target);
+  await open();
+  await click(compare());
+  expect(preview()?.textContent).toBe(text);
+  await click(button('Review next version'));
+  expect(preview()?.textContent).toBe(second.text);
+  await click(finalReview());
+  expect(preview()?.textContent).toBe('Third');
+  await click(button('Keep all and start blank'));
+  expect(loadDraftState().retained).toEqual([draft, second, { owner: original, text: 'Third' }]);
+  await restart(original);
+  await open();
+  await click(restore());
+  expect(editor().value).toBe(text);
+  expect(loadDraftState().retained).toEqual([second, { owner: original, text: 'Third' }]);
+});
+
+it.each(['blur', 'focus', 'peer', 'changed bytes', 'archive'])(
+  'retires the entire repeated review after %s', async cause => {
+    await repeatDraft(second.text);
+    const before = wire();
+    await click(compare());
+    if (cause === 'changed bytes') {
+      preview()!.textContent = 'Different';
+      await click(finalReview());
+    } else if (cause === 'archive') {
+      await click(finalReview());
+      archives.mockResolvedValue({ [id]: true });
+      await click(button('Keep both and start blank'));
+      expect(container.querySelector('.retained-drafts [role="alert"]')).not.toBeNull();
+      await click(summary());
+    } else await act(async () => {
+      if (cause === 'focus') editor().focus();
+      if (cause === 'blur') window.dispatchEvent(new Event('blur'));
+      if (cause === 'peer') window.dispatchEvent(new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY }));
+    });
+    expect(preview()).toBeNull();
+    expect(locked()).toBe(true);
+    expect(wire()).toBe(before);
+    await open();
+    expect(compare()).toBeDefined();
+    expect(button('Keep both and start blank')).toBeUndefined();
+  },
+);
+
+it('does not approve a different earlier version when a peer changed it with the same active text', async () => {
+  await repeatDraft(second.text);
+  await click(compare());
+  await click(finalReview());
+  const newer = JSON.stringify({ ...JSON.parse(wire() ?? ''), retained: [{ owner: original, text: 'Newer version' }] });
+  localStorage.setItem(DRAFTS_STORAGE_KEY, newer);
+  await click(button('Keep both and start blank'));
+  expect(wire()).toBe(newer);
+  expect(locked()).toBe(true);
+  expect(container.textContent).not.toContain('Newer version');
+  expect(container.querySelector('.retained-drafts [role="alert"]')).not.toBeNull();
+});
+
 it('leaves a live draft unchanged and disables restore until the composer is empty', async () => {
   await mount();
   await open();
@@ -176,6 +303,61 @@ it('leaves a live draft unchanged and disables restore until the composer is emp
   expect(preview()).toBeNull();
   await open();
   expect(restore().disabled).toBe(false);
+});
+
+it('provides the local review path at capacity and unlocks only after one confirmed removal and a fresh keep', async () => {
+  const retained = Array.from({ length: MAX_RETAINED_DRAFTS }, (_, index) => ({
+    owner: { ...original, sessionId: 'orphan-' + index }, text: 'Unreachable text ' + index,
+  }));
+  for (const entry of retained) {
+    expect(saveNamedDraft(entry.owner.sessionId, '', entry.text, {}, localStorage, entry.owner)).toBe(true);
+    const chat = { ...entry.owner, createdAt: replacement.createdAt };
+    expect(publishDraftTransfer({ kind: 'keep', chat, draft: entry }, localStorage)).toBeTruthy();
+  }
+  const before = wire();
+  expect(draftRecord(before)?.retained).toEqual(retained);
+  await mount();
+  await open();
+  await click(keep());
+  expect(locked()).toBe(true);
+  await click(button('Review kept drafts in Settings'));
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const settingsButton = (label: string) => Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+    .find(node => node.textContent === label)!;
+  expect(container.textContent).not.toContain('Unreachable text');
+  expect(container.textContent).not.toContain(text);
+  expect(wire()).toBe(before);
+  await click(settingsButton('Review kept drafts'));
+  await click(settingsButton('Remove this copy…'));
+  expect(wire()).toBe(before);
+  await click(settingsButton('Remove kept draft'));
+  expect(loadDraftState().retained).toEqual(retained.slice(1));
+  await click(settingsButton('Back to workbench'));
+  expect(locked()).toBe(true);
+  expect(preview()).toBeNull();
+  await open();
+  await click(keep());
+  expect(locked()).toBe(false);
+  expect(loadDraftState().retained).toEqual([...retained.slice(1), draft]);
+  await restart(original);
+  await open();
+  await click(restore());
+  expect(editor().value).toBe(text);
+  expect(loadDraftState().retained).toEqual(retained.slice(1));
+});
+
+it('explains a full active draft collection before an unfulfillable restore', async () => {
+  const drafts = Object.fromEntries(Array.from({ length: MAX_DRAFT_ENTRIES - 1 }, (_, n) => ['session:orphan-' + n, 'Other']));
+  expect(publishDraftTransfer({ kind: 'keep', chat: replacement, draft }, localStorage)).toBeTruthy();
+  const before = JSON.stringify({ ...JSON.parse(wire() ?? ''), drafts: { ...peer, ...drafts } });
+  localStorage.setItem(DRAFTS_STORAGE_KEY, before);
+  expect(draftRecord(before)?.retained).toEqual([draft]);
+  await mount(original);
+  await open();
+  expect(preview()?.textContent).toBe(text);
+  expect(restore().disabled).toBe(true);
+  expect(container.textContent).toContain('All chat draft slots are in use');
+  expect(wire()).toBe(before);
 });
 
 it.each(['missing', 'moved', 'replaced', 'duplicate', 'refused', 'quota', 'full', 'changed bytes', 'same bytes',
@@ -275,6 +457,18 @@ it.each(['keep', 'restore'])('reverses an interrupted %s after publication befor
   expect(preview()).toBeNull();
   expect(editor().value).toBe('');
   expect(locked()).toBe(action === 'keep');
+});
+
+it('gives WebKit a tab stop for the disclosure and every version and confirmation control', async () => {
+  await repeatDraft(second.text);
+  expect(summary().closest('details')?.getAttribute('tabindex')).toBeNull();
+  for (const control of [summary(), button('Previous'), button('Next'), compare()]) {
+    expect(control.getAttribute('tabindex')).toBe('0');
+  }
+  await click(compare());
+  expect(finalReview().getAttribute('tabindex')).toBe('0');
+  await click(finalReview());
+  expect(button('Keep both and start blank').getAttribute('tabindex')).toBe('0');
 });
 
 it('keeps pointer focus on a control until WebKit delivers its click', async () => {

@@ -93,11 +93,17 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
 
   useEffect(() => {
     if (!target) return;
+    const keptDrafts = !display && target.tab === 'preferences' && target.label === 'Kept drafts';
+    const retire = () => setTarget(previous => previous === target ? null : previous);
     // The controlled tab may change on a later parent render. Keep the
     // pending destination briefly while the new panel is mounting.
     if (target.tab !== activeTab) {
-      const expiry = window.setTimeout(() => setTarget(null), 500);
-      return () => clearTimeout(expiry);
+      const expiry = window.setTimeout(retire, 500);
+      if (keptDrafts) window.addEventListener('blur', retire);
+      return () => {
+        clearTimeout(expiry);
+        window.removeEventListener('blur', retire);
+      };
     }
     const panel = document.getElementById(display ? 'display-panel' : 'settings-panel-' + activeTab);
     if (!panel) return;
@@ -110,6 +116,7 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
     let frame = 0;
     const revealTarget = () => {
       if (!panel.isConnected || document.querySelector('[aria-modal="true"], [role="menu"]')) return;
+      if (keptDrafts && (document.hidden || !document.hasFocus() || panel.closest('[inert]'))) return;
       // A newer interaction (especially Find by key) owns its focus. Blurring
       // a capture field here would also send the next key to the workbench.
       const current = document.activeElement;
@@ -124,7 +131,11 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
       }
       element = settingsTarget(panel, target.label);
       const direct = providers && element.matches('[data-bundled-provider], button:enabled, input:enabled');
-      (direct ? element : panel).focus({ preventScroll: true });
+      // Focus the explicit action without revealing any saved text.
+      const review = keptDrafts && element.querySelector<HTMLButtonElement>(
+        'button[data-review-kept-drafts][aria-expanded="false"]:enabled',
+      );
+      (review || (direct ? element : panel)).focus({ preventScroll: true });
       element.scrollIntoView?.({ block: 'center' });
       element.classList.add('settings-search-highlight');
     };
@@ -138,9 +149,13 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
       cancel();
       // Retire the jump, too. A fast trip off this tab and back must not
       // start another reveal while the provider list is still loading.
-      setTarget(previous => previous === target ? null : previous);
+      retire();
     };
-    if (providers) {
+    if (keptDrafts) {
+      window.addEventListener('blur', interrupt);
+      document.addEventListener('visibilitychange', interrupt);
+    }
+    if (providers || keptDrafts) {
       document.addEventListener('pointerdown', interrupt, true);
       document.addEventListener('keydown', interrupt, true);
       document.addEventListener('wheel', interrupt, { capture: true, passive: true });
@@ -148,6 +163,8 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageSer
     const timer = window.setTimeout(() => setTarget(null), 2200);
     return () => {
       cancel();
+      window.removeEventListener('blur', interrupt);
+      document.removeEventListener('visibilitychange', interrupt);
       document.removeEventListener('pointerdown', interrupt, true);
       document.removeEventListener('keydown', interrupt, true);
       document.removeEventListener('wheel', interrupt, true);

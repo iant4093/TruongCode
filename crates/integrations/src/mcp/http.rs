@@ -119,6 +119,7 @@ pub(crate) struct HttpTransport {
     /// `listChanged`/`subscribe` capabilities; aborted on close/shutdown).
     event_stream: StdMutex<Option<JoinHandle<()>>>,
     next_id: AtomicU64,
+    handshake_fallback: AtomicBool,
     closed: Arc<AtomicBool>,
 }
 
@@ -205,6 +206,7 @@ impl HttpTransport {
             notification_handler,
             event_stream: StdMutex::new(None),
             next_id: AtomicU64::new(1),
+            handshake_fallback: AtomicBool::new(true),
             closed: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -576,8 +578,18 @@ impl HttpTransport {
                 .body(payload)
                 .send()
                 .await;
-            if first && !self.in_recovery() {
-                if let Some(delay) = probe.as_mut().and_then(|p| p.retry(&response)) {
+            if let Some(probe) = &mut probe {
+                let delay = if first && !self.in_recovery() {
+                    probe.retry(&response)
+                } else {
+                    None
+                };
+                // A fresh transport would discard backoff and response headers.
+                // Keep the veto through the wait *and* the next in-flight request.
+                let allowed =
+                    delay.is_none() && response.as_ref().is_ok_and(startup::permits_fallback);
+                self.handshake_fallback.store(allowed, Ordering::Release);
+                if let Some(delay) = delay {
                     drop(response);
                     tokio::time::sleep(delay).await;
                     if self.closed.load(Ordering::SeqCst) {
@@ -698,11 +710,14 @@ impl HttpTransport {
     }
 
     fn retry_veto(headers: &HeaderMap) -> bool {
-        headers.contains_key(reqwest::header::RETRY_AFTER)
-            || headers.get_all("x-should-retry").iter().any(|v| {
-                !v.to_str()
-                    .is_ok_and(|s| s.trim().eq_ignore_ascii_case("true"))
-            })
+        headers.contains_key(reqwest::header::RETRY_AFTER) || Self::server_veto(headers)
+    }
+
+    fn server_veto(headers: &HeaderMap) -> bool {
+        headers.get_all("x-should-retry").iter().any(|v| {
+            !v.to_str()
+                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("true"))
+        })
     }
 
     async fn bounded_rejection(mut response: reqwest::Response) -> Option<Vec<u8>> {
@@ -1227,7 +1242,8 @@ impl HttpTransport {
             }
             let body = Self::read_error_body(response).await;
             if matches!(method, "server/discover" | "initialize")
-                && matches!(status.as_u16(), 400 | 404 | 405 | 406 | 415 | 500)
+                && (matches!(status.as_u16(), 400 | 404 | 405 | 406 | 415 | 500)
+                    || (method == "server/discover" && status == StatusCode::NOT_IMPLEMENTED))
             {
                 if let Ok(payload) = serde_json::from_str::<Value>(&body) {
                     if let Some(Err(error)) = protocol::take_response(&payload, id) {
@@ -1274,6 +1290,10 @@ impl HttpTransport {
 
 #[async_trait]
 impl RpcTransport for HttpTransport {
+    fn permits_handshake_fallback(&self) -> bool {
+        self.handshake_fallback.load(Ordering::Acquire)
+    }
+
     fn register(&self, client: Weak<McpClient>, initialized: InitializeOutcome) {
         let _ = self.owner.set((client, StdMutex::new(initialized)));
     }

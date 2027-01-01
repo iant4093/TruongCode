@@ -7,6 +7,8 @@ import {
   expandAncestors,
   handleTreeKey,
   pickTreeFocus,
+  pruneTreeFolders,
+  refreshedTreeFocus,
   restoreTreeFolders,
   treePageIndex,
   treePosition,
@@ -25,6 +27,26 @@ const PATHS = [
   'src/main.tsx',
   'Zebra.txt',
 ];
+
+describe('refreshing visible folder rows', () => {
+  it('preserves live, collapsed descendants and drops only missing or replaced directories', () => {
+    const tree = buildFileTree(PATHS);
+    const kept = new Set(['docs', 'src/components/ui']);
+    expect(pruneTreeFolders(kept, tree)).toBe(kept);
+    expect(pruneTreeFolders(new Set([...kept, 'gone', 'src/App.tsx', 'src/components/missing']), tree)).toEqual(kept);
+    expect(pruneTreeFolders(kept, [])).toEqual(new Set());
+  });
+
+  it('prefers a sibling at the deepest remaining level, then a live parent, without synthesizing rows', () => {
+    const rows = visibleTreeRows(buildFileTree(PATHS), new Set(['src', 'src/components']));
+    expect(refreshedTreeFocus(rows, 'src/App.tsx', 'file')).toBe('src/App.tsx');
+    expect(refreshedTreeFocus(rows, 'src/b.ts', 'file')).toBe('src/main.tsx');
+    expect(refreshedTreeFocus(rows, 'src/z.ts', 'file')).toBe('src/main.tsx');
+    expect(refreshedTreeFocus(rows, 'src/broken/module/x.rs', 'file')).toBe('src/components');
+    expect(refreshedTreeFocus(rows, 'src/components/ui/Icon.tsx', 'file')).toBe('src/components/ui');
+    expect(refreshedTreeFocus([], 'src/z.ts', 'file')).toBeNull();
+  });
+});
 
 describe('returning to a freshly listed file tree', () => {
   const path = 'src/components/ui/Icon.tsx';

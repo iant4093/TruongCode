@@ -52,6 +52,9 @@ export interface DraftTransfer {
   kind: 'keep' | 'restore';
   draft: RetainedDraft;
   chat: DraftOwner;
+  /** Previously kept versions of this exact owner, in review order. Required
+   * to keep another version or restore from a multi-version selection. */
+  reviewedVersions?: readonly RetainedDraft[];
 }
 export interface DraftState {
   drafts: DraftMap;
@@ -108,6 +111,10 @@ function retainedDraft(raw: unknown): RetainedDraft | undefined {
   if (owner?.kind === 'chat' && owner.createdAt > 0) return { owner, text: raw.text };
 }
 
+export function sameRetainedDraft(a: RetainedDraft, b: RetainedDraft) {
+  return a.text === b.text && sameQueueTarget(a.owner, b.owner);
+}
+
 function emptyDrafts(): DraftState {
   return { drafts: {}, owners: new Map() };
 }
@@ -134,7 +141,7 @@ function parseDraftState(raw: unknown): DraftState {
       owners.set(id, owner);
     }
   }
-  if (!('retained' in raw)) return { drafts, owners };
+  if (!('retained' in raw)) return 'retainedVersions' in raw ? emptyDrafts() : { drafts, owners };
   if (!Array.isArray(raw.retained) || !raw.retained.length || raw.retained.length > MAX_RETAINED_DRAFTS) {
     return emptyDrafts();
   }
@@ -143,6 +150,21 @@ function parseDraftState(raw: unknown): DraftState {
     const item = retainedDraft(row);
     if (!item || retained.some(prior => sameQueueTarget(prior.owner, item.owner))) return emptyDrafts();
     retained.push(item);
+  }
+  if ('retainedVersions' in raw) {
+    const versions = raw.retainedVersions;
+    if (!Array.isArray(versions) || !versions.length ||
+        versions.length + retained.length > MAX_RETAINED_DRAFTS) return emptyDrafts();
+    let previous = 0;
+    for (const row of versions) {
+      if (!isRecord(row) || Object.keys(row).length !== 2 || typeof row.index !== 'number' ||
+          !Number.isInteger(row.index) || row.index <= previous || row.index > retained.length) return emptyDrafts();
+      const item = retainedDraft(row.draft);
+      if (!item || !retained.slice(0, row.index).some(prior => sameQueueTarget(prior.owner, item.owner)) ||
+          retained.some(prior => sameRetainedDraft(prior, item))) return emptyDrafts();
+      retained.splice(row.index, 0, item);
+      previous = row.index;
+    }
   }
   return { drafts, owners, retained };
 }
@@ -175,8 +197,17 @@ function encodeDrafts(
     const owner = bindings?.get(key.slice('session:'.length));
     if (owner) owners[key] = { workspace: owner.workspace, createdAt: owner.createdAt };
   }
+  // Keep v1's original one-row-per-owner list readable. Older readers can
+  // still see active drafts but refuse to rewrite an extended wire image.
+  const first: RetainedDraft[] = [];
+  const versions: { index: number; draft: RetainedDraft }[] = [];
+  retained?.forEach((draft, index) => {
+    if (first.some(item => sameQueueTarget(item.owner, draft.owner))) versions.push({ index, draft });
+    else first.push(draft);
+  });
   return JSON.stringify({ version: SCHEMA_VERSION, drafts, revision,
-    owners: Object.keys(owners).length ? owners : undefined, retained: retained?.length ? retained : undefined });
+    owners: Object.keys(owners).length ? owners : undefined, retained: first.length ? first : undefined,
+    retainedVersions: versions.length ? versions : undefined });
 }
 
 /** A missing key or canonical legacy map has no revision. Never normalize
@@ -195,20 +226,24 @@ export function draftRecord(raw: string | null): DraftState & { revision?: strin
   }
 }
 
+type DraftChange = (
+  disk: DraftMap, owners: Map<string, DraftOwner>, retained: RetainedDraft[],
+) => DraftMap | null;
+
 /** Never publish an editor's cached map. Check the current wire image again
  * before writing, and re-evaluate an ordinary edit at most once if it moved.
  * Separate storage calls are not atomic across processes. */
 function updateDrafts(
-  storage: ComposerStorage | null,
-  change: (disk: DraftMap, owners: Map<string, DraftOwner>, retained: RetainedDraft[]) => DraftMap | null,
-  retry = true,
+  storage: ComposerStorage | null, change: DraftChange, retry = true,
+  review?: { expected?: string; published?: string },
 ): DraftMap | null {
   if (!storage) return null;
   try {
     const raw = storage.getItem(DRAFTS_STORAGE_KEY);
     const record = draftRecord(raw);
     const receipt = storage.draftReceipt;
-    if (!record || (receipt && !receipt.matches(raw))) return null;
+    if (!record || (review?.expected !== undefined && raw !== review.expected) ||
+        (receipt && !receipt.matches(raw))) return null;
     const disk = record.drafts;
     const retained = [...(record.retained ?? [])];
     const next = change(disk, record.owners, retained);
@@ -216,10 +251,12 @@ function updateDrafts(
     if (record.revision && !receipt) return null;
     const revision = receipt && newDraftRevision();
     const encoded = encodeDrafts(next, revision, record.owners, retained);
-    if (storage.getItem(DRAFTS_STORAGE_KEY) !== raw) return retry ? updateDrafts(storage, change, false) : null;
+    if (storage.getItem(DRAFTS_STORAGE_KEY) !== raw) return retry ? updateDrafts(storage, change, false, review) : null;
     storage.setItem(DRAFTS_STORAGE_KEY, encoded);
     if (revision) receipt?.written(encoded, revision);
-    return storage.getItem(DRAFTS_STORAGE_KEY) === encoded ? next : null;
+    if (storage.getItem(DRAFTS_STORAGE_KEY) !== encoded) return null;
+    if (review) review.published = encoded;
+    return next;
   } catch {
     return null;
   }
@@ -286,6 +323,26 @@ export function saveNamedDraft(
   return !!changeSavedDraft(id, expected, value, storage, owner, { drafts: known, owners: knownOwners });
 }
 
+// Inverting a transfer is insufficient for an identical copy: the kept
+// version existed before the action. Restore the exact ordering and stamps
+// only while our one publication is still the entire current record.
+function publishReviewedChange(storage: ComposerStorage, change: DraftChange, expected?: string) {
+  const review: { expected?: string; published?: string } = { expected };
+  let before: Required<DraftState> | undefined;
+  const next = updateDrafts(storage, (disk, owners, retained) => {
+    before = { drafts: disk, owners: new Map(owners), retained: retained.slice() };
+    return change(disk, owners, retained);
+  }, false, review);
+  const prior = before;
+  if (!next || !prior || !review.published) return null;
+  return (driver: ComposerStorage) => !!updateDrafts(driver, (_disk, owners, retained) => {
+    owners.clear();
+    for (const [id, owner] of prior.owners) owners.set(id, owner);
+    retained.splice(0, retained.length, ...prior.retained);
+    return prior.drafts;
+  }, false, { expected: review.published });
+}
+
 /** Move exactly one reviewed draft between the active slot and read-only
  * recovery in one publication. Neither direction can evict another draft.
  * The writer may reverse its own unchanged publication if the review ends. */
@@ -297,24 +354,94 @@ export function publishDraftTransfer(action: DraftTransfer, storage: ComposerSto
   const chat = cleanTarget(action.chat, draftStorageKey(id));
   const keep = action.kind === 'keep';
   if (chat?.kind !== 'chat' || chat.createdAt <= 0 || sameQueueTarget(owner, chat) === keep) return null;
-  const transfer = (driver: ComposerStorage, retaining: boolean) =>
-    !!updateDrafts(driver, (disk, owners, retained) => {
-      const index = retained.findIndex(item => sameQueueTarget(item.owner, owner));
-      const key = draftStorageKey(id);
-      if (retaining) {
-        if (index >= 0 || retained.length >= MAX_RETAINED_DRAFTS || disk[key] !== text ||
-            !sameQueueTarget(owners.get(id), owner)) return null;
+  const reviewed = action.reviewedVersions;
+  return publishReviewedChange(storage, (disk, owners, retained) => {
+    const versions = retained.filter(item => sameQueueTarget(item.owner, owner));
+    if (reviewed === undefined) {
+      if (versions.length > (keep ? 0 : 1)) return null;
+    } else if (!Array.isArray(reviewed) || reviewed.length !== versions.length ||
+        versions.some((version, n) => {
+          const item = retainedDraft(reviewed[n]);
+          return !item || !sameRetainedDraft(item, version);
+        })) return null;
+    const index = retained.findIndex(item => sameRetainedDraft(item, draft));
+    const key = draftStorageKey(id);
+    if (keep) {
+      if (disk[key] !== text || !sameQueueTarget(owners.get(id), owner)) return null;
+      if (index < 0) {
+        if (retained.length >= MAX_RETAINED_DRAFTS) return null;
         retained.push(draft);
-        owners.delete(id);
-        return clearDraftEntry(disk, key);
       }
-      if (index < 0 || retained[index].text !== text || Object.hasOwn(disk, key) ||
-          Object.keys(disk).length >= MAX_DRAFT_ENTRIES) return null;
-      retained.splice(index, 1);
-      owners.set(id, owner);
-      return setDraftEntry(disk, key, text);
-    }, false);
-  return transfer(storage, keep) ? (driver: ComposerStorage) => transfer(driver, !keep) : null;
+      owners.delete(id);
+      return clearDraftEntry(disk, key);
+    }
+    if (index < 0 || Object.hasOwn(disk, key) || Object.keys(disk).length >= MAX_DRAFT_ENTRIES) return null;
+    retained.splice(index, 1);
+    owners.set(id, owner);
+    return setDraftEntry(disk, key, text);
+  });
+}
+
+export interface RetainedReview {
+  readonly index: number;
+  readonly count: number;
+  readonly draft: RetainedDraft;
+}
+
+export type RetainedRemoval = RetainedReview & { readonly confirming: true };
+
+// A review exposes one frozen copy. Keep unrelated private bytes out of
+// render state and reject stale selections, including adjacent revisions.
+const reviewedImages = new WeakMap<RetainedReview, string>();
+
+export function reviewRetainedDraft(
+  index = 0, previous?: RetainedReview, storage: ComposerStorage | null = defaultStorage(),
+): RetainedReview | 'empty' | 'unavailable' {
+  if (!storage || !Number.isInteger(index) || index < 0) return 'unavailable';
+  try {
+    const raw = storage.getItem(DRAFTS_STORAGE_KEY);
+    if (previous && reviewedImages.get(previous) !== raw) return 'unavailable';
+    const record = draftRecord(raw);
+    if (!record) return 'unavailable';
+    if (!record.retained && index === 0) return 'empty';
+    const draft = record.retained?.[index];
+    if (!raw || !draft || !record.retained) return 'unavailable';
+    Object.freeze(draft.owner);
+    const review = Object.freeze({ index, count: record.retained.length, draft: Object.freeze(draft) });
+    reviewedImages.set(review, raw);
+    return review;
+  } catch {
+    return 'unavailable';
+  }
+}
+
+/** Enter a separate confirmation. Nothing is changed by this step. */
+export function prepareRetainedRemoval(
+  review: RetainedReview, storage: ComposerStorage | null = defaultStorage(),
+): RetainedRemoval | null {
+  const raw = reviewedImages.get(review);
+  try {
+    if (!raw || storage?.getItem(DRAFTS_STORAGE_KEY) !== raw) return null;
+    const removal = Object.freeze({ ...review, confirming: true as const });
+    reviewedImages.set(removal, raw);
+    return removal;
+  } catch {
+    return null;
+  }
+}
+
+/** Consume the confirmation before queueing the guarded write. An abandoned
+ * or failed operation cannot replay it, even on an unrevised legacy store. */
+export function claimRetainedRemoval(removal: RetainedRemoval) {
+  const raw = reviewedImages.get(removal);
+  if (!raw || removal.confirming !== true) return null;
+  reviewedImages.delete(removal);
+  return (storage: ComposerStorage) => publishReviewedChange(storage, (disk, _owners, retained) => {
+    const item = retained[removal.index];
+    if (!item || !sameRetainedDraft(item, removal.draft)) return null;
+    retained.splice(removal.index, 1);
+    return { ...disk };
+  }, raw);
 }
 
 /** Called only after the exact chat move has been confirmed by the host. */

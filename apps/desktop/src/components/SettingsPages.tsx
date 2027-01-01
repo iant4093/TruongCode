@@ -5,6 +5,7 @@
 // the composer picker, Projects reads the live Home overview, Providers reads
 // get_setup_info and opens the existing guided setup, About hosts the existing
 // Updates card and external links.
+import { KeptDrafts, type KeptDraftControls } from './KeptDrafts';
 import { ProjectIcon } from './ProjectIcon';
 import { ProviderProfiles } from './ProviderProfiles';
 import { providerRowTab, PublicProviderModels } from './ProviderModels';
@@ -909,6 +910,7 @@ export function PreferencesPanel({
   sessionControlPending,
   sessionControlError,
   onSetSessionControl,
+  keptDrafts,
   onSetLocalArtifacts,
   websearchProvider = 'auto',
   websearchProviderReady = true,
@@ -957,6 +959,7 @@ export function PreferencesPanel({
   sessionControlPending?: boolean;
   sessionControlError?: string | null;
   onSetSessionControl?: (enabled: boolean) => void;
+  keptDrafts?: KeptDraftControls;
   onSetLocalArtifacts?: (enabled: boolean) => void;
   /** T116: saved/optimistic default web-search provider preference. */
   websearchProvider?: WebsearchProviderId;
@@ -1035,6 +1038,7 @@ export function PreferencesPanel({
           <ToggleSwitch label="Review queued prompt with Enter" checked={preferences.reviewQueuedOnEnter}
             disabled={locked} onChange={(reviewQueuedOnEnter) => onChangePreferences({ reviewQueuedOnEnter })} />
         </Row>
+        {keptDrafts && <KeptDrafts key={board.workspacePath} controls={keptDrafts} />}
         <Row
           title="Submit question answers with"
           description={questionSubmitKeyNote(preferences.questionSubmitKey, isMac)}

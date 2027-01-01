@@ -7643,6 +7643,15 @@ async fn startup_http(
     method: &'static str,
     responses: Vec<(u16, Option<&'static str>)>,
 ) -> HttpMock {
+    startup_http_headers(method, responses, &[]).await
+}
+
+async fn startup_http_headers(
+    method: &'static str,
+    responses: Vec<(u16, Option<&'static str>)>,
+    extra: &[(&'static str, &'static str)],
+) -> HttpMock {
+    let extra = extra.to_owned();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -7667,6 +7676,7 @@ async fn startup_http(
                 if what == method {
                     if let Some((status, after)) = responses.next() {
                         let mut headers = vec![("Content-Type", "text/plain")];
+                        headers.extend_from_slice(&extra);
                         if let Some(value) = after {
                             headers.push(("Retry-After", value));
                         }
@@ -7796,6 +7806,73 @@ async fn http_startup_retries_only_transient_probes_and_honors_server_limits() {
         manager.shutdown().await;
         mock.stop().await;
     }
+}
+
+#[tokio::test]
+async fn http_startup_auto_respects_probe_vetoes_across_protocols() {
+    use opencode_integrations::mcp::{McpOAuthSetting, McpProtocol};
+    for (status, after, extra) in [
+        (500, Some("120"), vec![]),
+        (405, Some("invalid"), vec![]),
+        (400, None, vec![("Mcp-Session-Id", "private-session")]),
+        (404, None, vec![("WWW-Authenticate", "Bearer")]),
+        (500, None, vec![("X-Should-Retry", "false")]),
+        (503, None, vec![("X-Should-Retry", "false")]),
+        (408, Some("60"), vec![]),
+        (429, Some("60"), vec![]),
+    ] {
+        let mock = startup_http_headers("server/discover", vec![(status, after)], &extra).await;
+        let mut config = mock.config("limited");
+        config.protocol = Some(McpProtocol::Auto);
+        config.oauth = Some(McpOAuthSetting::Enabled(false));
+        let (_tmp, manager) = startup_manager();
+        let error = manager.connect(&config).await.unwrap_err().to_string();
+        assert!(error.contains(&format!("HTTP {status}")), "{error}");
+        assert!(!error.contains("private-session") && !error.contains("test-token"));
+        assert!(manager.servers().is_empty());
+        assert_eq!(mock.recorded().len(), 1, "{status} {after:?} {extra:?}");
+        manager.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn http_startup_auto_cannot_bypass_a_wait_by_switching_protocols() {
+    use opencode_integrations::mcp::McpProtocol;
+    let mock = startup_http("server/discover", vec![(429, Some("1"))]).await;
+    let mut config = mock.config("limited");
+    config.protocol = Some(McpProtocol::Auto);
+    // The server's one-second wait crosses the half-budget auto probe
+    // deadline, but a second discovery fits in the full startup budget.
+    let manager = McpManager::with_timeout(Duration::from_millis(1800));
+    manager.connect(&config).await.unwrap();
+    let calls = mock.recorded();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|r| r.rpc_method() == Some("server/discover"))
+            .count(),
+        2
+    );
+    assert!(calls.iter().all(|r| r.rpc_method() != Some("initialize")));
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn http_startup_auto_can_fall_back_when_discovery_is_not_implemented() {
+    use opencode_integrations::mcp::McpProtocol;
+    let mock = startup_http("server/discover", vec![(501, None)]).await;
+    let mut config = mock.config("legacy");
+    config.protocol = Some(McpProtocol::Auto);
+    let (_tmp, manager) = startup_manager();
+    manager.connect(&config).await.unwrap();
+    let calls = mock.recorded();
+    assert_eq!(calls[0].rpc_method(), Some("server/discover"));
+    assert_eq!(calls[1].rpc_method(), Some("initialize"));
+    assert!(calls[1].header("mcp-method").is_none());
+    manager.shutdown().await;
+    mock.stop().await;
 }
 
 #[tokio::test]

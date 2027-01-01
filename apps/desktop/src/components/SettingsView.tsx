@@ -12,6 +12,7 @@ import type { ProjectNames } from '../lib/projectNames';
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { SettingsSearch } from './SettingsSearch';
 import type { SettingHit } from '../lib/settingsSearch';
+import type { KeptDraftControls } from './KeptDrafts';
 import type { GoogleDecisionControls, LocalFeatureControls } from '../lib/localFeatures';
 import type { LanguageServerControls } from '../lib/languageServers';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
@@ -155,6 +156,7 @@ export function SettingsView({
   sessionControlPending,
   sessionControlError,
   onSetSessionControl,
+  keptDrafts,
   onSetLocalArtifacts,
   autoResumeError,
   websearchProviderPending,
@@ -299,6 +301,7 @@ export function SettingsView({
   sessionControlPending?: boolean;
   sessionControlError?: string | null;
   onSetSessionControl?: (enabled: boolean) => void;
+  keptDrafts?: KeptDraftControls;
   onSetLocalArtifacts?: (enabled: boolean) => void;
   autoResumeError: string | null;
   websearchProviderPending: boolean;
@@ -713,6 +716,7 @@ export function SettingsView({
               localArtifacts={overview?.local_artifacts}
               artifactsPending={artifactsPending || overviewLoading}
               artifactsError={artifactsError}
+              keptDrafts={inFlight || switchingProfile || publicModels?.pending ? undefined : keptDrafts}
               onSetLocalArtifacts={onSetLocalArtifacts}
               websearchProvider={overview?.websearch_provider ?? 'auto'}
               websearchProviderReady={overview !== null}

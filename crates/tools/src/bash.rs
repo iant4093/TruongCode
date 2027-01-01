@@ -309,6 +309,65 @@ struct BashArgs {
     yield_ms: Option<u64>,
 }
 
+impl BashArgs {
+    fn parse(args: Value) -> Result<Self, ToolError> {
+        if args.get("shell").is_some() {
+            return Err(ToolError::InvalidArguments(
+                "The shell is selected by the application. Omit shell and use the advertised command syntax.".into(),
+            ));
+        }
+        // Models sometimes carry over "cwd" from another shell schema.
+        // Never silently run in the session directory when one was requested.
+        if let Some(cwd) = args.get("cwd") {
+            if args.get("workdir").is_some()
+                || cwd.as_str().is_none_or(|path| path.trim().is_empty())
+            {
+                return Err(ToolError::InvalidArguments(
+                    "Specify a single nonempty working directory using workdir.".into(),
+                ));
+            }
+        }
+        // A provider may include descriptive metadata. Reject known execution
+        // options from other schemas rather than quietly dropping their intent.
+        let fields = args.as_object().ok_or_else(|| {
+            ToolError::InvalidArguments("Pass an object containing command as a string.".into())
+        })?;
+        for (key, value) in fields {
+            let message = match key.as_str() {
+                "working_directory" | "workingDirectory" | "work_dir" | "workDir" | "directory" => {
+                    "Use workdir for the working directory."
+                }
+                "run_in_background" | "runInBackground" => {
+                    "Use background with the JSON boolean true or false."
+                }
+                "yield_time_ms" | "yieldTimeMs" | "yieldMs" => {
+                    "Use yield_ms for the time to wait before returning a running command."
+                }
+                "timeoutMs" | "timeout_seconds" | "timeoutSeconds" => {
+                    "Use timeout_ms for the total timeout in milliseconds."
+                }
+                // Keep untrusted argument values out of type diagnostics.
+                "command" if !value.is_string() => "Pass command as a string.",
+                "background" if !value.is_boolean() => {
+                    "Pass background as the JSON boolean true or false, without quotes."
+                }
+                "workdir" if !value.is_null() && !value.is_string() => {
+                    "Pass workdir as a directory path string."
+                }
+                "timeout" | "timeout_ms" if !value.is_null() && !value.is_u64() => {
+                    "Pass timeout_ms as a positive integer in milliseconds."
+                }
+                "yield_ms" if !value.is_null() && !value.is_u64() => {
+                    "Pass yield_ms as a positive integer in milliseconds."
+                }
+                _ => continue,
+            };
+            return Err(ToolError::InvalidArguments(message.into()));
+        }
+        serde_json::from_value(args).map_err(|error| ToolError::InvalidArguments(error.to_string()))
+    }
+}
+
 #[async_trait]
 impl Tool for BashTool {
     fn name(&self) -> &str {
@@ -381,24 +440,7 @@ impl Tool for BashTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        if args.get("shell").is_some() {
-            return Err(ToolError::InvalidArguments(
-                "The shell is selected by the application. Omit shell and use the advertised command syntax.".into(),
-            ));
-        }
-        // Models sometimes carry over "cwd" from another shell schema.
-        // Never silently run in the session directory when one was requested.
-        if let Some(cwd) = args.get("cwd") {
-            if args.get("workdir").is_some()
-                || cwd.as_str().is_none_or(|path| path.trim().is_empty())
-            {
-                return Err(ToolError::InvalidArguments(
-                    "Specify a single nonempty working directory using workdir.".into(),
-                ));
-            }
-        }
-        let args: BashArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+        let args = BashArgs::parse(args)?;
 
         ctx.ensure_writable()?;
         let shell = self

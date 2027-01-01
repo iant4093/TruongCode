@@ -46,9 +46,20 @@ impl Probe {
     }
 }
 
+pub(super) fn permits_fallback(response: &Response) -> bool {
+    let headers = response.headers();
+    !matches!(response.status().as_u16(), 401 | 403 | 408 | 429)
+        && !headers.contains_key(SESSION_HEADER)
+        && !headers.contains_key(WWW_AUTHENTICATE)
+        && !super::HttpTransport::retry_veto(headers)
+}
+
 fn wait(response: &Response) -> Option<Duration> {
     let headers = response.headers();
-    if headers.contains_key(SESSION_HEADER) || headers.contains_key(WWW_AUTHENTICATE) {
+    if headers.contains_key(SESSION_HEADER)
+        || headers.contains_key(WWW_AUTHENTICATE)
+        || super::HttpTransport::server_veto(headers)
+    {
         return None;
     }
     match response.status().as_u16() {

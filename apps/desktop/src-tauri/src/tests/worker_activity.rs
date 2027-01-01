@@ -499,7 +499,7 @@ async fn a_resumed_background_worker_tracks_the_current_launch_and_keeps_prior_a
         let (reply, release) = ScriptedTurn::gated(text_turn("second answer"));
         let child =
             MockProvider::start(vec![ScriptedTurn::new(text_turn("first answer")), reply]).await;
-        let (fixture, runtime, _, target, _) = start(&main, &child).await;
+        let (fixture, runtime, sink, target, _) = start(&main, &child).await;
         wait_until_idle(&runtime, EVENT_TIMEOUT).await;
         let id = serde_json::from_value::<Uuid>(target["chat"]["session_id"].clone()).unwrap();
         let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
@@ -509,6 +509,28 @@ async fn a_resumed_background_worker_tracks_the_current_launch_and_keeps_prior_a
         runtime.send_prompt("continue research").await.unwrap();
         wait_for_turn_requests(&child, 2, EVENT_TIMEOUT).await;
         wait_for_turn_requests(&main, 5, EVENT_TIMEOUT).await;
+        // Receiving the fifth request doesn't mean its assistant row has
+        // landed yet. Rewind only while the parent is actually waiting on
+        // this launch, with the second child reply still gated.
+        let waiting = wait_for_event(
+            &sink,
+            |event| {
+                matches!(
+                    event,
+                    AgentEvent::ToolCallStarted { session_id, call_id, name, .. }
+                        if *session_id == id && name == "subagent" && call_id == "wait_1"
+                )
+            },
+            EVENT_TIMEOUT,
+        )
+        .await;
+        let Some(AgentEvent::ToolCallStarted { message_id, .. }) = waiting else {
+            panic!("parent never started the resumed worker wait");
+        };
+        assert_eq!(
+            db.load_messages(id).unwrap().last().map(|row| row.id),
+            Some(message_id)
+        );
         assert!(non_title_requests(&child)[1].contains("first answer"));
         assert_eq!(worker_id(&db, id), worker);
         let pending = db.load_messages(worker).unwrap();

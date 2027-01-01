@@ -484,3 +484,123 @@ fn filtered_recall_keeps_largest_read_and_payload_limits() {
     let bytes: usize = rows.iter().map(|row| row.text.len()).sum();
     assert!(bytes <= READ_BUDGET && bytes + size > READ_BUDGET);
 }
+
+#[test]
+fn deep_cursor_seeks_past_newer_sessions_and_timestamp_ties() {
+    use rusqlite::StatementStatus;
+    let db = SqliteRepository::open_in_memory().unwrap();
+    let caller = root(&db, "caller", 0, 0);
+    let oldest = root(&db, "oldest", 100, 100);
+    let tied = root(&db, "last in tie", 150, 150);
+    let boundary = root(&db, "boundary", 150, 150);
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE fixture(i) AS (
+             SELECT 1 UNION ALL SELECT i+1 FROM fixture WHERE i<16384
+         )
+         INSERT INTO sessions(id, workspace_path, title, model_id, created_at, updated_at)
+         SELECT printf('00000000-0000-0000-0000-%012d',i),
+                'w','newer','m',200,CASE WHEN i%2=0 THEN 150 ELSE 200 END FROM fixture;",
+        )
+        .unwrap();
+    let page = db
+        .recall_batch(
+            "w",
+            caller,
+            false,
+            RANGE,
+            true,
+            Some(RecallCursor {
+                id: boundary,
+                updated_at: 150,
+            }),
+        )
+        .unwrap();
+    assert!(!page.more);
+    assert!(page.candidates.iter().map(|row| row.id).eq([tied, oldest]));
+    let conn = db.lock().unwrap();
+    for window in [SAME_TIME, OLDER] {
+        let statement = conn
+            .prepare_cached(&candidate_sql(ACTIVITY_FROM, window))
+            .unwrap();
+        assert_eq!(statement.get_status(StatementStatus::Run), 1);
+        assert_eq!(statement.get_status(StatementStatus::Sort), 0);
+        let steps = statement.get_status(StatementStatus::VmStep);
+        assert!(steps < 2_000, "{window} used {steps} VM steps");
+    }
+}
+
+#[test]
+fn fill_across_the_time_boundary_and_probe_for_one_more_without_duplicate_sessions() {
+    for ties in [0, 1, 255, 256] {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let caller = root(&db, "caller", 0, 0);
+        let extra = root(&db, "more", 1, 100);
+        let mut expected = Vec::new();
+        for index in 0..256 {
+            let updated = if index < 256 - ties { 110 } else { 150 };
+            expected.push(root(&db, "match", 1, updated));
+        }
+        expected.reverse();
+        let id = root(&db, "boundary", 1, 150);
+        let before = Some(RecallCursor {
+            id,
+            updated_at: 150,
+        });
+        root(&db, "newer", 1, 150);
+        root(&db, "outside", 1, 99);
+        let load = || {
+            db.recall_batch("w", caller, false, RANGE, true, before)
+                .unwrap()
+        };
+        for more in [true, false] {
+            let page = load();
+            assert_eq!(page.more, more, "{ties} ties");
+            assert!(page
+                .candidates
+                .iter()
+                .map(|s| s.id)
+                .eq(expected.iter().copied()));
+            if more {
+                assert!(db.delete_session(extra).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn continuation_search_uses_message_date_even_when_activity_is_outside_the_range() {
+    let db = SqliteRepository::open_in_memory().unwrap();
+    let caller = root(&db, "caller", 0, 0);
+    let older = root(&db, "older", 1, 1);
+    let tied = root(&db, "tied", 2, 2);
+    let id = root(&db, "boundary", 100, 900);
+    for (target, at) in [(older, 80), (tied, 900)] {
+        db.save_message(&Message::text(target, Role::Assistant, "match", 150))
+            .unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET updated_at=?1 WHERE id=?2",
+                params![at, target.to_string()],
+            )
+            .unwrap();
+    }
+    root(&db, "ineligible", 0, 900);
+    let page = db
+        .recall_batch(
+            "w",
+            caller,
+            false,
+            RANGE,
+            false,
+            Some(RecallCursor {
+                id,
+                updated_at: 900,
+            }),
+        )
+        .unwrap();
+    assert!(!page.more);
+    assert!(page.candidates.iter().map(|s| s.id).eq([tied, older]));
+}

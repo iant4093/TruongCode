@@ -352,7 +352,14 @@ describe('FilesPanel workspace filter', () => {
     await settle();
     expect(view.scrollTop).toBe(17);
     expect(row.getAttribute('aria-selected')).toBe('true');
+    const folder = q('[data-tree-path="src"]');
+    // A row without a hit area in a measured tree cannot consume the click.
+    folder.getBoundingClientRect = () => new DOMRect(0, 167, 280, 0);
+    await click(folder);
+    expect(folder.getAttribute('aria-expanded')).toBe('true');
+    folder.getBoundingClientRect = () => new DOMRect(0, 167, 280, 28);
     await click(q('[data-tree-path="src"]'));
+    expect(folder.getAttribute('aria-expanded')).toBe('false');
     render(1, '/work/demo', true, 'src/active.ts');
     await settle();
     expect(q('[data-tree-path="src"]').getAttribute('aria-expanded')).toBe('false');

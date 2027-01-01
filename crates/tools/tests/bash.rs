@@ -491,6 +491,91 @@ async fn cwd_alias_and_workdir_have_identical_denial_mode_and_cancel_behavior() 
 }
 
 #[tokio::test]
+async fn foreign_shell_options_never_silently_change_where_or_how_a_command_runs() {
+    let temp = TempDir::new().unwrap();
+    let (ctx, requester) = allow_context(&temp);
+    let tool = BashTool::new();
+    for (wrong, expected) in [
+        ("working_directory", "workdir"),
+        ("workingDirectory", "workdir"),
+        ("work_dir", "workdir"),
+        ("workDir", "workdir"),
+        ("directory", "workdir"),
+        ("run_in_background", "background"),
+        ("runInBackground", "background"),
+        ("yield_time_ms", "yield_ms"),
+        ("yieldTimeMs", "yield_ms"),
+        ("yieldMs", "yield_ms"),
+        ("timeoutMs", "timeout_ms"),
+        ("timeout_seconds", "timeout_ms"),
+        ("timeoutSeconds", "timeout_ms"),
+    ] {
+        let mut input = json!({"command":"echo test > unexpected.txt"});
+        input[wrong] = json!("PRIVATE option");
+        let error = tool.execute(input, &ctx).await.unwrap_err();
+        assert!(matches!(error, ToolError::InvalidArguments(_)), "{wrong}");
+        let detail = error.to_string();
+        assert!(
+            detail.contains(expected) && !detail.contains("PRIVATE"),
+            "{wrong}: {detail}"
+        );
+    }
+    assert!(requester.recorded().is_empty());
+    assert!(!temp.path().join("unexpected.txt").exists());
+}
+
+#[tokio::test]
+async fn malformed_shell_fields_identify_the_correction_without_quoting_input() {
+    let temp = TempDir::new().unwrap();
+    let (ctx, requester) = allow_context(&temp);
+    let tool = BashTool::new();
+    for (input, expected) in [
+        (json!("PRIVATE"), "object"),
+        (json!({"command": ["PRIVATE"]}), "command"),
+        (json!({"command":"echo ok","workdir":false}), "workdir"),
+        (json!({"command":"echo ok","background":"true"}), "boolean"),
+        (
+            json!({"command":"echo ok","background":"PRIVATE"}),
+            "background",
+        ),
+        (
+            json!({"command":"echo ok","timeout":"PRIVATE"}),
+            "timeout_ms",
+        ),
+        (
+            json!({"command":"echo ok","timeout_ms":"PRIVATE"}),
+            "timeout_ms",
+        ),
+        (
+            json!({"command":"echo ok","yield_ms":"PRIVATE"}),
+            "yield_ms",
+        ),
+    ] {
+        let error = tool.execute(input, &ctx).await.unwrap_err();
+        assert!(matches!(error, ToolError::InvalidArguments(_)));
+        let detail = error.to_string();
+        assert!(
+            detail.contains(expected) && !detail.contains("PRIVATE"),
+            "{detail}"
+        );
+    }
+    assert!(requester.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn supported_shell_aliases_and_standard_metadata_keep_the_existing_launch_contract() {
+    let temp = TempDir::new().unwrap();
+    let (ctx, requester) = allow_context(&temp);
+    let tool = BashTool::new();
+    let result = tool.execute(json!({
+        "command":"echo ready",
+        "description":"Short check", "cwd":".", "timeout":10000, "background":false, "yield_ms":null,
+    }), &ctx).await.unwrap();
+    assert!(result.content.contains("ready"));
+    assert_eq!(requester.recorded().len(), 1);
+}
+
+#[tokio::test]
 async fn invalid_arguments_return_invalid_arguments_without_side_effects(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDir::new()?;

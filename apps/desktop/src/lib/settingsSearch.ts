@@ -25,6 +25,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Remember panels per chat', 'shared side panel right dock files review separate sessions tabs restore'],
     ['Follow-up behavior', 'composer steer queue follow up messages'],
     ['Review queued prompt with Enter', 'empty composer steer follow up return keyboard confirm'],
+    ['Kept drafts', 'saved text retained copies composer local storage restore recovery previous chat free slots remove'],
     ['Submit question answers with', 'enter keyboard return shortcut'],
     ['Spellcheck', 'spelling editor'],
     ['Language server navigation', 'lsp tool language servers editor files outline symbols go to definition source project trusted routes extensions'],
