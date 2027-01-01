@@ -346,6 +346,193 @@ it('follows the nested layout that replaces live text with final Markdown', asyn
   expect(hostNode.querySelector('.jump-latest')).toBeNull();
 });
 
+it.each(['height only', 'wrapped', 'reader', 'wheel', 'late wheel', 'selection', 'hidden'] as const)(
+  'settles a %s window resize before native scroll without reclaiming the next reader movement', async mode => {
+    visibility = 'visible';
+    vi.stubGlobal('innerHeight', 741);
+    await mount();
+    const log = hostNode.querySelector<HTMLElement>('.workbench-scroll')!;
+    let height = 328;
+    let content = 6380;
+    let top = 6052;
+    Object.defineProperties(log, {
+      clientHeight: { get: () => height },
+      scrollHeight: { get: () => content },
+      scrollTop: { get: () => top, set(value: number) { top = Math.min(content - height, value); } },
+    });
+    const resize = (size: number) => {
+      vi.stubGlobal('innerHeight', size);
+      act(() => { window.dispatchEvent(new Event('resize')); });
+    };
+    const scroll = () => act(() => { log.dispatchEvent(new Event('scroll')); });
+    if (mode === 'reader') {
+      top -= 725;
+      scroll();
+    }
+    if (mode === 'wheel' || mode === 'late wheel') {
+      act(() => { log.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -180 })); });
+      if (mode === 'late wheel') await advance(16);
+      top -= 180;
+    }
+    if (mode === 'selection') document.getSelection()!.selectAllChildren(log.querySelector('.turn-bubble-text')!);
+    if (mode === 'hidden') act(() => switchTo('hidden'));
+    // A vertical resize can leave the content and scroll offset unchanged.
+    // With wrapping, WebKit instead moves the offset along with the text.
+    height = 227;
+    if (mode !== 'height only') {
+      content += 21;
+      top += 21;
+    }
+    const before = top;
+    resize(620);
+    const following = mode === 'height only' || mode === 'wrapped';
+    expect(top).toBe(following ? content - height : before);
+    if (mode === 'selection') {
+      expect(document.getSelection()!.toString()).toContain('Check this');
+      document.getSelection()!.removeAllRanges();
+    }
+    scroll();
+    expect(!!hostNode.querySelector('.jump-latest')).toBe(!following);
+    if (!following) return;
+    height = 328;
+    content = 6380;
+    top = 5950; // The native clamp can also occur when growing back.
+    resize(741);
+    expect(top).toBe(6052);
+    top = 4120;
+    resize(741); // No new dimensions. The reader has moved before scroll fires.
+    expect(top).toBe(4120);
+    scroll();
+    act(() => delta('reply while reading'));
+    await advance(70);
+    resize(620);
+    expect(feed()).toContain('reply while reading');
+    expect(top).toBe(4120);
+    expect(hostNode.querySelector('.jump-latest')).not.toBeNull();
+  },
+);
+
+it.each(['following', 'reader', 'wheel', 'pending scroll', 'overlay'] as const)(
+  'respects the %s position when toggling Files reflows the transcript before native scroll', async mode => {
+    visibility = 'visible';
+    const overlay = mode === 'overlay';
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: overlay && query.includes('max-width: 1100px'),
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    await mount();
+    const log = hostNode.querySelector<HTMLElement>('.workbench-scroll')!;
+    const dock = () => hostNode.querySelector('.workspace-body.with-dock');
+    let top = 6052;
+    let changed = false;
+    const reflow = () => {
+      if (!changed && dock() && !overlay) {
+        changed = true;
+        // Native text anchoring can increase scrollTop even after a
+        // wheel up. WebKit then reports scroll before ResizeObserver.
+        top = top === 6052 ? 8264 : 7483;
+      } else if (changed && !dock()) {
+        changed = false;
+        top = top === 8350 ? 5966 : 5511;
+      }
+    };
+    Object.defineProperties(log, {
+      clientHeight: { get() { reflow(); return changed ? 308 : 328; } },
+      scrollHeight: { get() { reflow(); return changed ? 8658 : 6380; } },
+      scrollTop: {
+        get() { reflow(); return top; },
+        set(value: number) { reflow(); top = Math.min(value, changed ? 8350 : 6052); },
+      },
+    });
+    const reading = mode !== 'following' && !overlay;
+    if (mode === 'wheel') {
+      act(() => { log.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -650 })); });
+    }
+    if (reading) top -= 541;
+    if (mode === 'reader') act(() => { log.dispatchEvent(new Event('scroll')); });
+    const toggle = () => act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: '\\', code: 'Backslash', ctrlKey: true, cancelable: true,
+      }));
+    });
+    await toggle();
+    expect(dock()).not.toBeNull();
+    expect(!!log.closest('[inert]')).toBe(overlay);
+    act(() => { log.dispatchEvent(new Event('scroll')); });
+    const expected = overlay ? 6052 : reading ? 7483 : 8350;
+    expect(log.scrollTop).toBe(expected);
+    act(() => delta('answer after the panel opened'));
+    await advance(70);
+    expect(feed()).toContain('answer after the panel opened');
+    expect(log.scrollTop).toBe(expected);
+    expect(!!hostNode.querySelector('.jump-latest')).toBe(reading);
+    await toggle();
+    expect(dock()).toBeNull();
+    act(() => { log.dispatchEvent(new Event('scroll')); });
+    expect(log.scrollTop).toBe(reading ? 5511 : 6052);
+    expect(!!hostNode.querySelector('.jump-latest')).toBe(reading);
+  },
+);
+
+it('retains the visible reply over a Files close that clamps the reader to the end', async () => {
+  visibility = 'visible';
+  await mount();
+  act(() => delta('already visible'));
+  await advance(70);
+  const toggle = () => act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: '\\', code: 'Backslash', ctrlKey: true, cancelable: true,
+    }));
+  });
+  await toggle();
+  const dock = () => hostNode.querySelector('.workspace-body.with-dock');
+  expect(dock()).not.toBeNull();
+  const log = hostNode.querySelector<HTMLElement>('.workbench-scroll')!;
+  const turn = log.querySelector<HTMLElement>('.turn')!;
+  const reply = turn.querySelector<HTMLElement>('.turn-response')!;
+  let top = 7483;
+  Object.defineProperties(log, {
+    clientHeight: { value: 300 },
+    scrollHeight: { get: () => dock() ? 8658 : 6380 },
+    scrollTo: { value: ({ top }: ScrollToOptions) => { log.scrollTop = top!; } },
+    scrollTop: {
+      get: () => Math.min(top, log.scrollHeight - log.clientHeight),
+      set: (value: number) => { top = value; },
+    },
+  });
+  log.getBoundingClientRect = () => new DOMRect(0, 0, dock() ? 338 : 857, 300);
+  turn.getBoundingClientRect = reply.getBoundingClientRect = () =>
+    new DOMRect(0, (dock() ? 7390 : 5418) - log.scrollTop, 330, 720);
+  act(() => { log.dispatchEvent(new Event('scroll')); });
+  expect(hostNode.querySelector('.jump-latest')).not.toBeNull();
+  await toggle();
+  expect(dock()).toBeNull();
+  expect(log.scrollTop).toBe(5511);
+  act(() => {
+    log.dispatchEvent(new Event('scroll'));
+    delta(' more output');
+  });
+  await advance(70);
+  expect(log.scrollTop).toBe(5511);
+  await toggle();
+  expect(log.scrollTop).toBe(7483);
+  act(() => { hostNode.querySelector<HTMLButtonElement>('.jump-latest')!.click(); });
+  await advance(68);
+  expect(log.scrollTop).toBe(8358);
+  act(() => { log.dispatchEvent(new Event('scrollend')); });
+  log.scrollTop = 7483;
+  act(() => { log.dispatchEvent(new Event('scroll')); });
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: '\\', code: 'Backslash', ctrlKey: true, cancelable: true,
+    }));
+    log.scrollTop = 4200;
+    log.dispatchEvent(new Event('scroll'));
+  });
+  expect(dock()).toBeNull();
+  expect(log.scrollTop).toBe(4200);
+});
+
 it.each(['reader', 'small', 'nested', 'expired'] as const)(
   'respects a %s wheel while the tool finishes before native scroll is delivered', async mode => {
     visibility = 'visible';
@@ -399,6 +586,42 @@ it.each(['reader', 'small', 'nested', 'expired'] as const)(
     expect(hostNode.querySelector('.jump-latest')).toBeNull();
   },
 );
+
+it.each(['stalled', 'edit'] as const)('settles an unmoved Jump to latest before another reply (%s)', async mode => {
+  visibility = 'visible';
+  await mount();
+  const log = hostNode.querySelector<HTMLElement>('.workbench-scroll')!;
+  let content = 2400;
+  let position = 210;
+  const move = vi.fn(({ behavior, top }: ScrollToOptions) => {
+    if (behavior === 'instant') log.scrollTop = top!;
+  });
+  Object.defineProperties(log, {
+    clientWidth: { value: 640 }, clientHeight: { value: 400 }, scrollHeight: { get: () => content },
+    scrollTop: { get: () => position, set(value: number) { position = Math.min(content - 400, value); } },
+    scrollTo: { value: move },
+  });
+  act(() => { log.dispatchEvent(new Event('scroll')); });
+  await act(async () => hostNode.querySelector<HTMLButtonElement>('.jump-latest')!.click());
+  expect(move).toHaveBeenCalledExactlyOnceWith({ top: 2400, behavior: 'smooth' });
+  if (mode === 'edit') {
+    const field = hostNode.querySelector<HTMLTextAreaElement>('textarea.composer-input')!;
+    act(() => { field.dispatchEvent(new Event('beforeinput', { bubbles: true })); });
+  }
+  act(() => {
+    log.dispatchEvent(new Event('scroll'));
+    log.dispatchEvent(new Event('scrollend'));
+    log.dispatchEvent(new Event('scrollend'));
+  });
+  expect(move).toHaveBeenCalledTimes(mode === 'edit' ? 1 : 2);
+  expect(log.scrollTop).toBe(mode === 'edit' ? 210 : 2000);
+  content = 2570;
+  act(() => delta('after settling'));
+  await advance(70);
+  expect(feed()).toContain('after settling');
+  expect(!!hostNode.querySelector('.jump-latest')).toBe(mode === 'edit');
+  expect(log.scrollTop).toBe(mode === 'edit' ? 210 : 2170);
+});
 
 it('keeps Find in charge of a smooth Jump to latest interrupted before native scrollend', async () => {
   visibility = 'visible';

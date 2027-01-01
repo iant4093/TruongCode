@@ -2,13 +2,24 @@
 // local-day grouping for recent sessions, newest-first ordering, title search
 // across projects and row labels. No DOM or Tauri access.
 
-import type { HomeSession, SessionDto } from '../contract';
+import type { HomeSession, ProjectDto, SessionDto } from '../contract';
 import { formatRelativeTime } from './format';
 import { orderPinnedFirst } from './sessionState';
 import { workspaceBasename } from './view';
 
 /** Native Home metadata page size, independent of full-text search. */
 export const HOME_SESSION_LIMIT = 200;
+
+/** Count primary sessions before the UI hides empty rows or adds older pins.
+ * Exactly one full page can still be the complete history. */
+export function hasOlderSessions(projects: readonly Pick<ProjectDto, 'session_count'>[]): boolean {
+  let total = 0;
+  for (const { session_count } of projects) {
+    total += session_count;
+    if (total > HOME_SESSION_LIMIT) return true;
+  }
+  return false;
+}
 
 export interface HomeSessionGroup {
   key: 'today' | 'older';

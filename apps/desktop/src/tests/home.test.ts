@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import type { HomeSession } from '../contract';
 import {
   groupSessionRecents,
+  hasOlderSessions,
   homeSessionMeta,
   homeSessionProject,
   homeSessionTitle,
@@ -33,6 +34,14 @@ function session(overrides: Partial<HomeSession> = {}): HomeSession {
     ...overrides,
   };
 }
+
+it('counts primary project history before overlays and distinguishes an exactly full page', () => {
+  const full = [{ session_count: 65 }, { session_count: 135 }];
+  expect(hasOlderSessions([])).toBe(false);
+  expect(hasOlderSessions(full)).toBe(false);
+  expect(hasOlderSessions([...full, { session_count: 1 }])).toBe(true);
+  expect(hasOlderSessions([{ session_count: 201 }])).toBe(true);
+});
 
 describe('homeSessionTitle / project / meta', () => {
   it('falls back to Untitled for empty or whitespace titles', () => {

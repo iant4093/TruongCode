@@ -1325,6 +1325,149 @@ async fn list_and_glob_resume_without_repeating_equal_mtime_rows() {
 }
 
 #[tokio::test]
+async fn quoted_search_pages_match_native_results_and_permission_targets() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    for file in ["true/a.txt", "true/b.txt", "true/c.txt"] {
+        write_file(root, file, "one\nA+B\nthree\naab\n");
+    }
+    write_file(root, "true/deeper/d.md", "inner");
+    let permissions = Permissions::allowing();
+    let ctx = context(root, permissions.clone());
+    for (tool, plain, quoted, action) in [
+        (
+            &GlobTool as &dyn Tool,
+            json!({"path":"true","pattern":"*.txt","limit":1,"offset":2}),
+            json!({"path":"true","pattern":"*.txt","limit":"1","offset":"2"}),
+            PermissionAction::Glob,
+        ),
+        (
+            &ListTool,
+            json!({"path":"true","depth":1,"offset":2,"limit":1}),
+            json!({"path":"true","depth":"1","offset":"2","limit":"1"}),
+            PermissionAction::Read,
+        ),
+        (
+            &GrepTool,
+            json!({"path":"true","pattern":"a+b","literal":true,"case_sensitive":false,"max_line_chars":128,"context":0,"before_context":1,"after_context":1,"limit":1,"offset":2}),
+            json!({"path":"true","pattern":"a+b","literal":"true","case_sensitive":"false","max_line_chars":"128","context":"0","before_context":"1","after_context":"1","limit":"1","offset":"2"}),
+            PermissionAction::Grep,
+        ),
+        (
+            &GrepTool,
+            json!({"path":"true","pattern":"a+b","literal":false,"caseSensitive":true,"maxLineChars":125,"beforeContext":1,"afterContext":0,"limit":1,"offset":2}),
+            json!({"path":"true","pattern":"a+b","literal":"false","caseSensitive":"true","maxLineChars":"125","beforeContext":"1","afterContext":"0","limit":"1","offset":"2"}),
+            PermissionAction::Grep,
+        ),
+    ] {
+        let before = permissions.requests().len();
+        let expected = tool.execute(plain, &ctx).await.unwrap();
+        let actual = tool.execute(quoted, &ctx).await.unwrap();
+        assert!(!expected.content.is_empty());
+        assert_eq!(actual.content, expected.content);
+        assert_eq!(actual.metadata, expected.metadata);
+        assert_eq!(actual.truncated, expected.truncated);
+        assert_eq!(
+            permissions.requests()[before..],
+            [
+                (action, target(&root.join("true"))),
+                (action, target(&root.join("true")))
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_repairs_preserve_denials_cancellation_and_workspace_limits() {
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    write_file(root.path(), "true/needle", "needle");
+    let permissions = Permissions::denying();
+    let ctx = context(root.path(), permissions.clone());
+    for (tool, action) in [
+        (&GlobTool as &dyn Tool, PermissionAction::Glob),
+        (&ListTool, PermissionAction::Read),
+        (&GrepTool, PermissionAction::Grep),
+    ] {
+        let outside_args = json!({"path":outside.path(),"pattern":"needle","limit":"1"});
+        assert!(matches!(
+            tool.execute(outside_args, &ctx).await,
+            Err(ToolError::InvalidInput(_))
+        ));
+        let args = json!({"path":"true","pattern":"needle","limit":"1","offset":"1"});
+        let error = tool.execute(args, &ctx).await.unwrap_err();
+        assert_eq!(
+            error,
+            ToolError::PermissionDenied {
+                action,
+                target: target(&root.path().join("true"))
+            }
+        );
+    }
+    ctx.cancel.cancel();
+    assert!(matches!(
+        GrepTool
+            .execute(
+                json!({"pattern":"needle","literal":"true","context":"1"}),
+                &ctx
+            )
+            .await,
+        Err(ToolError::Cancelled)
+    ));
+    assert_eq!(permissions.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn invalid_quoted_search_fields_fail_before_permission_or_traversal() {
+    let root = TempDir::new().unwrap();
+    let permissions = Permissions::allowing();
+    let ctx = context(root.path(), permissions.clone());
+    for tool in [&GrepTool as &dyn Tool, &GlobTool, &ListTool] {
+        for s in [
+            "",
+            " ",
+            "1 ",
+            "+1",
+            "01",
+            "-1",
+            "1.0",
+            "1e2",
+            "９",
+            "9007199254740992",
+            "18446744073709551616",
+            "PRIVATE",
+        ] {
+            let err = tool
+                .execute(json!({"pattern":"x","offset":s}), &ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ToolError::InvalidArguments(_)));
+            assert!(!err.to_string().contains("PRIVATE"));
+        }
+        for args in [
+            json!({"pattern":"x","limit":"0"}),
+            json!({"pattern":"x","hidden":"true"}),
+            json!({"pattern":"x","path":false,"limit":"1"}),
+        ] {
+            assert!(tool.execute(args, &ctx).await.is_err());
+        }
+    }
+    for args in [
+        json!({"pattern":"x","literal":"TRUE"}),
+        json!({"pattern":"x","caseSensitive":"1"}),
+        json!({"pattern":"x","case_sensitive":" false"}),
+        json!({"pattern":"x","case_sensitive":"true","caseSensitive":false}),
+        json!({"pattern":"x","context":"11"}),
+        json!({"pattern":"x","maxLineChars":"2001"}),
+        json!({"pattern":"x","context":"1","output_mode":"files"}),
+    ] {
+        assert!(GrepTool.execute(args, &ctx).await.is_err());
+    }
+    assert!(ListTool.execute(json!({"depth":"0"}), &ctx).await.is_err());
+    assert!(permissions.requests().is_empty());
+}
+
+#[tokio::test]
 async fn search_rejects_bad_pages_and_cancellation_before_permissions() {
     let temp = TempDir::new().unwrap();
     let permissions = Permissions::allowing();

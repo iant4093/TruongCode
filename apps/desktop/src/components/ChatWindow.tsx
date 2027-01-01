@@ -1,5 +1,5 @@
 import {
-  Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  Fragment, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
   type ClipboardEvent, type DragEvent, type RefObject,
 } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpRight, MessagesSquare, Search, X } from 'lucide-react';
@@ -9,6 +9,7 @@ import {
   sameChatTranscript, watchChatWindow,
   type ChatIdentity, type ChatMatch,
 } from '../lib/chatWindow';
+import { captureChatWindowAnchor } from '../lib/chatWindowAnchor';
 import { setupCommand } from '../lib/secretCommands';
 import { backgroundReport } from '../lib/backgroundReport';
 import { loadedLabel, moveChatWindowFocus, prepareLatestJump, transcriptShortcuts } from '../lib/transcript';
@@ -106,21 +107,47 @@ function MessageText({ message, marks, selected }: {
   );
 }
 
-function Transcript({ data, showWorkbench, livePrompt, zoom }: {
+// F6 and Ctrl+L deliberately focus without scrolling the transcript. If
+// the display is too short even for the compact controls, expose only
+// their surrounding section below the fixed native title bar.
+function revealChatControl() {
+  const active = document.activeElement;
+  const section = active?.closest<HTMLElement>(
+    '.chat-window-tools, .chat-window-find, .chat-window-log, .chat-window-prompt',
+  );
+  const root = section?.closest<HTMLElement>('.chat-window');
+  if (!active || !section || !root || root.scrollHeight <= root.clientHeight ||
+      active.closest('dialog, [inert]') || document.hidden) return;
+  const top = root.querySelector('.display-titlebar')?.getBoundingClientRect().bottom;
+  const bottom = root.getBoundingClientRect().bottom;
+  if (top == null || bottom <= top) return;
+  let area = section.getBoundingClientRect();
+  if (area.height > bottom - top) area = active.getBoundingClientRect();
+  const log = section.matches('.chat-window-find') ? root.querySelector('.chat-window-log') : null;
+  const end = log?.getBoundingClientRect().bottom;
+  const edge = end && end - area.top <= bottom - top ? end : area.bottom;
+  if (area.top < top) root.scrollTop += Math.floor(area.top - top);
+  else if (edge > bottom) root.scrollTop += Math.ceil(edge - bottom);
+}
+
+function Transcript({ data, showWorkbench, livePrompt, zoom, beforeZoom }: {
   data: ChatWindowSnapshot; showWorkbench: () => void; livePrompt: () => HTMLTextAreaElement | null;
   zoom: number;
+  beforeZoom: RefObject<(() => void) | null>;
 }) {
   const log = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
   const origin = useRef<HTMLTextAreaElement | null>(null);
   const composing = useRef(false);
   const follow = useRef(true);
+  const anchor = useRef<ReturnType<typeof captureChatWindowAnchor>>(undefined);
   const reading = useRef<'match' | 'manual' | null>(null);
   const placed = useRef<{ top: number; width: number; height: number; content: number } | null>(null);
   const reveal = useRef(false);
   const [earlier, setEarlier] = useState(false);
   const [find, setFind] = useState(false);
   const navigation = useChatMessageNav(log, data, find, latest => {
+    anchor.current = undefined;
     follow.current = latest;
     setEarlier(!latest);
     if (latest) scrollToLatest();
@@ -142,24 +169,45 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
   function scrollToLatest() {
     const target = log.current;
     if (!target || !follow.current) return;
+    anchor.current = undefined;
     target.scrollTop = target.scrollHeight;
     setEarlier(false);
   }
 
+  function keepReading() {
+    if (anchor.current?.()) return true;
+    anchor.current = undefined;
+    return false;
+  }
+
   function scrolled() {
     const target = log.current;
-    if (!target) return;
+    if (!target || keepReading()) return;
     // Assistive scrolling need not produce a wheel, pointer or key event.
     // Exclude delayed notifications from our own placement and reflow.
     const last = placed.current;
     if (last && last.width === target.clientWidth && last.height === target.clientHeight &&
         last.content === target.scrollHeight && Math.abs(target.scrollTop - last.top) > 1) manualScroll();
-    const away = navigation.atPrompt() || target.scrollHeight - target.scrollTop - target.clientHeight > 36;
+    const prompt = navigation.atPrompt();
+    const away = prompt || target.scrollHeight - target.scrollTop - target.clientHeight > 36;
+    if (away && !prompt && reading.current !== 'match') anchor.current = captureChatWindowAnchor(target);
     follow.current = !away;
     setEarlier(away);
   }
 
-  function manualScroll() {
+  // A wheel or assistive scroll can move the pane before its scroll event.
+  // Adopt that movement in the original geometry before changing the zoom.
+  useImperativeHandle(beforeZoom, () => scrolled);
+
+  function manualScroll(towardLatest = false) {
+    // A reader can deliberately reach the end while the enlarged pane
+    // already fits everything. No native scroll will arrive in that case.
+    const pane = log.current;
+    if (towardLatest && anchor.current && pane && pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 1) {
+      follow.current = true;
+      setEarlier(false);
+    }
+    anchor.current = undefined;
     navigation.clear();
     placed.current = null;
     if (reading.current) reading.current = 'manual';
@@ -169,6 +217,7 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
   // or resizing the window must not switch it back to following the tail.
   // A reader scrolling away takes precedence until another explicit jump.
   function place(force = false) {
+    if (keepReading()) return;
     if (!reading.current) return scrollToLatest();
     if (reading.current === 'manual') return scrolled();
     const pane = log.current;
@@ -197,6 +246,7 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
     setFind(true);
     field.current?.focus();
     field.current?.select();
+    if (field.current) revealChatControl();
   }
 
   function closeSearch(restore = true) {
@@ -217,6 +267,7 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
     } else {
       log.current?.focus({ preventScroll: true });
     }
+    revealChatControl();
   }
 
   function step(direction: 1 | -1) {
@@ -224,6 +275,7 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
     reveal.current = true;
     setSelected((previous) => results.step(previous, direction));
     field.current?.focus({ preventScroll: true });
+    revealChatControl();
   }
 
   function jump(target: number) {
@@ -235,7 +287,9 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
   }
 
   useLayoutEffect(() => {
-    if (find) field.current?.focus();
+    if (!find) return;
+    field.current?.focus();
+    revealChatControl();
   }, [find]);
 
   useLayoutEffect(() => {
@@ -247,12 +301,17 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
     if (!match) {
       reading.current = null;
       placed.current = null;
-    } else if (requested || !reading.current) reading.current = 'match';
+    } else if (requested || !reading.current) {
+      anchor.current = undefined;
+      reading.current = 'match';
+    }
+    // Local zoom can deliver a reflow scroll before ResizeObserver.
+    // Place the existing destination while its reader still owns it.
     place(requested);
-  }, [data, find, match, selected, stale]);
+  }, [data, find, match, selected, stale, zoom]);
 
   useEffect(() => {
-    const reflow = () => place();
+    const reflow = () => { if (!navigation.atPrompt()) place(); };
     window.addEventListener('resize', reflow);
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(reflow);
     if (log.current) observer?.observe(log.current);
@@ -267,7 +326,10 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
       if (navigation.handleKey(event)) return;
       if (event.defaultPrevented || event.isComposing || composing.current || event.keyCode === 229 ||
           event.altKey || event.getModifierState('AltGraph') || (event.metaKey && event.ctrlKey)) return;
-      if (moveChatWindowFocus(event, log.current, field.current, livePrompt())) return;
+      if (moveChatWindowFocus(event, log.current, field.current, livePrompt())) {
+        revealChatControl();
+        return;
+      }
       const mod = event.metaKey || event.ctrlKey;
       const letter = event.key.toLowerCase();
       if (mod && !event.shiftKey && letter === 'f') {
@@ -316,8 +378,9 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
           <Search size={15} aria-hidden />
         </button>
         {navigation.button}
-        <button className="button" type="button" onClick={showWorkbench}>
-          Show workbench<ArrowUpRight size={14} aria-hidden />
+        <button className="button chat-window-workbench" type="button" onClick={showWorkbench}
+          aria-label="Show workbench" title="Show workbench">
+          <span>Show workbench</span><ArrowUpRight size={14} aria-hidden />
         </button>
       </div>
       {find && (
@@ -347,10 +410,12 @@ function Transcript({ data, showWorkbench, livePrompt, zoom }: {
       )}
       <div className="chat-window-log" style={{ zoom }} role="region" aria-label="Chat transcript" ref={log}
         tabIndex={0} aria-keyshortcuts={[transcriptShortcuts(), navigation.shortcuts].filter(Boolean).join(' ')}
-        onScroll={scrolled}
-        onPointerDown={manualScroll} onWheel={event => { if (!event.ctrlKey && event.deltaY) manualScroll(); }}
+        onScroll={scrolled} onBlur={navigation.releaseFocus}
+        onPointerDown={() => manualScroll()}
+        onWheel={event => { if (!event.ctrlKey && event.deltaY) manualScroll(event.deltaY > 0); }}
         onKeyDown={event => {
-          if (['Home', 'End', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', ' '].includes(event.key)) manualScroll();
+          if (['Home', 'ArrowUp', 'PageUp'].includes(event.key)) manualScroll();
+          if (['End', 'ArrowDown', 'PageDown', ' '].includes(event.key)) manualScroll(event.key !== ' ' || !event.shiftKey);
         }}>
         <div className="chat-window-column">
           {data.truncated && <p className="chat-window-note">Earlier messages are available in the workbench.</p>}
@@ -561,8 +626,11 @@ export function ChatWindow() {
   // Chat windows have no preferences bridge. Keep their zoom local and
   // leave the native caption geometry outside the scaled area.
   const [zoom, setZoom] = useState<ZoomPercent>(100);
-  useWheelZoom(direction => setZoom(current => nextInterfaceZoom(current, direction)),
-    { enabled: !!data, keyboard: true });
+  const beforeZoom = useRef<(() => void) | null>(null);
+  useWheelZoom(direction => {
+    beforeZoom.current?.();
+    setZoom(current => nextInterfaceZoom(current, direction));
+  }, { enabled: !!data, keyboard: true });
   const [controlError, setControlError] = useState(false);
   const onError = useCallback(() => setControlError(true), []);
 
@@ -631,7 +699,7 @@ export function ChatWindow() {
           <button type="button" className="button" onClick={() => setControlError(false)}>Dismiss</button>
         </div>
       )}
-      {data ? <Transcript data={data} showWorkbench={showWorkbench} zoom={zoom / 100}
+      {data ? <Transcript data={data} showWorkbench={showWorkbench} zoom={zoom / 100} beforeZoom={beforeZoom}
         livePrompt={() => data.send_token && data.send_token === ready.current ? prompt.current : null} /> : data === undefined ? (
         <div className="chat-window-empty" role="status">Opening chat…</div>
       ) : (

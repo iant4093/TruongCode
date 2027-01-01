@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { effectiveKeymap } from '../lib/keymap';
 import { quickArchiveOwner } from '../lib/quickSwitch';
+import { partialArchiveHistory } from '../lib/paletteProject';
 import { CommandPalette } from '../components/CommandPalette';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { NOW, MESSAGE_ID, session, snapshot, userMessage } from './fixtures';
@@ -769,7 +770,7 @@ describe('Quick switcher archive recovery in the desktop app', () => {
               sessions: [target], messages: [userMessage(MESSAGE_ID, 'Recovered', NOW, target.id)] });
           }
           case 'get_session_archives': return {};
-          case 'set_session_archived': return;
+          case 'replay_session_archives': return true;
           case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
           case 'pending_questions': case 'pending_secret_requests': case 'list_empty_sessions': return [];
           default: throw new Error('Unexpected IPC ' + name);
@@ -798,10 +799,12 @@ describe('Quick switcher archive recovery in the desktop app', () => {
         save.mockRestore();
       }
       expect(calls('open_session_anywhere')).toEqual(outcome === 'hidden' ? [] : [['open_session_anywhere', {
-        sessionId: target.id, expectedWorkspace: other, expectedCreatedAt: target.created_at,
+        sessionId: target.id, expectedWorkspace: other, expectedCreatedAt: target.created_at, expectedArchived: 'legacy',
       }]]);
-      expect(calls('set_session_archived')).toEqual(outcome === 'restore'
-        ? [['set_session_archived', { sessionId: target.id, archived: false }]] : []);
+      expect(calls('set_session_archived')).toEqual([]);
+      expect(calls('replay_session_archives')).toEqual(outcome === 'restore' ? [['replay_session_archives', {
+        expectedWorkspace: other, owners: [[target.id, other, target.created_at]], archived: false, expectedArchived: 'legacy',
+      }]] : []);
       const persisted = JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!);
       expect(persisted.pinned).toEqual([local.id]);
       expect(persisted.archived).toEqual(outcome === 'restore' ? []
@@ -809,6 +812,521 @@ describe('Quick switcher archive recovery in the desktop app', () => {
       if (outcome === 'storage') expect(host.textContent).toContain('Could not save the restored session.');
     },
   );
+});
+
+function localProjectHistory() {
+  const sessions = Array.from({ length: 202 }, (_, i) => ({
+    ...local, id: 'd0000000-1111-4111-8111-' + String(i + 1).padStart(12, '0'),
+    title: 'Local project chat ' + (i + 1), updated_at: NOW - i,
+  }));
+  const source = { workspace_path: here, projects: [{ ...groups[0]!, session_count: sessions.length }],
+    sessions: sessions.slice(0, 200) };
+  const board = { workspacePath: here, sessions, activeSession: sessions[0]! };
+  return { mode: 'projects' as const, projects: [{ ...projects[0]!, sessionCount: sessions.length }],
+    inventory: { ...inventory, source, board } };
+}
+
+describe('local project matches past the recent page', () => {
+  it('filters by title and exact ID before capping matches, without loading another page', async () => {
+    const options = localProjectHistory();
+    const { board, source } = options.inventory;
+    await render(options);
+    await key('Enter', { altKey: true });
+    expect(titles()).toEqual(source.sessions.map(row => row.title));
+    expect(host.textContent).toContain('Most recent 200 chats');
+    for (const row of board.sessions.slice(199)) {
+      await type(row.title);
+      expect(titles()).toEqual([row.title]);
+      expect(host.textContent).toContain('Matching chats');
+      await type(row.id);
+      expect(titles()).toEqual([row.title]);
+      expect(active()?.textContent).toContain('ID match');
+      await key('Enter');
+      expect(pick).toHaveBeenLastCalledWith(row, source);
+    }
+    await type('project chat');
+    expect(titles()).toEqual(source.sessions.map(row => row.title));
+    expect(host.textContent).toContain('First 200 matches');
+    await type('  ');
+    expect(titles()).toHaveLength(200);
+    expect(host.textContent).toContain('Most recent 200 chats');
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(files).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('requires a current, unique primary and clears a stale pick when the owner changes', async () => {
+    const options = localProjectHistory();
+    const { board, source } = options.inventory;
+    const row = board.sessions[200]!;
+    await render(options);
+    await key('Enter', { altKey: true });
+    await type('@session:' + row.id);
+    expect(titles()).toEqual([row.title]);
+    const replace = (next: typeof row) => ({ ...board, sessions: [...source.sessions, next] });
+    await render({ ...options, inventory: { ...options.inventory, board: replace({ ...row, created_at: row.created_at + 1 }) } });
+    expect(active()).toBeNull();
+    await key('Enter');
+    for (const changed of [
+      { board: { ...board, sessions: source.sessions } },
+      { board: replace({ ...row, created_at: 0 }) },
+      { board: replace({ ...row, workspace_path: other }) },
+      { board: { ...board, sessions: [...source.sessions, { ...row, parent_id: local.id }] } },
+      { board: { ...board, activeSession: { ...row, created_at: row.created_at + 1 } } },
+      { board: { ...board, sessions: [...board.sessions, row] } },
+      { board: { ...board, sessions: [...board.sessions, { ...row, id: row.id.toUpperCase() }] } },
+      { hidden: [row.id] }, { archived: [row.id] }, { pending: [row.id] },
+      { source: { ...source, workspace_path: other } }, { loading: true }, { error: true },
+    ]) {
+      await render({ ...options, inventory: { ...options.inventory, ...changed } });
+      expect(titles()).toEqual([]);
+      await key('Enter');
+    }
+    await render(options);
+    await type(row.title);
+    expect(titles()).toEqual([row.title]);
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [row.id] }));
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY })); });
+    expect(titles()).toEqual([]);
+    await key('Enter');
+    expect(pick).not.toHaveBeenCalled();
+    expect(files).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+});
+
+function foreignProjectHistory(count = 202) {
+  const sessions = localProjectHistory().inventory.board.sessions.slice(0, count)
+    .map(row => ({ ...row, workspace_path: other, title: row.title.replace('Local', 'Older') }));
+  const project = { ...groups[1]!, session_count: sessions.length };
+  const source = { workspace_path: here, projects: [groups[0]!, project], sessions: [local, ...sessions.slice(0, 199)] };
+  const page = { workspace_path: here, projects: [project], sessions: sessions.slice(0, 200) };
+  const options = { projects: [projects[0]!, { ...projects[1]!, sessionCount: sessions.length }],
+    workspacePath: here, inventory: { ...inventory, source }, onBrowseSessions: vi.fn() };
+  return { sessions, source, page, options };
+}
+
+describe('browsing a capped project in Search', () => {
+  const button = () => host.querySelector<HTMLButtonElement>('[data-browse-sessions]');
+
+  it('preserves the input until deliberate activation and sends only the chosen path and inventory', async () => {
+    const { sessions, source, page, options } = foreignProjectHistory();
+    invoke.mockResolvedValue(page);
+    await render(options);
+    await drill();
+    expect(button()?.textContent).toBe('Browse all sessions');
+    expect(titles()).toHaveLength(200);
+    await type(sessions[201]!.id);
+    expect(host.textContent).toContain('No matches in recent chats');
+    expect(button()?.getAttribute('aria-description')).toContain(other);
+    await key('Enter');
+    expect(input().value).toBe(sessions[201]!.id);
+    for (let i = 0; i < 6 && document.activeElement !== button(); i++) {
+      await key('Tab', {}, document.activeElement!);
+    }
+    expect(document.activeElement).toBe(button());
+    for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { altKey: true },
+      { metaKey: true }, { ctrlKey: true }, { shiftKey: true }]) {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter', ...init });
+      await act(async () => { button()!.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(options.onBrowseSessions).not.toHaveBeenCalled();
+    await key('Escape', {}, button()!);
+    expect(button()).toBeNull();
+    expect(document.activeElement).toBe(input());
+    await key('Enter', { altKey: true });
+    await type(sessions[201]!.title);
+    await click('[data-browse-sessions]');
+    expect(options.onBrowseSessions).toHaveBeenCalledExactlyOnceWith(other, source);
+    expect(invoke.mock.calls).toEqual(Array(2).fill(['get_home_overview', { workspace: other }]));
+    expect(pick).not.toHaveBeenCalled();
+    expect(files).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('refuses orphan, canceled and outdated gestures, stale source, alias or owner and blocked projects', async () => {
+    const { source, page, options } = foreignProjectHistory();
+    invoke.mockResolvedValue(page);
+    await render(options);
+    await chooseScope('sessions');
+    await click('.palette-project-filter');
+    await click('.palette-filter-row[data-path="' + other + '"]');
+    await type('A missing title');
+    const gesture = (type: string) => act(async () => {
+      button()!.dispatchEvent(new MouseEvent(type, { bubbles: true, detail: 1 }));
+    });
+    await gesture('click');
+    await gesture('pointerdown');
+    await gesture('pointercancel');
+    await gesture('click');
+    await gesture('pointerdown');
+    await type('A different title');
+    await gesture('click');
+    const saved = button()!;
+    await gesture('pointerdown');
+    for (const changed of [
+      { inventory: { ...options.inventory, source: { ...source } } },
+      { inventory: { ...options.inventory, source: { ...source, projects: [groups[0]!] } } },
+      { projects: options.projects.map(p => ({ ...p, name: 'Changed' })) },
+      { projects: [...options.projects, options.projects[1]!] },
+      { archiveBlocked: 'Pending deletion' }, { projectBlocked: 'Busy' },
+      { inventory: { ...options.inventory, board: { ...inventory.board, activeSession: null } } },
+    ]) {
+      await render({ ...options, ...changed });
+      expect(button()).toBeNull();
+      await act(async () => { saved.click(); });
+    }
+    await render(options);
+    expect(button()).toBeNull();
+    expect(options.onBrowseSessions).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('does not offer the route for complete or local metadata', async () => {
+    const { page, options } = foreignProjectHistory(200);
+    invoke.mockResolvedValue(page);
+    await render(options);
+    await drill();
+    expect(titles()).toHaveLength(200);
+    expect(button()).toBeNull();
+    await key('Escape');
+    await key('ArrowUp');
+    await key('Enter', { altKey: true });
+    expect(titles()).toEqual([local.title]);
+    expect(button()).toBeNull();
+    expect(options.onBrowseSessions).not.toHaveBeenCalled();
+  });
+
+  it('opens the scoped empty Search view, never a session, workspace, or pasted title search', async () => {
+    const { sessions, source, page } = foreignProjectHistory();
+    invoke.mockImplementation(async (name: string, args?: { workspace?: string }) => {
+      switch (name) {
+        case 'bootstrap': return snapshot({ workspace_path: here, session: local, sessions: [local] });
+        case 'get_home_overview': return args?.workspace ? page : source;
+        case 'list_projects': return source.projects;
+        case 'get_session_archives': return {};
+        case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+        case 'pending_questions': case 'pending_secret_requests': case 'list_empty_sessions': return [];
+        default: throw new Error('Unexpected IPC ' + name);
+      }
+    });
+    await act(async () => root.render(createElement(App)));
+    await key('o', { ctrlKey: true }, window);
+    await drill();
+    await type(sessions[201]!.title);
+    await click('[data-browse-sessions]');
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(input()).toBeNull();
+    expect(host.querySelector<HTMLInputElement>('.search-field-input')?.value).toBe('');
+    expect(host.querySelector<HTMLSelectElement>('.search-project-select')?.value).toBe(other);
+    expect(invoke.mock.calls.filter(([name, args]) => name === 'open_session_anywhere' ||
+      (name === 'get_home_overview' && args?.anchor))).toEqual([]);
+  });
+});
+
+describe('partial archive coverage in the session pickers', () => {
+  const page = { offset: 0, stamp: 'a'.repeat(16), older: { offset: 200, stamp: 'b'.repeat(16) } };
+  const button = () => host.querySelector<HTMLButtonElement>('[data-browse-sessions]');
+  const make = () => {
+    const { source, sessions, options } = foreignProjectHistory();
+    const overview = { ...source, page };
+    return { overview, sessions, props: { ...options, inventory: { ...options.inventory, source: overview, archived: [] },
+      archived: [], onUnarchive: vi.fn(async () => true), onPickArchived: vi.fn() } };
+  };
+
+  it('uses only proven gaps in foreign coverage, independent of visibility or typed text', () => {
+    const { props, overview } = make();
+    const scope = props.inventory;
+    expect(partialArchiveHistory(scope)).toBe(true);
+    expect(partialArchiveHistory(scope, other)).toBe(true);
+    expect(partialArchiveHistory(scope, here)).toBe(false);
+    expect(partialArchiveHistory(scope, 'D:/work/missing')).toBe(false);
+    expect(partialArchiveHistory({ ...scope, archived: [local.id], hidden: [visible.id] })).toBe(true);
+    for (const bad of [{ ...overview, page: undefined }, { ...overview, workspace_path: other },
+      { ...overview, page: { ...page, offset: 200 } }, { ...overview, page: { ...page, older: undefined } },
+      { ...overview, sessions: [...overview.sessions.slice(1), overview.sessions[1]!] }]) {
+      expect(partialArchiveHistory({ ...scope, source: bad })).toBe(false);
+    }
+    const complete = localProjectHistory().inventory;
+    expect(partialArchiveHistory({ ...complete, source: { ...complete.source, page } })).toBe(false);
+  });
+
+  it('discloses incomplete coverage without exposing a hidden match, resolving an ID or restoring', async () => {
+    const { props, overview, sessions } = make();
+    const hidden = sessions.at(-1)!;
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: [hidden.id], hidden: [hidden.id] }));
+    await render({ ...props, inventory: { ...props.inventory, hidden: [hidden.id], archived: [hidden.id] } });
+    await chooseScope('archived');
+    expect(host.textContent).toContain('No archived sessions in this list');
+    expect(host.textContent).toContain('Use Show archived in Search');
+    const status = button()!.parentElement!.textContent;
+    await type(hidden.id);
+    expect(host.textContent).not.toContain(hidden.title);
+    expect(button()!.parentElement!.textContent).toBe(status);
+    await key('Enter');
+    expect(props.onBrowseSessions).not.toHaveBeenCalled();
+    expect(button()!.getAttribute('aria-description')).toContain('all projects');
+    await click('[data-browse-sessions]');
+    expect(props.onBrowseSessions).toHaveBeenCalledExactlyOnceWith(null, overview);
+    await click('.palette-project-filter');
+    await click('.palette-filter-row[data-path="' + other + '"]');
+    await click('[data-browse-sessions]');
+    expect(props.onBrowseSessions).toHaveBeenLastCalledWith(other, overview);
+    expect(props.onPickArchived).not.toHaveBeenCalled();
+    expect(props.onUnarchive).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(files).not.toHaveBeenCalled();
+  });
+
+  it('refuses an old press or changed owner while retaining separate manual archive actions', async () => {
+    const { props, overview, sessions } = make();
+    const row = sessions[0]!;
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: [row.id] }));
+    const options = { ...props, archived: [row], inventory: { ...props.inventory, archived: [row.id] } };
+    await render(options);
+    await chooseScope('archived');
+    expect(titles()).toEqual([row.title]);
+    await key('Enter');
+    expect(props.onPickArchived).not.toHaveBeenCalled();
+    await key('ArrowDown');
+    await key('Enter');
+    expect(props.onPickArchived).toHaveBeenCalledExactlyOnceWith(row, overview);
+    await act(async () => { button()!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+    await render({ ...options, inventory: { ...options.inventory, source: { ...overview } } });
+    await act(async () => { button()!.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+    await render({ ...options, archiveBlocked: 'Wait' });
+    expect(button()).toBeNull();
+    await render({ ...options, inventory: { ...options.inventory, board: { ...inventory.board, activeSession: null } } });
+    expect(button()).toBeNull();
+    await render(options);
+    expect(button()).toBeNull();
+    expect(props.onBrowseSessions).not.toHaveBeenCalled();
+    expect(props.onUnarchive).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each(['Escape', 'Browse'])('keeps standalone Archived keyboard actions separate from restore (%s)', async action => {
+    const { props, overview, sessions } = make();
+    const onOpenSession = vi.fn();
+    const absent = sessions.at(-1)!;
+    await render({ ...props, mode: 'archived', onOpenSession });
+    expect(host.querySelector('.quick-switch-tabs, .palette-unarchive, .palette-project-filter')).toBeNull();
+    expect(host.textContent).toContain('No archived sessions in this list');
+    expect(input().getAttribute('aria-description')).toContain('Show archived');
+    await type(absent.id);
+    expect(host.textContent).toContain('No matches in this list');
+    expect(host.textContent).not.toContain(absent.title);
+    await key('Enter');
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(props.onBrowseSessions).not.toHaveBeenCalled();
+    await key('Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(button());
+    await key('Tab', {}, button()!);
+    expect(document.activeElement).toBe(input());
+    await key('Tab', { shiftKey: true });
+    if (action === 'Escape') {
+      await key('Escape', {}, button()!);
+      expect(close).toHaveBeenCalledOnce();
+      expect(props.onBrowseSessions).not.toHaveBeenCalled();
+    } else {
+      await key('Enter', {}, button()!);
+      await click('[data-browse-sessions]');
+      expect(props.onBrowseSessions).toHaveBeenCalledExactlyOnceWith(null, overview);
+    }
+    expect(props.onPickArchived).not.toHaveBeenCalled();
+    expect(props.onUnarchive).not.toHaveBeenCalled();
+    expect(files).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('keeps direct archive restore available and rejects stale or unproven standalone browsing', async () => {
+    const { props, overview, sessions } = make();
+    const row = sessions[0]!;
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: [row.id] }));
+    const onOpenSession = vi.fn();
+    const options = { ...props, mode: 'archived' as const, onOpenSession, archived: [row],
+      inventory: { ...props.inventory, archived: [row.id] } };
+    await render(options);
+    expect(titles()).toEqual([row.title]);
+    await key('Enter');
+    expect(onOpenSession).toHaveBeenCalledExactlyOnceWith(row.id);
+    await act(async () => { button()!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+    await render({ ...options, inventory: { ...options.inventory, source: { ...overview } } });
+    await act(async () => { button()!.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+    for (const patch of [{ loading: true }, { error: true }, { source: { ...overview, page: undefined } }]) {
+      await render({ ...options, inventory: { ...options.inventory, ...patch } });
+      expect(button()).toBeNull();
+    }
+    await render({ ...options, projectBlocked: 'Busy' });
+    expect(button()).toBeNull();
+    await render({ ...options, archiveBlocked: 'Wait' });
+    expect(button()).toBeNull();
+    await render({ ...options, inventory: { ...options.inventory, board: { ...inventory.board, activeSession: null } } });
+    expect(button()).toBeNull();
+    await render(options);
+    expect(button()).toBeNull();
+    expect(props.onBrowseSessions).not.toHaveBeenCalled();
+    expect(props.onUnarchive).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each(['cancel', 'replaced', 'source', 'owner', 'normal'])(
+    'binds the standalone archive press to its original inventory and visible row (%s)', async reason => {
+      const { props, overview, sessions } = make();
+      const row = sessions[0]!;
+      const onOpenSession = vi.fn();
+      localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: [row.id] }));
+      const options = { ...props, mode: 'archived' as const, onOpenSession, archived: [row],
+        inventory: { ...props.inventory, archived: [row.id] } };
+      await render(options);
+      const option = host.querySelector<HTMLElement>('.palette-session-row')!;
+      const dispatch = (event: string) => act(async () => {
+        option.dispatchEvent(new MouseEvent(event, { bubbles: true, detail: 1, cancelable: true }));
+      });
+      await dispatch('pointerdown');
+      if (reason === 'cancel') await dispatch('pointercancel');
+      if (reason === 'replaced') await render({ ...options, archived: [{ ...row }] });
+      if (reason === 'source') await render({ ...options, inventory: { ...options.inventory, source: { ...overview } } });
+      if (reason === 'owner') {
+        await render({ ...options, inventory: { ...options.inventory, board: { ...inventory.board, activeSession: null } } });
+        await render(options);
+        expect(titles()).toEqual([]);
+      }
+      await dispatch('click');
+      expect(onOpenSession.mock.calls).toEqual(reason === 'normal' ? [[row.id]] : []);
+      expect(props.onUnarchive).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+  it.each(['local', 'native only', 'legacy', 'revoked', 'invalid', 'superseded', 'wrong receipt', 'denied', 'other focus'])(
+    'checks the native owner and preserves the original draft on a refused standalone restore (%s)', async outcome => {
+      const { inventory } = localProjectHistory();
+      const remoteTarget = rows[3]!;
+      const target = outcome === 'local' ? inventory.board.sessions.at(-1)! : remoteTarget;
+      const path = outcome === 'local' ? here : other;
+      const composer = () => host.querySelector<HTMLTextAreaElement>('.composer-input')!;
+      const frames = new Map<number, FrameRequestCallback>();
+      let sequence = 0;
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { frames.set(++sequence, cb); return sequence; });
+      vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+      const paint = () => act(async () => {
+        const pending = [...frames.values()];
+        frames.clear();
+        for (const cb of pending) cb(0);
+      });
+      let restoring = false;
+      let archived = true;
+      const save = (hidden = false) => localStorage.setItem(SESSION_STATE_STORAGE_KEY,
+        JSON.stringify({ archived: [target.id], hidden: hidden ? [target.id] : [] }));
+      if (outcome !== 'native only') save();
+      invoke.mockImplementation(async (name: string) => {
+        switch (name) {
+          case 'bootstrap': return snapshot({ workspace_path: here, session: local,
+            sessions: outcome === 'local' ? [local, ...inventory.board.sessions] : [local],
+            messages: [userMessage(MESSAGE_ID, 'Original', NOW, local.id)] });
+          case 'get_home_overview': return outcome === 'local' ? inventory.source : { ...source, sessions: [local, remoteTarget] };
+          case 'list_projects': return groups;
+          case 'get_session_archives':
+            if (restoring && outcome === 'invalid') return null;
+            if (restoring && outcome === 'superseded') save(true);
+            if (restoring && outcome === 'revoked') archived = false;
+            return outcome === 'legacy' && archived ? {} : { [target.id]: archived };
+          case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+          case 'pending_questions': case 'pending_secret_requests': case 'list_empty_sessions': return [];
+          case 'open_session_anywhere': {
+            if (outcome === 'other focus') throw new Error('Unavailable');
+            const actual = outcome === 'wrong receipt' ? { ...target, created_at: target.created_at + 1 } : target;
+            return snapshot({ workspace_path: path, session: actual, sessions: [actual],
+              messages: [userMessage(MESSAGE_ID, 'Restored', NOW, target.id)] });
+          }
+          case 'replay_session_archives':
+            if (outcome === 'denied') return false;
+            archived = false;
+            return true;
+          default: throw new Error('Unexpected IPC ' + name);
+        }
+      });
+      await act(async () => root.render(createElement(App)));
+      await paint();
+      const field = composer();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Original draft 雪');
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        field.focus();
+        field.setSelectionRange(2, 7, 'backward');
+      });
+      await key('k', { ctrlKey: true, shiftKey: true }, window);
+      await type('Archived sessions');
+      await key('Enter');
+      await type(target.title);
+      expect(titles()).toEqual([target.title]);
+      restoring = true;
+      await key('Enter');
+      const outside = document.createElement('button');
+      if (outcome === 'other focus') { host.append(outside); outside.focus(); }
+      await paint();
+      const calls = (n: string) => invoke.mock.calls.filter(([name]) => name === n);
+      const opens = !['revoked', 'invalid', 'superseded'].includes(outcome);
+      const mutates = ['local', 'native only', 'legacy', 'denied'].includes(outcome);
+      expect(calls('open_session_anywhere')).toEqual(opens ? [['open_session_anywhere', { sessionId: target.id,
+        expectedCreatedAt: target.created_at, expectedWorkspace: path, expectedArchived: outcome === 'legacy' ? 'legacy' : true }]] : []);
+      expect(calls('replay_session_archives')).toEqual(mutates ? [['replay_session_archives', {
+        expectedWorkspace: path, owners: [[target.id, path, target.created_at]], archived: false,
+        ...(outcome === 'legacy' && { expectedArchived: 'legacy' }),
+      }]] : []);
+      expect(calls('set_session_archived')).toEqual([]);
+      // A refusal triggers a fresh read. An explicit false from the
+      // other client wins, without a write to that client's decision.
+      expect(archived).toBe(!['local', 'native only', 'legacy', 'revoked'].includes(outcome));
+      expect(JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!).archived).toEqual(archived ? [target.id] : []);
+      if (!mutates) {
+        expect(document.activeElement).toBe(outcome === 'other focus' ? outside : field);
+        expect(field.value).toBe('Original draft 雪');
+        expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([2, 7, 'backward']);
+      }
+    });
+
+  it.each(['Quick switcher', 'Archived command'])('starts the new browser with archived and hidden rows off even when opened above another Search (%s)', async route => {
+    const { overview, sessions } = make();
+    invoke.mockImplementation(async (name: string) => {
+      switch (name) {
+        case 'bootstrap': return snapshot({ workspace_path: here, session: local, sessions: [local] });
+        case 'get_home_overview': return overview;
+        case 'list_projects': return overview.projects;
+        case 'get_session_archives': return {};
+        case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+        case 'pending_questions': case 'pending_secret_requests': case 'list_empty_sessions': return [];
+        default: throw new Error('Unexpected IPC ' + name);
+      }
+    });
+    await act(async () => root.render(createElement(App)));
+    await key('f', { ctrlKey: true, shiftKey: true }, window);
+    const flags = () => [...host.querySelectorAll('.search-archived-toggle')].map(el => el.getAttribute('aria-pressed'));
+    await click('.search-archived-toggle');
+    await click('.search-hidden-toggle');
+    expect(flags()).toEqual(['true', 'true']);
+    if (route === 'Quick switcher') {
+      await key('o', { ctrlKey: true }, window);
+      await chooseScope('archived');
+    } else {
+      await key('k', { ctrlKey: true, shiftKey: true }, window);
+      await type('Archived sessions');
+      expect(active()?.textContent).toContain('Archived sessions');
+      await key('Enter');
+      expect(host.querySelector('.quick-switch-tabs')).toBeNull();
+    }
+    await type(sessions.at(-1)!.title);
+    await click('[data-browse-sessions]');
+    await act(async () => { await vi.advanceTimersByTimeAsync(550); });
+    expect(flags()).toEqual(['false', 'false']);
+    expect(host.querySelector<HTMLInputElement>('.search-field-input')?.value).toBe('');
+    expect(host.querySelector<HTMLSelectElement>('.search-project-select')?.value).toBe('');
+    expect(invoke.mock.calls.filter(([name, args]) => name === 'open_session_anywhere' ||
+      name === 'replay_session_archives' || (name === 'get_home_overview' && args?.anchor))).toEqual([]);
+  });
 });
 
 describe('project chat browsing in the desktop switcher', () => {

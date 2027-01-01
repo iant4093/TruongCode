@@ -10,9 +10,9 @@ import { FileUp, FolderOpen, Plus } from 'lucide-react';
 import type { HomeBoard } from '../lib/homeQuick';
 import { HomeSearch } from './HomeSearch';
 import type { HomeOverview, HomeSession, ProjectDto } from '../contract';
-import { groupSessionRecents } from '../lib/home';
+import { groupSessionRecents, hasOlderSessions } from '../lib/home';
 import { projectActivityLabel, type HomeProjectActivity } from '../lib/homeUnread';
-import { RESULT_KEYS, useResultKeys } from '../lib/sessionResultKeys';
+import { RESULT_KEYS, resultFieldBlocked, useResultKeys } from '../lib/sessionResultKeys';
 import { searchProjectOptions } from '../lib/search';
 import { namedProjects, type ProjectNames } from '../lib/projectNames';
 import { sameProjectPath } from '../lib/projects';
@@ -150,7 +150,12 @@ export function HomeView({
   const byProject = useMemo(() => recentActivity?.(groups.flatMap((group) => group.sessions)),
     [recentActivity, groups]);
   const resultKeys = useResultKeys();
-  const hasResults = groups.some(({ sessions }) => sessions.some((row) => row.id !== pendingSessionId));
+  const limited = hasOlderSessions(projects);
+  const browse = limited || sessions.length > groups.reduce((n, group) => n + group.sessions.length, 0) ||
+    (!sessions.length && !!allSessions.length && !allPending);
+  const browseDisabled = projectDisabled || pendingSessionId !== null || loading || !!error;
+  const hasResults = (browse && !browseDisabled) ||
+    groups.some(({ sessions }) => sessions.some((row) => row.id !== pendingSessionId));
   const initialLoading = loading && overview === null;
 
   return (
@@ -313,7 +318,9 @@ export function HomeView({
               <h2 id="home-recents-title" className="sr-only">
                 Recent sessions
               </h2>
-              {allSessions.length === 0 || allPending ? (
+              {limited && !sessions.length ? (
+                <p className="home-empty">No recent sessions shown. Older sessions are available in Search.</p>
+              ) : allSessions.length === 0 || allPending ? (
                 <p className="home-empty">No sessions yet.</p>
               ) : sessions.length === 0 ? (
                 <p className="home-empty">
@@ -351,6 +358,13 @@ export function HomeView({
                     </div>
                   </div>
                 ))
+              )}
+              {browse && (
+                <button className="button button-quiet" type="button" data-result-item="" aria-keyshortcuts={RESULT_KEYS}
+                  disabled={browseDisabled}
+                  onClick={(event) => { if (!resultFieldBlocked(event.currentTarget)) onSearch(''); }}>
+                  View all sessions
+                </button>
               )}
             </section>
           </div>

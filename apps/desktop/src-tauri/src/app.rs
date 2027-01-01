@@ -159,11 +159,12 @@ use crate::dto::{
     project_name, reasoning_variants, CommandOverridesDto, ComposerCommand, ComposerMcpPrompt,
     ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, ContextPolicyDto, CustomAgentInputDto,
     CustomAgentSettingDto, CustomCommandInputDto, CustomSkillInputDto, EnvSecretDto,
-    EnvSecretInputDto, EnvSecretsOverview, HomeOverview, HomeSessionDto, McpAuthStatusDto,
-    McpPromptMessageDto, McpPromptResultDto, MessageDto, ModelDto, MoveTargetGroup, MoveTargetKind,
-    MoveTargetLocation, MoveTargets, ProjectDto, ReasoningVariantDto, SendPromptResult,
-    SessionDetail, SessionDto, SessionExport, SettingsOverview, SteerPromptResult, UndoResult,
-    WebsearchTestHitDto, WebsearchTestResultDto, WorkspaceSnapshot,
+    EnvSecretInputDto, EnvSecretsOverview, HomeOverview, HomePage, HomePageAnchor, HomeSessionDto,
+    McpAuthStatusDto, McpPromptMessageDto, McpPromptResultDto, MessageDto, ModelDto,
+    MoveTargetGroup, MoveTargetKind, MoveTargetLocation, MoveTargets, ProjectDto,
+    ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
+    SettingsOverview, SteerPromptResult, UndoResult, WebsearchTestHitDto, WebsearchTestResultDto,
+    WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
@@ -5139,6 +5140,7 @@ impl AppRuntime {
         expected_workspace: &str,
         owners: &[(Uuid, String, i64)],
         archived: bool,
+        legacy: bool,
     ) -> Result<bool, String> {
         {
             let state = self.inner.lock().await;
@@ -5151,11 +5153,20 @@ impl AppRuntime {
             }) else {
                 return Ok(false);
             };
-            if !runtime
-                .repository
-                .replay_session_archives(owners, archived)
-                .map_err(|_| "Cannot save archive changes.")?
-            {
+            let saved = if legacy {
+                let [(id, workspace, created_at)] = owners else {
+                    return Ok(false);
+                };
+                if archived {
+                    return Ok(false);
+                }
+                runtime
+                    .repository
+                    .restore_legacy_archive(*id, workspace, *created_at)
+            } else {
+                runtime.repository.replay_session_archives(owners, archived)
+            };
+            if !saved.map_err(|_| "Cannot save archive changes.")? {
                 return Ok(false);
             }
         }
@@ -5198,11 +5209,37 @@ impl AppRuntime {
         &self,
         workspace: Option<&str>,
     ) -> Result<HomeOverview, String> {
+        self.home_overview_page(workspace, None).await
+    }
+
+    pub(crate) async fn home_overview_page(
+        &self,
+        workspace: Option<&str>,
+        anchor: Option<&HomePageAnchor>,
+    ) -> Result<HomeOverview, String> {
+        if anchor
+            .is_some_and(|a| !a.offset.is_multiple_of(HOME_SESSION_LIMIT) || a.stamp.len() != 16)
+        {
+            return Err(HOME_PAGE_CHANGED.into());
+        }
         let runtime = self.require_runtime().await?;
         let rows = self.history_rows(&runtime).await?;
-        let mut overview = home_overview_for(&runtime, workspace, rows)?;
-        overview.running_session_ids = self.inner.lock().await.running_session_ids();
-        if workspace.is_some() && !overview.running_session_ids.is_empty() {
+        let mut overview = home_overview_for(&runtime, workspace, rows, anchor)?;
+        let state = self.inner.lock().await;
+        if anchor.is_some()
+            && (state.retired
+                || state.transitioning
+                || state.display_switching
+                || state
+                    .runtime
+                    .as_ref()
+                    .is_none_or(|owner| !Arc::ptr_eq(owner, &runtime)))
+        {
+            return Err(HOME_PAGE_CHANGED.into());
+        }
+        overview.running_session_ids = state.running_session_ids();
+        drop(state);
+        if (workspace.is_some() || anchor.is_some()) && !overview.running_session_ids.is_empty() {
             let listed: BTreeSet<String> = overview
                 .sessions
                 .iter()
@@ -5376,6 +5413,28 @@ impl AppRuntime {
     ) -> Result<WorkspaceSnapshot, String> {
         let id = parse_session_id(session_id)?;
         self.switch_display(id, DisplayTarget::Any).await?;
+        self.snapshot().await
+    }
+
+    /// Select only the reviewed archive. Restoring remains a separate
+    /// conditional write after the client has accepted the new display.
+    pub(crate) async fn open_archived_session(
+        &self,
+        session_id: &str,
+        workspace: &str,
+        created_at: i64,
+        legacy: bool,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let id = parse_session_id(session_id)?;
+        self.switch_display(
+            id,
+            DisplayTarget::Archived {
+                workspace,
+                created_at,
+                legacy,
+            },
+        )
+        .await?;
         self.snapshot().await
     }
 
@@ -11943,7 +12002,15 @@ const FORK_UNAVAILABLE: &str = "These chats are no longer linked in this workspa
 enum DisplayTarget<'a> {
     Any,
     Fork(ForkLink<'a>),
-    Closed { workspace: &'a str, created_at: i64 },
+    Closed {
+        workspace: &'a str,
+        created_at: i64,
+    },
+    Archived {
+        workspace: &'a str,
+        created_at: i64,
+        legacy: bool,
+    },
 }
 
 impl DisplayTarget<'_> {
@@ -11956,6 +12023,23 @@ impl DisplayTarget<'_> {
         match self {
             Self::Fork(edge) if !edge.current(state, runtime, session) => {
                 Err(FORK_UNAVAILABLE.to_owned())
+            }
+            Self::Archived {
+                workspace,
+                created_at,
+                legacy,
+            } => {
+                if session.parent_id.is_some()
+                    || session.workspace_path != *workspace
+                    || session.created_at != *created_at
+                    || !runtime
+                        .repository
+                        .matches_archived_owner(session.id, workspace, *created_at, *legacy)
+                        .map_err(|_| "Cannot verify archived chats.".to_owned())?
+                {
+                    return Err("The archived chat has moved or changed.".to_owned());
+                }
+                Ok(())
             }
             Self::Closed {
                 workspace,
@@ -12154,14 +12238,22 @@ fn visible_history(
     Ok((projects, sessions))
 }
 
-/// Newest top-level sessions across the visible projects, capped after
-/// applying the optional project filter. Never load messages for this view.
-fn home_overview_for(
-    runtime: &Runtime,
+const HOME_PAGE_CHANGED: &str = "Recent sessions changed. Refresh the list and try again.";
+
+/// A page can be revisited only while the visible, ordered metadata is
+/// unchanged. This uses the same process-local strategy as session search,
+/// without retaining any rows or returning profile paths to the webview.
+pub(crate) fn order_home_sessions(
+    owner: &str,
+    database: &Path,
     workspace: Option<&str>,
-    rows: Vec<SessionRecord>,
-) -> Result<HomeOverview, String> {
-    let (projects, mut sessions) = visible_history(runtime, workspace, rows)?;
+    sessions: &mut [SessionRecord],
+    anchor: Option<&HomePageAnchor>,
+) -> Result<Option<HomePage>, String> {
+    use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+    use std::sync::LazyLock;
+    static STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
     sessions.sort_by(|left, right| {
         right
             .updated_at
@@ -12169,13 +12261,95 @@ fn home_overview_for(
             .then_with(|| right.created_at.cmp(&left.created_at))
             .then_with(|| left.id.cmp(&right.id))
     });
+    if sessions.len() <= HOME_SESSION_LIMIT {
+        return if anchor.is_none() {
+            Ok(None)
+        } else {
+            Err(HOME_PAGE_CHANGED.into())
+        };
+    }
+    let offset = anchor.map_or(0, |a| a.offset);
+    let project = sessions[0].workspace_path.as_str();
+    // A single project can fill the global page. Give that exact project
+    // its own continuation without making the client fetch page one twice.
+    let uniform = workspace.is_none()
+        && offset == 0
+        && sessions[..HOME_SESSION_LIMIT]
+            .iter()
+            .all(|row| row.workspace_path == project);
+    let mut unique = std::collections::HashSet::with_capacity(sessions.len());
+    let mut state = STATE.build_hasher();
+    let mut project_state = STATE.build_hasher();
+    let mut project_count = 0;
+    for row in sessions.iter() {
+        if row.id.is_nil() || !unique.insert(row.id) {
+            return Err(HOME_PAGE_CHANGED.into());
+        }
+        let metadata = (
+            row.id,
+            &row.workspace_path,
+            row.created_at,
+            row.updated_at,
+            &row.title,
+            row.mode,
+            &row.model_id,
+        );
+        metadata.hash(&mut state);
+        if uniform && row.workspace_path == project {
+            metadata.hash(&mut project_state);
+            project_count += 1;
+        }
+    }
+    let destination_for = |workspace: Option<&str>, fingerprint, offset| HomePageAnchor {
+        offset,
+        stamp: format!(
+            "{:016x}",
+            STATE.hash_one((owner, database, workspace, fingerprint, offset))
+        ),
+    };
+    let destination = |offset| destination_for(workspace, state.finish(), offset);
+    let current = destination(offset);
+    if offset >= sessions.len() || anchor.is_some_and(|a| *a != current) {
+        return Err(HOME_PAGE_CHANGED.into());
+    }
+    Ok(Some(HomePage {
+        offset,
+        stamp: current.stamp,
+        project_older: (project_count > HOME_SESSION_LIMIT)
+            .then(|| destination_for(Some(project), project_state.finish(), HOME_SESSION_LIMIT)),
+        newer: offset.checked_sub(HOME_SESSION_LIMIT).map(destination),
+        older: offset
+            .checked_add(HOME_SESSION_LIMIT)
+            .filter(|next| *next < sessions.len())
+            .map(destination),
+    }))
+}
+
+/// Newest top-level sessions across the visible projects, capped after
+/// applying the optional project filter. Never load messages for this view.
+fn home_overview_for(
+    runtime: &Runtime,
+    workspace: Option<&str>,
+    rows: Vec<SessionRecord>,
+    anchor: Option<&HomePageAnchor>,
+) -> Result<HomeOverview, String> {
+    let (projects, mut sessions) = visible_history(runtime, workspace, rows)?;
+    let page = order_home_sessions(
+        &runtime.workspace_key,
+        &runtime.db_path,
+        workspace,
+        &mut sessions,
+        anchor,
+    )?;
     let recent = sessions
         .iter()
+        .skip(page.as_ref().map_or(0, |p| p.offset))
         .take(HOME_SESSION_LIMIT)
         .map(HomeSessionDto::from)
         .collect();
     Ok(HomeOverview {
         workspace_path: runtime.workspace_key.clone(),
+        page,
         projects,
         sessions: recent,
         running_session_ids: Vec::new(),

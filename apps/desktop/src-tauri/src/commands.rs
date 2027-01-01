@@ -835,10 +835,16 @@ pub async fn replay_session_archives(
     expected_workspace: String,
     owners: Vec<(uuid::Uuid, String, i64)>,
     archived: bool,
+    expected_archived: Option<String>,
 ) -> Result<bool, String> {
+    let legacy = match expected_archived.as_deref() {
+        None => false,
+        Some("legacy") => true,
+        Some(_) => return Err("Invalid archive review.".to_owned()),
+    };
     state
         .inner()
-        .replay_session_archives(&expected_workspace, &owners, archived)
+        .replay_session_archives(&expected_workspace, &owners, archived, legacy)
         .await
 }
 
@@ -1840,10 +1846,11 @@ pub(crate) async fn cancel_opencode_import(
 pub async fn get_home_overview(
     state: State<'_, Arc<AppRuntime>>,
     workspace: Option<String>,
+    anchor: Option<crate::dto::HomePageAnchor>,
 ) -> Result<HomeOverview, String> {
     state
         .inner()
-        .home_overview_scoped(workspace.as_deref())
+        .home_overview_page(workspace.as_deref(), anchor.as_ref())
         .await
 }
 
@@ -1863,7 +1870,22 @@ pub async fn open_session_anywhere(
     session_id: String,
     expected_workspace: Option<String>,
     expected_created_at: Option<i64>,
+    expected_archived: Option<serde_json::Value>,
 ) -> Result<WorkspaceSnapshot, String> {
+    if let Some(source) = expected_archived {
+        let (Some(workspace), Some(created_at)) = (expected_workspace, expected_created_at) else {
+            return Err("The archived chat identity is incomplete.".to_owned());
+        };
+        let legacy = match source {
+            serde_json::Value::Bool(true) => false,
+            serde_json::Value::String(value) if value == "legacy" => true,
+            _ => return Err("Invalid archive review.".to_owned()),
+        };
+        return state
+            .inner()
+            .open_archived_session(&session_id, &workspace, created_at, legacy)
+            .await;
+    }
     match (expected_workspace, expected_created_at) {
         (None, None) => state.inner().open_session_anywhere(&session_id).await,
         (Some(workspace), Some(created_at)) => {

@@ -788,6 +788,123 @@ describe('a project outside the Home recents limit', () => {
   });
 });
 
+describe('reviewed recent session pages', () => {
+  const rows = Array.from({ length: 201 }, (_, i) => ({
+    ...session({ id: String(60000000 + i) + '-1111-4111-8111-111111111111', title: 'Row ' + (i + 1) }),
+    workspace_path: here,
+  }));
+  const first = { offset: 0, stamp: 'a'.repeat(16) };
+  const next = { offset: 200, stamp: 'b'.repeat(16) };
+  const scoped = { offset: 200, stamp: 'c'.repeat(16) };
+  const last = rows.at(-1)!;
+  const listing = [{ ...projects[0]!, session_count: 201 }];
+  const source = { projects: listing, workspace_path: here, sessions: rows.slice(0, 200),
+    page: { ...first, older: next, project_older: scoped } };
+  const tail = { projects: listing, workspace_path: here, sessions: [last], page: { ...next, newer: first } };
+  const props = { projects: listing, historyOverview: source, sessions: source.sessions,
+    historyBoard: { workspacePath: here, sessions: rows, activeSession: rows[0]! } };
+  const older = '[data-recent-page="older"]';
+  const newer = '[data-recent-page="newer"]';
+  const hidden = source.sessions.map(row => row.id);
+  const status = () => document.querySelector('.search-summary')?.textContent;
+
+  it('keeps Older reachable through an archived first page and Newer through an empty last page', async () => {
+    const visibility = { archivedIds: hidden, hiddenIds: [last.id] };
+    const open = vi.fn();
+    await show({ ...props, ...visibility, onOpenSession: open });
+    expect(status()).toBe('0 sessions · page 1 of 2');
+    expect(titles()).toEqual([]);
+    expect(invoke).not.toHaveBeenCalled();
+    await key(query(), 'ArrowDown', {});
+    expect(document.activeElement).toBe(document.querySelector(older));
+    invoke.mockResolvedValueOnce(tail);
+    await click(older);
+    expect(document.activeElement).toBe(query());
+    expect(status()).toBe('0 sessions · page 2 of 2');
+    expect(document.body.textContent).not.toContain(last.title);
+    await click('.search-hidden-toggle');
+    expect(titles()).toEqual([last.title]);
+    await click('.session-result-row');
+    expect(open).toHaveBeenCalledWith(last, expect.any(Function));
+    const valid = open.mock.calls[0]![1];
+    expect(valid()).toBe(true);
+    invoke.mockResolvedValueOnce(source);
+    await click(newer);
+    expect(valid()).toBe(false);
+    expect(status()).toBe('0 sessions · page 1 of 2');
+    expect(invoke.mock.calls).toEqual([
+      ['get_home_overview', { anchor: next }], ['get_home_overview', { anchor: first }],
+    ]);
+  });
+
+  it('uses the distinct project anchor without re-reading the global page, then focuses a visible result', async () => {
+    await show({ ...props, initialWorkspace: here });
+    expect(invoke).not.toHaveBeenCalled();
+    invoke.mockResolvedValueOnce({ ...tail, page: { ...scoped, newer: { ...first, stamp: 'd'.repeat(16) } } });
+    await click(older);
+    expect(invoke.mock.calls).toEqual([['get_home_overview', { workspace: here, anchor: scoped }]]);
+    expect(titles()).toEqual([last.title]);
+    expect(document.activeElement).toBe(document.querySelector('.session-result-row'));
+    await change('');
+    expect(status()).toBe('200 sessions · page 1 of 2');
+    expect(titles()).not.toContain(last.title);
+  });
+
+  it('ignores modified actions and releases a pending delivery on Escape, blur, replacement and a new query', async () => {
+    let visit = props;
+    await show(visit);
+    const button = document.querySelector<HTMLButtonElement>(older)!;
+    await act(async () => {
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true }));
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+    });
+    for (const init of [{ repeat: true }, { isComposing: true }, { shiftKey: true }]) {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init });
+      await act(async () => { button.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(invoke).not.toHaveBeenCalled();
+    for (const action of ['escape', 'blur', 'owner', 'query']) {
+      let finish!: () => void;
+      invoke.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(tail); }));
+      await click(older);
+      expect(document.querySelector(older)?.textContent).toContain('Cancel');
+      if (action === 'escape') await key(document.activeElement!, 'Escape', {});
+      if (action === 'blur') await act(async () => { query().focus(); });
+      if (action === 'owner') {
+        visit = { ...props, historyOverview: { ...source } };
+        await show(visit);
+      }
+      if (action === 'query') await show({ ...visit, initialQuery: 'n', focusSignal: 2 });
+      await act(async () => finish());
+      expect(titles()).not.toContain(last.title);
+      if (action !== 'query') expect(status()).toBe('200 sessions · page 1 of 2');
+    }
+    expect(query().value).toBe('n');
+    expect(invoke.mock.calls).toEqual(Array(4).fill(['get_home_overview', { anchor: next }]));
+  });
+
+  it('leaves prior results usable on failed or mismatched receipts and only refreshes on request', async () => {
+    const refresh = vi.fn();
+    await show({ ...props, hiddenEmptyIds: hidden, onRetry: refresh });
+    expect(titles()).toEqual([]);
+    invoke.mockRejectedValueOnce(new Error('private host details'))
+      .mockResolvedValueOnce({ ...tail, workspace_path: other });
+    for (let i = 0; i < 2; i++) {
+      await click(older);
+      expect(status()).toBe('0 sessions · page 1 of 2');
+      expect(document.body.textContent).not.toContain('private host details');
+      expect(document.body.textContent).not.toContain(last.title);
+      expect(document.querySelector('.search-more')?.textContent).toContain('Could not load this page');
+    }
+    expect(refresh).not.toHaveBeenCalled();
+    await click('[data-recent-page="refresh"]');
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(query());
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('pinned local sessions outside the recent history page', () => {
   const recent = Array.from({ length: 200 }, (_, i) => ({
     ...session({ id: String(30000000 + i) + '-1111-4111-8111-111111111111', title: 'Chat ' + i }),
@@ -801,6 +918,26 @@ describe('pinned local sessions outside the recent history page', () => {
     historyBoard: { workspacePath: here, sessions: [local], activeSession: local },
   };
   const summary = () => document.querySelector('.search-summary')?.textContent;
+
+  it('qualifies global and project empty states when only the newest primary rows are archived', async () => {
+    const covered = { ...props, pinnedIds: [], olderPins: [], archivedIds: recent.map(row => row.id) };
+    await show(covered);
+    const check = () => {
+      expect(titles()).toEqual([]);
+      expect(summary()).toContain('0 sessions · most recent 200');
+      expect(document.querySelector('.search-no-results-title')?.textContent).toBe('No recent sessions shown');
+      const description = document.getElementById(query().getAttribute('aria-describedby')!);
+      expect(description?.textContent).toContain('most recent 200');
+      expect(document.body.textContent).not.toContain('All sessions archived');
+      expect(document.body.textContent).not.toContain(recent[0]!.title);
+    };
+    check();
+    await change(here);
+    check();
+    await click('.search-archived-toggle');
+    expect(titles()).toHaveLength(200);
+    expect(invoke).not.toHaveBeenCalled();
+  });
 
   it('keeps all 200 native results, counts an older pin once and never leaks it to another project', async () => {
     await show(props);

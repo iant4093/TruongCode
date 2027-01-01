@@ -126,6 +126,31 @@ pub struct ClosedChatOwner {
     pub created_at: i64,
 }
 
+/// A destination in one reviewed, ordered list of primary sessions.
+/// The stamp is process-local and grants no access to another history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomePageAnchor {
+    pub offset: usize,
+    pub stamp: String,
+}
+
+/// Adjacent metadata pages, present only for histories with more than 200 roots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomePage {
+    pub offset: usize,
+    /// A continuation reply must match the requested destination exactly.
+    pub stamp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newer: Option<HomePageAnchor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub older: Option<HomePageAnchor>,
+    /// Scoped continuation when this global first page is also the complete
+    /// first page of one project. Never valid for global navigation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_older: Option<HomePageAnchor>,
+}
+
 /// Home overview returned by `get_home_overview`.
 ///
 /// Without a scope, projects follow the same grouping and order as
@@ -139,6 +164,9 @@ pub struct HomeOverview {
     pub projects: Vec<ProjectDto>,
     /// Recent top-level sessions across the listed projects, newest first.
     pub sessions: Vec<HomeSessionDto>,
+    /// Navigation applies before archive and hidden filters, like the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<HomePage>,
     /// Running sessions across all projects, restricted to the returned
     /// session rows for a scoped lookup. Empty when idle.
     #[serde(default)]
@@ -2252,6 +2280,7 @@ mod tests {
             })
         );
         let overview = HomeOverview {
+            page: None,
             workspace_path: "/work/demo".to_owned(),
             projects: vec![ProjectDto {
                 path: "/work/demo".to_owned(),

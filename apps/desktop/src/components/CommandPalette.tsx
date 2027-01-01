@@ -86,7 +86,7 @@ import {
 import { pickerAliases } from '../lib/pickerNavigation';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
 import type { HomeOverview, HomeSession, WorkspaceFileMatch } from '../contract';
-import { useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
+import { partialArchiveHistory, useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
 import { paletteWorktrees, type CheckoutResult, type PaletteCheckouts } from '../lib/paletteWorktrees';
 import { PaletteWorktrees } from './PaletteWorktrees';
 import { projectChoices, projectInput, projectOptions, projectToken, type ProjectInput } from '../lib/quickProject';
@@ -121,7 +121,7 @@ import { fileQueryPosition, fileQueryTarget } from '../lib/files';
 import { exactFileRows, fullFileQuery } from '../lib/fileQueryPath';
 import { validFileResults } from '../lib/fileFilterNavigation';
 import type { SettingHit } from '../lib/settingsSearch';
-import { homeSessionProject, homeSessionTitle } from '../lib/home';
+import { HOME_SESSION_LIMIT, homeSessionProject, homeSessionTitle } from '../lib/home';
 import { parseSessionReference } from '../lib/sessionReference';
 import { parseSessionMention } from '../lib/sessionMentions';
 import type { ClosedHit } from '../lib/closedTabs';
@@ -326,6 +326,7 @@ export function CommandPalette({
   checkouts,
   inventory,
   onPickProjectChat,
+  onBrowseSessions,
   onPickArchived,
   onUnarchive,
   archiveBlocked,
@@ -352,6 +353,7 @@ export function CommandPalette({
   checkouts?: PaletteCheckouts;
   inventory?: PaletteInventory;
   onPickProjectChat?: (row: HomeSession, source: HomeOverview) => void;
+  onBrowseSessions?: (path: string | null, source: HomeOverview) => void;
   onPickArchived?: (row: HomeSession, source: HomeOverview) => void;
   onUnarchive?: (row: HomeSession, source: HomeOverview, current: () => boolean) => Promise<boolean>;
   archiveBlocked?: string;
@@ -385,16 +387,19 @@ export function CommandPalette({
   const [typedBy, setTypedBy] = useState(fileOwner);
   const [activeKey, setActiveKey] = useState<PaletteSelection>(() => returning ? quickMessageKey(returning) : null);
   const pointer = useRef<{ x: number; y: number } | null>(null);
-  const [drill, setDrill] = useState<ProjectDrill | null>(null);
+  const [drill, setDrill] = useState<ProjectDrill & {
+    project: SidebarProject; source?: HomeOverview; visit: object;
+  } | null>(null);
   const [trees, setTrees] = useState<{
     saved: ProjectInput; key: string; path: string; name: string; owner: object; generation: number;
     initial: Promise<CheckoutResult>;
   } | null>(null);
   const [retry, setRetry] = useState(0);
   const [scope, setScope] = useState<QuickScope | null>(null);
+  const [archiveVisit, setArchiveVisit] = useState<object | null>(mode === 'archived' ? owner : null);
   const restore = useRef<ProjectInput | null>(null);
   const [selection, setFilter] = useState<{
-    project: SidebarProject; source: HomeOverview; owner?: string; createdAt?: number;
+    project: SidebarProject; source: HomeOverview; owner?: string; createdAt?: number; visit: object;
   } | null>(null);
   const filter = selection?.project ?? null;
   const [pick, setPick] = useState<{ saved: ProjectInput; key: PaletteSelection } | null>(null);
@@ -444,9 +449,11 @@ export function CommandPalette({
   const commandsOnly = !drill && prefix && (mode === 'all' || (switcher && selected === 'commands'));
   const currentMode = mode === 'quick' ? selected : commandsOnly ? 'commands' : mode;
   const restoreChat = switcher && selected === 'archived';
+  const archiveList = restoreChat || mode === 'archived';
+  const checkedArchive = restoreChat || (mode === 'archived' && !!inventory);
   const canFilter = switcher && selected !== 'commands' && selected !== 'projects';
-  const choices = useMemo(() => canFilter || checkouts ? projectChoices(inventory, projects) : [],
-    [canFilter, !!checkouts, inventory, projects]);
+  const choices = useMemo(() => canFilter || checkouts || drill ? projectChoices(inventory, projects) : [],
+    [canFilter, !!checkouts, drill, inventory, projects]);
   const filterProjects = useMemo(() => choices.map(({ project }) => project), [choices]);
   const reserved = canFilter && /(?:^|\s)project:/i.test(query);
   const inline = reserved && !pick ? projectToken(query, caret, text =>
@@ -457,8 +464,10 @@ export function CommandPalette({
   const selectedProject = canFilter && !picker ? filter : null;
   const project = drill ?? selectedProject;
   const verifySelection = !project && !picker && (restoreChat || (switcher && selected === 'sessions'));
-  const scoped = useQuickSwitchRows(verifySelection, restoreChat, restoreChat ? archived : sessions, inventory,
-    projectBlocked || (restoreChat ? archiveBlocked : undefined));
+  const staleArchive = checkedArchive && (archiveVisit !== owner || (mode === 'archived' && !fileOwner));
+  const scoped = useQuickSwitchRows(verifySelection || (checkedArchive && !switcher), archiveList,
+    archiveList ? archived : sessions, inventory, projectBlocked ||
+    (staleArchive ? 'The chat changed. Reopen Archived sessions.' : archiveList ? archiveBlocked : undefined));
 
   function chooseScope(next: QuickScope) {
     if (!switcher || composing.current) return;
@@ -466,6 +475,7 @@ export function CommandPalette({
     if (!input) return;
     const { selectionStart, selectionEnd, selectionDirection } = input;
     setScope(next === 'quick' && !prefix ? null : next);
+    setArchiveVisit(next === 'archived' ? owner : null);
     if (pick) {
       finishFilter(pick.saved, null);
       return;
@@ -481,6 +491,28 @@ export function CommandPalette({
     : !choices.some((item) => item.project.path === project.path && item.project.name === selectedProject?.name)));
   const chats = useProjectChats(inventory, project, blocked, retry, query, pinnedIds,
     selectedProject ? { archived: restoreChat, rows: restoreChat ? archived : sessions } : undefined);
+  // The project was chosen by the user. Recheck its exact path, name,
+  // inventory and original visit before offering a separate Search view.
+  const selectedScope = drill ?? (selectedProject && selection);
+  // The standalone command and Quick tab share the same incomplete list.
+  // Keep their distinct restore actions and only share the route to Search.
+  const partialArchive = useMemo(() => archiveList && !picker && partialArchiveHistory(inventory, selectedProject?.path),
+    [archiveList, picker, inventory, selectedProject]);
+  const allowBrowse = onBrowseSessions && fileOwner && !blocked && !projectBlocked && !archiveBlocked &&
+    !chats.loading && !chats.error && !chats.unavailable && !scoped.status &&
+    (archiveList ? partialArchive && archiveVisit === owner : chats.truncated);
+  // Only an explicitly chosen, unfiltered Archived list can offer global
+  // Search. A stale or missing project never broadens to all projects.
+  const browsePath = !allowBrowse ? undefined : !selectedScope ? (partialArchive ? null : undefined) :
+    selectedScope.visit === fileOwner && selectedScope.source === inventory?.source &&
+    selectedScope.project.path !== workspacePath && !selectedScope.project.isCurrent &&
+    choices.some(({ project }) => project.path === selectedScope.project.path && !project.isCurrent &&
+      project.name === selectedScope.project.name) ? selectedScope.project.path : undefined;
+  const browseHistory = useMemo(() => browsePath !== undefined && inventory?.source
+    ? { path: browsePath, source: inventory.source, query, owner, restoreChat } : null,
+    [browsePath, inventory?.source, query, owner, restoreChat]);
+  const browsePress = useRef<typeof browseHistory>(null);
+  const cycleControls = canBrowse || !!drill || switcher || !!browseHistory;
   const display = picker ? {
     title: 'Filter by project', hint: 'Filter by project name or folder', empty: 'Type a folder path to distinguish projects.',
   } : project ? {
@@ -566,12 +598,12 @@ export function CommandPalette({
         trimmedQuery,
         pinnedIds,
         !fileQuery ? [] : full ? exactFileRows(full, fileResults) : fileResults,
-        { mode: currentMode, directFile, projects, projectBlocked, archived: restoreChat ? scoped.filtered : archived,
+        { mode: currentMode, directFile, projects, projectBlocked, archived: checkedArchive ? scoped.filtered : archived,
           recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory, verifySelection, showQuickActions },
       ),
     [options, chats.results, commands, sessions, pinnedIds, trimmedQuery, fileQuery, full, directFile, fileResults, currentMode, projects, projectBlocked,
       archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory,
-      verifySelection, scoped.filtered, restoreChat, showQuickActions],
+      verifySelection, scoped.filtered, checkedArchive, showQuickActions],
   );
   // Keep every existing row in place as message results arrive. A return
   // restores just the query and exact key and always requests fresh hits.
@@ -649,6 +681,7 @@ export function CommandPalette({
   const pendingArchive = useRef(false);
   const liveArchive = useRef<ArchiveChoice | null>(null);
   const pressedArchive = useRef<ArchiveChoice | false | null>(null);
+  const pressedRestore = useRef<{ entry: PaletteEntry; source?: HomeOverview; query: string } | false | null>(null);
   const archiveButtonPress = useRef<ArchiveChoice | null>(null);
   const choice = archivePick && archivePick.generation === generation && activeIndex === archivePick.index &&
     activeEntry?.kind === 'session' && activeEntry.session === archivePick.row && activeEntry.session.title === archivePick.title &&
@@ -733,6 +766,7 @@ export function CommandPalette({
     if (!input || !canBrowse || drill || entry.disabledReason || composing.current) return;
     setDrill({
       path: entry.project.path, query, key: paletteEntryKey(entry),
+      project: entry.project, source: inventory?.source, visit: owner,
       start: input.selectionStart ?? 0, end: input.selectionEnd ?? 0, direction: input.selectionDirection ?? 'none',
     });
     setQuery('');
@@ -774,7 +808,7 @@ export function CommandPalette({
   // Browse and Back are real controls. Tab moves focus around the dialog,
   // including the clear / retry actions, with Escape available from each.
   function panelKey(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (event.defaultPrevented || (!canBrowse && !drill && !switcher) || composing.current || event.nativeEvent.isComposing ||
+    if (event.defaultPrevented || !cycleControls || composing.current || event.nativeEvent.isComposing ||
         event.keyCode === 229) return;
     if (canFilter && (pickerKeymap ? resolveKeymapAction(event, pickerKeymap) === 'openProject'
       : chordFromEvent(event, mac) === 'Mod+O')) {
@@ -833,10 +867,13 @@ export function CommandPalette({
   function execute(entry: PaletteEntry | undefined) {
     if (composing.current || !entry || inputRef.current?.value !== query || !isPaletteEntrySelectable(entry)) return;
     if (restoreChat && pendingArchive.current) return;
+    if (checkedArchive && entry.kind === 'session' && (staleArchive || scoped.status || projectBlocked || archiveBlocked ||
+        !inventory?.source || !entries.includes(entry) || !inputRef.current?.isConnected || document.hidden ||
+        inputRef.current.closest('[hidden],[inert],[aria-hidden="true"]') || !optionVisible(entry))) return;
     if (entry.kind === 'filter') {
       if (!picker || !entries.includes(entry)) return;
       setFilter(entry.project && inventory?.source ? {
-        project: entry.project, source: inventory.source,
+        project: entry.project, source: inventory.source, visit: owner,
         owner: inventory.board.activeSession?.id, createdAt: inventory.board.activeSession?.created_at,
       } : null);
       finishFilter(picker.saved, null);
@@ -1003,7 +1040,7 @@ export function CommandPalette({
         return;
       }
       case 'Tab': {
-        if (canBrowse || drill || switcher) return;
+        if (cycleControls) return;
         // Other palette modes keep their existing input-only focus.
         event.preventDefault();
         inputRef.current?.focus();
@@ -1033,7 +1070,8 @@ export function CommandPalette({
       currentMode === 'quick' || currentMode === 'projects' ? 'Actions' : 'Commands',
     project: currentMode === 'projects' || trimmedQuery ? 'Projects' : 'Recent projects',
     file: fileQuery ? 'Files' : 'Recent files',
-    session: project && !restoreChat ? (chats.truncated ? 'Most recent 200 chats' : 'Recent chats')
+    session: chats.localSearch ? (chats.limited ? 'First 200 matches' : 'Matching chats')
+      : project && !restoreChat ? (chats.truncated ? 'Most recent 200 chats' : 'Recent chats')
       : restoreChat ? 'Choose a session to restore and open' : currentMode === 'archived' ? 'Archived sessions' : 'Recent sessions',
   };
 
@@ -1219,8 +1257,14 @@ export function CommandPalette({
     return (
       <div key={requestedId ? selectionKey(entry) : key} {...common} title={`${title} — ${match}${session.workspace_path} · ${relative}`}
         aria-description={archiveBar ? 'Enter to restore and open. Shift Enter to unarchive without opening.' : undefined}
+        onMouseDown={checkedArchive ? event => event.preventDefault() : undefined}
         onPointerDown={event => {
           pressedArchive.current = null;
+          if (checkedArchive) {
+            pressedRestore.current = event.button || event.ctrlKey || event.metaKey || event.altKey ||
+              event.shiftKey || composing.current || !optionVisible(entry) ? false :
+              { entry, source: inventory?.source, query };
+          }
           // A second click may start while saving and finish after the row
           // was removed. Neither move focus nor open its replacement.
           if (archiveBar && pendingArchive.current) {
@@ -1235,15 +1279,23 @@ export function CommandPalette({
           event.preventDefault();
           pressedArchive.current = activate(entries.indexOf(entry)) ?? false;
         }}
-        onPointerCancel={() => { if (archiveBar) pressedArchive.current = false; }}
+        onPointerCancel={() => {
+          if (archiveBar) pressedArchive.current = false;
+          if (checkedArchive) pressedRestore.current = false;
+        }}
         onClick={event => {
           const pressed = pressedArchive.current;
           pressedArchive.current = null;
+          const restore = pressedRestore.current;
+          pressedRestore.current = null;
           if (pressed !== null || (archiveBar && event.shiftKey)) {
             if (pressed && pressed === choice && entry === activeEntry && event.shiftKey && !event.ctrlKey &&
                 !event.altKey && !event.metaKey && !event.button && event.detail <= 1) void unarchive();
             return;
           }
+          if (checkedArchive && (event.button || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey ||
+              event.detail > 1 || ((event.detail || restore !== null) &&
+                (!restore || restore.entry !== entry || restore.source !== inventory?.source || restore.query !== query)))) return;
           execute(entry);
         }}>
         <span className="palette-row-icon" aria-hidden="true"><MessageSquare size={15} strokeWidth={1.7} /></span>
@@ -1326,6 +1378,9 @@ export function CommandPalette({
                 'Type two or more characters to search saved messages in this project.',
               sections.length > 1 && (mac ? 'Option' : 'Alt') + ' and Up or Down jump between sections.',
               drill && 'Backspace in an empty search returns to projects.',
+              browseHistory && (partialArchive
+                ? 'Tab to Browse all sessions. In Search, use Show archived and Older sessions.'
+                : 'Only the latest 200 chats are listed. Tab to Browse all sessions for older chats.'),
             ].filter(Boolean).join(' ') || undefined}
             aria-expanded="true"
             aria-autocomplete="list"
@@ -1435,6 +1490,8 @@ export function CommandPalette({
             <div className="palette-empty" role="status">
               <p className="palette-empty-title">{picker && inventory?.loading ? 'Checking projects…'
                 : picker && inventory?.error ? 'Could not verify these projects.'
+                : partialArchive ? (filtered ? 'No matches in this list' : 'No archived sessions in this list')
+                : browseHistory && filtered ? 'No matches in recent chats'
                 : project && !restoreChat && !filtered ? 'No visible recent chats'
                 : restoreChat && !filtered ? 'No archived sessions'
                 : currentMode === 'closed' && !filtered
@@ -1483,7 +1540,40 @@ export function CommandPalette({
         </div>
         </div>
 
-        {archiveBar ? (
+        {browseHistory && (
+          <div className="palette-footer palette-steps palette-archive-actions">
+            <span role="status">{partialArchive ? 'Older chats may be missing. Use Show archived in Search.'
+              : 'Only the latest ' + HOME_SESSION_LIMIT + ' chats are listed.'}</span>
+            <button type="button" className="button" data-browse-sessions=""
+              disabled={archivePending}
+              aria-description={'Open Search with an empty query in ' + (browseHistory.path ?? 'all projects')}
+              onMouseDown={event => event.preventDefault()}
+              onPointerDown={() => { browsePress.current = browseHistory; }}
+              onPointerCancel={() => { browsePress.current = null; }}
+              onKeyDown={event => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                if (event.repeat || event.altKey || event.shiftKey || event.ctrlKey || event.metaKey ||
+                    composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+                  event.preventDefault();
+                  return;
+                }
+                browsePress.current = browseHistory;
+              }}
+              onClick={event => {
+                const down = browsePress.current;
+                browsePress.current = null;
+                if (pendingArchive.current || ((event.detail || down) && down !== browseHistory) || event.button || event.detail > 1 ||
+                    event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || composing.current ||
+                    document.hidden || !event.currentTarget.isConnected || inputRef.current?.value !== browseHistory.query ||
+                    event.currentTarget.closest('[hidden],[inert],[aria-hidden="true"]') ||
+                    !event.currentTarget.closest('.palette-panel')?.contains(document.activeElement)) return;
+                onBrowseSessions?.(browseHistory.path, browseHistory.source);
+              }}>
+              Browse all sessions
+            </button>
+          </div>
+        )}
+        {browseHistory && partialArchive && nothing ? null : archiveBar ? (
           <div className="palette-footer palette-steps palette-archive-actions">
             <span role="status">
               {archivePending ? 'Unarchiving…' : archiveFailed ? 'Could not verify the change. Try again.' :

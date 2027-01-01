@@ -22,9 +22,9 @@ import type { HomeOverview, HomeSession, ProjectDto, SessionSearchHit, SessionSe
 import { cancelSessionSearch, searchVisibleSessions } from '../contract';
 import { describeError } from '../lib/format';
 import { searchConsumerId } from '../lib/searchConsumer';
-import { useSearchRecents } from '../lib/searchRecents';
+import { recentPage, useSearchRecents, type RecentPage } from '../lib/searchRecents';
 import { resultFieldBlocked, useResultKeys } from '../lib/sessionResultKeys';
-import { searchHomeSessions } from '../lib/home';
+import { hasOlderSessions, HOME_SESSION_LIMIT, searchHomeSessions } from '../lib/home';
 import type { HomeBoard } from '../lib/homeQuick';
 import { normalizeSessionId, parseSessionMention } from '../lib/sessionMentions';
 import { mentionSearchHits, parseSessionReference, referenceMatch, unresolvedReference } from '../lib/sessionReference';
@@ -32,6 +32,7 @@ import { SearchReference, type OpenReference } from './SearchReference';
 import { searchProjects, type SearchProject } from '../lib/searchProjects';
 import { SearchProjects } from './SearchProjects';
 import { SearchMore } from './SearchMore';
+import { RecentPages } from './RecentPages';
 import type { SearchTrail } from '../lib/searchMore';
 import {
   SEARCH_DEBOUNCE_MS,
@@ -218,18 +219,44 @@ export function SearchView({
   }, [focusSignal, initialQuery, initialWorkspace, resetCriteria]);
 
   const history = useSearchRecents(historyOverview, unavailable ? '' : workspace, loading, historyRetry, filtering);
+  const pageSource = workspace ? (history?.status === 'ready' ? history.source : undefined) : historyOverview;
+  // Returning to the same project, clearing a query or receiving a fresh
+  // Home snapshot starts a new visit. Never apply a prior visit's page.
+  const firstRecent = useMemo(() => {
+    if (!pageSource || pageSource.page?.offset !== 0 || !historyOverview || loading || error ||
+        filtering || unavailable || historyBoard?.workspacePath !== historyOverview.workspace_path) return null;
+    return recentPage(pageSource, historyOverview.workspace_path, workspace, pageSource === historyOverview);
+  }, [pageSource, historyOverview, historyBoard?.workspacePath, workspace, loading, error, filtering, unavailable, focusSignal]);
+  const [browsed, setBrowsed] = useState<{ first: RecentPage; page: RecentPage } | null>(null);
+  const activeRecent = firstRecent && browsed?.first === firstRecent ? browsed.page : firstRecent;
+  const displayedRecent = useRef<RecentPage | null>(null);
+  const focusRecent = useRef<RecentPage | null>(null);
+  useLayoutEffect(() => {
+    displayedRecent.current = activeRecent;
+    if (browsed && browsed.first !== firstRecent) setBrowsed(null);
+    const focus = focusRecent.current;
+    focusRecent.current = null;
+    const input = inputRef.current;
+    if (focus && focus === activeRecent && input && document.activeElement === document.body && !resultFieldBlocked(input)) {
+      const row = resultsRef.current?.querySelector<HTMLButtonElement>('[data-result-item]');
+      const target = row && !resultFieldBlocked(row) ? row : input;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+    return () => { displayedRecent.current = null; };
+  }, [firstRecent, activeRecent, browsed]);
   const sessions = useMemo(() => {
     if (history && history.status !== 'ready') return [];
-    const page = history?.sessions ?? recent;
+    const page = activeRecent?.sessions ?? history?.sessions ?? recent;
     // The project-specific page can contain a pin absent from the global
     // overview. Its original rows and duplicate checks always win.
     const rows = uniqueSessions(page, row => !workspace || row.workspace_path === workspace);
-    if (!olderPins.length || (history && !history.truncated) || loading || error || !historyBoard || !historyOverview ||
+    if (activeRecent?.offset || !olderPins.length || (history && !history.truncated) || loading || error || !historyBoard || !historyOverview ||
         historyBoard.workspacePath !== historyOverview.workspace_path ||
         (workspace && workspace !== historyBoard.workspacePath)) return rows;
     const present = new Set(page.map(row => normalizeSessionId(row.id) ?? row.id));
     return rows.concat(olderPins.filter(row => !present.has(row.id) && row.workspace_path === historyBoard.workspacePath));
-  }, [history, recent, workspace, olderPins, loading, error, historyBoard?.workspacePath, historyOverview]);
+  }, [activeRecent, history, recent, workspace, olderPins, loading, error, historyBoard?.workspacePath, historyOverview]);
 
   const filters = useMemo(() => searching ? searchFilterKey({
     archivedIds, hiddenIds, pinnedIds, showArchived, showHidden,
@@ -426,7 +453,7 @@ export function SearchView({
       (scopeRef.current?.value ?? '') === workspace && !unavailable && currentCriteria();
   }
   function currentRow(row: HomeSession) {
-    return currentSearch() &&
+    return currentSearch() && displayedRecent.current === activeRecent &&
       (!workspace || row.workspace_path === workspace) && (canActivate?.(row) ?? true);
   }
   function browseProject(project: SearchProject) {
@@ -461,7 +488,7 @@ export function SearchView({
     onOpenMatch(target, current);
   }
 
-  const hasResults = !!lookup || !!more || projectMatches.length > 0 ||
+  const hasResults = !!lookup || !!more || (!!activeRecent && pendingSessionId === null) || projectMatches.length > 0 ||
     (!unavailable && (filtering ? visibleHits : recents).some((row) => row.id !== pendingSessionId));
   const initialLoading = loading && sessions.length === 0 && queryState === 'empty';
   const allSessionsPending =
@@ -494,13 +521,18 @@ export function SearchView({
   const onlyProjects = projectMatches.length > 0 && !visibleHits.length &&
     !allSearchMatchesArchived && !allSearchMatchesHidden && !allSearchMatchesFiltered;
 
+  const limited = workspace ? history?.status === 'ready' && history.truncated :
+    hasOlderSessions(historyOverview?.projects ?? projects);
   let summary = '';
   if (queryState === 'empty') {
     summary = `${sessionCountLabel(recents.length)}${
       showArchived && overviewArchivedCount > 0 ? ' · incl. archived' : ''
     }${showHidden && overviewHiddenCount > 0 ? ' · incl. hidden' : ''}`;
     if (olderCount) summary += ' · including ' + olderCount + (olderCount === 1 ? ' older pin' : ' older pins');
-    if (history?.status === 'ready' && history.truncated) {
+    if (activeRecent) {
+      summary += ' · page ' + (activeRecent.offset / HOME_SESSION_LIMIT + 1) + ' of ' +
+        Math.ceil(activeRecent.total / HOME_SESSION_LIMIT);
+    } else if (limited) {
       summary += olderCount ? ' · recent list limited to 200' : ' · most recent 200';
     }
   } else if (reference) {
@@ -526,7 +558,8 @@ export function SearchView({
 
   // Keep one live node mounted across requests. The field can describe a
   // settled empty state without echoing a private query, title or snippet.
-  const noRecents = workspace ? 'No recent sessions here. Search this project by title or message.' : 'No sessions yet.';
+  const noRecents = limited ? 'No recent sessions shown. Search older sessions by title or message.' :
+    workspace ? 'No recent sessions here. Search this project by title or message.' : 'No sessions yet.';
   const unavailableMessage = loading ? 'Checking project…' : 'This project is no longer available. Choose another project.';
   const minimum = 'Type at least 2 characters.';
   let announcement = summary;
@@ -535,7 +568,9 @@ export function SearchView({
   else if (history?.status === 'error' || (searchError && !reference)) announcement = '';
   else if (queryState === 'too-short') announcement = minimum;
   else if (!filtering && (initialLoading || history?.status === 'pending')) announcement = 'Loading…';
+  else if (activeRecent && !recents.length) announcement = summary + '. Check filters or browse another page.';
   else if (!filtering && (!sessions.length || allSessionsPending)) announcement = noRecents;
+  else if (!filtering && limited && !recents.length) announcement = summary + '. Check filters or search older sessions.';
   else if (lookup) announcement = summary + '. Open chat by ID available.';
   else if (onlyProjects) announcement = summary;
   else if (filtering ? searchReady && !visibleHits.length : !recents.length) {
@@ -667,7 +702,7 @@ export function SearchView({
               <Spinner size={15} />
               <span>Loading…</span>
             </div>
-          ) : sessions.length === 0 || allSessionsPending ? (
+          ) : !activeRecent && (sessions.length === 0 || allSessionsPending) ? (
             <p className="search-empty">
               {noRecents}
             </p>
@@ -680,7 +715,14 @@ export function SearchView({
                 {filterToggles}
               </div>
               {recents.length === 0 ? (
-                allSessionsHidden ? (
+                limited ? (
+                  <div className="search-no-results">
+                    <p className="search-no-results-title">{activeRecent ? 'No sessions shown on this page' : 'No recent sessions shown'}</p>
+                    <p className="search-no-results-hint">{activeRecent
+                      ? 'Check filters or browse another page.'
+                      : 'Check filters or search older sessions by title or message.'}</p>
+                  </div>
+                ) : allSessionsHidden ? (
                   <div className="search-no-results">
                     <p className="search-no-results-title">All sessions hidden</p>
                     <p className="search-no-results-hint">Turn on “Show hidden” to restore one.</p>
@@ -706,7 +748,7 @@ export function SearchView({
                   </div>
                 )
               ) : (
-                <div key={workspace} className="search-results" role="list" aria-label="Recent sessions">
+                <div key={workspace} ref={resultsRef} className="search-results" role="list" aria-label="Recent sessions">
                   {recents.map((session) => (
                     <div role="listitem" key={session.id}>
                       <SessionResultRow
@@ -732,6 +774,19 @@ export function SearchView({
                     </div>
                   ))}
                 </div>
+              )}
+              {firstRecent && activeRecent && pendingSessionId === null && (
+                <RecentPages key={JSON.stringify([workspace, focusSignal, activeRecent.offset, activeRecent.stamp,
+                  showArchived, showHidden])} page={activeRecent}
+                  current={() => currentSearch() && displayedRecent.current === activeRecent}
+                  accept={(page) => {
+                    focusRecent.current = page;
+                    setBrowsed({ first: firstRecent, page });
+                  }}
+                  refresh={() => {
+                    inputRef.current?.focus();
+                    onRetry();
+                  }} />
               )}
             </>
           )

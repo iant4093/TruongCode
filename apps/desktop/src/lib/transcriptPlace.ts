@@ -10,6 +10,32 @@ type Owner = { key: string; created: number; parent: string | null };
 type Place = ReadingPosition & Owner;
 type ReadView = () => { board: Board; scroller: HTMLElement | null; following: boolean } | null;
 
+// WebKit can finish a smooth Jump to latest without moving a single
+// pixel after a resize. Only a native scrollend for that untouched view
+// may retry it. A timeout alone says nothing about the reader's intent.
+function unmovedJump(scroller: HTMLElement, destination: number, signal: AbortSignal) {
+  const doc = scroller.ownerDocument;
+  const focus = doc.activeElement;
+  const { scrollTop, clientHeight, clientWidth } = scroller;
+  if (!clientHeight || !clientWidth || destination - clientHeight - scrollTop <= 1 || doc.hidden ||
+      doc.getSelection()?.isCollapsed === false) return;
+  let quiet = true;
+  const retire = () => { quiet = false; };
+  const options = { capture: true, passive: true, signal };
+  for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'beforeinput', 'input',
+    'compositionstart', 'selectionchange', 'visibilitychange', 'focusin']) {
+    doc.addEventListener(name, retire, options);
+  }
+  window.addEventListener('blur', retire, options);
+  window.addEventListener('resize', retire, options);
+  scroller.addEventListener('scroll', event => {
+    if (event.target === scroller && scroller.scrollTop !== scrollTop) retire();
+  }, options);
+  return () => quiet && !doc.hidden && doc.activeElement === focus && doc.getSelection()?.isCollapsed !== false &&
+    !scroller.closest('[inert], [hidden], [aria-hidden="true"]') && scroller.scrollTop === scrollTop &&
+    scroller.clientHeight === clientHeight && scroller.clientWidth === clientWidth && scroller.scrollHeight === destination;
+}
+
 function primary(board: Board) {
   const chat = board.activeSession;
   if (!chat || chat.parent_id !== null || !board.sessions) return false;
@@ -146,10 +172,14 @@ export class TranscriptPlaces {
   // A smooth trip to the end may outlive this chat's display. Never save
   // one of its intermediate frames unless the reader took over scrolling.
   latest(scroller: HTMLElement, reduceMotion: boolean, onSettled?: () => void) {
+    const replacing = this.jumping(scroller);
     this.cancel();
     this.bottom();
+    const destination = scroller.scrollHeight;
     if (!reduceMotion) {
       const controller = new AbortController();
+      const displayed = this.displayed;
+      const retry = displayed && !replacing ? unmovedJump(scroller, destination, controller.signal) : undefined;
       const cancel = () => {
         this.jump = undefined;
         controller.abort();
@@ -157,13 +187,16 @@ export class TranscriptPlaces {
       };
       // A replacement chat or an explicit destination cancels silently.
       // Only the original trip can ask the UI to check its final position.
-      const end = (interrupted = false) => {
+      const end = (interrupted = false, settled = false) => {
         if (this.jump?.cancel !== cancel) return;
         cancel();
         if (!scroller.isConnected) return;
         // WebKit can keep animating through a wheel or pointer event.
         // Stop at this frame and leave the reader's input untouched.
         if (interrupted) scroller.scrollTo({ top: scroller.scrollTop, behavior: 'instant' });
+        else if (settled && this.displayed === displayed && retry?.()) {
+          scroller.scrollTo({ top: destination, behavior: 'instant' });
+        }
         onSettled?.();
       };
       const takeover = () => end(true);
@@ -174,14 +207,14 @@ export class TranscriptPlaces {
         scroller.addEventListener(name, takeover, options);
       }
       scroller.addEventListener('scrollend', event => {
-        if (event.target === scroller) end();
+        if (event.target === scroller) end(false, true);
       }, options);
       scroller.addEventListener('keydown', event => {
         if (!event.altKey && !event.metaKey &&
             [' ', 'Home', 'End', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown'].includes(event.key)) takeover();
       }, options);
     }
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reduceMotion ? 'auto' : 'smooth' });
+    scroller.scrollTo({ top: destination, behavior: reduceMotion ? 'auto' : 'smooth' });
   }
 
   forget(workspace: string, sessions: Iterable<string>) {

@@ -560,6 +560,12 @@ export interface ClosedChatOwner {
   created_at: number;
 }
 
+/** One destination under the exact same profile, scope and primary history. */
+export interface HomePageAnchor {
+  offset: number;
+  stamp: string;
+}
+
 /** Global or project-scoped Home overview returned by `get_home_overview`. */
 export interface HomeOverview {
   /** Normalized canonical path of the active workspace. */
@@ -568,6 +574,15 @@ export interface HomeOverview {
   projects: ProjectDto[];
   /** Recent top-level sessions across listed projects, newest first (max 200). */
   sessions: HomeSession[];
+  /** Adjacent metadata pages before visibility filters, omitted for a single page. */
+  page?: {
+    offset: number;
+    stamp: string;
+    newer?: HomePageAnchor;
+    older?: HomePageAnchor;
+    /** Only when the first global page is the complete first page of one project. */
+    project_older?: HomePageAnchor;
+  };
   /** Running sessions, restricted to the returned rows for a scoped lookup. */
   running_session_ids?: string[];
 }
@@ -2261,11 +2276,13 @@ export function replaySessionArchives(
   expectedWorkspace: string,
   owners: ClosedChatOwner[],
   archived: boolean,
+  expectedArchived?: 'legacy',
 ): Promise<boolean> {
   return invoke<boolean>('replay_session_archives', {
     expectedWorkspace,
     owners: owners.map((owner) => [owner.id, owner.workspace_path, owner.created_at]),
     archived,
+    ...(expectedArchived !== undefined ? { expectedArchived } : {}),
   });
 }
 
@@ -2286,9 +2303,12 @@ export function listProjects(): Promise<ProjectDto[]> {
  * List recent primary sessions across all available projects or in one
  * exact project, newest first (host-capped at 200).
  */
-export function getHomeOverview(workspace?: string): Promise<HomeOverview> {
+export function getHomeOverview(workspace?: string, anchor?: HomePageAnchor): Promise<HomeOverview> {
   // A project filter applies before the host's cap. The active workspace
   // path in the reply still identifies the display that requested it.
+  if (anchor) return invoke<HomeOverview>('get_home_overview', {
+    ...(workspace === undefined ? {} : { workspace }), anchor,
+  });
   return workspace === undefined
     ? invoke<HomeOverview>('get_home_overview')
     : invoke<HomeOverview>('get_home_overview', { workspace });
@@ -4050,10 +4070,13 @@ export function closedChatOwners(sessionIds: string[]): Promise<ClosedChatOwner[
  */
 export function openSessionAnywhere(
   sessionId: string,
-  expected?: { expectedWorkspace: string; expectedCreatedAt: number },
+  expected?: { expectedWorkspace: string; expectedCreatedAt: number; expectedArchived?: true | 'legacy' },
 ): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('open_session_anywhere', expected
-    ? { sessionId, expectedWorkspace: expected.expectedWorkspace, expectedCreatedAt: expected.expectedCreatedAt }
+    ? {
+      sessionId, expectedWorkspace: expected.expectedWorkspace, expectedCreatedAt: expected.expectedCreatedAt,
+      ...(expected.expectedArchived !== undefined ? { expectedArchived: expected.expectedArchived } : {}),
+    }
     : { sessionId });
 }
 

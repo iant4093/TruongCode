@@ -340,6 +340,62 @@ it('lets readers scroll back without jumping until the latest button is used', a
   expect(one('.chat-window-latest')).toBeNull();
 });
 
+it.each(['resize first', 'scroll first', 'all visible', 'End', 'Latest', 'reader'] as const)(
+  'keeps the original detached message through a temporary bottom clamp unless the reader takes over (%s)', async mode => {
+    const initial = { ...data, truncated: false };
+    host.subscribe.mockResolvedValueOnce(initial);
+    await mount();
+    const log = one('.chat-window-log');
+    let width = 400;
+    let height = 140;
+    let content = 1000;
+    let top = 600;
+    Object.defineProperties(log, {
+      clientWidth: { get: () => width },
+      clientHeight: { get: () => height },
+      scrollHeight: { get: () => content },
+      scrollTop: { get: () => top, set(value: number) { top = Math.max(0, Math.min(value, content - height)); } },
+    });
+    log.getBoundingClientRect = () => new DOMRect(0, 0, width, height);
+    one('article[data-role="user"]').getBoundingClientRect = () => new DOMRect(0, -top, width, 210);
+    one('article[data-role="assistant"]').getBoundingClientRect = () => new DOMRect(0, 270 - top, width, 700);
+    const notify = () => act(() => { log.dispatchEvent(new Event('scroll')); });
+    const resize = () => act(() => { window.dispatchEvent(new Event('resize')); });
+    notify();
+    expect(one('.chat-window-latest')).not.toBeNull();
+    width = 780;
+    height = mode === 'all visible' || mode === 'End' ? 1000 : 650;
+    top = content - height;
+    if (mode === 'scroll first') notify();
+    resize();
+    notify();
+    expect(top).toBe(content - height);
+    expect(one('.chat-window-latest')).not.toBeNull();
+    if (mode === 'Latest') await click('.chat-window-latest');
+    if (mode === 'End') {
+      log.focus();
+      await key('End');
+    }
+    if (mode === 'reader') {
+      top = 100; // Assistive scroll without a preceding wheel or key.
+      notify();
+    }
+    host.read.mockResolvedValueOnce({
+      ...initial, messages: [initial.messages[0], { ...initial.messages[1], text: 'Review. REVIEW. Live suffix' }],
+    });
+    await focus();
+    width = 400;
+    height = 140;
+    content = 1150;
+    resize();
+    notify();
+    const latest = mode === 'Latest' || mode === 'End';
+    expect(top).toBe(latest ? 1010 : mode === 'reader' ? 100 : 600);
+    expect(!!one('.chat-window-latest')).toBe(!latest);
+    if (mode === 'End') expect(document.activeElement).toBe(log);
+  },
+);
+
 it('preserves a selected draft on pointer Jump to latest and leaves keyboard focus on the detached log', async () => {
   const snapshot = { ...data, send_token: SESSION_ID_2 };
   host.subscribe.mockResolvedValueOnce(snapshot);

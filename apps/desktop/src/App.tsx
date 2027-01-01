@@ -699,9 +699,9 @@ import {
 } from './lib/navigationHistory';
 import { historyKey } from './lib/historyNamespace';
 import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/palette';
-import type { PaletteInventory } from './lib/paletteProject';
+import { partialArchiveHistory, type PaletteInventory } from './lib/paletteProject';
 import type { PaletteCheckouts } from './lib/paletteWorktrees';
-import { quickArchiveOwner, quickScopeRows } from './lib/quickSwitch';
+import { quickArchiveOwner } from './lib/quickSwitch';
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
   CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, canonicalTabId, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
@@ -744,6 +744,7 @@ import { bindDismissalKeys } from './lib/dismissalKeys';
 import { stepFindIndex } from './lib/find';
 import { createTranscriptSearch, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
 import { captureFindPosition, centerFindHit, findDestination, restoreFindPosition, type FindPosition } from './lib/findPosition';
+import { captureDockAnchor } from './lib/dockAnchor';
 import { bindFindSelection, findSelection } from './lib/findSelection';
 import { TranscriptPlaces } from './lib/transcriptPlace';
 import { MIN_STAGED_TURNS } from './lib/transcriptMount';
@@ -1386,6 +1387,7 @@ interface AppState {
   browseEntry?: { signal: number; sessionId: string; ticket: number | null; source: WeakRef<Element> | null };
   /** Monotonic signal from mod+shift+f / Home search: focus the Search input. */
   searchFocusSignal: number;
+  searchBrowseVisit?: number;
   /** Initial query handed to the Search sessions view (from Home's field). */
   searchInitialQuery: string;
   searchInitialWorkspace: string;
@@ -3437,6 +3439,28 @@ export function App() {
       const hit = previous.findRects.find((rect) => rect.index === previous.findIndex);
       pendingFindPosition.current = captureFindPosition(scrollerRef.current, previous.followLatest, hit);
     }
+    // WebKit reports its own text anchoring as a scroll before the resize
+    // observer runs. Check the old viewport first, including a reader move
+    // whose native scroll notification has not arrived yet.
+    if (promptOwnerChanged || next.view !== 'workbench' || next.pendingSessionId || next.workspaceBusy ||
+        next.navigating || next.findOpen || previous.followLatest !== next.followLatest ||
+        previous.transcriptFrame !== next.transcriptFrame) {
+      pendingDockPosition.current = null;
+    } else if (previous.workspaceDock !== next.workspaceDock) {
+      const before = previous.workspaceDock.open && !dockCoversWorkbench(previous.workspaceDock);
+      const after = next.workspaceDock.open && !dockCoversWorkbench(next.workspaceDock);
+      const log = scrollerRef.current;
+      pendingDockPosition.current = null;
+      if (before !== after && previous.view === 'workbench' && !previous.findOpen &&
+          !streamDocumentHidden() && log?.clientHeight && !transcriptPlaces.jumping(log)) {
+        if (!previous.followLatest) {
+          const restore = captureDockAnchor(log);
+          if (restore) pendingDockPosition.current = { log, restore };
+        } else if (log.scrollHeight - log.scrollTop - log.clientHeight <= FOLLOW_MARGIN) {
+          pendingDockPosition.current = { log };
+        }
+      }
+    }
     if (changedOwner || previous.view !== next.view ||
         previous.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
         previous.board.activeSession?.parent_id !== next.board.activeSession?.parent_id) {
@@ -4692,7 +4716,8 @@ export function App() {
   const wasEmptyThreadRef = useRef(false);
   const lastErrorNotifyAtRef = useRef(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
-  const upwardWheel = useRef<{ scroller: HTMLElement; owner: number; top: number } | null>(null);
+  const pendingDockPosition = useRef<{ log: HTMLElement; restore?: () => void } | null>(null);
+  const upwardWheel = useRef<{ scroller: HTMLElement; owner: number; top: number; resizeOnly: boolean } | null>(null);
   const transcriptTurns = useRef<TranscriptTurns>(null);
   const refocusTranscript = useRef(false);
   const promptCursor = useRef<PromptCursor | null>(null);
@@ -12841,13 +12866,9 @@ export function App() {
   }
 
   /** Retain the local overlay even if native archive storage is unavailable. */
-  function commitSessionUi(next: SessionUiState, requireSave: boolean | 'restore' | 'hide' | 'native-restored' = false) {
+  function commitSessionUi(next: SessionUiState, requireSave: boolean | 'hide' | 'native-restored' = false) {
     const saved = saveSessionUpdate(ref.current.sessionUi, next);
     if (saved === 'stale') syncPinLayout();
-    if (requireSave === 'restore' && saved !== 'ok') {
-      pushToast('warning', 'Could not save the restored session. It remains archived.');
-      return false;
-    }
     if (requireSave === 'hide' && saved !== 'ok') {
       pushToast('warning', 'Could not update hidden sessions. Try again.');
       return false;
@@ -13078,11 +13099,11 @@ export function App() {
     offerArchive(next, archived ? 'undo' : 'redo', archived || restoreArchiveTabs(batch));
   }
 
-  function handleToggleArchived(sessionId: string, checkedRestore = false) {
+  function handleToggleArchived(sessionId: string) {
     const cur = ref.current;
     const nowArchived = !isSessionArchived(cur.sessionUi, sessionId);
     const next = mergeSessionArchives(cur.sessionUi, { [sessionId]: nowArchived });
-    if (!commitSessionUi(next, checkedRestore ? 'restore' : false)) return;
+    if (!commitSessionUi(next)) return;
     const owner = nowArchived && closedOwner(cur, sessionId);
     const saved = archiveSync.set(sessionId, nowArchived);
     if (!owner) {
@@ -13108,14 +13129,8 @@ export function App() {
   }
 
   /** Search → Show archived → Unarchive: restore a hidden session. */
-  function handleUnarchiveSession(sessionId: string, checkedRestore = false) {
-    const cur = ref.current;
-    if (!isSessionArchived(cur.sessionUi, sessionId)) return;
-    if (checkedRestore && !archiveCurrent(cur, sessionId)) {
-      pushToast('warning', 'Archived sessions changed. The archive was left unchanged.');
-      return;
-    }
-    handleToggleArchived(sessionId, checkedRestore);
+  function handleUnarchiveSession(sessionId: string) {
+    if (isSessionArchived(ref.current.sessionUi, sessionId)) handleToggleArchived(sessionId);
   }
 
   /** Search → Show hidden → Unhide (T31): restore a hidden session. */
@@ -14988,13 +15003,89 @@ export function App() {
   }
 
   function archivedOwner(cur: AppState, row: HomeSession) {
-    if (!archiveCurrent(cur, row.id) || !quickScopeRows([row], {
+    if (!archiveCurrent(cur, row.id) || !quickArchiveOwner(row, {
       board: cur.board, source: cur.overview ?? undefined,
       loading: cur.overviewLoading, error: !!cur.overviewError, hidden: cur.sessionUi.hidden,
       archived: cur.sessionUi.archived, pending: cur.pendingDelete?.hiddenIds ?? [],
-    }, true).length) return;
+    })) return;
     const owner = closedOwner(cur, row.id);
     return owner?.workspace === row.workspace_path && owner.createdAt === row.created_at ? owner : undefined;
+  }
+
+  function openArchivedFromPalette(row: HomeSession, source: HomeOverview) {
+    const cur = ref.current;
+    if (!cur.paletteOpen || cur.paletteMode !== state.paletteMode ||
+        (cur.paletteMode !== 'quick' && cur.paletteMode !== 'archived') ||
+        !samePickerDraft(state, cur) || cur.composerRevision !== state.composerRevision ||
+        cur.overview !== source || cur.view !== state.view ||
+        navigationLocked(cur) || cur.board.busy || cur.pendingDelete || streamDocumentHidden() ||
+        cur.questions.pending.length || cur.secretRequests.pending.length || cur.permissionPending ||
+        !archivedOwner(cur, row)) return;
+    const onRefused = pickerFocusReturn(paletteReturnFocusRef.current);
+    closePalette(false);
+    void handleOpenSession(row.id, { projectResult: { row, source }, restoreArchived: { onRefused } });
+  }
+
+  // Returning from a refused action must not steal a later edit, selection,
+  // tab or window. A focus signal would also move the caret to the end.
+  function pickerFocusReturn(anchor: HTMLElement | null) {
+    const cur = ref.current;
+    const allowed = shellFocusGuard(anchor);
+    const field = anchor instanceof HTMLTextAreaElement || anchor instanceof HTMLInputElement ? anchor : null;
+    const start = field?.selectionStart;
+    const end = field?.selectionEnd;
+    const direction = field?.selectionDirection;
+    return () => {
+      const revision = ref.current.composerRevision;
+      requestAnimationFrame(() => {
+        const now = ref.current;
+        if (!anchor?.isConnected || anchor.closest('[inert],[hidden],[aria-hidden="true"]') ||
+            !allowed() || !samePickerDraft(cur, now) || now.composerRevision !== revision ||
+            (field && (field.disabled || field.selectionStart !== start || field.selectionEnd !== end ||
+              field.selectionDirection !== direction || (field.matches('.composer-input') && field.value !== now.draft)))) return;
+        anchor.focus({ preventScroll: true });
+      });
+    };
+  }
+
+  // The host has switched projects. Restore only in the newly displayed
+  // project, with the same archive decision and exact reviewed identity.
+  async function finishArchiveRestore(row: HomeSession, expected: true | 'legacy') {
+    const { id, workspace_path, created_at } = row;
+    const origin = ref.current;
+    const mount = replyMount.current;
+    const current = () => {
+      const s = ref.current;
+      return replyMount.current === mount && s.composerOwner === origin.composerOwner &&
+        s.preferences.activeTabId === origin.preferences.activeTabId &&
+        !s.pendingSessionId && !s.workspaceBusy && !s.navigating && s.board.workspacePath === workspace_path &&
+        s.board.activeSessionId === id && s.board.activeSession?.id === id &&
+        s.board.activeSession.created_at === created_at && s.board.activeSession.parent_id === null &&
+        s.board.sessions.filter(entry => entry.id === id).length === 1 &&
+        s.board.sessions.some(entry => entry.id === id && entry.created_at === created_at && entry.parent_id === null) &&
+        archiveCurrent(s, id);
+    };
+    if (!current()) return;
+    // Keep a failed local write from starting the native change. Commit
+    // the new choice locally only after the host confirms the exact row.
+    if (saveSessionUpdate(origin.sessionUi, origin.sessionUi) !== 'ok') {
+      pushToast('warning', 'Could not save the restored session. It remains archived.');
+      return;
+    }
+    const committed = await archiveSync.replay([id], async () => current() &&
+      replaySessionArchives(workspace_path, [{ id, workspace_path, created_at }], false,
+        expected === 'legacy' ? expected : undefined));
+    if (!committed) {
+      if (current()) pushToast('warning', 'Could not verify the archive change. Check archived sessions in Search.');
+      return;
+    }
+    if (!current()) {
+      if (replyMount.current === mount && ref.current.board.workspacePath === workspace_path) void refreshSessionArchives(true);
+      return;
+    }
+    commitSessionUi(mergeSessionArchives(ref.current.sessionUi, { [id]: false }), 'native-restored');
+    forgetArchive(id);
+    pushToast('success', 'Session unarchived.');
   }
 
   // Recheck the archived owner even though no navigation will happen.
@@ -15008,11 +15099,7 @@ export function App() {
         cur.board.workspacePath === workspace && samePickerDraft(state, cur) &&
         !archiveReplay.current && !cur.pendingDelete && !cur.sendingTurnId && !cur.board.busy &&
         !cur.board.cancelling && !runningSessionIdsOf(cur.board).includes(id) && !navigationLocked(cur) &&
-        !archiveBlocked({ ...cur, paletteOpen: false }) && !!archivedOwner(cur, row) &&
-        quickArchiveOwner(row, {
-          board: cur.board, source, loading: cur.overviewLoading, error: !!cur.overviewError,
-          hidden: cur.sessionUi.hidden, archived: cur.sessionUi.archived, pending: [],
-        });
+        !archiveBlocked({ ...cur, paletteOpen: false }) && !!archivedOwner(cur, row);
     }
     if (!reviewed() || !current()) return false;
     restoringInPlace.current = true;
@@ -15068,7 +15155,7 @@ export function App() {
         owner: NonNullable<ReturnType<typeof closedOwner>> | undefined;
         mcpReturn?: { request: PendingQuestion; form: QuestionForm };
       };
-      restoreArchived?: boolean;
+      restoreArchived?: { onRefused: () => void };
       fromHistory?: boolean;
       unseen?: InboxSessionRow;
       inboxTab?: TabDestination;
@@ -15082,7 +15169,8 @@ export function App() {
     const fromMention = options.fromMention === true;
     const link = options.link;
     const { unseen, inboxTab } = options;
-    let openingChat: AppState['openingChat'] = link || unseen || inboxTab || options.fromHistory ? { id: sessionId } : undefined;
+    let openingChat: AppState['openingChat'] = link || unseen || inboxTab || options.fromHistory || options.restoreArchived
+      ? { id: sessionId } : undefined;
     const mount = replyMount.current;
     const source = document.activeElement;
     const openingState = ref.current;
@@ -15157,7 +15245,7 @@ export function App() {
     const project = options.projectResult;
     if (project?.current && !project.current()) return;
     const candidate = project?.row ?? quick;
-    const restoring = !!project && options.restoreArchived === true;
+    const restoring = !!project && !!options.restoreArchived;
     // A navigation history entry also uses the clean "unavailable" error.
     // Only an explicit transcript chip carries its displayed owner here.
     if (openingChat && replyMount.current !== mount) return;
@@ -15236,6 +15324,15 @@ export function App() {
       worktreeMenuAnchor: null,
     }));
     const entryFocus = sessionEntryFocus(source);
+    const archiveStart = ref.current;
+    const currentArchive = () => {
+      const s = ref.current;
+      return !!project && ownsOpening() && samePickerDraft(archiveStart, s) && s.view === archiveStart.view &&
+        s.composerRevision === archiveStart.composerRevision && s.overview === project.source &&
+        !s.pendingDelete && !s.board.busy && !s.permissionPending && !s.questions.pending.length &&
+        !s.secretRequests.pending.length && !s.board.permissions.length && !streamDocumentHidden() &&
+        !!archivedOwner(s, project.row);
+    };
     const waitForReview = async () => {
       if (!ownsOpening()) return false;
       if (!openingChat?.awaitingReview) openingChat = holdDisplayReview(sessionId);
@@ -15254,10 +15351,15 @@ export function App() {
         if (replyMount.current !== mount) return;
         if (!expected || !linkCurrent(ref.current, sessionId)) throw new Error('Session unavailable.');
       }
-      // The checked native reopen excludes archived sessions. Preserve their
-      // existing display path and verify the returned owner in both cases.
+      // Closed tabs must still reject archived targets. A restore includes
+      // its own explicit native expectation, even for a legacy local flag.
+      const archiveProof = restoring ? await archiveSync.review(sessionId) : null;
+      if (restoring && (!expected || !archiveProof || !currentArchive())) {
+        throw new Error('The archive changed. Check archived sessions in Search.');
+      }
       let snapshot = await openSessionAnywhere(sessionId, expected && !unseen?.archived ? {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
+        ...(archiveProof && { expectedArchived: archiveProof }),
       } : undefined);
       // The native call commits the display before returning. A concurrent
       // archive can suppress a new open but cannot undo this one. Keep the
@@ -15317,9 +15419,10 @@ export function App() {
         }
       }
       if (((background || candidate || search) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) ||
-          ((search || project?.current) && snapshot.sessions.filter((row) => row.id === sessionId).length !== 1)) {
+          ((search || project?.current || restoring) && snapshot.sessions.filter((row) => row.id === sessionId).length !== 1)) {
         throw new Error('This chat has moved or changed.');
       }
+      const approvedArchive = archiveProof && currentArchive() ? archiveProof : null;
       if (restored && expected && !excluded) {
         if (latest.pendingSessionId !== sessionId) return;
         if (latest.composerOwner !== originOwner || !latest.closedTabs.includes(restored) ||
@@ -15375,14 +15478,11 @@ export function App() {
       } else if (search?.fromSwitcher) {
         pushToast('info', 'The matching message is no longer available.');
       }
-      // Do not unarchive a missing session or a failed workspace switch.
-      if (options.restoreArchived && snapshot.session?.id === sessionId) {
-        handleUnarchiveSession(sessionId, restoring);
-      }
       // T31: opening a cross-workspace session marks it read too.
       clearSessionUnread(sessionId);
       clearSessionUnread(snapshot.session?.id);
       reconcileWorkbenchTab(sessionId);
+      if (approvedArchive && project) void finishArchiveRestore(project.row, approvedArchive);
       void refreshProjects(true);
       void refreshComposerMenu(true);
       void refreshHomeOverview(true);
@@ -15393,6 +15493,8 @@ export function App() {
       // A session can be deleted by another client while its tab is closed.
       // Keep the history for a retry on other errors (e.g. a detached drive).
       const missing = message === `session \`${sessionId}\` was not found`;
+      const returnToPickerSource = options.restoreArchived && ownsOpening() &&
+        ref.current.composerRevision === archiveStart.composerRevision;
       update((s) => ({
         ...s,
         pendingSessionId: null,
@@ -15403,6 +15505,7 @@ export function App() {
           ? pruneNavigation(s.navigation, s.preferences.openTabs, s.board.workspacePath, new Set([sessionId]))
           : s.navigation,
       }));
+      if (returnToPickerSource) options.restoreArchived?.onRefused();
       if (isTransientSwitchError(message)) {
         // T64: only a concurrent lifecycle/display switch is refused this
         // way; show the host's clean message (also for session-link chips —
@@ -15556,7 +15659,7 @@ export function App() {
     void refreshHomeOverview(true);
   }
 
-  function handleOpenSearch(query = '', workspace = '') {
+  function handleOpenSearch(query = '', workspace = '', freshVisibility = false) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
       return;
@@ -15569,6 +15672,9 @@ export function App() {
       searchInitialQuery: query,
       searchInitialWorkspace: workspace,
       searchFocusSignal: s.searchFocusSignal + 1,
+      // Browsing a new scope from a palette over Search must not carry
+      // the previous scope's hidden or archived visibility choices.
+      searchBrowseVisit: freshVisibility ? s.searchFocusSignal + 1 : s.searchBrowseVisit,
     }));
     void refreshHomeOverview(true);
   }
@@ -21847,6 +21953,8 @@ export function App() {
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
+    // A reader can move again before a queued panel change commits.
+    if (pendingDockPosition.current?.log === el) pendingDockPosition.current = null;
     const { paletteCompaction, paletteTools, palettePrompts } = ref.current;
     if (palettePrompts && !palettePrompts.moved && palettePrompts.scrollTop !== el.scrollTop) {
       update(s => s.palettePrompts === palettePrompts
@@ -21881,7 +21989,7 @@ export function App() {
   // while keeping the normal margin for small trackpad adjustments.
   const pinFollowing = useCallback((scroller: HTMLElement) => {
     const wheel = upwardWheel.current;
-    if (wheel?.scroller === scroller && wheel.owner === ref.current.composerOwner &&
+    if (wheel?.scroller === scroller && !wheel.resizeOnly && wheel.owner === ref.current.composerOwner &&
         wheel.top - scroller.scrollTop > FOLLOW_MARGIN) handleScroll();
     if (ref.current.followLatest) scroller.scrollTop = scroller.scrollHeight;
   }, [handleScroll]);
@@ -25122,7 +25230,7 @@ export function App() {
   const closedHistory = state.paletteOpen && state.paletteMode === 'closed' ? closedSearchFor(state) : null;
   const paletteInventory = useMemo<PaletteInventory | undefined>(() => {
     if (!state.paletteOpen || (state.paletteMode !== 'quick' && state.paletteMode !== 'projects' &&
-        state.paletteMode !== 'all')) return;
+        state.paletteMode !== 'all' && state.paletteMode !== 'archived')) return;
     return {
       board: { workspacePath: board.workspacePath, sessions: board.sessions, activeSession: board.activeSession },
       source: state.overview ?? undefined, loading: state.overviewLoading, error: !!state.overviewError,
@@ -26846,6 +26954,51 @@ export function App() {
     // nested layout commit. Cover that last reflow before native scroll.
     if (!switched && !current.board.busy) queueMicrotask(pin);
   }, [contentRevision, board.activeSessionId, state.composerOwner, state.view, state.phase, pinFollowing, update]);
+
+  useLayoutEffect(() => {
+    const pending = pendingDockPosition.current;
+    if (!pending || ref.current.workspaceDock !== state.workspaceDock) return;
+    pendingDockPosition.current = null;
+    if (pending.log !== scrollerRef.current || streamDocumentHidden()) return;
+    if (pending.restore) pending.restore();
+    else pinFollowing(pending.log);
+  }, [state.workspaceDock, pinFollowing]);
+
+  // A height-only resize need not change the content at all. WebKit
+  // also reports its own reflow as a scroll before ResizeObserver runs.
+  // Settle an attached viewport during resize, never on a later frame
+  // that could overtake a new reader gesture or a different chat.
+  useLayoutEffect(() => {
+    if (state.phase !== 'ready' || state.view !== 'workbench' || state.setupReconfigure) return;
+    const log = scrollerRef.current;
+    if (!log) return;
+    const owner = state.composerOwner;
+    const tab = state.preferences.activeTabId;
+    let { innerWidth, innerHeight } = window;
+    const resized = () => {
+      if (innerWidth === window.innerWidth && innerHeight === window.innerHeight) return;
+      ({ innerWidth, innerHeight } = window);
+      const current = ref.current;
+      if (log !== scrollerRef.current || current.composerOwner !== owner || current.preferences.activeTabId !== tab ||
+          current.phase !== 'ready' || current.view !== 'workbench' || current.setupReconfigure ||
+          !current.followLatest || current.workspaceBusy || current.pendingSessionId || current.navigating ||
+          current.findOpen || pendingFindPosition.current || pendingPromptJump.current || promptCursor.current ||
+          transcriptPlaces.jumping(log) || streamDocumentHidden() || !log.clientHeight) return;
+      const gap = log.scrollHeight - log.scrollTop - log.clientHeight;
+      if (gap <= 1) return;
+      const selection = log.ownerDocument.getSelection();
+      const wheel = upwardWheel.current;
+      if ((wheel?.scroller === log && wheel.owner === owner) ||
+          (selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(log))) {
+        if (gap > FOLLOW_MARGIN) handleScroll();
+        return;
+      }
+      pinFollowing(log);
+    };
+    window.addEventListener('resize', resized);
+    return () => window.removeEventListener('resize', resized);
+  }, [state.phase, state.view, state.setupReconfigure, state.composerOwner, state.preferences.activeTabId,
+    state.transcriptFrame, handleScroll, pinFollowing, transcriptPlaces]);
 
   // Late layout changes (Shiki highlight swap, wrapped diff rows) must keep
   // the transcript pinned while follow mode is on.
@@ -28681,10 +28834,17 @@ export function App() {
                          node && node !== scroller; node = node.parentElement) {
                       if (node.scrollTop > 0 && /^(auto|scroll)$/.test(getComputedStyle(node).overflowY)) return;
                     }
-                    const wheel = { scroller, owner: ref.current.composerOwner, top: scroller.scrollTop };
+                    const wheel = { scroller, owner: ref.current.composerOwner, top: scroller.scrollTop, resizeOnly: false };
                     upwardWheel.current = wheel;
                     requestAnimationFrame(() => {
-                      if (upwardWheel.current === wheel) upwardWheel.current = null;
+                      if (upwardWheel.current !== wheel) return;
+                      // Chromium can apply a wheel in the next resize step,
+                      // after this frame and still before the scroll event.
+                      // Keep the stream's one-frame guard unchanged.
+                      wheel.resizeOnly = true;
+                      requestAnimationFrame(() => {
+                        if (upwardWheel.current === wheel) upwardWheel.current = null;
+                      });
                     });
                   }}
                   onKeyDownCapture={event => {
@@ -29096,6 +29256,7 @@ export function App() {
 
   const searchView = (
     <SearchView
+      key={state.searchBrowseVisit}
       projectNames={state.projectNames}
       sessions={visibleOverview?.sessions ?? NO_SESSIONS}
       olderPins={olderPins}
@@ -29978,20 +30139,30 @@ export function App() {
             : state.questions.pending.length || state.secretRequests.pending.length || state.permissionPending
               ? 'Answer the pending request first.' : undefined}
           onUnarchive={unarchiveInPlace}
-          onPickArchived={(row, source) => {
-            const cur = ref.current;
-            if (!cur.paletteOpen || cur.paletteMode !== 'quick' || cur.composerOwner !== state.composerOwner ||
-                cur.overview !== source || navigationLocked(cur) || cur.board.busy || cur.pendingDelete ||
-                cur.questions.pending.length || cur.secretRequests.pending.length || cur.permissionPending) return;
-            closePalette(false);
-            void handleOpenSession(row.id, { projectResult: { row, source }, restoreArchived: true });
-          }}
+          onPickArchived={openArchivedFromPalette}
           onPickProjectChat={(row, source) => {
             const cur = ref.current;
             if (!cur.paletteOpen || cur.paletteMode !== state.paletteMode || cur.composerOwner !== state.composerOwner ||
                 cur.overview !== source || navigationLocked(cur) || cur.board.busy) return;
             closePalette(false);
             void handleOpenSession(row.id, { projectResult: { row, source } });
+          }}
+          onBrowseSessions={(path, source) => {
+            const cur = ref.current;
+            if (!cur.paletteOpen || cur.paletteMode !== state.paletteMode || cur.composerOwner !== state.composerOwner ||
+                cur.view !== state.view ||
+                cur.selectionRevision !== state.selectionRevision || cur.overview !== source || cur.overviewLoading ||
+                cur.overviewError || cur.board.workspacePath !== source.workspace_path || streamDocumentHidden() ||
+                cur.board.busy || navigationLocked(cur) || cur.pendingDelete || cur.permissionPending ||
+                cur.questions.pending.length || cur.secretRequests.pending.length || cur.board.permissions.length) return;
+            if (path === null) {
+              if ((cur.paletteMode !== 'quick' && cur.paletteMode !== 'archived') || !partialArchiveHistory(paletteInventory)) return;
+            } else if ((cur.paletteMode !== 'quick' && cur.paletteMode !== 'projects') ||
+              !validAccessWorkspace(path) || sameProjectPath(path, cur.board.workspacePath) ||
+              source.projects.filter(p => p.path === path).length !== 1 ||
+              !projectMentions?.current()?.some(p => p.path === path && !p.isCurrent)) return;
+            closePalette(false);
+            handleOpenSearch('', path ?? '', true);
           }}
           onOpenProject={(path) => {
             // open_workspace cancels the displayed turn. A search must never do this.
@@ -30006,8 +30177,13 @@ export function App() {
           onCommand={runPaletteCommand}
           onOpenFile={handlePaletteOpenFile}
           onOpenSession={(sessionId) => {
+            if (state.paletteMode === 'archived') {
+              const rows = paletteSessions.archived.filter(row => row.id === sessionId);
+              if (rows.length === 1 && state.overview) openArchivedFromPalette(rows[0]!, state.overview);
+              return;
+            }
             closePalette(false);
-            void handleOpenSession(sessionId, { restoreArchived: state.paletteMode === 'archived' });
+            void handleOpenSession(sessionId);
           }}
         />
       )}

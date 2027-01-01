@@ -5936,8 +5936,39 @@ describe('Quick switcher and scoped actions', () => {
     expectNoSubmissions();
   });
 
+  it('cannot restore from a missing project even when a local session is present', async () => {
+    await mount(false, false, 'build');
+    await key('k');
+    await act(async () => row('Archive session')!.click());
+    await key('k');
+    await act(async () => row('Archived sessions…')!.click());
+    expect(container.querySelector('.palette-session-row')).toBeNull();
+    await act(async () => { input()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    expect(allCalls('set_session_archived')).toEqual([['set_session_archived', { sessionId: owner.id, archived: true }]]);
+    expect(allCalls('replay_session_archives')).toEqual([]);
+    expect(allCalls('open_session_anywhere')).toEqual([]);
+    expectNoSubmissions();
+  });
+
   it('retains an archive after unsuccessful open and restores it only on successful navigation', async () => {
     await mount(false, false, 'build');
+    const prior = bridge.invoke.getMockImplementation()!;
+    const path = '/work/demo';
+    let reject = true;
+    let archived = false;
+    bridge.invoke.mockImplementation(async (name: string, args: { archived?: boolean }) => {
+      if (name === 'get_home_overview') return { workspace_path: path,
+        sessions: [{ ...owner, workspace_path: path }],
+        projects: [{ path, name: 'demo', session_count: 1, updated_at: owner.updated_at }] };
+      if (name === 'set_session_archived') { archived = args.archived === true; return; }
+      if (name === 'get_session_archives') return { [owner.id]: archived };
+      if (name === 'replay_session_archives') { archived = false; return true; }
+      if (name === 'open_session_anywhere') {
+        if (reject) throw new Error('workspace unavailable');
+        return snapshot(owner, false);
+      }
+      return prior(name);
+    });
     await key('k');
     await act(async () => row('Archive session')!.click());
     expect(bridge.invoke).toHaveBeenCalledWith('set_session_archived', { sessionId: owner.id, archived: true });
@@ -5949,14 +5980,21 @@ describe('Quick switcher and scoped actions', () => {
       expect(container.querySelector('.palette-session-row')?.textContent).toContain('Main conversation');
     };
     await openArchives();
-    bridge.invoke.mockRejectedValueOnce('workspace unavailable');
     await act(async () => container.querySelector<HTMLElement>('.palette-session-row')!.click());
     expect(allCalls('set_session_archived')).toHaveLength(1);
+    expect(allCalls('replay_session_archives')).toEqual([]);
     await openArchives();
-    bridge.invoke.mockResolvedValueOnce(snapshot(owner, false));
+    reject = false;
     await act(async () => container.querySelector<HTMLElement>('.palette-session-row')!.click());
-    expect(bridge.invoke).toHaveBeenCalledWith('set_session_archived', { sessionId: owner.id, archived: false });
+    expect(allCalls('set_session_archived')).toHaveLength(1);
+    expect(allCalls('replay_session_archives')).toEqual([['replay_session_archives', {
+      expectedWorkspace: path, owners: [[owner.id, path, owner.created_at]], archived: false,
+    }]]);
     expect(allCalls('open_session_anywhere')).toHaveLength(2);
+    for (const [, receipt] of allCalls('open_session_anywhere')) {
+      expect(receipt).toEqual({ sessionId: owner.id, expectedWorkspace: path,
+        expectedCreatedAt: owner.created_at, expectedArchived: true });
+    }
     expectNoSubmissions();
   });
 

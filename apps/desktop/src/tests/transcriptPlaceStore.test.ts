@@ -345,6 +345,82 @@ it('settles only the current connected jump and never records its intermediate r
   expect(settled).toHaveBeenCalledTimes(1);
 });
 
+it('recovers a settled smooth trip with zero progress once, leaving reduced motion and ordinary travel alone', async () => {
+  const { places, enter, scroller } = await display();
+  enter();
+  Object.defineProperty(scroller, 'clientWidth', { value: 640 });
+  scroller.scrollTop = 120;
+  const settled = vi.fn();
+  const move = vi.fn(({ behavior }: ScrollToOptions) => {
+    if (behavior === 'instant') scroller.scrollTop = 480;
+  });
+  Object.defineProperty(scroller, 'scrollTo', { value: move });
+  const end = () => scroller.dispatchEvent(new Event('scrollend'));
+  places.latest(scroller, false, settled);
+  scroller.firstElementChild!.dispatchEvent(new Event('scrollend', { bubbles: true }));
+  expect(places.jumping(scroller)).toBe(true);
+  scroller.dispatchEvent(new Event('scroll'));
+  end();
+  end();
+  expect(move.mock.calls).toEqual([
+    [{ top: 720, behavior: 'smooth' }], [{ top: 720, behavior: 'instant' }],
+  ]);
+  expect(scroller.scrollTop).toBe(480);
+  expect(settled).toHaveBeenCalledTimes(1);
+  expect(places.jumping(scroller)).toBe(false);
+  move.mockClear();
+  scroller.scrollTop = 35;
+  places.latest(scroller, false, settled);
+  scroller.scrollTop = 480;
+  end();
+  scroller.scrollTop = 42;
+  places.latest(scroller, true, settled);
+  end();
+  expect(move.mock.calls).toEqual([
+    [{ top: 720, behavior: 'smooth' }], [{ top: 720, behavior: 'auto' }],
+  ]);
+  expect(settled).toHaveBeenCalledTimes(2);
+});
+
+it.each(['motion', 'resize', 'geometry', 'selection', 'input', 'focus', 'pointer', 'wheel', 'key',
+  'blur', 'timeout', 'cancel', 'supersession', 'owner', 'unmount'] as const)(
+  'retires a zero-progress fallback on %s', async reason => {
+    const { places, enter, board, scroller } = await display();
+    enter();
+    vi.useFakeTimers();
+    let width = 640;
+    Object.defineProperty(scroller, 'clientWidth', { get: () => width });
+    scroller.scrollTop = 120;
+    scroller.scrollTo = vi.fn();
+    places.latest(scroller, false);
+    switch (reason) {
+      case 'motion':
+        scroller.scrollTop++;
+        scroller.dispatchEvent(new Event('scroll'));
+        scroller.scrollTop--;
+        break;
+      case 'resize': window.dispatchEvent(new Event('resize')); break;
+      case 'geometry': width -= 100; break;
+      case 'selection': document.dispatchEvent(new Event('selectionchange')); break;
+      case 'input': document.body.dispatchEvent(new Event('beforeinput')); break;
+      case 'focus': document.body.appendChild(document.createElement('input')).focus(); break;
+      case 'pointer': document.body.dispatchEvent(new Event('pointerdown')); break;
+      case 'wheel': scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -20 })); break;
+      case 'key': scroller.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp' })); break;
+      case 'blur': window.dispatchEvent(new Event('blur')); break;
+      case 'timeout': vi.advanceTimersByTime(2000); break;
+      case 'cancel': places.cancel(); break;
+      case 'supersession': places.latest(scroller, false); break;
+      case 'owner': places.enter({ ...board, workspacePath: '/different' }, scroller, false, () => board); break;
+      case 'unmount': scroller.remove(); break;
+    }
+    scroller.dispatchEvent(new Event('scrollend'));
+    vi.runAllTimers();
+    expect(scroller.scrollTo).not.toHaveBeenCalledWith({ top: 720, behavior: 'instant' });
+    expect(places.jumping(scroller)).toBe(false);
+  },
+);
+
 it('coalesces scrolls, flushes on demand, and reads the visible geometry at the quiet or maximum deadline', async () => {
   const { places, enter, scroller, read } = await display();
   enter();

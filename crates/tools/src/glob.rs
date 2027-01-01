@@ -77,8 +77,7 @@ impl Tool for GlobTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let args: GlobArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
+        let args: GlobArgs = search::arguments(args, &[], &[])?;
 
         let matcher = search::FilePattern::new(&args.pattern).map_err(|error| {
             ToolError::InvalidInput(format!("invalid glob pattern `{}`: {error}", args.pattern))

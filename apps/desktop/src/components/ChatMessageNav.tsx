@@ -9,6 +9,12 @@ import { startsBackgroundReport } from '../lib/backgroundReport';
 import type { MessageNav } from './MessageNav';
 
 type Prompts = readonly ChatWindowMessage[];
+interface FocusedPrompt {
+  article: HTMLElement;
+  source: ChatWindowMessage;
+  width: number;
+  height: number;
+}
 interface Picker {
   source: Prompts;
   anchor: HTMLElement;
@@ -27,6 +33,25 @@ function displays(node: HTMLElement, message: ChatWindowMessage) {
   const text = node.querySelector<HTMLElement>('.chat-window-text');
   return node.dataset.turnId === message.id && !!text && !text.closest(inactive) &&
     text.textContent === message.text && (!text.checkVisibility || text.checkVisibility({ checkVisibilityCSS: true }));
+}
+
+function resizeFocusedPrompt(pane: HTMLElement, position: PromptCursor, target: FocusedPrompt, visible: Prompts) {
+  const { article, source } = target;
+  if (!pane.isConnected || document.hidden || !document.hasFocus() || document.activeElement !== article ||
+      article.parentElement?.parentElement !== pane ||
+      !article.matches('article[data-role="user"][data-prompt-turn][aria-current="true"]') ||
+      document.querySelector(overlays) || document.getSelection()?.isCollapsed === false ||
+      !visible.includes(source) || source.id !== position.turnId || !displays(article, source)) return false;
+  const view = pane.getBoundingClientRect();
+  const box = article.getBoundingClientRect();
+  if (!view.height || !box.height) return false;
+  if ((box.top < view.top || box.bottom > view.bottom) && !scrollToPrompt(pane, position.sessionId, position.turnId)) {
+    return false;
+  }
+  position.scrollTop = pane.scrollTop;
+  target.width = pane.clientWidth;
+  target.height = pane.clientHeight;
+  return true;
 }
 
 /** This window has no settings access. Match the workbench defaults only.
@@ -50,6 +75,7 @@ export function useChatMessageNav(
 ) {
   const visible = useRef<Prompts>([]);
   const cursor = useRef<PromptCursor | null>(null);
+  const focused = useRef<FocusedPrompt | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [picker, setPicker] = useState<Picker | null>(null);
   const [notice, setNotice] = useState('');
@@ -68,7 +94,9 @@ export function useChatMessageNav(
     label: message.text.trim().replace(/\s+/g, ' '),
   })) : [], [prompts, !!opened]);
 
+  function releaseFocus() { focused.current = null; }
   function clear() {
+    releaseFocus();
     if (cursor.current) {
       cursor.current = null;
       setSelected(null);
@@ -76,8 +104,18 @@ export function useChatMessageNav(
     }
   }
   function atPrompt() {
-    if (!cursor.current) return false;
-    if (log.current && Math.abs(cursor.current.scrollTop - log.current.scrollTop) < 1) return true;
+    const position = cursor.current;
+    const pane = log.current;
+    if (!position || !pane) return false;
+    // A wide pane can clamp several prompts to the same bottom offset.
+    // Scroll and resize can arrive in either order. Recheck the exact
+    // focused article once per size before retiring a moved cursor.
+    const target = focused.current;
+    if (target && (target.width !== pane.clientWidth || target.height !== pane.clientHeight)) {
+      if (resizeFocusedPrompt(pane, position, target, visible.current)) return true;
+      releaseFocus();
+    }
+    if (Math.abs(position.scrollTop - pane.scrollTop) < 1) return true;
     clear();
     return false;
   }
@@ -99,10 +137,16 @@ export function useChatMessageNav(
     if (!article || !displays(article, prompts[number - 1])) return;
     const next = scrollToPrompt(pane, data.session_id, id);
     if (!next) return;
+    releaseFocus();
     cursor.current = next;
     onMove(false);
     setSelected(id);
-    if (focus) article.focus({ preventScroll: true });
+    if (focus) {
+      article.focus({ preventScroll: true });
+      if (document.activeElement === article) {
+        focused.current = { article, source: prompts[number - 1], width: pane.clientWidth, height: pane.clientHeight };
+      }
+    }
     setNotice(loadedLabel('Prompt', number, prompts.length));
   }
 
@@ -214,7 +258,7 @@ export function useChatMessageNav(
     onDismiss={() => close()} onPick={close} />, document.body);
 
   return {
-    handleKey, clear, atPrompt, selected, overlay, ids,
+    handleKey, clear, releaseFocus, atPrompt, selected, overlay, ids,
     shortcuts: !available ? '' : mac ? 'Meta+Shift+J Meta+Alt+[ Meta+Alt+]' : 'Control+Shift+J Control+Alt+[ Control+Alt+]',
     button: (
       <>

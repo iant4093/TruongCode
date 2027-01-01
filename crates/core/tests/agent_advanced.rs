@@ -11676,6 +11676,109 @@ async fn task_guard_filters_before_store_tool_start_and_dispatch_and_removes_pro
 }
 
 #[tokio::test]
+async fn task_guard_normalizes_live_model_lists_before_events_storage_and_compaction() {
+    let literal = r#"[{"title":"literal JSON"}]"#;
+    let first = json!({"content":literal,"status":"pending","extra":"discard-me"});
+    let second = json!({"content":"Ship","id":"todo-1","status":"in_progress"});
+    for (input, expected) in [
+        (
+            first.clone(),
+            json!([{"content":literal,"status":"pending","id":"todo-1"}]),
+        ),
+        (
+            json!(json!([first, second]).to_string()),
+            json!([{"content":literal,"status":"pending","id":"todo-2"},second]),
+        ),
+        (json!("[]"), json!([])),
+    ] {
+        let tool = TodoWriteMock::new();
+        let wire = json!({"todos":input});
+        let normalized = json!({"todos":expected});
+        assert!(opencode_core::agent::parse_todo_list(&wire).is_err());
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("plan", "todowrite"),
+                    call_args("plan", &wire.to_string()),
+                    done(),
+                ]),
+                Script::ok(vec![text("done"), done()]),
+                Script::ok(vec![text("summary"), done()]),
+            ])
+            .with_tools(vec![tool.tool()]),
+        );
+        h.runner = h.runner.with_task_guard(|| Some(Box::new(|_| true)));
+        h.run("use a task list").await.unwrap();
+        assert_eq!(tool.calls().as_slice(), std::slice::from_ref(&normalized));
+        assert!(h.events().iter().any(|e| matches!(e,AgentEvent::ToolCallStarted{call_id,arguments,..} if call_id=="plan" && arguments==&normalized)));
+        assert!(h.messages(h.session_id).iter().flat_map(|m| &m.parts).any(|p| matches!(p,MessagePart::ToolCall{call_id,arguments,..} if call_id=="plan" && arguments==&normalized)));
+        assert!(!format!("{:?}", h.events()).contains("discard-me"));
+        let summary = h.runner.compact_now().await.unwrap().unwrap().summary;
+        assert_eq!(json!(h.runner.latest_todos().unwrap()), expected);
+        assert!(!summary.contains("discard-me"));
+        assert_eq!(summary.contains(literal), expected != json!([]));
+    }
+}
+
+#[tokio::test]
+async fn task_guard_rejects_ambiguous_oversize_and_protected_model_lists_without_leaks() {
+    let row = json!({"content":"PRIVATE","status":"pending"});
+    let list = json!([row]).to_string();
+    for input in [
+        json!("[PRIVATE"),
+        json!(row.to_string()),
+        json!(json!(list).to_string()),
+        json!(format!("{}[]"," ".repeat(384*1024))),
+        json!(serde_json::to_string(&vec![&row;513]).unwrap()),
+        json!({"content":"PRIVATE"}),
+        json!({"content":"PRIVATE","status":"invalid"}),
+        json!({"content":"PRIVATE","status":"completed","id":"bad\nid"}),
+        json!(json!([{"content":"PRI","status":"pending"},{"content":"VATE","status":"pending"}]).to_string()),
+        json!(json!([{"content":"A","id":"PRI","status":"pending"},{"content":"B","id":"VATE","status":"completed"}]).to_string()),
+        json!(json!([{"content":"A","id":"a","status":"pending"},{"content":"B","id":"a","status":"completed"}]).to_string()),
+        row,
+    ] {
+        let tool = TodoWriteMock::new();
+        let wire = json!({"todos":input});
+        let mut h = harness(Options::new(vec![
+            Script::ok(vec![call_start("plan","todowrite"),call_args("plan",&wire.to_string()),done()]),
+            Script::ok(vec![text("done"),done()]),
+        ]).with_tools(vec![tool.tool()]));
+        h.runner = h.runner.with_task_guard(|| Some(Box::new(|s|!s.contains("PRIVATE"))));
+        for msg in task_pair(h.session_id,"keep this",false) {
+            h.store.save_message(&msg).unwrap();
+        }
+        h.run("update tasks").await.unwrap();
+        assert!(tool.calls().is_empty());
+        assert!(h.events().iter().any(|e|matches!(e,AgentEvent::ToolCallCompleted{call_id,is_error:true,..} if call_id=="plan")));
+        assert_eq!(h.runner.latest_todos().unwrap()[0].content,"keep this");
+        for surface in [format!("{:?}",h.events()),format!("{:?}",h.messages(h.session_id)),format!("{:?}",h.requests().last().unwrap().messages)] {
+            assert!(!surface.contains("PRIVATE") && !surface.contains("VATE"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_guard_does_not_interpret_serialized_imported_plans_as_live_calls() {
+    let mut h = harness(Options::new(vec![Script::ok(vec![
+        text("summary"),
+        done(),
+    ])]));
+    h.runner = h.runner.with_task_guard(|| Some(Box::new(|_| true)));
+    let mut prior = task_pair(h.session_id, "unrelated", false);
+    let rows = json!([{"content":"do not restore","status":"pending"}]);
+    prior[0].parts[0] =
+        MessagePart::tool_call("batch", "todowrite", json!({"todos":rows.to_string()}));
+    for msg in prior {
+        h.store.save_message(&msg).unwrap();
+    }
+    let summary = h.runner.compact_now().await.unwrap().unwrap().summary;
+    assert!(!summary.contains("do not restore"));
+    assert!(h.runner.latest_todos().is_none());
+    assert!(!format!("{:?}", h.requests().last().unwrap().messages).contains("do not restore"));
+}
+
+#[tokio::test]
 async fn task_guard_fails_closed_for_unavailable_credentials_and_malformed_replacement() {
     let tool = TodoWriteMock::new();
     let mut h = harness(

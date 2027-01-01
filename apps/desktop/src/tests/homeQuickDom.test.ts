@@ -78,6 +78,41 @@ afterEach(() => {
 });
 
 describe('Home title matches', () => {
+  const browse = () => [...host.querySelectorAll('button')].find(row => row.textContent === 'View all sessions');
+
+  it('offers the rest of a capped group via End without submitting a title or opening a chat', async () => {
+    await render();
+    expect(host.querySelectorAll('.session-result-row')).toHaveLength(8);
+    input().focus();
+    expect(key('ArrowDown')).toBe(true);
+    expect(key('End', {}, document.activeElement!)).toBe(true);
+    expect(document.activeElement).toBe(browse());
+    act(() => browse()!.click());
+    expect(full.mock.calls).toEqual([['']]);
+    expect(pick).not.toHaveBeenCalled();
+    await render({ overview: { ...overview, sessions: [first] } });
+    expect(browse()).toBeUndefined();
+    await render({ overview: { ...overview, sessions: [first] }, archivedIds: [first.id] });
+    expect(host.querySelector('.home-empty')?.textContent).toBe('All sessions archived.');
+    expect(browse()).toBeDefined();
+  });
+
+  it('offers Search when filters empty a capped page without claiming the whole history was archived', async () => {
+    const capped = { ...overview, projects: [{ ...projects[0]!, session_count: 201 }] };
+    await render({ overview: capped, archivedIds: rows.map(row => row.id) });
+    expect(host.querySelector('.home-empty')?.textContent).toContain('Older sessions');
+    expect(host.textContent).not.toContain('All sessions archived');
+    expect(host.textContent).not.toContain(first.title);
+    input().focus();
+    expect(key('ArrowDown')).toBe(true);
+    expect(document.activeElement).toBe(browse());
+    await render({ overview: { ...capped, sessions: [] }, loading: true });
+    expect(browse()?.disabled).toBe(true);
+    act(() => browse()!.click());
+    expect(full).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it('finds an alias without matching a replaced name, keeping focus and the actual row owner', async () => {
     const named = { ...overview, projects: projects.map(p => ({ ...p, name: p.path === away ? 'Private name' : 'Local' })) };
     const aliases = new Map([[away, '雪 Café'], ['/absent', '雪 Café']]);

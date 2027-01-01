@@ -1,6 +1,7 @@
 // Native rows are explicit overrides, including false. An absent row leaves
 // the existing desktop preference alone so older archives remain available.
 import type { SessionUiState } from './sessionState';
+import { normalizeSessionId } from './sessionMentions';
 
 export function mergeSessionArchives(
   current: SessionUiState,
@@ -27,6 +28,7 @@ export class ArchiveSync {
   private localOnly = new Set<string>();
   private read: Set<string> | null = null;
   private pending = Promise.resolve();
+  private lifetime = 0;
 
   constructor(
     private load: () => Promise<Record<string, boolean>>,
@@ -63,6 +65,7 @@ export class ArchiveSync {
 
   invalidate() {
     this.read = null;
+    this.lifetime++;
   }
 
   set(id: string, archived: boolean) {
@@ -84,6 +87,26 @@ export class ArchiveSync {
       this.writes.delete(id);
       return !this.localOnly.has(id);
     });
+  }
+
+  /** An older desktop could archive locally before native overrides existed.
+   * Only a fresh, complete read can distinguish that from a later unarchive.
+   * Reserve this row just like a replay so prior writes finish first. */
+  async review(id: string): Promise<true | 'legacy' | null> {
+    if (normalizeSessionId(id) !== id) return null;
+    const lifetime = this.lifetime;
+    let proof: true | 'legacy' | null = null;
+    const current = await this.replay([id], async () => {
+      if (this.lifetime !== lifetime) return false;
+      const values = await this.load();
+      if (!values || typeof values !== 'object' || Array.isArray(values) ||
+          (Object.getPrototypeOf(values) !== Object.prototype && Object.getPrototypeOf(values) !== null) ||
+          Object.keys(values).some(key => normalizeSessionId(key) !== key || typeof values[key] !== 'boolean')) return false;
+      if (!Object.hasOwn(values, id)) proof = 'legacy';
+      else if (values[id] === true) proof = true;
+      return proof !== null;
+    });
+    return current && this.lifetime === lifetime ? proof : null;
   }
 
   /** Reserve every member while prior writes settle, then issue one native

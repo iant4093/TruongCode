@@ -37992,6 +37992,44 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   }
 }
 
+@media (max-width: 440px) {
+  .chat-window-tools { gap: 5px; padding-inline: 8px; }
+  .chat-window-tools .find-button { flex: none; }
+  .chat-window-workbench span { display: none; }
+}
+
+@media (max-height: 400px) {
+  .chat-window-tools, .chat-window-find { padding-block: 3px; }
+  .chat-window-prompt { padding-block: 2px 4px; }
+  .chat-window-prompt .composer-card { gap: 2px; padding: 4px 8px; }
+  .chat-window-prompt .composer-input {
+    min-height: 28px;
+    max-height: clamp(28px, 12dvh, 42px);
+    padding-block: 1px;
+  }
+}
+
+/* The available display can be shorter than the native minimum. Leave
+   a readable line in Find and keep window controls above the overflow. */
+@media (max-height: 360px) {
+  .chat-window { overflow-y: auto; scroll-padding-top: 51px; }
+  .chat-window .display-titlebar {
+    position: sticky;
+    top: 0;
+    z-index: 4;
+    background: var(--surface-main);
+  }
+  .chat-window-log { min-height: 42px; }
+  /* Keep the last line above the bottom inset even at the minimum height. */
+  .chat-window-column { padding-bottom: 12px; }
+}
+
+@media (max-height: 250px) {
+  .chat-window-prompt { padding: 1px 8px 2px; }
+  .chat-window-prompt .composer-card { gap: 1px; padding: 3px 6px; }
+  .chat-window-prompt-tools, #chat-prompt-note { line-height: 1.25; }
+}
+
 .chat-window-message {
   min-width: 0;
   -webkit-user-select: text;

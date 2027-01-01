@@ -79,8 +79,7 @@ impl Tool for ListTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let args: ListArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
+        let args: ListArgs = search::arguments(args, &["depth"], &[])?;
 
         let depth_arg = args.depth.unwrap_or(DEFAULT_DEPTH);
         if depth_arg == 0 {

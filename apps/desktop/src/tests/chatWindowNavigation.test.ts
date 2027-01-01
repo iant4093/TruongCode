@@ -212,3 +212,79 @@ it('cancels changed user content and owner changes and refuses hidden targets', 
   expect(get('main').inert).toBe(false);
   expect(get('[role=alert]').textContent).toContain('Chat unavailable');
 });
+
+async function focusedRequest() {
+  await mount();
+  const pane = log();
+  let width = 780;
+  Object.defineProperty(pane, 'clientWidth', { get: () => width });
+  pane.getBoundingClientRect = () => new DOMRect(10, 0, width, 220);
+  const article = users()[1];
+  article.getBoundingClientRect = () => new DOMRect(10, (width < 500 ? 920 : 640) - pane.scrollTop, width, 100);
+  key('[', { metaKey: true, code: 'BracketLeft', altKey: true });
+  expect(document.activeElement).toBe(article);
+  expect(pane.scrollTop).toBe(624);
+  return {
+    pane, article,
+    resize: (size: number, scrollFirst = false) => act(() => {
+      width = size;
+      if (scrollFirst) pane.dispatchEvent(new Event('scroll'));
+      window.dispatchEvent(new Event('resize'));
+      pane.dispatchEvent(new Event('scroll'));
+    }),
+  };
+}
+
+it.each([true, false])('keeps only the clipped keyboard prompt in view after reflow (scroll first %s)', async first => {
+  const { pane, article, resize } = await focusedRequest();
+  pane.scrollTop = 592;
+  resize(700);
+  expect(pane.scrollTop).toBe(592); // Already visible after native anchoring.
+  const stream = structuredClone(state);
+  stream.messages[3].text += ' more';
+  await refresh(stream);
+  pane.scrollTop = 550;
+  resize(400, first);
+  expect(pane.scrollTop).toBe(904);
+  expect(article.getBoundingClientRect().top).toBe(16);
+  expect(document.activeElement).toBe(article);
+  expect(active()).toBe(article);
+  resize(780, first);
+  expect(pane.scrollTop).toBe(624);
+  key(']', { metaKey: true, code: 'BracketRight', altKey: true });
+  expect(document.activeElement).toBe(pane);
+  expect(active()).toBeNull();
+  resize(400);
+  expect(pane.scrollTop).toBe(pane.scrollHeight);
+});
+
+it.each(['wheel', 'keyboard', 'edit', 'picker', 'Find', 'selection', 'changed', 'stale', 'owner'] as const)(
+  'does not reclaim a keyboard destination after %s takes over', async mode => {
+    const { pane, article, resize } = await focusedRequest();
+    if (mode === 'wheel') act(() => { pane.dispatchEvent(new WheelEvent('wheel', { deltaY: -60, bubbles: true })); });
+    if (mode === 'keyboard') key('PageUp');
+    if (mode === 'edit') fill(draft(), 'Never replace this draft');
+    if (mode === 'picker') {
+      key('J', { metaKey: true, shiftKey: true, code: 'KeyJ' });
+      await ready();
+      key('Escape');
+      expect(document.activeElement).toBe(article);
+    }
+    if (mode === 'Find') key('f', { metaKey: true });
+    if (mode === 'selection') document.getSelection()!.selectAllChildren(article);
+    if (mode === 'changed') {
+      const changed = structuredClone(state);
+      changed.messages[2].text += ' revised';
+      await refresh(changed);
+    }
+    if (mode === 'stale') article.querySelector('.chat-window-text')!.textContent = 'Replaced in this view';
+    if (mode === 'owner') await refresh({ ...state, session_id: SESSION_ID_2 });
+    const before = document.activeElement;
+    resize(400);
+    expect(pane.scrollTop).toBe(624);
+    expect(document.activeElement).toBe(before);
+    if (mode === 'edit') expect(draft().value).toBe('Never replace this draft');
+    if (mode === 'owner') expect(pane.isConnected).toBe(false);
+    if (mode === 'selection') document.getSelection()!.removeAllRanges();
+  },
+);

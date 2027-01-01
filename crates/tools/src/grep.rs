@@ -130,8 +130,19 @@ impl Tool for GrepTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let args: GrepArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
+        let args: GrepArgs = search::arguments(
+            args,
+            &[
+                "context",
+                "before_context",
+                "beforeContext",
+                "after_context",
+                "afterContext",
+                "max_line_chars",
+                "maxLineChars",
+            ],
+            &["literal", "case_sensitive", "caseSensitive"],
+        )?;
 
         if args.pattern.is_empty() {
             return Err(ToolError::InvalidInput(

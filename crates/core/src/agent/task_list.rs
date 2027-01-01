@@ -170,6 +170,29 @@ impl Guard<'_> {
         Ok(rows)
     }
 
+    // Some models put a JSON list inside a string or supply its only row
+    // directly. Resolve that one layer for a live native call only. Stored
+    // history must already contain the checked list and cannot opt in.
+    fn checked_live(&mut self, arguments: &mut Value) -> Result<Vec<TodoItem>, ToolError> {
+        if let Some(todos) = arguments.get_mut("todos") {
+            match todos {
+                // Allow escaped labels and IDs plus the keys of 512 rows.
+                Value::String(text)
+                    if text.len() <= 384 * 1024 && text.trim_start().starts_with('[') =>
+                {
+                    let rows = serde_json::from_str::<Vec<Value>>(text)
+                        .map_err(|_| invalid("todos must be a list"))?;
+                    *todos = Value::Array(rows);
+                }
+                Value::Object(_) => {
+                    *todos = Value::Array(vec![todos.take()]);
+                }
+                _ => {}
+            }
+        }
+        self.checked(arguments)
+    }
+
     // For native hosts the same checked projection must reach the event bus,
     // replay history and the executable tool. Never persist unknown fields
     // or include model-provided data in an argument error.
@@ -177,10 +200,10 @@ impl Guard<'_> {
         if call.name != "todowrite" || self.policy.0.get().is_none() {
             return;
         }
-        let CallArguments::Parsed(args) = &call.arguments else {
+        let CallArguments::Parsed(args) = &mut call.arguments else {
             return;
         };
-        call.arguments = match self.checked(args) {
+        call.arguments = match self.checked_live(args) {
             Ok(rows) => CallArguments::Parsed(json!({"todos":rows})),
             Err(ToolError::InvalidInput(error) | ToolError::InvalidArguments(error)) => {
                 CallArguments::Invalid {

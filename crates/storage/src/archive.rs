@@ -171,6 +171,54 @@ impl SqliteRepository {
         Ok(true)
     }
 
+    /// Verify an archived primary chat without loading any messages. A legacy
+    /// local-only choice is valid only while there is no explicit decision,
+    /// including a restore made by another client.
+    pub fn matches_archived_owner(
+        &self,
+        id: Uuid,
+        workspace: &str,
+        created_at: i64,
+        legacy: bool,
+    ) -> Result<bool, StorageError> {
+        if workspace.trim().is_empty() {
+            return Ok(false);
+        }
+        let db = self.lock()?;
+        Ok(db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sessions s LEFT JOIN session_archives a ON a.session_id=s.id
+                WHERE s.id=?1 AND s.workspace_path=?2 AND s.created_at=?3
+                  AND s.parent_id IS NULL
+                  AND ((?4=1 AND a.session_id IS NULL) OR (?4=0 AND a.archived=1))
+            )",
+            params![id.to_string(), workspace, created_at, legacy],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Record a restore for an older local-only archive. Never overwrite a
+    /// newer native choice, even if the new choice is also an archive.
+    pub fn restore_legacy_archive(
+        &self,
+        id: Uuid,
+        workspace: &str,
+        created_at: i64,
+    ) -> Result<bool, StorageError> {
+        if workspace.trim().is_empty() {
+            return Ok(false);
+        }
+        let db = self.lock()?;
+        let count = db.execute(
+            "INSERT INTO session_archives(session_id, archived)
+             SELECT id,0 FROM sessions
+             WHERE id=?1 AND workspace_path=?2 AND created_at=?3 AND parent_id IS NULL
+             ON CONFLICT(session_id) DO NOTHING",
+            params![id.to_string(), workspace, created_at],
+        )?;
+        Ok(count == 1)
+    }
+
     /// Undo or redo one user archive group across Home or Search. Only the
     /// exact top-level rows with the opposite explicit decision are eligible.
     /// The first mismatch (including a duplicate ID) rolls back the whole group.

@@ -119,6 +119,50 @@ impl Roots {
     }
 }
 
+/// A model may quote a page number or a match flag. Only interpret a
+/// canonical decimal or lowercase boolean in a field owned by this search.
+/// Keep paths, patterns, exclude rules and hidden-file visibility untouched.
+pub(crate) fn arguments<T: serde::de::DeserializeOwned>(
+    mut args: Value,
+    counts: &[&str],
+    flags: &[&str],
+) -> Result<T, ToolError> {
+    if let Value::Object(fields) = &mut args {
+        for (key, value) in fields {
+            let Value::String(text) = value else { continue };
+            let key = key.as_str();
+            if matches!(key, "offset" | "limit") || counts.contains(&key) {
+                // Match JSON's unambiguous integer spelling and safe range.
+                if text.len() <= 16
+                    && (text == "0" || !text.starts_with('0'))
+                    && text.bytes().all(|c| c.is_ascii_digit())
+                {
+                    if let Ok(n @ 0..=9_007_199_254_740_991) = text.parse::<u64>() {
+                        *value = Value::from(n);
+                        continue;
+                    }
+                }
+                return Err(ToolError::InvalidArguments(format!(
+                    "Invalid arguments: expected a nonnegative integer for {key}"
+                )));
+            }
+            if flags.contains(&key) {
+                *value = match text.as_str() {
+                    "true" => Value::Bool(true),
+                    "false" => Value::Bool(false),
+                    _ => {
+                        return Err(ToolError::InvalidArguments(format!(
+                            "Invalid arguments: expected a boolean for {key}"
+                        )))
+                    }
+                };
+            }
+        }
+    }
+    serde_json::from_value(args)
+        .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct Options {
     #[serde(default)]

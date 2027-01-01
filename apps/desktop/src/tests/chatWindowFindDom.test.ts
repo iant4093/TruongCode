@@ -163,6 +163,53 @@ it('keeps the first exact hit through an earlier insertion but refuses old posit
   expect(get('[role=alert]').textContent).toContain('Chat unavailable');
 });
 
+it('keeps attached replies through local zoom before resize delivery and respects a subsequent reader', async () => {
+  await mount();
+  const log = get('.chat-window-log');
+  const draft = get<HTMLTextAreaElement>('textarea');
+  set(draft, 'keep this draft');
+  draft.setSelectionRange(1, 4, 'backward');
+  let offset = 800;
+  Object.defineProperties(log, {
+    clientHeight: { value: 200 },
+    scrollHeight: { get: () => 1000 * Number(log.style.zoom) },
+    scrollTop: {
+      get: () => offset,
+      set: (value: number) => { offset = Math.min(value, log.scrollHeight - log.clientHeight); },
+    },
+  });
+  function notify() {
+    act(() => {
+      log.dispatchEvent(new Event('scroll'));
+      resize();
+    });
+  }
+  for (const top of [900, 1000]) {
+    key('=', { metaKey: true, code: 'Equal' });
+    notify();
+    expect(log.scrollTop).toBe(top);
+    expect(get('.chat-window-latest')).toBeNull();
+  }
+  log.scrollTop = 225;
+  notify();
+  key('0', { metaKey: true, code: 'Digit0' });
+  notify();
+  expect(log.style.zoom).toBe('1');
+  expect(log.scrollTop).toBe(225);
+  expect(document.activeElement).toBe(draft);
+  expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
+    .toEqual(['keep this draft', 1, 4, 'backward']);
+  act(() => get('.chat-window-latest').click());
+  expect(log.scrollTop).toBe(800);
+  // The native wheel has moved, but the scroll event is still queued.
+  act(() => { log.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -320 })); });
+  log.scrollTop -= 320;
+  key('=', { metaKey: true, code: 'Equal' });
+  notify();
+  expect(log.scrollTop).toBe(480);
+  expect(get('.chat-window-latest')).toBeTruthy();
+});
+
 it('keeps a tail match through reflow, honors assistive and pointer scrolling and reattaches on F3', async () => {
   await mount();
   const log = get('.chat-window-log');
@@ -206,4 +253,52 @@ it('keeps a tail match through reflow, honors assistive and pointer scrolling an
   expect(log.scrollTop).toBe(1380);
   key('F3', { shiftKey: true });
   expect(log.scrollTop).toBe(130);
+});
+
+it('reveals only the requested compact section below the caption while retaining the reading position and draft', async () => {
+  await mount();
+  const panel = get('main.chat-window');
+  const log = get('.chat-window-log');
+  const draft = get<HTMLTextAreaElement>('textarea');
+  const button = get('button.chat-window-workbench');
+  expect(button.getAttribute('aria-label')).toBe('Show workbench');
+  expect(button.title).toBe('Show workbench');
+  set(draft, 'retain this draft');
+  draft.setSelectionRange(2, 8, 'backward');
+  Object.defineProperties(log, {
+    scrollHeight: { value: 960 }, clientHeight: { value: 42 },
+    scrollTop: { value: 317, writable: true },
+  });
+  act(() => { log.dispatchEvent(new Event('scroll')); });
+  key('f', { metaKey: true });
+  let height = 206;
+  Object.defineProperties(panel, { clientHeight: { get: () => height }, scrollHeight: { value: 308 } });
+  vi.spyOn(panel, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, 303, height));
+  vi.spyOn(get('.display-titlebar'), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 303, 51));
+  function section(node: HTMLElement, top: number, size: number) {
+    vi.spyOn(node, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, top - panel.scrollTop, 303, size));
+  }
+  section(get('.chat-window-tools'), 51, 40);
+  section(get('.chat-window-find'), 91, 71);
+  section(log, 162, 42);
+  section(get('.chat-window-prompt'), 204, 104);
+  key('l', { ctrlKey: true });
+  expect(document.activeElement).toBe(draft);
+  expect(panel.scrollTop).toBe(102);
+  expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
+    .toEqual(['retain this draft', 2, 8, 'backward']);
+  draft.setSelectionRange(8, 8);
+  key('F6');
+  expect(get('.chat-window-tools').contains(document.activeElement)).toBe(true);
+  expect(panel.scrollTop).toBe(0);
+  height = 188;
+  act(() => resize());
+  expect(panel.scrollTop).toBe(0);
+  key('F6');
+  expect(document.activeElement).toBe(query());
+  expect(panel.scrollTop).toBe(16);
+  key('Escape');
+  expect(document.activeElement).toBe(draft);
+  expect(panel.scrollTop).toBe(120);
+  expect(log.scrollTop).toBe(317);
 });

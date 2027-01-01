@@ -38427,6 +38427,7 @@ mod fork_origin;
 mod fork_prompt;
 mod goal;
 mod history_namespace;
+mod home_overview;
 mod jobs;
 mod language_servers;
 mod local_context;

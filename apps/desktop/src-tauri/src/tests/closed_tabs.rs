@@ -153,3 +153,112 @@ async fn saved_tab_lookup_is_bounded_and_title_free_beyond_home_and_rechecks_arc
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewed_archives_require_exact_primary_owners_and_remain_archived_until_replay() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let here = workspace_key(&fixture.workspace);
+    let other = workspace_key(&fixture.add_workspace("Archived chats"));
+    let shell = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(shell.handle().clone()));
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    shell.manage(Arc::clone(&runtime));
+    let window = WebviewWindowBuilder::new(&shell, "main", Default::default())
+        .build()
+        .unwrap();
+    let live = runtime.new_session().await.unwrap().session;
+    let child = create_history_child(&fixture, &here, "Worker", live.id);
+    let foreign = create_history_session(&fixture, &other, "Archived");
+    let legacy = create_history_session(&fixture, &here, "Local only");
+    let repo =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let created = |id| repo.get_session(id).unwrap().unwrap().created_at;
+    let stamp = created(foreign);
+    let local_stamp = created(legacy);
+    repo.set_session_archived(foreign, true).unwrap();
+
+    let open = |value| invoke_ipc(&window, "open_session_anywhere", value);
+    let args = |id, path: &str, at, source: Value| {
+        json!({
+            "sessionId":id, "expectedWorkspace":path, "expectedCreatedAt":at, "expectedArchived":source
+        })
+    };
+    let explicit = args(foreign, &other, stamp, json!(true));
+    let local = args(legacy, &here, local_stamp, json!("legacy"));
+    for bad in [
+        json!({"sessionId":foreign, "expectedArchived":true}),
+        json!({"sessionId":foreign, "expectedWorkspace":other, "expectedArchived":true}),
+        json!({"sessionId":foreign, "expectedCreatedAt":stamp, "expectedArchived":true}),
+        args(foreign, &here, stamp, json!(true)),
+        args(foreign, &other, stamp + 1, json!(true)),
+        args(foreign, &other, stamp, json!("true")),
+        args(foreign, &other, stamp, json!(false)),
+        args(foreign, &other, stamp, json!("legacy")),
+        args(legacy, &here, local_stamp, json!(true)),
+        args(child, &here, created(child), json!("legacy")),
+    ] {
+        assert!(open(bad).is_err());
+        assert_eq!(
+            runtime.bootstrap().await.unwrap().session.unwrap().id,
+            live.id
+        );
+    }
+    let opened = open(explicit.clone()).unwrap();
+    assert_eq!(opened["session"]["id"], foreign.to_string());
+    assert_eq!(opened["workspace_path"], other);
+    assert!(repo.session_archives().unwrap()[&foreign]);
+    let replay = |value| invoke_ipc(&window, "replay_session_archives", value).unwrap();
+    let restore = |root: &str, id, path: &str, at| {
+        json!({
+            "expectedWorkspace":root, "owners":[[id,path,at]], "archived":false
+        })
+    };
+    assert_eq!(replay(restore(&here, foreign, &other, stamp)), false);
+    assert_eq!(replay(restore(&other, foreign, &other, stamp + 1)), false);
+    assert_eq!(replay(restore(&other, foreign, &other, stamp)), true);
+    assert!(!repo.session_archives().unwrap()[&foreign]);
+    assert!(open(explicit).is_err());
+    assert!(open(args(foreign, &other, stamp, json!("legacy"))).is_err());
+    let selected = open(local.clone()).unwrap();
+    assert_eq!(selected["session"]["id"], legacy.to_string());
+    assert!(!repo.session_archives().unwrap().contains_key(&legacy));
+
+    let restore_local = |id, path: &str, at| {
+        let mut body = restore(&here, id, path, at);
+        body["expectedArchived"] = json!("legacy");
+        body
+    };
+    let mut many = restore_local(legacy, &here, local_stamp);
+    many["owners"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([live.id, here, live.created_at]));
+    let mut wrong_action = restore_local(legacy, &here, local_stamp);
+    wrong_action["archived"] = json!(true);
+    for bad in [
+        many,
+        wrong_action,
+        restore_local(child, &here, created(child)),
+        restore_local(legacy, &here, local_stamp + 1),
+        restore_local(legacy, &other, local_stamp),
+        restore_local(foreign, &other, stamp),
+        restore(&here, legacy, &here, local_stamp),
+    ] {
+        assert_eq!(replay(bad), false);
+    }
+    assert!(!repo.session_archives().unwrap().contains_key(&legacy));
+    let once = restore_local(legacy, &here, local_stamp);
+    assert_eq!(replay(once.clone()), true);
+    assert!(!repo.session_archives().unwrap()[&legacy]);
+    assert_eq!(replay(once.clone()), false);
+    assert!(open(local).is_err());
+    repo.set_session_archived(legacy, true).unwrap();
+    assert_eq!(replay(once), false);
+    assert!(repo.session_archives().unwrap()[&legacy]);
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
