@@ -4,6 +4,7 @@
 mod piped;
 pub(super) use piped::with_backup_input;
 
+use std::future::Future;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
@@ -166,7 +167,7 @@ pub(super) async fn launch(
     auto: bool,
     log_level: Option<LogLevel>,
 ) -> Result<i32, CliError> {
-    Box::pin(launch_with_layout(args, None, auto, log_level)).await
+    launch_with_layout(args, None, auto, log_level).await
 }
 
 #[derive(Clone, Copy)]
@@ -222,25 +223,42 @@ pub(super) async fn launch_mini(
     log_level: Option<LogLevel>,
 ) -> Result<i32, CliError> {
     let layout = MiniLayout::from(&args);
-    Box::pin(launch_with_layout(
-        args.interactive,
-        Some(layout),
-        false,
-        log_level,
-    ))
-    .await
+    launch_with_layout(args.interactive, Some(layout), false, log_level).await
 }
 
-async fn launch_with_layout(
+enum Start<F> {
+    Exit(i32),
+    Ready(F),
+}
+
+// Construct the setup future outside the poll path. In a Windows debug
+// build its poll frame alone can take around 400 KiB. Return from it before
+// driving the UI, so key handling never shares the stack with setup.
+fn launch_with_layout(
+    args: InteractiveArgs,
+    mini: Option<MiniLayout>,
+    auto: bool,
+    log_level: Option<LogLevel>,
+) -> impl Future<Output = Result<i32, CliError>> {
+    let preparing = Box::pin(prepare(args, mini, auto, log_level));
+    async move {
+        match preparing.await? {
+            Start::Exit(code) => Ok(code),
+            Start::Ready(session) => session.await,
+        }
+    }
+}
+
+async fn prepare(
     mut args: InteractiveArgs,
     mini: Option<MiniLayout>,
     auto: bool,
     log_level: Option<LogLevel>,
-) -> Result<i32, CliError> {
+) -> Result<Start<impl Future<Output = Result<i32, CliError>>>, CliError> {
     args.mode = CliMode::requested(args.mode, args.agent.as_deref())?;
     // Reject conflicting flags before waiting for or consuming Mini input.
     // Read before setup and keep the keyboard guard through terminal restore.
-    let (_keys, piped_bytes) =
+    let (keys, piped_bytes) =
         if mini.is_some() && io::stdout().is_terminal() && !io::stdin().is_terminal() {
             let (keys, prompt, bytes) = piped::take(args.prompt.take())?;
             args.prompt = prompt;
@@ -266,7 +284,7 @@ async fn launch_with_layout(
     let allow_draft = interactive
         && args.resume
         && args.session.is_none()
-        && (!args.fork || _keys.is_none() && args.prompt.is_some());
+        && (!args.fork || keys.is_none() && args.prompt.is_some());
     let existing = if allow_draft {
         latest_continuation(repository.as_ref(), &workspace).map(|latest| match latest {
             Continuation::Found(row) => Some(row),
@@ -317,7 +335,7 @@ async fn launch_with_layout(
     }
     options.wide_emoji = args.wide_emoji.then_some(true);
     options.show_chat_title =
-        args.show_chat_title && interactive && _keys.is_none() && !options.mini_scrollback;
+        args.show_chat_title && interactive && keys.is_none() && !options.mini_scrollback;
     options.targets.cost = args.cost_target;
     options.targets.tokens = args.token_target;
     options.kitty_graphics =
@@ -325,7 +343,7 @@ async fn launch_with_layout(
     options.resume_hint = args.resume_hint
         && interactive
         && !options.mini_scrollback
-        && (existing.is_some() || !review_draft && _keys.is_none())
+        && (existing.is_some() || !review_draft && keys.is_none())
         && !args.fork;
     options.auto_approve = auto;
     let mut runtime_options = options.runtime_options();
@@ -407,7 +425,7 @@ async fn launch_with_layout(
         prompt: args.prompt.is_some() && !review_draft,
     };
     let Some(mut ready) = Box::pin(tui::onboarding::prepare(&loaded, id, launch)).await? else {
-        return Ok(runtime::EXIT_CANCELLED);
+        return Ok(Start::Exit(runtime::EXIT_CANCELLED));
     };
     if log_level.is_none() {
         logging::init(None);
@@ -423,7 +441,7 @@ async fn launch_with_layout(
         && !options.mini_scrollback
         && loaded.config.enabled_mcp_servers().next().is_some();
     let measure =
-        args.detect_emoji_width && interactive && _keys.is_none() && !options.mini_scrollback;
+        args.detect_emoji_width && interactive && keys.is_none() && !options.mini_scrollback;
     let mut review = (review_draft || ready.terminal.is_some() || measure)
         .then(|| tui::continue_draft::Review::listen(review_draft && args.fork, &mut ready))
         .transpose()?;
@@ -436,7 +454,7 @@ async fn launch_with_layout(
         // Restore the screen while the same listener still owns it.
         if let Some(code) = review.as_ref().and_then(|guard| guard.interrupted()) {
             drop(ready.terminal);
-            return Ok(code);
+            return Ok(Start::Exit(code));
         }
         options.wide_emoji = measured?;
     }
@@ -465,7 +483,7 @@ async fn launch_with_layout(
             .await?
             else {
                 drop(ready.terminal);
-                return Ok(review.interrupted().unwrap_or_default());
+                return Ok(Start::Exit(review.interrupted().unwrap_or_default()));
             };
             draft = Some(approved);
         }
@@ -474,12 +492,12 @@ async fn launch_with_layout(
         }
         let Some(runtime) = Box::pin(review.start(prepared)).await? else {
             drop(ready.terminal);
-            return Ok(review.interrupted().unwrap_or_default());
+            return Ok(Start::Exit(review.interrupted().unwrap_or_default()));
         };
         if !owner.is_current() || review.interrupted().is_some() {
             drop(ready.terminal);
             runtime.shutdown().await;
-            return review.interrupted().ok_or_else(changed);
+            return review.interrupted().map(Start::Exit).ok_or_else(changed);
         }
         runtime
     } else {
@@ -489,7 +507,7 @@ async fn launch_with_layout(
             let pair = tui::terminal::ensure_terminal(&mut ready.terminal)?;
             let Some(runtime) = Box::pin(draft.wait(&mut pair.1, building)).await? else {
                 drop(ready.terminal);
-                return Ok(draft.exit_code());
+                return Ok(Start::Exit(draft.exit_code()));
             };
             startup = Some(draft);
             runtime
@@ -542,7 +560,7 @@ async fn launch_with_layout(
     if let Some(code) = review.as_ref().and_then(|guard| guard.interrupted()) {
         drop(guard);
         runtime.shutdown().await;
-        return Ok(code);
+        return Ok(Start::Exit(code));
     }
     let mut host = tui::app::Host::open_launch(
         runtime,
@@ -595,11 +613,38 @@ async fn launch_with_layout(
     let startup = review
         .map(tui::app::Startup::Reviewed)
         .or_else(|| startup.map(tui::app::Startup::Connecting));
-    let result = Box::pin(host.run_after_connect(terminal, startup)).await;
-    drop(guard);
-    let (code, hint) = result?;
-    if let Some(hint) = hint {
-        hint.print();
+    let session = Box::pin(host.run_after_connect(terminal, startup));
+    // Keep the original console reader alive through terminal restoration,
+    // including cancellation and early errors from the session.
+    Ok(Start::Ready(async move {
+        let result = session.await;
+        drop(guard);
+        let (code, hint) = result?;
+        if let Some(hint) = hint {
+            hint.print();
+        }
+        drop(keys);
+        Ok(code)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_launch_keeps_setup_and_host_out_of_the_command_future() {
+        let mini = MiniLayout {
+            replay: None,
+            enable_replay: false,
+            scrollback: true,
+            splash: false,
+            quiet: None,
+        };
+        for layout in [None, Some(mini)] {
+            let future = launch_with_layout(InteractiveArgs::default(), layout, false, None);
+            let bytes = std::mem::size_of_val(&future);
+            assert!(bytes < 4096, "terminal launch retains {bytes} bytes");
+        }
     }
-    Ok(code)
 }
