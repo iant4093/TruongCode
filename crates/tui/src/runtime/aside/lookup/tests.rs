@@ -136,6 +136,35 @@ async fn read_search_and_list_use_current_review_once_without_any_chat_messages(
 }
 
 #[tokio::test]
+async fn file_and_directory_lookups_pin_the_same_resolved_parent_and_detect_replacement() {
+    let f = Fixture::new().await;
+    let root = &f.runner.config().workspace_root;
+    let src = root.join("src");
+    let canonical = fs::canonicalize(&src).unwrap();
+    let ordinary = crate::runtime::strip_verbatim_prefix(canonical.clone());
+    let expected = WorkspaceDirectory::open(&ordinary).unwrap();
+    let file = f.prepare(READ).unwrap();
+    let directory = f.prepare(r#"{"kind":"list","target":"src"}"#).unwrap();
+    for review in [&file, &directory] {
+        assert!(review.scope.target.as_ref() == Some(&expected));
+        assert!(review.current());
+        assert!(review.description().contains(&normalize_path(&canonical)));
+    }
+    assert_eq!(
+        &*file.scope.permit.target,
+        &normalize_path(&src.join("demo.rs"))
+    );
+    fs::rename(&src, root.join("older")).unwrap();
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("demo.rs"), "replacement").unwrap();
+    for review in [&file, &directory] {
+        assert!(!review.current());
+        assert!(review.execute().await.is_err());
+        assert!(!review.scope.permit.used.load(Ordering::Acquire));
+    }
+}
+
+#[tokio::test]
 async fn current_policy_and_folder_bind_the_decision_and_the_reviewed_result() {
     let f = Fixture::new().await;
     let evidence = f.prepare(READ).unwrap().execute().await.unwrap();

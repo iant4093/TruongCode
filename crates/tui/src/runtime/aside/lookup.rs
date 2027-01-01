@@ -383,7 +383,11 @@ impl Proposal {
             }
             guarded.canonical.parent().ok_or(BLOCKED)?
         };
-        let pin = WorkspaceDirectory::open(parent).map_err(|_| BLOCKED)?;
+        // The path guard returns the OS canonical spelling. Directory pins
+        // compare ordinary drive and UNC roots on Windows. Convert only the
+        // already resolved parent, keeping the reviewed permission target intact.
+        let directory = crate::runtime::strip_verbatim_prefix(parent.to_owned());
+        let pin = WorkspaceDirectory::open(&directory).map_err(|_| BLOCKED)?;
         for (caption, path) in [
             ("\nLocation: ", &guarded.logical),
             ("\nResolved: ", &guarded.canonical),
