@@ -232,6 +232,54 @@ it('does not search the workspace for empty lists and keeps feedback and clear a
   expect(search).not.toHaveBeenCalled();
 });
 
+it.each(['column', 'refresh', 'workspace'])('retires a Quick Open scroll exemption and its action on %s change', async reason => {
+  await render();
+  await type('workspace.ts:2:5');
+  await tick(120);
+  const field = input();
+  const row = selected();
+  const list = row.parentElement!;
+  field.getBoundingClientRect = () => new DOMRect(0, 0, 350, 30);
+  list.getBoundingClientRect = () => new DOMRect(0, 60, 350, 280);
+  row.getBoundingClientRect = () => new DOMRect(0, 76, 350, 34);
+  await key('ContextMenu');
+  const menu = getContextMenuRequest()!;
+  const action = menu.sections.flatMap(section => section.items).find(item => item.id === 'file-open')!;
+  expect(menu.sameFilePosition?.(list, field)).toBe(true);
+  act(() => { hideContextMenu(); });
+  if (reason === 'column') await type('workspace.ts:2:6');
+  if (reason === 'refresh') await render('workspace', 1);
+  if (reason === 'workspace') {
+    await render('workspace', 0, { ...tabs, workspace: '/other' });
+    await render();
+  }
+  await tick(120);
+  expect(menu.sameFilePosition?.(list, field)).toBe(false);
+  action.onSelect();
+  expect(choose).not.toHaveBeenCalled();
+});
+
+it.each(['open', 'closed'] as const)('ties a keyboard menu to the exact %s file, leaving pointer scroll dismissal intact', async scope => {
+  await render(scope);
+  const row = selected();
+  const list = row.parentElement!;
+  input().getBoundingClientRect = () => new DOMRect(0, 0, 320, 30);
+  list.getBoundingClientRect = () => new DOMRect(0, 60, 320, 240);
+  row.getBoundingClientRect = () => new DOMRect(0, 90, 320, 34);
+  await key('F10', { shiftKey: true });
+  const same = getContextMenuRequest()!.sameFilePosition!;
+  expect(same(list, input())).toBe(true);
+  act(() => { hideContextMenu(); });
+  await key('ArrowDown');
+  expect(selected()).not.toBe(row);
+  expect(same(list, input())).toBe(false);
+  act(() => { row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+  expect(getContextMenuRequest()?.menuId).toBe('quick-open-context-menu');
+  expect(getContextMenuRequest()?.sameFilePosition).toBeUndefined();
+  expect(search).not.toHaveBeenCalled();
+  expect(choose).not.toHaveBeenCalled();
+});
+
 it('retires an old point when only the column changes in a keyboard menu', async () => {
   await render('open');
   await type('a/app.ts:2:5');
@@ -596,6 +644,22 @@ it('rejects missing, duplicate, oversize and mislabeled full-path answers as fil
   expect(insert).not.toHaveBeenCalled();
   expect(open).not.toHaveBeenCalled();
   expect(reveal).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('keeps a modified F10 binding separate from Quick Open file actions (Mac %s)', async isMac => {
+  const keymap = effectiveKeymap({ quickOpen: ['Mod+Shift+F10'] }, isMac);
+  await render('open', 0, tabs, [], () => keymap);
+  const shortcut = { code: 'F10', shiftKey: true, metaKey: isMac, ctrlKey: !isMac };
+  expect(await key('F10', { ...shortcut, repeat: true })).toBe(true);
+  expect(dismiss).not.toHaveBeenCalled();
+  expect(await key('F10', { ...shortcut, isComposing: true })).toBe(false);
+  expect(await key('F10', { shiftKey: true, modifierAltGraph: true })).toBe(false);
+  expect(getContextMenuRequest()).toBeNull();
+  expect(dismiss).not.toHaveBeenCalled();
+  expect(await key('F10', shortcut)).toBe(true);
+  expect(dismiss).toHaveBeenCalledOnce();
+  expect(choose).not.toHaveBeenCalled();
+  expect(getContextMenuRequest()).toBeNull();
 });
 
 it.each([false, true])('dismisses with the live Quick Open shortcut only in the focused picker (Mac %s)', async isMac => {

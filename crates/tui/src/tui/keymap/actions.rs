@@ -85,6 +85,9 @@ impl AppState {
                         | Action::HistoryNext
                         | Action::PromptMedia
                         | Action::UsageHistory
+                        | Action::RenameActive
+                        | Action::CompactActive
+                        | Action::ToggleSummary
                         | Action::ChangeDirectory
                         | Action::PromptEditor
                         | Action::ClearEditorContext
@@ -172,10 +175,10 @@ impl AppState {
             | QueuedSteer | FindNext | FindPrevious | PermissionFullscreen | AsideFullscreen
             | AsideClose | SessionPin | PickerPrevious | PickerNext | PickerPageUp
             | PickerPageDown | PickerHome | PickerSubmit | WorkerUp | WorkerDown | WorkerSelect
-            | WorkerStop | JobUp | JobDown | JobSelect | TerminalUp | TerminalDown
-            | TerminalSelect | JobStop | WorktreeNew | WorktreeMove | WorktreeDelete
-            | WorktreeRefresh | WorktreeGenerate | PickerEnd | ModelFavorite | ModelConnect
-            | StashDelete | McpToggle | AutocompletePrevious | AutocompleteNext
+            | WorkerStop | WorkerActivity | JobUp | JobDown | JobSelect | TerminalUp
+            | TerminalDown | TerminalSelect | JobStop | WorktreeNew | WorktreeMove
+            | WorktreeDelete | WorktreeRefresh | WorktreeGenerate | PickerEnd | ModelFavorite
+            | ModelConnect | StashDelete | McpToggle | AutocompletePrevious | AutocompleteNext
             | AutocompleteHide | AutocompleteSelect | AutocompleteComplete | PipToggle
             | PipExpand | PipClose | KeysLayout | KeysPending | KeysPrevious | KeysNext
             | KeysUp | KeysDown | KeysPageUp | KeysPageDown | KeysHome | KeysEnd => {}
@@ -262,6 +265,12 @@ impl AppState {
             ChangeDirectory => self.directory_shortcut(),
             Debug => return self.shortcut_picker(B::Debug),
             Stats => return self.shortcut_picker(B::Stats),
+            RenameActive | CompactActive => return self.session_shortcut(action),
+            ToggleSummary => {
+                if self.prompt_shortcut_ready() {
+                    self.toggle_summary();
+                }
+            }
             Media => return self.shortcut_picker(B::Media),
             PromptMedia => return self.request_draft_media(),
             HistoryPrevious | HistoryNext => {

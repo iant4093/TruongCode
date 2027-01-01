@@ -575,3 +575,47 @@ async fn active_compaction_palette_discloses_redo_and_preserves_it_on_cancellati
     assert!(provider.requests.lock().unwrap().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn active_compaction_configured_key_requires_painted_confirmation_and_preserves_the_editor() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        seed(&mut host);
+        host.state.mini_replay = mini.then_some(20);
+        host.state.keymap = serde_json::from_str(r#"{"session.compact":"f6"}"#).unwrap();
+        stage(&mut host, &fixture);
+        let batch = host.state.pending_files.batch_id();
+        let before = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap();
+        draw(&mut host);
+        key(&mut host, KeyCode::F(6), KeyModifiers::NONE).await;
+        assert!(
+            host.state.compaction_review().is_some(),
+            "{}",
+            draw(&mut host)
+        );
+        confirm(&mut host).await;
+        assert!(!host.state.busy && host.active_job.is_none());
+        assert!(draw(&mut host).contains(CONFIRM));
+        key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.pending_files.batch_id(), batch);
+        assert_eq!(host.state.composer.text(), DRAFT);
+        assert!(host.state.composer.clipboard_command());
+        assert_eq!(host.state.composer.selection(), Some(2..7));
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap(),
+            before
+        );
+    }
+    assert!(provider.requests.lock().unwrap().is_empty());
+    provider.shutdown();
+}

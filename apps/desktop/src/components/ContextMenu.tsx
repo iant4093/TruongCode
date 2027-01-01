@@ -152,6 +152,8 @@ export interface ContextMenuRequest {
   sameTablePosition?: (scroller: HTMLElement, anchor: HTMLElement) => boolean;
   /** The panel scroll that revealed a preview can arrive after its menu opened. */
   samePreviewPosition?: (scroller: HTMLElement, anchor: HTMLElement) => boolean;
+  /** A keyboard reveal can deliver its list scroll after menu focus. */
+  sameFilePosition?: (scroller: HTMLElement, anchor: HTMLElement) => boolean;
   /** Custom focus restore (editable fields restore their selection range). */
   restoreFocus?: () => void;
   /** Extra data attribute for QA (`data-context-menu`). */
@@ -297,6 +299,44 @@ function sameTranscriptPosition(
   return now && now.scroller === opening.scroller && now.turn === opening.turn && now.id === opening.id &&
     now.scrollTop === opening.scrollTop && now.scrollLeft === opening.scrollLeft &&
     now.left === opening.left && now.top === opening.top && now.width === opening.width && now.height === opening.height;
+}
+
+// Keyboard navigation scrolls a file row into view synchronously. The browser
+// can dispatch that scroll after Shift+F10 or the context menu key. Ignore
+// only an unchanged position of the original, still selected row and owner.
+export function fileMenuPosition(row: HTMLElement, opener: HTMLElement | null, current: () => boolean) {
+  const view = row.parentElement;
+  if (!view || !opener || opener !== document.activeElement || !current()) return;
+  const field = opener instanceof HTMLInputElement ? opener : null;
+  const modal = '[aria-modal="true"],dialog[open]';
+  const dialog = opener.closest(modal);
+  const hidden = '[hidden],[inert],[aria-hidden="true"]';
+  const unavailable = hidden + ',[aria-disabled="true"],[aria-busy="true"],:disabled';
+  const selected = () => field
+    ? !field.readOnly && field.getAttribute('aria-controls') === view.id &&
+      field.getAttribute('aria-activedescendant') === row.id && row.getAttribute('aria-selected') === 'true'
+    : row === opener && row.tabIndex === 0;
+  const visible = (node: HTMLElement) => node.isConnected && !node.closest(unavailable) &&
+    node.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false &&
+    getComputedStyle(node).visibility === 'visible';
+  const { scrollTop, scrollLeft } = view;
+  const item = row.getBoundingClientRect();
+  const list = view.getBoundingClientRect();
+  const input = field?.getBoundingClientRect();
+  if (!selected() || item.height <= 0 || item.width <= 0 || list.width <= 0 || list.height <= 0 ||
+      item.top < Math.max(0, list.top) - 1 || item.bottom > Math.min(window.innerHeight, list.bottom) + 1 ||
+      item.right <= Math.max(0, list.left) || item.left >= Math.min(window.innerWidth, list.right) ||
+      (input && (input.width <= 0 || input.height <= 0))) return;
+  const unchanged = (node: HTMLElement, start: DOMRect) => {
+    const now = node.getBoundingClientRect();
+    return now.left === start.left && now.top === start.top && now.width === start.width && now.height === start.height;
+  };
+  return (scroller: HTMLElement, anchor: HTMLElement) => scroller === view && anchor === opener &&
+    view.scrollTop === scrollTop && view.scrollLeft === scrollLeft && row.parentElement === view &&
+    document.hasFocus() && windowVisible() && current() && selected() && visible(row) &&
+    row.closest(modal) === dialog && anchor.closest(modal) === dialog &&
+    ![...document.querySelectorAll(modal)].some(node => node !== dialog && !node.closest(hidden)) &&
+    unchanged(view, list) && unchanged(row, item) && (!input || (visible(anchor) && unchanged(anchor, input)));
 }
 
 /** Programmatic transcript follow and resize anchoring must not close a
@@ -631,6 +671,9 @@ export function ContextMenu({
       if (event.type === 'scroll' && request.samePreviewPosition && request.anchor &&
           event.target instanceof HTMLElement && menuRef.current?.contains(document.activeElement) &&
           request.samePreviewPosition(event.target, request.anchor)) return;
+      if (event.type === 'scroll' && request.sameFilePosition && request.anchor &&
+          event.target instanceof HTMLElement && getContextMenuRequest() === request &&
+          menuRef.current?.contains(document.activeElement) && request.sameFilePosition(event.target, request.anchor)) return;
       if (dismissOnMenuScroll(event, menuRef.current, request.anchor)) dismiss(false);
     };
     const onBlur = () => dismiss(false);
@@ -1356,9 +1399,17 @@ export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
       if (target && isTerminalTarget(target)) return;
       const field = target?.closest('input, textarea') ?? null;
       if (isTextField(field)) {
+        // A picker can leave modified shortcuts and composition to the host.
+        // They are not a request for a second menu on its input.
+        if (event.ctrlKey || event.metaKey || event.altKey || event.getModifierState('AltGraph') ||
+            (event.key === 'ContextMenu' && event.shiftKey) || event.isComposing || event.keyCode === 229 ||
+            field.dataset.composing || target !== field || field !== document.activeElement ||
+            !field.isConnected || !document.hasFocus() || !windowVisible() || getContextMenuRequest() ||
+            field.closest('[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"],:disabled') ||
+            field.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) return;
         event.preventDefault();
         event.stopPropagation();
-        openEditContextMenu(field, pointFromElement(field), null);
+        if (!event.repeat) openEditContextMenu(field, pointFromElement(field), null);
         return;
       }
       const messageTrigger = keyboardMessageMenuTrigger(target);

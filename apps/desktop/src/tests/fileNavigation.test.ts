@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ReviewFile } from '../contract';
-import { fileTargetLabel, replyTarget, reviewFileTarget, toolFileTarget } from '../lib/fileNavigation';
+import { fileTargetLabel, replyTarget, reviewFileTarget, reviewFindTargets, toolFileTarget } from '../lib/fileNavigation';
 
 const workspace = '/work/demo';
 const file = (path: string, line?: number, endLine?: number) => ({
@@ -165,6 +165,45 @@ describe('file actions from native output', () => {
     expect(reviewFileTarget({ ...entry, path: 'src/other.rs' }, workspace, choice)).toEqual(file('src/other.rs', 10));
     expect(reviewFileTarget({ ...entry, status: 'deleted' }, workspace, choice)).toBeNull();
     expect(reviewFileTarget({ ...entry, path: '../escape' }, workspace, choice)).toBeNull();
+  });
+
+  it('derives Review Find positions from the exact new-side row and UTF-16 offset', () => {
+    const entry: ReviewFile = { path: 'src/new.rs', old_path: 'src/old.rs', status: 'renamed',
+      additions: 2, deletions: 3, binary: false, truncated: false,
+      diff: diff + '@@ -41,2 +41,2 @@\n first\n-previous\n+🕊 middle middle\n@@ -50 +49,0 @@\n-gone\n' };
+    const locate = reviewFindTargets(entry, workspace)!;
+    const row = { file: entry, key: '0:1:2', side: 'new' as const, line: 42 };
+    for (const start of [0, 3, 10]) {
+      expect(locate({ row, start })).toEqual({ ...file(entry.path, 42), column: start + 1 });
+    }
+    expect(locate({ row: { ...row, key: '0:1:0', line: 41 }, start: 0 })).toEqual({ ...file(entry.path, 41), column: 1 });
+    for (const start of [-1, 1, 1.5, 16, NaN, Infinity]) expect(locate({ row, start })).toBeNull();
+    for (const change of [{ file: { ...entry } }, { key: '0:2:0', line: 50 }, { side: 'old' as const },
+      { key: '0:1:1' }, { key: '0:1:00' }, { key: '0:1:2:3' }, { key: '1:1:2' }, { line: 2 }]) {
+      expect(locate({ row: { ...row, ...change }, start: 3 })).toBeNull();
+    }
+    expect(reviewFileTarget(entry, workspace)).toEqual(file(entry.path, 10));
+  });
+
+  it('distinguishes an added file from a moved or unrelated old path', () => {
+    const entry: ReviewFile = { path: 'src/added.rs', status: 'added', additions: 1, deletions: 0,
+      diff: '--- /dev/null\n+++ b/src/added.rs\n@@ -0,0 +1 @@\n+hello\n', binary: false, truncated: false };
+    const locate = reviewFindTargets(entry, workspace)!;
+    expect(locate({ row: { key: '0:0:0', file: entry, side: 'new', line: 1 }, start: 1 }))
+      .toEqual({ ...file(entry.path, 1), column: 2 });
+    expect(reviewFindTargets({ ...entry, status: 'renamed' }, workspace)).toBeNull();
+    expect(reviewFindTargets({ ...entry, status: 'modified' }, workspace)).toBeNull();
+  });
+
+  it('rejects incomplete, overlapping, misnamed and detached Review Find destinations', () => {
+    const entry: ReviewFile = { path: 'src/new.rs', old_path: 'src/old.rs', status: 'renamed',
+      additions: 1, deletions: 1, diff, binary: false, truncated: false };
+    for (const change of [{ path: '../new.rs' }, { path: 'src/other.rs' }, { old_path: 'src/moved.rs' },
+      { status: 'deleted' as const }, { truncated: true }, { binary: true }, { additions: 0 }, { deletions: 0 },
+      { diff: diff + diff }, { diff: diff.replace('+9,2', '+9,3') }, { diff: diff.replace('+9,2', '+4294967295,2') },
+      { diff: diff + '@@ -40 +10 @@\n-old\n+new\n', additions: 2, deletions: 2 }]) {
+      expect(reviewFindTargets({ ...entry, ...change }, workspace)).toBeNull();
+    }
   });
 
   it('opens only live workspace review paths and uses the new line number', () => {

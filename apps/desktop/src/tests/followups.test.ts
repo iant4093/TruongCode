@@ -30,6 +30,7 @@ import {
   resolveComposerSubmitAction,
   restoreQueuedPrompt,
   saveQueueStore,
+  savedQueueEditConflict,
   shouldAutoDrainFollowUp,
   updateQueuedPrompt,
   type AutoDrainInput,
@@ -101,6 +102,67 @@ function storeWith(sessionId: string | null, ...items: QueuedPrompt[]): QueueSto
 function ids(store: QueueStore, sessionId: string | null): string[] {
   return queueForSession(store, sessionId).map((entry) => entry.id);
 }
+
+describe('read-only queue edit conflicts', () => {
+  const target = { kind: 'chat', workspace: 'C:\\Work', sessionId: 'one', createdAt: 42 } as const;
+  const other = { ...target, sessionId: 'two' };
+  const row = { ...item('local', 'Original'), target };
+  const next = { ...item('next', 'Second'), target };
+  const peer = { ...item('local', 'Private peer text'), target: other };
+  const current = storeWith('one', row, next);
+  const changed = (...rows: QueuedPrompt[]) => storeWith('one', ...rows);
+
+  function inspect(saved: QueueStore) {
+    const storage = memoryStorage();
+    expect(saveQueueStore(saved, storage)).toBe(true);
+    const before = storage.data.get(FOLLOWUPS_STORAGE_KEY);
+    const result = savedQueueEditConflict(current, row, target, {
+      getItem: storage.getItem,
+      setItem() { throw new Error('Unexpected mutation'); },
+    });
+    expect(storage.data.get(FOLLOWUPS_STORAGE_KEY)).toBe(before);
+    return result;
+  }
+
+  it('distinguishes a changed or absent saved prompt without disclosing its replacement', () => {
+    expect(inspect(changed({ ...row, text: 'Private peer text' }, next))).toBe('text');
+    expect(inspect({ ...changed(next), ...storeWith('two', peer) })).toBe('absent');
+    expect(inspect({})).toBe('absent');
+    expect(inspect(changed(next, row))).toBe('queue');
+    expect(inspect(changed(row, { ...next, heldOnRestore: true }))).toBe('queue');
+    expect(inspect({ ...current, ...storeWith('two', peer) })).toBe('other');
+    expect(inspect(current)).toBeUndefined();
+  });
+
+  it('declines conflicting identities, pending deliveries and old queue entries', () => {
+    for (const modified of [
+      { ...row, createdAt: row.createdAt + 1 },
+      { ...row, target: undefined },
+      { ...row, target: { ...target, createdAt: target.createdAt + 1 } },
+      { ...row, target: { ...target, workspace: 'C:/Work' } },
+      { ...row, target: undefined, delivery: { destination: target, attempt: 'a'.repeat(32) } },
+    ]) expect(inspect(changed({ ...modified, text: 'Replacement' }, next))).toBeUndefined();
+    expect(inspect(changed({ ...next, target: undefined }))).toBeUndefined();
+    expect(inspect({ ...current, ...storeWith('two', { ...peer, target: undefined }) })).toBeUndefined();
+  });
+
+  it('ignores missing, malformed, noncanonical or changing storage and a detached editor', () => {
+    const storage = memoryStorage();
+    expect(saveQueueStore({}, storage)).toBe(true);
+    const exact = storage.getItem(FOLLOWUPS_STORAGE_KEY)!;
+    const check = (getItem: FollowUpStorage['getItem']) =>
+      savedQueueEditConflict(current, row, target, { getItem, setItem: storage.setItem });
+    for (const raw of [null, '!', '{}', exact + ' ', exact.replace('queues', 'legacy')]) {
+      expect(check(() => raw)).toBeUndefined();
+    }
+    let reads = 0;
+    expect(check(() => ++reads === 1 ? exact : null)).toBeUndefined();
+    expect(reads).toBe(2);
+    expect(check(() => { throw Error('Unavailable'); })).toBeUndefined();
+    expect(savedQueueEditConflict(current, { ...row }, target, storage)).toBeUndefined();
+    expect(savedQueueEditConflict(current, row, { kind: 'draft', workspace: target.workspace }, storage)).toBeUndefined();
+  });
+});
 
 function autoInput(overrides: Partial<AutoDrainInput> = {}): AutoDrainInput {
   return {

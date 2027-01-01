@@ -39,6 +39,7 @@ import { useShortcutSequence } from './ShortcutSequence';
 import { SegmentedControl } from './ui';
 import { quickOpenMenuSections, terminalMenuHandlers } from '../lib/openIn';
 import {
+  fileMenuPosition,
   getContextMenuRequest,
   showContextMenu,
   toContextSections,
@@ -393,9 +394,10 @@ export function QuickOpen({
     // Require an exact match in the current workspace response.
     const listed = scope === 'workspace' && matchesFileLabel(match) &&
       matches.some(row => row.path === match.path && matchesFileLabel(row));
+    const field = inputRef.current;
     const copy = filePathMenu(
       listed ? filePaths(tabs?.workspace, match.path) : null,
-      valid, inputRef.current,
+      valid, field,
     );
     const specs = quickOpenMenuSections({ editors, revealLabel });
     showContextMenu({
@@ -406,8 +408,11 @@ export function QuickOpen({
       testId: 'context-menu-quick-open',
       width: 236,
       estimatedHeight: 170 + copy.length * 82 + (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
-      anchor: inputRef.current,
-      fallbackFocus: inputRef.current,
+      anchor: field,
+      fallbackFocus: field,
+      sameFilePosition: option ? fileMenuPosition(option, field, () =>
+        inputRef.current === field && latest.current.results[latest.current.navigation.index] === match && valid()
+      ) : undefined,
       header: { title: match.name, meta: match.path },
       sections: [...toContextSections(specs, QUICK_OPEN_MENU_ICONS, {
         ...terminalMenuHandlers(editors, (id) => {
@@ -467,10 +472,12 @@ export function QuickOpen({
             onCompositionEnd={() => { composing.current = false; }}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
-              if (composing.current || !fileActionsKey(event) || event.defaultPrevented ||
-                  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-              event.preventDefault();
+              if (!fileActionsKey(event) || event.defaultPrevented || event.getModifierState('AltGraph')) return;
+              // Keep the field's composition session even if the WebView
+              // has not set isComposing on the individual key yet.
               event.stopPropagation();
+              if (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              event.preventDefault();
               if (!activeDescendant || event.repeat || event.currentTarget !== document.activeElement) return;
               const option = navigation.target();
               if (option) openRowMenu(event, results[activeIndex], option);

@@ -13,6 +13,7 @@ pub(in crate::tui) struct ActivityHints {
     pub(in crate::tui) movement: String,
     pub(in crate::tui) select: Option<String>,
     pub(in crate::tui) stop: Option<String>,
+    pub(in crate::tui) switch_workers: Option<String>,
 }
 
 impl Activity {
@@ -38,6 +39,10 @@ impl Activity {
             movement,
             select: first(select),
             stop: first(stop),
+            switch_workers: match self {
+                Self::Workers => first(Action::WorkerActivity),
+                Self::Jobs => None,
+            },
         }
     }
 
@@ -65,6 +70,10 @@ impl Activity {
             Action::WorkerDown | Action::JobDown => (Code::Down, Mods::NONE),
             Action::WorkerSelect | Action::JobSelect => (Code::Enter, Mods::NONE),
             Action::WorkerStop | Action::JobStop => (Code::Char('d'), Mods::CONTROL),
+            // Keep physical Ctrl+A available even when this extra key is cleared.
+            Action::WorkerActivity if list && matches!(self, Self::Workers) => {
+                (Code::Char('a'), Mods::CONTROL)
+            }
             _ => return None,
         };
         Some(KeyEvent {

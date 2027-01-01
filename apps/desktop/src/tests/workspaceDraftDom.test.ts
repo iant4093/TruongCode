@@ -523,6 +523,44 @@ describe('first message delivery', () => {
       expect(bridge.send).toHaveBeenCalledTimes(1);
     });
 
+  it.each(['same', 'attempt', 'changed text'])(
+    'checks the exact pending delivery on queue Save without overwriting a %s value', async kind => {
+      defer();
+      await mount();
+      await type('Pending first message');
+      await enter();
+      await type('Next');
+      await enter(true);
+      expect(bridge.send).toHaveBeenCalledTimes(1);
+      expect(stored()?.queue?.map(item => item.text)).toEqual(['Pending first message', 'Next']);
+      await click('[data-queue-edit]');
+      const editor = () => container.querySelector<HTMLTextAreaElement>('.followup-queue-edit-input');
+      const edit = kind === 'changed text' ? 'Private edit' : '  Next  ';
+      act(() => { setFieldValue(editor()!, edit, edit.length); });
+      const value = localStorage.getItem(WORKSPACE_DRAFTS_KEY)!;
+      const book = JSON.parse(value);
+      if (kind !== 'same') {
+        const delivery = book.entries[0].queue[0].delivery;
+        expect(delivery.attempt.length).toBeGreaterThan(0);
+        delivery.attempt = delivery.attempt.replace(/^./, (first: string) => first === 'f' ? 'e' : 'f');
+        localStorage.setItem(WORKSPACE_DRAFTS_KEY, JSON.stringify(book));
+      }
+      const written = vi.spyOn(Storage.prototype, 'setItem');
+      await click('.followup-queue-edit-save');
+      expect(written.mock.calls.filter(([key]) => key === WORKSPACE_DRAFTS_KEY)).toEqual([]);
+      expect(localStorage.getItem(WORKSPACE_DRAFTS_KEY)).toBe(JSON.stringify(book));
+      expect(bridge.send).toHaveBeenCalledTimes(1);
+      if (kind === 'same') {
+        expect(editor()).toBeNull();
+        expect(queueView()?.textContent).not.toContain('Copy edit');
+      } else {
+        expect(editor()?.value).toBe(edit);
+        expect(queueView()?.textContent).toContain('Copy edit');
+        expect(container.textContent).not.toContain('Reload before trying again');
+      }
+    },
+  );
+
   it.each([false, true])('never clobbers a replacement project during pending acceptance (queued %s)', async alt => {
     const accept = defer();
     await mount();

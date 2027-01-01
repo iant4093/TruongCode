@@ -218,6 +218,9 @@
                   <svg class="icon" aria-hidden="true"><use href="#i-pencil" /></svg>
                 </button>
                 <span id="busyBadge" class="busy-badge" hidden><span class="pulse-dot" aria-hidden="true"></span>Working…</span>
+                <button type="button" id="findBtn" class="icon-button icon-button-sm chat-find-btn" aria-label="Find in chat" title="Find in chat" aria-keyshortcuts="Control+f Meta+f" aria-expanded="false" aria-controls="chatFind" hidden>
+                  <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+                </button>
               </div>
             </div>
             <div class="topbar-actions">
@@ -258,6 +261,24 @@
               <button type="button" id="newSessionTopBtn" class="button button-ghost new-session-top desktop-only">
                 <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
                 <span>New session</span>
+              </button>
+            </div>
+
+            <div id="chatFind" class="chat-find" role="search" aria-label="Find in chat" hidden>
+              <label class="sheet-search">
+                <input id="chatFindInput" type="search" dir="auto" aria-label="Find in chat" aria-controls="transcript"
+                  placeholder="Find" autocomplete="off" autocapitalize="off" autocorrect="off"
+                  spellcheck="false" enterkeyhint="next" maxlength="256" />
+                <span id="chatFindCount" role="status" aria-atomic="true"></span>
+              </label>
+              <button id="chatFindPrev" class="icon-button" type="button" aria-label="Previous match" title="Previous match" aria-keyshortcuts="Shift+F3 Control+Shift+g Meta+Shift+g" disabled>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow-up" /></svg>
+              </button>
+              <button id="chatFindNext" class="icon-button" type="button" aria-label="Next match" title="Next match" aria-keyshortcuts="F3 Control+g Meta+g" disabled>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow-down" /></svg>
+              </button>
+              <button id="chatFindClose" class="icon-button" type="button" aria-label="Close find" title="Close find" aria-keyshortcuts="Escape">
+                <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
               </button>
             </div>
 

@@ -1923,6 +1923,158 @@ it.each(['turn', 'revision', 'write', 'changed', 'unchanged', 'review'] as const
   },
 );
 
+it.each(['edit', 'unchanged', 'remove', 'other chat', 'write', 'review'])(
+  'keeps the exact unsaved queue edit available for explicit copy after a %s conflict', async kind => {
+    const copy = vi.fn(async (_text: string) => {});
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: copy } });
+    const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      await mount();
+      await take('Original');
+      await take('Second');
+      await edit('Newer composer text');
+      const text = kind === 'unchanged' ? '   Original  ' : '   My edit\nテスト  ';
+      const input = await editRow(text);
+      const button = () => get('.followup-queue-edit-copy');
+      expect(button()).toBeNull();
+      const before = queued();
+      const write = Storage.prototype.setItem;
+      const fail = vi.spyOn(Storage.prototype, 'setItem');
+      if (kind === 'write') {
+        fail.mockImplementation(function (this: Storage, key, value) {
+          if (key === FOLLOWUPS_STORAGE_KEY) throw new Error('unavailable');
+          write.call(this, key, value);
+        });
+      } else {
+        const next = kind === 'other chat'
+          ? enqueuePrompt(loadQueueStore(), SESSION_ID_2, 'Peer', { target: pendingChat(SESSION_ID_2) }).store
+          : { [queueStorageKey(SESSION_ID)]: kind === 'remove' ? before.slice(1)
+            : [{ ...before[0], text: 'Peer edit' }, before[1]] };
+        expect(saveQueueStore(next)).toBe(true);
+        if (kind !== 'review') await act(async () => {
+          window.dispatchEvent(new StorageEvent('storage', { key: FOLLOWUPS_STORAGE_KEY }));
+        });
+      }
+      const changed = loadQueueStore();
+      await pickerKey('Enter', { altKey: kind === 'review' });
+      fail.mockRestore();
+      expect(queueText()).toBe(input);
+      expect(input.value).toBe(text);
+      expect(document.activeElement).toBe(input);
+      expect(get('.followup-queue-error').textContent).toMatch(/copy your edit before reloading/i);
+      expect(host.textContent).not.toContain('Reload before trying again');
+      expect(host.querySelector('.toast-stack')?.textContent).not.toContain('My edit');
+      expect(field().value).toBe('Newer composer text');
+      expect(confirm()).toBeNull();
+      expect(copy).not.toHaveBeenCalled();
+      await pickerKey('Tab');
+      expect(document.activeElement).toBe(button());
+      focused.mockReturnValue(false);
+      await click(button());
+      expect(copy).not.toHaveBeenCalled();
+      focused.mockReturnValue(true);
+      await click(button());
+      expect(copy.mock.calls).toEqual([[text]]);
+      expect(get('.followup-queue-error').textContent).toMatch(/edit copied/i);
+      expect(document.activeElement).toBe(button());
+      expect(loadQueueStore()).toEqual(changed);
+      expect(input.value).toBe(text);
+      expect(field().value).toBe('Newer composer text');
+      await finishRun();
+      expect(sends()).toEqual([]);
+      expect(queueText().value).toBe(text);
+      if (kind === 'write') {
+        await click(get('.followup-queue-edit-save'));
+        expect(queueText()).toBeNull();
+        expect(button()).toBeNull();
+        expect(queued().map(row => row.text)).toEqual([text.trim(), 'Second']);
+      } else {
+        await click(get('.followup-queue-edit-cancel'));
+        expect(button()).toBeNull();
+        expect(loadQueueStore()).toEqual(changed);
+      }
+      expect(sends()).toEqual([]);
+    } finally {
+      if (original) Object.defineProperty(navigator, 'clipboard', original);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  },
+);
+
+it('rechecks a failed save on a storage notice without reading peer text while typing', async () => {
+  await mount();
+  await take('Original');
+  const input = await editRow('Local edit');
+  const original = queued()[0];
+  const key = queueStorageKey(SESSION_ID);
+  const peer = 'Quoted context:\n> [Review comment] Private peer material\n\nOther question';
+  const replacement = { ...original, text: peer };
+  expect(saveQueueStore({ [key]: [replacement] })).toBe(true);
+  await pickerKey('Enter');
+  const message = () => get('.followup-queue-error').textContent;
+  expect(message()).toContain('The saved prompt changed.');
+  expect(host.textContent).not.toContain('Private peer material');
+  const reads = vi.spyOn(Storage.prototype, 'getItem');
+  for (const change of ['Editing', 'Editing again', 'Final local text']) {
+    await act(async () => setFieldValue(input, change, change.length));
+  }
+  expect(reads.mock.calls.filter(([name]) => name === FOLLOWUPS_STORAGE_KEY)).toHaveLength(0);
+  reads.mockRestore();
+  const recheck = async () => {
+    const before = localStorage.getItem(FOLLOWUPS_STORAGE_KEY);
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: FOLLOWUPS_STORAGE_KEY })); });
+    expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY)).toBe(before);
+    expect(host.textContent).not.toContain('Private peer material');
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('Final local text');
+  };
+  expect(saveQueueStore({})).toBe(true);
+  await recheck();
+  expect(message()).toContain('no longer in the saved queue');
+  expect(saveQueueStore({ [key]: [original, { ...replacement, id: 'other' }] })).toBe(true);
+  await recheck();
+  expect(message()).toContain('This queue changed.');
+  expect(saveQueueStore({ [key]: [original],
+    [queueStorageKey(SESSION_ID_2)]: [{ ...replacement, target: pendingChat(SESSION_ID_2) }] })).toBe(true);
+  await recheck();
+  expect(message()).toContain('Another queue changed.');
+  expect(saveQueueStore({ [key]: [{ ...replacement, target: { ...pendingChat(), createdAt: 12 } }] })).toBe(true);
+  await recheck();
+  expect(message()).toBe('Could not save. Copy your edit before reloading.');
+  expect(sends()).toEqual([]);
+});
+
+it('shows a failed save again only on returning to the same parked queue edit', async () => {
+  const chats = [session(), session({ id: SESSION_ID_2, title: 'Other' })];
+  await mount(busy({ sessions: chats }));
+  await take('Original');
+  await editRow('Pending edit');
+  expect(saveQueueStore({})).toBe(true);
+  await pickerKey('Enter');
+  const copy = get('.followup-queue-edit-copy');
+  expect(copy).toBeTruthy();
+  expect(get('.followup-queue-error').textContent).toContain('no longer in the saved queue');
+  displayed = { ...idle(), sessions: chats };
+  await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 });
+  const select = async (row: typeof chats[number]) => {
+    displayed = { ...displayed, session: row };
+    await click(get('.session-row[data-session-id="' + row.id + '"]'));
+  };
+  await select(chats[1]);
+  expect(copy.isConnected).toBe(false);
+  expect(get('.followup-queue-edit-copy')).toBeNull();
+  expect(host.textContent).not.toContain('Copy your edit');
+  expect(queueText()).toBeNull();
+  await select(chats[0]);
+  expect(queueText().value).toBe('Pending edit');
+  expect(get('.followup-queue-edit-copy')).toBeTruthy();
+  expect(get('.followup-queue-error').textContent).toContain('Copy your edit');
+  expect(get('.followup-queue-error').textContent).toContain('no longer in the saved queue');
+  expect(sends()).toEqual([]);
+  expect(loadQueueStore()).toEqual({});
+});
+
 it('keeps a saved edit paused and selected when a storage notification races the review handoff', async () => {
   await mount();
   await take('Original');
@@ -2871,7 +3023,32 @@ it.each(['same', 'replaced', 'running'])('keeps a hidden direct steer with its e
     ...(kind === 'running' ? busy({ steer_turn_id: MESSAGE_ID }) : idle()),
     session: first, sessions: [first, other],
   };
+  const latestLoad = () => bridge.invoke.mock.calls.filter(([name]) => name === 'load_session').at(-1);
+  if (kind === 'replaced') {
+    await click(get('[role=tab][data-tab-id="First"]'));
+    expect(latestLoad()).toEqual(['load_session', {
+      sessionId: SESSION_ID, target: { workspace: owner.workspace_path, created_at: owner.created_at, parent_id: null },
+    }]);
+    expect(get('[role=tab][aria-selected=true]').dataset.tabId).toBe('Second');
+    expect(field().value).toBe('Other draft');
+    expect(review()).toBeNull();
+    expect(host.textContent).not.toContain('Recover only here');
+    // Let the native inventory confirm the changed creation while the
+    // second tab still owns the display. Only a fresh click may open it.
+    const refreshed = displayed;
+    displayed = { ...refreshed, session: other };
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2_000);
+    try {
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+    } finally {
+      clock.mockRestore();
+    }
+    displayed = refreshed;
+  }
   await click(get('[role=tab][data-tab-id="First"]'));
+  expect(latestLoad()).toEqual(['load_session', {
+    sessionId: SESSION_ID, target: { workspace: owner.workspace_path, created_at: first.created_at, parent_id: null },
+  }]);
   expect(get('[role=tab][aria-selected=true]').dataset.tabId).toBe('First');
   expect(field().value).toBe('');
   if (kind === 'replaced') {

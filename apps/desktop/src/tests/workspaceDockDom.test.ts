@@ -3701,7 +3701,11 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
         if (mode === 'blur') act(() => { window.dispatchEvent(new Event('blur')); });
         await act(async () => { release(); });
         await flushTimer();
-        expect(activeChat()).toBe(mode === 'reject' ? SESSION_ID : SESSION_ID_2);
+        expect(native.invoke).toHaveBeenCalledWith('load_session', {
+          sessionId: SESSION_ID_2, target: { workspace, parent_id: null, created_at: roots[1]!.created_at },
+        });
+        expect(activeChat()).toBe(mode === 'reject' || mode === 'replacement' ? SESSION_ID : SESSION_ID_2);
+        if (mode === 'replacement') expect(container.textContent).not.toContain('Another session');
         expect(state()).toEqual(['open', mode === 'switch drawer' ? 'review' : tab, 'false']);
         if (mode === 'browser edit') {
           expect(document.activeElement).toBe(address);

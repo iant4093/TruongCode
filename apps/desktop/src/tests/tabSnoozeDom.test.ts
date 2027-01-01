@@ -191,7 +191,7 @@ describe('Middle click in the sidebar', () => {
     editor.remove();
     await middle(row(first)!);
     expect(names()).toEqual([second.id]);
-    expect(switchCalls()).toEqual([['load_session', { sessionId: second.sessionId }]]);
+    expect(switchCalls()).toEqual([['load_session', { sessionId: second.sessionId, target: { workspace, created_at: sessions[1]!.created_at, parent_id: null } }]]);
     expect(hidden()).toEqual([]);
   });
 
@@ -330,7 +330,7 @@ describe('snooze until this reply', () => {
     await finish(first.sessionId);
     expect(tab(first)).toBeTruthy();
     expect(tab(second).getAttribute('aria-selected')).toBe('true');
-    expect(switchCalls()).toEqual([['load_session', { sessionId: second.sessionId }]]);
+    expect(switchCalls()).toEqual([['load_session', { sessionId: second.sessionId, target: { workspace, created_at: sessions[1]!.created_at, parent_id: null } }]]);
   });
 
   it.each(['approval', 'question', 'secret'])('brings back a chat needing %s without answering or stealing focus', async kind => {
@@ -512,7 +512,7 @@ describe('tab snoozes in the workbench', () => {
     await snooze(first);
     expect(tab(first)).toBeNull();
     expect(tab(second).getAttribute('aria-selected')).toBe('true');
-    expect(switchCalls()).toEqual([['load_session', { sessionId: second.sessionId }]]);
+    expect(switchCalls()).toEqual([['load_session', { sessionId: second.sessionId, target: { workspace, created_at: sessions[1]!.created_at, parent_id: null } }]]);
     await click(byText('Undo snooze'));
     await settle();
     expect(tab(first)).toBeTruthy();

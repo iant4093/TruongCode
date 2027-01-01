@@ -1,6 +1,8 @@
 import type { QueueTarget } from '../contract';
-import { MAX_QUEUE_PROMPT_LENGTH, plainSteerText, queuedQuestionStart, sameQueueTarget, type QueuedPrompt } from './followups';
+import { MAX_QUEUE_PROMPT_LENGTH, plainSteerText, queuedQuestionStart, sameQueueTarget, type QueueEditConflict, type QueuedPrompt } from './followups';
 import { ordinaryPrompt } from './promptHistory';
+
+export const QUEUE_EDIT_NOT_SAVED = 'Could not save. Copy your edit before reloading.';
 
 export interface QueueEdit {
   readonly item: QueuedPrompt;
@@ -8,6 +10,8 @@ export interface QueueEdit {
   readonly questionStart?: number;
   /** Opaque lifetime of the displayed queue and live turn when editing began. */
   readonly reviewGroup?: object;
+  /** Window-local, like the draft. Keep the warning when returning to this chat. */
+  saveFailed?: true;
   draft: {
     text: string;
     full?: true;
@@ -19,10 +23,12 @@ export interface QueueEdit {
 }
 
 export interface QueueEditor {
+  conflict?: QueueEditConflict;
   resume: QueueEdit | undefined;
   start(item: QueuedPrompt): QueueEdit | undefined;
   remember(edit: QueueEdit, draft: QueueEdit['draft']): boolean;
   cancel(edit: QueueEdit): boolean;
+  canCopy?(edit: QueueEdit): boolean;
   review?(edit: QueueEdit, text: string): QueuedPrompt | string;
 }
 

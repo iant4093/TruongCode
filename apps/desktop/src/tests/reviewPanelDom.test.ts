@@ -1000,6 +1000,99 @@ describe('ReviewPanel diff navigation', () => {
     expect(reviewChanges).toHaveBeenCalledOnce();
   });
 
+  async function findSource(needle: string) {
+    const open = vi.fn();
+    const reviewWatch: NonNullable<ReviewPanelProps['reviewWatch']> = { current: null };
+    vi.mocked(reviewChanges).mockResolvedValue(gitReview({ source: 'session', files: [separated()] }));
+    await renderPanel({ workspacePath: '/work', reviewWatch, navigation: { workspace: '/work', open } });
+    const body = pane();
+    body.style.overflowY = 'auto';
+    body.getBoundingClientRect = () => new DOMRect(10, 20, 520, 250);
+    const heading = body.querySelector<HTMLElement>('.review-diff-head')!;
+    Object.defineProperty(heading, 'offsetHeight', { value: 42 });
+    Object.defineProperty(body, 'offsetHeight', { value: 250 });
+    const button = body.querySelector<HTMLButtonElement>('.review-open-file')!;
+    act(() => action('Find in changes').click());
+    const input = slot().querySelector<HTMLInputElement>('.review-find-bar input')!;
+    type(needle, input);
+    function move(x = 120, y = 90, scroll = true) {
+      const hit = body.querySelector<HTMLElement>('[data-review-current]')!;
+      hit.getBoundingClientRect = () => new DOMRect(x, y, 32, 18);
+      const lines = hit.closest<HTMLElement>('.diff-lines')!;
+      lines.getBoundingClientRect = () => new DOMRect(10, 20, 520, 400);
+      if (scroll) act(() => { lines.dispatchEvent(new Event('scroll')); });
+    }
+    move();
+    return { button, open, move, input, reviewWatch };
+  }
+
+  it.each([
+    ['iddle', '41, column 2'], ['previous', '2'], ['default', '3, column 8'],
+  ])('tracks the visible Review Find start for %s through clipping, scrolling and dismissal', async (needle, label) => {
+    const { button, open, move, input } = await findSource(needle);
+    const prefix = 'Open ' + LONG_PATH + ' at line ';
+    expect(button.title).toBe(prefix + label);
+    expect(document.activeElement).toBe(input);
+    for (const [x, y] of [[0, 90], [515, 30], [550, 80], [20, 312]]) {
+      move(x, y);
+      expect(button.title).toBe(prefix + '2');
+      move();
+      expect(button.ariaLabel).toBe(prefix + label);
+    }
+    // No scroll event has reached React yet. Recheck the viewport on click.
+    move(0, 90, false);
+    act(() => button.click());
+    expect(open).toHaveBeenCalledExactlyOnceWith({ kind: 'file', path: LONG_PATH, line: 2 }, button);
+    expect(arrow('Escape', input)).toBe(true);
+    expect(button.title).toBe(prefix + '2');
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
+
+  it('keeps deliberate hunk navigation ahead of the last Review Find and a fresh step ahead of that hunk', async () => {
+    const { button, open, input, move } = await findSource('now');
+    const prefix = 'Open ' + LONG_PATH + ' at line ';
+    expect(button.title).toBe(prefix + '95, column 1');
+    expect(action('Next hunk').disabled).toBe(true);
+    act(() => action('Next hunk').click());
+    expect(button.title).toBe(prefix + '95, column 1');
+    expect(arrow('Escape', input)).toBe(true);
+    expect(action('Next hunk').disabled).toBe(false);
+    act(() => action('Next hunk').click());
+    expect(button.title).toBe(prefix + '41');
+    act(() => button.click());
+    expect(open).toHaveBeenCalledExactlyOnceWith({ kind: 'file', path: LONG_PATH, line: 41 }, button);
+    act(() => action('Find in changes').click());
+    const nextInput = slot().querySelector<HTMLInputElement>('.review-find-bar input')!;
+    type('now', nextInput);
+    move();
+    expect(button.title).toBe(prefix + '95, column 1');
+    expect(arrow('F3', nextInput)).toBe(true);
+    move();
+    expect(button.title).toBe(prefix + '95, column 1');
+    expect(arrow('Escape', nextInput)).toBe(true);
+    expect(button.title).toBe(prefix + '41');
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
+
+  it('retires a held Review Find activation on a new occurrence and a watched file change', async () => {
+    const { button, open, input, move, reviewWatch } = await findSource('middle');
+    const press = () => act(() => { button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+    press();
+    type('now', input);
+    move();
+    act(() => button.click());
+    expect(open).not.toHaveBeenCalled();
+    act(() => reviewWatch.current?.record({ paths: [{ path: 'other', kind: 'changed' }], truncated: false }));
+    expect(button.title).toBe('Open ' + LONG_PATH + ' at line 95, column 1');
+    press();
+    act(() => reviewWatch.current?.record({ paths: [{ path: LONG_PATH, kind: 'changed' }], truncated: false }));
+    expect(button.title).toBe('Open ' + LONG_PATH + ' at line 2');
+    act(() => button.click());
+    expect(open).not.toHaveBeenCalled();
+    act(() => button.click());
+    expect(open).toHaveBeenCalledExactlyOnceWith({ kind: 'file', path: LONG_PATH, line: 2 }, button);
+  });
+
   it('forgets a manually chosen hunk on scroll away, file switch and refresh', async () => {
     const open = vi.fn();
     const files = [separated(), FILES[1]];

@@ -2609,3 +2609,57 @@ async fn palette_history_paint_never_retargets_between_steps_or_owners() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn summary_configured_key_works_without_a_leader_and_keeps_the_existing_chord() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(20);
+        host.state.keymap = serde_json::from_str(if mini {
+            r#"{"session.compaction.toggle":"f5","leader":"none"}"#
+        } else {
+            r#"{"session.compaction.toggle":"f5"}"#
+        })
+        .unwrap();
+        host.state.composer.set_text("keep me");
+        let index = host.state.transcript.len();
+        host.state.transcript.push(TranscriptEntry::Compaction {
+            summary: format!("{}SAVED_END", "line\n".repeat(16)),
+        });
+        // Initially Auto shows a preview. Exercise the explicit folded state
+        // as well, so an unfold must reveal real lines below the preview.
+        assert!(host.state.summary_preview(index));
+        host.state.set_summary_folded(index, true);
+        let closed = fork_picker::draw(&mut host, 112, 44);
+        assert!(!closed.contains("SAVED_END"));
+        assert!(host.state.summary_folded(index));
+        search_transcript(&mut host, "session.compaction.toggle").await;
+        let row = &menu(&host).rows[0];
+        assert_eq!(row.title, SUMMARY_ACTION);
+        assert_eq!(row.shortcut_hint(&host.state), "F5");
+        transcript_key(&mut host, KeyCode::Esc).await;
+        fork_picker::draw(&mut host, 112, 44);
+        assert!(host.state.summary_folded(index));
+        transcript_key(&mut host, KeyCode::F(5)).await;
+        assert!(!host.state.summary_folded(index));
+        assert!(!host.state.summary_preview(index));
+        let frame = fork_picker::draw(&mut host, 112, 44);
+        assert!(frame.contains("SAVED_END"), "{frame}");
+        if mini {
+            transcript_key(&mut host, KeyCode::F(5)).await;
+        } else {
+            host.handle_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL,
+            )))
+            .await;
+            transcript_key(&mut host, KeyCode::Char('c')).await;
+        }
+        assert!(host.state.summary_folded(index));
+        assert_eq!(host.state.composer.text(), "keep me");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

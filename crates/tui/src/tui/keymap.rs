@@ -160,6 +160,9 @@ actions! {
     ChangeDirectory => ("session.cd","Prepare a working directory change","none"),
     Debug => ("opencode.debug","Show debug info","none"),
     Stats => ("stats.show","Activity and usage stats","none"),
+    RenameActive => ("session.rename","Rename this chat","none"),
+    CompactActive => ("session.compact","Review compaction for this chat","none"),
+    ToggleSummary => ("session.compaction.toggle","Toggle compaction summary (additional key)","none"),
     Media => ("session.media.view","Open session gallery","<leader>i"),
     PipToggle => ("media.pip.toggle","PiP · Play or pause","shift+f5"),
     PipExpand => ("media.pip.expand","PiP · Return to viewer","shift+f6"),
@@ -215,6 +218,7 @@ actions! {
     WorkerDown => ("composer.subagent.down","Workers · Next worker","down"),
     WorkerSelect => ("composer.subagent.select","Workers · Inspect or open","none"),
     WorkerStop => ("composer.subagent.interrupt","Workers · Review stop","ctrl+d"),
+    WorkerActivity => ("composer.subagent.toggle-activity","Workers · Switch active and recorded lists (additional key)","none"),
     JobUp => ("composer.shell.up","Jobs · Previous shell","up"),
     JobDown => ("composer.shell.down","Jobs · Next shell","down"),
     JobSelect => ("composer.shell.select","Jobs · View shell output","none"),
@@ -361,9 +365,11 @@ impl Action {
             | Self::WorktreeDelete
             | Self::WorktreeRefresh => Scope::Worktree,
             Self::WorktreeGenerate => Scope::WorktreeName,
-            Self::WorkerUp | Self::WorkerDown | Self::WorkerSelect | Self::WorkerStop => {
-                Scope::Workers
-            }
+            Self::WorkerUp
+            | Self::WorkerDown
+            | Self::WorkerSelect
+            | Self::WorkerStop
+            | Self::WorkerActivity => Scope::Workers,
             Self::JobUp | Self::JobDown | Self::JobSelect | Self::JobStop => Scope::Jobs,
             Self::TerminalUp | Self::TerminalDown | Self::TerminalSelect => Scope::TerminalMenu,
             Self::BusySteer => Scope::Busy,
@@ -454,6 +460,9 @@ impl Action {
             "session.toggle.thinking" => "session.thinking.toggle",
             "messages_copy" => "messages.copy",
             "session_copy" => "session.copy",
+            "session_rename" => "session.rename",
+            "session_compact" => "session.compact",
+            "stats.open" => "stats.show",
             "model_favorite_toggle" => "model.dialog.favorite",
             "session_pin_toggle" => "session.pin.toggle",
             "editor_open" => "prompt.editor",

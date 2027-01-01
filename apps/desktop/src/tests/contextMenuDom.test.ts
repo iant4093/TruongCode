@@ -7,7 +7,7 @@ import type { ChangeEvent } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  ContextMenuHost, getContextMenuRequest, hideContextMenu, openEditContextMenu, openGenericContextMenu,
+  ContextMenuHost, fileMenuPosition, getContextMenuRequest, hideContextMenu, openEditContextMenu, openGenericContextMenu,
 } from '../components/ContextMenu';
 import {
   bindFieldPaste,
@@ -30,6 +30,46 @@ import {
 import { bindFindSelection } from '../lib/findSelection';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+it.each(['scroll', 'horizontal', 'row', 'view', 'field', 'replaced', 'hidden', 'busy', 'disabled',
+  'selection', 'owner', 'dialog', 'background'])('rejects a delayed file scroll exemption after %s', reason => {
+  const panel = document.body.appendChild(document.createElement('div'));
+  const field = panel.appendChild(document.createElement('input'));
+  const view = panel.appendChild(document.createElement('div'));
+  const row = view.appendChild(document.createElement('div'));
+  view.id = 'choices';
+  row.id = 'result';
+  field.setAttribute('aria-controls', view.id);
+  field.setAttribute('aria-activedescendant', row.id);
+  row.setAttribute('aria-selected', 'true');
+  field.getBoundingClientRect = () => new DOMRect(10, 10, 320, 30);
+  view.getBoundingClientRect = () => new DOMRect(10, 50, 320, 240);
+  row.getBoundingClientRect = () => new DOMRect(10, 220, 320, 30);
+  view.scrollTop = 28.5;
+  let current = true;
+  expect(fileMenuPosition(row, field, () => current)).toBeUndefined();
+  field.focus();
+  const same = fileMenuPosition(row, field, () => current)!;
+  expect(same(view, field)).toBe(true);
+  expect(same(panel, field)).toBe(false);
+  expect(same(view, row)).toBe(false);
+  switch (reason) {
+    case 'scroll': view.scrollTop += 0.5; break;
+    case 'horizontal': view.scrollLeft++; break;
+    case 'row': row.getBoundingClientRect = () => new DOMRect(10, 221, 320, 30); break;
+    case 'view': view.getBoundingClientRect = () => new DOMRect(10, 50, 320, 239); break;
+    case 'field': field.getBoundingClientRect = () => new DOMRect(10, 10, 310, 30); break;
+    case 'replaced': row.replaceWith(row.cloneNode()); break;
+    case 'hidden': view.hidden = true; break;
+    case 'busy': view.setAttribute('aria-busy', 'true'); break;
+    case 'disabled': field.disabled = true; break;
+    case 'selection': field.setAttribute('aria-activedescendant', 'next'); break;
+    case 'owner': current = false; break;
+    case 'dialog': document.body.appendChild(document.createElement('div')).setAttribute('aria-modal', 'true'); break;
+    case 'background': vi.spyOn(document, 'hasFocus').mockReturnValue(false); break;
+  }
+  expect(same(view, field)).toBe(false);
+});
 
 it('keeps keyboard focus through unrelated notification scroll but dismisses on actual movement and user exit', () => {
   const host = document.body.appendChild(document.createElement('div'));
@@ -208,6 +248,58 @@ describe('selection while the edit menu has focus', () => {
     }
     return { el, state, open, fire };
   }
+
+  it.each(['input', 'textarea'])('opens the edit menu only for fresh focused %s context keys', tag => {
+    const clipboard = installClipboard('untouched');
+    const { el } = editMenu();
+    const field = tag === 'input' ? document.body.appendChild(document.createElement('input')) : el;
+    field.value = el.value;
+    field.focus();
+    field.setSelectionRange(4, 6, 'backward');
+    const send = (init: KeyboardEventInit) => {
+      const key = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+      act(() => { field.dispatchEvent(key); });
+      return key.defaultPrevented;
+    };
+    for (const trigger of [{ key: 'ContextMenu' }, { key: 'F10', shiftKey: true }]) {
+      for (const flags of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { modifierAltGraph: true },
+        { isComposing: true }, { keyCode: 229 }]) {
+        expect(send({ ...trigger, ...flags })).toBe(false);
+        expect(getContextMenuRequest()).toBeNull();
+      }
+      expect(send({ ...trigger, repeat: true })).toBe(true);
+      expect(getContextMenuRequest()).toBeNull();
+      expect(send(trigger)).toBe(true);
+      expect(getContextMenuRequest()?.menuId).toBe('edit-context-menu');
+      expect(getContextMenuRequest()?.anchor).toBe(field);
+      act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+      expect(document.activeElement).toBe(field);
+      expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([4, 6, 'backward']);
+    }
+    expect(send({ key: 'ContextMenu', shiftKey: true })).toBe(false);
+    expect(send({ key: 'F10' })).toBe(false);
+    expect(getContextMenuRequest()).toBeNull();
+    expect(clipboard.readText).not.toHaveBeenCalled();
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it.each(['focus', 'hidden', 'inert', 'disabled', 'composing', 'background'])(
+    'ignores an interrupted editor context key after %s', reason => {
+      const { el } = editMenu();
+      el.focus();
+      if (reason === 'focus') document.body.appendChild(document.createElement('button')).focus();
+      if (reason === 'hidden') el.setAttribute('aria-hidden', 'true');
+      if (reason === 'inert') el.setAttribute('inert', '');
+      if (reason === 'disabled') el.disabled = true;
+      if (reason === 'composing') el.dataset.composing = 'true';
+      if (reason === 'background') vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+      const previous = document.activeElement;
+      const event = new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true });
+      act(() => { el.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(previous);
+      expect(getContextMenuRequest()).toBeNull();
+    });
 
   it.each(['ctrlKey', 'metaKey'] as const)('keeps the menu through %s and runs only the chosen field action', async modifier => {
     const clipboard = installClipboard('untouched');

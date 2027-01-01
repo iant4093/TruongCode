@@ -404,6 +404,7 @@ import { forkMenu, forkReviewError, matchesFork, type ForkMenu, type ReviewedFor
 import { canOpenFork, FORK_DISCONNECTED, forgetFork, forkLinks, type ForkScope } from './lib/forkOrigin';
 import { displayedWorkerOwner, sameWorkerOwner, workerOwner, type WorkerOwner } from './lib/workerActivity';
 import { useWorkerLaunches } from './lib/workerLaunches';
+import { sessionLoadCurrent, sessionLoadMatches, sessionLoadTarget } from './lib/sessionLoad';
 import { WorkerTranscript } from './components/WorkerTranscript';
 import {
   sameWorkerChoice, workerFamily, workerParentId, type WorkerChoice,
@@ -923,6 +924,7 @@ import {
   draftAt,
   draftDelivery,
   loadWorkspaceDrafts,
+  matchesSavedWorkspaceDrafts,
   WORKSPACE_DRAFTS_KEY,
   migrateWorkspaceDrafts,
   parkedDraftFolders,
@@ -962,6 +964,8 @@ import {
   sameQueueTarget,
   canSteerQueued,
   matchesSavedQueues,
+  savedQueueEditConflict,
+  type QueueEditConflict,
   saveQueueAppend,
   FOLLOWUPS_STORAGE_KEY,
   loadQueueStore,
@@ -985,7 +989,7 @@ import {
   type QueuedPrompt,
 } from './lib/followups';
 import { acceptedDelivery, queueDelivery, writeSavedQueueChange } from './lib/queueDelivery';
-import { queueEditContent, QueueEdits, reviewableEdit, type QueueEdit } from './lib/queueEdits';
+import { QUEUE_EDIT_NOT_SAVED, queueEditContent, QueueEdits, reviewableEdit, type QueueEdit } from './lib/queueEdits';
 import { currentQueueChoice, firstQueueChoice, type QueueSource, type SelectQueued } from './lib/queueSearch';
 import { QUEUE_UNDO_MS, removedQueueText, removeForUndo } from './lib/queueUndo';
 import { moveToDraft, ordinaryDraft } from './lib/queueDraft';
@@ -4738,7 +4742,7 @@ export function App() {
   const [queues, setQueues] = useState<QueueStore>(() => withoutPending(loadQueueStore()));
   const queuesRef = useRef<QueueStore>(queues);
   const [queueEdits] = useState(() => new QueueEdits());
-  const [, refreshQueueEdits] = useState(0);
+  const [editRevision, refreshQueueEdits] = useState(0);
   const queueTransferEpoch = useRef(0);
   const queueClient = useRef({ mounted: true, revision: 0 });
   const [queueRevision, setQueueRevision] = useState(0);
@@ -7296,10 +7300,20 @@ export function App() {
     const item = items.find(row => row.id === id);
     if (!item || (review && (items[review.items.indexOf(edit.item)] !== item ||
         item.text !== edit.draft.text.trim() || !canSteerQueued(item, review.target.turn) ||
-        !queueSteerCurrent(review) || !matchesSavedQueues(withoutPending(queuesRef.current))))) {
+        !queueSteerCurrent(review)))) {
       return 'The queue or turn changed. Your edit is still here.';
     }
-    if (!commitQueues(result.store)) return 'Could not save the edited queue. Your changes are still here.';
+    // The live editor is the only copy. Keep the storage checks and skip
+    // the generic reload instruction, which would discard this draft.
+    // Even an unchanged row needs this proof. Its commit is a no-op.
+    const verified = (!review && result.store !== queuesRef.current) || (sessionId
+      ? matchesSavedQueues(withoutPending(queuesRef.current))
+      : matchesSavedWorkspaceDrafts(draftBookRef.current, pendingDraft.current));
+    if (!verified || !commitQueues(result.store, true, true)) {
+      edit.saveFailed = true;
+      refreshQueueEdits(version => version + 1);
+      return QUEUE_EDIT_NOT_SAVED;
+    }
     queueEdits.finish(edit, item);
     refreshQueueEdits(version => version + 1);
     if (review && !reviewQueueSteer({ ...review, item, items })) {
@@ -13096,6 +13110,15 @@ export function App() {
       await handleOpenSession(sessionId);
       return;
     }
+    const local = fork ? undefined : sessionLoadTarget(cur.board, sessionId, worker?.paths);
+    const open = fork ? () => loadForkRelative(sessionId, fork.fromSessionId, fork.workspace)
+      : local ? () => loadSession(sessionId, local) : undefined;
+    const destination = options.localTab;
+    if (!open || (destination && (destination.sessionId !== sessionId || local?.workspace !== destination.workspace ||
+        local.created_at !== destination.createdAt || local.parent_id !== null))) {
+      pushToast('warning', 'This chat changed. Select it again.');
+      return;
+    }
     // T56/T64: switching to a sibling session while a turn runs must not
     // cancel it. Capture the running session's live view so returning mid-turn
     // keeps the in-flight streaming; the host builds a display runtime for
@@ -13106,10 +13129,9 @@ export function App() {
     const revealChat = pendingChatEntry(sessionId);
     const releaseStaleLink = () => {
       const now = ref.current;
-      if ((!fork && !worker && !options.localTab) ||
-          (now.pendingSessionId === sessionId && sameComposerOrigin(cur.board, now.board) &&
-          (!options.localTab || cur.composerOwner === now.composerOwner) &&
-          (!worker || (cur.composerOwner === now.composerOwner && sameWorkerChoice(workerFamilyFor(now), worker))))) {
+      if (now.pendingSessionId === sessionId && sameComposerOrigin(cur.board, now.board) &&
+          (!local || (cur.composerOwner === now.composerOwner && sessionLoadCurrent(now.board, sessionId, local))) &&
+          (!worker || sameWorkerChoice(workerFamilyFor(now), worker))) {
         return false;
       }
       if (ref.current.pendingSessionId === sessionId) update((s) => ({ ...s, pendingSessionId: null }));
@@ -13135,11 +13157,8 @@ export function App() {
     }
     const beforeAdmission = handoffRevision.current;
     try {
-      let detail = fork
-        ? await loadForkRelative(sessionId, fork.fromSessionId, fork.workspace)
-        : await loadSession(sessionId);
+      let detail = await open();
       if (releaseStaleLink()) return;
-      const destination = options.localTab;
       if (destination && (options.resume
           ? !resumeStillSelected(cur, ref.current, destination)
           : cur.preferences.interfaceLayout === 'inbox' &&
@@ -13153,9 +13172,9 @@ export function App() {
           detail.messages.some((row) => row.session_id !== destination.sessionId))) {
         throw new Error('This tab changed while opening. Select the chat again.');
       }
-      if (worker && (detail.session.id !== worker.id || detail.session.parent_id !== worker.parentId ||
-          detail.messages.some((row) => row.session_id !== worker.id))) {
-        throw new Error('The conversation changed. Reopen the worker list to try again.');
+      if (local && !sessionLoadMatches(detail, sessionId, local)) {
+        throw new Error(worker ? 'The conversation changed. Reopen the worker list to try again.'
+          : 'This chat changed while opening. Select it again.');
       }
       if (fork && (detail.session.id !== sessionId || detail.session.parent_id !== null ||
           detail.messages.some((row) => row.session_id !== sessionId) ||
@@ -26751,6 +26770,15 @@ export function App() {
   const queueTitle = queueTargetTurn && board.activeSession ? sessionTitle(board.activeSession) : '';
   const queueHeld = queuePaused(queueStorageKey(queueSession)) || queueEdits.paused(activeQueue);
   const queueEdit = queueEdits.editing(activeQueue);
+  // Recheck only on a failed save, a storage notification, or a return
+  // to this editor. Never parse another window's queue on each keystroke.
+  const [queueConflict, setQueueConflict] = useState<QueueEditConflict>();
+  useLayoutEffect(() => {
+    setQueueConflict(queueEdit?.saveFailed && !queueLocked &&
+      queueEdits.matches(queueEdit, activeQueue, displayedQueueTarget(ref.current.board))
+      ? savedQueueEditConflict(withoutPending(queuesRef.current), queueEdit.item, queueEdit.owner)
+      : undefined);
+  }, [queueEdit, editRevision, queueRevision, queueLocked, activeQueue, queueEdits]);
   const queueDestination = useMemo(() => activeQueue.length ? displayedQueueTarget(board) : undefined,
     [activeQueue.length, board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
   useLayoutEffect(() => {
@@ -26842,6 +26870,7 @@ export function App() {
         },
       } : undefined,
       editor: {
+        conflict: queueConflict,
         resume: queueEdit && sameQueueTarget(queueEdit.owner, destination) ? queueEdit : undefined,
         start(item: QueuedPrompt) {
           const key = queueStorageKey(queueSession);
@@ -26889,6 +26918,14 @@ export function App() {
             return true;
           }
           return false;
+        },
+        canCopy(edit: QueueEdit) {
+          // A storage mismatch is precisely when this recovery is needed.
+          // Require the same local editor without adopting the other queue.
+          return edit === queueEdit && !!edit.saveFailed && current(true) &&
+            queueClient.current.mounted && queueClient.current.revision === queueRevision &&
+            queueEdits.matches(edit, activeQueue, displayedQueueTarget(ref.current.board)) &&
+            primaryComposerAvailable(ref.current) && !getContextMenuRequest() && windowVisible() && document.hasFocus();
         },
         cancel(edit: QueueEdit) {
           if (!current(true) || !queueEdits.matches(edit, activeQueue, displayedQueueTarget(ref.current.board))) return false;
@@ -26941,7 +26978,7 @@ export function App() {
     };
   }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle,
     queueWithdrawal, withdrawalDisabled, queueHeld, queueBusy, queueTurn, queueEdits, queueEdit, queueDestination,
-    queueRevision, draftRevision, queueEditOrigin, editReviewGroup, state.preferences.keymapOverrides, composeInput.target]);
+    queueRevision, queueConflict, draftRevision, queueEditOrigin, editReviewGroup, state.preferences.keymapOverrides, composeInput.target]);
   const runningSessionIds = runningSessionIdsOf(board);
   const hasRunning = runningSessionIds.length > 0;
   // Index only the immutable local list. Running ownership and the mutable

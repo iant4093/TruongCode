@@ -4223,9 +4223,24 @@ export function pruneEmptySessions(keepIds: readonly string[], expectedWorkspace
   return invoke<string[]>('prune_empty_sessions', { keepIds, expectedWorkspace });
 }
 
-/** Make an existing workspace session active and return its stored transcript. */
-export function loadSession(sessionId: string): Promise<SessionDetail> {
-  return invoke<SessionDetail>('load_session', { sessionId });
+export type SessionLoadNode = Pick<SessionDto, 'id' | 'created_at' | 'parent_id'>;
+
+/** Both paths include the selected endpoint and end at the same primary. */
+export interface SessionLoadWorker {
+  from: readonly SessionLoadNode[];
+  to: readonly SessionLoadNode[];
+}
+
+export interface SessionLoadTarget {
+  workspace: string;
+  created_at: number;
+  parent_id: string | null;
+  worker?: SessionLoadWorker;
+}
+
+/** Switch only to the exact chat reviewed in the displayed workspace. */
+export function loadSession(sessionId: string, target: SessionLoadTarget): Promise<SessionDetail> {
+  return invoke<SessionDetail>('load_session', { sessionId, target });
 }
 
 /** Open a directly related local chat only while both endpoints still match. */

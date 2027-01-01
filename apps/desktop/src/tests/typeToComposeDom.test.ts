@@ -306,7 +306,7 @@ it.each(['switch', 'permission'])('stops a mixed text-file paste interrupted by 
     expect((await paste('alternative', document.body, [first, second])).handled).toBe(true);
     if (change === 'switch') {
       await act(async () => get('.session-row[data-session-id="' + SESSION_ID_2 + '"]').click());
-      expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: SESSION_ID_2 });
+      expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: SESSION_ID_2, target: { workspace: '/work/demo', created_at: session().created_at, parent_id: null } });
     } else {
       await act(async () => permission());
       expect(get('[role=alertdialog]')).not.toBeNull();
@@ -341,7 +341,7 @@ it.each(['switch', 'permission'])('discards an attachment read overtaken by a %s
   expect((await paste('alternative', document.body, [file()])).handled).toBe(true);
   if (change === 'switch') {
     await act(async () => get('.session-row[data-session-id="' + SESSION_ID_2 + '"]').click());
-    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: SESSION_ID_2 });
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: SESSION_ID_2, target: { workspace: '/work/demo', created_at: session().created_at, parent_id: null } });
   } else {
     await act(async () => permission());
     expect(get('[role=alertdialog]')).not.toBeNull();
@@ -397,7 +397,7 @@ it.each(['switch', 'editor change', 'selection change', 'other focus', 'reader',
     await windowEvent('blur');
     if (change === 'switch') {
       await act(async () => get('.session-row[data-session-id="' + SESSION_ID_2 + '"]').click());
-      expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: SESSION_ID_2 });
+      expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: SESSION_ID_2, target: { workspace: '/work/demo', created_at: session().created_at, parent_id: null } });
       await focusBody();
     }
     if (change === 'editor change') {

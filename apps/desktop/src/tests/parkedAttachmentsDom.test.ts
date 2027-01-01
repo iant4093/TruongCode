@@ -104,13 +104,22 @@ beforeEach(async () => {
     models: [model({ input_media: { images: [], pdf: 'unsupported' } })],
   });
   bridge.event = null;
+  const transcripts = new Map<string, WorkspaceSnapshot['messages']>();
   bridge.invoke = async (name, args) => {
     calls.push(name);
     switch (name) {
       case 'bootstrap': return displayed;
       case 'load_session': {
         const id = (args as { sessionId: string }).sessionId;
-        displayed = { ...displayed, session: id === first.id ? first : other };
+        const selected = displayed.sessions.find(chat => chat.id === id)!;
+        const key = (chat: typeof selected) =>
+          JSON.stringify([displayed.workspace_path, chat.id, chat.created_at, chat.parent_id]);
+        expect(args).toEqual({
+          sessionId: id,
+          target: { workspace: displayed.workspace_path, created_at: selected.created_at, parent_id: selected.parent_id },
+        });
+        if (displayed.session) transcripts.set(key(displayed.session), displayed.messages);
+        displayed = { ...displayed, session: selected, messages: transcripts.get(key(selected)) ?? [] };
         return displayed;
       }
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };

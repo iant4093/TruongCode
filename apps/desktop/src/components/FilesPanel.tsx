@@ -74,6 +74,7 @@ import {
   isExternalTerminal,
 } from '../lib/openIn';
 import {
+  fileMenuPosition,
   getContextMenuRequest,
   showContextMenu,
   toContextSections,
@@ -942,7 +943,11 @@ function WorkspaceFiles({
       testId: 'context-menu-files-tree',
       width: inspect || peek ? 270 : 236,
       estimatedHeight: copy.length * 82 + (peek ? 40 : 0) + (inspect ? 40 : 0) + (isFile ? (mention ? 200 : 160) : 220) + (terminalOptions[0]?.items.length ?? 0) * 36,
-      anchor: filtered ? filterRef.current : anchor,
+      anchor: focus,
+      sameFilePosition: 'key' in event ? fileMenuPosition(anchor, focus, () =>
+        liveRequest.current === request && current() && (filtered
+          ? filterRef.current === focus
+          : activeTreePathRef.current === row.path && anchor.dataset.treeKind === row.kind)) : undefined,
       header: { title: row.name, meta: isFile ? 'File' : 'Folder' },
       sections: [
         ...(peek ? [{ id: 'preview', items: [peek] }] : []),

@@ -8,6 +8,8 @@ import type { imageBudget } from './markdownImage';
 import type { ReplyMediaSlot } from './replyMedia';
 import { parseUnifiedDiff, type DiffFile, type DiffHunk } from './diff';
 import type { HunkChoice } from './reviewHunks';
+import type { ReviewFindLocation } from './reviewFind';
+import { reviewHighlightKey } from './reviewHighlight';
 import { validTabPath } from './fileTabs';
 import { visibleWorkspacePath } from './visiblePath';
 import { filePaths, matchesFileLabel } from './filePathCopy';
@@ -293,6 +295,32 @@ export function reviewFileTarget(file: ReviewFile, workspace: string, choice?: H
     choice.count === parsed.hunks.length && Number.isSafeInteger(choice.index) ? parsed.hunks[choice.index] : undefined;
   const line = hunk && hunk.header === choice?.header ? chosenHunkLine(hunk) : undefined;
   return fileTarget(file.path, workspace, line ?? changeLine(parsed));
+}
+
+// Build once per displayed file, not once per keystroke or scroll event.
+// A diff row is a hint for a fresh workspace read, never a source of bytes.
+export function reviewFindTargets(file: ReviewFile, workspace: string) {
+  if (file.status === 'deleted' || file.binary || file.truncated) return null;
+  const target = fileTarget(file.path, workspace);
+  if (!target) return null;
+  const [patch, extra] = parseUnifiedDiff(file.diff);
+  if (!patch || extra || patch.newPath !== file.path || patch.additions !== file.additions ||
+      patch.deletions !== file.deletions) return null;
+  const original = file.status === 'renamed' ? file.old_path : file.path;
+  if (!original || (patch.oldPath !== original && !(file.status === 'added' && patch.oldPath === null))) return null;
+  let end = 0;
+  for (const hunk of patch.hunks) {
+    if (!chosenHunkLine(hunk) || (hunk.newCount && hunk.newStart <= end)) return null;
+    if (hunk.newCount) end = hunk.newStart + hunk.newCount - 1;
+  }
+  return ({ row, start }: ReviewFindLocation): FileTarget | null => {
+    if (row.file !== file || row.side !== 'new' || !positiveLine(row.line) || !Number.isSafeInteger(start) || start < 0) return null;
+    const [, h, i] = row.key.split(':').map(Number);
+    const source = patch.hunks[h]?.lines[i];
+    if (!source || row.key !== reviewHighlightKey(0, h, i) || source.newLine !== row.line ||
+        start >= source.text.length || /[\uDC00-\uDFFF]/.test(source.text.charAt(start))) return null;
+    return { ...target, line: row.line, column: start + 1 };
+  };
 }
 
 export function fileTargetLabel(target: FileTarget) {

@@ -335,7 +335,7 @@ it.each(['workspace', 'creation time'])('keeps a saved draft out of a replacemen
   expect(composer().value).toBe('');
   expect(savedWire()).toBe(wire);
   expect(archiveWrites()).toEqual([
-    ['load_session', { sessionId: id(1) }], ['load_session', { sessionId: id(0) }],
+    ['load_session', { sessionId: id(1), target: { workspace: initial.workspace_path, created_at: sessions[1].created_at, parent_id: null } }], ['load_session', { sessionId: id(0), target: { workspace: initial.workspace_path, created_at: sessions[0].created_at, parent_id: null } }],
   ]);
 });
 

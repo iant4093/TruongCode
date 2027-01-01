@@ -605,6 +605,43 @@ it.each(['Enter', ' ', 'preview', 'actions'])('reveals a clipped Files row befor
   }
 });
 
+it.each(['F10', 'ContextMenu'])('retains the keyboard file menu through a queued list scroll (%s)', async key => {
+  await openDockFiles();
+  const view = container.querySelector<HTMLElement>('[data-files-tree]')!;
+  const row = container.querySelector<HTMLElement>(dockCell(snapPath))!;
+  view.getBoundingClientRect = () => new DOMRect(0, 10, 400, 220);
+  row.getBoundingClientRect = () => new DOMRect(0, 186, 400, 30);
+  const open = async () => {
+    act(() => row.focus());
+    expect(await localKey(row, key, { shiftKey: key === 'F10' })).toBe(true);
+    expect(getContextMenuRequest()?.anchor).toBe(row);
+    const item = document.querySelector<HTMLButtonElement>('[data-menu-item="file-preview-source"]')!;
+    expect(document.activeElement).toBe(item);
+    return item;
+  };
+  view.scrollTop = 156.5;
+  const item = await open();
+  const menu = getContextMenuRequest();
+  act(() => { view.dispatchEvent(new Event('scroll')); });
+  expect(getContextMenuRequest()).toBe(menu);
+  expect(document.activeElement).toBe(item);
+  await localKey(item, 'Escape');
+  expect(document.activeElement).toBe(row);
+  expect(view.scrollTop).toBe(156.5);
+  await open();
+  act(() => { view.dispatchEvent(new WheelEvent('wheel', { deltaY: 1 })); });
+  expect(getContextMenuRequest()).toBeNull();
+  await open();
+  view.scrollTop++;
+  act(() => { view.dispatchEvent(new Event('scroll')); });
+  expect(getContextMenuRequest()).toBeNull();
+  await activate(dockCell(snapPath), 'contextmenu');
+  expect(getContextMenuRequest()?.anchor).toBe(row);
+  act(() => { view.dispatchEvent(new Event('scroll')); });
+  expect(getContextMenuRequest()).toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
 it('blocks stale keyboard, context and click activation during refresh and waits for a reviewed retry', async () => {
   await openDockFiles();
   const row = container.querySelector<HTMLElement>(dockCell(snapPath))!;
@@ -917,6 +954,45 @@ function watchFilterSearch(matches: () => string[]) {
   }
   return { searches, filterTurn };
 }
+
+it.each(['F10', 'ContextMenu'])('keeps the filtered Files menu on the exact active result after paging (%s)', async key => {
+  await openDockFiles();
+  const { filterTurn } = watchFilterSearch(() => [snapPath, otherSource]);
+  const field = container.querySelector<HTMLInputElement>('.files-filter input')!;
+  act(() => field.focus());
+  await filterTurn(() => localInput(field, '.rs'));
+  const list = container.querySelector<HTMLElement>('.files-filter-results')!;
+  const last = list.lastElementChild as HTMLElement;
+  Object.defineProperty(list, 'clientHeight', { value: 100 });
+  field.getBoundingClientRect = () => new DOMRect(0, 0, 320, 30);
+  list.getBoundingClientRect = () => new DOMRect(0, 40, 320, 100);
+  list.firstElementChild!.getBoundingClientRect = () => new DOMRect(0, 40 - list.scrollTop, 320, 30);
+  last.getBoundingClientRect = () => new DOMRect(0, 200 - list.scrollTop, 320, 30);
+  Object.defineProperty(last, 'offsetTop', { value: 160 });
+  await localKey(field, 'PageDown');
+  expect(list.scrollTop).toBeGreaterThan(0);
+  expect(list.scrollTop).toBe(160);
+  expect(field.getAttribute('aria-activedescendant')).toBe(last.id);
+  field.setSelectionRange(1, 3, 'backward');
+  const open = async () => {
+    expect(await localKey(field, key, { shiftKey: key === 'F10' })).toBe(true);
+    expect(getContextMenuRequest()?.anchor).toBe(field);
+    const item = document.querySelector<HTMLButtonElement>('[data-menu-item="file-preview-source"]')!;
+    expect(document.activeElement).toBe(item);
+    return item;
+  };
+  const item = await open();
+  act(() => { list.dispatchEvent(new Event('scroll')); });
+  expect(document.activeElement).toBe(item);
+  await localKey(item, 'Escape');
+  expect(document.activeElement).toBe(field);
+  expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 3, 'backward']);
+  await open();
+  last.setAttribute('aria-selected', 'false');
+  act(() => { list.dispatchEvent(new Event('scroll')); });
+  expect(getContextMenuRequest()).toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+});
 
 it('keeps the last matching file reachable as the first saved tab reduces the filter height', async () => {
   let notify!: () => void;
@@ -2704,6 +2780,87 @@ async function quickMentionDraft(busy = false) {
   expect(container.querySelector('.quick-open-row[aria-selected=true]')?.getAttribute('data-path')).toBe(otherSource);
   return { input, field };
 }
+
+it.each(['Files', 'Quick Open'])('keeps %s typing and selection through non-menu gestures', async kind => {
+  if (kind === 'Files') await openDockFiles();
+  const input = kind === 'Files' ? container.querySelector<HTMLInputElement>('.files-filter input')!
+    : (await quickMentionDraft()).input;
+  const { filterTurn } = watchFilterSearch(() => [snapPath, otherSource]);
+  act(() => input.focus());
+  await filterTurn(() => localInput(input, '.rs'));
+  input.setSelectionRange(1, 3, 'backward');
+  const active = input.getAttribute('aria-activedescendant');
+  expect(active).toBeTruthy();
+  for (const flags of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { modifierAltGraph: true },
+    { repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+    await localKey(input, 'F10', { shiftKey: true, ...flags });
+    expect(getContextMenuRequest()).toBeNull();
+    await localKey(input, 'ContextMenu', flags);
+    expect(getContextMenuRequest()).toBeNull();
+  }
+  await localKey(input, 'ContextMenu', { shiftKey: true });
+  expect(input.getAttribute('aria-activedescendant')).toBe(active);
+  act(() => { input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  await localKey(input, 'F10', { shiftKey: true });
+  await localKey(input, 'ContextMenu');
+  expect(getContextMenuRequest()).toBeNull();
+  expect(document.activeElement).toBe(input);
+  expect(input.getAttribute('aria-activedescendant')).toBe(kind === 'Files' ? null : active);
+  expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual(['.rs', 1, 3, 'backward']);
+  const finish = async () => act(async () => { input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  // Files retires its matches during composition and verifies them again on commit.
+  if (kind === 'Files') await filterTurn(finish);
+  else await finish();
+  expect(input.getAttribute('aria-activedescendant')).toBe(active);
+  await localKey(input, 'ContextMenu');
+  expect(getContextMenuRequest()?.menuId).toBe(kind === 'Files' ? 'files-tree-context-menu' : 'quick-open-context-menu');
+  await localKey(document.activeElement as HTMLElement, 'Escape');
+  act(() => { input.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })); });
+  expect(getContextMenuRequest()?.menuId).toBe('edit-context-menu');
+  await localKey(document.activeElement as HTMLElement, 'Escape');
+  expect(document.activeElement).toBe(input);
+  expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([1, 3, 'backward']);
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
+it.each(['F10', 'ContextMenu'])('preserves a Quick Open menu at the newly paged result through scroll delivery (%s)', async key => {
+  const { input, field } = await quickMentionDraft();
+  const { filterTurn } = watchFilterSearch(() => [snapPath, otherSource]);
+  await filterTurn(() => localInput(input, '.rs'));
+  const list = container.querySelector<HTMLElement>('.quick-open-list')!;
+  const last = list.lastElementChild as HTMLElement;
+  input.getBoundingClientRect = () => new DOMRect(0, 0, 320, 30);
+  list.getBoundingClientRect = () => new DOMRect(0, 40, 320, 100);
+  list.firstElementChild!.getBoundingClientRect = () => new DOMRect(0, 40 - list.scrollTop, 320, 30);
+  last.getBoundingClientRect = () => new DOMRect(0, 200 - list.scrollTop, 320, 30);
+  Object.defineProperty(last, 'offsetTop', { value: 160 });
+  await localKey(input, 'PageDown');
+  expect(list.scrollTop).toBe(160);
+  expect(input.getAttribute('aria-activedescendant')).toBe(last.id);
+  expect(last.dataset.path).toBe(otherSource);
+  input.setSelectionRange(0, 2, 'backward');
+  const open = async () => {
+    expect(await localKey(input, key, { shiftKey: key === 'F10' })).toBe(true);
+    expect(getContextMenuRequest()?.anchor).toBe(input);
+    const item = document.querySelector<HTMLButtonElement>('[data-menu-item="file-open"]')!;
+    expect(document.activeElement).toBe(item);
+    act(() => { list.dispatchEvent(new Event('scroll')); });
+    expect(document.activeElement).toBe(item);
+    return item;
+  };
+  await localKey(await open(), 'Escape');
+  expect(document.activeElement).toBe(input);
+  expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([0, 2, 'backward']);
+  await open();
+  act(() => { list.dispatchEvent(new WheelEvent('wheel', { deltaY: -3 })); });
+  expect(getContextMenuRequest()).toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+  act(() => input.focus());
+  const chosen = await open();
+  await act(async () => { chosen.click(); await vi.dynamicImportSettled(); });
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(otherSource);
+  expect(field.value).toBe('Find this word');
+});
 
 it.each([true, false])('inserts the live Quick Open path at the moving end of the selection while busy=%s', async busy => {
   const { input, field } = await quickMentionDraft(busy);
@@ -5389,7 +5546,7 @@ it.each(['save', 'cancel'])('allows a fresh chat visit after explicit %s of a bl
   expect(JSON.stringify(localStorage).includes(commentText)).toBe(action === 'save');
   expect(sourceVisits()).toEqual([]);
   await activate(otherSessionRow);
-  expect(sourceVisits()).toEqual([['load_session', { sessionId: SESSION_ID_2 }]]);
+  expect(sourceVisits()).toEqual([['load_session', { sessionId: SESSION_ID_2, target: { workspace: '/work/demo', created_at: session().created_at, parent_id: null } }]]);
   expect(container.querySelector('.file-viewer-layer')).toBeNull();
   expect(container.querySelector('.session-row.is-active')?.getAttribute('data-session-id')).toBe(SESSION_ID_2);
   expect(container.textContent).not.toContain(commentText);
@@ -6431,6 +6588,53 @@ it('opens only the chosen live hunk on demand and leaves the rest of Review in p
   await activate('button[aria-label="Close file viewer"]');
   expect(container.querySelector('.review-diff-path')?.textContent).toContain(path);
 });
+
+it.each(['new', 'old', 'unchanged', 'removed', 'clipped', 'hidden', 'partial', 'renamed', 'watch', 'different'])(
+  'opens only the verified current Review Find row on a fresh source read (%s)', async mode => {
+    const first = review.files[0];
+    const path = first.path;
+    first.diff += '@@ -6,3 +6,3 @@\n six\n-obsolete\n+🕊 new target\n kept\n@@ -9 +8,0 @@\n-gone\n';
+    first.additions++;
+    first.deletions += 2;
+    review.totals.additions++;
+    review.totals.deletions += 2;
+    if (mode === 'partial') review.totals.truncated = true;
+    if (mode === 'renamed') first.diff = first.diff.replace('+++ b/' + path, '+++ b/src/moved.rs');
+    const content = 'one\ntwo\nthree\nfour\nfive\nsix\n🕊 new target\nkept\n';
+    bridge.read.mockResolvedValueOnce({ ...source(path), content, size: content.length });
+    await mount('Done.');
+    await openReview();
+    const pane = container.querySelector<HTMLElement>('.review-diff-pane')!;
+    const button = container.querySelector<HTMLButtonElement>('.review-open-file')!;
+    pane.style.overflowY = 'auto';
+    Object.defineProperty(pane, 'offsetHeight', { value: 420 });
+    pane.getBoundingClientRect = () => new DOMRect(0, 0, 450, 420);
+    await activate('button[aria-label="Find in changes"]');
+    const query = container.querySelector<HTMLInputElement>('.review-find-bar input')!;
+    await localInput(query, mode === 'old' ? 'obsolete' : mode === 'removed' ? 'gone' : mode === 'unchanged' ? 'kept' : 'target');
+    const marker = pane.querySelector<HTMLElement>('[data-review-current]')!;
+    const lines = marker.closest<HTMLElement>('.diff-lines')!;
+    lines.getBoundingClientRect = () => new DOMRect(20, 0, 430, 500);
+    marker.getBoundingClientRect = () => new DOMRect(mode === 'clipped' ? 15 : 120, mode === 'hidden' ? 500 : 180, 40, 20);
+    await act(async () => { lines.dispatchEvent(new Event('scroll')); });
+    if (mode === 'watch' || mode === 'different') await changeSource(mode === 'watch' ? path : 'src/other.rs');
+    const added = mode === 'new' || mode === 'different';
+    const line = added ? '7' : mode === 'unchanged' ? '8' : '2';
+    const column = added ? '8' : mode === 'unchanged' ? '1' : null;
+    expect(button.ariaLabel).toBe('Open ' + path + ' at line ' + line + (column ? ', column ' + column : ''));
+    expect(bridge.read).not.toHaveBeenCalled();
+    await activate('.review-open-file');
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+    expect(jumpedLine()).toBe(line);
+    expect(container.querySelector('.file-viewer-code')?.getAttribute('data-source-column')).toBe(column);
+    expect(container.querySelector('.file-viewer-line[data-selected], .composer-quote')).toBeNull();
+    await activate('.file-viewer-close');
+    await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+    expect(document.activeElement === button).toBe(true);
+    expect(container.querySelector('.review-find-bar input')).toBe(query);
+    expect(container.querySelector('[data-review-current]')?.textContent).toContain(query.value);
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'review_changes')).toHaveLength(1);
+  });
 
 it('opens Review at the first changed line and leaves the selected patch available', async () => {
   await mount('Done.');

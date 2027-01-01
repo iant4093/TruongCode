@@ -59,6 +59,24 @@ const worker: SessionDto = {
   ...owner, id: '10000000-1000-4000-8000-100000000002', parent_id: owner.id, title: 'Inspect files',
 };
 
+const loadOwner = {
+  sessionId: owner.id, target: { workspace: '/work/demo', created_at: owner.created_at, parent_id: null },
+};
+function identity({ id, created_at, parent_id }: SessionDto) {
+  return { id, created_at, parent_id };
+}
+
+async function refreshListing(elapsed = 2_000) {
+  const before = bridge.invoke.mock.calls.filter(([name]) => name === 'bootstrap').length;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + elapsed);
+  try {
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'bootstrap').length).toBeGreaterThan(before);
+  } finally {
+    clock.mockRestore();
+  }
+}
+
 function snapshot(session: SessionDto, busy: boolean): WorkspaceSnapshot {
   return {
     session,
@@ -889,7 +907,9 @@ describe('command choices parked while browsing ordinary prompts', () => {
         return prior(name, args);
       });
       await tab('child');
-      expect(calls('load_session')).toContainEqual(['load_session', { sessionId: worker.id }]);
+      expect(calls('load_session')).toContainEqual(['load_session', {
+        sessionId: worker.id, target: { workspace: '/work/demo', created_at: worker.created_at, parent_id: owner.id },
+      }]);
     } else {
       await tab(exit === 'child' ? 'child' : 'copy');
       if (exit === 'child') {
@@ -1085,7 +1105,7 @@ describe('Draft permission ownership', () => {
       }));
     });
     await shortcut('1', 'Digit1');
-    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', loadOwner);
     expect(activeMode()).toBe('ask');
     await emit(created(unrelated));
     expect(readDraftAccess()).toEqual({ new: 'acceptEdits' });
@@ -1912,7 +1932,12 @@ describe('Stored worker transcript in the desktop app', () => {
     const open = notice?.querySelector('button');
     expect(open?.textContent).toContain('Open parent chat');
     await act(async () => open?.click());
-    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', {
+      sessionId: owner.id, target: {
+        ...loadOwner.target,
+        worker: { from: [identity(worker), identity(owner)], to: [identity(owner)] },
+      },
+    });
     expect(container.querySelector('.worker-transcript')).toBeNull();
     expect(container.querySelector('.transcript-content')?.textContent).toContain('Review the results');
     expect(container.querySelector<HTMLTextAreaElement>('.composer-dock textarea')?.value)
@@ -2034,7 +2059,7 @@ describe('Reopening a closed worker transcript', () => {
     await direct('F8', { repeat: true });
     expect(bridge.invoke.mock.calls.some(([name]) => name === 'load_session')).toBe(false);
     expect((await direct('F8')).defaultPrevented).toBe(true);
-    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', loadOwner);
     expect(container.querySelector('[data-tab-id="worker-tab"]')).toBeNull();
     expect(container.querySelector('[data-tab-id="parent-tab"]')?.getAttribute('aria-selected')).toBe('true');
     expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('My parent draft');
@@ -2613,7 +2638,7 @@ describe('Selecting source in the active chat', () => {
     expect(old.isConnected).toBe(false);
     expect(container.querySelector('.composer-quote')).toBeNull();
     await shortcut('1', 'Digit1');
-    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', loadOwner);
     await quoteSource();
     await openNote();
     await typeNote('Late text', old);
@@ -3014,20 +3039,34 @@ describe('Selecting source in the active chat', () => {
     await failWhileEditing('Current text');
     expect(chooseRecovery()?.options).toHaveLength(2);
     const host = bridge.invoke.getMockImplementation()!;
-    let replaced = true;
+    const newOwner = { ...owner, created_at: owner.created_at + 1 };
+    let blank: WorkspaceSnapshot = { ...snapshot(owner, false), session: null, messages: [] };
+    let incoming: SessionDto;
     bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
-      if (name === 'load_session' && replaced) {
-        const newOwner = { ...owner, created_at: owner.created_at + 1 };
-        return { ...snapshot(newOwner, false), sessions: [newOwner] };
-      }
+      if (name === 'load_session') return snapshot(incoming, false);
+      if (name === 'begin_new_thread' || name === 'bootstrap') return blank;
       return host(name, ...args);
     });
-    for (const replacedNow of [true, false]) {
-      replaced = replacedNow;
+    for (const [i, selection] of [newOwner, owner].entries()) {
+      incoming = selection;
       await shortcut('t', 'KeyT');
       expect(recovery()).toBeNull();
       await shortcut('1', 'Digit1');
-      expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+      const loads = () => bridge.invoke.mock.calls.filter(([name]) => name === 'load_session');
+      expect(loads().at(-1)).toEqual(['load_session', {
+        sessionId: owner.id, target: { ...loadOwner.target, created_at: i ? newOwner.created_at : owner.created_at },
+      }]);
+      expect(recovery()).toBeNull();
+      expect(container.querySelector('.session-row.is-active')).toBeNull();
+      // A rejected receipt cannot authorize a different chat. Confirm its
+      // generation through the listing, then explicitly choose the new row.
+      blank = { ...snapshot(selection, false), sessions: [worker, selection], session: null, messages: [] };
+      await refreshListing((i + 1) * 2_000);
+      await shortcut('1', 'Digit1');
+      expect(loads().at(-1)).toEqual(['load_session', {
+        sessionId: owner.id, target: { ...loadOwner.target, created_at: selection.created_at },
+      }]);
+      expect(container.querySelector('.session-row.is-active')?.getAttribute('data-session-id')).toBe(owner.id);
       expect(recovery()).toBeNull();
     }
     expect(sent()).toHaveLength(2);
@@ -3122,7 +3161,7 @@ describe('Selecting source in the active chat', () => {
     expect(recovery()).toBeNull();
     expect(staged()).toBeNull();
     await shortcut('1', 'Digit1');
-    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', loadOwner);
     expect(editor().value).toBe('');
     expect(restore().disabled).toBe(false);
     await act(async () => restore().click());
@@ -3142,7 +3181,7 @@ describe('Selecting source in the active chat', () => {
     expect(sent()).toHaveLength(0);
     await shortcut('t', 'KeyT');
     await shortcut('1', 'Digit1');
-    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', loadOwner);
     await finish();
     expect(staged()).toBeNull();
     expect(editor().value).toBe('My parent draft');
@@ -3613,6 +3652,20 @@ describe('automatic delivery during inline queue edits', () => {
     expectNoSubmissions();
     expect(saved()).toEqual(['Original', 'Second']);
     await click('[role="tab"][data-tab-id="parent-tab"]');
+    const loads = () => bridge.invoke.mock.calls.filter(([name]) => name === 'load_session');
+    expect(loads().at(-1)).toEqual(['load_session', loadOwner]);
+    if (replaced) {
+      expect(container.querySelector('.worker-transcript')).not.toBeNull();
+      expect(field()).toBeNull();
+      expect(saved()).toEqual(['Original', 'Second']);
+      expectNoSubmissions();
+      shown = { ...snapshot(worker, false), sessions: [worker, incoming] };
+      await refreshListing();
+      await click('[role="tab"][data-tab-id="parent-tab"]');
+      expect(loads().at(-1)).toEqual(['load_session', {
+        sessionId: owner.id, target: { ...loadOwner.target, created_at: incoming.created_at },
+      }]);
+    }
     const resumed = field();
     if (replaced) {
       expect(resumed).toBeNull();
@@ -6792,6 +6845,86 @@ describe('nested worker navigation', () => {
     await act(async () => root.render(createElement(App)));
   }
 
+  const loadWorker = (from: SessionDto[], to: SessionDto[]) => ['load_session', {
+    sessionId: to[0].id, target: {
+      workspace: '/work/demo', created_at: to[0].created_at, parent_id: to[0].parent_id,
+      worker: { from: from.map(identity), to: to.map(identity) },
+    },
+  }];
+
+  it('binds regular sidebar selection to the listed row without implying a worker action', async () => {
+    await start();
+    await click(row(leaf.id));
+    active(leaf);
+    expect(calls('load_session')).toEqual([['load_session', {
+      sessionId: leaf.id, target: { workspace: '/work/demo', created_at: leaf.created_at, parent_id: worker.id },
+    }]]);
+    expect(calls('open_session_anywhere')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it.each(['message', 'new listing'])('ignores a late sidebar reply for a different owner (%s)', async reason => {
+    await start();
+    const host = bridge.invoke.getMockImplementation()!;
+    let finish!: () => void;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name !== 'load_session') return host(name, args);
+      await new Promise<void>(resolve => { finish = resolve; });
+      const detail = snapshot(leaf, false);
+      return { ...detail, messages: [{ ...detail.messages[0],
+        session_id: reason === 'message' ? sibling.id : leaf.id,
+        parts: [{ type: 'text', text: 'Outdated sidebar result' }],
+      }] };
+    });
+    await click(row(leaf.id));
+    expect(calls('load_session')).toEqual([['load_session', {
+      sessionId: leaf.id, target: { workspace: '/work/demo', created_at: leaf.created_at, parent_id: worker.id },
+    }]]);
+    if (reason === 'new listing') {
+      await act(async () => bridge.agentEvent?.({ payload: {
+        type: 'session_created', session_id: leaf.id, parent_id: worker.id, title: 'Confirmed replacement',
+        mode: leaf.mode, model_id: leaf.model_id, workspace_path: '/work/demo', created_at: leaf.created_at + 1,
+      } }));
+      expect(element(row(leaf.id)).textContent).toContain('Confirmed replacement');
+    }
+    await act(async () => finish());
+    active(owner);
+    expect(element<HTMLTextAreaElement>('.composer-input').value).toBe('Do not change this draft');
+    expect(container.textContent).not.toContain('Outdated sidebar result');
+    expect(calls('open_session_anywhere')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it.each(['creation', 'parent', 'id', 'message', 'refusal'])(
+    'retains the source draft and view after a mismatched worker selection (%s)', async reason => {
+      await start();
+      const host = bridge.invoke.getMockImplementation()!;
+      bridge.invoke.mockImplementation(async (name, args) => {
+        if (name !== 'load_session') return host(name, args);
+        if (reason === 'refusal') throw new Error('Display changed.');
+        const incoming = {
+          ...leaf,
+          ...(reason === 'creation' && { created_at: leaf.created_at + 1 }),
+          ...(reason === 'parent' && { parent_id: owner.id }),
+          ...(reason === 'id' && { id: sibling.id }),
+        };
+        const reply = snapshot(incoming, false);
+        return { ...reply, messages: [{ ...reply.messages[0],
+          session_id: reason === 'message' ? sibling.id : incoming.id,
+          parts: [{ type: 'text', text: 'Wrong transcript' }],
+        }] };
+      });
+      await click('.worker-picker-trigger');
+      await click(workerRow(leaf.title));
+      expect(calls('load_session')).toEqual([loadWorker([owner], [leaf, worker, owner])]);
+      active(owner);
+      expect(element<HTMLTextAreaElement>('.composer-input').value).toBe('Do not change this draft');
+      expect(container.textContent).not.toContain('Wrong transcript');
+      expect(calls('open_session_anywhere')).toEqual([]);
+      expectNoSubmissions();
+    },
+  );
+
   it('opens a second-level worker from the scoped picker, jumps to its immediate parent and restores the root draft', async () => {
     await start();
     expect(element(row(leaf.id)).dataset.workerDepth).toBe('2');
@@ -6819,6 +6952,11 @@ describe('nested worker navigation', () => {
     active(owner);
     expect(element<HTMLTextAreaElement>('.composer-input').value).toBe('Do not change this draft');
     expect(calls('load_session').map((args) => args[1].sessionId)).toEqual([leaf.id, worker.id, owner.id]);
+    expect(calls('load_session')).toEqual([
+      loadWorker([owner], [leaf, worker, owner]),
+      loadWorker([leaf, worker, owner], [worker, owner]),
+      loadWorker([worker, owner], [owner]),
+    ]);
     expect(calls('open_session_anywhere')).toEqual([]);
     expect(calls('search_workspace_files')).toEqual([]);
     expectNoSubmissions();
@@ -6843,6 +6981,11 @@ describe('nested worker navigation', () => {
     await openCommands();
     await click(command('Open root chat'));
     active(owner);
+    expect(calls('load_session')).toEqual([
+      loadWorker([leaf, worker, owner], [sibling, worker, owner]),
+      loadWorker([sibling, worker, owner], [leaf, worker, owner]),
+      loadWorker([leaf, worker, owner], [owner]),
+    ]);
     for (const blocked of ['undo_snapshot', 'redo_snapshot', 'compact_now', 'rename_session']) {
       expect(calls(blocked)).toHaveLength(0);
     }

@@ -239,7 +239,7 @@ import { hasCodeSelection, positionReviewHit, reviewSelectionAnchor, useReviewLa
 import { firstFileIndices, type PrepareFileMention } from '../lib/fileMention';
 import { useFileMention } from './FileMention';
 import { getContextMenuRequest, showContextMenu } from './ContextMenu';
-import { fileTargetLabel, reviewFileTarget, type FileNavigation } from '../lib/fileNavigation';
+import { fileTargetLabel, reviewFileTarget, reviewFindTargets, type FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { Spinner } from './ui';
 import { CommentField } from './CommentField';
@@ -573,6 +573,7 @@ export function ReviewPanel({
     if (errorDetails.current) errorDetails.current.open = false;
   }, [open, view, fileRequest, displayRefresh, reloadKey, error]);
   const imageChanged = useRef<(() => void) | null>(null);
+  const findChanged = useRef<(() => void) | null>(null);
   const watched = useMemo(() => {
     const files = watchReviewFiles(workspace);
     let changed = false;
@@ -580,6 +581,7 @@ export function ReviewPanel({
       changed = true;
       files.record(event);
       imageChanged.current?.();
+      findChanged.current?.();
     } };
   }, [open, view, displayRefresh, reloadKey]);
   useLayoutEffect(() => {
@@ -1006,13 +1008,12 @@ export function ReviewPanel({
     setChosen(hunk && { owner: hunkOwner, hunk });
   }, [hunkOwner]);
   const currentHunk = chosen?.owner === hunkOwner && !context.view ? chosen.hunk : undefined;
-  const fileTarget = useMemo(() => openHere && selected
+  const fallback = useMemo(() => openHere && selected
     ? reviewFileTarget(selected, workspace, currentHunk) : null, [selected, workspace, openHere, currentHunk]);
   // A → B → A also retires an in-progress press, without replacing the
   // focused button when the user browses the file list.
   const fileRevision = useMemo(() => Symbol(), [hunkOwner, context.pending, markScope, checked]);
   const fileActivation = useReviewActivation(fileRevision);
-  const openActivation = useReviewActivation(useMemo(() => Symbol(), [fileRevision, currentHunk]));
   const imageReady = !!imageCurrent && native && canOpenFile && inList && !fileRequest && !patchBusy &&
     !pinnedComment && !selectionQuote && loadedFor.current?.refreshKey === refreshKey &&
     loadedFor.current?.reloadKey === reloadKey && commentProject?.workspace === workspace;
@@ -1880,6 +1881,28 @@ export function ReviewPanel({
     setFileCollapsed(path, false);
   }, [match]);
   const marks = match && match.row.file === selected ? match.marks : undefined;
+  // Find can temporarily point into a different hunk. Keep the original
+  // choice for dismissal, clipped matches and old-side results.
+  const locate = useMemo(() => openHere && selected && find.open && !context.view
+    ? reviewFindTargets(selected, workspace) : null, [openHere, selected, workspace, find.open, context.view]);
+  const [visibleFind, setVisibleFind] = useState<symbol | null>(null);
+  const found = useMemo(() => locate && match && visibleFind === find.jumpOwner ? locate(match) : null,
+    [locate, match, visibleFind, find.jumpOwner]);
+  const currentMatch = found && selected && marks && readySelection && !context.pending && !incomplete && !find.partial &&
+    !selectionQuote && !whitespaceActive && !reviewWatchUnavailable && flat.length === review?.totals.files &&
+    indices.size === flat.length && !watched.changed(selected.path, selected.old_path ?? null)
+    ? found : null;
+  useLayoutEffect(() => {
+    if (!currentMatch || !selected) return;
+    findChanged.current = () => {
+      if (watched.changed(selected.path, selected.old_path ?? null)) setVisibleFind(null);
+    };
+    return () => { findChanged.current = null; };
+  }, [watched, selected, currentMatch]);
+  const fileTarget = currentMatch ?? fallback;
+  const openActivation = useReviewActivation(useMemo(() => Symbol(), [
+    fileRevision, currentHunk, find.jumpOwner, !!currentMatch,
+  ]));
   const overviewRevision = useMemo(() => Symbol(), [view, review, selected, displayDiff,
     layout.preferred, layout.split, layout.wrapped, marks, visibleThreads, showComments, expandedResolved]);
   const lastDisplay = useRef({ wrapped: layout.wrapped, split: layout.split });
@@ -1906,8 +1929,13 @@ export function ReviewPanel({
       ? '[data-review-anchor] [data-review-current]' : '[data-review-current]') : null;
     if (!hit && editor === document.activeElement && pane.contains(editor)) hit = editor;
     if (!hit) return;
-    return positionReviewHit(pane, hit, undefined, open && marks ? display : undefined);
-  }, [open, marks, selectedCollapsed, layout.wrapped, layout.split, layout.pane, layout.findViewport, layout.selectionViewport]);
+    const row = hit.closest<HTMLElement>('[data-review-anchor]');
+    const destination = openHere && open && marks && match?.row.side === 'new' && row?.dataset.reviewAnchorSide === 'new' &&
+      row.dataset.reviewAnchorLine === String(match.row.line);
+    return positionReviewHit(pane, hit, undefined, open && marks ? display : undefined,
+      destination ? visible => setVisibleFind(visible ? find.jumpOwner : null) : undefined);
+  }, [open, marks, selectedCollapsed, layout.wrapped, layout.split, layout.pane, layout.findViewport,
+    layout.selectionViewport, openHere, match, find.jumpOwner]);
   const chooseFile = (path: string) => {
     if (pinnedComment) return;
     find.dismiss();
@@ -3638,7 +3666,14 @@ export function ReviewPanel({
                           <button {...openActivation} type="button" className="icon-button review-diff-action review-open-file"
                             data-review-source-path={fileTarget.path}
                             title={fileTargetLabel(fileTarget)} aria-label={fileTargetLabel(fileTarget)}
-                            onClick={(event) => navigation.open(fileTarget, event.currentTarget)}>
+                            onClick={(event) => {
+                              // A scroll or file event can precede its render. Never move the
+                              // pane at activation to make a stale match appear current.
+                              const target = currentMatch && selected && layout.findViewport.current.startVisible?.() &&
+                                !hasCodeSelection(diffRef.current) && !watched.changed(selected.path, selected.old_path ?? null)
+                                ? currentMatch : fallback;
+                              if (target) navigation.open(target, event.currentTarget);
+                            }}>
                             <FileText size={13} aria-hidden="true" />
                           </button>
                         )}

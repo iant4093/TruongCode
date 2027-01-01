@@ -269,7 +269,9 @@ impl Editor {
                     } else {
                         "Jobs"
                     };
-                    let note = if matches!(action, Action::WorkerStop | Action::JobStop) {
+                    let note = if action == Action::WorkerActivity {
+                        "Switch between active and recorded workers. Ctrl+A remains available."
+                    } else if matches!(action, Action::WorkerStop | Action::JobStop) {
                         "Opens a stop review. A separate Ctrl+Y is required to request a stop."
                     } else {
                         "Only while browsing the list. Scrolling inside details or output stays the same."

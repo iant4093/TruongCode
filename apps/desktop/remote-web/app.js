@@ -57,6 +57,15 @@
   var mobileBrandBtn = $('mobileBrandBtn');
   var sessionTitle = $('sessionTitle');
   var renameBtn = $('renameBtn');
+  var findBtn = $('findBtn');
+  var controlBar = $('controlBar');
+  var findBar = $('chatFind');
+  var findInput = $('chatFindInput');
+  var findCount = $('chatFindCount');
+  var findPrev = $('chatFindPrev');
+  var findNext = $('chatFindNext');
+  var findClose = $('chatFindClose');
+  var chatFind = null;
   var busyBadge = $('busyBadge');
   var statusPill = $('statusPill');
   var statusText = $('statusText');
@@ -658,6 +667,32 @@
 
   var INLINE_RE = /(`+)([^`\n]+?)\1|\*\*([^\n]+?)\*\*|\*([^*\n]+?)\*|\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+)/g;
 
+  var textSegments = typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+
+  // WebKit can place a range at the end of a very long wrapped token far
+  // beyond the viewport. Bound plain text nodes while rendering, without
+  // inserting line breaks, elements or separators into the copyable text.
+  function appendPlainText(parent, value) {
+    var start = 0;
+    function appendTo(end) {
+      parent.appendChild(document.createTextNode(value.slice(start, end)));
+      start = end;
+    }
+    if (value.length > 8192) {
+      if (!/[^\x00-\x7f]/.test(value)) {
+        while (start + 8192 < value.length) appendTo(start + 8192);
+      } else if (textSegments) {
+        for (var part of textSegments.segment(value)) {
+          if (part.index - start < 8192) continue;
+          appendTo(part.index);
+          if (value.length - start <= 8192) break;
+        }
+      }
+    }
+    if (start < value.length) appendTo(value.length);
+  }
+
   function appendInline(parent, text) {
     var src = str(text);
     if (!src) return;
@@ -667,7 +702,7 @@
     var last = 0;
     var m;
     while ((m = re.exec(src)) !== null) {
-      if (m.index > last) parent.appendChild(document.createTextNode(src.slice(last, m.index)));
+      if (m.index > last) appendPlainText(parent, src.slice(last, m.index));
       if (m[1] !== undefined) {
         var code = el('code', '', String(m[2]).replace(/^ (.+) $/, '$1'));
         parent.appendChild(code);
@@ -677,7 +712,7 @@
         parent.appendChild(strong);
       } else if (m[4] !== undefined) {
         if (/^\s|\s$/.test(m[4])) {
-          parent.appendChild(document.createTextNode(m[0]));
+          appendPlainText(parent, m[0]);
         } else {
           var em = el('em');
           appendInline(em, m[4]);
@@ -702,17 +737,17 @@
           a.href = href;
           a.target = '_blank';
           a.rel = 'noopener noreferrer';
-          a.textContent = rawUrl;
+          appendPlainText(a, rawUrl);
           parent.appendChild(a);
         } else {
-          parent.appendChild(document.createTextNode(rawUrl));
+          appendPlainText(parent, rawUrl);
         }
-        if (tail) parent.appendChild(document.createTextNode(tail));
+        if (tail) appendPlainText(parent, tail);
       }
       last = re.lastIndex;
       if (m[0].length === 0) re.lastIndex += 1;
     }
-    if (last < src.length) parent.appendChild(document.createTextNode(src.slice(last)));
+    if (last < src.length) appendPlainText(parent, src.slice(last));
   }
 
   function appendLink(parent, label, rawUrl) {
@@ -1590,6 +1625,8 @@
     if (sessionTitle.textContent !== title) sessionTitle.textContent = title;
     sessionTitle.classList.toggle('is-home-title', isHome);
     renameBtn.hidden = isHome || !hasSession;
+    findBtn.hidden = !viewportOwner() || !messagesForActive().length;
+    if (chatFind && (findBtn.hidden || chatFind.owner !== viewportOwner())) closeChatFind(false);
     renameBtn.disabled = !renameTarget(snap) || !canMutate();
     busyBadge.hidden = !(snap && snap.busy);
 
@@ -1990,7 +2027,11 @@
       else if (result.cancelled) outGroup.appendChild(el('p', 'tool-note', 'Tool call cancelled. Check for partial changes before retrying.'));
       else if (result.exitCode !== undefined) outGroup.appendChild(el('p', 'tool-note', 'Command exited with code ' + result.exitCode + '.'));
       outGroup.appendChild(el('p', 'tool-detail-label', result.isError ? 'Error output' : 'Result'));
-      outGroup.appendChild(el('pre', 'tool-pre' + (result.isError ? ' is-error' : ''), result.output ? clipText(result.output, 16000) : '(no output)'));
+      var output = el('pre', 'tool-pre' + (result.isError ? ' is-error' : ''), result.output ? clipText(result.output, 16000) : '(no output)');
+      if (call && result.output && /^(read|glob|grep|list|bash|edit|write|apply_patch|webfetch)$/.test(name)) {
+        output.classList.add('chat-find-output');
+      }
+      outGroup.appendChild(output);
       if (result.truncated) outGroup.appendChild(el('p', 'tool-note', 'Output was truncated by the tool.'));
       detail.appendChild(outGroup);
     } else if (busy) {
@@ -2645,6 +2686,17 @@
     // Even moving a node into a temporary fragment drops native selection,
     // focused Copy controls and nested scroll positions. Keep stable rows
     // connected, then insert each new run before the next retained row.
+    // Never restore a selection across messages inserted or replaced while
+    // focus was in Find. Unchanged rows may still move together on trim.
+    if (chatFind && chatFind.selection) {
+      var saved = chatFind.selection;
+      var from = nodes.indexOf(saved.anchor.parentElement.closest('article'));
+      var to = nodes.indexOf(saved.focus.parentElement.closest('article'));
+      if (from < 0 || to < 0) chatFind.selection = null;
+      for (var i = Math.min(from, to); chatFind.selection && i < Math.max(from, to); i++) {
+        if (nodes[i].nextElementSibling !== nodes[i + 1]) chatFind.selection = null;
+      }
+    }
     var live = new Set(nodes);
     Array.from(transcriptEl.children).forEach(function (node) {
       if (!live.has(node)) node.remove();
@@ -2661,6 +2713,371 @@
       else transcriptEl.insertBefore(node, cursor);
     });
     if (added.firstChild) transcriptEl.appendChild(added);
+  }
+
+  /* ========================================================== Find in chat */
+
+  // Search the displayed Markdown, never message JSON, tool arguments,
+  // reasoning, clipped summaries, URL attributes or composer controls.
+  function eachFindRun(visit) {
+    var blocks = transcriptEl.querySelectorAll(
+      'article .md :is(p, h3, h4, h5, blockquote, li, pre), article details[open] pre.chat-find-output'
+    );
+    var hidden = '[hidden], [inert], [aria-hidden="true"], .sr-only, .reasoning, details:not([open])';
+    var article;
+    var run = 0;
+    blocks.forEach(function (block) {
+      if (block.closest(hidden)) return;
+      var row = block.closest('article');
+      if (row !== article) {
+        article = row;
+        run = 0;
+      }
+      var pieces = [];
+      var text = '';
+      function flush() {
+        if (text) visit(text, pieces, article.dataset.msgKey, run++);
+        text = '';
+        pieces = [];
+      }
+      function add(node) {
+        if (node.nodeType === 3 && node.data) {
+          pieces.push({ node: node, from: text.length });
+          text += node.data;
+        } else if (node.nodeType === 1) {
+          if (node.matches(hidden + ', br, button, input, select, textarea, summary') ||
+              node.style.display === 'none' || node.style.visibility === 'hidden') flush();
+          else node.childNodes.forEach(add);
+        }
+      }
+      add(block);
+      flush();
+    });
+  }
+
+  function findRange(pieces, start, end) {
+    function pieceAt(offset) {
+      var lo = 0;
+      var hi = pieces.length;
+      while (lo + 1 < hi) {
+        var mid = Math.floor((lo + hi) / 2);
+        if (pieces[mid].from <= offset) lo = mid;
+        else hi = mid;
+      }
+      return lo;
+    }
+    var left = pieceAt(start);
+    var right = pieceAt(end - 1);
+    var range = document.createRange();
+    range.setStart(pieces[left].node, start - pieces[left].from);
+    range.setEnd(pieces[right].node, end - pieces[right].from);
+    return range;
+  }
+
+  // Match desktop literal Find (src/lib/textSearch.ts). A plain query
+  // also finds accents. Explicit marks constrain it. Fold graphemes, not
+  // code units, so a hit on e.g. "ss" always selects the original ß.
+  var findLatin = { ø: 'o', ł: 'l', đ: 'd', ð: 'd', œ: 'oe', æ: 'ae', þ: 'th', ħ: 'h', ŧ: 't' };
+
+  function literalMatches(query) {
+    var accents = /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\ufe20-\ufe2føłđ]/iu.test(
+      query.replace(/İ/g, 'i').normalize('NFD')
+    );
+    function fold(value) {
+      var lower = value.normalize('NFKC').toLowerCase()
+        .replace(/ß/g, 'ss').replace(/ς/g, 'σ').replace(/i\u0307|ı/g, 'i');
+      return accents ? lower : lower.normalize('NFD')
+        .replace(/[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\ufe20-\ufe2f]/gu, '')
+        .replace(/[øłđðœæþħŧ]/g, function (letter) { return findLatin[letter]; });
+    }
+
+    // Stream folded units through a prefix matcher. Only the last needle's
+    // worth of source offsets is needed, even in a dense or expanding row.
+    var needle = fold(query);
+    var prefix = new Uint16Array(needle.length);
+    for (var i = 1, length = 0; i < needle.length; i++) {
+      while (length && needle[i] !== needle[length]) length = prefix[length - 1];
+      if (needle[i] === needle[length]) length++;
+      prefix[i] = length;
+    }
+    var starts = new Uint32Array(needle.length);
+    var recent = new Map();
+    return function (text, hit) {
+      if (!needle) return;
+      if (!/[^\x00-\x7f]/.test(text)) {
+        var lower = text.toLowerCase();
+        for (var at = lower.indexOf(needle); at >= 0; at = lower.indexOf(needle, at + needle.length)) {
+          hit(at, at + needle.length);
+        }
+        return;
+      }
+      var matched = 0;
+      var cursor = 0;
+      var lastEnd = 0;
+      function accept(segment, start) {
+        var folded = recent.get(segment);
+        if (folded === undefined) {
+          folded = fold(segment);
+          if (recent.size < 64 && segment.length <= 16) recent.set(segment, folded);
+        }
+        for (var n = 0; n < folded.length; n++) {
+          starts[cursor] = start;
+          cursor = (cursor + 1) % needle.length;
+          while (matched && folded[n] !== needle[matched]) matched = prefix[matched - 1];
+          if (folded[n] === needle[matched]) matched++;
+          if (matched !== needle.length) continue;
+          matched = 0;
+          // Two normalized matches may describe a single original glyph.
+          if (starts[cursor] < lastEnd) continue;
+          lastEnd = start + segment.length;
+          hit(starts[cursor], lastEnd);
+        }
+      }
+      if (textSegments) {
+        for (var part of textSegments.segment(text)) accept(part.segment, part.index);
+      } else {
+        var clusters = /\P{Mark}\p{Mark}*|\p{Mark}+/gu;
+        var cluster;
+        while ((cluster = clusters.exec(text)) !== null) accept(cluster[0], cluster.index);
+      }
+    };
+  }
+
+  // Keep the count and navigation exact even for dense matches. Only a
+  // small set of live ranges is ever handed to the browser for painting.
+  function findInTranscript(query, wanted, previous, continuity, previousTotal) {
+    var matches = { total: 0, index: 0, active: null, ranges: [], point: null };
+    if (!query || query.length > findInput.maxLength) return matches;
+    var scan = literalMatches(query);
+    var windowStart = Math.max(0, Math.min(wanted - 64, previousTotal - 128));
+    eachFindRun(function (text, pieces, key, run) {
+      // A preceding disclosure or history trim can change the ordinal.
+      // Trust the live text, or the same run in a verified streaming row.
+      var same = previous && (previous.node === pieces[0].node ||
+        (!previous.node.isConnected && previous.key === key && previous.run === run &&
+          continuity && continuity.rows.has(key)));
+      scan(text, function (start, end) {
+        var index = matches.total++;
+        var chosen = previous ? same && previous.start === start : index === wanted;
+        var nearby = index >= windowStart && index < windowStart + 128;
+        if (index && !chosen && !nearby) return;
+        var range = findRange(pieces, start, end);
+        if (!index || chosen) {
+          matches.active = range;
+          matches.index = index;
+          matches.point = { node: pieces[0].node, key: key, run: run, start: start };
+        }
+        if (nearby) matches.ranges.push(range);
+      });
+    });
+    return matches;
+  }
+
+  function clearFindPaint() {
+    if (window.CSS && window.CSS.highlights) {
+      window.CSS.highlights.delete('tc-find');
+      window.CSS.highlights.delete('tc-find-current');
+    }
+    if (chatFind && chatFind.outline) {
+      chatFind.outline.classList.remove('chat-find-fallback');
+      chatFind.outline = null;
+    }
+  }
+
+  function revealFindRange(range) {
+    if (!range.getClientRects) return;
+    if (state.jumpFrom !== null) interruptTranscriptJump();
+    else if (state.scrollAdjusting) finishTranscriptScroll();
+    function pan(port) {
+      var rect = range.getClientRects()[0];
+      if (!rect) return;
+      var box = port.getBoundingClientRect();
+      var scale = box.width / port.offsetWidth || 1;
+      if (rect.left < box.left || rect.right > box.right) {
+        port.scrollLeft += (rect.left - box.left - Math.max(0, (box.width - rect.width) / 2)) / scale;
+      }
+      if (rect.top < box.top || rect.bottom > box.bottom) {
+        port.scrollTop += (rect.top - box.top - Math.max(0, (box.height - rect.height) / 2)) / scale;
+      }
+    }
+    var pre = range.startContainer.parentElement.closest('pre');
+    if (pre) pan(pre);
+    pan(transcriptScroll);
+    evaluateScrollPosition();
+  }
+
+  function findTextVisible(node) {
+    if (!node || node.nodeType !== 3 || !transcriptEl.contains(node)) return false;
+    var element = node.parentElement;
+    return !!element.closest('.md, .chat-find-output') &&
+      !element.closest('button, [hidden], [inert], [aria-hidden="true"], .reasoning, details:not([open])');
+  }
+
+  // Focusing a search input can clear a transcript selection in either
+  // browser. Keep just its live endpoints, including a backwards range.
+  function selectedChatText() {
+    var selection = document.getSelection();
+    if (!selection || selection.isCollapsed || !findTextVisible(selection.anchorNode) ||
+        !findTextVisible(selection.focusNode)) return null;
+    return { anchor: selection.anchorNode, start: selection.anchorOffset,
+      focus: selection.focusNode, end: selection.focusOffset };
+  }
+
+  function refreshChatFind(step, reset, continuity) {
+    if (!chatFind) return;
+    if (chatFind.owner !== viewportOwner() || overlayContainer()) {
+      closeChatFind(false);
+      return;
+    }
+    if (!chatFind.opener.isConnected) chatFind.opener = findBtn;
+    var selected = chatFind.selection;
+    if (selected && (!findTextVisible(selected.anchor) || !findTextVisible(selected.focus))) chatFind.selection = null;
+    var wanted = reset ? 0 : chatFind.index;
+    if (step && chatFind.total) wanted = (wanted + step + chatFind.total) % chatFind.total;
+    var query = chatFind.composing ? '' : findInput.value.trim();
+    var previous = !step && !reset && chatFind.point;
+    var matches = findInTranscript(query, wanted, previous, continuity, chatFind.total);
+    // A large prepend or trim can move the active match outside the old
+    // paint window. Recenter only then, without retaining an offset index.
+    if (matches.active && !matches.ranges.includes(matches.active)) {
+      matches = findInTranscript(query, matches.index, null, null, matches.total);
+    }
+    chatFind.point = matches.point;
+    chatFind.index = matches.index;
+    chatFind.total = matches.total;
+    findPrev.disabled = findNext.disabled = !matches.total;
+    var count = !query ? '' : !matches.total ? '0' : (matches.index + 1) + '/' + matches.total;
+    if (count !== findCount.textContent) {
+      findCount.textContent = count;
+      findBar.classList.toggle('chat-find-dense', count.length > 5);
+      findCount.setAttribute('aria-label', !query ? '' : matches.total ? count.replace('/', ' of ') : 'No matches');
+    }
+    clearFindPaint();
+    if (!matches.active) return;
+    if (window.CSS && window.CSS.highlights && window.Highlight) {
+      window.CSS.highlights.set('tc-find', new window.Highlight(...matches.ranges));
+      window.CSS.highlights.set('tc-find-current', new window.Highlight(matches.active));
+    } else {
+      chatFind.outline = matches.active.startContainer.parentElement;
+      chatFind.outline.classList.add('chat-find-fallback');
+    }
+    if (step || reset) revealFindRange(matches.active);
+  }
+
+  function openChatFind(opener) {
+    var owner = viewportOwner();
+    if (!owner || findBtn.hidden || overlayContainer() || state.promptComposing) return;
+    if (!chatFind) {
+      chatFind = { owner: owner, opener: opener, index: 0, total: 0, composing: false, selection: selectedChatText() };
+      findBtn.setAttribute('aria-expanded', 'true');
+      controlBar.hidden = true;
+      findBar.hidden = false;
+    }
+    findInput.focus({ preventScroll: true });
+    if (!chatFind.composing) findInput.select();
+  }
+
+  function closeChatFind(restore) {
+    if (!chatFind) return;
+    var opener = chatFind.opener;
+    var active = document.activeElement;
+    var returning = restore && (findBar.contains(active) || active === document.body || active === findBtn) &&
+      !overlayContainer() && chatFind.owner === viewportOwner();
+    var selected = returning && (selectedChatText() || chatFind.selection);
+    clearFindPaint();
+    chatFind = null;
+    findInput = freshDialogInput(findInput);
+    findBar.hidden = true;
+    controlBar.hidden = false;
+    findBtn.setAttribute('aria-expanded', 'false');
+    findCount.textContent = '';
+    findBar.classList.remove('chat-find-dense');
+    findCount.removeAttribute('aria-label');
+    findNext.disabled = findPrev.disabled = true;
+    if (returning) {
+      var target = opener && opener.isConnected && !opener.disabled && !opener.closest('[hidden], [inert]') ? opener : findBtn;
+      target.focus({ preventScroll: true });
+      if (selected && findTextVisible(selected.anchor) && findTextVisible(selected.focus) &&
+          selected.anchor.length >= selected.start && selected.focus.length >= selected.end) {
+        document.getSelection().setBaseAndExtent(selected.anchor, selected.start, selected.focus, selected.end);
+      }
+    }
+  }
+
+  function chatFindKey(e) {
+    if (overlayContainer() || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
+        state.promptComposing || (chatFind && chatFind.composing) || e.altKey) return false;
+    var mod = e.ctrlKey || e.metaKey;
+    var key = str(e.key).toLowerCase();
+    if (mod && !e.shiftKey && key === 'f' && !findBtn.hidden && viewportOwner()) {
+      e.preventDefault();
+      openChatFind(dialogReturnFocus(findBtn));
+      return true;
+    }
+    if (!chatFind) return false;
+    if (key === 'escape' && !state.draftReview) {
+      e.preventDefault();
+      closeChatFind(true);
+      return true;
+    }
+    var inQuery = e.target === findInput && !mod;
+    if ((mod && key === 'g') || (!mod && key === 'f3') ||
+        (inQuery && (key === 'enter' || key === 'arrowdown' || key === 'arrowup'))) {
+      e.preventDefault();
+      refreshChatFind(e.shiftKey || key === 'arrowup' ? -1 : 1);
+      return true;
+    }
+    return false;
+  }
+
+  function bindChatFind() {
+    findBtn.addEventListener('mousedown', function (event) {
+      // Cancelling pointerdown suppresses the subsequent tap in WebKit.
+      if (selectedChatText()) event.preventDefault();
+    });
+    findBtn.addEventListener('click', function () { openChatFind(findBtn); });
+    transcriptEl.addEventListener('pointerdown', function () {
+      if (chatFind) chatFind.selection = null;
+    });
+    findBar.addEventListener('beforeinput', function (event) {
+      // A page-level Undo after returning to the draft can target the
+      // query and steal focus back to Find. Retire only that undo history.
+      if (!chatFind || event.target !== findInput || document.activeElement !== promptInput ||
+          (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo')) return;
+      event.preventDefault();
+      // WebKit can dispatch a second beforeinput against the prompt for
+      // this same command. Block the group, never a fresh keystroke.
+      var review = chatFind;
+      review.groupedHistory = event.inputType;
+      window.setTimeout(function () { review.groupedHistory = null; }, 0);
+      var value = findInput.value;
+      findInput = freshDialogInput(findInput);
+      findInput.value = value;
+    });
+    findBar.addEventListener('compositionstart', function (event) {
+      if (event.target !== findInput || !chatFind) return;
+      chatFind.composing = true;
+      refreshChatFind();
+    });
+    findBar.addEventListener('compositionend', function (event) {
+      if (event.target !== findInput || !chatFind) return;
+      chatFind.composing = false;
+      refreshChatFind(0, true);
+    });
+    findBar.addEventListener('input', function (event) {
+      if (event.target === findInput && chatFind && !chatFind.composing && !event.isComposing) refreshChatFind(0, true);
+    });
+    findPrev.addEventListener('click', function () { refreshChatFind(-1); });
+    findNext.addEventListener('click', function () { refreshChatFind(1); });
+    findClose.addEventListener('click', function (event) {
+      if (!chatFind) return;
+      if (plainTap(event)) state.dismissalTap = pendingTap('find', event);
+      closeChatFind(true);
+      finishDismissal('find', true);
+    });
+    transcriptEl.addEventListener('toggle', function (event) {
+      if (chatFind && transcriptEl.contains(event.target)) refreshChatFind();
+    }, true);
   }
 
   function renderTranscript(previous) {
@@ -2696,6 +3113,7 @@
       updateJumpButton();
       return;
     }
+    if (chatFind) clearFindPaint();
     var wasPinned = state.pinnedToBottom;
     var prevTop = transcriptScroll.scrollTop;
     var index = transcriptIndex(sequence, snap && snap.session && snap.session.id);
@@ -2760,6 +3178,7 @@
       }
     }
     if (restored && restored.isConnected && !overlayContainer()) restored.focus({ preventScroll: true });
+    if (chatFind) refreshChatFind(0, false, continuity);
     rememberTranscriptViewport();
     updateJumpButton();
   }
@@ -2812,7 +3231,9 @@
   }
 
   function protectPromptHistory(event) {
-    if (event.target !== promptInput || (state.view === 'session' && !overlayContainer()) ||
+    var editingFind = chatFind && (findBar.contains(document.activeElement) ||
+      chatFind.groupedHistory === event.inputType);
+    if (event.target !== promptInput || (state.view === 'session' && !overlayContainer() && !editingFind) ||
         (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo')) return false;
     // WebKit can undo edits in the inert composer together with edits in
     // the dialog. Cancelling alone leaves a Redo that duplicates the draft.
@@ -2825,6 +3246,7 @@
     // This field still belongs to the same draft. Hidden layout cannot
     // restore its scroll position until we return from Home.
     state.homePromptSelection = selection;
+    if (chatFind && chatFind.opener === previous) chatFind.opener = promptInput;
     if (state.modelReturnFocus === previous) state.modelReturnFocus = promptInput;
     if (state.variantReturnFocus === previous) state.variantReturnFocus = promptInput;
     if (state.renameReturnFocus === previous) state.renameReturnFocus = promptInput;
@@ -3260,6 +3682,7 @@
     }
     var overlays = overlayIsOpen();
     if (overlays || state.drawerOpen) {
+      closeChatFind(false);
       closeDraftReview();
       renderDraftNotice();
     } else updateSuggestions();
@@ -3514,6 +3937,7 @@
   function dialogReturnFocus(opener) {
     // WebKit can leave focus on the document when a button is tapped.
     var focused = document.activeElement;
+    if (findBar.contains(focused)) return opener;
     return focused instanceof HTMLElement && focused !== document.body &&
       focused !== document.documentElement ? focused : opener;
   }
@@ -5324,6 +5748,7 @@
   }
 
   function enterLoggedOut(notice) {
+    closeChatFind(false);
     interruptTranscriptJump();
     state.authenticated = false;
     state.actionInFlight = null;
@@ -5530,6 +5955,7 @@
   /* ============================================================ drawer events */
 
   function bindUi() {
+    bindChatFind();
     bindQuestionUi();
     // Login
     pinInput.addEventListener('input', function () {
@@ -5792,6 +6218,7 @@
     document.addEventListener('visibilitychange', function () {
       if (!state.authenticated) return;
       if (document.hidden) {
+        closeChatFind(false);
         interruptTranscriptJump();
         state.transcriptViewport = null;
         cancelQuestionPress();
@@ -5885,10 +6312,13 @@
 
   function onGlobalKeydown(e) {
     forgetDismissalTap();
+    if (chatFind) chatFind.groupedHistory = null;
+    if (chatFindKey(e)) return;
     // A held key can follow focus back to an opener or retry a rejected
     // choice. Only block activation on buttons so model search stays editable.
     if (e.repeat && (e.key === 'Enter' || e.key === ' ') && (!permissionOverlay.hidden ||
         e.target === menuBtn || e.target === drawerCloseBtn || e.target === modelChip || e.target === variantChip ||
+        e.target === findBtn || (e.target.tagName === 'BUTTON' && findBar.contains(e.target)) ||
         (e.target.tagName === 'BUTTON' && (modelSheet.contains(e.target) || variantSheet.contains(e.target))))) {
       e.preventDefault();
       return;

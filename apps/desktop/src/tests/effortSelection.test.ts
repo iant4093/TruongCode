@@ -223,7 +223,10 @@ describe('desktop reasoning controls', () => {
   async function open(id: string) {
     const row = container.querySelector<HTMLButtonElement>('button[data-session-id="' + id + '"]')!;
     await act(async () => row.click());
-    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: id });
+    const rowTarget = custom.sessions.find(chat => chat.id === id)!;
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', {
+      sessionId: id, target: { workspace: custom.workspace_path, created_at: rowTarget.created_at, parent_id: rowTarget.parent_id },
+    });
   }
 
   it('binds both shortcut routes and the dropdown to the displayed custom model', async () => {

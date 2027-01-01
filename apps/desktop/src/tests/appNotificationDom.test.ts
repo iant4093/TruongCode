@@ -287,7 +287,7 @@ it('ignores a completion whose listener was still starting when the chat changed
   expect(host.notify).not.toHaveBeenCalled();
   await act(async () => document.querySelector<HTMLElement>('.session-row[data-session-id="' + SESSION_ID_2 + '"]')!.click());
   await act(async () => release());
-  expect(call('load_session')).toEqual([['load_session', { sessionId: SESSION_ID_2 }]]);
+  expect(call('load_session')).toEqual([['load_session', { sessionId: SESSION_ID_2, target: { workspace: '/work/demo', created_at: rows[1].created_at, parent_id: null } }]]);
   expect(host.notify).not.toHaveBeenCalled();
   expect(host.restore).not.toHaveBeenCalled();
 });
@@ -298,7 +298,7 @@ it.each(['hidden', 'archived', 'muted', 'preference', 'switch', 'prompt'] as con
     if (cause === 'preference') savePreferences({ ...currentPreferences()!, notifyAgent: false });
     else if (cause === 'switch') {
       await act(async () => document.querySelector<HTMLElement>('.session-row[data-session-id="' + SESSION_ID_2 + '"]')!.click());
-      expect(call('load_session')).toEqual([['load_session', { sessionId: SESSION_ID_2 }]]);
+      expect(call('load_session')).toEqual([['load_session', { sessionId: SESSION_ID_2, target: { workspace: '/work/demo', created_at: rows[1].created_at, parent_id: null } }]]);
     } else if (cause === 'prompt') await act(async () => approval(MESSAGE_ID));
     else saveSessionState({ ...emptySessionUiState(), [cause]: [SESSION_ID] });
     await tap();

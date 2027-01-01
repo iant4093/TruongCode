@@ -4338,12 +4338,12 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   white-space: nowrap;
 }
 
-.followup-queue-edit-actions:has(.followup-queue-edit-review) {
+.followup-queue-edit-actions:has(.followup-queue-edit-review, .followup-queue-edit-copy) {
   flex-wrap: wrap;
   gap: 4px;
 }
 
-.followup-queue-edit-actions:has(.followup-queue-edit-review) .button {
+.followup-queue-edit-actions:has(.followup-queue-edit-review, .followup-queue-edit-copy) .button {
   padding-inline: 6px;
 }
 

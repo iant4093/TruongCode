@@ -1,3 +1,5 @@
+import type { SessionLoadWorker } from '../contract';
+import { sameWorkerPaths, workerPathIndex } from './sessionLoad';
 import type { WorkbenchState } from './workbench';
 import { filterVisibleSessions, type SessionUiState } from './sessionState';
 import { layoutSessions, sessionTitle } from './sessions';
@@ -23,6 +25,7 @@ export interface WorkerChoice {
   parentId: string | null;
   rootId: string;
   sourceId: string;
+  paths: SessionLoadWorker;
   workspace: string;
   depth: number;
   title: string;
@@ -58,11 +61,20 @@ export function workerFamily(
   const family = all.filter((row) => row.rootId === rootId);
   if (family.length < 2) return { rows: [] };
   const byId = new Map(family.map((row) => [row.session.id, row.session]));
-  const rows = family.map(({ session, depth }): WorkerChoice => ({
-    id: session.id, parentId: session.parent_id, rootId, sourceId, workspace,
-    depth, title: sessionTitle(session), running: running.has(session.id),
-    parentTitle: session.parent_id ? sessionTitle(byId.get(session.parent_id)) : undefined,
-  }));
+  const trace = workerPathIndex(listed);
+  const from = trace(sourceId, rootId);
+  if (!from) return { rows: [] };
+  const rows: WorkerChoice[] = [];
+  for (const { session, depth } of family) {
+    const to = trace(session.id, rootId);
+    if (!to) continue;
+    rows.push({
+      id: session.id, parentId: session.parent_id, rootId, sourceId, workspace, paths: { from, to },
+      depth, title: sessionTitle(session), running: running.has(session.id),
+      parentTitle: session.parent_id ? sessionTitle(byId.get(session.parent_id)) : undefined,
+    });
+  }
+  if (rows.length < 2) return { rows: [] };
   const parent = rows.find((row) => row.id === active.parent_id);
   const root = parent && parent.id !== rootId ? rows.find((row) => row.id === rootId) : undefined;
   const siblings = rows.filter((row) => row.parentId === active.parent_id);
@@ -78,5 +90,6 @@ export function workerFamily(
 export function sameWorkerChoice(family: WorkerFamily, choice: WorkerChoice) {
   return choice.id !== choice.sourceId && family.rows.some((row) =>
     row.id === choice.id && row.workspace === choice.workspace && row.sourceId === choice.sourceId &&
-    row.rootId === choice.rootId && row.parentId === choice.parentId && row.depth === choice.depth);
+    row.rootId === choice.rootId && row.parentId === choice.parentId && row.depth === choice.depth &&
+    sameWorkerPaths(row.paths, choice.paths));
 }

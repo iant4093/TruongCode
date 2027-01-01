@@ -890,3 +890,33 @@ async fn active_rename_rechecks_the_custom_primary_and_requires_the_whole_sugges
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn active_rename_configured_key_opens_the_review_with_the_draft_intact() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.restore_open_tabs();
+        host.state.mini_replay = mini.then_some(20);
+        host.state.keymap = serde_json::from_str(r#"{"session.rename":"f7"}"#).unwrap();
+        let id = host.session_id;
+        host.rename_session(id, "First design".into());
+        let db = host.runtime.repository.clone();
+        let before = db.get_session(id).unwrap().unwrap();
+        host.state.composer.set_text("unsent code");
+        host.state.composer.move_left();
+        let caret = host.state.composer.cursor();
+        screen(&mut host);
+        key(&mut host, KeyCode::F(7)).await;
+        let shown = screen(&mut host);
+        assert!(shown.contains("Rename › First design"), "{shown}");
+        key(&mut host, KeyCode::Esc).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "unsent code");
+        assert_eq!(host.state.composer.cursor(), caret);
+        assert_eq!(db.get_session(id).unwrap().unwrap(), before);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

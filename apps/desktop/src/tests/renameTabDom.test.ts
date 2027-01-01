@@ -132,7 +132,7 @@ describe('direct tab rename', () => {
     deferred = new Promise((done) => { resolve = done; });
     await double('b');
     expect(editor()).toBeNull();
-    expect(calls('load_session')).toEqual([['load_session', { sessionId: second.id }]]);
+    expect(calls('load_session')).toEqual([['load_session', { sessionId: second.id, target: { workspace: here, created_at: second.created_at, parent_id: null } }]]);
     await act(async () => resolve(display(second)));
     expect(editor()?.value).toBe(second.title);
     await key(editor()!, 'Escape');
@@ -141,7 +141,7 @@ describe('direct tab rename', () => {
     expect(calls('load_session')).toHaveLength(1);
     deferred = undefined;
     await mouse(tab('a'), 'click', 1);
-    expect(calls('load_session').at(-1)).toEqual(['load_session', { sessionId: first.id }]);
+    expect(calls('load_session').at(-1)).toEqual(['load_session', { sessionId: first.id, target: { workspace: here, created_at: first.created_at, parent_id: null } }]);
     expect(composer().value).toBe('Keep this draft');
   });
 
@@ -343,7 +343,7 @@ describe('inline Recent rename', () => {
     expect(input()).toBeNull();
     expect(calls('load_session')).toEqual([]);
     await mouse(row(second), 'click', 1);
-    expect(calls('load_session')).toEqual([['load_session', { sessionId: second.id }]]);
+    expect(calls('load_session')).toEqual([['load_session', { sessionId: second.id, target: { workspace: here, created_at: second.created_at, parent_id: null } }]]);
     expect(input()).toBeNull();
     expect(calls('rename_session')).toEqual([]);
   });
@@ -377,7 +377,7 @@ describe('inline Recent rename', () => {
         if (reason === 'failed') failed(new Error('Load declined'));
         else resolve(loaded);
       });
-      expect(calls('load_session')).toEqual([['load_session', { sessionId: second.id }]]);
+      expect(calls('load_session')).toEqual([['load_session', { sessionId: second.id, target: { workspace: here, created_at: second.created_at, parent_id: null } }]]);
       expect(calls('rename_session')).toEqual([]);
       expect(editor()).toBeNull();
       if (reason === 'loaded') {

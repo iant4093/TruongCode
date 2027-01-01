@@ -315,6 +315,17 @@ function pendingBook(book: DraftBook, delivery?: DraftDelivery) {
   return patchDraft(book, delivery.workspace, { queue, held: true });
 }
 
+/** Even a no-op queue save must match the same pending first message.
+ * Never rewrite the book to perform this check. */
+export function matchesSavedWorkspaceDrafts(
+  current: DraftBook, before?: DraftDelivery, storage = local(),
+): boolean {
+  if (!storage) return false;
+  const previous = pendingBook(current, before);
+  try { return !!previous && storage.getItem(WORKSPACE_DRAFTS_KEY) === workspaceDraftWire(previous, true); }
+  catch { return false; }
+}
+
 /** Compare the entire book, including the exact in-flight attempt, before
  * any write. A different launch may have reviewed it and started a retry. */
 export function replaceWorkspaceDrafts(

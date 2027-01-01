@@ -259,7 +259,8 @@ pub(super) fn draw(
         let heading = if menu.filtering() {
             format!("{label} ({counts}){limit}")
         } else {
-            format!("{label} ({counts})    Ctrl+A  Show {other} ({count_other}){limit}")
+            let switch = keys.switch_workers.as_deref().unwrap_or("Ctrl+A");
+            format!("{label} ({counts})    {switch}  Show {other} ({count_other}){limit}")
         };
         lines.push(Line::styled(heading, title));
         if let Some(text) = filter {

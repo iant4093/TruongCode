@@ -171,6 +171,24 @@ impl Row {
         )
     }
 
+    fn compact_active() -> Self {
+        Self::new(
+            Action::CompactActive,
+            "Compact this chat",
+            "Session",
+            "session.compact",
+        )
+    }
+
+    fn rename_active() -> Self {
+        Self::new(
+            Action::RenameActive,
+            "Rename this chat",
+            "Session",
+            "/rename",
+        )
+    }
+
     fn native(command: Builtin) -> Self {
         use Builtin::*;
         let (title, group, key) = match command {
@@ -276,8 +294,9 @@ impl Row {
     // share the settings opener as a hint, not a searchable row ID.
     fn binding_id(&self) -> Option<&'static str> {
         let binding = match self.action {
-            Action::RenameActive => return Some("session.rename"),
-            Action::CompactActive => return Some("session.compact"),
+            Action::RenameActive => Edit::RenameActive,
+            Action::CompactActive => Edit::CompactActive,
+            Action::Transcript(TranscriptCommand::Summary) => Edit::ToggleSummary,
             Action::Native(Builtin::Workers) => Edit::WorkerList,
             Action::Native(Builtin::Status) => Edit::Status,
             Action::Native(Builtin::Cd) => Edit::ChangeDirectory,
@@ -348,7 +367,13 @@ impl Row {
     }
 
     pub(super) fn shortcut_hint(&self, state: &AppState) -> std::borrow::Cow<'static, str> {
-        if self.transcript_command().is_some() {
+        if let Some(command) = self.transcript_command() {
+            if command == TranscriptCommand::Summary {
+                let custom = state.key_hint(Edit::ToggleSummary.id(), "");
+                if !custom.is_empty() {
+                    return custom;
+                }
+            }
             return state.fold_key(self.key);
         }
         match self.action {
@@ -399,6 +424,8 @@ impl Row {
                 self.action,
                 Action::UndoTurn
                     | Action::RedoTurn(_)
+                    | Action::RenameActive
+                    | Action::CompactActive
                     | Action::Motion(
                         TranscriptMotion::HalfPageUp
                             | TranscriptMotion::HalfPageDown
@@ -491,7 +518,7 @@ impl Row {
             Action::Previous => &["previous user message"],
             Action::Next => &["next user message"],
             Action::LastPrompt => &["last prompt", "jump to last prompt"],
-            Action::Transcript(TranscriptCommand::Summary) => &["session.compaction.toggle"],
+            Action::Native(Stats) => &["stats.open"],
             Action::Transcript(TranscriptCommand::CollapseGroup) => &["session.group.collapse"],
             Action::Native(Workers) => &["view subagents"],
             Action::Native(Copy) if self.command == "copy chat" => &["session_copy", "copy chat"],
@@ -576,6 +603,16 @@ impl Row {
     }
 
     pub(super) fn blocked(&self, state: &AppState) -> Option<&'static str> {
+        self.blocked_for(state, AppState::compaction_target_current)
+    }
+
+    // A palette row must still refer to the snapshot taken on open. Direct
+    // keys take their first snapshot now. Both paths require a new review.
+    fn blocked_for(
+        &self,
+        state: &AppState,
+        compact_current: fn(&AppState) -> bool,
+    ) -> Option<&'static str> {
         use Builtin::*;
         if let Action::ThemeMode(action) = self.action {
             if action.label(state) != self.title {
@@ -716,7 +753,7 @@ impl Row {
                 if state.composer.has_recall_draft() {
                     return Some("Return to your draft before compacting.");
                 }
-                if !state.compaction_target_current() {
+                if !compact_current(state) {
                     return Some("Chat or draft changed. Reopen the palette.");
                 }
                 Action::Native(Compact)
@@ -1247,20 +1284,10 @@ impl AppState {
                 }
                 SlashCommandKind::Builtin(Builtin::Compact) => {
                     add(Row::native(Builtin::Compact));
-                    add(Row::new(
-                        Action::CompactActive,
-                        "Compact this chat",
-                        "Session",
-                        "session.compact",
-                    ));
+                    add(Row::compact_active());
                 }
                 SlashCommandKind::Builtin(Builtin::Rename) => {
-                    add(Row::new(
-                        Action::RenameActive,
-                        "Rename this chat",
-                        "Session",
-                        "/rename",
-                    ));
+                    add(Row::rename_active());
                     add(Row::native(Builtin::Rename));
                 }
                 SlashCommandKind::Builtin(Builtin::Copy) => {
@@ -1777,6 +1804,26 @@ impl AppState {
             return Vec::new();
         }
         self.run_native(command)
+    }
+
+    pub(super) fn session_shortcut(&mut self, action: Edit) -> Vec<Effect> {
+        if !self.turn_shortcut_ready() {
+            return Vec::new();
+        }
+        let row = match action {
+            Edit::CompactActive => Row::compact_active(),
+            Edit::RenameActive => Row::rename_active(),
+            _ => return Vec::new(),
+        };
+        if let Some(reason) = row.blocked_for(self, |state| state.compaction_target().is_some()) {
+            self.push_notice(NoticeKind::Warning, reason);
+            return Vec::new();
+        }
+        if action == Edit::RenameActive {
+            return self.request_active_rename(false);
+        }
+        let stamp = self.stash_stamp();
+        vec![self.request_compaction(CompactionIntent::Preview(stamp))]
     }
 
     fn turn_row(&self, redo: bool) -> Row {

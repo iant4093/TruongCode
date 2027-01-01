@@ -532,6 +532,99 @@ it.each(['live', 'reloaded', 'unbound'])('edits %s quoted rows without inferring
   expect(props.onSendNext).not.toHaveBeenCalled();
 });
 
+function openFailedQueueEdit() {
+  const owner = { kind: 'chat', workspace: '/source', sessionId: 'one', createdAt: 21 } as const;
+  const result = enqueuePrompt({}, 'one', 'Original', {
+    target: owner,
+    quotes: [{ id: 'quote', role: 'review-comment', text: 'Private context', detail: 'src/review.ts:2-9',
+      turnId: '', messageId: null, comment: 'Old note' }],
+  });
+  if (!result.ok) throw Error('Queue fixture');
+  const items = [result.item];
+  const edits = new QueueEdits();
+  const active = edits.start(result.item, owner);
+  active.saveFailed = true;
+  const controller: QueueEditor = {
+    get resume() { return edits.editing(items); },
+    start: item => edits.start(item, owner),
+    remember(edit, draft) { edit.draft = draft; return true; },
+    cancel(edit) { edits.finish(edit); return true; },
+    canCopy: edit => edits.matches(edit, items, owner),
+  };
+  render({ items, editor: controller });
+  const input = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor(), value);
+    editor().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  return { input, retire: () => edits.start(result.item, owner) };
+}
+
+it('copies only the visible queue edit, with hidden context included only after Edit full text', async () => {
+  const writeText = vi.fn(async (_text: string) => {});
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  const { input } = openFailedQueueEdit();
+  input('  My edit\n東京  ');
+  expect(editor().value).not.toContain('Private context');
+  expect(host.textContent).not.toContain('Private context');
+  const copy = button('edit-copy');
+  editor().focus();
+  key('Tab');
+  key('Tab');
+  expect(document.activeElement).toBe(copy);
+  editor().dataset.composing = 'true';
+  await act(async () => copy.click());
+  delete editor().dataset.composing;
+  expect(writeText).not.toHaveBeenCalled();
+  await act(async () => copy.click());
+  expect(writeText.mock.calls).toEqual([['  My edit\n東京  ']]);
+  expect(document.activeElement).toBe(copy);
+  act(() => host.querySelector<HTMLButtonElement>('.followup-queue-edit-context button')!.click());
+  expect(editor().value).toContain('Private context');
+  expect(editor().value).toContain('My edit\n東京');
+  await act(async () => button('edit-copy').click());
+  expect(writeText.mock.calls[1]).toEqual([editor().value]);
+  expect(props.onEdit).not.toHaveBeenCalled();
+  expect(props.onSendNext).not.toHaveBeenCalled();
+});
+
+it.each(['owner', 'text', 'focus', 'lock'])(
+  'stops copying a queued edit after a %s change during clipboard denial', async kind => {
+    let reject!: () => void;
+    const writeText = vi.fn(() => new Promise<void>((_resolve, fail) => { reject = () => fail(Error('Denied')); }));
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const fallback = vi.fn(() => true);
+    const previous = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: fallback });
+    try {
+      const { input, retire } = openFailedQueueEdit();
+      const buttonBefore = button('edit-copy');
+      buttonBefore.focus();
+      click('edit-copy');
+      click('edit-copy');
+      expect(writeText.mock.calls).toEqual([['Original']]);
+      if (kind === 'owner') retire();
+      if (kind === 'text') {
+        input('New text');
+        input('Original');
+      }
+      if (kind === 'focus') {
+        editor().focus();
+        buttonBefore.focus();
+      }
+      if (kind === 'lock') render({ locked: true });
+      await act(async () => reject());
+      expect(fallback).not.toHaveBeenCalled();
+      expect(host.textContent).not.toMatch(/Edit copied|could not copy/i);
+      expect(editor().value).toBe('Original');
+      expect(props.onEdit).not.toHaveBeenCalled();
+      expect(props.onSendNext).not.toHaveBeenCalled();
+    } finally {
+      if (previous) Object.defineProperty(document, 'execCommand', previous);
+      else Reflect.deleteProperty(document, 'execCommand');
+    }
+  },
+);
+
 it('does not project hidden prompt bodies or rescan other rows on parent and editor changes', () => {
   let reads = 0;
   const body = 'entry  '.repeat(7000);

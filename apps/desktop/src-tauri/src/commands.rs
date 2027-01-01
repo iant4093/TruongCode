@@ -2397,8 +2397,13 @@ pub async fn prune_empty_sessions<R: tauri::Runtime>(
 pub async fn load_session(
     state: State<'_, Arc<AppRuntime>>,
     session_id: String,
+    target: Option<crate::app::session_load::Selection>,
 ) -> Result<SessionDetail, String> {
-    state.inner().load_session(&session_id).await
+    match target {
+        Some(owner) => state.inner().load_local_session(&session_id, &owner).await,
+        // Compatibility for legacy callers that predate the local picker.
+        None => state.inner().load_session(&session_id).await,
+    }
 }
 
 /// Follow a source or direct copy of the displayed conversation.

@@ -1246,6 +1246,61 @@ img {
   font-size: 12px;
 }
 
+.chat-find-btn {
+  margin-left: auto;
+}
+.chat-find-btn[aria-expanded='true'] {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.chat-find {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  padding: 5px clamp(8px, 3vw, 28px) 7px;
+}
+.chat-find .sheet-search {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  margin: 0;
+  container-type: inline-size;
+  position: relative;
+}
+#chatFindCount {
+  flex: none;
+  color: var(--text-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+/* Keep the exact count and a usable input on a narrow or zoomed phone. */
+@container (max-width: 170px) {
+  .chat-find-dense .sheet-search input {
+    height: 24px;
+    align-self: flex-start;
+  }
+  .chat-find-dense #chatFindCount {
+    position: absolute;
+    inset: auto 0 1px;
+    text-align: center;
+    font-size: 10px;
+    line-height: 12px;
+  }
+}
+::highlight(tc-find) {
+  color: var(--text);
+  background-color: #56471f;
+}
+::highlight(tc-find-current) {
+  color: var(--bg);
+  background-color: var(--warn);
+}
+.chat-find-fallback {
+  outline: 2px solid var(--warn);
+  outline-offset: 1px;
+}
+
 /* Transcript */
 .transcript-scroll {
   position: relative;

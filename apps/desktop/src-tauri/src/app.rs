@@ -141,6 +141,7 @@ pub(crate) mod rewind;
 mod session_control;
 mod session_delete;
 pub(crate) mod session_imports;
+pub(crate) mod session_load;
 pub(crate) use session_delete::SessionDeleteRequest;
 pub(crate) mod stats;
 mod task_replay;
@@ -5801,7 +5802,7 @@ impl AppRuntime {
             target.check(&state, &display, &session)?;
             let agent = persisted_agent(&display, &session);
             if runtime_fits_session(&display, &session, &agent) {
-                let prepared = prepare_display(&display, &session)?;
+                let prepared = target.prepare(&state, &display, &session)?;
                 return Ok(apply_display(&mut state, &display, prepared, &agent));
             }
             if !PathBuf::from(&session.workspace_path).is_dir() {
@@ -5881,7 +5882,7 @@ impl AppRuntime {
                 "The chat changed while opening it. Refresh and try again.".to_owned()
             });
         }
-        let prepared = match prepare_display(&new_runtime, &session) {
+        let prepared = match target.prepare(&state, &new_runtime, &session) {
             Ok(prepared) => prepared,
             Err(error) => {
                 drop(state);
@@ -12362,6 +12363,7 @@ const FORK_UNAVAILABLE: &str = "These chats are no longer linked in this workspa
 /// checked again after a runtime build that released the state lock.
 enum DisplayTarget<'a> {
     Any,
+    Local(&'a session_load::Selection),
     Fork(ForkLink<'a>),
     Closed {
         workspace: &'a str,
@@ -12375,6 +12377,21 @@ enum DisplayTarget<'a> {
 }
 
 impl DisplayTarget<'_> {
+    fn prepare(
+        &self,
+        state: &Inner,
+        runtime: &Runtime,
+        session: &SessionRecord,
+    ) -> Result<PreparedDisplay, String> {
+        let prepared = prepare_display(runtime, session)?;
+        // Replay may load a long history. Check the links again just before
+        // installing it: a different window can move an ancestor meanwhile.
+        if let Self::Local(selection) = self {
+            selection.check(state, runtime, &prepared.session)?;
+        }
+        Ok(prepared)
+    }
+
     fn check(
         &self,
         state: &Inner,
@@ -12382,6 +12399,7 @@ impl DisplayTarget<'_> {
         session: &SessionRecord,
     ) -> Result<(), String> {
         match self {
+            Self::Local(selection) => selection.check(state, runtime, session),
             Self::Fork(edge) if !edge.current(state, runtime, session) => {
                 Err(FORK_UNAVAILABLE.to_owned())
             }

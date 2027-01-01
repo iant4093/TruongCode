@@ -576,3 +576,56 @@ async fn workers_never_cancel_a_foreground_command_or_reopen_it_while_running() 
 
 #[path = "workers_detail.rs"]
 mod workers_detail;
+
+#[tokio::test]
+async fn configured_worker_activity_switch_preserves_drafts_and_keeps_filter_and_details_independent(
+) {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let parent = host.session_id;
+        let child = saved_session(&host, "private title", Some(parent));
+        host.state.mini_replay = mini.then_some(30);
+        host.state.keymap =
+            serde_json::from_str(r#"{"composer.subagent.toggle-activity":"f6"}"#).unwrap();
+        host.state.composer.set_text("still drafting");
+        palette(&mut host).await;
+        let initial = screen(&mut host);
+        assert!(
+            initial.contains("F6  Show active") && !initial.contains("private title"),
+            "{initial}"
+        );
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::F(6),
+                KeyModifiers::NONE,
+                kind,
+            )))
+            .await;
+            assert!(!panel(&host).active);
+        }
+        key(&mut host, KeyCode::F(6)).await;
+        assert!(panel(&host).active);
+        assert!(screen(&mut host).contains("No active workers"));
+        ctrl(&mut host, 'a').await;
+        assert!(screen(&mut host).contains(&child.id.to_string()));
+        key(&mut host, KeyCode::Tab).await;
+        assert!(screen(&mut host).contains("Worker details"));
+        key(&mut host, KeyCode::F(6)).await;
+        assert_eq!(panel(&host).details.as_ref().unwrap().id, child.id);
+        assert!(!panel(&host).active);
+        key(&mut host, KeyCode::Esc).await;
+        screen(&mut host);
+        key(&mut host, KeyCode::Char('/')).await;
+        screen(&mut host);
+        key(&mut host, KeyCode::F(6)).await;
+        assert!(panel(&host).filtering() && !panel(&host).active);
+        assert_eq!(host.session_id, parent);
+        assert_eq!(host.state.composer.text(), "still drafting");
+        assert!(panel(&host).confirm.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

@@ -30,7 +30,8 @@ import {
 import { commandOverrideSummary } from '../lib/commands';
 import type { ActiveSteer } from '../lib/steering';
 import type { QueueSteer, Withdrawal } from '../lib/queueSteer';
-import { queueEditContent, reviewableEdit, type QueueEdit, type QueueEditor } from '../lib/queueEdits';
+import { copyToClipboard } from '../lib/clipboard';
+import { QUEUE_EDIT_NOT_SAVED, queueEditContent, reviewableEdit, type QueueEdit, type QueueEditor } from '../lib/queueEdits';
 import { useQueueDrag } from './QueueDrag';
 import { firstPromptVisible, useQueueFocus, visibleQueueAction } from '../lib/queueFocus';
 import { canReviewFromField, type ReviewFirstQueued } from '../lib/queueEnter';
@@ -40,6 +41,12 @@ import { WithdrawSteer } from './PendingSteers';
 const COMPACT_QUEUE = '(max-height: 560px)';
 const EDIT_TOO_LONG = 'Prompt is too long to queue.';
 const EDIT_EMPTY = 'Prompt cannot be empty.';
+const SAVE_CONFLICT = {
+  absent: 'This prompt is no longer in the saved queue.',
+  text: 'The saved prompt changed.',
+  queue: 'This queue changed.',
+  other: 'Another queue changed.',
+};
 
 function keepComposerSelection(event: MouseEvent<HTMLButtonElement>) {
   if (event.button === 0 && document.activeElement?.matches('.composer-input')) event.preventDefault();
@@ -211,6 +218,11 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const offerReview = !!(edit && editor.review && busy && !cancelling && reviewableEdit(edit, editText));
   const focusEdit = useRef<QueuedPrompt | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
+  const unsaved = edit?.saveFailed && (!editError || editError === QUEUE_EDIT_NOT_SAVED);
+  const editMessage = unsaved ? (editor?.conflict
+    ? SAVE_CONFLICT[editor.conflict] + ' Copy your edit before reloading.'
+    : QUEUE_EDIT_NOT_SAVED) : editError;
+  const copying = useRef<QueueEdit | null>(null);
   const [resend, setResend] = useState<{ rows: typeof items; send: typeof onSendNext }>();
   const reviewButton = useRef<HTMLButtonElement>(null);
   const [inspecting, setInspecting] = useState<typeof items>();
@@ -389,6 +401,25 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
       return;
     }
     closeEdit(id, true);
+  }
+
+  async function copyEdit(button: HTMLButtonElement) {
+    const field = editRef.current;
+    if (!edit?.saveFailed || !editor?.canCopy?.(edit) || copying.current === edit || !field ||
+        !editText || locked || edit.draft.text !== editText || field.value !== editText ||
+        field.dataset.composing || !visibleQueueAction(button)) return;
+    button.focus({ preventScroll: true });
+    const draft = edit.draft;
+    const current = (fallback?: HTMLTextAreaElement) => document.activeElement === (fallback ?? button) &&
+      visibleQueueAction(button) && editRef.current === field && field.isConnected && !field.readOnly &&
+      !field.dataset.composing && !field.closest('[hidden],[inert],[aria-hidden="true"]') &&
+      field.value === editText && edit.draft === draft && draft.full === full && draft.text === editText &&
+      !!editor.canCopy?.(edit);
+    copying.current = edit;
+    // Copy exactly the editor, never the implicit quote prefix or saved row.
+    const copied = await copyToClipboard(editText, current, button, { exact: true });
+    if (copying.current === edit) copying.current = null;
+    if (current()) setEditError(copied ? 'Edit copied. Still unsaved.' : 'Could not copy. Select and copy the text manually.');
   }
 
   function saveAndReview() {
@@ -736,7 +767,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   ref={editRef}
                   className="followup-queue-edit-input"
                   aria-label={`Edit queued prompt ${position}`}
-                  aria-describedby={questionOnly ? listId + '-context' : undefined}
+                  aria-describedby={[questionOnly && listId + '-context', editMessage && listId + '-error']
+                    .filter(Boolean).join(' ') || undefined}
                   aria-description={offerReview ? 'Alt+Enter saves and opens a review for this turn. Confirm separately to send.' : undefined}
                   aria-keyshortcuts={offerReview ? 'Alt+Enter' : undefined}
                   value={editText}
@@ -767,10 +799,17 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                       </button>
                     </div>
                   )}
-                  {editError !== null && (
-                    <span className="followup-queue-error" role="alert">
-                      {editError}
+                  {editMessage !== null && (
+                    <span id={listId + '-error'} className="followup-queue-error" role="alert">
+                      {editMessage}
                     </span>
+                  )}
+                  {edit?.saveFailed && editor?.canCopy && (
+                    <button type="button" className="button button-quiet followup-queue-edit-copy"
+                      title="Copy exactly the text in the editor" disabled={locked || !editText}
+                      onClick={event => void copyEdit(event.currentTarget)}>
+                      Copy edit
+                    </button>
                   )}
                   <button
                     type="button"

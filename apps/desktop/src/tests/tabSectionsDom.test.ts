@@ -146,7 +146,7 @@ describe('desktop section controls', () => {
     expect(recent(2)).toBeTruthy();
     expect(loadTabSections()[0]).toMatchObject({ folded: true, recentFolded: true });
     await key(window, '2', { ctrlKey: true, code: 'Digit2' });
-    expect(invoke).toHaveBeenCalledWith('load_session', { sessionId: sessions[2]!.id });
+    expect(invoke).toHaveBeenCalledWith('load_session', { sessionId: sessions[2]!.id, target: { workspace: '/work/demo', created_at: sessions[2]!.created_at, parent_id: null } });
     expect(tab('Gamma').getAttribute('aria-selected')).toBe('true');
     expect(forbidden()).toEqual([]);
   });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { workerParentId } from '../lib/workerTranscript';
+import { emptySessionUiState } from '../lib/sessionState';
+import { sameWorkerChoice, workerFamily, workerParentId } from '../lib/workerTranscript';
 import { applyAgentEvent, initialState, stateFromSessionDetail } from '../lib/workbench';
 
 describe('Worker transcript selection', () => {
@@ -15,6 +16,26 @@ describe('Worker transcript selection', () => {
     const board = { ...discovered, activeSession: owner, activeSessionId: owner.id };
     expect(workerParentId(board)).toBeNull();
     expect(workerParentId(board, worker.id)).toBe(owner.id);
+  });
+
+  it('rejects replaced endpoints or intermediate owners even at the same depth and root', () => {
+    const sibling = { ...worker, id: 'second' };
+    const leaf = { ...worker, id: 'leaf', parent_id: worker.id };
+    const target = { ...worker, id: 'target', parent_id: sibling.id };
+    const rows = [owner, worker, sibling, leaf, target];
+    const family = (sessions = rows) => workerFamily({
+      workspacePath: '/demo', activeSession: sessions[3], activeSessionId: leaf.id, sessions,
+    }, emptySessionUiState(), [], new Set());
+    const choice = family().rows.find(row => row.id === target.id)!;
+    expect(sameWorkerChoice(family(), choice)).toBe(true);
+    expect(sameWorkerChoice(family(rows.map(row => ({ ...row, title: 'Renamed' }))), choice)).toBe(true);
+    for (const changed of rows) {
+      const fresh = rows.map(row => row !== changed ? row : { ...row, created_at: row.created_at + 1 });
+      expect(sameWorkerChoice(family(fresh), choice)).toBe(false);
+    }
+    expect(sameWorkerChoice(family([...rows, { ...worker, created_at: 99 }]), choice)).toBe(false);
+    expect(sameWorkerChoice(family(rows.map(row => row === leaf ? { ...row, parent_id: sibling.id } : row)),
+      choice)).toBe(false);
   });
 
   it('follows the selected ID during hydration even before the sidebar settles', () => {

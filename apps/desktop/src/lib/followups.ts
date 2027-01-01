@@ -434,6 +434,44 @@ export function matchesSavedQueues(store: QueueStore, storage: FollowUpStorage |
   catch { return false; }
 }
 
+export type QueueEditConflict = 'absent' | 'text' | 'queue' | 'other';
+
+/** Explain a failed Save without returning any saved prompt or granting
+ * authority over a peer's queue. A lossy or changing read proves nothing. */
+export function savedQueueEditConflict(
+  current: QueueStore, item: QueuedPrompt, owner: QueueTarget, storage: FollowUpStorage | null = defaultStorage(),
+): QueueEditConflict | undefined {
+  if (!storage || owner.kind !== 'chat') return;
+  const key = queueStorageKey(owner.sessionId);
+  if (!current[key]?.includes(item)) return;
+  try {
+    const raw = storage.getItem(FOLLOWUPS_STORAGE_KEY);
+    if (!raw) return;
+    const saved = parseQueueStore(JSON.parse(raw));
+    if (raw !== queueWire(saved, true) || storage.getItem(FOLLOWUPS_STORAGE_KEY) !== raw) return;
+    for (const store of [current, saved]) {
+      for (const [bucket, rows] of Object.entries(store)) {
+        if (rows.some(row => row.sending || row.delivery || row.target?.kind !== 'chat' ||
+            queueStorageKey(row.target.sessionId) !== bucket ||
+            (bucket === key && !sameQueueTarget(row.target, owner)))) return;
+      }
+    }
+    const row = saved[key]?.find(candidate => candidate.id === item.id);
+    if (!row) return 'absent';
+    if (row.createdAt !== item.createdAt) return;
+    if (row.text !== item.text) return 'text';
+    const changed = (bucket: string) => queueWire({ [bucket]: current[bucket] }, true) !==
+      queueWire({ [bucket]: saved[bucket] }, true);
+    if (changed(key)) return 'queue';
+    const keys = Object.keys(current);
+    if (keys.length !== Object.keys(saved).length ||
+        keys.some(bucket => bucket !== key && (!Object.hasOwn(saved, bucket) || changed(bucket)))) return 'other';
+  } catch {
+    // Storage may be unavailable or contain an unsupported record.
+    return;
+  }
+}
+
 /** Check before a withdrawal too. Empty queue storage may not exist yet. */
 export function canAppendSavedQueue(current: QueueStore, storage: FollowUpStorage | null = defaultStorage()): boolean {
   if (!storage) return false;

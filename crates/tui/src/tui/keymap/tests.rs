@@ -3026,6 +3026,7 @@ fn activity_binding_validation_protects_review_paging_and_cross_panel_controls()
         Action::WorkerDown,
         Action::WorkerSelect,
         Action::WorkerStop,
+        Action::WorkerActivity,
         Action::JobUp,
         Action::JobDown,
         Action::JobSelect,
@@ -3200,4 +3201,123 @@ fn picker_submit_normalizes_only_fresh_keys_over_the_current_tabs_and_keeps_prom
     assert_eq!(s.picker_submit_key(enter, false), None);
     s.close_overlay();
     assert_eq!(s.picker_submit_key(enter, false), Some(enter));
+}
+
+#[test]
+fn session_management_ids_and_legacy_names_keep_palette_fallbacks() {
+    for (profile, rename, compact, stats) in [
+        ("{}", "/rename", "session.compact", ""),
+        (
+            r#"{"session.rename":"f7","session.compact":"f5","stats.open":"f6"}"#,
+            "F7",
+            "F5",
+            "F6",
+        ),
+        (
+            r#"{"keybinds":{"session_rename":"f7","session_compact":"f5","stats.show":"f6"}}"#,
+            "F7",
+            "F5",
+            "F6",
+        ),
+        (
+            r#"{"session.rename":"none","session.compact":"none","stats.open":"none"}"#,
+            "/rename",
+            "session.compact",
+            "",
+        ),
+    ] {
+        let mut s = state(profile);
+        for (query, hint) in [
+            ("session.rename", rename),
+            ("session.compact", compact),
+            ("stats.open", stats),
+            ("stats.show", stats),
+        ] {
+            s.open_palette();
+            s.edit_palette_query(Some(query));
+            let Overlay::Palette(menu) = &s.overlay else {
+                panic!("Expected palette")
+            };
+            let row = &menu.rows[menu.selected];
+            assert_eq!(row.shortcut_hint(&s), hint, "{query} {profile}");
+            if query.starts_with("stats.") {
+                assert_eq!(row.title, "Workspace usage statistics");
+            }
+            s.close_palette();
+        }
+    }
+}
+
+#[test]
+fn session_management_shortcuts_consume_blocked_keys_without_opening_a_picker() {
+    let mut s =
+        state(r#"{"session.rename":"f5","session.compact":"f6","session.compaction.toggle":"f7"}"#);
+    let keys = [KeyCode::F(5), KeyCode::F(6), KeyCode::F(7)];
+    s.composer.set_text("keep this selection");
+    s.composer.select_drag(1..7, true);
+    for key in keys {
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            let event = KeyEvent::new_with_kind(key, NONE, kind);
+            assert!(s.handle_key(event, Instant::now()).is_empty());
+            assert!(s.overlay.is_none());
+        }
+        s.busy = true;
+        assert!(press(&mut s, key, NONE).is_empty());
+        assert!(s.overlay.is_none());
+        s.busy = false;
+        s.open_help();
+        assert!(press(&mut s, key, NONE).is_empty());
+        assert!(matches!(s.overlay, Overlay::Help));
+        s.close_overlay();
+        s.picker_barrier = true;
+        assert!(press(&mut s, key, NONE).is_empty());
+        s.picker_barrier = false;
+        assert!(s.overlay.is_none());
+    }
+    let id = Uuid::new_v4();
+    s.present_permission(PermissionRequest {
+        id,
+        session_id: s.session_id.unwrap(),
+        action: PermissionAction::Read,
+        target: "note.txt".into(),
+        description: None,
+    });
+    for key in keys {
+        assert!(press(&mut s, key, NONE).is_empty());
+        assert_eq!(s.pending_permission.as_ref().unwrap().request.id, id);
+        assert!(s.overlay.is_none());
+        assert_eq!(s.composer.text(), "keep this selection");
+        assert_eq!(s.composer.selection(), Some(1..7));
+    }
+}
+
+#[test]
+fn worker_activity_binding_is_scoped_to_the_list_and_never_generates_stop_or_confirmation() {
+    let map = state(
+        r#"{"keybinds":{"composer.subagent.toggle-activity":"f6","composer.shell.select":"f6"}}"#,
+    )
+    .keymap;
+    let list = Activity::Workers;
+    let switch = KeyEvent::new(KeyCode::F(6), NONE);
+    let physical = KeyEvent::new(KeyCode::Char('a'), CTRL);
+    assert_eq!(list.hints(&map).switch_workers.as_deref(), Some("F6"));
+    assert_eq!(list.event(&map, switch, true), Some(physical));
+    assert_eq!(list.event(&map, switch, false), Some(switch));
+    assert_eq!(list.event(&map, physical, true), Some(physical));
+    assert_eq!(Activity::Jobs.hints(&map).switch_workers, None);
+    assert_eq!(
+        Activity::Jobs.event(&map, switch, true),
+        Some(KeyEvent::new(KeyCode::Enter, NONE))
+    );
+    assert!(map.bound(Stroke::pressed(switch, false)).is_none());
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        let key = KeyEvent::new_with_kind(KeyCode::F(6), NONE, kind);
+        assert_eq!(list.event(&map, key, true).unwrap().kind, kind);
+    }
+    for setting in [None, Some(&[][..])] {
+        let cleared = map.revised(Action::WorkerActivity, setting).unwrap();
+        assert_eq!(list.hints(&cleared).switch_workers, None);
+        assert_eq!(list.event(&cleared, switch, true), Some(switch));
+        assert_eq!(list.event(&cleared, physical, true), Some(physical));
+    }
 }

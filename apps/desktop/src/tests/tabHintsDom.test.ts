@@ -246,7 +246,7 @@ describe('workbench number hints', () => {
     await act(async () => { composer().dispatchEvent(new KeyboardEvent('keydown', {
       bubbles: true, cancelable: true, ctrlKey: true, key: '4', code: 'Digit4',
     })); });
-    expect(invoke).toHaveBeenCalledWith('load_session', { sessionId: sessions[3]!.id });
+    expect(invoke).toHaveBeenCalledWith('load_session', { sessionId: sessions[3]!.id, target: { workspace: '/work/demo', created_at: sessions[3]!.created_at, parent_id: null } });
     expect(tabRows().map((node) => node.dataset.tabId)).toEqual(['Gamma', 'Delta', 'Delta2']);
     expect(tabRows()[2]!.getAttribute('aria-selected')).toBe('true');
     expect(digits()).toBe('123');

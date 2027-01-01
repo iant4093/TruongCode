@@ -42,6 +42,7 @@ export function reviewSelectionAnchor(pane: HTMLElement, wrapped: boolean) {
 
 interface ReviewViewport {
   visible?: boolean;
+  startVisible?: () => boolean;
   resize?: () => void;
   endpoint?: () => DOMRect | undefined;
 }
@@ -83,6 +84,7 @@ function trackReviewSelection(pane: HTMLElement, viewport: ReviewViewport) {
 export function positionReviewHit(
   pane: HTMLElement, hit: HTMLElement, selection?: DOMRect,
   follow?: ReviewViewport,
+  onStartVisible?: (visible: boolean) => void,
 ) {
   const panel = pane.closest<HTMLElement>('.review-panel');
   const heading = pane.querySelector<HTMLElement>('.review-diff-head');
@@ -93,14 +95,21 @@ export function positionReviewHit(
   let previous: {
     frame: HTMLElement; width: number; height: number; top: number; scale: number; lineWidth: number;
   } | undefined;
-  const update = () => {
-    if (!live || !pane.isConnected || !pane.contains(hit)) return;
+  const row = onStartVisible && hit.closest('[data-review-anchor]');
+  const measure = (scroll: boolean) => {
+    if (!live || !pane.isConnected) return false;
+    if (!pane.contains(hit)) {
+      // A late syntax pass can split the occurrence across new token spans.
+      const mark = row?.querySelector<HTMLElement>('[data-review-current]');
+      if (!mark || !pane.contains(mark)) return false;
+      hit = mark;
+    }
     // Compact Review scrolls the entire panel under two sticky headers.
     // Switching to that layout can also clamp the old scroller before
     // the resize notification, so compare geometry on scroll as well.
     const short = getComputedStyle(pane).overflowY === 'visible';
     const frame = short ? panel : pane;
-    if (!frame) return;
+    if (!frame) return false;
     const area = frame.getBoundingClientRect();
     const scale = area.height / frame.offsetHeight || 1;
     const top = (heading?.offsetHeight ?? 0) + (short ? bar?.offsetHeight ?? 0 : 0);
@@ -108,17 +117,17 @@ export function positionReviewHit(
     const viewport = lines?.getBoundingClientRect() ?? area;
     const resized = previous?.frame !== frame || previous.width !== area.width || previous.height !== area.height ||
       previous.scale !== scale || previous.top !== top || previous.lineWidth !== viewport.width;
-    if (resized) previous = { frame, width: area.width, height: area.height, top, scale, lineWidth: viewport.width };
+    if (scroll && resized) previous = { frame, width: area.width, height: area.height, top, scale, lineWidth: viewport.width };
     let bounds = read();
     if (!bounds) {
-      if (follow) follow.visible = false;
-      return;
+      if (follow && scroll) follow.visible = false;
+      return false;
     }
     const explicit = follow?.visible === undefined;
     const reveal = explicit || (resized && follow.visible && windowVisible() && !getContextMenuRequest() &&
       !pane.closest('[hidden], [inert], [aria-hidden="true"]') && !document.querySelector('[aria-modal="true"], dialog[open]') &&
       (follow.endpoint !== undefined || document.getSelection()?.isCollapsed !== false));
-    if (reveal) {
+    if (scroll && reveal) {
       if ((explicit && hit.hasAttribute('data-review-current')) || bounds.top < start || bounds.bottom > area.bottom) {
         frame.scrollTop += (bounds.top - start) / scale -
           Math.max(0, frame.clientHeight - top - bounds.height / scale) / 2;
@@ -128,11 +137,22 @@ export function positionReviewHit(
       }
       if (follow) bounds = read() ?? bounds;
     }
-    if (follow) follow.visible = (!!follow.endpoint || bounds.width > 0) && bounds.height > 0 && bounds.bottom > start &&
+    const visible = (!!follow?.endpoint || bounds.width > 0) && bounds.height > 0 && bounds.bottom > start &&
       bounds.top < area.bottom && bounds.left < viewport.right && bounds.right > viewport.left;
+    if (follow && scroll) follow.visible = visible;
+    // A tail of a clipped match can still be visible. Only the start of
+    // the current occurrence identifies an exact source column.
+    return visible && bounds.left >= viewport.left && bounds.left >= area.left && bounds.left < area.right;
+  };
+  let last: boolean | undefined;
+  const update = () => {
+    const visible = measure(true);
+    if (visible !== last) onStartVisible?.(visible);
+    last = visible;
   };
   update();
   if (!follow || !panel) return;
+  if (onStartVisible) follow.startVisible = () => measure(false);
   // Share the layout observer for the pane. The scrolling parent and the
   // sticky controls can also resize independently of the pane itself.
   follow.resize = update;
@@ -145,6 +165,7 @@ export function positionReviewHit(
     if (!live) return;
     live = false;
     follow.resize = undefined;
+    follow.startVisible = undefined;
     observer?.disconnect();
     panel.removeEventListener('scroll', update);
     pane.removeEventListener('scroll', update);

@@ -59,6 +59,34 @@ impl<P> TimelineProjection<P> {
 }
 
 impl SqliteRepository {
+    /// Match the immutable parts of a local navigation path in a single
+    /// read transaction. No titles, messages or unrelated rows are read.
+    pub fn matches_display_owners(
+        &self,
+        workspace: &str,
+        owners: &[(uuid::Uuid, i64, Option<uuid::Uuid>)],
+    ) -> Result<bool, StorageError> {
+        if workspace.trim().is_empty() || owners.is_empty() {
+            return Ok(false);
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        let mut query=tx.prepare_cached(
+            "SELECT 1 FROM sessions WHERE id=?1 AND workspace_path=?2 AND created_at=?3 AND parent_id IS ?4",
+        )?;
+        for (id, created, parent) in owners {
+            if !query.exists(rusqlite::params![
+                id.to_string(),
+                workspace,
+                created,
+                parent.map(|p| p.to_string())
+            ])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Read the current version of this same chat, including new appends.
     /// A replaced, moved, missing or regressed owner returns None. The small
     /// preview callback receives role, MIME type, optional name and base64.
@@ -267,6 +295,41 @@ mod tests {
         let query = connection.prepare_cached(TIMELINE_SQL).unwrap();
         assert_eq!(query.get_status(StatementStatus::Run), 1);
         assert_eq!(query.get_status(StatementStatus::Sort), 0);
+    }
+
+    #[test]
+    fn display_owners_require_the_same_workspace_generation_and_parent_at_every_hop() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let root = db
+            .create_session(&NewSession::new("here", "model"))
+            .unwrap();
+        let child = db
+            .create_session(&NewSession::new("here", "model").with_parent_id(root.id))
+            .unwrap();
+        let owners = [
+            (child.id, child.created_at, Some(root.id)),
+            (root.id, root.created_at, None),
+        ];
+        assert!(db.matches_display_owners("here", &owners).unwrap());
+        db.append_message(&Message::text(child.id, Role::Assistant, "done", 1))
+            .unwrap();
+        assert!(db.matches_display_owners("here", &owners).unwrap());
+        assert!(!db.matches_display_owners("elsewhere", &owners).unwrap());
+        assert!(!db.matches_display_owners("here", &[]).unwrap());
+        for index in 0..2 {
+            let mut wrong = owners;
+            wrong[index].1 += 1;
+            assert!(!db.matches_display_owners("here", &wrong).unwrap());
+            wrong = owners;
+            wrong[index].2 = Some(Uuid::new_v4());
+            assert!(!db.matches_display_owners("here", &wrong).unwrap());
+        }
+        assert!(!db
+            .matches_display_owners("here", &[(child.id, child.created_at, None)])
+            .unwrap());
+        assert!(!db
+            .matches_display_owners("here", &[(Uuid::new_v4(), root.created_at, None)])
+            .unwrap());
     }
 
     #[test]
